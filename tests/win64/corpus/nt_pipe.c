@@ -24,6 +24,7 @@ API H CreateNamedPipeW(const W*,D,D,D,D,D,D,H);
 API H CreateFileW(const W*,D,D,H,D,D,H);
 API int ConnectNamedPipe(H,H);
 API int DisconnectNamedPipe(H);
+API int SetNamedPipeHandleState(H,D*,H,H);
 API int WaitNamedPipeW(const W*,D);
 API int GetOverlappedResult(H,H,D*,int);
 API int CancelIoEx(H,H);
@@ -55,7 +56,7 @@ D entry(void) {
     D flags,out,in,max,client_in;
     CHECK(CreatePipe(&server,&client,0,16384));
     CHECK(GetNamedPipeInfo(server,&flags,&out,&in,&max));
-    CHECK(flags==1 && !out && in>=16384 && max==1);
+    CHECK(flags==1 && out==16384 && in==16384 && max==1);
     CHECK(GetNamedPipeInfo(client,&flags,0,&client_in,0) && !flags && client_in==in);
     flags=MARK;
     CHECK(!GetNamedPipeInfo(server,&flags,0,0,(D*)1) && GetLastError()==998 && flags==MARK);
@@ -112,6 +113,13 @@ D entry(void) {
     value=0;
     CHECK(!NtReadFile(client,0,0,0,&io,&value,4,0,0) && io.info==4 && value==0xdeadbeef);
     CHECK(!NtClose(client) && DisconnectNamedPipe(server));
+    // No client can open the instance before the server listens again.
+    CHECK(NtOpenFile(&client,RW,&object,&io,3,SYNC)==0xc00000ac);
+    pipeFlags=1; // PIPE_NOWAIT
+    CHECK(SetNamedPipeHandleState(server,&pipeFlags,0,0));
+    CHECK(!ConnectNamedPipe(server,0) && GetLastError()==536);
+    pipeFlags=0;
+    CHECK(SetNamedPipeHandleState(server,&pipeFlags,0,0));
     CHECK(!NtOpenFile(&client,RW,&object,&io,3,SYNC) && io.info==1);
     CHECK(CloseHandle(client) && !NtClose(server));
 

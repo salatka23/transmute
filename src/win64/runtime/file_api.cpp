@@ -1,6 +1,7 @@
 #include "win64/runtime/file_api.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/runtime/handle_transfer.hpp"
 #include "win64/runtime/byte_locks.hpp"
 #include "win64/runtime/directory_changes.hpp"
 #include "win64/runtime/file_copy.hpp"
@@ -459,6 +460,8 @@ struct FileApi::Impl {
     ObjectNames own_names;
     ObjectNames* names{&own_names}; // the process's, once bound
     std::map<Va, std::shared_ptr<MemoryView>> views;
+    std::map<Va, Va> image_views; // and their sizes
+    std::function<void(Va,Va)> images;
     std::map<Va, std::shared_ptr<File>> origins; // the files behind them
     std::set<Va> placed; // the views that took the place of a placeholder
     Va next_handle{first_handle}, next_view{view_base};
@@ -467,6 +470,12 @@ struct FileApi::Impl {
 
     explicit Impl(Files& files) : files(files) {}
 
+    Va add(Handle object, Va exact) {
+        if (!exact) return add(std::move(object));
+        if (exact < first_handle || exact >= handle_limit || !handles.try_emplace(exact,std::move(object)).second)
+            throw FileError(6,"handle value in use");
+        return exact;
+    }
     Va add(Handle object) {
         if (handles.size() >= handle_limit - first_handle) throw FileError(4, "file handle table full");
         for (;;) {
@@ -554,8 +563,11 @@ struct FileApi::Impl {
         // SEC_COMMIT and SEC_RESERVE: a view's pages are committed on first
         // use. SEC_NOCACHE and SEC_WRITECOMBINE describe hardware caching.
         constexpr Dword commit = 0x08000000, reserve = 0x04000000, no_cache = 0x10000000, combine = 0x40000000;
-        if ((request.protection & commit) && (request.protection & reserve)) throw FileError(87,"section attributes");
-        const auto protection = request.protection & ~(commit | reserve | no_cache | combine);
+        constexpr Dword of_file = 0x00800000, image = 0x01000000;
+        const auto attributes = request.protection & ~0xffffu, protection = request.protection & 0xffffu;
+        const auto caching = attributes & (no_cache | combine), kind = attributes & ~(no_cache | combine);
+        if (request.create && ((kind && kind != commit && kind != reserve && kind != image) || (caching && !kind) ||
+            (kind == image && caching & combine))) throw FileError(87,"section attributes");
         if (request.create) (void)section_rights(protection);
         FileSection::Ptr object;
         auto path = request.path;
@@ -577,8 +589,13 @@ struct FileApi::Impl {
                 auto& file = get<OpenFile>(request.file);
                 if (!(file.access & 1) || ((section_rights(protection) & Write) && !(file.access & 2)))
                     throw FileError(5,"mapping exceeds handle access");
-                object = FileSection::disk(files,file.file,request.size,protection);
-            } else object = FileSection::pagefile(files,path,request.size,protection,request.create,existing);
+                object = kind == image ? FileSection::image(files,file.file,request.size,protection)
+                                       : FileSection::disk(files,file.file,request.size,protection);
+                // SEC_IMAGE_NO_EXECUTE is SEC_IMAGE and SEC_NOCACHE.
+                object->attributes(of_file | (kind == image ? image | caching : caching));
+            } else if (request.create && kind == image) throw FileError(193,"image section without a file");
+            else object = FileSection::pagefile(files,path,request.size,protection,request.create,existing);
+            if (request.create && !object->attributes()) object->attributes((kind ? kind : commit) | caching);
             if (!path.empty()) {
                 named[path] = object;
                 names->insert(path,ObjectType::Section,object);
@@ -630,6 +647,29 @@ struct FileApi::Impl {
         const auto end = (object.size() + page_size - 1) & ~(page_size - 1);
         if (offset >= object.size() || r.bytes > end-offset) throw FileError(87,"invalid view range");
         const auto bytes = r.bytes ? std::min(r.bytes,object.size()-offset) : object.size()-offset;
+        if (const auto& layout = object.layout()) {
+            // Every view of an image is a private copy with the protection
+            // that each of its sections asks for.
+            if (offset || r.replaces) throw FileError(87,"part of an image");
+            const auto extent = (bytes+page_size-1) & ~(page_size-1);
+            const auto fits = [&](Va base) {
+                const auto gap = m.region(base);
+                return base && base < service_base && extent <= service_base-base && !gap.allocation_base && gap.end-base >= extent;
+            };
+            auto base = r.address;
+            if (base && !fits(base)) throw FileError(487,"view address conflict");
+            if (!base && fits(layout->preferred_base())) base = layout->preferred_base();
+            for (Va at = view_base; !base && at < view_limit;) {
+                if (fits(at)) base = at;
+                else at = (m.region(at).end+65535) & ~Va{65535};
+            }
+            if (!base) throw FileError(8,"no address for the image");
+            layout->map(m,base,extent,!(object.attributes() & 0x10000000));
+            image_views.emplace(base,extent);
+            origins.insert_or_assign(base,object.file());
+            if (images) images(base,extent);
+            return base;
+        }
         const auto length = (bytes + page_size - 1) & ~(page_size - 1);
         const bool copy = copies(r.access);
         const auto rights = access | (copy ? Write : None);
@@ -676,6 +716,14 @@ struct FileApi::Impl {
     // With `holder`, a placeholder takes the place of the view.
     // Any address inside a view names it.
     void unmap_view(Memory& m, Va address, VirtualMemory* holder = nullptr) {
+        if (auto it = image_views.upper_bound(address); it != image_views.begin() && address-(--it)->first < it->second) {
+            if (holder) throw FileError(487,"unknown file view");
+            m.unmap(it->first,it->second);
+            if (images) images(it->first,0);
+            origins.erase(it->first);
+            image_views.erase(it);
+            return;
+        }
         auto it = views.upper_bound(address);
         if (it == views.begin() || address - (--it)->first >= it->second->bytes().size())
             throw FileError(487, "unknown file view");
@@ -1230,9 +1278,9 @@ struct FileApi::Impl {
 
 FileApi::FileApi(Files& files) : impl_(std::make_unique<Impl>(files)) {}
 FileApi::~FileApi() = default;
-Va FileApi::add_file(std::shared_ptr<File> file, std::u16string path, unsigned access) {
+Va FileApi::add_file(std::shared_ptr<File> file, std::u16string path, unsigned access, unsigned flags) {
     std::lock_guard lock(impl_->mutex);
-    return impl_->add_file(std::move(file),std::move(path),access,0);
+    return impl_->add_file(std::move(file),std::move(path),access,0,flags);
 }
 
 bool FileApi::native_transfer(FileTransfer& io) {
@@ -1294,9 +1342,13 @@ void FileApi::unmap_view(Memory& memory, Va address, VirtualMemory* holder) {
 
 std::u16string FileApi::mapped_file(Va address) {
     std::lock_guard lock(impl_->mutex);
-    auto it = impl_->views.upper_bound(address);
-    if (it == impl_->views.begin() || address-(--it)->first >= it->second->bytes().size()) return {};
-    const auto origin = impl_->origins.find(it->first);
+    Va base{};
+    if (auto it = impl_->views.upper_bound(address);
+        it != impl_->views.begin() && address-(--it)->first < it->second->bytes().size()) base = it->first;
+    if (auto it = impl_->image_views.upper_bound(address);
+        it != impl_->image_views.begin() && address-(--it)->first < it->second) base = it->first;
+    if (!base) return {};
+    const auto origin = impl_->origins.find(base);
     return origin == impl_->origins.end() ? std::u16string{} : impl_->files.final_name(*origin->second);
 }
 
@@ -1305,7 +1357,8 @@ std::optional<FileApi::SectionInfo> FileApi::section_info(Va handle) {
     const auto it = impl_->handles.find(handle);
     if (it == impl_->handles.end() || !std::holds_alternative<SectionHandle>(it->second)) return std::nullopt;
     const auto& item = std::get<SectionHandle>(it->second);
-    return SectionInfo{item.section->size(),item.section->protection(),item.rights,item.section};
+    return SectionInfo{item.section->size(),item.section->protection(),item.rights,item.section,
+                       item.section->layout() ? item.section->layout()->preferred_base() : 0};
 }
 
 std::shared_ptr<File> FileApi::inherited_stream(Va token, bool input) {
@@ -1318,12 +1371,76 @@ std::shared_ptr<File> FileApi::inherited_stream(Va token, bool input) {
     } catch (const FileError&) { return nullptr; }
 }
 
+std::vector<Va> FileApi::inheritable() const {
+    std::lock_guard lock(impl_->mutex);
+    std::vector<Va> result;
+    for (auto& [token,handle] : impl_->handles)
+        if (!std::holds_alternative<Search>(handle) && (Impl::flags(handle) & 1)) result.push_back(token);
+    return result;
+}
+
+std::optional<Transfer> FileApi::export_handle(Va token) {
+    std::lock_guard lock(impl_->mutex);
+    const auto it = impl_->handles.find(token);
+    if (it == impl_->handles.end() || std::holds_alternative<Search>(it->second)) return std::nullopt;
+    Transfer out;
+    out.flags = Impl::flags(it->second);
+    if (const auto* section = std::get_if<SectionHandle>(&it->second)) {
+        out.access = section->rights;
+        section->section->pass(impl_->files,out);
+        return out;
+    }
+    const auto& object = std::get<OpenFile>(it->second);
+    out.kind = Transfer::Kind::file;
+    out.access = object.access;
+    Files::Passport passport;
+    out.fds.add(impl_->files.pass(*object.file,passport));
+    out.put(passport.name);
+    out.put(passport.required);
+    out.put(passport.allowed);
+    out.put(passport.modes);
+    out.put(object.path);
+    out.put(object.mode);
+    out.put(static_cast<std::uint8_t>(object.state->completion.overlapped));
+    return out;
+}
+
+Va FileApi::import_handle(Transfer& from, unsigned access, unsigned flags, Va exact) {
+    if (from.kind == Transfer::Kind::section) {
+        auto section = FileSection::receive(impl_->files,from);
+        std::lock_guard lock(impl_->mutex);
+        return impl_->add(SectionHandle{std::move(section),access,flags},exact);
+    }
+    Transfer::Reader in(from);
+    OpenFile object;
+    if (from.kind == Transfer::Kind::stream) { // a standard stream that is a file
+        const auto index = in.next<std::int32_t>();
+        object.file = impl_->files.receive(from.fds.take(0),{u"",index ? 2u : 1u,7,index ? 10u : 1u});
+        object.mode = 0x20;
+        access = file_access(index ? 0x40000000u : 0x80000000u);
+    } else {
+        Files::Passport passport;
+        passport.name = in.text();
+        passport.required = in.next<unsigned>();
+        passport.allowed = in.next<unsigned>();
+        passport.modes = in.next<unsigned>();
+        object.path = in.text();
+        object.mode = in.next<Dword>();
+        object.state->completion.overlapped = in.next<std::uint8_t>();
+        object.file = impl_->files.receive(from.fds.take(0),passport);
+    }
+    object.access = access;
+    object.handle_flags = flags;
+    std::lock_guard lock(impl_->mutex);
+    return impl_->add(std::move(object),exact);
+}
+
 Va FileApi::duplicate_file(Va token, const File& expected) {
     std::lock_guard lock(impl_->mutex);
     const auto& object = impl_->get<OpenFile>(token);
     if (object.file.get() != &expected) throw FileError(6,"stale CRT file token");
     auto copy = object;
-    copy.handle_flags = 0;
+    copy.handle_flags = 1; // _dup's descriptors go to children
     return impl_->add(std::move(copy));
 }
 
@@ -1340,6 +1457,7 @@ void FileApi::bind_events(Events events, Apcs apcs) {
     impl_->events = events;
     impl_->changes.bind(std::move(events),std::move(apcs));
 }
+void FileApi::bind_images(std::function<void(Va,Va)> changed) { impl_->images = std::move(changed); }
 void FileApi::bind_environment(Variables variables) { impl_->variables = std::move(variables); }
 bool FileApi::owns_wait(Va handle) {
     return DirectoryChanges::owns(handle) || CompletionPorts::owns(handle) || (handle>=first_handle && handle<handle_limit);
@@ -1404,15 +1522,23 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
         if (op == "NtQuerySection") {
             // (handle, class, buffer, length, returned). SectionBasicInformation:
             // base address, attributes (SEC_FILE or SEC_COMMIT) and size.
-            // Image sections are not created here (SEC_IMAGE mappings fail).
             const auto it = impl_->handles.find(call.arg(0));
             if (it == impl_->handles.end() || !std::holds_alternative<SectionHandle>(it->second)) return 0xc0000008u;
             const auto& section = *std::get<SectionHandle>(it->second).section;
-            if (Dword(call.arg(1)) == 1) return 0xc0000049u; // STATUS_SECTION_NOT_IMAGE
+            if (Dword(call.arg(1)) == 1) {
+                if (Dword(call.arg(3)) < 64) return 0xc0000004u;
+                if (!section.layout()) return 0xc0000049u; // STATUS_SECTION_NOT_IMAGE
+                try {
+                    call.memory.write(call.arg(2),section.layout()->information());
+                    if (call.arg(4)) call.memory.write<Va>(call.arg(4),64);
+                } catch (const MemoryFault&) { return 0xc0000005u; }
+                return 0;
+            }
             if (Dword(call.arg(1)) != 0) return 0xc0000003u;
             if (Dword(call.arg(3)) < 24) return 0xc0000004u;
-            const bool file = section.of_file(); // SEC_FILE, or SEC_COMMIT in whole pages
-            const std::array<Va,3> basic{0, file ? 0x800000u : 0x8000000u,
+            const bool file = section.of_file(); // the page file has whole pages
+            const auto attributes = section.attributes() & 0x01000000 ? 0x01800000u : section.attributes();
+            const std::array<Va,3> basic{0, attributes ? attributes : file ? 0x800000u : 0x8000000u,
                                          file ? section.size() : (section.size()+page_size-1) & ~(page_size-1)};
             try {
                 call.memory.write(call.arg(2),basic);

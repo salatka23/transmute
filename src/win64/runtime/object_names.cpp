@@ -71,6 +71,11 @@ std::map<std::u16string,ObjectNames::Entry>::iterator ObjectNames::child(const s
     return entries_.end();
 }
 
+void ObjectNames::bind_foreign(Foreign foreign) {
+    std::lock_guard lock(mutex_);
+    foreign_ = std::move(foreign);
+}
+
 ObjectNames::Found ObjectNames::find(std::u16string_view root, std::u16string_view name, bool insensitive, bool open_link) {
     Found result;
     const auto fail = [&](std::uint32_t status) { result.status = status; return result; };
@@ -99,7 +104,11 @@ ObjectNames::Found ObjectNames::find(std::u16string_view root, std::u16string_vi
         if (it == entries_.end()) {
             if (!last) return fail(nt::path_missing);
             result.path = join(where,part);
-            return result;
+            if (!foreign_) return result;
+            auto other = foreign_(result.path,insensitive);
+            if (other.type == ObjectType::None) return result;
+            entries_.insert_or_assign(other.path,Entry{other.type,other.object,{},{}});
+            return other;
         }
         const auto& entry = it->second;
         if (entry.type == ObjectType::SymbolicLink && !(last && open_link)) {

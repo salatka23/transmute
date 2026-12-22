@@ -1219,6 +1219,11 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
                 m.write<std::uint32_t>(startup+60,0x100);
                 for (unsigned i = 0; i < 3; ++i) m.write<Va>(startup+80+8*i,(*handles)[i]);
             }
+            // _popen's child gets its three streams, but no other descriptor.
+            if (const auto passed = handles ? std::vector<std::uint8_t>{} : streams_.inheritance(m); !passed.empty()) {
+                m.write<std::uint16_t>(startup+66,static_cast<std::uint16_t>(passed.size()));
+                m.write<Va>(startup+72,temp(passed.data(),passed.size()));
+            }
             const auto app = application.empty() ? 0 : temp_wide(application), line = temp_wide(command);
             const Va flags = environment ? 0x400 : 0;
             if (!process("CreateProcessW",{app,line,0,0,1,flags,environment,0,startup,info})) return 0;
@@ -1256,6 +1261,9 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             m.write<std::uint32_t>(attributes+16,1);
             if (!process("CreatePipe",{ends,ends+8,attributes,0})) { set_errno(e_mfile); return 0; }
             const auto read_end = m.read<Va>(ends), write_end = m.read<Va>(ends+8);
+            // The child must not hold the parent's end: it would never see the
+            // end of its input. A later child must not get it either (_O_NOINHERIT).
+            process("SetHandleInformation",{reading ? read_end : write_end,1,0});
             std::array<Va,3> handles{process("GetStdHandle",{Va(std::uint32_t(-10))}),
                                      process("GetStdHandle",{Va(std::uint32_t(-11))}),
                                      process("GetStdHandle",{Va(std::uint32_t(-12))})};
@@ -1266,7 +1274,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             if (!child) { process("CloseHandle",{reading ? read_end : write_end}); set_errno(e_noent); return 0; }
             process("CloseHandle",{thread});
             const unsigned translation = mode.find('b') != mode.npos ? 0x8000 : 0x4000;
-            const auto fd = stdio("_open_osfhandle",{reading ? read_end : write_end,translation | (reading ? 0 : 1)});
+            const auto fd = stdio("_open_osfhandle",{reading ? read_end : write_end,translation | 0x80 | (reading ? 0 : 1)});
             const auto file = failed(fd) ? 0 : stdio("_fdopen",{fd,temp_narrow(reading ? "r" : "w")});
             if (!file) { process("CloseHandle",{child}); set_errno(e_mfile); return 0; }
             std::lock_guard lock(extra_.mutex);

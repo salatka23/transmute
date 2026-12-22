@@ -562,7 +562,7 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
 
 Va Runtime::register_service(std::string_view library, std::string_view name, bool unavailable) {
     std::lock_guard lock(addresses_mutex_);
-    if (next_service_ >= return_pc) throw std::runtime_error("Win32 service table exhausted");
+    if (next_service_ >= service_base+second_address) throw std::runtime_error("Win32 service table exhausted");
     const Va address = std::exchange(next_service_,next_service_+16);
     add_service(address,library,name,unavailable);
     return address;
@@ -573,12 +573,48 @@ void Runtime::add_service(Va address, std::string_view library, std::string_view
         unavailable || options_.trace ? nullptr : HotServices::find(library,name),
         find_routes(library,name)}).first;
     service_index_.insert(address,&item->second);
+    if (address >= service_base+second_address) return;
+    auto& stub = stubs_[(address-service_base)/page_size];
+    if (stub == Stub::None) {
+        std::array<std::uint8_t,page_size> code;
+        code.fill(0xcc);
+        for (std::size_t at = 0; at < code.size(); at += 16) {
+            constexpr std::array<std::uint8_t,6> start{0x0f,0x1f,0x44,0,0,0xe9}; // nop, jmp
+            constexpr std::int32_t distance = second_address-10;
+            std::ranges::copy(start,code.begin()+at);
+            std::memcpy(code.data()+at+start.size(),&distance,sizeof distance);
+        }
+        const auto page = address & ~(page_size-1);
+        memory_.map(page,page_size,Read | Write);
+        memory_.write(page,code);
+        memory_.protect(page,page_size,Read | Execute);
+        stub = Stub::Mapped;
+    }
+    if (stub == Stub::Open) {
+        add_service(address+second_address,library,name,unavailable);
+        service_index_.insert(address,nullptr);
+    }
+}
+
+void Runtime::open_stubs(Va page) {
+    std::lock_guard lock(addresses_mutex_);
+    auto& stub = stubs_.at((page-service_base)/page_size);
+    if (stub != Stub::Mapped) return;
+    std::vector<std::pair<Va,const Service*>> found;
+    for (auto it = services_.lower_bound(page); it != services_.end() && it->first < page+page_size; ++it)
+        found.emplace_back(it->first,&it->second);
+    // First the second addresses, then the code that jumps there.
+    for (const auto& [address,service] : found)
+        add_service(address+second_address,service->library,service->name,service->unavailable);
+    stub = Stub::Open;
+    stubs_open_ = true;
+    for (const auto& [address,service] : found) service_index_.insert(address,nullptr);
 }
 
 // A service at the address it has in the parent process.
 void Runtime::adopt_service(Va address, std::string_view library, std::string_view name, bool unavailable) {
     std::lock_guard lock(addresses_mutex_);
-    if (address < service_base || address >= return_pc || address % 16 || services_.contains(address)) return;
+    if (address < service_base || address >= service_base+second_address || address % 16 || services_.contains(address)) return;
     add_service(address,library,name,unavailable);
     next_service_ = std::max(next_service_,address+16);
 }
@@ -822,13 +858,11 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
     }
     if (name == "ImageNtHeader" || name == "RtlImageNtHeader") {
         const auto p = c.arg(0);
-        std::lock_guard lock(modules_mutex_);
-        const auto it = modules_.find(p);
-        if (it == modules_.end() || !it->second.image || memory_.read<std::uint16_t>(p) != 0x5a4d)
-            return 0;
-        const auto offset = memory_.read<unsigned>(p+0x3c);
-        if (offset > it->second.image->size()-4 || memory_.read<unsigned>(p+offset) != 0x4550) return 0;
-        return p+offset;
+        try { // a loaded module, or an image file that is only mapped as data
+            if (!p || memory_.read<std::uint16_t>(p) != 0x5a4d) return 0;
+            const auto offset = memory_.read<unsigned>(p+0x3c);
+            return offset < 0x10000000 && memory_.read<unsigned>(p+offset) == 0x4550 ? p+offset : 0;
+        } catch (const MemoryFault&) { return 0; }
     }
     if (name == "GetModuleFileNameW" || name == "GetModuleFileNameA") {
         std::u16string result;
@@ -917,7 +951,7 @@ std::optional<Va> Runtime::loader_api(std::string_view name, Call& c, GuestThrea
             version = {m.read<std::uint16_t>(header + 24 + 50), m.read<std::uint16_t>(header + 24 + 48)};
         } else {
             std::optional<std::u16string> path;
-            for (const auto& child : process_.active_children()) if (child.id == pid) path = child.path;
+            for (const auto& child : process_.other_processes()) if (child.id == pid) path = child.path;
             if (!path) { c.error(87); return 0; }
             try {
                 auto file = files_.open(*path, 0x80000000u, 1, 3);

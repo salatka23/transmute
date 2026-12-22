@@ -1,6 +1,7 @@
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/locale.hpp"
 #include "win64/x64/features.hpp"
+#include "win64/runtime/text.hpp"
 #include "win64/runtime/vm.hpp"
 #include "win64/runtime/sids.hpp"
 #include "win64/abi/call.hpp"
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <vector>
 
@@ -242,7 +244,16 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
     }
     // No debugger is attached to the guest. The debug output channel is
     // separate from both redirected standard handles and --stats.
-    if (name=="OutputDebugStringA" || name=="OutputDebugStringW") return 0;
+    if (name=="OutputDebugStringA" || name=="OutputDebugStringW") {
+        // Nobody listens unless the user asks for it.
+        static const bool shown = std::getenv("TRANSMUTE_LOG_DEBUG");
+        if (shown && c.arg(0)) {
+            auto text = name.ends_with('W') ? Text::encode_bytes(65001,c.wide(c.arg(0))) : c.narrow(c.arg(0));
+            while (text.ends_with('\n') || text.ends_with('\r')) text.pop_back();
+            std::fprintf(stderr,"debug output: %s\n",text.c_str());
+        }
+        return 0;
+    }
     if (name=="GetThreadErrorMode" || name=="SetThreadErrorMode") {
         std::lock_guard guard(mutex_);
         const auto it=thread_modes_.find(teb);

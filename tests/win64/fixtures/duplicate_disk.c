@@ -43,8 +43,9 @@ u32 entry(void) {
     CHECK(!CreateFileMappingW(reader,0,PAGE_READWRITE,0,0,0) && GetLastError()==5);
     CHECK(ReadFile(reader,b,1,&n,0) && n==1 && b[0]=='d');
     CHECK(CloseHandle(file));
-    CHECK(DuplicateHandle(self,reader,self,&another,0,0,3) && another!=reader);
-    CHECK(!GetHandleInformation(reader,&flags) && GetLastError()==6);
+    // Moving a handle within a process with the same access keeps its value.
+    CHECK(DuplicateHandle(self,reader,self,&another,0,0,3) && another==reader);
+    CHECK(GetHandleInformation(another,&flags) && flags==0);
     CHECK(ReadFile(another,b,2,&n,0) && n==2 && b[0]=='e' && b[1]=='f');
     CHECK(!DuplicateHandle(self,another,self,(handle*)1,0,0,3) && GetLastError()==998);
     CHECK(!CloseHandle(another) && GetLastError()==6);

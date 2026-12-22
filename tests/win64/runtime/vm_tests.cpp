@@ -246,7 +246,7 @@ void external_mappings() {
     h.vm.unregister_image(image);
     h.memory.unmap(image, 0x5000);
     h.memory.map(image + 0x8000, 4096, Read);
-    h.query(image + 0x5010, 0, 0x3000, 0x10000, 0, 0);
+    h.query(image + 0x5010, 0, 0x3000, 0x10000, 1, 0);
     h.memory.map(image + 0x9000, 4096, Read);
     check(!h("VirtualProtect", {image + 0x8fff, 2, rw, output}), "spanning adjacent allocations");
 }

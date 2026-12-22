@@ -36,7 +36,7 @@ target_link_libraries(win64_vm PUBLIC win64_engine)
 target_compile_options(win64_vm PRIVATE -Wall -Wextra -Wpedantic)
 add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.cpp
     src/win64/runtime/directory_changes.cpp src/win64/host/darwin/directory_changes.cpp
-    src/win64/host/darwin/sections.cpp src/win64/host/darwin/byte_locks.cpp
+    src/win64/host/darwin/sections.cpp src/win64/runtime/image_layout.cpp src/win64/host/darwin/byte_locks.cpp
     src/win64/runtime/file_api.cpp src/win64/runtime/object_names.cpp src/win64/runtime/completion.cpp src/win64/runtime/nt_file.cpp
     src/win64/runtime/nt_open.cpp src/win64/runtime/file_copy.cpp src/win64/runtime/registry.cpp
     src/win64/runtime/registry_defaults.cpp
@@ -113,7 +113,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/managed.cpp
     src/win64/runtime/system_exports.cpp src/win64/runtime/desktop_services.cpp
     src/win64/runtime/version.cpp src/win64/runtime/resources.cpp
-    src/win64/runtime/text.cpp src/win64/runtime/automation.cpp src/win64/runtime/com_array.cpp
+    src/win64/runtime/text.cpp src/win64/runtime/code_pages.cpp src/win64/runtime/automation.cpp src/win64/runtime/com_array.cpp
     src/win64/runtime/com_dispatch.cpp src/win64/runtime/com_variant.cpp
     src/win64/runtime/com_typelib.cpp
     src/win64/runtime/typelib_format.cpp src/win64/runtime/com_typeinfo.cpp src/win64/runtime/com_error.cpp
@@ -134,7 +134,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/com_marshal.cpp src/win64/runtime/com_operations.cpp
     src/win64/runtime/com_native.cpp src/win64/runtime/com_stream.cpp src/win64/runtime/com_storage.cpp src/win64/runtime/com_propvariant.cpp src/win64/runtime/com_persist.cpp
     src/win64/runtime/process.cpp src/win64/runtime/jobs.cpp src/win64/runtime/nt_thread.cpp src/win64/runtime/toolhelp.cpp src/win64/runtime/psapi.cpp
-    src/win64/host/darwin/process.cpp src/win64/host/darwin/pipe_directory.cpp src/win64/runtime/named_pipes.cpp src/win64/runtime/mailslots.cpp
+    src/win64/host/darwin/process.cpp src/win64/host/darwin/shared.cpp src/win64/runtime/handles.cpp src/win64/runtime/system_tools.cpp src/win64/runtime/registry_tools.cpp src/win64/host/darwin/pipe_directory.cpp src/win64/runtime/named_pipes.cpp src/win64/runtime/mailslots.cpp
     src/win64/runtime/nt_io.cpp
     src/win64/runtime/console.cpp
     src/win64/runtime/library_paths.cpp src/win64/runtime/assembly.cpp

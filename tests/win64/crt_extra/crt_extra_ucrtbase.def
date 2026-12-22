@@ -93,3 +93,7 @@ EXPORTS
     _ungetch
     _getch
     _popen
+    _fileno
+    _get_osfhandle
+    _pclose
+    __acrt_iob_func

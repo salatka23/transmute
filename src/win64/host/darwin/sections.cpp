@@ -1,5 +1,6 @@
 #include "win64/runtime/sections.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/handle_transfer.hpp"
 #include "win64/host/darwin/state_file.hpp"
 
 #include <fcntl.h>
@@ -174,8 +175,9 @@ struct AccessGate final : MemoryFence {
 struct FileSection::Impl {
     AccessGate gate;
     Va size{};
-    unsigned protection{};
+    unsigned protection{}, attributes{};
     std::shared_ptr<File> file;
+    ImageLayout::Ptr layout;
     Fd directory, storage;
     std::string leaf;
     Header* header{};
@@ -239,6 +241,9 @@ FileSection::~FileSection() = default;
 Va FileSection::size() const { return impl_->size; }
 unsigned FileSection::protection() const { return impl_->protection; }
 bool FileSection::of_file() const { return bool(impl_->file); }
+const ImageLayout::Ptr& FileSection::layout() const { return impl_->layout; }
+unsigned FileSection::attributes() const { return impl_->attributes; }
+void FileSection::attributes(unsigned value) { impl_->attributes = value; }
 std::shared_ptr<File> FileSection::file() const { return impl_->file; }
 
 FileSection::Ptr FileSection::disk(Files& files, std::shared_ptr<File> file, Va size, unsigned protection) {
@@ -258,6 +263,16 @@ FileSection::Ptr FileSection::disk(Files& files, std::shared_ptr<File> file, Va 
     p.file = files.section_file(*file,protection == 4);
     p.size = size;
     p.protection = protection;
+    return section;
+}
+
+FileSection::Ptr FileSection::image(Files& files, std::shared_ptr<File> file, Va size, unsigned protection) {
+    auto layout = ImageLayout::read(*file);
+    if (size > layout->size()) throw FileError(8,"section larger than its image");
+    auto section = disk(files,std::move(file),0,protection == 4 || protection == 0x40 ? 2 : protection);
+    auto& p = *section->impl_;
+    p.size = size ? size : layout->size();
+    p.layout = std::move(layout);
     return section;
 }
 
@@ -326,6 +341,61 @@ FileSection::Ptr FileSection::pagefile(Files& files, std::u16string_view name, V
         p.header = static_cast<Header*>(map_pages(fd,0,data_offset,true));
     }
     if (!name.empty()) p.leaf = leaf;
+    return section;
+}
+
+void FileSection::pass(Files& files, Transfer& out) const {
+    const auto& p = *impl_;
+    out.kind = Transfer::Kind::section;
+    out.put(p.size);
+    out.put(p.protection);
+    out.put(p.attributes);
+    out.put(static_cast<std::uint8_t>(p.file ? 1 : 0));
+    if (p.leaf.empty()) {
+        const int copy = fcntl(p.storage.value,F_DUPFD_CLOEXEC,8);
+        if (copy < 0) fail("duplicate section");
+        out.fds.add(copy);
+        out.put(std::u16string_view{});
+        if (!p.file) return;
+        Files::Passport passport;
+        out.fds.add(files.pass(*p.file,passport));
+        out.put(passport.name);
+        out.put(passport.required);
+        out.put(passport.allowed);
+        out.put(passport.modes);
+        return;
+    }
+    // The name goes with the last lease, so the receiver needs its own.
+    DirectoryLock guard(p.directory.value);
+    const int opened = openat(p.directory.value,p.leaf.c_str(),safe_open);
+    if (opened < 0) fail("share named section");
+    out.fds.add(opened);
+    lock_section(opened,LOCK_SH);
+    out.put(utf16(p.leaf));
+}
+
+FileSection::Ptr FileSection::receive(Files& files, Transfer& from) {
+    Transfer::Reader in(from);
+    auto section = Ptr(new FileSection);
+    auto& p = *section->impl_;
+    p.size = in.next<Va>();
+    p.protection = in.next<unsigned>();
+    p.attributes = in.next<unsigned>();
+    const bool disk = in.next<std::uint8_t>();
+    p.leaf = utf8(in.text());
+    p.directory.value = files.state_directory();
+    p.gate.open(p.directory.value);
+    p.storage.value = from.fds.take(0);
+    if (p.storage.value < 0) throw FileError(6,"missing section storage");
+    if (disk) {
+        Files::Passport passport;
+        passport.name = in.text();
+        passport.required = in.next<unsigned>();
+        passport.allowed = in.next<unsigned>();
+        passport.modes = in.next<unsigned>();
+        p.file = files.receive(from.fds.take(1),passport);
+        if (p.attributes & 0x01000000) p.layout = ImageLayout::read(*p.file); // SEC_IMAGE
+    } else p.header = static_cast<Header*>(map_pages(p.storage.value,0,data_offset,true));
     return section;
 }
 

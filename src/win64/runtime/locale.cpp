@@ -1,6 +1,7 @@
 #include "win64/runtime/locale.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/runtime/code_pages.hpp"
 #include "win64/runtime/collation.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/locales.hpp"
@@ -541,9 +542,10 @@ Va enumerate_system(Call& c, bool locales, bool extended, bool wide) {
     }
     Enumeration items(c, wide);
     if (!locales) {
-        // Concrete encodings handled by Text, excluding the ACP/OEM aliases.
-        constexpr View pages[]{u"437", u"1252", u"20127", u"65001"};
-        for (auto page : pages) if (!items.emit(page)) break;
+        for (const auto page : TextPage::all()) {
+            const auto digits = std::to_string(page);
+            if (!items.emit(std::u16string(digits.begin(),digits.end()))) break;
+        }
     } else if (!extended) {
         bool more = true;
         auto emit = [&](Dword id) {

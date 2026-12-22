@@ -1,0 +1,4 @@
+started 3, then error 1450
+after one ends: 1
+and again: 0
+stopped 4

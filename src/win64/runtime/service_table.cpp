@@ -23,10 +23,10 @@ const CoreOps::Entry* CoreOps::find(std::string_view library, std::string_view n
     static const auto table = [] {
         std::unordered_map<Key,const Entry*,KeyHash> result;
         std::string twice;
-        for (const auto list : {pmr(),kernel(),dns(),accounts(),desktop(),winrt(),pool(),icu(),
+        for (const auto list : {pmr(),system_tools(),kernel(),dns(),accounts(),desktop(),winrt(),pool(),icu(),
                                 nt_objects(),nt_rtl(),nt_registry(),nt_files(),security(),logons(),icons(),
                                 crt(),crt_multibyte(),crt_apps(),complex_math(),
-                                cng(),capi(),crypt_text(),cert_keys(),platform_apps(),dbghelp(),address_space(),child_control(),libraries(),resource_update(),base_apps(),
+                                cng(),capi(),crypt_text(),cert_keys(),platform_apps(),dbghelp(),address_space(),child_control(),handles(),libraries(),resource_update(),base_apps(),
                                 survey(),pictures(),monikers(),ole(),ole_objects(),http_requests()})
             for (const auto& entry : list)
                 if (!result.emplace(Key{entry.library,entry.name},&entry).second)
@@ -60,6 +60,7 @@ bool CoreOps::dispatch(Runtime& r, std::string_view library, std::string_view na
     Context x{r,c,t,library,entry->name,c.memory};
     const auto result = entry->handler(x);
     if (x.completed) return true;
+    if (x.declined) return false;
     if (r.options_.trace)
         std::fprintf(stderr,"[%llx]   -> %.*s = %llx (error %u)\n",
             static_cast<unsigned long long>(t.cpu.gs_base >> 20),int(name.size()),name.data(),

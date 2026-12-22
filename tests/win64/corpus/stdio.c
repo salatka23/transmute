@@ -30,8 +30,8 @@ int main(void) {
     if (!duplicate(p,p,p,&real,0,FALSE,2) || !status(real,&result) || result != 259 ||
         WaitForSingleObject(real,0) != 258 || !CloseHandle(real)) return 22;
     if (!pipe(&read,&write,NULL,0) || !duplicate(p,read,p,&reader,0,FALSE,3) ||
-        !duplicate(p,write,p,&writer,0,TRUE,2) || reader == read || writer == write) return 23;
-    if (CloseHandle(read) || GetLastError() != 6 || !CloseHandle(write) ||
+        !duplicate(p,write,p,&writer,0,TRUE,2) || reader != read || writer == write) return 23; // a closed source passes its value on
+    if (!CloseHandle(write) ||
         !info(writer,&result) || result != 1 || type(reader) != 3 || type(writer) != 3) return 24;
     uintptr_t io[2];
     DWORD mode[2];
@@ -63,7 +63,7 @@ int main(void) {
     HANDLE out = standard((DWORD)-11), alias, copy, denied;
     if (!duplicate(p,out,p,&alias,0,FALSE,2) || !duplicate(p,alias,p,&copy,0,TRUE,3) ||
         type(out) != type(copy) || !info(copy,&result) || result != 1) return 27;
-    if (WriteFile(alias,"bad",3,&result,NULL) || GetLastError() != 6) return 28;
+    if (copy != alias) return 28;
     if (!duplicate(p,out,p,&denied,0,FALSE,0) || WriteFile(denied,"bad",3,&result,NULL) ||
         GetLastError() != 5 || set_pipe(denied,&flags,NULL,NULL) || GetLastError() != 5 ||
         !CloseHandle(denied)) return 29;

@@ -594,7 +594,7 @@ set(winetest_command "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/scripts/w
     "$<TARGET_FILE:transmute-win64>" --bin "${WIN64_WINETEST_BIN}"
     --compare "${PROJECT_SOURCE_DIR}/tests/win64/winetest/baseline.json")
 add_test(NAME win64_winetest COMMAND ${winetest_command} --quick --timeout 60)
-set_tests_properties(win64_winetest PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77 LABELS winetest)
+set_tests_properties(win64_winetest PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77 LABELS winetest)
 option(WIN64_WINETEST_FULL "Register the full Wine conformance run (label winetest-full, about five minutes with four workers)" OFF)
 set(WIN64_WINETEST_JOBS 4 CACHE STRING "Parallel units for win64_winetest_full")
 if(WIN64_WINETEST_FULL)

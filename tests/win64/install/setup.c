@@ -104,7 +104,8 @@ u32 entry(void) {
         static struct startup si;
         struct process pi;
         si.cb=sizeof(si);
-        if (!CreateProcessW(program,0,0,0,0,0x08000000,0,0,&si,&pi)) return 12;
+        // A window program receives this program's output handles only by inheritance.
+        if (!CreateProcessW(program,0,0,0,1,0x08000000,0,0,&si,&pi)) return 12;
         u32 code=0;
         int ok=WaitForSingleObject(pi.process,15000)==0 && GetExitCodeProcess(pi.process,&code) && !code;
         CloseHandle(pi.thread);

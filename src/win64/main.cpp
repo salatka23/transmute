@@ -429,6 +429,7 @@ int run(int argc, char** argv) {
                          .jit_instructions = counters.jit_instructions, .interpreted = counters.interpreted,
                          .fallback = counters.fallback, .exceptions = runtime.statistics().exceptions};
         tree.append(runtime.statistics().children);
+        runtime.leave(code);
         report_child_exit(code,tree);
         return static_cast<int>(code & 255);
     } catch (const std::exception& error) {
@@ -444,6 +445,7 @@ int run(int argc, char** argv) {
             ChildReport tree{.count = 1, .nonzero = 1, .first_nonzero = *code,
                              .jit_instructions = counters.jit_instructions, .interpreted = counters.interpreted,
                              .fallback = counters.fallback, .exceptions = runtime.statistics().exceptions};
+            runtime.leave(*code);
             report_child_exit(*code,tree);
         }
         std::cerr << "at guest RIP 0x" << std::hex << runtime.main_thread().cpu.rip << std::dec << " ";

@@ -245,11 +245,11 @@ std::optional<Va> Runtime::toolhelp_api(Name name,Call& c) {
             if (flags&threads)
                 for (auto item : active)
                     data.threads.push_back({item.id,self,std::clamp(8+item.priority,1,15)});
-            for (const auto& child : process_.active_children()) {
-                // Child runners report process and primary-thread state.
+            for (const auto& child : process_.other_processes()) {
+                // Other runners report process and primary-thread state.
                 // No Darwin task enumeration or host PIDs are involved.
                 if (flags&processes)
-                    data.processes.push_back({child.id,self,1,std::u16string(leaf(child.path))});
+                    data.processes.push_back({child.id,child.parent,1,std::u16string(leaf(child.path))});
                 if ((flags&threads) && child.primary_active) data.threads.push_back({child.id+1,child.id,8});
             }
         }

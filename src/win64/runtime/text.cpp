@@ -1,13 +1,14 @@
 #include "win64/runtime/text.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/runtime/code_pages.hpp"
 #include "win64/runtime/collation.hpp"
 #include "win64/runtime/files.hpp"
 
-#include <CoreFoundation/CoreFoundation.h>
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <functional>
 #include <string>
 
 // The macOS SDK ships only some headers of its ICU library.
@@ -22,15 +23,11 @@ namespace {
 
 constexpr unsigned max_length = 1u << 24;
 
-CFStringEncoding encoding(unsigned cp) {
-    switch (cp) {
-    case 0: case 1: case 3: case 65001: return kCFStringEncodingUTF8;
-    case 1252: return kCFStringEncodingWindowsLatin1;
-    case 437: return kCFStringEncodingDOSLatinUS;
-    case 20127: return kCFStringEncodingASCII;
-    default: return kCFStringEncodingInvalidId;
-    }
-}
+constexpr unsigned utf7_page = 65000, utf8_page = 65001, symbol_page = 42;
+
+// The ANSI, OEM and thread code pages of this system are UTF-8.
+unsigned real_page(unsigned cp) { return cp == 0 || cp == 1 || cp == 3 ? utf8_page : cp; }
+bool known_page(unsigned cp) { return real_page(cp) == utf8_page || cp == utf7_page || TextPage::find(cp); }
 
 template<class T>
 std::basic_string<T> input(Call& c, Va src, int n) {
@@ -47,9 +44,28 @@ std::basic_string<T> input(Call& c, Va src, int n) {
 }
 
 template<class T>
-Va output(Call& c, Va dst, int n, const std::basic_string<T>& text) {
+Va output(Call& c, Va dst, int n, const std::basic_string<T>& text,
+          const std::function<unsigned(std::string_view)>& lengths = nullptr) {
     if (n) {
-        if (text.size() > static_cast<unsigned>(n)) { c.error(122); return 0; }
+        if (text.size() > static_cast<unsigned>(n)) {
+            // What fits is still there for the caller, without half a
+            // character. ATL's string classes convert a terminated string
+            // into a buffer without room for the terminator and ignore the
+            // error.
+            auto whole = static_cast<unsigned>(n);
+            if (lengths) {
+                unsigned used = 0;
+                while (used < text.size()) {
+                    const auto step = lengths(std::string_view(reinterpret_cast<const char*>(text.data()),text.size()).substr(used));
+                    if (used+step > whole) break;
+                    used += step;
+                }
+                whole = used;
+            }
+            c.memory.write(dst,text.data(),whole*sizeof(T));
+            c.error(122);
+            return 0;
+        }
         c.memory.write(dst,text.data(),text.size()*sizeof(T));
     }
     return text.size();
@@ -87,57 +103,35 @@ std::string encode_lossy(std::u16string text) {
     return utf8(text);
 }
 
-std::optional<std::u16string> legacy_decode(std::string_view text, CFStringEncoding enc) {
-    auto string = CFStringCreateWithBytes(nullptr,reinterpret_cast<const UInt8*>(text.data()),
-                                         text.size(),enc,false);
-    if (!string) return std::nullopt;
-    auto length = CFStringGetLength(string);
-    std::u16string out(length,0);
-    CFStringGetCharacters(string,CFRangeMake(0,length),reinterpret_cast<UniChar*>(out.data()));
-    CFRelease(string);
-    return out;
-}
-
-std::optional<std::string> legacy_encode(std::u16string_view text, CFStringEncoding enc,
-                                          UInt8 replacement, bool& replaced) {
-    auto string = CFStringCreateWithCharacters(nullptr,reinterpret_cast<const UniChar*>(text.data()),text.size());
-    if (!string) return std::nullopt;
-    std::string out(text.size(),0);
-    auto range = CFRangeMake(0,static_cast<CFIndex>(text.size()));
-    CFIndex used = 0;
-    auto encode = [&](UInt8 loss) {
-        return CFStringGetBytes(string,range,enc,loss,false,reinterpret_cast<UInt8*>(out.data()),out.size(),&used);
-    };
-    replaced = encode(0) != range.length;
-    bool ok = !replaced || encode(replacement) == range.length;
-    CFRelease(string);
-    if (!ok) return std::nullopt;
-    out.resize(used);
-    return out;
-}
-
 Va code_page_info(Call& c, std::string_view name) {
     const bool extended = name != "GetCPInfo";
     const auto dst = c.arg(extended ? 2 : 1);
     auto cp = static_cast<unsigned>(c.arg(0));
-    if (cp == 0 || cp == 1 || cp == 3) cp = 65001;
+    cp = real_page(cp);
+    const auto* page = TextPage::find(cp);
     if (!dst || (extended && static_cast<unsigned>(c.arg(1))) ||
-        encoding(cp) == kCFStringEncodingInvalidId) {
+        !known_page(cp)) {
         c.error(87);
         return 0;
     }
     // CPINFO is 20 bytes with two padding bytes after LeadByte. CPINFOEX
     // uses those at offset 18 for UnicodeDefaultChar and appends the name.
     std::array<std::uint8_t,544> info{};
-    info[0] = cp == 65001 ? 4 : 1;
+    info[0] = page ? page->longest : cp == utf7_page ? 5 : 4;
     info[4] = '?';
+    if (page) // ranges of lead bytes
+        for (unsigned i = 0, at = 6; i < 256 && at < 16; ++i) {
+            if (!page->lead(i)) continue;
+            info[at++] = i;
+            while (i < 255 && page->lead(i+1)) ++i;
+            info[at++] = i;
+        }
     std::size_t size = 20;
     if (extended) {
-        const char16_t replacement = cp == 65001 ? u'\ufffd' : u'?';
+        const char16_t replacement = page ? page->unknown : u'\ufffd';
         std::memcpy(info.data()+18,&replacement,2);
         std::memcpy(info.data()+20,&cp,4);
-        std::string_view label = cp == 65001 ? "65001 (UTF-8)" :
-            cp == 1252 ? "Western European (Windows)" : cp == 437 ? "OEM United States" : "US-ASCII";
+        const auto label = std::to_string(cp)+" ("+std::string(page ? page->name : cp == utf7_page ? "UTF-7" : "UTF-8")+")";
         const bool wide = name.ends_with('W');
         size = wide ? 544 : 284;
         for (std::size_t i=0; i<label.size(); ++i) info[24+(wide ? 2 : 1)*i] = label[i];
@@ -241,12 +235,12 @@ Va convert(Call& c, bool wide_input) {
     const auto cp = static_cast<unsigned>(c.arg(0)), flags = static_cast<unsigned>(c.arg(1));
     if (cp == 65000) {
         const auto src = c.arg(2), dst = c.arg(4);
-        const auto n = static_cast<int>(c.arg(3)), capacity = static_cast<int>(c.arg(5));
-        if (!src || !n || n < -1 || n > int(max_length) || capacity < 0 || (capacity && !dst) || src == dst)
+        const auto n = std::max(static_cast<int>(c.arg(3)),-1), capacity = static_cast<int>(c.arg(5));
+        if (!src || !n || n > int(max_length) || capacity < 0 || (capacity && !dst) || src == dst)
             return fail(87);
+        if (wide_input && (c.arg(6) || c.arg(7))) return fail(87);
         if (flags) return fail(1004);
         if (wide_input) {
-            if (c.arg(6) || c.arg(7)) return fail(87);
             // A short buffer receives as much of the result as fits.
             const auto text = utf7_encode(input<char16_t>(c,src,n));
             if (capacity && text.size() > static_cast<unsigned>(capacity)) {
@@ -257,65 +251,88 @@ Va convert(Call& c, bool wide_input) {
         }
         return output(c,dst,capacity,utf7_decode(input<char>(c,src,n)));
     }
-    const auto enc = encoding(cp);
     const auto src = c.arg(2), dst = c.arg(4);
-    const auto n = static_cast<int>(c.arg(3)), capacity = static_cast<int>(c.arg(5));
-    if (enc == kCFStringEncodingInvalidId || !src || !n || n < -1 || n > int(max_length) ||
+    const auto n = std::max(static_cast<int>(c.arg(3)),-1), capacity = static_cast<int>(c.arg(5));
+    const auto* page = TextPage::find(cp);
+    if ((!known_page(cp) && cp != symbol_page) || !src || !n || n > int(max_length) ||
         capacity < 0 || (capacity && !dst) || src == dst) return fail(87);
-    const bool unicode = enc == kCFStringEncodingUTF8;
+    if (cp == symbol_page) {
+        // Bytes of a symbol font are characters of the private use area.
+        if (flags) return fail(1004);
+        if (!wide_input) {
+            std::u16string out;
+            for (const unsigned char byte : input<char>(c,src,n)) out += byte < 32 ? byte : 0xf000+byte;
+            return output(c,dst,capacity,out);
+        }
+        if (c.arg(6) || c.arg(7)) return fail(87);
+        std::string out;
+        for (const auto ch : input<char16_t>(c,src,n)) {
+            if (ch >= 32 && (ch < 0xf020 || ch > 0xf0ff)) return fail(1113);
+            out += char(ch);
+        }
+        return output(c,dst,capacity,out);
+    }
     const unsigned strict = wide_input ? 0x80 : 8;
-    if (cp == 65001 && (flags & ~strict)) return fail(1004);
+    const unsigned allowed = page && page->longest > 2 ? (wide_input ? 0 : 8) : wide_input ? 0x6f0 : 0xf;
+    if (flags & ~(cp == utf8_page ? strict : allowed)) return fail(1004);
     if (!wide_input) {
         const auto text = input<char>(c,src,n);
-        if (unicode) {
+        if (!page) {
             try { return output(c,dst,capacity,utf16(text)); }
             catch (const FileError&) {
                 if (flags & strict) return fail(1113);
                 return output(c,dst,capacity,decode_lossy(text));
             }
         }
-        auto out = legacy_decode(text,enc);
-        return out ? output(c,dst,capacity,*out) : fail(1113);
+        bool exact{};
+        const auto out = page->decode(text,exact);
+        return exact || !(flags & strict) ? output(c,dst,capacity,out) : fail(1113);
     }
-    if (cp == 65001 && (c.arg(6) || c.arg(7))) return fail(87);
     const auto text = input<char16_t>(c,src,n);
-    if (c.arg(7)) c.memory.write<unsigned>(c.arg(7),0);
-    if (unicode) {
-        try { return output(c,dst,capacity,utf8(text)); }
+    if (!page) {
+        const auto length = [](std::string_view rest) {
+            const auto first = static_cast<unsigned char>(rest[0]);
+            return first < 0xc0 ? 1u : first < 0xe0 ? 2u : first < 0xf0 ? 3u : 4u;
+        };
+        if (c.arg(7)) c.memory.write<unsigned>(c.arg(7),0);
+        try { return output(c,dst,capacity,utf8(text),length); }
         catch (const FileError&) {
             if (flags & strict) return fail(1113);
-            return output(c,dst,capacity,encode_lossy(text));
+            return output(c,dst,capacity,encode_lossy(text),length);
         }
     }
-    const auto replacement = c.arg(6) ? c.memory.read<unsigned char>(c.arg(6)) : static_cast<unsigned char>('?');
-    bool replaced{};
-    auto out = legacy_encode(text,enc,replacement,replaced);
-    if (!out) return fail(1113);
-    if (c.arg(7)) c.memory.write<unsigned>(c.arg(7),replaced);
-    return output(c,dst,capacity,*out);
+    std::string replacement = "?";
+    if (c.arg(6)) {
+        replacement = c.memory.read<char>(c.arg(6));
+        if (page->lead(replacement[0])) replacement += c.memory.read<char>(c.arg(6)+1);
+    }
+    bool exact{};
+    const auto out = page->encode(text,replacement,!(flags & 0x400),exact);
+    if (!exact && (flags & strict)) return fail(1113);
+    const auto result = output(c,dst,capacity,out,[&](std::string_view rest) { return page->lead(rest[0]) && rest.size() > 1 ? 2u : 1u; });
+    // Only characters that were written count.
+    if (c.arg(7)) c.memory.write<unsigned>(c.arg(7),result && !exact);
+    return result;
 }
 
 } // namespace
 
-bool Text::valid_code_page(unsigned cp) {
-    return cp > 3 && encoding(cp) != kCFStringEncodingInvalidId;
-}
+bool Text::valid_code_page(unsigned cp) { return cp > 3 && (cp == utf8_page || TextPage::find(cp)); }
 
 std::u16string Text::decode_bytes(unsigned cp, std::string_view text) {
-    if (!valid_code_page(cp)) throw FileError(87,"unsupported code page");
     if (text.empty()) return {};
-    if (cp == 65001) return decode_lossy(text);
-    if (auto result = legacy_decode(text,encoding(cp))) return std::move(*result);
-    throw FileError(1113,"invalid code page input");
+    if (cp == utf8_page) return decode_lossy(text);
+    bool exact{};
+    if (const auto* page = TextPage::find(cp)) return page->decode(text,exact);
+    throw FileError(87,"unsupported code page");
 }
 
 std::string Text::encode_bytes(unsigned cp, std::u16string_view text) {
-    if (!valid_code_page(cp)) throw FileError(87,"unsupported code page");
     if (text.empty()) return {};
-    if (cp == 65001) return encode_lossy(std::u16string(text));
-    bool replaced{};
-    if (auto result = legacy_encode(text,encoding(cp),'?',replaced)) return std::move(*result);
-    throw FileError(1113,"unencodable code point");
+    if (cp == utf8_page) return encode_lossy(std::u16string(text));
+    bool exact{};
+    if (const auto* page = TextPage::find(cp)) return page->encode(text,"?",true,exact);
+    throw FileError(87,"unsupported code page");
 }
 
 std::uint16_t Text::character_flags(char16_t ch) {
@@ -436,15 +453,29 @@ std::optional<Va> Text::dispatch(std::string_view name, Call& c) {
         }
         return counted ? n : p;
     }
-    if (name == "IsValidCodePage") return encoding(c.arg(0)) != kCFStringEncodingInvalidId;
-    if (name == "IsDBCSLeadByte" || name == "IsDBCSLeadByteEx") return 0;
+    if (name == "IsValidCodePage") {
+        const auto cp = static_cast<unsigned>(c.arg(0));
+        return cp > 3 && known_page(cp);
+    }
+    if (name == "IsDBCSLeadByte") return 0;
+    if (name == "IsDBCSLeadByteEx") {
+        const auto* page = TextPage::find(static_cast<unsigned>(c.arg(0)));
+        return page && page->lead(static_cast<std::uint8_t>(c.arg(1)));
+    }
     if (name == "CharPrevExA" || name == "CharPrevA") {
         auto offset = name == "CharPrevExA" ? 1u : 0u;
         const auto start = c.arg(offset), p = c.arg(offset+1);
         if (p <= start) return start;
         auto at = p-1;
-        if (!offset || encoding(c.arg(0)) == kCFStringEncodingUTF8)
+        if (!offset || real_page(static_cast<unsigned>(c.arg(0))) == utf8_page)
             while (at > start && p-at < 4 && (c.memory.read<std::uint8_t>(at)&0xc0) == 0x80) --at;
+        else if (const auto* page = TextPage::find(static_cast<unsigned>(c.arg(0))); page && page->longest == 2) {
+            // The byte before is a second byte after an odd number of
+            // possible lead bytes.
+            unsigned leads = 0;
+            while (at-leads > start && page->lead(c.memory.read<std::uint8_t>(at-1-leads))) ++leads;
+            if (leads & 1) --at;
+        }
         return at;
     }
     if (name == "CharNextA") {

@@ -1,0 +1,14 @@
+signature MZ, elsewhere 1, same code 1, own data 5
+headers: protection 02, at first 80, type 1000000
+code: protection 20, at first 80, type 1000000
+code without SEC_IMAGE's right to run: protection 02, at first 80, type 1000000
+writable 1
+private 9 5 5
+unmapped 1 1
+then: protection 01, at first 00, type 0
+image and commit: 0, error 87
+no cache alone: 0, error 87
+image without a file: 0, error 193
+reserve: 1, error 0
+commit: 1, error 0
+text file: 0, error 193
