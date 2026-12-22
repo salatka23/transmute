@@ -728,7 +728,7 @@ constexpr Method factory_methods[] = {MEDIA_METHOD(Factory, CreateInstanceFromUR
 constexpr Interface factory_type{"IMFReadWriteClassFactory", iid_factory, nullptr, factory_methods};
 std::vector<const Interface*> Factory::interfaces() const { return {&factory_type}; }
 
-constexpr Class classes[] = {{class_factory, [](Context& x) -> std::shared_ptr<Object> { return x.core.make<Factory>(); }}};
+constexpr Class classes[] = {{class_factory, [](Context& x) -> std::shared_ptr<Object> { return x.core.make<Factory>(); }, false}};
 constexpr Name rw = "mfreadwrite.dll";
 constexpr Export exports[] = {
     {rw, "MFCreateSourceReaderFromByteStream", from_stream}, {rw, "MFCreateSourceReaderFromMediaSource", from_source},

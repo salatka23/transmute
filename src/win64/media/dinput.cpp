@@ -984,8 +984,8 @@ std::span<const Export> dinput_exports() {
 std::span<const Class> dinput_classes() {
     constexpr auto id = [](Dword first) { return guid(first, 0xb259, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0, 0}); };
     static constexpr Class table[] = {
-        {id(0x25e609e0), [](Context& x) -> std::shared_ptr<Object> { return x.core.make<DirectInput>(false); }},
-        {id(0x25e609e4), [](Context& x) -> std::shared_ptr<Object> { return x.core.make<DirectInput>(true); }},
+        {id(0x25e609e0), [](Context& x) -> std::shared_ptr<Object> { return x.core.make<DirectInput>(false); }, false},
+        {id(0x25e609e4), [](Context& x) -> std::shared_ptr<Object> { return x.core.make<DirectInput>(true); }, false},
     };
     return table;
 }

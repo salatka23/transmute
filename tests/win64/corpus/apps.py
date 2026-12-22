@@ -74,6 +74,8 @@ def add_survey_cases():
         "python313": ("survey/python313", "python.exe", ["-c", py], 60, False),
         "notepad4": ("survey/notepad4", "Notepad4.exe", [], 40, True),
         "mpchc": ("survey/mpchc", "mpc-hc64.exe", [], 60, True),
+        # Plays a file through its DirectShow filters and leaves at the end.
+        "mpchc-play": ("survey/mpchc", "mpc-hc64.exe", ["C:\\Temp\\in.avi", "/play", "/close"], 90, True),
         "virtualdub": ("survey/virtualdub", "Veedub64.exe", [], 60, True),
         # Compresses sound and video, then opens the result and decodes it.
         "virtualdub-job": ("survey/virtualdub", "Veedub64.exe", ["/s", "C:\\Temp\\job.vdscript", "/x"], 60, False),
@@ -169,6 +171,7 @@ VirtualDub.Close();
 """
 INPUTS = {
     "virtualdub-job": {"Temp/in.avi": avi, "Temp/job.vdscript": VDSCRIPT},
+    "mpchc-play": {"Temp/in.avi": avi},
     "vlc-ddraw": {"Temp/bars.y4m": VIDEO},
     "pandoc-md": {"Temp/in.md": MARKDOWN},
     "cmake-e": {"Temp/in.md": MARKDOWN},
@@ -196,6 +199,7 @@ EVENTS = {
     # user leaves through the icon's menu.
     "everything": "main close\ntray menu\nclass=#32768 command 40006\n",
     "ditto": "tray menu\nclass=#32768 command 32772\n",
+    "mpchc-play": "", # it leaves by itself
 }
 
 # The first run of a program in a prefix may ask a question that later runs do
@@ -207,6 +211,7 @@ FIRST_RUN_EVENTS = {
     # "Do you want to check periodically for MPC-HC updates?" has only Yes and
     # No buttons, so closing it does nothing (as on Windows). Answer No (7).
     "mpchc": "class=#32770 command 7\nmain close\n",
+    "mpchc-play": "class=#32770 command 7\n",
 }
 
 
@@ -239,7 +244,7 @@ def run(runner, prefix, name, trace):
             script = FIRST_RUN_EVENTS.get(name, script)
         events.write_text(script)
         cmd = [runner, "--engine", "jit", "--stats", "--prefix", prefix, "--cwd", guest_dir]
-        if gui:
+        if gui and script:
             cmd += ["--events", str(events)]
         if trace:
             cmd.append("--trace")
@@ -270,7 +275,7 @@ def run(runner, prefix, name, trace):
                 stats = json.loads(line)
             except ValueError:
                 pass
-    gui_stats = {k: stats.get(k) for k in ("windows", "paints", "presents", "exit_code") if k in stats}
+    gui_stats = {k: stats.get(k) for k in ("windows", "paints", "presents", "audio_frames", "exit_code") if k in stats}
     return {"name": name, "code": code, "seconds": round(elapsed, 1), "first": first.strip()[:240],
             **gui_stats, **({"files": {p.name: p.stat().st_size if p.exists() else None for p in outputs}} if outputs else {}),
             "misses": misses[:8], "stdout": out.decode("utf-8", "replace")[-200:]}

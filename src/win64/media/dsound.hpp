@@ -11,6 +11,10 @@ constexpr Dword ds_allocated = 0x8878000a, ds_no_control = 0x8878001e, ds_invali
                 ds_bad_format = 0x88780064, ds_no_driver = 0x88780078, ds_initialized = 0x88780082, ds_uninitialized = 0x887800aa,
                 ds_not_found = 0x88781161;
 
+// The one device there is, and the endpoint waveOutMessage names too.
+constexpr Guid playback_device = guid(0x6d6d7063, 0, 0x4000, {0x80, 0, 0, 0, 0, 0, 0, 1});
+constexpr std::u16string_view device_name = u"Transmute Offline PCM", device_module = u"{0.0.0.00000000}.{6d6d7063-0000-4000-8000-000000000001}";
+
 enum : Dword {
     caps_primary = 1, caps_static = 2, caps_hardware = 4, caps_software = 8, caps_3d = 0x10, caps_frequency = 0x20, caps_pan = 0x40,
     caps_volume = 0x80, caps_notify = 0x100, caps_effects = 0x200, caps_mute_far = 0x20000, caps_defer = 0x40000,

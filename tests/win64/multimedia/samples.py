@@ -1,9 +1,11 @@
-"""The tone and the film that the Media Foundation fixtures get, and checks of what is left of them."""
+"""The tone and the film that the media fixtures get, and checks of what is left of them."""
 
 from array import array
 import math
+import struct
 
 WIDTH, HEIGHT, FRAMES = 160, 96, 20
+SIZE = WIDTH * HEIGHT * 4
 
 
 def tone():
@@ -61,3 +63,41 @@ def check_film(given, got):
         a, b = given[n * size:(n + 1) * size], got[n * size:(n + 1) * size]
         error = sum((a[i + c] - b[i + c]) ** 2 for i in range(0, size, 4) for c in range(3)) / (size * 3 / 4)
         assert error < 60, f"picture {n}: mean square error {error}"
+
+
+def chunk(kind, data):
+    return kind + struct.pack("<I", len(data)) + data + b"\0" * (len(data) & 1)
+
+
+def listed(kind, *parts):
+    return chunk(b"LIST", kind + b"".join(parts))
+
+
+def avi(pictures, sound):
+    """An AVI file with uncompressed pictures, 25 a second, and PCM sound."""
+    def header(kind, scale, rate, length, size):
+        return chunk(b"strh", struct.pack("<4s4sIHHIIIIIIII4H", kind, b"\0" * 4, 0, 0, 0, 0, scale, rate, 0, length, size, 0xffffffff,
+                                          4 if kind == b"auds" else 0, 0, 0, WIDTH, HEIGHT))
+
+    count = len(pictures) // SIZE
+    main = struct.pack("<14I", 40000, 25 * SIZE + 176400, 0, 0x10, count, 0, 2, SIZE, WIDTH, HEIGHT, 0, 0, 0, 0)
+    shape = struct.pack("<IiiHHIIiiII", 40, WIDTH, HEIGHT, 1, 32, 0, SIZE, 0, 0, 0, 0)
+    head = listed(b"hdrl", chunk(b"avih", main),
+                  listed(b"strl", header(b"vids", 1, 25, count, SIZE), chunk(b"strf", shape)),
+                  listed(b"strl", header(b"auds", 4, 176400, len(sound) // 4, 17640), chunk(b"strf", struct.pack("<HHIIHHH", 1, 2, 44100, 176400, 4, 16, 0))))
+    # Forty milliseconds of each at a time.
+    body, index, at = b"", b"", 4
+    for n in range(max(count, (len(sound) + 7055) // 7056)):
+        for kind, data, flags in ((b"00db", pictures[n * SIZE:(n + 1) * SIZE], 0x10), (b"01wb", sound[n * 7056:(n + 1) * 7056], 0x10)):
+            if data:
+                index += struct.pack("<4sIII", kind, flags, at, len(data))
+                body += chunk(kind, data)
+                at += 8 + len(data) + (len(data) & 1)
+    data = head + listed(b"movi", body) + chunk(b"idx1", index)
+    return b"RIFF" + struct.pack("<I", len(data) + 4) + b"AVI " + data
+
+
+def checksum(data, value=14695981039346656037):
+    for byte in data:
+        value = (value ^ byte) * 1099511628211 & 0xffffffffffffffff
+    return value

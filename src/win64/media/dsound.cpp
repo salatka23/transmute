@@ -13,9 +13,6 @@ using namespace dsound;
 
 constexpr Guid device_id(unsigned n) { return guid(0xdef00000 + n, 0x9c6d, 0x47ed, {0xaa, 0xf1, 0x4d, 0xda, 0x8f, 0x2b, 0x5c, 0x03}); }
 constexpr Guid default_playback = device_id(0), default_voice_playback = device_id(2);
-// The endpoint waveOutMessage names too.
-constexpr Guid playback_device = guid(0x6d6d7063, 0, 0x4000, {0x80, 0, 0, 0, 0, 0, 0, 1});
-constexpr std::u16string_view device_name = u"Transmute Offline PCM", device_module = u"{0.0.0.00000000}.{6d6d7063-0000-4000-8000-000000000001}";
 
 constexpr Dword level_normal = 1, level_priority = 2, level_write_primary = 4;
 constexpr Dword primary_bytes = 32768;

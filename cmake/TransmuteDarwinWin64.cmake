@@ -173,8 +173,33 @@ target_sources(win64_runtime PRIVATE
     src/win64/media/mf_sequencer.cpp
     src/win64/media/mf_session.cpp
     src/win64/media/mf_mixing.cpp
+    src/win64/media/mf_display.cpp
     src/win64/media/mfplay.cpp
     src/win64/media/network_list.cpp
+    src/win64/media/ds.cpp
+    src/win64/media/ds_sample.cpp
+    src/win64/media/ds_clock.cpp
+    src/win64/media/ds_seeking.cpp
+    src/win64/media/ds_source.cpp
+    src/win64/media/ds_split.cpp
+    src/win64/media/ds_mpeg.cpp
+    src/win64/media/ds_device.cpp
+    src/win64/media/ds_dispatch.cpp
+    src/win64/media/ds_grabber.cpp
+    src/win64/media/ds_capture.cpp
+    src/win64/media/ds_mux.cpp
+    src/win64/media/ds_compressor.cpp
+    src/win64/media/ds_graph.cpp
+    src/win64/media/ds_transform.cpp
+    src/win64/media/ds_decoders.cpp
+    src/win64/media/ds_dmo.cpp
+    src/win64/media/ds_module.cpp
+    src/win64/media/ds_render.cpp
+    src/win64/media/ds_sound_renderer.cpp
+    src/win64/media/ds_video_renderer.cpp
+    src/win64/media/ds_vmr.cpp
+    src/win64/media/ds_evr.cpp
+    src/win64/media/ds_window.cpp
     src/win64/media/mf_copier.cpp
     src/win64/media/mf_picture.cpp
     src/win64/media/mf_presentation.cpp
@@ -196,6 +221,7 @@ target_sources(win64_runtime PRIVATE
     src/win64/media/host_codec.cpp
     src/win64/media/mp4.cpp
     src/win64/media/propsys.cpp
+    src/win64/media/item_moniker.cpp
     src/win64/media/registry.cpp
     src/win64/media/dmo.cpp
     src/win64/media/dsound.cpp src/win64/media/dsound_effects.cpp src/win64/media/dsound_mixer.cpp

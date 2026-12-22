@@ -22,10 +22,14 @@ Va query_interface(Object& self, Context& x) {
     return self.query(x, x.memory.read<Guid>(id), out);
 }
 Va add_ref(Object& self, Context& x) {
-    return self.outer ? x.invoke(self.outer, 1) : self.add_ref(x.arg(0));
+    auto& root = self.root();
+    if (root.outer) return x.invoke(root.outer, 1);
+    return &root == &self ? self.add_ref(x.arg(0)) : root.add_ref();
 }
 Va release(Object& self, Context& x) {
-    return self.outer ? x.invoke(self.outer, 2) : x.core.release(x, self, x.arg(0));
+    auto& root = self.root();
+    if (root.outer) return x.invoke(root.outer, 2);
+    return &root == &self ? x.core.release(x, self, x.arg(0)) : x.core.release(x, root);
 }
 Va inner_query(Object& self, Context& x) {
     if (!x.arg(2)) return e_pointer;
@@ -126,8 +130,9 @@ Dword Object::query(Context& x, const Guid& id, Va out) {
         for (const auto* t = faces_[i]; t && !match; t = t->base) match = t->id == id;
         if (!match) continue;
         const auto pointer = block_ + 8 * i;
-        if (outer && !counts_inner()) x.invoke(outer, 1);
-        else add_ref(pointer);
+        if (auto& r = root(); r.outer && !counts_inner()) x.invoke(r.outer, 1);
+        else if (&r == this) add_ref(pointer);
+        else r.add_ref();
         x.memory.write(out, pointer);
         return s_ok;
     }
@@ -168,9 +173,14 @@ Dword Core::release(Context& x, Object& object) {
     object.references_ = 0x40000000;
     object.closing(x);
     object.references_ = 0;
+    detach(object);
+    for (const auto& part : std::exchange(object.parts_, {})) detach(*part);
+    return 0;
+}
+
+void Core::detach(Object& object) {
     for (std::size_t i = 0; i < object.faces_.size(); ++i) objects_.erase(object.block_ + 8 * i);
     vm.release(object.block_);
-    return 0;
 }
 
 Dword Core::release(Context& x, Object& object, Va face) {
@@ -250,13 +260,17 @@ Dword Context::query(Va object, const Guid& id, Ptr& out) {
 }
 
 void Context::add_ref(Va object) {
-    if (auto* ours = core.find(object); ours && !ours->outer) ours->add_ref(object);
-    else invoke(object, 1);
+    auto* ours = core.find(object);
+    if (!ours || ours->root().outer) invoke(object, 1);
+    else if (ours->owner) ours->owner->add_ref();
+    else ours->add_ref(object);
 }
 
 void Context::release(Va object) {
-    if (auto* ours = core.find(object); ours && !ours->outer) core.release(*this, *ours, object);
-    else invoke(object, 2);
+    auto* ours = core.find(object);
+    if (!ours || ours->root().outer) invoke(object, 2);
+    else if (ours->owner) core.release(*this, *std::shared_ptr(ours->owner));
+    else core.release(*this, *ours, object);
 }
 
 void Context::settle() {
@@ -361,13 +375,17 @@ std::span<const std::span<const Export>> export_tables() {
                                    mf_transform_exports(), mf_reader_exports(), mf_sink_exports(), mf_writer_exports(), mf_stream_exports(),
                                    mf_presentation_exports(), mf_source_exports(), mf_clock_exports(), mf_topology_exports(), mf_loader_exports(),
                                    mf_grabber_exports(), mf_sequencer_exports(), mf_session_exports(), mf_audio_renderer_exports(),
-                                   mf_video_renderer_exports(), mfplay_exports(), propsys_exports(),
-                                   dmo_exports(), dxva2_exports(), dsound_exports(), xaudio2_exports(), xapo_exports(), x3daudio_exports(), mmdevice_exports()};
+                                   mf_video_renderer_exports(), mfplay_exports(), propsys_exports(), item_moniker_exports(),
+                                   dmo_exports(), dxva2_exports(), dsound_exports(), xaudio2_exports(), xapo_exports(), x3daudio_exports(), mmdevice_exports(), ds::ds_exports(), ds::ds_window_exports()};
     return tables;
 }
 std::span<const std::span<const Class>> class_tables() {
     static const std::array tables{avifile_classes(), dinput_classes(), mf_source_classes(), mf_transform_classes(), mf_reader_classes(), dsound_classes(), dsound_effect_classes(),
-                                   xaudio2_classes(), xapo_classes(), mmdevice_classes(), network_list_classes()};
+                                   xaudio2_classes(), xapo_classes(), mmdevice_classes(), network_list_classes(), item_moniker_classes(),
+                                   ds::ds_sample_classes(), ds::ds_clock_classes(), ds::ds_seeking_classes(), ds::ds_source_classes(), ds::ds_split_classes(), ds::ds_device_classes(), ds::ds_graph_classes(),
+                                   ds::ds_decoder_classes(), ds::ds_dmo_classes(), ds::ds_grabber_classes(), ds::ds_capture_classes(), ds::ds_mux_classes(),
+                                   ds::ds_compressor_classes(), ds::ds_sound_renderer_classes(), ds::ds_video_renderer_classes(), ds::ds_vmr_classes(),
+                                   ds::ds_evr_classes()};
     return tables;
 }
 
@@ -431,7 +449,7 @@ bool Media::system_library(Name library) {
     constexpr Name names[] = {"msvfw32.dll", "msacm32.dll", "avifil32.dll", "dinput.dll", "dinput8.dll",
                               "xinput1_1.dll", "xinput1_2.dll", "xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll",
                               "mfplat.dll", "mf.dll", "evr.dll", "mfreadwrite.dll", "mfplay.dll", "mfsrcsnk.dll", "rtworkq.dll", "msdmo.dll", "dxva2.dll", "dsound.dll",
-                              "mmdevapi.dll", "xaudio2_7.dll", "xaudio2_8.dll", "xaudio2_9.dll", "xapofx1_1.dll", "xapofx1_2.dll", "xapofx1_3.dll",
+                              "mmdevapi.dll", "quartz.dll", "devenum.dll", "qedit.dll", "qcap.dll", "xaudio2_7.dll", "xaudio2_8.dll", "xaudio2_9.dll", "xapofx1_1.dll", "xapofx1_2.dll", "xapofx1_3.dll",
                               "xapofx1_4.dll", "xapofx1_5.dll", "x3daudio1_0.dll", "x3daudio1_1.dll", "x3daudio1_2.dll", "x3daudio1_3.dll", "x3daudio1_4.dll",
                               "x3daudio1_5.dll", "x3daudio1_6.dll", "x3daudio1_7.dll"};
     return std::ranges::find(names, library) != std::end(names);
@@ -454,14 +472,16 @@ void Media::add_classes(Com& com) {
                     if (outer && !c.aggregates) return class_no_aggregation;
                     const auto object = c.create(x);
                     if (!object) return e_out_of_memory;
+                    if (!outer) return x.give(out, object, iid);
+                    if (iid == iid_unknown && c.ignores_outer) return x.give(out, object, iid);
                     object->outer = outer;
-                    if (!object->outer) return x.give(out, object, iid);
                     if (iid == iid_unknown) { // the inner IUnknown takes the first reference
                         x.memory.write(out, object->block());
                         return s_ok;
                     }
+                    x.memory.write(out, Va{});
                     x.core.release(x, *object);
-                    return class_no_aggregation;
+                    return e_no_interface;
                 }));
             });
 }

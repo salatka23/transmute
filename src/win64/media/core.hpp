@@ -140,10 +140,15 @@ public:
 
     Dword query(Context& x, const Guid& id, Va out);         // on the object itself
     Va outer{};                                    // the controlling IUnknown of an aggregate
+    // An object made by Core::part has no count of its own, as the pins of a
+    // filter: its references are references to the owner, which keeps it.
+    std::shared_ptr<Object> owner;
+    Object& root() { return owner ? *owner : *this; }
 
 private:
     friend class Core;
     friend class Context;
+    std::vector<std::shared_ptr<Object>> parts_;
     Dword* count(Va face); // null when there is only the common one
     Va block_{};
     Dword references_{1};
@@ -162,6 +167,7 @@ struct Class {
     // Creates the object; the caller asks it for the wanted interface.
     std::shared_ptr<Object> (*create)(Context&);
     bool aggregates{true};
+    bool ignores_outer{}; // made as part of another object it stays on its own
 };
 
 // DllGetClassObject for some classes: the class, the interface and where to put it.
@@ -227,6 +233,14 @@ public:
         attach(object);
         return object;
     }
+    // One that lives as long as `owner` does. The guest gets it by a query.
+    template<class T, class... A> std::shared_ptr<T> part(Object& owner, A&&... args) {
+        auto object = std::make_shared<T>(std::forward<A>(args)...);
+        object->owner = owner.shared_from_this();
+        attach(object);
+        owner.parts_.push_back(object);
+        return object;
+    }
     // The same for an object whose interfaces depend on what it was given first.
     void adopt(const std::shared_ptr<Object>& object) { attach(object); }
     Object* find(Va pointer, unsigned* face = nullptr) const;
@@ -250,6 +264,7 @@ public:
 
 private:
     void attach(const std::shared_ptr<Object>& object);
+    void detach(Object& object);
     std::unordered_map<Va, std::pair<std::shared_ptr<Object>, unsigned>> objects_; // by interface pointer
     std::unordered_map<std::string, Va> services_;
     std::unordered_map<const Interface*, Va> vtables_;
@@ -375,6 +390,8 @@ std::span<const Export> mf_audio_renderer_exports();
 std::span<const Export> mf_video_renderer_exports();
 std::span<const Export> mfplay_exports();
 std::span<const Export> propsys_exports();
+std::span<const Export> item_moniker_exports();
+std::span<const Class> item_moniker_classes();
 std::span<const Export> dmo_exports();
 std::span<const Export> dxva2_exports();
 std::span<const Export> dsound_exports();
@@ -393,5 +410,26 @@ std::span<const Class> xaudio2_classes();
 std::span<const Class> xapo_classes();
 std::span<const Class> mmdevice_classes();
 std::span<const Class> network_list_classes();
+namespace ds {
+std::span<const Export> ds_exports();
+std::span<const Export> ds_window_exports();
+std::span<const Class> ds_sample_classes();
+std::span<const Class> ds_clock_classes();
+std::span<const Class> ds_seeking_classes();
+std::span<const Class> ds_source_classes();
+std::span<const Class> ds_split_classes();
+std::span<const Class> ds_device_classes();
+std::span<const Class> ds_graph_classes();
+std::span<const Class> ds_decoder_classes();
+std::span<const Class> ds_dmo_classes();
+std::span<const Class> ds_grabber_classes();
+std::span<const Class> ds_capture_classes();
+std::span<const Class> ds_mux_classes();
+std::span<const Class> ds_compressor_classes();
+std::span<const Class> ds_sound_renderer_classes();
+std::span<const Class> ds_video_renderer_classes();
+std::span<const Class> ds_vmr_classes();
+std::span<const Class> ds_evr_classes();
+}
 
 } // namespace transmute::win64::media

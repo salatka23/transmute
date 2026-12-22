@@ -31,6 +31,12 @@ topology and the media session, and through the MFPlay player with a window,
 a pause and a seek. Every picture must reach the program's callback and every
 frame of the sound the output, unchanged.
 
+`directshow.py` runs `directshow.c`, which plays the same film through a
+DirectShow filter graph in the renderer's own window, from the middle after
+a still picture, through a sample grabber, and into a new AVI file with the
+capture graph builder. The script compares pictures, sound and the streams
+of the new file, which it parses itself, with what the film holds.
+
 `dsound.py` runs `dsound.c`, which plays known samples through DirectSound
 with other rates, volumes, positions in space and an effect. The script
 computes every frame that must reach the output and compares checksums.
@@ -74,6 +80,10 @@ a mix format of stereo floats at 44,100 Hz and periods of 10 ms. A period
 in which streams had less than that to play is as long as the longest of
 them, so the count is what the program wrote. The endpoint volume belongs
 to the amplifier: it is kept and reported, but the samples do not change.
+
+DirectShow's sound renderer plays through a DirectSound buffer, so what is
+said there holds for it. Its clock is the position of that buffer, which
+video renderers follow.
 
 Timer periods are balanced per runtime. No audio devices, microphone or host timer settings
 are accessed.

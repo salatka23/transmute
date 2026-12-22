@@ -87,14 +87,17 @@ Dword activate(Context& x, const Guid& id, Va out) {
     if (id == iid_session_manager || id == iid_session_manager2) return give(make_session_manager(x));
     if (id == iid_endpoint_volume || id == iid_endpoint_volume_ex) return give(make_endpoint_volume(x));
     if (id == iid_meter) return give(make_meter(x));
-    if (id == iid_sound || id == iid_sound8) {
-        constexpr std::u16string_view library = u"dsound.dll";
+    const auto load = [&](std::u16string_view library) { // so that the program finds it
         const Scratch name(x, 64);
         put_text(x.memory, name, 32, library, true);
-        x.kernel("LoadLibraryW", Va(name)); // the program finds it loaded
+        x.kernel("LoadLibraryW", Va(name));
+    };
+    if (id == iid_sound || id == iid_sound8) {
+        load(u"dsound.dll");
         return Dword(x.system("dsound.dll", id == iid_sound ? "DirectSoundCreate" : "DirectSoundCreate8", 0, out, 0));
     }
     if (id == iid_filter) {
+        load(u"quartz.dll");
         const Scratch ids(x, 32);
         x.memory.write(ids, class_sound_renderer);
         x.memory.write(ids + 16, id);
