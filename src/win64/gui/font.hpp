@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/gui/offscreen.hpp"
+#include "win64/gui/message_acp.hpp"
 #include "win64/runtime/files.hpp"
 
 #include <algorithm>
@@ -54,14 +55,14 @@ inline Font create_font(Call& c, bool indirect, bool wide) {
         } else {
             auto a = c.memory.read<AnsiFont>(c.arg(0));
             f.attr = a.attr;
-            set_family<char16_t>(f, utf16(family(a)));
+            set_family<char16_t>(f, acp::decode(family(a)));
         }
     } else {
         using Byte = std::uint8_t;
         f.attr = {int(c.arg(0)), int(c.arg(1)), int(c.arg(2)), int(c.arg(3)), int(c.arg(4)),
                   Byte(c.arg(5)), Byte(c.arg(6)), Byte(c.arg(7)), Byte(c.arg(8)),
                   Byte(c.arg(9)), Byte(c.arg(10)), Byte(c.arg(11)), Byte(c.arg(12))};
-        if (c.arg(13)) set_family<char16_t>(f, wide ? c.wide(c.arg(13)) : utf16(c.narrow(c.arg(13))));
+        if (c.arg(13)) set_family<char16_t>(f, wide ? c.wide(c.arg(13)) : acp::decode(c.narrow(c.arg(13))));
     }
     return f;
 }
@@ -69,7 +70,7 @@ inline Font create_font(Call& c, bool indirect, bool wide) {
 inline AnsiFont ansi(const Font& f) {
     AnsiFont a;
     a.attr = f.attr;
-    set_family<char>(a, utf8(family(f)));
+    set_family<char>(a, acp::encode(family(f)));
     return a;
 }
 

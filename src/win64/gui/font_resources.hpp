@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/gui/fonts.hpp"
+#include "win64/gui/message_acp.hpp"
 #include "win64/runtime/files.hpp"
 
 #include <algorithm>
@@ -85,7 +86,7 @@ inline Va font_resources(std::string_view name, Call& c, const SystemCall& syste
     const bool extended = name.find("Ex") != std::string_view::npos, wide = name.ends_with('W');
     const Word flags = extended ? Word(c.arg(1)) : 0;
     if (!c.arg(0) || (flags & ~0x30u)) return fail(87); // FR_PRIVATE, FR_NOT_ENUM
-    const auto path = wide ? c.wide(c.arg(0), 0x3000) : utf16(c.narrow(c.arg(0), 0x3000));
+    const auto path = wide ? c.wide(c.arg(0), 0x3000) : acp::decode(c.narrow(c.arg(0), 0x3000));
     if (path.empty()) return fail(87);
     std::u16string full;
     auto bytes = read_guest_file(c, system, path, &full);

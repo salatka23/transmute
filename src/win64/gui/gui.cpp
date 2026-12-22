@@ -5044,9 +5044,9 @@ struct Gui::Impl {
                 if (c.arg(1)) {
                     const auto query = c.memory.read<gdi::AnsiFont>(c.arg(1));
                     charset = query.attr.charset;
-                    if (query.family[0]) family = utf16(gdi::family(query));
+                    if (query.family[0]) family = acp::decode(gdi::family(query));
                 }
-            } else if (c.arg(1)) family = ansi ? utf16(c.narrow(c.arg(1), 64)) : c.wide(c.arg(1), 64);
+            } else if (c.arg(1)) family = ansi ? acp::decode(c.narrow(c.arg(1), 64)) : c.wide(c.arg(1), 64);
             Scratch page(c.memory);
             return done(gdi::enumerate_fonts(c, page.address, family, charset, !ex && family, c.arg(2), c.arg(3), ansi));
         }
@@ -5069,10 +5069,10 @@ struct Gui::Impl {
         auto read_text = [&](Va address, int count, bool ansi) {
             if (!address) return std::u16string{};
             if (ansi) {
-                if (count < 0) return utf16(c.narrow(address, 65536));
+                if (count < 0) return acp::decode(c.narrow(address, 65536));
                 std::string bytes(std::size_t(count), '\0');
                 c.memory.read(address, bytes.data(), bytes.size());
-                return utf16(bytes);
+                return acp::decode(bytes);
             }
             if (count < 0) return c.wide(address, 65536);
             std::u16string text(std::size_t(count), u'\0');
@@ -7518,7 +7518,7 @@ struct Gui::Impl {
             const bool wide = name.ends_with('W');
             auto text = [&](unsigned i) -> std::u16string {
                 if (!c.arg(i)) return {};
-                auto value = wide ? c.wide(c.arg(i), 260) : utf16(c.narrow(c.arg(i), 260));
+                auto value = wide ? c.wide(c.arg(i), 260) : acp::decode(c.narrow(c.arg(i), 260));
                 for (auto& ch : value) if (ch >= u'a' && ch <= u'z') ch -= 32;
                 return value;
             };

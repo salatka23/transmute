@@ -1,4 +1,5 @@
 #include "win64/gui/fonts.hpp"
+#include "win64/gui/message_acp.hpp"
 #include "win64/runtime/files.hpp"
 
 #import <AppKit/AppKit.h>
@@ -353,16 +354,26 @@ std::u16string decode(unsigned codepage, std::string_view bytes, std::vector<int
     std::u16string out;
     if (codepage == 65001 || codepage == 42) {
         if (codepage == 42) for (unsigned char b : bytes) out += b < 0x20 ? char16_t(b) : char16_t(0xf000 + b);
-        else out = utf16(bytes);
-        if (units) {
-            int n = 0;
-            for (std::size_t i = 0; i < bytes.size();) {
-                const auto b = static_cast<unsigned char>(bytes[i]);
-                const std::size_t count = codepage == 42 || b < 0x80 ? 1 : b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
-                n += count == 4 ? 2 : 1;
-                for (std::size_t j = 0; j < count && i < bytes.size(); ++j, ++i) units->push_back(n);
+        else {
+            // Bytes that are not UTF-8 show the replacement character.
+            acp::Decoder decoder;
+            std::size_t waiting = 0; // bytes of an unfinished sequence
+            const auto finish = [&](std::size_t end) {
+                if (units) units->insert(units->end(), waiting, int(end));
+                waiting = 0;
+            };
+            for (unsigned char b : bytes) {
+                if (decoder.remaining && !decoder.continuation(b)) finish(out.size() + 1);
+                decoder.append(out, b);
+                ++waiting;
+                if (!decoder.remaining) finish(out.size());
+            }
+            if (decoder.remaining) {
+                out += u'\ufffd';
+                finish(out.size());
             }
         }
+        if (units && codepage == 42) for (std::size_t i = 1; i <= bytes.size(); ++i) units->push_back(int(i));
         return out;
     }
     const auto encoding = CFStringConvertWindowsCodepageToEncoding(codepage);

@@ -5,11 +5,13 @@ EXPORTS
     BeginPath
     CreateCompatibleDC
     CreateDIBSection
+    CreateFontIndirectA
     CreateFontIndirectW
     DeleteDC
     DeleteObject
     EndPath
     EnumFontFamiliesExW
+    ExtTextOutA
     ExtTextOutW
     GetCharABCWidthsW
     GetFontData
@@ -17,6 +19,7 @@ EXPORTS
     GetGlyphOutlineW
     GetPath
     GetStockObject
+    GetTextExtentExPointA
     GetTextExtentPoint32W
     GetTextFaceW
     GetTextMetricsW

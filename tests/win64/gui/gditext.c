@@ -20,6 +20,9 @@ IMPORT handle SelectObject(handle, handle);
 IMPORT int DeleteObject(handle);
 IMPORT handle GetStockObject(int);
 IMPORT handle CreateFontIndirectW(const logfont*);
+IMPORT handle CreateFontIndirectA(const void*);
+IMPORT int ExtTextOutA(handle, int, int, u32, const rect*, const char*, u32, const int*);
+IMPORT int GetTextExtentExPointA(handle, const char*, int, int, int*, int*, point*);
 IMPORT int GetTextMetricsW(handle, metrics*);
 IMPORT int GetTextFaceW(handle, int, u16*);
 IMPORT int GetTextExtentPoint32W(handle, const u16*, int, point*);
@@ -218,6 +221,21 @@ static int families(void) {
     return seen >= 2 ? 0 : 71;
 }
 
+// Bytes of another code page are not UTF-8. They show the replacement
+// character and measure like it.
+static int foreign_bytes(void) {
+    static const char text[] = "a\xa9z\xe4";
+    static const u16 shown[] = {'a', 0xfffd, 'z', 0xfffd};
+    int ends[4] = {0};
+    point size = {0}, same_size = {0};
+    if (!GetTextExtentExPointA(dc, text, 4, 0, 0, ends, &size) || !GetTextExtentPoint32W(dc, shown, 4, &same_size)) return 80;
+    if (size.x != same_size.x || ends[0] >= ends[1] || ends[1] >= ends[2] || ends[2] >= ends[3] || ends[3] != size.x) return 81;
+    if (!ExtTextOutA(dc, 0, 0, 0, 0, text, 4, 0)) return 82;
+    struct { int numbers[5]; u8 bytes[8]; char face[32]; } font = {{-20, 0, 0, 0, 400}, {0}, "\xcb\xce\xcc\xe5"}; // SimSun in code page 936
+    const handle made = CreateFontIndirectA(&font);
+    return made && DeleteObject(made) ? 0 : 83;
+}
+
 int entry(void) {
     header info = {40, 200, -200, 1, 32, 0, 0, 0, 0, 0, 0};
     dc = CreateCompatibleDC(0);
@@ -228,6 +246,7 @@ int entry(void) {
     if (!bad) bad = font_files();
     if (!bad) bad = layout();
     if (!bad) bad = families();
+    if (!bad) bad = foreign_bytes();
     if (bad) return bad;
     DeleteObject(SelectObject(dc, GetStockObject(13)));
     SelectObject(dc, old);
