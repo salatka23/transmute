@@ -9,9 +9,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <pthread.h>
 #include <stdexcept>
+#include <string>
 
 namespace transmute::win64::offscreen {
 namespace {
@@ -552,6 +555,20 @@ class NativePanel final : public Endpoint {
     NSPanel* panel_{};
     TMGuestCanvas* canvas_{};
 
+    // Diagnostics: TRANSMUTE_CAPTURE_DIR keeps the last picture of each window
+    // as PPM. macOS needs no screen recording permission for that.
+    static void capture(const Frame& frame) {
+        static const char* dir = std::getenv("TRANSMUTE_CAPTURE_DIR");
+        if (!dir || !*dir) return;
+        const auto path = std::string(dir) + "/window-" + std::to_string(frame.window) + ".ppm";
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << "P6\n" << frame.width << ' ' << frame.height << "\n255\n";
+        std::string pixels;
+        pixels.reserve(frame.rgba.size() / 4 * 3);
+        for (std::size_t i = 0; i < frame.rgba.size(); i += 4)
+            pixels.append(reinterpret_cast<const char*>(frame.rgba.data()) + i, 3);
+        out << pixels;
+    }
     void create_panel() {
         // Do not call NSApplication.run or activate the hosting process.
         // A click in this specific panel may request keyboard focus.
@@ -612,6 +629,7 @@ public:
             auto title = [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar*>(frame.title.data())
                                                       length:frame.title.size()];
             panel_.title = title.length ? [@"Transmute — " stringByAppendingString:title] : @"Transmute";
+            capture(frame);
             // The producer can reuse its frame after this transaction.
             auto data = [NSData dataWithBytes:frame.rgba.data() length:frame.rgba.size()];
             auto provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);

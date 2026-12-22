@@ -349,6 +349,8 @@ def run(runner, prefix, name, trace):
     (log / f"{name}.out").write_bytes(out)
     lines = [l for l in text.splitlines() if l.strip() and not l.startswith('{"host"')]
     misses = [l.split("GetProcAddress miss ", 1)[1] for l in lines if "GetProcAddress miss" in l]
+    # A script closes every dialog, so an error message is easy to miss.
+    messages = [l.split("message box: ", 1)[1][:200] for l in lines if l.startswith("message box: ")]
     first = next((l for l in lines if "transmute-win64:" in l or "unsupported" in l.lower()), "")
     stats = {}
     for line in text.splitlines():
@@ -360,13 +362,14 @@ def run(runner, prefix, name, trace):
     gui_stats = {k: stats.get(k) for k in ("windows", "paints", "presents", "audio_frames", "exit_code") if k in stats}
     return {"name": name, "code": code, "seconds": round(elapsed, 1), "first": first.strip()[:240],
             **gui_stats, **({"files": {p.name: p.stat().st_size if p.exists() else None for p in outputs}} if outputs else {}),
-            "misses": misses[:8], "stdout": out.decode("utf-8", "replace")[-200:]}
+            "messages": messages[:6], "misses": misses[:8], "stdout": out.decode("utf-8", "replace")[-200:]}
 
 
 def main():
     runner, prefix = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
     names = sys.argv[3:] or list(CASES)
     trace = os.environ.get("APPS_TRACE") == "1"
+    os.environ["TRANSMUTE_LOG_DIALOGS"] = "1"
     for name in names:
         print(json.dumps(run(runner, prefix, name, trace)), flush=True)
 
