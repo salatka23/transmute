@@ -1684,6 +1684,18 @@ One worker, JIT.
 
 What still fails belongs mostly to windows: the smallest width of a window (filtergraph), which window is on top or active (videorenderer, vmr7, vmr9), and flags of DirectDraw surfaces (vmr7).
 
+### Windows Media codecs
+
+ASF, the file format, has a public specification, and `asf.cpp` reads it. The codecs inside need a decoder of our own, as macOS has none: AudioToolbox lists no WMA among its formats and `AudioConverterNew` refuses the format tags 0x160 to 0x163, and VideoToolbox makes no session for WMV1, WMV2, WMV3 or WVC1 (tried on macOS 27, M1).
+
+| Codec | Public specification | What a decoder would take |
+|---|---|---|
+| WMV 9 (`WMV3`) and VC-1 (`WVC1`) | SMPTE ST 421:2013 with its amendments, free at pub.smpte.org, about 500 pages. RP 227 and RP 228 describe the transport and the conformance streams | possible under the clean-room rule: Simple and Main profile first, then Advanced. Some 5,000 lines |
+| WMV 7 and 8 (`WMV1`, `WMV2`), MS MPEG-4 | none | not possible from public documents |
+| WMA 1 and 2 (0x160, 0x161), WMA Pro, WMA Lossless, WMA Voice | none. Microsoft documents the media types only | not possible from public documents. What others know of them comes from reverse engineering |
+
+A film in WMV 9 nearly always has WMA sound, so a VC-1 decoder alone gives pictures without sound.
+
 ### Left to do
 
 - **DirectShow:** amstream, `IAMTimeline`, the ASF reader and writer, more than one stream in the VMR and the EVR, overlays, MPEG-2 files, script interfaces (`IMediaControl::AddSourceFilter`, `get_FilterCollection`). `RenderFile` connects a null renderer that is already in the graph to the undecoded stream.
