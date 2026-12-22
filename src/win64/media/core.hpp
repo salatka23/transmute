@@ -367,6 +367,7 @@ std::span<const Export> drawdib_exports();
 std::span<const Export> acm_exports();
 std::span<const Export> avifile_exports();
 std::span<const Export> wave_exports();
+std::span<const Export> midi_exports();
 std::span<const Export> winmm_exports();
 std::span<const Export> joystick_exports();
 std::span<const Export> mmio_exports();

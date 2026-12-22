@@ -373,7 +373,7 @@ void put_text(Memory& m, Va out, std::size_t limit, std::u16string_view text, bo
 namespace {
 
 std::span<const std::span<const Export>> export_tables() {
-    static const std::array tables{vfw_exports(), drawdib_exports(), acm_exports(), avifile_exports(), wave_exports(), winmm_exports(), joystick_exports(),
+    static const std::array tables{vfw_exports(), drawdib_exports(), acm_exports(), avifile_exports(), wave_exports(), midi_exports(), winmm_exports(), joystick_exports(),
                                    mmio_exports(), mci_exports(), mciwnd_exports(), capture_exports(), dinput_exports(), xinput_exports(),
                                    mf_attribute_exports(), mf_type_exports(), mf_queue_exports(), mf_buffer_exports(), mf_picture_exports(),
                                    mf_transform_exports(), mf_reader_exports(), mf_sink_exports(), mf_writer_exports(), mf_stream_exports(),

@@ -1,3 +1,4 @@
+#include "win64/media/midi_synth.hpp"
 #include "win64/media/player.hpp"
 #include "win64/runtime/text.hpp"
 
@@ -5,9 +6,9 @@
 #include <cmath>
 
 // The Media Control Interface: command messages, command strings, and the
-// waveaudio, avivideo and mpegvideo devices. Sound goes to the offline
-// output, pictures to a window. There is no CD drive, no MIDI synthesizer
-// and no input device.
+// waveaudio, sequencer, avivideo and mpegvideo devices. Sound goes to the
+// offline output, pictures to a window. There is no CD drive and no input
+// device.
 namespace transmute::win64::media {
 namespace {
 
@@ -27,7 +28,8 @@ enum Message : Dword {
 constexpr Dword f_notify = 1, f_wait = 2, f_from = 4, f_to = 8, f_track = 0x10;
 constexpr Dword all_devices = 0xffffffff;
 constexpr Dword mode_stop = 525, mode_play = 526, mode_pause = 529;
-constexpr Dword fmt_ms = 0, fmt_hms = 1, fmt_msf = 2, fmt_frames = 3, fmt_bytes = 8, fmt_samples = 9;
+constexpr Dword fmt_ms = 0, fmt_hms = 1, fmt_msf = 2, fmt_frames = 3, fmt_smpte = 4, fmt_smpte_last = 7, fmt_bytes = 8, fmt_samples = 9,
+                fmt_song = 0x4001;
 
 enum Kind : unsigned { wave = 1, avi_video = 2, mpeg = 4, cd = 8, midi = 16, video = avi_video | mpeg, any = 31 };
 struct Type { std::u16string_view name; Kind kind; Dword id; std::u16string_view group, driver, product, version; };
@@ -72,6 +74,7 @@ struct Device {
     Clip clip;
     bool loaded{};
     Wave format;             // waveaudio
+    std::unique_ptr<ScorePlayer> music; // sequencer
     double rate{1000};
     std::int64_t length{}, base{}, target{}, start{}, sent{}; // `sent`: how far the sound went to the output
     PlayClock clock;
@@ -115,8 +118,15 @@ void settle(Context& x, Device& d, Dword result) {
 
 // ---- Time --------------------------------------------------------------
 
+constexpr double smpte_rates[]{24, 25, 30, 30 / 1.001};
 std::optional<std::int64_t> ticks(const Device& d, Dword t) {
+    if (d.time_format >= fmt_smpte && d.time_format <= fmt_smpte_last)
+        return std::llround(((t & 0xff) * 3600.0 + (t >> 8 & 0xff) * 60.0 + (t >> 16 & 0xff) + (t >> 24) / smpte_rates[d.time_format - fmt_smpte]) * d.rate);
     switch (d.time_format) {
+    case fmt_song: { // sixteenth notes
+        const auto& s = d.music->score();
+        return std::llround(s.seconds(std::uint64_t(t) * s.quarter / 4) * d.rate);
+    }
     case fmt_ms: return std::llround(t * d.rate / 1000);
     case fmt_hms: return std::llround(((t & 0xff) * 3600.0 + (t >> 8 & 0xff) * 60.0 + (t >> 16 & 0xff)) * d.rate);
     case fmt_msf: return std::llround(((t & 0xff) * 60.0 + (t >> 8 & 0xff) + (t >> 16 & 0xff) / 75.0) * d.rate);
@@ -128,7 +138,12 @@ std::optional<std::int64_t> ticks(const Device& d, Dword t) {
 }
 Dword time_of(const Device& d, std::int64_t at) {
     const auto seconds = at / d.rate;
+    if (d.time_format >= fmt_smpte && d.time_format <= fmt_smpte_last) {
+        const auto s = std::int64_t(seconds);
+        return Dword(s / 3600 % 24 | s / 60 % 60 << 8 | s % 60 << 16 | std::int64_t((seconds - s) * smpte_rates[d.time_format - fmt_smpte]) << 24);
+    }
     switch (d.time_format) {
+    case fmt_song: return Dword(d.music->score().tick(seconds) * 4 / d.music->score().quarter + 1e-6);
     case fmt_hms: { const auto s = std::int64_t(seconds); return Dword(s / 3600 % 256 | s / 60 % 60 << 8 | s % 60 << 16); }
     case fmt_msf: { const auto s = std::int64_t(seconds); return Dword(s / 60 % 256 | s % 60 << 8 | std::int64_t((seconds - s) * 75) << 16); }
     case fmt_frames: if (d.clip.movie) return Dword(at); break;
@@ -141,6 +156,11 @@ Dword time_of(const Device& d, std::int64_t at) {
 // ---- Playing -----------------------------------------------------------
 
 void send_sound(Context& x, Device& d, std::int64_t to) {
+    if (d.music && to > d.sent) {
+        const auto volume = midi_volume(x);
+        d.music->play(x.core.state<AudioOutput>(), std::exchange(d.sent, to), to, (volume & 0xffff) / 65535.0, (volume >> 16) / 65535.0);
+        return;
+    }
     if (!d.clip.sound || to <= d.sent) return;
     const auto& s = *d.clip.sound;
     const auto index = [&](std::int64_t t) { return std::size_t(std::clamp<double>(std::round(t / d.rate * s.rate), 0, double(s.pcm.size()))); };
@@ -427,6 +447,19 @@ Dword load(Context& x, Device& d) {
     x.memory.write(full + 2048, d.element.c_str(), 2 * d.element.size() + 2);
     x.kernel("GetFullPathNameW", full + 2048, 1000, full, 0);
     d.path = x.text(full, true);
+    if (d.type->kind == midi) {
+        GuestFile file;
+        if (!file.open(x, d.path, GuestFile::read, 1, GuestFile::open_existing)) return file_not_found;
+        const auto score = Score::read(file.bytes(x, 0, std::min<std::uint64_t>(file.size(x), 64 << 20)));
+        file.close(x);
+        if (!score) return invalid_file;
+        d.rate = Synth::rate;
+        d.length = std::llround(score->seconds(score->ticks) * d.rate);
+        d.time_format = score->quarter ? fmt_song : score->rate == 24 ? 4 : score->rate == 25 ? 5 : score->rate == 30 ? 6 : 7;
+        d.music = std::make_unique<ScorePlayer>(std::make_shared<const Score>(*score));
+        d.loaded = true;
+        return 0;
+    }
     Clip clip;
     switch (open_clip(x, d.path, clip, d.type->kind == mpeg)) {
     case ClipError::none: break;
@@ -472,7 +505,7 @@ Dword open(Context& x, const OpenRequest& r, Handle& out) {
     const auto alias = r.alias ? *r.alias : element && !element->empty() ? *element : std::u16string(type->name);
     if (by_alias(x, alias)) return r.alias ? duplicate_alias : device_open;
     if (type->kind == cd) return cannot_load;
-    if (type->kind == midi) return no_midi;
+    if (type->kind == midi && !Synth::available()) return no_midi;
     auto d = std::make_shared<Device>();
     d->type = type;
     d->alias = alias;
@@ -547,12 +580,13 @@ Dword wave_set(Context& x, Device& d, Dword flags, Va block) {
     return 0;
 }
 
+constexpr Dword seq_file = 0x4002, seq_none = 65533, seq_mapper = 65535;
 Dword set(Context& x, Device& d, Dword flags, Va block) {
     if (flags & 0x300) return unsupported; // doors
     const bool sees = d.type->kind & video;
     if (flags & 0x400) {
         const auto f = number(x, block, 8);
-        const bool known = f == fmt_ms || (d.type->kind == wave ? f == fmt_bytes || f == fmt_samples : f == fmt_frames || f == fmt_hms || f == fmt_msf);
+        const bool known = f == fmt_ms || (d.type->kind == midi ? (f == fmt_song && d.music && d.music->score().quarter) || (f >= fmt_smpte && f <= fmt_smpte_last) : d.type->kind == wave ? f == fmt_bytes || f == fmt_samples : f == fmt_frames || f == fmt_hms || f == fmt_msf);
         if (!known) return d.type->kind == wave && f > 10 ? out_of_range : bad_time_format;
         d.time_format = f;
     }
@@ -568,10 +602,21 @@ Dword set(Context& x, Device& d, Dword flags, Va block) {
         }
     }
     if (d.type->kind == wave) return wave_set(x, d, flags, block);
+    if (d.type->kind == midi) {
+        if (flags & 0x01000000 || flags & 0x10000) return unsupported; // an SMPTE offset, another tempo
+        const auto refused = [&](Dword flag, unsigned at, std::initializer_list<Dword> values) {
+            return flags & flag && std::ranges::find(values, number(x, block, at)) == values.end();
+        };
+        // The one synthesizer, no synchronization with anything else.
+        if (refused(0x20000, 20, {0, 0xffff, 0xffffffff})) return out_of_range;
+        if (refused(0x40000, 24, {seq_file, seq_none}) || refused(0x80000, 28, {seq_none})) return unsupported;
+        return flags & 0xe0400 ? 0 : missing_parameter;
+    }
     if (flags & 0x20000 && number(x, block, 20) != 1000) return unsupported; // another speed
     return flags & 0x31c00 ? 0 : missing_parameter;
 }
 
+constexpr Dword item_tempo = 0x4002, item_port = 0x4003, item_slave = 0x4007, item_master = 0x4008, item_offset = 0x4009, item_division = 0x400a;
 constexpr Dword item_volume = 0x4019, item_window = 0x4001, item_rate = 0x400e;
 Dword status(Context& x, Device& d, Dword flags, Va block) {
     if (!(flags & 0x100)) return d.type->kind == wave ? missing_parameter : d.loaded ? missing_parameter : unsupported;
@@ -597,6 +642,27 @@ Dword status(Context& x, Device& d, Dword flags, Va block) {
             case 0x4006: value = d.format.bits; break;
             case 0x4007: value = 0; break;
             case 0: return 325;          // the input: MCIERR_WAVE_INPUTUNSPECIFIED
+            default: return unsupported;
+            }
+        } else if (d.type->kind == midi) {
+            if (!d.music) return unsupported;
+            const auto& s = d.music->score();
+            switch (item) {
+            case item_tempo: // quarter notes per minute, or frames per second
+                if (s.quarter) {
+                    const auto now = s.tick(d.position() / d.rate);
+                    auto step = s.tempos[0].step;
+                    for (const auto& t : s.tempos) if (double(t.tick) <= now) step = t.step;
+                    value = Va(std::llround(60 / (step * s.quarter)));
+                } else {
+                    value = s.rate;
+                }
+                break;
+            case item_port: value = seq_mapper; break;
+            case item_slave: value = seq_file; break;
+            case item_master: value = seq_none; break;
+            case item_offset: value = 0; break;
+            case item_division: value = s.quarter ? 1216 : s.rate == 24 ? 1217 : s.rate == 25 ? 1218 : s.rate == 29 ? 1219 : 1220; break;
             default: return unsupported;
             }
         } else {
@@ -626,8 +692,10 @@ Dword capability(Context& x, const Device& d, Dword flags, Va block) {
     case 7: value = 0; break;
     case 8: value = 1; break;
     case 9: value = d.type->kind == wave; break;
-    case 0x4001: value = sees ? 1 : 0; break; // stretch; wave: inputs
-    case 0x4002: value = sees ? 0 : 1; break; // freeze; wave: outputs
+    case 0x4001: case 0x4002: // stretch, freeze; wave: inputs, outputs
+        if (d.type->kind == midi) return unsupported;
+        value = sees == (number(x, block, 12) == 0x4001);
+        break;
     default: return unsupported;
     }
     x.memory.write(block + 8, value);
@@ -987,7 +1055,8 @@ struct Keyword {
 };
 constexpr std::pair<std::u16string_view, Dword> time_formats[]{
     {u"milliseconds", 0}, {u"ms", 0}, {u"hms", 1}, {u"msf", 2}, {u"frames", 3}, {u"smpte 24", 4}, {u"smpte 25", 5}, {u"smpte 30 drop", 7},
-    {u"smpte 30", 6}, {u"bytes", 8}, {u"samples", 9}, {u"tmsf", 10}};
+    {u"smpte 30", 6}, {u"bytes", 8}, {u"samples", 9}, {u"tmsf", 10}, {u"song pointer", fmt_song}};
+constexpr std::pair<std::u16string_view, Dword> seq_names[]{{u"mapper", seq_mapper}, {u"none", seq_none}, {u"file", seq_file}, {u"midi", 0x4003}, {u"smpte", 0x4004}};
 constexpr std::pair<std::u16string_view, Dword> format_tags[]{{u"pcm", 1}};
 constexpr std::pair<std::u16string_view, Dword> channels_named[]{{u"all", 0}, {u"left", 1}, {u"right", 2}};
 constexpr std::pair<std::u16string_view, Dword> styles[]{{u"overlapped", 0x00cf0000}, {u"popup", 0x80000000}, {u"child", 0x40000000}};
@@ -1009,7 +1078,10 @@ constexpr Keyword status_words[]{
     {u"samplespersec", Takes::item, 0x100, 16, 0x4003, {}, wave}, {u"bytespersec", Takes::item, 0x100, 16, 0x4004, {}, wave},
     {u"alignment", Takes::item, 0x100, 16, 0x4005, {}, wave}, {u"bitspersample", Takes::item, 0x100, 16, 0x4006, {}, wave},
     {u"level", Takes::item, 0x100, 16, 0x4007, {}, wave}, {u"window handle", Takes::item, 0x100, 16, item_window, {}, video},
-    {u"volume", Takes::item, 0x100, 16, item_volume, {}, video}, {u"nominal frame rate", Takes::item, 0x100, 16, item_rate, {}, video}};
+    {u"volume", Takes::item, 0x100, 16, item_volume, {}, video}, {u"nominal frame rate", Takes::item, 0x100, 16, item_rate, {}, video},
+    {u"tempo", Takes::item, 0x100, 16, item_tempo, {}, midi}, {u"port", Takes::item, 0x100, 16, item_port, {}, midi},
+    {u"slave", Takes::item, 0x100, 16, item_slave, {}, midi}, {u"master", Takes::item, 0x100, 16, item_master, {}, midi},
+    {u"offset", Takes::item, 0x100, 16, item_offset, {}, midi}, {u"division type", Takes::item, 0x100, 16, item_division, {}, midi}};
 constexpr Keyword caps_words[]{
     {u"can record", Takes::item, 0x100, 12, 1}, {u"has audio", Takes::item, 0x100, 12, 2}, {u"has video", Takes::item, 0x100, 12, 3},
     {u"device type", Takes::item, 0x100, 12, 4}, {u"uses files", Takes::item, 0x100, 12, 5}, {u"compound device", Takes::item, 0x100, 12, 6},
@@ -1025,7 +1097,10 @@ constexpr Keyword set_words[]{
     {u"alignment", Takes::number, 0x100000, 40, 0, {}, wave}, {u"bitspersample", Takes::number, 0x200000, 44, 0, {}, wave},
     {u"any input", Takes::flag, 0x4000000, 0, 0, {}, wave}, {u"any output", Takes::flag, 0x8000000, 0, 0, {}, wave},
     {u"input", Takes::number, 0x400000, 16, 0, {}, wave}, {u"output", Takes::number, 0x800000, 20, 0, {}, wave},
-    {u"speed", Takes::number, 0x20000, 20, 0, {}, video}, {u"seek exactly", Takes::flag, 0x10000, 0, 0, {}, video}};
+    {u"speed", Takes::number, 0x20000, 20, 0, {}, video}, {u"seek exactly", Takes::flag, 0x10000, 0, 0, {}, video},
+    {u"tempo", Takes::number, 0x10000, 16, 0, {}, midi}, {u"port", Takes::constant, 0x20000, 20, 0, seq_names, midi},
+    {u"slave", Takes::constant, 0x40000, 24, 0, seq_names, midi}, {u"master", Takes::constant, 0x80000, 28, 0, seq_names, midi},
+    {u"offset", Takes::number, 0x1000000, 32, 0, {}, midi}};
 constexpr Keyword sysinfo_words[]{
     {u"quantity", Takes::flag, 0x100}, {u"open", Takes::flag, 0x200}, {u"name", Takes::number, 0x400, 20}, {u"installname", Takes::flag, 0x800}};
 constexpr Keyword record_words[]{
@@ -1241,6 +1316,7 @@ std::u16string digits(std::uint64_t n, int width = 0) {
 }
 std::u16string time_text(Dword format, Dword t) {
     const auto part = [&](unsigned i) { return digits(t >> 8 * i & 0xff, 2); };
+    if (format >= fmt_smpte && format <= fmt_smpte_last) return part(0) + u":" + part(1) + u":" + part(2) + u":" + part(3);
     if (format == fmt_hms || format == fmt_msf) return part(0) + u":" + part(1) + u":" + part(2);
     return digits(t);
 }
@@ -1250,6 +1326,7 @@ std::u16string mode_text(Dword mode) {
 }
 std::u16string format_name(Dword format) {
     constexpr std::u16string_view names[]{u"milliseconds", u"hms", u"msf", u"frames", u"smpte 24", u"smpte 25", u"smpte 30", u"smpte 30 drop", u"bytes", u"samples", u"tmsf"};
+    if (format == fmt_song) return u"song pointer";
     return std::u16string(format < std::size(names) ? names[format] : u"");
 }
 
@@ -1364,7 +1441,16 @@ Dword run_string(Context& x, std::u16string text, Va window, bool buffer, std::u
             case 4: result = mode_text(Dword(value)); break;
             case 5: case 7: result = value ? u"true" : u"false"; break;
             case 6: result = format_name(Dword(value)); break;
-            default: result = digits(value);
+            default:
+                if (d->type->kind == midi && item == item_division) {
+                    constexpr std::u16string_view names[]{u"PPQN", u"SMPTE 24 frame", u"SMPTE 25 frame", u"SMPTE 30 drop frame", u"SMPTE 30 frame"};
+                    result = names[value - 1216];
+                } else if (d->type->kind == midi && item != item_tempo) {
+                    for (const auto& [name, n] : seq_names) if (n == value) result = name;
+                    if (item == item_offset) result = digits(value);
+                } else {
+                    result = digits(value);
+                }
             }
             break;
         }

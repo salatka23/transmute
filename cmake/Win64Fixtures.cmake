@@ -301,6 +301,10 @@ win64_fixture(media_wasapi SOURCE "${media_tests}/wasapi.c" HEADERS "${api_heade
 add_test(NAME win64_m6_media_wasapi COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/wasapi.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_wasapi.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_media_wasapi PROPERTIES TIMEOUT 120)
+win64_fixture(media_midi SOURCE "${media_tests}/midi.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_midi COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/midi.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_midi.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_midi PROPERTIES TIMEOUT 240)
 
 win64_fixture(nested HEADERS "${api_header}" LIBS "${kernel_lib}")
 add_dependencies(win64_fixture_nested win64_fixture_late64 win64_fixture_math64)
