@@ -159,7 +159,9 @@ void buffering(Process& p, const fs::path& host) {
     check(file && !p("setvbuf",{file,0,0x40,5}) && p("fgetc",{file}) == 'A' &&
           p("ftell",{file}) == 1 && p("_telli64",{p("_fileno",{file})}) == 4,
           "rounded prefetch buffer and logical file position");
-    check(p("setvbuf",{file,storage,0,8}) == failed && p("ungetc",{'!',file}) == '!' &&
+    check(!p("setvbuf",{file,storage,0,8}) && p("_telli64",{p("_fileno",{file})}) == 1,
+          "another buffer for a stream in use, which goes back to its position");
+    check(p("ungetc",{'!',file}) == '!' &&
           !p("ftell",{file}) && p("fread",{data,1,3,file}) == 3 && p.memory.read<char>(data) == '!' &&
           p.memory.read<char>(data+1) == 'B' && p.memory.read<char>(data+2) == 'C',
           "one-character pushback with prefetched input");
@@ -169,7 +171,9 @@ void buffering(Process& p, const fs::path& host) {
     file = p("_wfopen",{path,mode});
     check(file && p("setvbuf",{file,storage,0,1}) == failed && p("setvbuf",{file,storage,3,64}) == failed &&
           !p("setvbuf",{file,0,4,0}) && p("fputc",{'!',file}) == '!' && fs::file_size(host) == 1 &&
-          !p("fclose",{file}),"invalid configurations and unbuffered output");
+          !p("setvbuf",{file,0,0x40,64}) && p("fputc",{'?',file}) == '?' && fs::file_size(host) == 1 &&
+          !p("setvbuf",{file,0,4,0}) && fs::file_size(host) == 2 &&
+          !p("fclose",{file}),"invalid configurations, unbuffered output and changes in use");
 }
 } // namespace
 
