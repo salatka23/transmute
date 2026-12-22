@@ -2041,6 +2041,14 @@ struct Gui::Impl {
         return send(c,browser->edit,0x0c,0,page.address); // WM_SETTEXT
     }
 
+    // `class=#32770 command N` for a button that the dialog offers.
+    static bool answers(const GuiCommand& event, const dialogs::Task& task, bool closes = false) {
+        const auto button = closes && event.message == close ? 2u : Word(event.wparam);
+        return event.target == GuiCommand::Target::Class && event.class_name == u"#32770" &&
+               (event.message == command || (closes && event.message == close)) &&
+               std::ranges::find(task.buttons, button, &dialogs::Task::Choice::id) != task.buttons.end();
+    }
+
     // Only the explicit standard-dialog command following the complete
     // edit can commit it. An unrelated or incomplete script stays queued.
     Va scripted_choice(Call& c, dialogs::Task task, std::u16string* field = nullptr,
@@ -2062,10 +2070,7 @@ struct Gui::Impl {
         if (!live && text.size()==commands.size()) return fail(c,1459);
         const auto choice = live ? GuiCommand{} : commands[text.size()];
         const auto selected = field && choice.message==close ? 2u : Word(choice.wparam);
-        if (!live && (choice.target != GuiCommand::Target::Class || choice.class_name != u"#32770" ||
-            (choice.message != command && !(field && choice.message==close)) ||
-            std::ranges::find(task.buttons, selected, &dialogs::Task::Choice::id) == task.buttons.end()))
-            return fail(c, 1459);
+        if (!live && !answers(choice, task, field != nullptr)) return fail(c, 1459);
         std::optional<Constructing> pending;
         if (!live) pending.emplace(selecting);
         const auto old_focus=input_of(c).focus;
@@ -2187,7 +2192,10 @@ struct Gui::Impl {
             task = dialogs::Task::parse(c, resources, page.address);
         } catch (const dialogs::Invalid& e) { return 0x80070000u | (e.code & 0xffff); }
         catch (const MemoryFault&) { return dialogs::Task::invalid; }
-        if (!task.callback && !endpoint && commands.empty()) return dialogs::Task::interactive;
+        // Like a message box: a user answers, or the next line of the script.
+        // A program with a callback can end the dialog itself.
+        if (!task.callback && !endpoint && (commands.empty() || !answers(commands.front(), task)))
+            return dialogs::Task::interactive;
         if (task.parent && !window(task.parent)) return dialogs::Task::invalid;
         auto win = make_task(c, std::move(task));
         if (!win) return dialogs::Task::invalid;

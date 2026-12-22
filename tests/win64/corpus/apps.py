@@ -147,6 +147,7 @@ FIRST_RUN_EVENTS = {
     # A progress dialog while it looks for plug-ins, then two welcome dialogs
     # over the main window.
     "audacity": 'title="App updates" close\ntitle="Welcome to Audacity!" close\ntitle="Audacity" close\n',
+    "qview": 'title="Welcome" close\ntitle="qView" close\n',
     # "Do you want to check periodically for MPC-HC updates?" has only Yes and
     # No buttons, so closing it does nothing (as on Windows). Answer No (7).
     "mpchc": "class=#32770 command 7\nmain close\n",

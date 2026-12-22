@@ -230,6 +230,10 @@ void message_box() {
     check(ask(0x103,{{0,Kind::KeyDown,0,0,13}})==7,"message box default button");
     check(ask(3,{{0,Kind::KeyDown,0,0,27}})==2 && ask(0,{{0,Kind::KeyDown,0,0,27}})==1,"message box Escape");
     check(ask(1,{{0,Kind::Close}})==2 && ask(0,{{0,Kind::Close}})==1,"message box close button");
+    user->answer=click(-50);
+    user->waits=0;
+    check(!app("TaskDialog",{root,0,address+640,0,address+512,9,0,address+768}) &&
+          app.memory.read<Word>(address+768)==2,"task dialog button");
 }
 
 double cost(bool enabled) {
