@@ -305,8 +305,10 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
             head[1] = c.arg(1);
             count = std::uint16_t(count+c.arg(3));
         } else if (first) {
-            head[1] = name == "InterlockedFlushSList" ? 0 : m.read<Va>(first);
-            count = head[1] ? count-1 : 0;
+            // A pop counts down from whatever depth the list was given.
+            const bool flush = name == "InterlockedFlushSList";
+            head[1] = flush ? 0 : m.read<Va>(first);
+            count = flush ? 0 : count-1;
         } else return 0;
         head[0] = ((head[0] + 65536) & ~Va{65535}) | count;
         m.write(p,head);

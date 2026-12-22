@@ -293,6 +293,8 @@ struct ThreadPool::Impl {
             for (const auto& obj : list) wait_idle(lock, obj, false);
         } else if (notify) {
             if (!notify->remaining) notify->signal();
+            // The event reports the end of a callback that is still running.
+            else if (list.front()->kind == Kind::QueueTimer && !queue) throw ThreadFailure{io_pending};
         } else if (in_flight && !queue) throw ThreadFailure{io_pending};
         return 1;
     }
@@ -421,8 +423,12 @@ struct ThreadPool::Impl {
         }
         if (name == "DeleteTimerQueueTimer" || name == "ChangeTimerQueueTimer") {
             auto obj = get(c.arg(1), Kind::QueueTimer);
-            if (obj->queue != c.arg(0)) throw ThreadFailure{invalid_handle};
+            // The timer handle decides; a timer of another queue, or of the
+            // default one, is accepted as well.
+            if (c.arg(0) && !queues.contains(c.arg(0))) throw ThreadFailure{invalid_handle};
             if (name == "DeleteTimerQueueTimer") return retire(lock, {obj}, c.arg(2));
+            // A one-shot timer that has expired is not updated.
+            if (!obj->armed) return 1;
             obj->due = relative(static_cast<std::uint32_t>(c.arg(2)));
             obj->period = static_cast<std::uint32_t>(c.arg(3));
             obj->armed = true;

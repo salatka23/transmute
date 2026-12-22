@@ -25,6 +25,14 @@ Va forward(Context& x, std::string_view library, std::string_view name) {
     return CoreOps::invoke(x,library,name,{x.arg(0),x.arg(1),x.arg(2),x.arg(3),x.arg(4),x.arg(5)});
 }
 
+// The RtlXxx names of the list services, and the older form of the one that
+// pushes a list.
+Va singly_linked(Context& x) {
+    std::string name(x.name.starts_with("Rtl") ? x.name.substr(3) : x.name);
+    if (name == "InterlockedPushListSList") name += "Ex";
+    return forward(x,"kernel32.dll",name);
+}
+
 // ---- Serial ports ----------------------------------------------------------
 
 // The strings of the MODE command, in either of its two styles.
@@ -648,6 +656,14 @@ std::span<const CoreOps::Entry> CoreOps::base_apps() {
         // Nothing takes the place of a library that could not be loaded; the
         // caller then raises its exception.
         {K,"DelayLoadFailureHook",[](Context&) -> Va { return 0; }},
+        {K,"InterlockedPushListSList",singly_linked},
+        {T,"RtlInitializeSListHead",singly_linked}, {T,"RtlQueryDepthSList",singly_linked},
+        {T,"RtlInterlockedPushEntrySList",singly_linked},
+        {T,"RtlInterlockedPopEntrySList",singly_linked},
+        {T,"RtlInterlockedFlushSList",singly_linked},
+        {T,"RtlInterlockedPushListSList",singly_linked},
+        {T,"RtlInterlockedPushListSListEx",singly_linked},
+        {T,"RtlFirstEntrySList",[](Context& x) -> Va { return x.m.read<Va>(x.arg(0)+8) & ~Va{15}; }},
         {K,"RtlCompareMemory",[](Context& x) { return forward(x,T,"RtlCompareMemory"); }},
 
         {T,"RtlGetSystemPreferredUILanguages",nt_languages<0>}, {T,"RtlGetUserPreferredUILanguages",nt_languages<1>},
