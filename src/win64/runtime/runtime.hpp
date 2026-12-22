@@ -3,6 +3,7 @@
 #include "win64/abi/call.hpp"
 #include "win64/gui/gui.hpp"
 #include "win64/gui/dwrite.hpp"
+#include "win64/gui/uniscribe.hpp"
 #include "win64/gui/d2d.hpp"
 #include "win64/gui/gdiplus.hpp"
 #include "win64/graphics/graphics.hpp"
@@ -144,7 +145,7 @@ private:
         Loader, NtThreads, ShellExec, Gl, Devices, HostSocket, System, ProcessStatus, Environment,
         Resources, Version, Com, Clipboard, Gui, Automation, Text, Toolhelp, Platform,
         Process, Threads, Registry, Memory, StreamFiles, Files, SystemExtra, Apps, CrtExtra, Core,
-        LibraryPaths, Streams
+        LibraryPaths, Streams, Drawing
     };
     struct Routes {
         std::uint64_t bits{};
@@ -212,6 +213,7 @@ private:
     Gl gl_{gui_,vm_};
     Devices devices_{vm_};
     DirectWrite dwrite_{memory_,vm_};
+    Uniscribe uniscribe_{memory_,vm_};
     Direct2D d2d_{memory_,vm_,gui_,dwrite_};
     GdiPlus gdiplus_{memory_,vm_,gui_,files_};
     Clipboard clipboard_{vm_,gui_};
@@ -386,6 +388,11 @@ private:
     std::optional<Va> app_api(std::string_view library, std::string_view name, Call& call, GuestThread& thread);
     std::optional<Va> system_extra_api(std::string_view library, std::string_view name, Call& call, GuestThread& thread);
     Va smartcard_data(std::string_view name);
+    // Interface identifiers that riched20 and msftedit export as data.
+    static bool is_richedit_data(std::string_view library, std::string_view name);
+    Va richedit_data(std::string_view name);
+    // A Win32 service that another service needs on the same guest thread.
+    Va nested_service(Call& c, std::string_view name, std::span<const Va> args);
     void native_resources(Va base, std::string_view name);
     std::optional<Va> kernel_extra_api(std::string_view name, Call& call, GuestThread& thread);
     std::optional<Va> security_api(std::string_view name, Call& call);

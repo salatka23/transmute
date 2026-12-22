@@ -145,6 +145,9 @@ bool parameters(Call& c, Rect bounds, unsigned resolution = dpi) {
         m.write(dest, 1u); return true;
     case 0x103e: case 0x1048: // UI effects and ClearType are disabled.
         m.write(dest, 0u); return true;
+    case 0x200a: m.write(dest, 1u); return true;    // standard font smoothing
+    case 0x200c: m.write(dest, 1400u); return true; // its contrast
+    case 0x2012: m.write(dest, 1u); return true;    // and RGB pixels
     case 0x68: case 0x6c: m.write(dest, 3u); return true; // wheel lines and characters
     case 0x6a: m.write(dest, 400u); return true; // menu show delay
     case 0x2006: m.write(dest, 1u); return true; // caret width
@@ -293,7 +296,19 @@ unsigned device_caps(int index, Rect bounds) {
     case 8: case 118: return bounds.right;
     case 10: case 117: return bounds.bottom;
     case 12: return depth;
-    case 14: return 1;
+    case 14: case 36: return 1;                // PLANES, CLIPCAPS
+    case 28: return 0x1ff;                     // CURVECAPS
+    case 30: return 0xfe;                      // LINECAPS
+    case 32: return 0xff;                      // POLYGONALCAPS
+    case 34: return 0x7807;                    // TEXTCAPS
+    // BITBLT, BITMAP64, GDI20, DI_BITMAP, DIBTODEV, BIGFONT, STRETCHBLT,
+    // FLOODFILL, STRETCHDIB and OP_DX_OUTPUT: RASTERCAPS without a palette.
+    case 38: return 0x7e99;
+    case 40: case 42: return 36;               // ASPECTX, ASPECTY
+    case 44: return 51;                        // ASPECTXY
+    case 106: return 20;                       // NUMRESERVED
+    case 108: return 24;                       // COLORRES
+    case 120: return 0x37;                     // SHADEBLENDCAPS: AlphaBlend, GradientFill
     case 16: case 18: case 24: return Word(-1);
     case 88: case 90: return dpi;
     case 116: return frequency;

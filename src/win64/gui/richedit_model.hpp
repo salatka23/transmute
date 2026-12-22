@@ -49,12 +49,13 @@ struct CharFormat {
     std::int32_t height{200}, offset{};       // twips
     Word color{}, back{0xffffff};             // COLORREF
     std::uint8_t charset{1}, pitch{0};
-    std::u16string face{u"Segoe UI"};
+    std::u16string face{u"System"};
     std::uint16_t weight{400};
     std::int16_t spacing{}, style{};
     Word lcid{0x409};
     std::uint16_t kerning{};
-    std::uint8_t underline_type{}, animation{}, author{};
+    std::uint8_t underline_type{1}, animation{}, author{};
+    Word object{};                            // the embedded object behind a U+FFFC
     bool operator==(const CharFormat&) const = default;
 };
 
@@ -77,11 +78,15 @@ struct Change {
     std::size_t start{}, count{};
     std::u16string text;
     std::vector<std::uint16_t> chars, paras;
-    std::uint16_t end_para{};
+    std::uint16_t end_para{}, end_char{};
     std::size_t anchor{}, caret{};
     int kind{};                               // UID_* for EM_GETUNDONAME
+    int group{};                              // steps undone together, or 0
     bool typing{};
 };
+
+// A range that follows edits made elsewhere in the document (TOM ranges).
+struct Span { std::size_t start{}, end{}; };
 
 class Document {
 public:
@@ -93,6 +98,17 @@ public:
     std::vector<CharFormat> char_table{CharFormat{}};
     std::vector<ParaFormat> para_table{ParaFormat{}};
     bool crlf{};                              // RichEdit 1.0 keeps CR LF pairs
+    std::vector<Span*> spans;                 // registered by their owners
+
+    // Positions behind the edit move with their text; those inside the
+    // removed text collapse to its start.
+    void shift_spans(std::size_t start, std::size_t removed, std::size_t inserted) {
+        auto move = [&](std::size_t& p) {
+            if (p <= start) return;
+            p = p >= start + removed ? p - removed + inserted : start;
+        };
+        for (auto* span : spans) { move(span->start); move(span->end); }
+    }
 
     std::uint16_t intern(const CharFormat& f) {
         for (std::size_t i = 0; i < char_table.size(); ++i) if (char_table[i] == f) return std::uint16_t(i);
@@ -114,16 +130,34 @@ public:
     // [first, last) of the paragraph containing position p (excluding its mark).
     std::size_t paragraph_start(std::size_t p) const {
         p = std::min(p, text.size());
-        while (p > 0 && text[p - 1] != u'\r' && !(crlf && text[p - 1] == u'\n' && p > 1 && text[p - 2] == u'\r')) --p;
-        return p;
+        if (!crlf) {
+            while (p > 0 && text[p - 1] != u'\r') --p;
+            return p;
+        }
+        // Marks have one to three characters: walk over those before p.
+        auto breaks = [&](std::size_t i) { return text[i] == u'\r' || text[i] == u'\n'; };
+        auto at = p;
+        while (at > 0 && breaks(at - 1)) --at;
+        while (at > 0 && !breaks(at - 1)) --at;
+        for (;;) {
+            const auto end = paragraph_end(at), next = end + mark_length(end);
+            if (next == end || next > p) return at;
+            at = next;
+        }
     }
     std::size_t paragraph_end(std::size_t p) const {
-        while (p < text.size() && text[p] != u'\r') ++p;
+        while (p < text.size() && !mark_length(p)) ++p;
         return p;
     }
+    // The paragraph mark at a position. RichEdit 1.0 keeps the text as it
+    // came: CR LF, CR CR LF, a lone LF, and a lone CR except at the end.
     std::size_t mark_length(std::size_t end) const {
         if (end >= text.size()) return 0;
-        return crlf && end + 1 < text.size() && text[end + 1] == u'\n' ? 2 : 1;
+        if (!crlf) return text[end] == u'\r';
+        if (text[end] == u'\n') return 1;
+        if (text[end] != u'\r' || end + 1 >= text.size()) return 0;
+        if (text[end + 1] == u'\n') return 2;
+        return text[end + 1] == u'\r' && end + 2 < text.size() && text[end + 2] == u'\n' ? 3 : 1;
     }
     std::uint16_t para_at(std::size_t p) const {
         const auto end = paragraph_end(p);
@@ -136,7 +170,8 @@ public:
         count = std::min(count, text.size() - start);
         Change undo{start, with.size(), text.substr(start, count),
                     {chars.begin() + start, chars.begin() + start + count},
-                    {paras.begin() + start, paras.begin() + start + count}, end_para};
+                    {paras.begin() + start, paras.begin() + start + count}, end_para, end_char};
+        shift_spans(start, count, with.size());
         // A paragraph split keeps the original format on both halves.
         const auto para = para_at(start + count);
         text.replace(start, count, with);
@@ -151,14 +186,17 @@ public:
     Change apply(const Change& change) {
         Change inverse{change.start, change.text.size(), text.substr(change.start, change.count),
                        {chars.begin() + change.start, chars.begin() + change.start + change.count},
-                       {paras.begin() + change.start, paras.begin() + change.start + change.count}, end_para};
+                       {paras.begin() + change.start, paras.begin() + change.start + change.count}, end_para, end_char};
         inverse.kind = change.kind;
+        inverse.group = change.group;
+        if (inverse.text != change.text) shift_spans(change.start, change.count, change.text.size());
         text.replace(change.start, change.count, change.text);
         chars.erase(chars.begin() + change.start, chars.begin() + change.start + change.count);
         paras.erase(paras.begin() + change.start, paras.begin() + change.start + change.count);
         chars.insert(chars.begin() + change.start, change.chars.begin(), change.chars.end());
         paras.insert(paras.begin() + change.start, change.paras.begin(), change.paras.end());
         end_para = change.end_para;
+        end_char = change.end_char;
         return inverse;
     }
 
@@ -167,10 +205,11 @@ public:
         end = std::min(end, text.size());
         start = std::min(start, end);
         return {start, end - start, text.substr(start, end - start),
-                {chars.begin() + start, chars.begin() + end}, {paras.begin() + start, paras.begin() + end}, end_para};
+                {chars.begin() + start, chars.begin() + end}, {paras.begin() + start, paras.begin() + end}, end_para, end_char};
     }
 
     void clear() {
+        for (auto* span : spans) *span = {};
         text.clear();
         chars.clear();
         paras.clear();
@@ -204,7 +243,7 @@ public:
     long find(std::u16string_view needle, long min, long max, Word flags, std::size_t& found_end) const {
         const bool down = flags & 1, whole = flags & 2, exact = flags & 4;
         const long length = long(text.size());
-        if (needle.empty()) return -1;
+        if (needle.empty() || min < 0) return -1;
         auto matches = [&](long at) {
             if (at < 0 || at + long(needle.size()) > length) return false;
             for (std::size_t i = 0; i < needle.size(); ++i) {
@@ -221,12 +260,12 @@ public:
         };
         if (down) {
             if (max < 0 || max > length) max = length;
-            min = std::clamp(min, 0L, length);
             for (long at = min; at + long(needle.size()) <= max; ++at)
                 if (matches(at)) { found_end = at + needle.size(); return at; }
         } else {
-            if (min < 0 || min > length) min = length;
-            max = std::clamp(max, 0L, length);
+            // The search runs back from min. A max above it names no limit.
+            min = std::min(min, length);
+            if (max < 0 || max > min) max = 0;
             for (long at = min - long(needle.size()); at >= max; --at)
                 if (matches(at)) { found_end = at + needle.size(); return at; }
         }

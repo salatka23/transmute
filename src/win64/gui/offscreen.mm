@@ -1,4 +1,5 @@
 #include "win64/gui/offscreen.hpp"
+#include "win64/gui/fonts.hpp"
 #include "win64/gui/glyphs.hpp"
 #include "win64/gui/presentation.hpp"
 
@@ -59,161 +60,17 @@ NSPanel* hidden_panel(int width, int height) {
     return panel;
 }
 
-// CoreText owns font selection, glyph shaping and measurement. Never load a
-// font path provided by the guest or copy a system font into its prefix.
-struct Face {
-    CTFontRef font;
-
-    explicit Face(Style style) {
-        auto kind = style.mono ? kCTFontUIFontUserFixedPitch : kCTFontUIFontSystem;
-        auto requested = std::clamp(style.height, -1024, 1024);
-        CGFloat points = requested ? std::abs(requested) : 13;
-        font = CTFontCreateUIFontForLanguage(kind, points, nullptr);
-        if (!font) throw std::runtime_error("CoreText system font unavailable");
-        if (requested > 0) {
-            // Positive LOGFONT height requests a cell, negative requests em.
-            auto cell = CTFontGetAscent(font) + CTFontGetDescent(font);
-            if (cell > 0) {
-                auto scaled = std::max<CGFloat>(1, std::floor(points * points / cell));
-                replace(CTFontCreateCopyWithAttributes(font, scaled, nullptr, nullptr));
-            }
-        }
-        CTFontSymbolicTraits traits = 0;
-        if (style.weight >= 600) traits |= kCTFontTraitBold;
-        if (style.italic) traits |= kCTFontTraitItalic;
-        if (traits) replace(CTFontCreateCopyWithSymbolicTraits(font, 0, nullptr, traits, traits));
-    }
-
-    void replace(CTFontRef other) {
-        if (!other) return;
-        CFRelease(font);
-        font = other;
-    }
-
-    ~Face() { CFRelease(font); }
-};
-
-struct Line {
-    CTLineRef line;
-    CGFloat ascent{}, descent{}, leading{};
-    Size size;
-
-    Line(std::u16string_view text, Style style) {
-        Face face(style);
-        auto source = [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar*>(text.data())
-                                                   length:text.size()];
-        auto attributed = [[NSAttributedString alloc] initWithString:source attributes:@{
-            (__bridge NSString*)kCTFontAttributeName: (__bridge id)face.font,
-            (__bridge NSString*)kCTUnderlineStyleAttributeName: @(style.underline ? 1 : 0),
-            (__bridge NSString*)kCTForegroundColorFromContextAttributeName: @YES
-        }];
-        line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attributed);
-        if (!line) throw std::runtime_error("CoreText line creation failed");
-        const auto width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
-        size = {int(std::ceil(width)),
-                int(std::ceil(CTFontGetAscent(face.font))) + int(std::ceil(CTFontGetDescent(face.font)))};
-    }
-    ~Line() { CFRelease(line); }
-};
-
 } // namespace
 
 const void* copy_font(Style style) {
-    Face face(style);
-    CFRetain(face.font);
-    return face.font;
+    const auto face = fonts::realize(style);
+    CFRetain(face->font);
+    return face->font;
 }
 
 Metrics metrics(Style style) {
-    @autoreleasepool {
-        Face face(style);
-        const auto font = face.font;
-        const auto average = std::max(1, Line(u"x", style).size.width);
-        return {int(std::ceil(CTFontGetAscent(font))), int(std::ceil(CTFontGetDescent(font))),
-                int(std::ceil(CTFontGetLeading(font))), int(std::round(CTFontGetSize(font))),
-                average, std::max(average, int(std::ceil(CTFontGetBoundingBox(font).size.width)))};
-    }
-}
-
-void font_families(std::u16string_view requested, unsigned charset,
-                   const std::function<bool(const Family&)>& visitor) {
-    @autoreleasepool {
-        // CoreText supplies metadata for installed faces. No font URL,
-        // table payload, font file or native reference crosses into the PE.
-        NSArray<NSString*>* installed = CFBridgingRelease(CTFontManagerCopyAvailableFontFamilyNames());
-        auto filter = [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar*>(requested.data())
-                                                   length:requested.size()];
-        for (NSString* family in [installed sortedArrayUsingSelector:@selector(compare:)]) {
-            if (!family.length || family.length >= 32) continue;
-            if (filter.length && [family caseInsensitiveCompare:filter] != NSOrderedSame) continue;
-            @autoreleasepool {
-                auto attributes = @{(__bridge NSString*)kCTFontFamilyNameAttribute: family};
-                auto descriptor = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)attributes);
-                auto keys = [NSSet setWithObject:(__bridge NSString*)kCTFontFamilyNameAttribute];
-                NSArray* matching = CFBridgingRelease(CTFontDescriptorCreateMatchingFontDescriptors(
-                    descriptor, (__bridge CFSetRef)keys));
-                CFRelease(descriptor);
-                for (id value in matching) {
-                    auto font = CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)value, 13, nullptr);
-                    if (!font) continue;
-                    auto traits = CTFontGetSymbolicTraits(font);
-                    Family info{};
-                    auto copy = [](NSString* name) {
-                        std::u16string result(name.length, 0);
-                        if (name.length) [name getCharacters:reinterpret_cast<unichar*>(result.data())];
-                        return result;
-                    };
-                    info.name = copy(family);
-                    info.full = copy(CFBridgingRelease(CTFontCopyFullName(font)));
-                    info.style = copy(CFBridgingRelease(CTFontCopyName(font, kCTFontStyleNameKey)));
-                    if (info.full.empty()) info.full = info.name;
-                    if (info.style.empty()) info.style = u"Regular";
-                    info.bold = traits & kCTFontBoldTrait;
-                    info.italic = traits & kCTFontItalicTrait;
-                    info.mono = traits & kCTFontMonoSpaceTrait;
-                    auto& m = info.metrics;
-                    m.ascent = int(std::ceil(CTFontGetAscent(font)));
-                    m.descent = int(std::ceil(CTFontGetDescent(font)));
-                    m.leading = int(std::ceil(CTFontGetLeading(font)));
-                    m.em = 13;
-                    m.average = 7;
-                    UniChar letter = 'n';
-                    CGGlyph glyph;
-                    if (CTFontGetGlyphsForCharacters(font, &letter, &glyph, 1))
-                        m.average = std::max(1, int(std::round(CTFontGetAdvancesForGlyphs(
-                            font, kCTFontOrientationHorizontal, &glyph, nullptr, 1))));
-                    m.maximum = std::max(m.average, int(std::ceil(CTFontGetBoundingBox(font).size.width)));
-                    info.units = CTFontGetUnitsPerEm(font);
-                    struct Script { unsigned charset, codepage, range; UniChar sample; const char16_t* name; };
-                    constexpr Script scripts[]{
-                        {0, 0, 0, 'A', u"Western"}, {161, 3, 7, 0x03a9, u"Greek"},
-                        {204, 2, 9, 0x0416, u"Cyrillic"}, {177, 5, 11, 0x05d0, u"Hebrew"},
-                        {178, 6, 13, 0x0627, u"Arabic"}, {222, 16, 24, 0x0e01, u"Thai"},
-                        {128, 17, 49, 0x3042, u"Japanese"}, {129, 19, 56, 0xac00, u"Korean"},
-                        {134, 18, 59, 0x4e2d, u"Chinese"}, {136, 20, 59, 0x570b, u"Chinese"}
-                    };
-                    bool match = charset == 1;
-                    info.charset = 2;
-                    info.script = u"Symbol";
-                    for (auto script : scripts) {
-                        if (!CTFontGetGlyphsForCharacters(font, &script.sample, &glyph, 1)) continue;
-                        info.codepages |= 1u << script.codepage;
-                        info.unicode[script.range / 32] |= 1u << (script.range % 32);
-                        if (charset == script.charset || (charset == 1 && info.charset == 2)) {
-                            match = true;
-                            info.charset = script.charset;
-                            info.script = script.name;
-                        }
-                    }
-                    if (charset == 2 && !info.codepages) match = true;
-                    CFRelease(font);
-                    if (!match || !info.units || m.ascent + m.descent <= 0) continue;
-                    if (!visitor(info)) return;
-                    if (filter.length == 0) break;
-                }
-            }
-        }
-    }
+    const auto face = fonts::realize(style);
+    return {face->ascent, face->descent, face->external, face->em, face->average, face->widest};
 }
 
 bool main_thread() { return pthread_main_np() != 0; }
@@ -489,37 +346,64 @@ void Surface::fill(Rect area, Color color) {
 }
 
 Size Surface::measure(std::u16string_view text, Style style, std::span<int> widths) const {
+    const auto shaped = fonts::layout(text, style);
+    int pen = 0;
+    for (std::size_t i = 0; i < widths.size() && i < text.size(); ++i) widths[i] = pen += shaped.advances[i];
+    return {shaped.width, shaped.height};
+}
+
+void Surface::draw(std::span<const Rect> clip, double x, double y, const fonts::Layout& layout, Color ink,
+                   const Color* background, const Style& style, const Turn& turn) {
+    if (clip.empty() || (layout.glyphs.empty() && !layout.width)) return;
+    ++impl_->revision;
+    const auto& face = *layout.face;
     @autoreleasepool {
-        Line shaped(text, style);
-        for (std::size_t i = 0; i < widths.size() && i < text.size(); ++i)
-            widths[i] = int(std::ceil(CTLineGetOffsetForStringIndex(shaped.line, i + 1, nullptr)));
-        return shaped.size;
+        auto context = impl_->context;
+        CGContextSaveGState(context);
+        CGContextBeginPath(context);
+        for (auto r : clip) CGContextAddRect(context, cg_rect(r));
+        CGContextClip(context);
+        CGContextTranslateCTM(context, x, y);
+        if (turn != Turn{}) CGContextConcatCTM(context, CGAffineTransformMake(turn.a, turn.b, turn.c, turn.d, 0, 0));
+        if (background) {
+            set_color(context, *background);
+            CGContextFillRect(context, CGRectMake(0, -face.ascent, layout.width, face.ascent + face.descent));
+        }
+        set_color(context, ink);
+        CGContextSetShouldAntialias(context, !style.aliased);
+        CGContextSetTextMatrix(context, CGAffineTransformMakeScale(1, -1));
+        std::vector<CGGlyph> ids;
+        std::vector<CGPoint> at;
+        const int strokes = face.embolden ? 1 + std::max(1, face.em / 40) : 1;
+        for (std::size_t i = 0; i < layout.glyphs.size();) {
+            const auto font = layout.glyphs[i].font;
+            ids.clear();
+            at.clear();
+            for (; i < layout.glyphs.size() && layout.glyphs[i].font == font; ++i) {
+                ids.push_back(layout.glyphs[i].id);
+                at.push_back(CGPointMake(layout.glyphs[i].x, -layout.glyphs[i].y));
+            }
+            for (int n = 0; n < strokes; ++n) {
+                if (n) for (auto& p : at) p.x += 1;
+                CTFontDrawGlyphs(static_cast<CTFontRef>(font), ids.data(), at.data(), ids.size(), context);
+            }
+        }
+        const auto font = static_cast<CTFontRef>(face.font);
+        const auto rule = [&](double middle, double thickness) {
+            thickness = std::max(1., std::round(thickness));
+            CGContextFillRect(context, CGRectMake(0, std::round(-middle - thickness / 2), layout.width, thickness));
+        };
+        if (style.underline) rule(std::min(-1., double(CTFontGetUnderlinePosition(font))), CTFontGetUnderlineThickness(font));
+        if (style.strike) rule(CTFontGetXHeight(font) / 2, CTFontGetUnderlineThickness(font));
+        CGContextRestoreGState(context);
     }
 }
 
 void Surface::text(std::span<const Rect> clip, int x, int y, std::u16string_view text,
                    Color ink, Color background, bool opaque, Style style) {
     if (clip.empty() || text.empty()) return;
-    ++impl_->revision;
-    @autoreleasepool {
-        auto context = impl_->context;
-        Line shaped(text, style);
-        CGContextSaveGState(context);
-        CGContextBeginPath(context);
-        for (auto r : clip) CGContextAddRect(context, cg_rect(r));
-        CGContextClip(context);
-        if (opaque) {
-            set_color(context, background);
-            CGContextFillRect(context, CGRectMake(x, y, shaped.size.width, shaped.size.height));
-        }
-        set_color(context, ink);
-        CGContextSetShouldAntialias(context, true);
-        CGContextSetTextMatrix(context, CGAffineTransformMakeScale(1, -1));
-        CGContextSetTextPosition(context, x, y + shaped.ascent);
-        CTLineDraw(shaped.line, context);
-        if (style.strike) CGContextFillRect(context, CGRectMake(x, y + shaped.ascent * .6, shaped.size.width, 1));
-        CGContextRestoreGState(context);
-    }
+    const auto shaped = fonts::layout(text, style);
+    draw(clip, x, y + shaped.face->ascent, shaped, ink, opaque ? &background : nullptr, style);
 }
 
 void Surface::present() {

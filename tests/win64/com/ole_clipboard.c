@@ -59,7 +59,7 @@ static D enumerate(H self,D direction,Formats** out) {
 }
 static D get(H self,const Format* format,Medium* medium) {
     ++requests;
-    if (OleIsCurrentClipboard(self)!=0 || refs<2 || CountClipboardFormats()!=2) status=3;
+    if (OleIsCurrentClipboard(self)!=0 || refs<2 || CountClipboardFormats()!=5) status=3;
     if (format->aspect!=1 || format->index!=-1 || format->media!=1 || format->target) status=4;
     if (mode==1) return DV_FORMAT;
     if (mode==2 && (GetClipboardData(format->format) || !EmptyClipboard() || refs<2)) status=5;
@@ -140,7 +140,9 @@ D entry(void) {
     CHECK(!OleSetClipboard(&source) && refs==2 && !requests && enumerations==1);
     CHECK(!from_apartment(0) && refs==2 && !requests);
     CHECK(!OleIsCurrentClipboard(&source) && GetClipboardSequenceNumber()!=before);
-    CHECK(CountClipboardFormats()==2 && IsClipboardFormatAvailable(13) && IsClipboardFormatAvailable(custom));
+    // The system adds CF_LOCALE, CF_TEXT and CF_OEMTEXT to Unicode text.
+    CHECK(CountClipboardFormats()==5 && IsClipboardFormatAvailable(13) && IsClipboardFormatAvailable(custom));
+    CHECK(IsClipboardFormatAvailable(1) && IsClipboardFormatAvailable(7) && IsClipboardFormatAvailable(16));
     CHECK(!OleGetClipboard(&data) && data && !requests);
     H alias=0;
     CHECK(!data->v->query(data,&data_id,&alias) && alias==data && data->v->release(data)==1);
@@ -163,10 +165,10 @@ D entry(void) {
     CHECK(!cursor->v->next(cursor,1,records,0) && records[0].format==13);
     Formats* clone;
     CHECK(!cursor->v->clone(cursor,&clone) && !cursor->v->reset(cursor));
-    CHECK(!cursor->v->skip(cursor,2) && cursor->v->skip(cursor,1)==1);
+    CHECK(!cursor->v->skip(cursor,5) && cursor->v->skip(cursor,1)==1);
     CHECK(!cursor->v->release(cursor));
     D read=0;
-    CHECK(clone->v->next(clone,3,records,&read)==1 && read==1 && records[0].format==custom);
+    CHECK(!clone->v->next(clone,3,records,&read) && read==3 && records[0].format==custom);
     CHECK(!clone->v->release(clone) && !requests);
 
     CHECK(OpenClipboard(0));

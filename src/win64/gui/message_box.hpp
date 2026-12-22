@@ -1,5 +1,6 @@
 #pragma once
 
+#include "win64/gui/message_acp.hpp"
 #include "win64/gui/task_dialog.hpp"
 
 namespace transmute::win64::dialogs {
@@ -35,7 +36,7 @@ inline Task message_box(Call& c, std::string_view name, ResourceApi* resources, 
     auto text = [&](Va value) {
         if (!value) return std::u16string{};
         if (!indirect || value > 0xffff)
-            return name.ends_with('W') ? c.wide(value) : utf16(c.narrow(value));
+            return name.ends_with('W') ? c.wide(value) : acp::decode(c.narrow(value));
         if (!resources) throw Invalid{1812};
         const std::array<Va, 4> args{box.module, value, scratch, 0};
         Call query(c.memory, args);

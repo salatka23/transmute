@@ -488,6 +488,13 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
         name = helpers[ordinal - 410];
     }
     if (name.empty()) name = SystemServices::ordinal(library,ordinal);
+    if (name.empty() && library == "riched20.dll" && ordinal >= 2 && ordinal <= 10) {
+        constexpr std::string_view exports[]{
+            "IID_IRichEditOle","IID_IRichEditOleCallback","CreateTextServices","IID_ITextServices",
+            "IID_ITextHost","IID_ITextHost2","REExtendedRegisterClass","RichEdit10ANSIWndProc","RichEditANSIWndProc"
+        };
+        name = exports[ordinal - 2];
+    }
     if (name.empty()) name = "#" + std::to_string(ordinal);
     ImportBinding::Kind kind;
     if (!system_library(library)) kind = ImportBinding::External;
@@ -497,6 +504,7 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
                                            name == "g_rgSCardRawPci"))
         kind = ImportBinding::Data;
     else if (library == "msvcp140.dll" && msvcp_data_export(name)) kind = ImportBinding::Data;
+    else if (is_richedit_data(library,name)) kind = ImportBinding::Data;
     else kind = system_export(library,name) ? ImportBinding::Service : ImportBinding::Missing;
     return {std::move(library),std::move(name),kind};
 }
@@ -529,7 +537,8 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     const auto& name = entry.target;
     if (entry.kind == ImportBinding::Data)
         return entry.library == "winscard.dll" ? smartcard_data(name)
-             : entry.library == "msvcp140.dll" ? msvcp_data(name) : crt_data(name);
+             : entry.library == "msvcp140.dll" ? msvcp_data(name)
+             : is_richedit_data(entry.library,name) ? richedit_data(name) : crt_data(name);
     // A cached static import can be an unsupported-service trap. Never
     // publish that slot as an export to a dynamic caller.
     const bool available = entry.kind == ImportBinding::Service;

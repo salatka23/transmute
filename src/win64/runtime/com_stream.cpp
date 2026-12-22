@@ -40,7 +40,7 @@ struct Stat {
 static_assert(sizeof(Stat)==80 && offsetof(Stat,mode)==48);
 
 // https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-createstreamonhglobal
-// The guest handle, including all GlobalLock and GlobalReAlloc
+// The guest handle, movable or fixed, including all GlobalLock and GlobalReAlloc
 // bookkeeping, is shared by the stream and clones. No host storage aliases it.
 struct Storage {
     VirtualMemory& vm;

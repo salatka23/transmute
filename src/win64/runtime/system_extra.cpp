@@ -166,6 +166,33 @@ Va Runtime::smartcard_data(std::string_view name) {
     return data;
 }
 
+namespace {
+struct RichId { std::string_view name; std::array<std::uint8_t,16> id; };
+constexpr RichId rich_ids[]{
+    {"IID_IRichEditOle",{0x00,0x0d,0x02,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46}},
+    {"IID_IRichEditOleCallback",{0x03,0x0d,0x02,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46}},
+    {"IID_ITextServices",{0x40,0xf7,0x33,0x8d,0x58,0xcf,0xce,0x11,0xa8,0x9d,0,0xaa,0,0x6c,0xad,0xc5}},
+    {"IID_ITextHost",{0xf4,0x70,0xe6,0x13,0x5a,0x1a,0xcf,0x11,0xab,0xeb,0,0xaa,0,0xb6,0x5e,0xa1}},
+    {"IID_ITextHost2",{0xf5,0x70,0xe6,0x13,0x5a,0x1a,0xcf,0x11,0xab,0xeb,0,0xaa,0,0xb6,0x5e,0xa1}}
+};
+}
+
+bool Runtime::is_richedit_data(std::string_view library, std::string_view name) {
+    return (library == "riched20.dll" || library == "msftedit.dll") &&
+           std::ranges::any_of(rich_ids,[&](const RichId& id) { return id.name == name; });
+}
+
+Va Runtime::richedit_data(std::string_view name) {
+    std::lock_guard lock(crt_mutex_);
+    auto& data = crt_data_["riched20!"+std::string(name)];
+    if (!data) {
+        data = vm_.allocate(16,true);
+        if (!data) throw std::runtime_error("RichEdit identifier allocation failed");
+        memory_.write(data,std::ranges::find(rich_ids,name,&RichId::name)->id);
+    }
+    return data;
+}
+
 std::optional<Va> Runtime::system_extra_api(std::string_view library, std::string_view name, Call& c,
                                             GuestThread& t) {
     if (!system_extra_export(library,name)) return std::nullopt;

@@ -51,6 +51,7 @@
   "dsound_test:ds3d8",
   "dswave_test:dswave",
   "dwmapi_test:dwmapi",
+  "dwrite_test:analyzer",
   "dxcore_test:dxcore",
   "dxdiagn_test:provider",
   "explorer.exe_test:explorer",
@@ -64,13 +65,17 @@
   "gameux_test:gameexplorer",
   "gameux_test:gamestatistics",
   "gdi32_test:brush",
+  "gdi32_test:clipping",
   "gdi32_test:generated",
   "gdi32_test:mapping",
+  "gdi32_test:path",
   "gdi32_test:pen",
+  "gdiplus_test:brush",
   "gdiplus_test:graphicspath",
   "gdiplus_test:matrix",
   "gdiplus_test:pathiterator",
   "gdiplus_test:pen",
+  "gdiplus_test:region",
   "gdiplus_test:stringformat",
   "geolocation_test:geolocator",
   "graphicscapture_test:graphicscapture",
@@ -84,6 +89,7 @@
   "jsproxy_test:jsproxy",
   "kernel32_test:generated",
   "kernel32_test:power",
+  "kernel32_test:time",
   "kernel32_test:timer",
   "kernelbase_test:file",
   "kernelbase_test:process",
@@ -102,6 +108,7 @@
   "mscoree_test:metahost",
   "mscoree_test:mscoree",
   "msctf_test:inputprocessor",
+  "msftedit_test:richole",
   "mshtml_test:events",
   "mshtml_test:htmldoc",
   "mshtml_test:htmllocation",
@@ -162,6 +169,7 @@
   "reg.exe_test:copy",
   "reg.exe_test:delete",
   "regedit.exe_test:regedit",
+  "riched20_test:txtsrv",
   "riched32_test:editor",
   "rpcrt4_test:generated",
   "sc.exe_test:sc",
@@ -187,6 +195,7 @@
   "ucrtbase_test:scanf",
   "uianimation_test:uianimation",
   "urlmon_test:generated",
+  "user32_test:broadcast",
   "user32_test:generated",
   "user32_test:resource",
   "user32_test:uitools",
@@ -490,7 +499,7 @@
   "comctl32_test:animate": {
    "state": "failed",
    "executed": 16,
-   "failures": 6
+   "failures": 3
   },
   "comctl32_test:button": {
    "state": "failed",
@@ -499,13 +508,13 @@
   },
   "comctl32_test:combo": {
    "state": "failed",
-   "executed": 115,
-   "failures": 68
+   "executed": 167,
+   "failures": 27
   },
   "comctl32_test:datetime": {
    "state": "failed",
-   "executed": 154,
-   "failures": 104
+   "executed": 656,
+   "failures": 2
   },
   "comctl32_test:dpa": {
    "state": "crash",
@@ -519,8 +528,8 @@
   },
   "comctl32_test:header": {
    "state": "failed",
-   "executed": 353,
-   "failures": 274
+   "executed": 629,
+   "failures": 108
   },
   "comctl32_test:imagelist": {
    "state": "crash",
@@ -539,8 +548,8 @@
   },
   "comctl32_test:listview": {
    "state": "failed",
-   "executed": 2329,
-   "failures": 1590
+   "executed": 3877,
+   "failures": 654
   },
   "comctl32_test:misc": {
    "state": "crash",
@@ -549,8 +558,8 @@
   },
   "comctl32_test:monthcal": {
    "state": "failed",
-   "executed": 405,
-   "failures": 276
+   "executed": 1922,
+   "failures": 20
   },
   "comctl32_test:mru": {
    "state": "clean",
@@ -559,8 +568,8 @@
   },
   "comctl32_test:pager": {
    "state": "failed",
-   "executed": 708,
-   "failures": 372
+   "executed": 2110,
+   "failures": 502
   },
   "comctl32_test:progress": {
    "state": "failed",
@@ -568,14 +577,14 @@
    "failures": 68
   },
   "comctl32_test:propsheet": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 1238,
+   "failures": 8
   },
   "comctl32_test:rebar": {
    "state": "failed",
-   "executed": 21,
-   "failures": 16
+   "executed": 190,
+   "failures": 42
   },
   "comctl32_test:static": {
    "state": "failed",
@@ -585,12 +594,12 @@
   "comctl32_test:status": {
    "state": "failed",
    "executed": 519,
-   "failures": 72
+   "failures": 67
   },
   "comctl32_test:subclass": {
    "state": "failed",
-   "executed": 296,
-   "failures": 100
+   "executed": 302,
+   "failures": 67
   },
   "comctl32_test:syslink": {
    "state": "failed",
@@ -598,9 +607,9 @@
    "failures": 1
   },
   "comctl32_test:tab": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 4837,
+   "failures": 6
   },
   "comctl32_test:taskdialog": {
    "state": "failed",
@@ -608,9 +617,9 @@
    "failures": 1
   },
   "comctl32_test:toolbar": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 1739,
+   "failures": 32
   },
   "comctl32_test:tooltips": {
    "state": "failed",
@@ -618,9 +627,9 @@
    "failures": 271
   },
   "comctl32_test:trackbar": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 1641,
+   "failures": 5
   },
   "comctl32_test:treeview": {
    "state": "crash",
@@ -629,8 +638,8 @@
   },
   "comctl32_test:updown": {
    "state": "failed",
-   "executed": 149,
-   "failures": 91
+   "executed": 388,
+   "failures": 62
   },
   "comdlg32_test:filedlg": {
    "state": "crash",
@@ -639,8 +648,8 @@
   },
   "comdlg32_test:finddlg": {
    "state": "failed",
-   "executed": 43,
-   "failures": 20
+   "executed": 35,
+   "failures": 11
   },
   "comdlg32_test:fontdlg": {
    "state": "failed",
@@ -782,8 +791,8 @@
   },
   "d3d8_test:device": {
    "state": "failed",
-   "executed": 56870,
-   "failures": 95
+   "executed": 56875,
+   "failures": 92
   },
   "d3d8_test:stateblock": {
    "state": "clean",
@@ -797,13 +806,13 @@
   },
   "d3d9_test:d3d9ex": {
    "state": "failed",
-   "executed": 2640,
-   "failures": 236
+   "executed": 2648,
+   "failures": 230
   },
   "d3d9_test:device": {
    "state": "failed",
-   "executed": 160331,
-   "failures": 643
+   "executed": 160342,
+   "failures": 637
   },
   "d3d9_test:stateblock": {
    "state": "failed",
@@ -856,23 +865,23 @@
   },
   "ddraw_test:ddraw1": {
    "state": "failed",
-   "executed": 6351,
-   "failures": 93
+   "executed": 6360,
+   "failures": 77
   },
   "ddraw_test:ddraw2": {
    "state": "failed",
-   "executed": 6665,
-   "failures": 102
+   "executed": 6674,
+   "failures": 81
   },
   "ddraw_test:ddraw4": {
    "state": "failed",
-   "executed": 6910,
-   "failures": 102
+   "executed": 6919,
+   "failures": 80
   },
   "ddraw_test:ddraw7": {
    "state": "failed",
-   "executed": 34743,
-   "failures": 164
+   "executed": 34752,
+   "failures": 143
   },
   "ddraw_test:ddrawmodes": {
    "state": "clean",
@@ -1061,8 +1070,8 @@
    "failures": 1
   },
   "dwrite_test:analyzer": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 9868,
    "failures": 0
   },
   "dwrite_test:font": {
@@ -1071,9 +1080,9 @@
    "failures": 0
   },
   "dwrite_test:layout": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 11316,
+   "failures": 1
   },
   "dxcore_test:dxcore": {
    "state": "skipped",
@@ -1156,40 +1165,40 @@
    "failures": 0
   },
   "gdi32_test:bitmap": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 1546328,
+   "failures": 108
   },
   "gdi32_test:brush": {
    "state": "failed",
    "executed": 699,
-   "failures": 566
+   "failures": 2
   },
   "gdi32_test:clipping": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!SetMetaRgn"
+   "state": "clean",
+   "executed": 129,
+   "failures": 0
   },
   "gdi32_test:dc": {
    "state": "failed",
-   "executed": 1645,
-   "failures": 1142
+   "executed": 1646,
+   "failures": 1076
   },
   "gdi32_test:dib": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 2369757,
+   "failures": 1578
   },
   "gdi32_test:font": {
    "state": "failed",
-   "executed": 74658,
-   "failures": 1775
+   "executed": 120568,
+   "failures": 85
   },
   "gdi32_test:gdiobj": {
-   "state": "crash",
+   "state": "unimplemented",
    "executed": 0,
-   "failures": 0
+   "failures": 0,
+   "service": "gdi32.dll!GetColorSpace"
   },
   "gdi32_test:generated": {
    "state": "clean",
@@ -1200,58 +1209,58 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "gdi32.dll!EnumICMProfilesA"
+   "service": "gdi32.dll!SetICMProfileA"
   },
   "gdi32_test:mapping": {
-   "state": "failed",
-   "executed": 124,
-   "failures": 27
+   "state": "clean",
+   "executed": 477,
+   "failures": 0
   },
   "gdi32_test:metafile": {
-   "state": "crash",
+   "state": "unimplemented",
    "executed": 0,
-   "failures": 0
+   "failures": 0,
+   "service": "gdi32.dll!EnumMetaFile"
   },
   "gdi32_test:palette": {
    "state": "failed",
    "executed": 1618,
-   "failures": 535
+   "failures": 530
   },
   "gdi32_test:path": {
-   "state": "failed",
-   "executed": 1975,
-   "failures": 825
+   "state": "clean",
+   "executed": 2152,
+   "failures": 0
   },
   "gdi32_test:pen": {
-   "state": "failed",
-   "executed": 522,
-   "failures": 112
+   "state": "clean",
+   "executed": 907,
+   "failures": 0
   },
   "gdiplus_test:brush": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 1178,
    "failures": 0
   },
   "gdiplus_test:customlinecap": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 123,
+   "failures": 2
   },
   "gdiplus_test:font": {
    "state": "failed",
-   "executed": 610,
-   "failures": 152
+   "executed": 779,
+   "failures": 4
   },
   "gdiplus_test:graphics": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "gdiplus.dll!GdipDrawImageFX"
+   "state": "failed",
+   "executed": 5676,
+   "failures": 3
   },
   "gdiplus_test:graphicspath": {
    "state": "failed",
-   "executed": 874,
-   "failures": 377
+   "executed": 1115,
+   "failures": 233
   },
   "gdiplus_test:image": {
    "state": "crash",
@@ -1259,34 +1268,34 @@
    "failures": 0
   },
   "gdiplus_test:matrix": {
-   "state": "failed",
+   "state": "clean",
    "executed": 115,
-   "failures": 7
+   "failures": 0
   },
   "gdiplus_test:metafile": {
    "state": "failed",
-   "executed": 281,
-   "failures": 193
+   "executed": 284,
+   "failures": 187
   },
   "gdiplus_test:pathiterator": {
-   "state": "failed",
+   "state": "clean",
    "executed": 253,
-   "failures": 211
+   "failures": 0
   },
   "gdiplus_test:pen": {
-   "state": "failed",
-   "executed": 258,
-   "failures": 146
+   "state": "clean",
+   "executed": 257,
+   "failures": 0
   },
   "gdiplus_test:region": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 6031,
    "failures": 0
   },
   "gdiplus_test:stringformat": {
-   "state": "failed",
+   "state": "clean",
    "executed": 142,
-   "failures": 52
+   "failures": 0
   },
   "geolocation_test:geolocator": {
    "state": "clean",
@@ -1543,7 +1552,7 @@
   "kernel32_test:time": {
    "state": "failed",
    "executed": 2247,
-   "failures": 566
+   "failures": 60
   },
   "kernel32_test:timer": {
    "state": "clean",
@@ -1698,8 +1707,8 @@
    "failures": 0
   },
   "msftedit_test:richole": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 36,
    "failures": 0
   },
   "mshtml_test:activex": {
@@ -2200,9 +2209,9 @@
    "failures": 0
   },
   "ole32_test:hglobalstream": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 277,
+   "failures": 40
   },
   "ole32_test:marshal": {
    "state": "crash",
@@ -2332,9 +2341,10 @@
    "failures": 0
   },
   "opengl32_test:opengl": {
-   "state": "crash",
+   "state": "unimplemented",
    "executed": 0,
-   "failures": 0
+   "failures": 0,
+   "service": "opengl32.dll!wglCopyContext"
   },
   "packager_test:oleobj": {
    "state": "crash",
@@ -2460,24 +2470,24 @@
    "failures": 891
   },
   "riched20_test:editor": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 10684,
+   "failures": 3
   },
   "riched20_test:richole": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 183120,
+   "failures": 1828
   },
   "riched20_test:txtsrv": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 212,
    "failures": 0
   },
   "riched32_test:editor": {
-   "state": "failed",
+   "state": "clean",
    "executed": 828,
-   "failures": 224
+   "failures": 0
   },
   "rpcrt4_test:cstub": {
    "state": "unimplemented",
@@ -2971,10 +2981,9 @@
    "failures": 0
   },
   "user32_test:broadcast": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!BroadcastSystemMessageA"
+   "state": "clean",
+   "executed": 32,
+   "failures": 0
   },
   "user32_test:class": {
    "state": "crash",
@@ -2983,40 +2992,39 @@
   },
   "user32_test:clipboard": {
    "state": "failed",
-   "executed": 54787,
-   "failures": 903
+   "executed": 54832,
+   "failures": 931
   },
   "user32_test:combo": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 414,
+   "failures": 2
   },
   "user32_test:cursoricon": {
-   "state": "crash",
+   "state": "unimplemented",
    "executed": 0,
-   "failures": 0
+   "failures": 0,
+   "service": "user32.dll!PrivateExtractIconsA"
   },
   "user32_test:dce": {
    "state": "failed",
-   "executed": 204,
-   "failures": 68
+   "executed": 212,
+   "failures": 60
   },
   "user32_test:dde": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 24,
-   "failures": 0,
-   "service": "user32.dll!DdeAccessData"
+   "failures": 0
   },
   "user32_test:dialog": {
+   "state": "failed",
+   "executed": 410,
+   "failures": 135
+  },
+  "user32_test:edit": {
    "state": "crash",
    "executed": 0,
    "failures": 0
-  },
-  "user32_test:edit": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!GdiGetCharDimensions"
   },
   "user32_test:generated": {
    "state": "clean",
@@ -3024,28 +3032,24 @@
    "failures": 0
   },
   "user32_test:input": {
-   "state": "unimplemented",
+   "state": "timeout",
    "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!SetDoubleClickTime"
+   "failures": 0
   },
   "user32_test:listbox": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!DlgDirListA"
+   "state": "failed",
+   "executed": 1391,
+   "failures": 398
   },
   "user32_test:menu": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!LoadMenuIndirectA"
+   "failures": 0
   },
   "user32_test:monitor": {
-   "state": "unimplemented",
-   "executed": 40,
-   "failures": 24,
-   "service": "user32.dll!SetUserObjectInformationW"
+   "state": "failed",
+   "executed": 796,
+   "failures": 152
   },
   "user32_test:msg": {
    "state": "timeout",
@@ -3058,24 +3062,24 @@
    "failures": 42
   },
   "user32_test:scroll": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 293,
+   "failures": 99
   },
   "user32_test:static": {
    "state": "failed",
-   "executed": 362,
-   "failures": 45
+   "executed": 437,
+   "failures": 9
   },
   "user32_test:sysparams": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 6914,
+   "failures": 398
   },
   "user32_test:text": {
    "state": "failed",
-   "executed": 860,
-   "failures": 85
+   "executed": 903,
+   "failures": 2
   },
   "user32_test:uitools": {
    "state": "failed",
@@ -3083,15 +3087,15 @@
    "failures": 1
   },
   "user32_test:win": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "timeout",
+   "executed": 10,
+   "failures": 9
   },
   "user32_test:winstation": {
    "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!EnumDesktopsA"
+   "executed": 6,
+   "failures": 2,
+   "service": "user32.dll!GetUserObjectSecurity"
   },
   "user32_test:wsprintf": {
    "state": "failed",
@@ -3108,7 +3112,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "usp10.dll!ScriptItemize"
+   "service": "kernel32.dll!EnumLanguageGroupLocalesA"
   },
   "uxtheme_test:system": {
    "state": "unimplemented",
@@ -3168,9 +3172,9 @@
    "failures": 0
   },
   "vulkan-1_test:vulkan": {
-   "state": "failed",
-   "executed": 1208,
-   "failures": 42
+   "state": "crash",
+   "executed": 0,
+   "failures": 0
   },
   "wbemdisp_test:wbemdisp": {
    "state": "crash",
@@ -3323,10 +3327,9 @@
    "failures": 0
   },
   "winhttp_test:notification": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "winhttp.dll!WinHttpSetStatusCallback"
+   "failures": 0
   },
   "winhttp_test:url": {
    "state": "crash",
@@ -3337,7 +3340,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "winhttp.dll!WinHttpSetStatusCallback"
+   "service": "winhttp.dll!WinHttpSetDefaultProxyConfiguration"
   },
   "wininet_test:ftp": {
    "state": "skipped",

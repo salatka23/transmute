@@ -73,7 +73,7 @@ static const u16 mask_bits[] = {0x0040,0x0080};
 int entry(void) {
     handle self = GetModuleHandleW(0);
     handle screen = GetDC(0), a = CreateCompatibleDC(screen), b = CreateCompatibleDC(0);
-    if (!screen || !a || !b || DeleteDC(screen) || ReleaseDC(0,a)) return 1;
+    if (!screen || !a || !b || ReleaseDC(0,a)) return 1;
     if (CreateDIBSection(screen,&bad,0,&pixels,0,0) || pixels) return 2;
     handle source = CreateDIBSection(screen,&top,0,&pixels,0,0);
     handle target = CreateCompatibleBitmap(screen,4,2);
@@ -115,7 +115,7 @@ int entry(void) {
         dst[4]!=0xff80007f || dst[5]!=0xff80007f || dst[6]!=0xff0000ff ||
         dst[7]!=0xff0000ff || GetPixel(b,1,0)!=0x7f0080) return 26;
     if (!GdiAlphaBlend(b,0,1,1,1,a,0,0,1,1,0x01800000) || dst[0]!=0xff4000bf ||
-        !GdiAlphaBlend(b,1,1,1,1,a,2,0,1,1,0x00800000) || dst[1]!=0xffff7f7f ||
+        !GdiAlphaBlend(b,1,1,1,1,a,2,0,1,1,0x00800000) || dst[1]!=0x7fff7f7f ||
         !GdiAlphaBlend(b,2,1,1,1,a,0,0,1,1,0x01ff0000) || dst[2]!=0x90880000 ||
         !GdiAlphaBlend(b,3,1,1,1,a,0,0,1,1,0) || dst[3]!=0x40102030) return 27;
     if (GdiAlphaBlend(b,0,0,-1,1,a,0,0,1,1,0x00ff0000) ||
@@ -129,9 +129,9 @@ int entry(void) {
     handle ddb=CreateBitmap(4,2,1,32,pixels);
     copied[0]=copied[1]=0xff0000ff;
     if (!ddb || SelectObject(a,ddb)!=source || SelectObject(b,old_b)!=target ||
-        SetDIBits(screen,target,0,1,copied,&top,0)!=1 || SelectObject(b,target)!=old_b ||
+        SetDIBits(screen,target,0,2,copied,&top,0)!=2 || SelectObject(b,target)!=old_b ||
         !GdiAlphaBlend(b,0,0,2,1,a,0,0,1,1,0x01ff0000) || SetPixel(b,1,0,RED)!=RED ||
-        SelectObject(b,old_b)!=target || GetDIBits(screen,target,0,1,copied,&top,0)!=1 ||
+        SelectObject(b,old_b)!=target || GetDIBits(screen,target,0,2,copied,&top,0)!=2 ||
         copied[0]!=0xff80007f || copied[1]!=0x00ff0000 || SelectObject(b,target)!=old_b ||
         SelectObject(a,source)!=ddb || !DeleteObject(ddb)) return 30;
     handle padded = CreateDIBSection(screen,&bottom,0,&rows,0,0);

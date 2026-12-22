@@ -15,9 +15,9 @@ class Gui;
 class VirtualMemory;
 
 // The GDI+ flat API (gdiplus.dll). Objects are process-local records behind
-// opaque guest handles. Images keep premultiplied 32-bit pixels in host
-// memory; drawing uses CoreGraphics and CoreText offscreen, either on such
-// an image or on a GDI device context borrowed synchronously from Gui.
+// opaque guest handles. Images keep their pixels in the format they were made
+// with; drawing uses CoreGraphics and CoreText offscreen for coverage, either
+// on such an image or on a GDI device context borrowed from Gui.
 class GdiPlus {
 public:
     using RegisterService = std::function<Va(std::string_view)>;

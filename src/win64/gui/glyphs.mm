@@ -1,3 +1,4 @@
+#include "win64/gui/fonts.hpp"
 #include "win64/gui/glyphs.hpp"
 
 #import <CoreText/CoreText.h>
@@ -9,11 +10,9 @@ namespace transmute::win64::offscreen {
 namespace {
 
 struct Font {
+    std::shared_ptr<const fonts::Realized> realized;
     CTFontRef font;
-    explicit Font(Style style) : font(static_cast<CTFontRef>(copy_font(style))) {}
-    ~Font() { CFRelease(font); }
-    Font(const Font&) = delete;
-    Font& operator=(const Font&) = delete;
+    explicit Font(const Style& style) : realized(fonts::realize(style)), font(static_cast<CTFontRef>(realized->font)) {}
 };
 
 std::u16string text(CFStringRef value) {
@@ -44,17 +43,7 @@ std::vector<GlyphBox> glyph_boxes(Style style, std::span<const char32_t> codes, 
         Font face(style);
         std::vector<CGGlyph> glyphs(codes.size());
         for (std::size_t i = 0; i < codes.size(); ++i) {
-            if (indices) { glyphs[i] = CGGlyph(codes[i]); continue; }
-            UniChar units[2];
-            CFIndex count = 1;
-            const auto ch = codes[i];
-            if (ch >= 0x10000) {
-                units[0] = UniChar(0xd800 + ((ch - 0x10000) >> 10));
-                units[1] = UniChar(0xdc00 + ((ch - 0x10000) & 0x3ff));
-                count = 2;
-            } else units[0] = UniChar(ch);
-            CGGlyph found[2]{};
-            if (CTFontGetGlyphsForCharacters(face.font, units, found, count)) glyphs[i] = found[0];
+            glyphs[i] = indices ? CGGlyph(codes[i]) : face.realized->glyph(codes[i]).id;
         }
         std::vector<CGSize> advances(glyphs.size());
         std::vector<CGRect> rects(glyphs.size());
@@ -94,6 +83,9 @@ FontFacts font_facts(Style style) {
         f.family = text(CTFontCopyName(font, kCTFontFamilyNameKey));
         f.style = text(CTFontCopyName(font, kCTFontStyleNameKey));
         f.full = text(CTFontCopyName(font, kCTFontFullNameKey));
+        f.typo_ascent = f.ascent;
+        f.typo_descent = f.descent;
+        f.typo_leading = f.leading;
         // OS/2 supplies the weight class, selection and embedding flags,
         // PANOSE classification and script and strikeout geometry.
         const auto os2 = bytes(CTFontCopyTable(font, kCTFontTableOS2, kCTFontTableOptionNoOptions));
@@ -113,6 +105,9 @@ FontFacts font_facts(Style style) {
             f.strikeout_position = s16(os2, 28) * scale;
             std::copy_n(os2.begin() + 32, 10, f.panose.begin());
             f.selection = u16(os2, 62);
+            f.typo_ascent = s16(os2, 68) * scale;
+            f.typo_descent = -s16(os2, 70) * scale;
+            f.typo_leading = s16(os2, 72) * scale;
         } else {
             f.strikeout_size = f.underline_thickness;
             f.strikeout_position = f.x_height / 2;
@@ -124,31 +119,8 @@ FontFacts font_facts(Style style) {
 }
 
 std::vector<PathElement> glyph_path(Style style, unsigned glyph) {
-    @autoreleasepool {
-        Font face(style);
-        std::vector<PathElement> out;
-        auto path = CTFontCreatePathForGlyph(face.font, CGGlyph(glyph), nullptr);
-        if (!path) return out;
-        CGPathApply(path, &out, [](void* info, const CGPathElement* e) {
-            auto& list = *static_cast<std::vector<PathElement>*>(info);
-            PathElement element;
-            int points = 0;
-            switch (e->type) {
-            case kCGPathElementMoveToPoint: element.kind = 0; points = 1; break;
-            case kCGPathElementAddLineToPoint: element.kind = 1; points = 1; break;
-            case kCGPathElementAddQuadCurveToPoint: element.kind = 2; points = 2; break;
-            case kCGPathElementAddCurveToPoint: element.kind = 3; points = 3; break;
-            case kCGPathElementCloseSubpath: element.kind = 4; break;
-            }
-            for (int i = 0; i < points; ++i) {
-                element.x[i] = e->points[i].x;
-                element.y[i] = e->points[i].y;
-            }
-            list.push_back(element);
-        });
-        CGPathRelease(path);
-        return out;
-    }
+    const Font face(style);
+    return fonts::outline({face.font, std::uint16_t(glyph), 0, 0});
 }
 
 std::vector<std::uint8_t> glyph_coverage(Style style, unsigned glyph, int left, int top, int width, int height,

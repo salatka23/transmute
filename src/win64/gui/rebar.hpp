@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/gui/bitmaps.hpp"
+#include "win64/gui/message_acp.hpp"
 #include "win64/runtime/files.hpp"
 
 #include <algorithm>
@@ -79,7 +80,7 @@ struct Rebar {
                         m.write(ptr+n,std::uint8_t{});
                     }
                 }
-            } else if (ptr) b.text=wide ? c.wide(ptr) : utf16(c.narrow(ptr));
+            } else if (ptr) b.text=wide ? c.wide(ptr) : acp::decode(c.narrow(ptr));
             else b.text.clear();
         }
         field(8,36,b.image);

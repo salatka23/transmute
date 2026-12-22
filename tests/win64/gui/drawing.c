@@ -195,7 +195,7 @@ static void mixing(void) {
         CHECK(MoveToEx(dc,x,1,0) && LineTo(dc,x+3,1) && Rectangle(dc,x,3,x+3,9));
     }
     CHECK(SetROP2(dc,7)==16 && MoveToEx(dc,3,12,0) && LineTo(dc,39,12));
-    CHECK(MoveToEx(dc,3,12,0) && LineTo(dc,39,12)); // XOR cancels RGB, touched alpha is cleared.
+    CHECK(MoveToEx(dc,3,12,0) && LineTo(dc,39,12)); // XOR twice restores the pixels.
     CHECK(SetROP2(dc,13)==7 && Rectangle(dc,8,15,8,28) && Ellipse(dc,3,18,30,18));
     handle wide=CreatePen(0,5,BLUE);
     CHECK(wide && SelectObject(dc,wide)==pen && ExcludeClipRect(dc,20,20,23,23)==3);

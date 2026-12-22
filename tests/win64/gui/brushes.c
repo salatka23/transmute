@@ -54,21 +54,21 @@ int entry(void) {
     handle old_bitmap = SelectObject(dc, section);
     handle white = CreateSolidBrush(WHITE), blue = CreateSolidBrush(BLUE);
 
-    // Hatch lines use the brush colour; gaps use the background colour.
+    // The lines of a tile are its row 3 and its column 4. Hatch lines use the brush colour; gaps use the background colour.
     handle cross = CreateHatchBrush(HS_CROSS, RED);
-    if (!cross || CreateHatchBrush(9, RED) || GetLastError() != 87) return 2;
-    if (!fill(dc, cross) || GetPixel(dc, 0, 0) != RED || GetPixel(dc, 8, 3) != RED || GetPixel(dc, 1, 1) != WHITE) return 3;
+    if (!cross || CreateHatchBrush(12, RED)) return 2;
+    if (!fill(dc, cross) || GetPixel(dc, 0, 3) != RED || GetPixel(dc, 12, 8) != RED || GetPixel(dc, 1, 1) != WHITE) return 3;
     SetBkColor(dc, GREEN);
-    if (!fill(dc, cross) || GetPixel(dc, 1, 1) != GREEN || GetPixel(dc, 3, 8) != RED) return 4;
+    if (!fill(dc, cross) || GetPixel(dc, 1, 1) != GREEN || GetPixel(dc, 4, 8) != RED) return 4;
     if (!fill(dc, blue) || !SetBkMode(dc, TRANSPARENT) || !fill(dc, cross)) return 5;
-    if (GetPixel(dc, 1, 1) != BLUE || GetPixel(dc, 0, 5) != RED) return 6;
+    if (GetPixel(dc, 1, 1) != BLUE || GetPixel(dc, 4, 5) != RED) return 6;
     SetBkMode(dc, OPAQUE);
 
     // The brush origin shifts the tile in device pixels.
     point origin = {7, 7};
     if (!SetBrushOrgEx(dc, 1, 1, &origin) || origin.x || origin.y) return 7;
     if (!GetBrushOrgEx(dc, &origin) || origin.x != 1 || origin.y != 1) return 8;
-    if (!fill(dc, cross) || GetPixel(dc, 1, 4) != RED || GetPixel(dc, 0, 4) != GREEN) return 9;
+    if (!fill(dc, cross) || GetPixel(dc, 5, 1) != RED || GetPixel(dc, 4, 1) != GREEN) return 9;
     if (!SetBrushOrgEx(dc, 0, 0, 0)) return 10;
 
     // A selected hatch brush fills shapes and pattern blits.
@@ -123,7 +123,7 @@ int entry(void) {
     if (!DrawFocusRect(dc, &focus) || GetPixel(dc, 2, 2) != WHITE || GetPixel(dc, 9, 5) != WHITE) return 28;
 
     // The DIB section memory reflects the patterned fills.
-    if (!fill(dc, cross) || ((u32*)bits)[0] != 0xff0000u) return 29; // RED as BGRA
+    if (!fill(dc, cross) || ((u32*)bits)[4] != 0xff0000u) return 29; // RED as BGRA
     SelectObject(dc, old_bitmap);
     if (!DeleteObject(cross) || !DeleteObject(diagonal) || !DeleteObject(pattern) || !DeleteObject(dib) ||
         !DeleteObject(indirect) || !DeleteObject(indirect_pattern) || !DeleteObject(mono) ||

@@ -11,8 +11,9 @@
 #include "win64/gui/theme.hpp"
 #include "win64/gui/gdi_paths.hpp"
 #include "win64/gui/gdi_extras.hpp"
+#include "win64/gui/gdi_text.hpp"
 #include "win64/gui/gdi_text_info.hpp"
-#include "win64/gui/richedit.hpp"
+#include "win64/gui/richedit_com.hpp"
 #include "win64/gui/spooler.hpp"
 #include "win64/gui/accessibility.hpp"
 #include "win64/runtime/desktop_services.hpp"
@@ -59,12 +60,12 @@ Name gui_module(Name name) {
         "ScaleViewportExtEx","GetCurrentObject","GetTextFaceW","GetTextFaceA","GetLayout","SetLayout",
         "GetGraphicsMode","SetGraphicsMode","GetTextCharacterExtra","SetTextCharacterExtra",
         "GetRandomRgn","OffsetClipRgn","GetDCOrgEx","GetNearestColor",
-        "CreateHatchBrush","CreatePatternBrush","CreateDIBPatternBrushPt","CreateBrushIndirect",
+        "CreateHatchBrush","CreatePatternBrush","CreateDIBPatternBrushPt","CreateDIBPatternBrush","CreateBrushIndirect","SetMetaRgn","GetMetaRgn",
         "SetBrushOrgEx","GetBrushOrgEx","UnrealizeObject","GetObjectType",
         "CreateEllipticRgn","CreateEllipticRgnIndirect","CreateRoundRectRgn","CreatePolygonRgn",
         "CreatePolyPolygonRgn","SetRectRgn","EqualRgn","GetRegionData","ExtCreateRegion","FillRgn",
         "PaintRgn","FrameRgn","InvertRgn",
-        "CreateDCW","CreateDCA","CreateICW","CreateICA","GetICMProfileW","GetICMProfileA",
+        "CreateDCW","CreateDCA","CreateICW","CreateICA","GetICMProfileW","GetICMProfileA","SetICMMode","EnumICMProfilesW","EnumICMProfilesA",
         "CreatePalette","CreateHalftonePalette",
         "GetPaletteEntries","SetPaletteEntries","AnimatePalette","ResizePalette","GetNearestPaletteIndex",
         "SelectPalette","RealizePalette","GetSystemPaletteEntries","GetSystemPaletteUse","SetSystemPaletteUse",
@@ -74,14 +75,14 @@ Name gui_module(Name name) {
         "GetCharWidthFloatA","GetCharABCWidthsW","GetCharABCWidthsA","GetCharABCWidthsFloatW",
         "GetCharABCWidthsFloatA","GetCharABCWidthsI","GetCharWidthI","GetGlyphOutlineW","GetGlyphOutlineA",
         "GetOutlineTextMetricsW","GetOutlineTextMetricsA","GetFontData","GetCharacterPlacementW",
-        "GetWorldTransform","SetWorldTransform","ModifyWorldTransform",
+        "GetWorldTransform","SetWorldTransform","ModifyWorldTransform","PlgBlt","GetTransform","SetVirtualResolution","CreateDiscardableBitmap",
         "EnumFontFamiliesW","EnumFontFamiliesA","EnumFontFamiliesExA","TranslateCharsetInfo",
         "AddFontResourceExW","AddFontResourceExA","AddFontResourceW","AddFontResourceA",
         "RemoveFontResourceExW","RemoveFontResourceExA","RemoveFontResourceW","RemoveFontResourceA",
         "AddFontMemResourceEx","RemoveFontMemResourceEx",
         "GetBitmapBits","SetBitmapBits","CreateBitmapIndirect","GetDIBColorTable","SetDIBColorTable",
         "CreateDIBitmap","MaskBlt","GdiGradientFill","GdiTransparentBlt",
-        "Arc","ArcTo","Chord","Pie","PolyBezier","PolyBezierTo","PolyPolygon","PolyPolyline",
+        "Arc","ArcTo","Chord","Pie","PolyBezier","PolyBezierTo","PolyPolygon","PolyPolyline","PolyDraw","AngleArc","SetMiterLimit","GetMiterLimit",
         "SetArcDirection","GetArcDirection","CreatePenIndirect","ExtCreatePen","GetDeviceGammaRamp",
         "SetDeviceGammaRamp","ExtFloodFill","FloodFill","SetDIBitsToDevice",
         "CreateEnhMetaFileW","CreateEnhMetaFileA","CloseEnhMetaFile","DeleteEnhMetaFile",
@@ -108,7 +109,8 @@ Name gui_module(Name name) {
     if (contains(dialogs,name)) return "comdlg32.dll";
     if (spooler::supports(name)) return "winspool.drv";
     if (accessibility::supports(name)) return "oleacc.dll";
-    if (contains(gdi,name) || gdi::paths::Paths::supports(name) || gdi::text_info::supports(name) ||
+    if (contains(gdi,name) || gdi::paths::supports(name) || gdi::text_info::supports(name) ||
+        gdi::text_query(name) ||
         gdi::extras::supports(name))
         return "gdi32.dll";
     if (contains(controls,name) || name.starts_with("ImageList_")) return "comctl32.dll";
@@ -229,7 +231,8 @@ bool Runtime::system_export(Name library, Name name) {
         name == "htons" || name == "htonl" ||
         name == "ntohs" || name == "ntohl") return library == "ws2_32.dll";
     if (Urls::supports(name)) return library == (name.starts_with("WinHttp") ? "winhttp.dll" : "wininet.dll");
-    if (richedit::supports(name))
+    if (name.starts_with("RichEdit.")) return false; // COM methods, reached through vtables
+    if (richedit::supports(name) || richedit::Services::supports(name))
         return library == "riched20.dll" || (library == "msftedit.dll" && name.find("TextServices") != name.npos);
     if (Gui::supports(name)) return library == gui_module(name);
     if (name == "MsgWaitForMultipleObjects" || name == "MsgWaitForMultipleObjectsEx") return library == "user32.dll";
@@ -283,6 +286,7 @@ bool Runtime::system_export(Name library, Name name) {
         return library == "ole32.dll";
     if (Automation::supports(name)) return library == "oleaut32.dll";
     if (DirectWrite::supports(name)) return library == "dwrite.dll";
+    if (Uniscribe::supports(name)) return library == "usp10.dll";
     if (Direct2D::supports(name)) return library == "d2d1.dll";
     if (GdiPlus::supports(name)) return library == "gdiplus.dll";
     if (Graphics::supports(name)) return library == Graphics::owner(name);

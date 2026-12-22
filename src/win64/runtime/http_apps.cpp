@@ -72,7 +72,9 @@ void pass_on(Context& x, Va handle, HttpSessions::Object& object, bool winhttp) 
         const auto text = service::encoded(service::widen(notice.text),wide);
         const auto space = CoreOps::scratch(x,text.size());
         x.m.write(space.address,text.data(),text.size());
-        call_back(x,handle,object,winhttp,notice.status,space.address,Dword(text.size()/(wide ? 2 : 1)));
+        // In characters, with the terminator for WinINet only.
+        const auto length = text.size()/(wide ? 2 : 1) - (winhttp ? 1 : 0);
+        call_back(x,handle,object,winhttp,notice.status,space.address,Dword(length));
     }
 }
 void tell_closed(Context& x, Va handle, HttpSessions::Object& object, bool winhttp) {

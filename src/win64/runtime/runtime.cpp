@@ -1,6 +1,7 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/runtime/locale.hpp"
 #include "win64/runtime/user_formats.hpp"
+#include "win64/gui/richedit_com.hpp"
 #include "win64/runtime/service_table.hpp"
 #include "win64/abi/cxx_eh.hpp"
 #include "win64/runtime/text.hpp"
@@ -98,6 +99,11 @@ Runtime::Runtime(Launch options)
     });
     gui_.bind_threads([this] { return threads_.live_threads().size(); });
     gui_.script(std::move(options_.events));
+    richedit::Hooks rich;
+    rich.service = [this](std::string_view name) { return register_service("riched20.dll",name); };
+    rich.system = [this](Call& c, std::string_view name, std::span<const Va> args) { return nested_service(c,name,args); };
+    rich.type_info = [this](Call& c, unsigned type) { return automation_.type_info(c.memory,richedit::tom_library(),type); };
+    gui_.bind_richedit(std::move(rich));
     com_.bind_clipboard(clipboard_);
     com_.bind_drag([this](std::string_view name) { return register_service("user32.dll",name); });
     com_.bind([this](std::string_view name) { return register_service("ole32.dll",name); });
@@ -105,11 +111,9 @@ Runtime::Runtime(Launch options)
 
     d2d_.bind([this](std::string_view name) { return register_service("d2d1.dll",name); });
     gdiplus_.bind([this](std::string_view name) { return register_service("gdiplus.dll",name); });
-    dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); });
-    dwrite_.bind_gdi([this](std::string_view name, std::span<const Va> args) {
-        Call call(memory_, args);
-        return gui_.dispatch(name, call).value_or(0);
-    });
+    dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); },
+        [this](Call& c, std::string_view name, std::span<const Va> args) { return nested_service(c,name,args); });
+    uniscribe_.bind([this](Call& c, std::string_view name, std::span<const Va> args) { return nested_service(c,name,args); });
     graphics_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
                                   std::span<const std::byte> data) {
         return gui_.present_window(window,width,height,bgra,data);
@@ -143,6 +147,22 @@ Runtime::Runtime(Launch options)
                                 std::span<const std::byte> data) {
         return gui_.present_window(window,width,height,bgra,data);
     });
+}
+
+Va Runtime::nested_service(Call& c, std::string_view name, std::span<const Va> args) {
+    Call nested(c,args);
+    std::optional<Va> result;
+    if (Com::supports(name)) result = com_.dispatch(name,nested,c.teb());
+    if (!result && ResourceApi::supports(name)) result = resources_.dispatch(name,nested);
+    if (!result && Clipboard::supports(name)) result = clipboard_.dispatch(name,nested,c.teb());
+    if (!result && Gui::supports(name)) result = gui_.dispatch(name,nested);
+    if (!result && Automation::supports(name)) result = automation_.dispatch(name,nested,c.teb());
+    if (!result && ProcessApi::supports(name)) result = process_.dispatch(name,nested);
+    if (!result && ThreadApi::supports(name)) result = threads_.dispatch(name,nested);
+    if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,nested);
+    if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,nested);
+    if (!result) throw std::runtime_error("unimplemented nested service " + std::string(name));
+    return *result;
 }
 
 void Runtime::environment() {
@@ -437,7 +457,7 @@ bool Runtime::supports(std::string_view name) {
         FunctionTables::supports(name) || Com::supports(name) || Clipboard::supports(name) || InitOnce::supports(name) ||
         SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) ||
         name == "MsgWaitForMultipleObjects" || name == "MsgWaitForMultipleObjectsEx" ||
-        Direct2D::supports(name) || GdiPlus::supports(name) || DirectWrite::supports(name) || Graphics::supports(name) || !Gl::owner(name).empty() ||
+        Direct2D::supports(name) || GdiPlus::supports(name) || DirectWrite::supports(name) || Uniscribe::supports(name) || Graphics::supports(name) || !Gl::owner(name).empty() ||
         shell_supports(name) || Environment::supports(name) || Multimedia::supports(name) || Urls::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
         Automation::supports(name) || Text::supports(name) || Platform::supports(name) ||
@@ -555,6 +575,7 @@ Runtime::Routes Runtime::find_routes(std::string_view library, std::string_view 
     add(Route::Com,(Com::supports(name) || (library=="ole32.dll" && name.starts_with("COM."))));
     add(Route::Clipboard,Clipboard::supports(name));
     add(Route::Gui,Gui::supports(name));
+    add(Route::Drawing,library=="gdi32.dll" && routes.has(Route::Gui));
     add(Route::Automation,(Automation::supports(name) || (library=="oleaut32.dll" && name.starts_with("AUTO."))));
     add(Route::Text,Text::supports(name));
     add(Route::Toolhelp,(Toolhelp::supports(name) || name=="DuplicateHandle" || name=="SetHandleInformation" || name=="GetHandleInformation"));
@@ -691,6 +712,14 @@ void Runtime::dispatch(GuestThread& t) {
         if (!t.exited) t.complete(*result);
         return;
     }
+    // Drawing calls are frequent, and no stage before the GUI claims them.
+    if (routes.has(Route::Drawing)) {
+        const auto result = gui_.dispatch(name,call,true);
+        if (options_.trace && result) std::fprintf(stderr, "[%llx]   -> %s = %llx (error %u)\n",
+            static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
+            static_cast<unsigned long long>(*result), memory_.read<unsigned>(t.cpu.gs_base + 0x68));
+        if (result) { if (!t.exited) t.complete(*result); return; }
+    }
     // Kernel handle services addressed to a host socket.
     if (routes.has(Route::HostSocket) && system_services_.owns_socket(call.arg(0))) {
         const auto result = system_services_.socket_handle(name,call);
@@ -824,6 +853,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && service.library=="d2d1.dll") result = d2d_.dispatch(name,call);
     if (!result && service.library=="gdiplus.dll") result = gdiplus_.dispatch(name,call);
     if (!result && service.library=="dwrite.dll") result = dwrite_.dispatch(name,call);
+    if (!result && service.library=="usp10.dll") result = uniscribe_.dispatch(name,call);
     if (!result && (service.library=="d3d11.dll" || service.library=="dxgi.dll" || service.library=="d3d9.dll" ||
                     service.library=="d3d8.dll" || service.library=="ddraw.dll"))
         result = graphics_.dispatch(name,call);
@@ -857,7 +887,7 @@ void Runtime::dispatch(GuestThread& t) {
         else result = gui_.wait_for_input(call, unsigned(count), mask, flags, timeout,
                                           count ? std::function<Va(unsigned)>(poll) : std::function<Va(unsigned)>());
     }
-    if (!result && routes.has(Route::Gui)) result = gui_.dispatch(name,call);
+    if (!result && routes.has(Route::Gui)) result = gui_.dispatch(name,call,true);
     if (!result && routes.has(Route::Automation))
         result = automation_.dispatch(name,call,t.cpu.gs_base);
     if (!result && routes.has(Route::Text)) result = Text::dispatch(name,call);

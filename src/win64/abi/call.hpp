@@ -26,7 +26,7 @@ inline thread_local Callout* active_callout{};
 class Call {
     GuestThread* thread_{};
     std::span<const Va> arguments_;
-    bool own_arguments_{};
+    bool own_arguments_{};                    // arguments_ replace the thread's
     unsigned last_error_{}, native_status_{};
 
     template<class T>
@@ -50,9 +50,10 @@ public:
     bool msvcrt{};
     explicit Call(GuestThread& thread) : thread_(&thread), memory(thread.memory) {}
     Call(Memory& m, std::span<const Va> args) : arguments_(args), memory(m) {}
-    // One service uses another: the same guest thread, other arguments.
-    Call(const Call& outer, std::span<const Va> args)
-        : thread_(outer.thread_), arguments_(args), own_arguments_(true), memory(outer.memory) {}
+    // Another service on behalf of the same guest thread, with its own
+    // arguments. Errors and callbacks belong to that thread.
+    Call(const Call& caller, std::span<const Va> args)
+        : thread_(caller.thread_), arguments_(args), own_arguments_(true), memory(caller.memory) {}
 
     // A guest thread issued this call (not a native nested request).
     bool has_thread() const { return thread_ != nullptr; }
@@ -86,6 +87,9 @@ public:
         std::memcpy(&value, &bits, sizeof(T));
         return value;
     }
+
+    // The calling thread's TEB, or 0 without a guest thread.
+    Va teb() const { return thread_ ? thread_->cpu.gs_base : 0; }
 
     // Win64 scalar FP results use XMM0, independent of the integer return
     // slot filled by GuestThread::complete. Copy bits to preserve NaN payloads.

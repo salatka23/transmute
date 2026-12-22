@@ -94,4 +94,10 @@ fetch flameshot "$gh/flameshot-org/flameshot/releases/download/v15.0.0/flameshot
     c07506aafb5a4af6a31177b9e4d001f6d14abbb112dd43a21ff7e636f9958a95 zip
 fetch qview "$gh/jurplel/qView/releases/download/7.1/qView-7.1-win64.zip" \
     dce9dc09be15c003d5bf4a73971b7e66790c66692db163813b9f266341bcaa25 zip
+# Text and imaging (feat/gdi-dwrite-crashes): Scintilla draws with GDI or
+# with DirectWrite and Direct2D; JPEGView draws with GDI and GDI+.
+fetch scite https://www.scintilla.org/wscite570.zip \
+    2a3913b267d1b243715751fa25231bf0dc0cee023823d12311358e08349133f9 zip
+fetch jpegview "$gh/sylikc/jpegview/releases/download/v1.3.46/JPEGView_1.3.46.zip" \
+    ba71d5983b6c9e2dc55abbec0da53be54e67cf3251d6e9d2d8be82fe7d85bbe5 zip
 echo "survey programs ready in $dir"
