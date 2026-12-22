@@ -57,7 +57,7 @@ struct Reader : Object {
     Device device;
     Items options;
     bool own_source{}, started{}, restart{}, flushing{}, closed{};
-    std::vector<std::unique_ptr<ReaderStream>> streams;
+    std::vector<std::shared_ptr<ReaderStream>> streams;
     Gate gate;         // for the streams
     Dword answers{};   // the queue that calls the program back, in order
     std::weak_ptr<Reader> self() { return std::static_pointer_cast<Reader>(shared_from_this()); }
@@ -85,7 +85,7 @@ struct Reader : Object {
         if (const auto hr = Dword(x.invoke(presentation.get(), 33, s)); failed(hr)) return hr;
         const auto count = x.memory.read<Dword>(s);
         for (Dword i = 0; i < count; ++i) {
-            auto t = std::make_unique<ReaderStream>();
+            auto t = std::make_shared<ReaderStream>();
             t->number = i;
             if (const auto hr = Dword(x.invoke(presentation.get(), 34, i, s, s + 8)); failed(hr)) return hr;
             t->selected = x.memory.read<Dword>(s);
@@ -261,17 +261,19 @@ struct Reader : Object {
     // ---- The source ----------------------------------------------------
 
     // Follows the events of the source or of one of its streams.
-    void listen(Context& x, Va generator, ReaderStream* stream = nullptr) {
-        const auto back = make_callback(x, [weak = self(), stream](Context& x, Va result) {
+    // The callback may still be under way when the reader goes.
+    void listen(Context& x, Va generator, const std::shared_ptr<ReaderStream>& stream = {}) {
+        const auto back = make_callback(x, [weak = self(), of = std::weak_ptr(stream), any = !stream](Context& x, Va result) {
             const auto r = weak.lock();
-            if (!r || r->closed) return;
+            const auto stream = of.lock();
+            if (!r || r->closed || !(stream || any)) return;
             const auto from = Ptr::add(x, stream ? stream->media.get() : r->source.get());
             const Scratch cell(x, 8);
             x.memory.write<Va>(cell, 0);
             if (failed(Dword(x.invoke(from.get(), 5, result, cell)))) return; // it was shut down
             const auto event = Ptr::take(x.memory.read<Va>(cell));
             if (r->closed) return;
-            r->alone(x, [&] { return r->heard(x, event.get(), stream), 0; });
+            r->alone(x, [&] { return r->heard(x, event.get(), stream.get()), 0; });
             if (!r->closed) r->listen(x, from.get(), stream);
         });
         x.invoke(generator, 4, back.get(), generator);
@@ -339,7 +341,7 @@ struct Reader : Object {
             const bool known = bool(s->media);
             if (!known) {
                 s->media = std::move(media);
-                listen(x, s->media.get(), s.get());
+                listen(x, s->media.get(), s);
             }
             pump(x, *s);
             return;

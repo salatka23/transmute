@@ -55,7 +55,7 @@ struct Writer : Object {
     Device device;
     std::optional<FileKind> kind; // of the file, or none for a sink of the program
     bool owns_bytes{}, no_converters{};
-    std::vector<std::unique_ptr<WriterStream>> streams;
+    std::vector<std::shared_ptr<WriterStream>> streams;
     enum class Phase { setup, writing, finished } phase{};
     Va moved{};        // an event: a stream has gone on
     Dword answers{};   // the queue that calls the program back
@@ -73,7 +73,7 @@ struct Writer : Object {
         return callback ? allocate_queue(x, answers) : Dword(s_ok);
     }
     WriterStream& add_stream(Context& x, Items type) {
-        auto s = std::make_unique<WriterStream>();
+        auto s = std::make_shared<WriterStream>();
         s->number = Dword(streams.size());
         s->input = type.copy(x);
         s->target = std::move(type);
@@ -102,11 +102,12 @@ struct Writer : Object {
 
     void closing(Context& x) override {
         phase = Phase::finished;
+        const auto signal = std::exchange(moved, 0);
         finish_sink(x);
         for (auto& s : streams) s->gate.close(x);
         streams.clear();
         if (answers) free_queue(x, std::exchange(answers, 0));
-        x.close(std::exchange(moved, 0));
+        x.close(signal);
         for (auto* p : {&callback, &attributes, &device.manager}) p->reset();
     }
     void finish_sink(Context& x) {
@@ -242,7 +243,7 @@ struct Writer : Object {
         }
         for (auto& s : streams) {
             begin(x, *s);
-            listen(x, *s);
+            listen(x, s);
         }
         // The sink has no clock to keep up with, but follows its state.
         if (const auto hr = Dword(x.system("mf.dll", "MFCreatePresentationClock", cell)); failed(hr)) return hr;
@@ -257,20 +258,25 @@ struct Writer : Object {
 
     // ---- The sink ------------------------------------------------------
 
-    void listen(Context& x, WriterStream& s) {
-        const auto back = make_callback(x, [weak = self(), &s](Context& x, Va result) {
+    // The callback may still be under way when the file is complete, which
+    // lets go of the sinks, and when the writer goes.
+    void listen(Context& x, const std::shared_ptr<WriterStream>& s) {
+        const auto back = make_callback(x, [weak = self(), stream = std::weak_ptr(s)](Context& x, Va result) {
             const auto w = weak.lock();
-            if (!w || !w->moved) return;
-            const auto from = Ptr::add(x, s.sink.get());
+            const auto s = stream.lock();
+            if (!w || !s || !w->moved) return;
+            const auto from = Ptr::add(x, s->sink.get());
+            if (!from) return;
             const Scratch cell(x, 8);
             x.memory.write<Va>(cell, 0);
             if (failed(Dword(x.invoke(from.get(), 5, result, cell)))) return;
             const auto event = Ptr::take(x.memory.read<Va>(cell));
             if (!w->moved) return;
-            w->heard(x, event.get(), s);
+            w->heard(x, event.get(), *s);
             if (w->moved) w->listen(x, s);
         });
-        const auto generator = Ptr::add(x, s.sink.get());
+        const auto generator = Ptr::add(x, s->sink.get());
+        if (!generator) return;
         x.invoke(generator.get(), 4, back.get(), generator.get());
     }
     void heard(Context& x, Va event, WriterStream& s) {
