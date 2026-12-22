@@ -84,6 +84,7 @@
   "jsproxy_test:jsproxy",
   "kernel32_test:generated",
   "kernel32_test:power",
+  "kernel32_test:time",
   "kernel32_test:timer",
   "kernelbase_test:file",
   "kernelbase_test:process",
@@ -187,6 +188,7 @@
   "ucrtbase_test:scanf",
   "uianimation_test:uianimation",
   "urlmon_test:generated",
+  "user32_test:broadcast",
   "user32_test:generated",
   "user32_test:resource",
   "user32_test:uitools",
@@ -490,7 +492,7 @@
   "comctl32_test:animate": {
    "state": "failed",
    "executed": 16,
-   "failures": 6
+   "failures": 3
   },
   "comctl32_test:button": {
    "state": "failed",
@@ -499,13 +501,13 @@
   },
   "comctl32_test:combo": {
    "state": "failed",
-   "executed": 115,
-   "failures": 68
+   "executed": 167,
+   "failures": 27
   },
   "comctl32_test:datetime": {
    "state": "failed",
-   "executed": 154,
-   "failures": 104
+   "executed": 656,
+   "failures": 2
   },
   "comctl32_test:dpa": {
    "state": "crash",
@@ -519,8 +521,8 @@
   },
   "comctl32_test:header": {
    "state": "failed",
-   "executed": 353,
-   "failures": 274
+   "executed": 629,
+   "failures": 108
   },
   "comctl32_test:imagelist": {
    "state": "crash",
@@ -539,8 +541,8 @@
   },
   "comctl32_test:listview": {
    "state": "failed",
-   "executed": 2329,
-   "failures": 1590
+   "executed": 3877,
+   "failures": 654
   },
   "comctl32_test:misc": {
    "state": "crash",
@@ -549,8 +551,8 @@
   },
   "comctl32_test:monthcal": {
    "state": "failed",
-   "executed": 405,
-   "failures": 276
+   "executed": 1922,
+   "failures": 20
   },
   "comctl32_test:mru": {
    "state": "clean",
@@ -559,8 +561,8 @@
   },
   "comctl32_test:pager": {
    "state": "failed",
-   "executed": 708,
-   "failures": 372
+   "executed": 2110,
+   "failures": 502
   },
   "comctl32_test:progress": {
    "state": "failed",
@@ -568,14 +570,14 @@
    "failures": 68
   },
   "comctl32_test:propsheet": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 1238,
+   "failures": 8
   },
   "comctl32_test:rebar": {
    "state": "failed",
-   "executed": 21,
-   "failures": 16
+   "executed": 190,
+   "failures": 42
   },
   "comctl32_test:static": {
    "state": "failed",
@@ -585,12 +587,12 @@
   "comctl32_test:status": {
    "state": "failed",
    "executed": 519,
-   "failures": 72
+   "failures": 67
   },
   "comctl32_test:subclass": {
    "state": "failed",
-   "executed": 296,
-   "failures": 100
+   "executed": 302,
+   "failures": 67
   },
   "comctl32_test:syslink": {
    "state": "failed",
@@ -598,9 +600,9 @@
    "failures": 1
   },
   "comctl32_test:tab": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 4837,
+   "failures": 36
   },
   "comctl32_test:taskdialog": {
    "state": "failed",
@@ -608,9 +610,9 @@
    "failures": 1
   },
   "comctl32_test:toolbar": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 1739,
+   "failures": 32
   },
   "comctl32_test:tooltips": {
    "state": "failed",
@@ -618,9 +620,9 @@
    "failures": 271
   },
   "comctl32_test:trackbar": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 1641,
+   "failures": 5
   },
   "comctl32_test:treeview": {
    "state": "crash",
@@ -629,8 +631,8 @@
   },
   "comctl32_test:updown": {
    "state": "failed",
-   "executed": 149,
-   "failures": 91
+   "executed": 388,
+   "failures": 62
   },
   "comdlg32_test:filedlg": {
    "state": "crash",
@@ -639,8 +641,8 @@
   },
   "comdlg32_test:finddlg": {
    "state": "failed",
-   "executed": 43,
-   "failures": 20
+   "executed": 35,
+   "failures": 11
   },
   "comdlg32_test:fontdlg": {
    "state": "failed",
@@ -782,8 +784,8 @@
   },
   "d3d8_test:device": {
    "state": "failed",
-   "executed": 56870,
-   "failures": 95
+   "executed": 56875,
+   "failures": 92
   },
   "d3d8_test:stateblock": {
    "state": "clean",
@@ -797,13 +799,13 @@
   },
   "d3d9_test:d3d9ex": {
    "state": "failed",
-   "executed": 2640,
-   "failures": 236
+   "executed": 2648,
+   "failures": 230
   },
   "d3d9_test:device": {
    "state": "failed",
-   "executed": 160331,
-   "failures": 643
+   "executed": 160342,
+   "failures": 637
   },
   "d3d9_test:stateblock": {
    "state": "failed",
@@ -856,23 +858,23 @@
   },
   "ddraw_test:ddraw1": {
    "state": "failed",
-   "executed": 6351,
-   "failures": 93
+   "executed": 6360,
+   "failures": 84
   },
   "ddraw_test:ddraw2": {
    "state": "failed",
-   "executed": 6665,
-   "failures": 102
+   "executed": 6674,
+   "failures": 93
   },
   "ddraw_test:ddraw4": {
    "state": "failed",
-   "executed": 6910,
-   "failures": 102
+   "executed": 6919,
+   "failures": 93
   },
   "ddraw_test:ddraw7": {
    "state": "failed",
-   "executed": 34743,
-   "failures": 164
+   "executed": 34752,
+   "failures": 155
   },
   "ddraw_test:ddrawmodes": {
    "state": "clean",
@@ -1409,8 +1411,8 @@
   },
   "kernel32_test:change": {
    "state": "failed",
-   "executed": 327,
-   "failures": 29
+   "executed": 325,
+   "failures": 34
   },
   "kernel32_test:codepage": {
    "state": "failed",
@@ -1543,7 +1545,7 @@
   "kernel32_test:time": {
    "state": "failed",
    "executed": 2247,
-   "failures": 566
+   "failures": 60
   },
   "kernel32_test:timer": {
    "state": "clean",
@@ -2477,7 +2479,7 @@
   "riched32_test:editor": {
    "state": "failed",
    "executed": 828,
-   "failures": 224
+   "failures": 216
   },
   "rpcrt4_test:cstub": {
    "state": "unimplemented",
@@ -2971,10 +2973,9 @@
    "failures": 0
   },
   "user32_test:broadcast": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!BroadcastSystemMessageA"
+   "state": "clean",
+   "executed": 32,
+   "failures": 0
   },
   "user32_test:class": {
    "state": "crash",
@@ -2983,13 +2984,13 @@
   },
   "user32_test:clipboard": {
    "state": "failed",
-   "executed": 54787,
-   "failures": 903
+   "executed": 54832,
+   "failures": 931
   },
   "user32_test:combo": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 414,
+   "failures": 2
   },
   "user32_test:cursoricon": {
    "state": "crash",
@@ -2999,18 +3000,17 @@
   "user32_test:dce": {
    "state": "failed",
    "executed": 204,
-   "failures": 68
+   "failures": 64
   },
   "user32_test:dde": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 24,
-   "failures": 0,
-   "service": "user32.dll!DdeAccessData"
+   "failures": 0
   },
   "user32_test:dialog": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 410,
+   "failures": 135
   },
   "user32_test:edit": {
    "state": "unimplemented",
@@ -3024,28 +3024,24 @@
    "failures": 0
   },
   "user32_test:input": {
-   "state": "unimplemented",
+   "state": "timeout",
    "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!SetDoubleClickTime"
+   "failures": 0
   },
   "user32_test:listbox": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!DlgDirListA"
+   "state": "failed",
+   "executed": 1391,
+   "failures": 398
   },
   "user32_test:menu": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!LoadMenuIndirectA"
+   "failures": 0
   },
   "user32_test:monitor": {
-   "state": "unimplemented",
-   "executed": 40,
-   "failures": 24,
-   "service": "user32.dll!SetUserObjectInformationW"
+   "state": "failed",
+   "executed": 796,
+   "failures": 168
   },
   "user32_test:msg": {
    "state": "timeout",
@@ -3058,19 +3054,19 @@
    "failures": 42
   },
   "user32_test:scroll": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 293,
+   "failures": 99
   },
   "user32_test:static": {
    "state": "failed",
-   "executed": 362,
-   "failures": 45
+   "executed": 437,
+   "failures": 9
   },
   "user32_test:sysparams": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 6914,
+   "failures": 399
   },
   "user32_test:text": {
    "state": "failed",
@@ -3083,15 +3079,15 @@
    "failures": 1
   },
   "user32_test:win": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "timeout",
+   "executed": 10,
+   "failures": 9
   },
   "user32_test:winstation": {
    "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!EnumDesktopsA"
+   "executed": 6,
+   "failures": 2,
+   "service": "user32.dll!GetUserObjectSecurity"
   },
   "user32_test:wsprintf": {
    "state": "failed",
@@ -3170,7 +3166,7 @@
   "vulkan-1_test:vulkan": {
    "state": "failed",
    "executed": 1208,
-   "failures": 42
+   "failures": 48
   },
   "wbemdisp_test:wbemdisp": {
    "state": "crash",
