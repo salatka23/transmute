@@ -135,7 +135,8 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
             }
             return result;
         },
-        [&t](Cpu& frame) { return t.unwind_bridge(frame); }
+        [&t](Cpu& frame) { return t.unwind_bridge(frame); },
+        [&t](const Cpu& frame) { return t.guarded_bridge(frame); }
     };
 }
 

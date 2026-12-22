@@ -80,7 +80,8 @@ struct App {
         static constexpr char16_t title[] = u"Owned \u03a9";
         memory.write(address+128,title,sizeof(title));
         const auto id = (*this)("CreateWindowExW",{0,atom,parent?0:address+128,
-            parent?0x50000000u:0x10000000u,Word(x),Word(y),Word(width),Word(height),parent,0,0,0});
+            parent?0x50000100u:0x90000000u, // SS_NOTIFY: otherwise the mouse goes to the parent
+            Word(x),Word(y),Word(width),Word(height),parent,0,0,0});
         check(id!=0,"create guest window");
         return id;
     }
@@ -115,6 +116,10 @@ void composition_and_input() {
     app.fill(lower,0xff504030);
     app.fill(upper,0xff706050);
     app.fill(grandchild,0xff908070);
+    // A new child window goes to the back of the z-order until it is raised.
+    app.next();
+    check(out.pixel(5,4)==0xff504030,"older sibling above a new child window");
+    check(app("SetWindowPos",{upper,0,0,0,0,0,0x13})!=0,"raise child window");
     app.next();
     check(out.root==root && out.title==u"Owned \u03a9" && out.width==12 && out.height==10,"mirror metadata");
     for (unsigned y=0;y<10;++y) for (unsigned x=0;x<12;++x) {
@@ -144,7 +149,7 @@ void composition_and_input() {
           app.memory.read<int>(address+260)==207,"guest-only cursor position");
     app("ReleaseCapture",{});
     const auto button=app("CreateWindowExW",{0,0x80,0,0x50000003,1,1,6,4,root,99,0,0});
-    check(button!=0,"create guest check button");
+    check(button!=0 && app("SetWindowPos",{button,0,0,0,0,0,0x13}),"create guest check button");
     out.pending={{root,Kind::Down,3,2,0},{root,Kind::Up,3,2,0}};
     ev=app.next();
     check(ev.hwnd==button && ev.id==0x201,"button press target");
@@ -179,6 +184,58 @@ void composition_and_input() {
     check(!app("IsWindow",{root}) && !out.root && out.hidden==1,"remove closed mirror");
 }
 
+// A user answers a message box: with the mouse, Enter, Escape and the close
+// button. The owner is disabled meanwhile.
+void message_box() {
+    struct User : Probe {
+        std::vector<Input> answer;
+        Va owner{};
+        App* app{};
+        unsigned waits{};
+        bool disabled{};
+        unsigned receive(bool, unsigned, std::vector<Input>& inputs) override {
+            check(++waits<1000,"message box ignores the user");
+            inputs.clear();
+            if (title==u"Question" && root!=owner) {
+                disabled=!(*app)("IsWindowEnabled",{owner});
+                for (auto input : std::exchange(answer,{})) {
+                    input.window=root;
+                    if (input.kind==Kind::Down || input.kind==Kind::Up) {
+                        input.x+=int(width);
+                        input.y+=int(height);
+                    }
+                    inputs.push_back(input);
+                }
+            }
+            return unsigned(inputs.size());
+        }
+    };
+    App app(true);
+    auto user=std::make_shared<User>();
+    user->app=&app;
+    app.gui.show_window(true,user);
+    const auto root=user->owner=app.create(0,0,0,200,100);
+    static constexpr char16_t text[]=u"Save the changes?", title[]=u"Question";
+    app.memory.write(address+512,text,sizeof(text));
+    app.memory.write(address+640,title,sizeof(title));
+    auto ask=[&](Word style, std::vector<Input> answer) {
+        user->answer=std::move(answer);
+        user->waits=0;
+        const auto result=app("MessageBoxW",{root,address+512,address+640,style});
+        check(user->disabled && app("IsWindowEnabled",{root}),"message box owner");
+        return result;
+    };
+    const auto click=[](int x) { return std::vector<Input>{{0,Kind::Down,x,-25},{0,Kind::Up,x,-25}}; };
+    check(ask(0x23,click(-50))==2 && ask(0x23,click(-150))==7 && ask(0x23,click(-250))==6,"message box buttons");
+    check(ask(0x103,{{0,Kind::KeyDown,0,0,13}})==7,"message box default button");
+    check(ask(3,{{0,Kind::KeyDown,0,0,27}})==2 && ask(0,{{0,Kind::KeyDown,0,0,27}})==1,"message box Escape");
+    check(ask(1,{{0,Kind::Close}})==2 && ask(0,{{0,Kind::Close}})==1,"message box close button");
+    user->answer=click(-50);
+    user->waits=0;
+    check(!app("TaskDialog",{root,0,address+640,0,address+512,9,0,address+768}) &&
+          app.memory.read<Word>(address+768)==2,"task dialog button");
+}
+
 double cost(bool enabled) {
     App app(enabled);
     const auto root=app.create(0,0,0,640,360);
@@ -199,6 +256,7 @@ double cost(bool enabled) {
 int main() try {
     hidden();
     composition_and_input();
+    message_box();
     std::array<double,7> hidden_ms{},capture_ms{},delta_us{};
     for (unsigned i=0;i<hidden_ms.size();++i) {
         if (i%2) { capture_ms[i]=cost(true); hidden_ms[i]=cost(false); }

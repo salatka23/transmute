@@ -642,6 +642,12 @@ struct Dispatch {
         for (unsigned depth = 0; cursor.rip && depth < 4096; ++depth) {
             const auto module = hooks.lookup(cursor.rip);
             if (!module && !(memory.rights(cursor.rip) & Execute)) {
+                if (hooks.guarded_bridge && hooks.guarded_bridge(cursor)) {
+                    cleanup(pending, Handler{}, cursor.rip);
+                    cpu = cursor;
+                    cpu.gpr[Rax] = 0;
+                    return true;
+                }
                 if (hooks.unwind_bridge && hooks.unwind_bridge(cursor)) continue;
                 return false;
             }

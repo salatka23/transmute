@@ -168,6 +168,21 @@ int entry(void) {
         GetPixel(b,1,0) != WHITE || GetPixel(b,0,1) != WHITE) return 21;
     if (!ImageList_Remove(list,-1) || !ImageList_Destroy(list) || ImageList_Draw(list,0,b,0,0,1))
         return 22;
+    // A DIB section keeps the fourth byte of the resource's pixels.
+    image = LoadImageW(self,ID(9),0,0,0,0x2000);
+    if (!image || GetObjectW(image,sizeof(section),&section) != sizeof(section) || !section.bm.bits ||
+        ((u32*)section.bm.bits)[0] != 0x80112233 || ((u32*)section.bm.bits)[1] != 0x445566 ||
+        ((u32*)section.bm.bits)[3] != 0x01aabbcc || !DeleteObject(image)) return 30;
+    // LR_LOADTRANSPARENT, LR_LOADMAP3DCOLORS and both.
+    static const u32 flags[] = {0x20,0x1000,0x1020};
+    static const u32 expected[][4] = {{WHITE,0xc0c0c0,0x808080,BLUE},{MAGENTA,0xf0f0f0,0xa0a0a0,BLUE},
+                                      {0xf0f0f0,0xf0f0f0,0xa0a0a0,BLUE}};
+    for (int i = 0; i < 3; ++i) {
+        image = LoadImageW(self,ID(10),0,0,0,flags[i]);
+        if (!image || SelectObject(a,image) != old_a) return 31;
+        for (int x = 0; x < 4; ++x) if (GetPixel(a,x,0) != expected[i][x]) return 32 + i;
+        if (SelectObject(a,old_a) != image || !DeleteObject(image)) return 35;
+    }
     if (SelectObject(b,old_b) != target || !DeleteObject(target) || !DeleteDC(a) || !DeleteDC(b) ||
         !ReleaseDC(0,screen)) return 23;
     return PRINT("GUI bitmaps and image lists OK\n") ? 0 : 24;

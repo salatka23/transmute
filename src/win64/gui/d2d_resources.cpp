@@ -328,6 +328,11 @@ std::pair<Va, Word> Bitmap::locked(Call& c) {
     return {c.memory.read<Va>(memory.at + 16), c.memory.read<Word>(memory.at)};
 }
 
+// A window DC starts left of and above the surface of the window.
+static Rect on_surface(Rect r, gdi::Point origin) {
+    return {r.left + origin.x, r.top + origin.y, r.right + origin.x, r.bottom + origin.y};
+}
+
 void Bitmap::load(Call& c) {
     stale = false;
     seen = engine.batch;
@@ -335,6 +340,7 @@ void Bitmap::load(Call& c) {
     if (backing == Dc) {
         const bool found = engine.gui.with_dc(handle, [&](const gdi::Target& dc, gdi::Bitmaps& bitmaps) {
             selected = dc.bitmap;
+            const auto area = on_surface(this->area, dc.mapping.origin);
             const auto visible = cut(area, dc.surface->area());
             for (int y = visible.top; y < visible.bottom; ++y) {
                 const auto row = pixels->row(y - area.top).subspan(std::size_t(visible.left - area.left), std::size_t(visible.right - visible.left));
@@ -377,6 +383,7 @@ void Bitmap::store(Call& c, Rect r) {
             require(selected == dc.bitmap, recreate);
             // A GDI region limits publication, not the contents of the
             // pixels. It may change before EndDraw.
+            const auto area = on_surface(this->area, dc.mapping.origin);
             const auto visible = cut({area.left + r.left, area.top + r.top, area.left + r.right, area.top + r.bottom}, dc.surface->area());
             for (const auto part : dc.clip) {
                 const auto to = cut(visible, part);

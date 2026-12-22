@@ -94,11 +94,11 @@ Name gui_module(Name name) {
         "PlayMetaFile","GetMetaFileW","GetMetaFileA"
     };
     constexpr Name controls[]{
-        "InitCommonControls","InitCommonControlsEx","CreateToolbarEx","TaskDialog","TaskDialogIndirect",
+        "InitCommonControls","InitCommonControlsEx","CreateToolbarEx","ImageList_LoadImageA","ImageList_LoadImageW","TaskDialog","TaskDialogIndirect",
         "CreateStatusWindowW","CreateStatusWindowA","CreateUpDownControl",
         "SetWindowSubclass","GetWindowSubclass","RemoveWindowSubclass","DefSubclassProc",
         "LoadIconMetric","LoadIconWithScaleDown","_TrackMouseEvent",
-        "CreatePropertySheetPageW","CreatePropertySheetPageA","DestroyPropertySheetPage"
+        "CreatePropertySheetPageW","CreatePropertySheetPageA","DestroyPropertySheetPage","PropertySheetW","PropertySheetA"
     };
     constexpr Name dialogs[]{
         "GetOpenFileNameA","GetOpenFileNameW","GetSaveFileNameA","GetSaveFileNameW","CommDlgExtendedError",

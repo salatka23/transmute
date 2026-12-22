@@ -54,7 +54,7 @@ add_library(win64_gui src/win64/gui/gui.cpp src/win64/gui/desktop.cpp src/win64/
     src/win64/gui/accessibility.cpp src/win64/gui/dde.cpp src/win64/gui/metafiles.cpp
     src/win64/gui/richedit.cpp src/win64/gui/richedit_rtf.cpp
     src/win64/gui/richedit_com.cpp src/win64/gui/richedit_tom.cpp src/win64/gui/richedit_host.cpp
-    src/win64/gui/richedit_typelib.cpp)
+    src/win64/gui/richedit_typelib.cpp src/win64/gui/controls.cpp)
 set_target_properties(win64_gui PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
 target_compile_options(win64_gui PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE win64_files win64_vm

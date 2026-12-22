@@ -51,6 +51,10 @@ struct Mapping {
     int graphics{1};                // GM_COMPATIBLE
     unsigned layout{};              // LAYOUT_RTL mirrors the device
     int width{};                    // of the device, for LAYOUT_RTL
+    // Device coordinates count from here on the surface. A GetWindowDC
+    // context starts at the corner of the window, left of and above its
+    // client-sized surface. Programs never see this offset.
+    Point origin{};
     std::array<float, 6> world{1, 0, 0, 1, 0, 0};
     std::optional<std::array<int, 4>> resolution;  // SetVirtualResolution
 
@@ -80,7 +84,14 @@ struct Mapping {
         if (mirrored()) { m.m11 = -m.m11; m.dx = width - 1 - m.dx; }
         return m;
     }
-    Affine matrix() const { return Affine::from(world).then(page()); }
+    // To the surface; transform() stops at the device coordinates of the DC.
+    Affine transform() const { return Affine::from(world).then(page()); }
+    Affine matrix() const {
+        auto m = transform();
+        m.dx += origin.x;
+        m.dy += origin.y;
+        return m;
+    }
     // Neither axis turns, so rows of a picture stay rows.
     bool straight() const {
         if (plain()) return true;
@@ -105,11 +116,11 @@ struct Mapping {
     }
 
     bool device(Point& p) const {
-        if (plain()) return translate(p, window, viewport) && valid(p);
+        if (plain()) return translate(p, window, viewport) && translate(p, {}, origin) && valid(p);
         return round(matrix()(p.x, p.y), p) && valid(p);
     }
     bool logical(Point& p) const {
-        if (plain()) return valid(p) && translate(p, viewport, window);
+        if (plain()) return valid(p) && translate(p, origin, {}) && translate(p, viewport, window);
         const auto back = matrix().inverse();
         return back && round((*back)(p.x, p.y), p);
     }
@@ -262,9 +273,9 @@ struct Mapping {
             switch (unsigned(c.arg(1))) {
             case 0x203: m = Affine::from(world); break;
             case 0x304: m = page(); break;
-            case 0x204: m = matrix(); break;
+            case 0x204: m = transform(); break;
             case 0x402:
-                if (const auto back = matrix().inverse()) m = *back;
+                if (const auto back = transform().inverse()) m = *back;
                 else return 0;
                 break;
             default: return 0;

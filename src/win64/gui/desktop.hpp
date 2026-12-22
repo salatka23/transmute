@@ -23,6 +23,11 @@ inline constexpr offscreen::Rect work_area(offscreen::Rect bounds) {
     return bounds;
 }
 
+// The width of each edge that the borders, caption and a menu bar add around
+// the client area of a window, as used by AdjustWindowRectEx.
+offscreen::Rect frame(unsigned style, unsigned extended, bool menu, unsigned resolution = dpi);
+unsigned system_metric(int index, offscreen::Rect bounds);
+
 unsigned color(unsigned index);
 // SetSysColors and SetCaretBlinkTime change the session-wide values.
 void set_color(unsigned index, unsigned value);

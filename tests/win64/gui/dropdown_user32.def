@@ -1,0 +1,19 @@
+LIBRARY USER32.dll
+EXPORTS
+    RegisterClassW
+    CreateWindowExW
+    DestroyWindow
+    DefWindowProcW
+    SendMessageW
+    SendMessageA
+    GetComboBoxInfo
+    GetWindowRect
+    GetClientRect
+    IsWindow
+    IsWindowVisible
+    GetCapture
+    SetFocus
+    GetFocus
+    UpdateWindow
+    GetParent
+    SetWindowPos

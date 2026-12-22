@@ -644,6 +644,11 @@ win64_fixture(buttons SOURCE "${gui_tests}/buttons.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/buttons_user32.lib"
     HEADERS "${api_header}")
 win64_integration(m5_buttons buttons)
+win64_import_library(faces_user32 "${gui_tests}")
+win64_import_library(faces_gdi32 "${gui_tests}")
+win64_fixture(faces SOURCE "${gui_tests}/faces.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/faces_user32.lib" "${guest_dir}/faces_gdi32.lib" HEADERS "${api_header}")
+win64_integration(m5_faces faces)
 win64_import_library(classes_user32 "${gui_tests}")
 win64_fixture(classes SOURCE "${gui_tests}/classes.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/classes_user32.lib"
@@ -710,6 +715,43 @@ win64_fixture(superclass SOURCE "${gui_tests}/superclass.c" SUBSYSTEM windows
 add_test(NAME win64_gui_superclass COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/superclass.exe" "${CMAKE_CURRENT_BINARY_DIR}" "superclass OK")
 set_tests_properties(win64_gui_superclass PROPERTIES TIMEOUT 90)
+win64_import_library(nonclient_user32 "${gui_tests}")
+win64_fixture(nonclient SOURCE "${gui_tests}/nonclient.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/nonclient_user32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_nonclient COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/nonclient.exe" "${CMAKE_CURRENT_BINARY_DIR}" "non-client area OK")
+set_tests_properties(win64_gui_nonclient PROPERTIES TIMEOUT 90)
+win64_import_library(activation_user32 "${gui_tests}")
+win64_fixture(activation SOURCE "${gui_tests}/activation.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/activation_user32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_activation COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/activation.exe" "${CMAKE_CURRENT_BINARY_DIR}" "activation OK")
+win64_fixture(timer_faults SOURCE "${gui_tests}/timer_faults.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${crt_lib}" "${guest_dir}/activation_user32.lib" HEADERS "${api_header}"
+    FLAGS -fms-extensions -funwind-tables -fexceptions -fasync-exceptions)
+add_test(NAME win64_gui_timer_faults COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/timer_faults.exe" "${CMAKE_CURRENT_BINARY_DIR}" "timer faults OK")
+set_tests_properties(win64_gui_activation win64_gui_timer_faults PROPERTIES TIMEOUT 90)
+win64_import_library(common_classes_user32 "${gui_tests}")
+win64_fixture(common_classes SOURCE "${gui_tests}/common_classes.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/common_classes_user32.lib" "${guest_dir}/comctl32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_common_classes COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/common_classes.exe" "${CMAKE_CURRENT_BINARY_DIR}" "common classes OK")
+set_tests_properties(win64_gui_common_classes PROPERTIES TIMEOUT 90)
+# A dialog box as the main window, with a property sheet and a toolbar.
+win64_import_library(sheet_user32 "${gui_tests}")
+win64_import_library(sheet_comctl32 "${gui_tests}")
+win64_fixture(sheet SOURCE "${gui_tests}/sheet.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/sheet_user32.lib" "${guest_dir}/sheet_comctl32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_sheet COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/sheet.exe" "${CMAKE_CURRENT_BINARY_DIR}" "dialog programs OK" "main close")
+set_tests_properties(win64_gui_sheet PROPERTIES TIMEOUT 90)
+win64_import_library(dropdown_user32 "${gui_tests}")
+win64_fixture(dropdown SOURCE "${gui_tests}/dropdown.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/dropdown_user32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_dropdown COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/dropdown.exe" "${CMAKE_CURRENT_BINARY_DIR}" "drop-down lists OK")
+set_tests_properties(win64_gui_dropdown PROPERTIES TIMEOUT 90)
 win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")

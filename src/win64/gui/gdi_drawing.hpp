@@ -139,8 +139,10 @@ struct DrawingState {
                 // after the last point and the entire destination validated.
                 const auto bytes = points.size() * sizeof(Point);
                 c.memory.read_for_update(address, points.data(), bytes);
+                auto map = mapping;
+                map.origin = {}; // the program's device coordinates
                 for (auto& point : points)
-                    if (name == "DPtoLP" ? !mapping.logical(point) : !mapping.device(point)) return fail(534);
+                    if (name == "DPtoLP" ? !map.logical(point) : !map.device(point)) return fail(534);
                 c.memory.write(address, points.data(), bytes);
                 return 1;
             }

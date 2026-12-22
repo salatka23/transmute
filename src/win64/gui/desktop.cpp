@@ -16,8 +16,9 @@ struct Point { int x, y; };
 constexpr std::string_view names[]{
     "DwmGetColorizationColor", "DwmIsCompositionEnabled", "DwmFlush", "DwmGetCompositionTimingInfo",
     "IsThemeActive", "IsAppThemed",
-    "GetSystemMetrics", "GetSystemMetricsForDpi", "GetDpiForSystem", "GetDoubleClickTime", "GetCaretBlinkTime",
+    "GetSystemMetrics", "GetSystemMetricsForDpi", "GetDpiForSystem", "GetCaretBlinkTime",
     "GetSysColor", "GetSysColorBrush", "SystemParametersInfoW", "SystemParametersInfoA",
+    "SystemParametersInfoForDpi", "GetAutoRotationState",
     "MonitorFromPoint", "MonitorFromRect", "GetMonitorInfoW", "GetMonitorInfoA",
     "SetRect", "SetRectEmpty", "IsRectEmpty", "CopyRect", "EqualRect", "PtInRect",
     "OffsetRect", "InflateRect", "IntersectRect", "UnionRect", "SubtractRect", "AdjustWindowRectEx",
@@ -36,26 +37,33 @@ unsigned metric(int i, Rect bounds = screen, unsigned resolution = dpi) {
     case 0: case 78: return bounds.right;
     case 1: case 79: return bounds.bottom;
     case 2: case 3: case 9: case 10: case 20: case 21: return scaled(17);
-    case 4: return scaled(23);
+    case 4: return scaled(22) + 1;
     case 5: case 6: return std::max(1u, scaled(1));
     case 19: case 75: case 80: case 81: return 1;
-    case 7: case 8: return scaled(3);
+    case 7: case 8: return 3;
     case 11: case 12: case 13: case 14: return scaled(32);
-    case 15: return scaled(19);
+    case 15: return scaled(19) + 1;
     case 16: return area.right;
     case 17: return area.bottom - std::min(unsigned(area.bottom), scaled(23));
-    case 28: case 34: return scaled(112);
+    case 28: case 34: return scaled(136);
     case 29: case 35: return scaled(39);
-    case 30: case 31: return scaled(23);
-    case 32: case 33: case 36: case 37: case 68: case 69: case 92: return scaled(4);
+    case 30: return scaled(36);
+    case 31: return scaled(22);
+    case 32: case 33: return 3 + std::max(1u, scaled(1));
+    case 36: case 37: case 68: case 69: case 92: return scaled(4);
     case 38: case 39: return scaled(75);
     case 43: return 3;
-    case 45: case 46: return scaled(2);
+    case 45: case 46: return 2;
+    case 47: case 57: return scaled(154) + 6;
+    case 48: case 58: return scaled(22) + 6;
     case 49: case 50: return scaled(16);
-    case 51: case 52: case 53: return scaled(17);
+    case 51: return scaled(22) + 1;
+    case 52: case 53: return scaled(22);
     case 54: case 55: return scaled(19);
-    case 59: case 61: return area.right + scaled(16);
-    case 60: case 62: return area.bottom + scaled(16);
+    case 59: return bounds.right + 4 + 2 * (metric(32, bounds, resolution) + metric(92, bounds, resolution));
+    case 60: return bounds.bottom + 4 + 2 * (metric(33, bounds, resolution) + metric(92, bounds, resolution));
+    case 61: return area.right + 2 * (metric(32, bounds, resolution) + metric(92, bounds, resolution));
+    case 62: return area.bottom + 2 * (metric(33, bounds, resolution) + metric(92, bounds, resolution));
     case 71: case 72: return scaled(15);
     default: return 0;
     }
@@ -71,9 +79,9 @@ struct LogFont {
 template<class Char>
 struct Metrics {
     Word size{};
-    int border{1}, scroll_width{17}, scroll_height{17}, caption_width{23}, caption_height{23};
+    int border{1}, scroll_width{17}, scroll_height{17}, caption_width{36}, caption_height{22};
     LogFont<Char> caption{};
-    int small_width{17}, small_height{17};
+    int small_width{22}, small_height{22};
     LogFont<Char> small{};
     int menu_width{19}, menu_height{19};
     LogFont<Char> menu{}, status{}, message{};
@@ -82,7 +90,16 @@ struct Metrics {
 static_assert(sizeof(Metrics<char16_t>) == 504 && sizeof(Metrics<char>) == 344);
 
 template<class Char>
-bool parameters(Call& c, Rect bounds) {
+struct IconMetrics {
+    Word size{};
+    int horizontal{75}, vertical{75}, wrap{1};
+    LogFont<Char> font{};
+};
+static_assert(sizeof(IconMetrics<char16_t>) == 108 && sizeof(IconMetrics<char>) == 76);
+
+template<class Char>
+bool parameters(Call& c, Rect bounds, unsigned resolution = dpi) {
+    const auto fit = [&](LogFont<Char>& font) { font.height = -int(scale(unsigned(-font.height), resolution)); };
     auto action = Word(c.arg(0)), size = Word(c.arg(1));
     auto dest = c.arg(2);
     auto& m = c.memory;
@@ -91,13 +108,30 @@ bool parameters(Call& c, Rect bounds) {
     case 0x30: m.write(dest, work_area(bounds)); return true; // SPI_GETWORKAREA
     case 0x29: { // SPI_GETNONCLIENTMETRICS, including the pre-Vista size
         Metrics<Char> data;
-        if ((size != sizeof(data) && size != sizeof(data) - 4) || m.read<Word>(dest) != size) return false;
+        size = m.read<Word>(dest); // cbSize counts, not uiParam
+        if (size != sizeof(data) && size != sizeof(data) - 4) return false;
         data.size = size;
+        for (auto value : {&data.border, &data.scroll_width, &data.scroll_height, &data.caption_width, &data.caption_height,
+                           &data.small_width, &data.small_height, &data.menu_width, &data.menu_height, &data.padding})
+            *value = int(scale(unsigned(*value), resolution));
+        for (auto font : {&data.caption, &data.small, &data.menu, &data.status, &data.message}) fit(*font);
+        if (size != sizeof(data)) data.border += data.padding; // callers that do not know the padding
         m.write(dest, &data, size);
+        return true;
+    }
+    case 0x2d: { // SPI_GETICONMETRICS
+        IconMetrics<Char> data;
+        if (m.read<Word>(dest) != sizeof(data)) return false;
+        data.size = sizeof(data);
+        data.horizontal = int(scale(unsigned(data.horizontal), resolution));
+        data.vertical = int(scale(unsigned(data.vertical), resolution));
+        fit(data.font);
+        m.write(dest, data);
         return true;
     }
     case 0x1f: { // SPI_GETICONTITLELOGFONT
         LogFont<Char> font;
+        fit(font);
         if (size && size < sizeof(font)) return false;
         m.write(dest, font);
         return true;
@@ -201,15 +235,8 @@ Va rectangle(std::string_view name, Call& c) {
         auto ex = name.starts_with("AdjustWindowRectEx") ? Word(c.arg(3)) : 0u;
         const auto resolution = name.ends_with("ForDpi") ? Word(c.arg(4)) : dpi;
         if (!resolution || resolution > 65535) { c.error(87); return 0; }
-        int inset = (style & 0x40000) ? 8 : (style & 0x400000) ? 3 : (style & 0x800000) ? 1 : 0;
-        if (ex & 0x200) inset += 2;
-        inset = int(scale(inset, resolution));
-        r.left = sub(r.left, inset);
-        r.top = sub(r.top, inset);
-        r.right = add(r.right, inset);
-        r.bottom = add(r.bottom, inset);
-        if ((style & 0xc00000) == 0xc00000) r.top = sub(r.top, metric(4, screen, resolution));
-        if (Word(c.arg(2))) r.top = sub(r.top, metric(15, screen, resolution));
+        const auto edge = frame(style, ex, Word(c.arg(2)) != 0, resolution);
+        r = {sub(r.left, edge.left), sub(r.top, edge.top), add(r.right, edge.right), add(r.bottom, edge.bottom)};
     } else {
         const int x = int(c.arg(1)), y = int(c.arg(2));
         auto change = name == "InflateRect" ? sub : add;
@@ -220,6 +247,23 @@ Va rectangle(std::string_view name, Call& c) {
 }
 
 } // namespace
+
+Rect frame(unsigned style, unsigned extended, bool menu, unsigned resolution) {
+    // From the outside in: a raised edge for WS_THICKFRAME, WS_DLGFRAME and
+    // WS_EX_DLGMODALFRAME or else a thin WS_EX_STATICEDGE, the sizing border
+    // with its padding, a line for any kind of border, and the client edge.
+    int inset = (extended & 0x20001) == 0x20000 ? 1 : (extended & 1) || (style & 0x440000) ? 2 : 0;
+    if (style & 0x40000) inset += int(metric(5, screen, resolution) + metric(92, screen, resolution));
+    if ((style & 0xc00000) || (extended & 1)) inset += 1;
+    if (extended & 0x200) inset += 2;
+    Rect edge{inset, inset, inset, inset};
+    // WS_EX_TOOLWINDOW has the small caption.
+    if ((style & 0xc00000) == 0xc00000) edge.top += int(metric(extended & 0x80 ? 51 : 4, screen, resolution));
+    if (menu) edge.top += int(metric(15, screen, resolution));
+    return edge;
+}
+
+unsigned system_metric(int index, Rect bounds) { return metric(index, bounds); }
 
 std::array<std::atomic<unsigned>, color_count> overrides{};  // value + 1, 0 = default
 std::atomic<unsigned> caret_blink{530};
@@ -321,7 +365,6 @@ std::optional<Va> dispatch(std::string_view name, Call& c, Rect bounds) {
         return metric(int(c.arg(0)), bounds, resolution);
     }
     if (name == "GetDpiForSystem") return dpi;
-    if (name == "GetDoubleClickTime") return 500;
     if (name == "GetCaretBlinkTime") return caret_blink.load();
     if (name == "GetSysColor") return color(Word(c.arg(0)));
     if (name == "GetSysColorBrush") return Word(c.arg(0)) < color_count ? brush_base + c.arg(0) : 0;
@@ -338,6 +381,18 @@ std::optional<Va> dispatch(std::string_view name, Call& c, Rect bounds) {
         if (name.ends_with('W') ? monitor_info<char16_t>(c, bounds) : monitor_info<char>(c, bounds)) return 1;
         c.error(c.arg(0) == monitor ? 87 : 1461);
         return 0;
+    }
+    if (name == "SystemParametersInfoForDpi") { // the three with metrics or fonts
+        const Word action = Word(c.arg(0)), resolution = Word(c.arg(4));
+        if ((action == 0x29 || action == 0x2d || action == 0x1f) && resolution && resolution <= 65535 &&
+            parameters<char16_t>(c, bounds, resolution)) return 1;
+        c.error(87);
+        return 0;
+    }
+    if (name == "GetAutoRotationState") { // AR_NOSENSOR | AR_NOT_SUPPORTED
+        if (!c.arg(0)) { c.error(87); return 0; }
+        c.memory.write(c.arg(0), Word(0x30));
+        return 1;
     }
     if (name.starts_with("SystemParametersInfo")) {
         if (name.ends_with('W') ? parameters<char16_t>(c, bounds) : parameters<char>(c, bounds)) return 1;
