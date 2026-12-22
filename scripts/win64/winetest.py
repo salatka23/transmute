@@ -369,6 +369,11 @@ def compare(results, baseline_path):
             passed_before = before.get("executed", 0) - before.get("failures", 0)
             passed_now = now.get("executed", 0) - now.get("failures", 0)
             added = now.get("failures", 0) - before.get("failures", 0)
+            # Some units loop until sound or data has arrived, so their number of
+            # checks differs from run to run (quartz:mpegsplit 1024 to 1157).
+            # Only a large drop in a unit without failures means lost checks.
+            if before["state"] == now["state"] == "clean" and passed_now >= 0.75 * passed_before:
+                continue
             if passed_now < passed_before or added > now.get("executed", 0) - before.get("executed", 0):
                 regressions.append(f"{key}: passed {passed_before} -> {passed_now}, "
                                    f"failures {before['failures']} -> {now['failures']}")
