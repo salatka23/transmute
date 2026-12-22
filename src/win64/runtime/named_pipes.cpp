@@ -131,6 +131,20 @@ struct NamedPipes::Impl {
     std::list<Request> requests;
     std::thread worker;
     bool stopping{};
+    std::map<unsigned,bool> waits; // threads in a synchronous request, and whether it was cancelled
+
+    // A synchronous request of the calling thread.
+    struct Wait {
+        Impl& owner;
+        unsigned thread;
+        Wait(Impl& impl, Call& c) : owner(impl), thread(c.thread_id()) { owner.waits[thread] = false; }
+        Wait(const Wait&) = delete;
+        ~Wait() { owner.waits.erase(thread); }
+        void pause(Lock& lock) {
+            owner.changed.wait_for(lock,std::chrono::milliseconds(1));
+            if (owner.waits[thread]) throw FileError(aborted,"cancelled by another thread");
+        }
+    };
 
     darwin::PipeDirectory directory; // answers under `mutex`: never call it with the lock held
 
@@ -716,7 +730,8 @@ struct NamedPipes::Impl {
             if (overlap || (!connect && !count)) throw FileError(87,"synchronous pipe request");
             if (connect && h.end->io->nowait()) throw FileError(listening,"waiting for client");
             try {
-                while (!advance(request)) changed.wait_for(lock,std::chrono::milliseconds(1));
+                Wait wait(*this,c);
+                while (!advance(request)) wait.pause(lock);
             } catch (const FileError& e) {
                 if (e.code == more_data && count) c.memory.write(count,request.done);
                 changed.notify_all();
@@ -882,7 +897,10 @@ struct NamedPipes::Impl {
             if (ep.waiting) throw FileError(233,"no process is on the other end");
             check(m,c.arg(1),Word(c.arg(2)),Read);
             Request request{h.end,&m,Kind::Write,token,0,c.arg(1),Word(c.arg(2))};
-            while (blocked(request) || !advance(request)) changed.wait_for(lock,std::chrono::milliseconds(1));
+            {
+                Wait wait(*this,c);
+                while (blocked(request) || !advance(request)) wait.pause(lock);
+            }
             const std::array<Va,5> read{token,c.arg(3),c.arg(4),c.arg(5),c.arg(6)};
             Call reply(m,read);
             const auto done = issue(lock,reply,h,Kind::Read);
@@ -998,6 +1016,15 @@ std::optional<std::u16string> NamedPipes::name(Va token) {
     const auto it = impl_->handles.find(token);
     if (it == impl_->handles.end()) return std::nullopt;
     return it->second.end->name;
+}
+
+bool NamedPipes::cancel_wait(unsigned thread) {
+    std::lock_guard lock(impl_->mutex);
+    const auto it = impl_->waits.find(thread);
+    if (it == impl_->waits.end()) return false;
+    it->second = true;
+    impl_->changed.notify_all();
+    return true;
 }
 
 void NamedPipes::request_stop() {

@@ -2,6 +2,7 @@
 
 #include "win64/memory.hpp"
 
+#include <functional>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -31,12 +32,31 @@ public:
     static std::optional<Quick> quick(std::string_view name);
     std::optional<Va> quick(Quick op, Call& call);
 
+    // MEM_ADDRESS_REQUIREMENTS: zero fields set no limit. `highest` is the
+    // last address that may be used.
+    struct Placement { Va lowest{}, highest{}, alignment{}; };
+    struct Outcome { Va address{}; std::uint32_t error{}; };
+    // VirtualAlloc2, including the allocation types for placeholders.
+    Outcome allocate_pages(Va address, Va size, std::uint32_t type, std::uint32_t protect, const Placement& where);
+    // NtFreeVirtualMemory: returns its status and rounds the range to the
+    // pages that were freed.
+    std::uint32_t free_pages(Va& address, Va& size, std::uint32_t type);
+    // Unused addresses within the limits, or zero.
+    Va free_range(Va size, const Placement& where) const;
+    // Runs `map`, which must fill exactly these addresses, in place of the
+    // placeholder there. False: there is no such placeholder.
+    bool replace_placeholder(Va address, Va size, const std::function<void()>& map);
+    // Runs `unmap` and leaves a placeholder in its place.
+    void restore_placeholder(Va address, Va size, const std::function<void()>& unmap);
+
     // Guest-only control-flow target policy for private allocations. This
     // tracks page metadata independently of the generated Darwin code.
     bool valid_call_target(Va address) const;
     void register_image(Va base, std::size_t size);
     void unregister_image(Va base);
     std::vector<Va> heap_handles() const;
+    // Whether a heap takes its lock, that is, HeapLock has an effect.
+    std::optional<bool> serialized(Va heap) const;
     // A heap's regions in address order, each followed by its blocks in
     // address order. Nothing for an invalid handle.
     struct HeapItem {

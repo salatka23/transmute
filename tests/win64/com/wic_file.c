@@ -25,7 +25,7 @@ static D save(void) {
     const WicStreamV* methods=output->v;
     CHECK(methods->filename(output,missing,READ)==MISSING);
     CHECK(FAILED(methods->filename(output,redirect,WRITE)));
-    CHECK(FAILED(methods->filename(output,L"C:\\..\\escape.png",WRITE)));
+    CHECK(FAILED(methods->filename(output,L"C:\\..\\none\\escape.png",WRITE)));
     CHECK(FAILED(methods->filename(output,(W*)1,READ)));
     CHECK(methods->filename(output,image,3)==INVALID);
     CHECK(!methods->filename(output,image,WRITE));

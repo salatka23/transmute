@@ -196,7 +196,7 @@ void enumerate(const fs::path& prefix) {
     check(p("RegEnumKeyW", {key,0,0x13ff8,6})==998 && m.read<Va>(0x13ff8)==UINT64_MAX,
           "faulting name output crossed a page");
     check(p("RegEnumKeyW", {key,1,output,10})==259, "subkey end");
-    p.string(data,u"雪");
+    p.string(data,u"雪雪"); // a NUL that followed the data would be stored with it
     check(!p("RegSetValueExW", {key,name,0,1,data,2}), "unterminated value");
     p.string(name,u"ÉTAT");
     check(!p("RegSetValueExW", {key,name,0,1,data,2}), "case alias update");
@@ -302,7 +302,7 @@ void legacy_registry(const fs::path& prefix, bool named) {
     };
     check(tag()==(named ? "TRG2" : "TRG1"), "query rewrote legacy store");
     p.string(name,u"Updated");
-    check(!p("RegSetValueExW",{key,name,0,3,0,0}) && tag()=="TRG3", "upgrade on committed update");
+    check(!p("RegSetValueExW",{key,name,0,3,0,0}) && tag()=="TRG5", "upgrade on committed update");
     p.string(name,"legacy");
     p.memory.write(size,32u);
     check(!p("RegQueryValueExA",{key,name,0,type,output,size})
@@ -465,7 +465,7 @@ template<class Operation>
 void rejected(unsigned expected, Operation operation) {
     try { operation(); }
     catch (const FileError& error) {
-        check(error.code == expected, "incorrect pending move failure");
+        check(error.code == expected, ("incorrect pending move failure "+std::to_string(error.code)).c_str());
         return;
     }
     throw std::runtime_error("accepted unsafe pending move");
@@ -486,8 +486,7 @@ void pending_moves(const fs::path& prefix) {
         files.defer_move(u"C:\\first\\missing",{},false);
         files.defer_move(u"C:\\retry",u"C:\\missing-parent\\ok",false);
         rejected(5,[&] { files.defer_move(u"C:\\",{},false); });
-        rejected(5,[&] { files.defer_move(u"source",u"..\\..\\outside",false); });
-        rejected(5,[&] { files.defer_move(u"source",u"\\\\remote\\volume\\x",false); });
+        rejected(53,[&] { files.defer_move(u"source",u"\\\\remote\\volume\\x",false); });
         rejected(5,[&] { files.defer_move(u"C:\\.transmute\\registry-v1",{},false); });
         check(fs::exists(prefix / "first/source") && !fs::exists(prefix / "middle"),"queue ran too early");
     }
@@ -534,11 +533,71 @@ void pending_confinement(const fs::path& scratch) {
     rejected(5,[&] { files.defer_move(u"linked",{},false); });
 }
 
+// What setup leaves behind, both registry views, volatile keys, renaming and
+// copying.
+void tree_services(const fs::path& prefix) {
+    Process p(prefix);
+    auto& m = p.memory;
+    const auto status = [&](Va root, std::u16string_view text, Va access) {
+        std::u16string copy(text);
+        m.write(path,copy.c_str(),copy.size()*2+2);
+        return p("RegOpenKeyExW",{root,path,0,access,result});
+    };
+    const auto make = [&](Va root, std::u16string_view text, unsigned options, Va access) {
+        std::u16string copy(text);
+        m.write(path,copy.c_str(),copy.size()*2+2);
+        check(!p("RegCreateKeyExW",{root,path,0,0,options,access,0,result,disposition}),"create in a view");
+        return m.read<Va>(result);
+    };
+    check(!status(hklm,u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",read_key),"Windows version key");
+    p.string(name,u"CurrentBuild");
+    m.write(size,64u);
+    check(!p("RegQueryValueExW",{m.read<Va>(result),name,0,type,output,size}) &&
+          Call(m,{}).wide(output)==u"19045","Windows build number");
+
+    // KEY_WOW64_32KEY and KEY_WOW64_64KEY reach separate keys below Software.
+    constexpr Va view64 = 0x100, view32 = 0x200;
+    make(hklm,u"Software\\Vendor",0,all_access|view32);
+    check(status(hklm,u"Software\\Vendor",read_key|view64)==2 && status(hklm,u"Software\\Vendor",read_key)==2,
+          "a 32-bit key showed in the 64-bit view");
+    check(!status(hklm,u"Software\\Wow6432Node\\Vendor",read_key) && !status(hklm,u"Software\\Vendor",read_key|view32),
+          "32-bit view path");
+    check(status(hklm,u"Software",read_key|view32|view64)==87,"both views at once");
+
+    // A volatile key cannot hold a permanent one, and other processes see it.
+    const auto temporary = make(hkcu,u"Session",1,all_access);
+    p.string(path,u"Permanent");
+    check(p("RegCreateKeyExW",{temporary,path,0,0,0,all_access,0,result,0})==1021,"permanent child of a volatile key");
+    make(temporary,u"Child",1,all_access);
+    Process other(prefix);
+    other.string(path,u"Session\\Child");
+    check(!other("RegOpenKeyExW",{hkcu,path,0,read_key,result}),"volatile key in another process");
+
+    const auto tree = make(hkcu,u"Tree",0,all_access);
+    const auto leaf = make(tree,u"Branch\\Leaf",0,all_access);
+    p.string(name,u"Value");
+    m.write(data,7u);
+    check(!p("RegSetValueExW",{leaf,name,0,4,data,4}),"value in the tree");
+    p.string(path,u"Branch");
+    p.string(name,u"Limb");
+    check(!p("RegRenameKey",{tree,path,name}),"rename a key with children");
+    check(status(tree,u"Branch",read_key)==2 && !status(tree,u"limb\\leaf",read_key),"tree after the rename");
+    m.write(size,4u);
+    p.string(name,u"Value");
+    check(!p("RegQueryValueExW",{leaf,name,0,0,output,size}) && m.read<unsigned>(output)==7,
+          "open handle follows the renamed key");
+    const auto copy = make(hkcu,u"Copy",0,all_access);
+    check(!p("RegCopyTreeW",{tree,0,copy}) && !status(copy,u"Limb\\Leaf",read_key),"copied tree");
+    m.write(size,4u);
+    m.write(output,0u);
+    check(!p("RegQueryValueExW",{m.read<Va>(result),name,0,0,output,size}) && m.read<unsigned>(output)==7,"copied value");
+}
+
 void forged_moves(const fs::path& prefix) {
     Process p(prefix);
     p.string(path,u"SYSTEM\\CurrentControlSet\\Control\\Session Manager");
     p.string(name,u"PendingFileRenameOperations");
-    const auto key = p.create(hklm);
+    const auto key = p.create(hklm,2); // every prefix starts with this key
     std::ofstream(prefix / "keep") << "abc";
     auto inject = [&](unsigned kind, const auto& text, unsigned bytes) {
         p.string(data,text);
@@ -546,7 +605,7 @@ void forged_moves(const fs::path& prefix) {
     };
     constexpr char16_t unsafe[] = u"C:\\keep\0\0C:\\..\\foreign\0\0";
     inject(7,unsafe,sizeof unsafe);
-    rejected(5,[&] { (void)p.files.apply_pending_moves(); });
+    rejected(13,[&] { (void)p.files.apply_pending_moves(); });
     check(fs::exists(prefix / "keep"), "executed a partial batch before validation");
     constexpr char16_t metadata[] = u"C:\\keep\0C:\\.TRANSMUTE\\registry-v1\0";
     inject(7,metadata,sizeof metadata);
@@ -636,6 +695,7 @@ int main(int argc, char** argv) try {
     concurrent_writers(scratch.path / "concurrent");
     enumerate(scratch.path / "enumerate");
     default_values(scratch.path / "defaults");
+    tree_services(scratch.path / "trees");
     legacy_registry(scratch.path / "legacy",false);
     legacy_registry(scratch.path / "named",true);
     notifications(scratch.path / "notify");

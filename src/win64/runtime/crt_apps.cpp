@@ -15,7 +15,7 @@ namespace {
 using Context = CoreOps::Context;
 using Handler = CoreOps::Handler;
 using Entry = CoreOps::Entry;
-constexpr std::string_view ucrt = "ucrtbase.dll", K = "kernel32.dll", V = "vcruntime140.dll";
+constexpr std::string_view ucrt = "ucrtbase.dll", C = "crt", K = "kernel32.dll", V = "vcruntime140.dll";
 constexpr unsigned einval = 22, erange = 34;
 
 void set_errno(Context& x, unsigned value) {
@@ -122,13 +122,11 @@ struct ErrorMode { std::atomic<unsigned> value{0}; }; // _OUT_TO_DEFAULT
 std::span<const CoreOps::Entry> CoreOps::crt_apps() {
     static constexpr Handler nothing = [](Context&) -> Va { return 0; };
 #define CONVERSIONS(name,type) \
-    {ucrt,"_" name "a",to_text<Integer::type,false>},{ucrt,"_" name "w",to_text<Integer::type,true>}, \
-    {ucrt,"_" name "a_s",to_text_s<Integer::type,false>},{ucrt,"_" name "w_s",to_text_s<Integer::type,true>}
+    {C,"_" name "a",to_text<Integer::type,false>},{C,"_" name "w",to_text<Integer::type,true>}, \
+    {C,"_" name "a_s",to_text_s<Integer::type,false>},{C,"_" name "w_s",to_text_s<Integer::type,true>}
     static constexpr Entry entries[]{
         CONVERSIONS("ito",Int32), CONVERSIONS("lto",Int32), CONVERSIONS("ulto",UInt32),
         CONVERSIONS("i64to",Int64), CONVERSIONS("ui64to",UInt64),
-        {ucrt,"_lrotl",[](Context& x) -> Va { return std::rotl(x.arg32(0),int(x.arg32(1) & 31)); }},
-        {ucrt,"_lrotr",[](Context& x) -> Va { return std::rotr(x.arg32(0),int(x.arg32(1) & 31)); }},
 
         {ucrt,"_dtest",[](Context& x) { return classify(x.m.read<double>(x.arg(0))); }},
         {ucrt,"_ldtest",[](Context& x) { return classify(x.m.read<double>(x.arg(0))); }},
@@ -182,7 +180,7 @@ std::span<const CoreOps::Entry> CoreOps::crt_apps() {
             return 0;
         }},
 
-        {ucrt,"_ecvt_s",[](Context& x) -> Va {
+        {C,"_ecvt_s",[](Context& x) -> Va {
             // (buffer, size, value, count, decimal point*, sign*)
             const auto buffer = x.arg(0), size = x.arg(1);
             const auto value = x.c.fp<double>(2);
@@ -197,7 +195,7 @@ std::span<const CoreOps::Entry> CoreOps::crt_apps() {
             x.m.write<std::int32_t>(x.arg(5),std::signbit(value));
             return 0;
         }},
-        {ucrt,"_mktemp_s",[](Context& x) -> Va {
+        {C,"_mktemp_s",[](Context& x) -> Va {
             const auto buffer = x.arg(0), size = x.arg(1);
             if (!buffer || !size) { set_errno(x,einval); return einval; }
             const auto text = x.c.narrow(buffer,std::size_t(size));
@@ -206,7 +204,7 @@ std::span<const CoreOps::Entry> CoreOps::crt_apps() {
             x.m.write<char>(buffer,0);
             return x.m.read<unsigned>(invoke(x,ucrt,"_errno",{}));
         }},
-        {ucrt,"_wmktemp_s",[](Context& x) -> Va {
+        {C,"_wmktemp_s",[](Context& x) -> Va {
             const auto buffer = x.arg(0), size = x.arg(1);
             if (!buffer || !size) { set_errno(x,einval); return einval; }
             const auto text = x.c.wide(buffer,std::size_t(size));
@@ -225,7 +223,7 @@ std::span<const CoreOps::Entry> CoreOps::crt_apps() {
             x.m.write<std::uint32_t>(x.arg(0)+8,static_cast<std::uint32_t>(ticks%10000000*100));
             return 1;
         }},
-        {ucrt,"_set_error_mode",[](Context& x) -> Va {
+        {C,"_set_error_mode",[](Context& x) -> Va {
             const auto mode = x.arg32(0);
             auto& current = state<ErrorMode>(x,"crt_error_mode").value;
             if (mode == 3) return current.load(); // _REPORT_ERRMODE
@@ -235,30 +233,6 @@ std::span<const CoreOps::Entry> CoreOps::crt_apps() {
         // localeconv already reports CHAR_MAX for unset fields as signed
         // char does; a program built with unsigned char asks for this.
         {ucrt,"__initialize_lconv_for_unsigned_char",nothing},
-        {ucrt,"_heapwalk",[](Context& x) -> Va {
-            // _HEAPINFO {int* entry; size_t size; int used}. Only blocks are
-            // reported; regions and uncommitted ranges are stepped over.
-            constexpr auto code = [](int value) { return Va(std::uint32_t(value)); };
-            const auto info = x.arg(0);
-            if (!info) { set_errno(x,einval); return code(-3); } // _HEAPBADBEGIN
-            const auto heap = invoke(x,K,"GetProcessHeap",{});
-            const auto entry = scratch(x,48);
-            const auto start = x.m.read<Va>(info);
-            x.m.write<Va>(entry.address,start);
-            if (start) {
-                x.m.write<std::uint32_t>(entry.address+8,static_cast<std::uint32_t>(x.m.read<Va>(info+8)));
-                x.m.write<std::uint16_t>(entry.address+14,x.m.read<std::uint32_t>(info+16) ? 4 : 0);
-            }
-            while (std::uint32_t(invoke(x,K,"HeapWalk",{heap,entry.address}))) {
-                const auto flags = x.m.read<std::uint16_t>(entry.address+14);
-                if (flags & 3) continue; // PROCESS_HEAP_REGION, PROCESS_HEAP_UNCOMMITTED_RANGE
-                x.m.write<Va>(info,x.m.read<Va>(entry.address));
-                x.m.write<Va>(info+8,x.m.read<std::uint32_t>(entry.address+8));
-                x.m.write<std::uint32_t>(info+16,flags & 4 ? 1 : 0); // _USEDENTRY, _FREEENTRY
-                return code(-2); // _HEAPOK
-            }
-            return code(x.c.error() == 259 ? -5 : -4); // _HEAPEND, _HEAPBADNODE
-        }},
 
         // FNV-1a of the decorated name after its leading dot. The argument
         // is type_info's data: {undecorated name, decorated name[]}.

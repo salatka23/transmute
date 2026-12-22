@@ -284,7 +284,9 @@ std::optional<Input> input(Call& c, Va address, std::int32_t length) {
 Va CoreOps::invoke(Context& x, std::string_view library, std::string_view name, std::initializer_list<Va> args) {
     const auto module = x.r.load(x.t,library,true);
     const auto address = x.r.resolve(x.t,module,name,0,true);
-    return x.c.callback(address,std::span(args.begin(),args.size()));
+    const auto result = x.c.callback(address,std::span(args.begin(),args.size()));
+    --x.t.callbacks; // counts calls of guest code; the services inside made theirs
+    return result;
 }
 
 std::span<const CoreOps::Entry> CoreOps::kernel() {
@@ -394,25 +396,65 @@ std::span<const CoreOps::Entry> CoreOps::kernel() {
     static constexpr Handler to_ascii = [](Context& x) { return convert_name(x,Idn::Ascii); };
     static constexpr Handler to_unicode = [](Context& x) { return convert_name(x,Idn::Unicode); };
     static constexpr Handler to_nameprep = [](Context& x) { return convert_name(x,Idn::Nameprep); };
+    // What a size query answers: the worst case of a short text, and a guess
+    // for a long one, which a second call may still refuse.
+    static constexpr auto estimate = [](const Input& source, unsigned form) -> std::uint32_t {
+        const auto length = std::uint32_t(source.text.size() + source.terminated);
+        const auto worst = length*(form >= 5 ? 18 : 3);
+        return worst > 64 ? std::max(64u,length + length/8) : worst;
+    };
+    static constexpr Handler nt_normalize = [](Context& x) -> Va { // (form, source, length, destination, length)
+        if (!x.arg32(0) || !x.arg(4)) return 0xc000000du;
+        const auto capacity = x.m.read<std::int32_t>(x.arg(4));
+        const bool query = !x.arg(3);
+        const auto last = x.c.error();
+        const auto result = std::int32_t(CoreOps::invoke(x,K,"NormalizeString",
+                                                         {x.arg(0),x.arg(1),x.arg(2),x.arg(3),query ? 0u : net::Dword(capacity)}));
+        const auto error = x.c.error();
+        x.c.error(last);
+        if (error == invalid_parameter) return 0xc0000034u;
+        x.m.write(x.arg(4),std::abs(result));
+        return error == 1113 ? 0xc0000717u : error == insufficient_buffer ? 0xc0000023u : 0;
+    };
+    static constexpr Handler nt_is_normalized = [](Context& x) -> Va { // (form, source, length, result)
+        const auto last = x.c.error();
+        const auto result = net::Dword(CoreOps::invoke(x,K,"IsNormalizedString",{x.arg(0),x.arg(1),x.arg(2)}));
+        const auto error = x.c.error();
+        x.c.error(last);
+        if (error == invalid_parameter) return 0xc0000034u;
+        if (error == 1113) return 0xc0000717u;
+        x.m.write<std::uint8_t>(x.arg(3),result != 0);
+        return 0;
+    };
     static constexpr Handler normalize_string = [](Context& x) -> Va {
         // (form, source, length, destination, capacity)
+        if (x.arg(1) && !x.arg32(2)) {
+            x.c.error(0);
+            return 0;
+        }
         const auto length = static_cast<std::int32_t>(x.arg(2)), capacity = static_cast<std::int32_t>(x.arg(4));
         const auto source = input(x.c,x.arg(1),length);
         if (!source || capacity < 0) return x.fail(invalid_parameter);
         const auto text = source->text;
         if (const auto bad = malformed(text); bad != Text::npos) {
-            x.c.error(1113); // ERROR_NO_UNICODE_TRANSLATION; -index of the bad unit
-            return static_cast<std::uint32_t>(-static_cast<std::int32_t>(bad));
+            if (!capacity) {
+                x.c.error(0);
+                return estimate(*source,x.arg32(0));
+            }
+            // Where the text stopped being valid: after a high half alone.
+            const bool high = (text[bad] & 0xfc00) == 0xd800;
+            x.c.error(1113); // ERROR_NO_UNICODE_TRANSLATION
+            return static_cast<std::uint32_t>(-static_cast<std::int32_t>(bad + high));
         }
         auto result = normalize(text,x.arg32(0));
         if (!result) return x.fail(invalid_parameter);
         if (source->terminated) result->push_back(0);
         x.c.error(0);
-        // A size query returns an estimate, never less than the result.
-        if (!capacity) return result->size();
+        if (!capacity) return estimate(*source,x.arg32(0));
         if (result->size() > std::size_t(capacity)) {
             x.c.error(insufficient_buffer);
-            return static_cast<std::uint32_t>(-static_cast<std::int32_t>(result->size()));
+            const auto wanted = std::max<std::size_t>(result->size(),estimate(*source,x.arg32(0)) + 1);
+            return static_cast<std::uint32_t>(-static_cast<std::int32_t>(wanted));
         }
         x.m.write(x.arg(3),result->data(),result->size()*2);
         return result->size();
@@ -620,6 +662,7 @@ std::span<const CoreOps::Entry> CoreOps::kernel() {
         {K,"IdnToUnicode",to_unicode},{"normaliz.dll","IdnToUnicode",to_unicode},
         {K,"IdnToNameprepUnicode",to_nameprep},{"normaliz.dll","IdnToNameprepUnicode",to_nameprep},
         {K,"NormalizeString",normalize_string},{"normaliz.dll","NormalizeString",normalize_string},
+        {"ntdll.dll","RtlNormalizeString",nt_normalize},{"ntdll.dll","RtlIsNormalizedString",nt_is_normalized},
         {K,"IsNormalizedString",is_normalized},{"normaliz.dll","IsNormalizedString",is_normalized},
 
         {"user32.dll","SystemParametersInfoForDpi",[](Context& x) -> Va {

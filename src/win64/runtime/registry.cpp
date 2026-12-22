@@ -1,4 +1,5 @@
 #include "win64/runtime/registry.hpp"
+#include "win64/runtime/registry_defaults.hpp"
 
 #include "win64/abi/call.hpp"
 #include "win64/runtime/files.hpp"
@@ -16,6 +17,8 @@
 #include <span>
 #include <thread>
 
+#include <sys/sysctl.h>
+
 namespace transmute::win64 {
 namespace {
 
@@ -27,16 +30,22 @@ constexpr Dword all_access = 0xf003f;
 constexpr std::size_t state_limit = 64 * 1024 * 1024;
 constexpr Dword legacy_format = 0x31475254; // TRG1 stored case-folded names only
 constexpr Dword named_format = 0x32475254; // TRG2 adds spelling, key classes and modification time
-constexpr Dword format = 0x33475254; // TRG3 adds notification counters
+constexpr Dword counted_format = 0x33475254; // TRG3 adds notification counters
+constexpr Dword volatile_format = 0x34475254; // TRG4 adds volatile keys and the boot they belong to
+constexpr Dword format = 0x35475254; // TRG5 has the layout of TRG4 and the time zones in its defaults
+constexpr Dword wow64_64 = 0x100, wow64_32 = 0x200;
+constexpr Dword option_volatile = 1, option_backup = 4;
 constexpr Dword key_notify = 16, change_name = 1, last_set = 4, thread_agnostic = 0x10000000;
 constexpr std::string_view paired[]{
     "RegOpenKey", "RegOpenKeyEx", "RegCreateKey", "RegCreateKeyEx", "RegSetValueEx",
     "RegEnumKey", "RegEnumKeyEx", "RegEnumValue", "RegQueryInfoKey", "RegQueryValue", "RegSetValue",
-    "RegGetValue", "RegQueryValueEx", "RegDeleteValue", "RegDeleteKey", "RegDeleteKeyEx", "RegDeleteTree"
+    "RegGetValue", "RegQueryValueEx", "RegDeleteValue", "RegDeleteKey", "RegDeleteKeyEx", "RegDeleteTree",
+    "RegSetKeyValue", "RegDeleteKeyValue", "RegCopyTree"
 };
 
 std::string_view operation(std::string_view name) {
-    if (name == "RegCloseKey" || name == "RegFlushKey" || name == "RegNotifyChangeKeyValue") return name;
+    if (name == "RegCloseKey" || name == "RegFlushKey" || name == "RegNotifyChangeKeyValue" ||
+        name == "RegRenameKey") return name;
     if (!name.ends_with('A') && !name.ends_with('W')) return {};
     name.remove_suffix(1);
     return std::ranges::find(paired, name) == std::end(paired) ? std::string_view{} : name;
@@ -45,9 +54,7 @@ std::string_view operation(std::string_view name) {
 constexpr std::u16string_view roots[]{u"hkcr", u"hkcu", u"hklm", u"hku", u"", u"hkcc"};
 
 std::u16string_view predefined(Va handle) {
-    const auto low = static_cast<Dword>(handle);
-    if (handle != low && handle != (0xffffffff00000000ULL | low)) return {};
-    const auto n = low - 0x80000000u;
+    const auto n = static_cast<Dword>(handle) - 0x80000000u; // Windows ignores the upper half
     return n < std::size(roots) ? roots[n] : std::u16string_view{};
 }
 
@@ -64,6 +71,20 @@ Va file_time() {
     return unix_epoch + std::chrono::duration_cast<Tick>(elapsed).count();
 }
 
+// Volatile keys live until Windows shuts down. The prefix has no such moment
+// of its own, so they last as long as the host stays up.
+Va boot_identity() {
+    static const Va value = [] {
+        char text[64]{};
+        std::size_t size = sizeof text - 1;
+        if (::sysctlbyname("kern.bootsessionuuid",text,&size,nullptr,0)) return Va{};
+        Va hash = 0xcbf29ce484222325ULL;
+        for (const char c : std::string_view(text)) hash = (hash ^ static_cast<unsigned char>(c)) * 0x100000001b3ULL;
+        return hash;
+    }();
+    return value;
+}
+
 struct Revision {
     Va names{}, values{};
 };
@@ -73,6 +94,7 @@ struct Key {
     std::u16string name, category;
     Va modified;
     Revision local, tree;
+    bool temporary{}; // REG_OPTION_VOLATILE
     std::map<std::u16string, Value> values;
 
     Key(Va id, std::u16string_view name, std::u16string_view category = {}, Va time = unix_epoch)
@@ -147,12 +169,16 @@ struct Store {
             for (auto root : roots) if (!root.empty()) keys.emplace(root, Key{next_id++, root});
             keys.emplace(u"hkcu\\software", Key{next_id++, u"Software"});
             keys.emplace(u"hklm\\software", Key{next_id++, u"Software"});
+            install_defaults();
+            enter_zone();
             return;
         }
         Reader r{bytes};
         const auto version = r.scalar<Dword>();
-        if (version != format && version != named_format && version != legacy_format) corrupt();
+        if (version != format && version != volatile_format && version != counted_format && version != named_format && version != legacy_format) corrupt();
         next_id = r.scalar<Va>();
+        const bool modern = version == format || version == volatile_format;
+        const auto boot = modern ? r.scalar<Va>() : 0;
         std::set<Va> identities;
         auto count = r.scalar<Dword>();
         for (Dword i = 0; i < count; ++i) {
@@ -166,7 +192,8 @@ struct Store {
             if (display.empty() || fold_case(display) != leaf || !modified) corrupt();
             auto [key, inserted] = keys.try_emplace(std::move(path), id,display,category,modified);
             if (!inserted) corrupt();
-            if (version==format) {
+            if (modern) key->second.temporary = r.scalar<Dword>() & 1;
+            if (modern || version == counted_format) {
                 key->second.local = {r.scalar<Va>(),r.scalar<Va>()};
                 key->second.tree = {r.scalar<Va>(),r.scalar<Va>()};
             }
@@ -189,6 +216,35 @@ struct Store {
                 if (std::ranges::find(roots,path) == std::end(roots)) corrupt();
             } else if (!keys.contains(path.substr(0,separator))) corrupt();
         }
+        // A volatile key has only volatile descendants.
+        if (boot != boot_identity()) std::erase_if(keys,[](const auto& item) { return item.second.temporary; });
+        if (version != format) install_defaults();
+        enter_zone();
+    }
+
+    // What Windows setup leaves behind, without replacing anything.
+    void install_defaults() { install(registry_defaults(),false); }
+    // The machine may be in another time zone than when the prefix was used last.
+    void enter_zone() { install(local_zone_values(),true); }
+
+    void install(const std::vector<RegistryDefault>& items, bool replace) {
+        for (const auto& item : items) {
+            std::u16string path;
+            for (std::size_t at = 0; at < item.path.size();) {
+                const auto end = std::min(item.path.find(u'\\',at),item.path.size());
+                const auto leaf = item.path.substr(at,end-at);
+                path += (at ? u"\\" : u"")+fold_case(leaf);
+                if (!keys.contains(path)) keys.emplace(path,Key{next_id++,leaf});
+                at = end+1;
+            }
+            if (item.type == RegistryDefault::key_only) continue;
+            std::vector<std::byte> data(item.data.size());
+            std::memcpy(data.data(),item.data.data(),data.size());
+            Value value{item.type,{data.begin(),data.end()},item.name};
+            auto& values = keys.at(path).values;
+            if (replace) values.insert_or_assign(fold_case(item.name),std::move(value));
+            else values.try_emplace(fold_case(item.name),std::move(value));
+        }
     }
 
     void publish(Bytes& bytes) const {
@@ -196,6 +252,7 @@ struct Store {
         Writer w{bytes};
         w.scalar(format);
         w.scalar(next_id);
+        w.scalar(boot_identity());
         w.scalar(Dword(keys.size()));
         for (const auto& [path, key] : keys) {
             w.name(path);
@@ -203,6 +260,7 @@ struct Store {
             w.name(key.name);
             w.name(key.category);
             w.scalar(key.modified);
+            w.scalar(Dword(key.temporary));
             w.scalar(key.local.names);
             w.scalar(key.local.values);
             w.scalar(key.tree.names);
@@ -244,34 +302,202 @@ struct Store {
         }
     }
 
-    std::pair<OpenKey, bool> open(const OpenKey& base, std::u16string_view path, Dword rights, bool create,
-                                 std::u16string_view category = {}) {
-        auto full = base.path;
-        bool created = false;
+    // The 32-bit view of a 64-bit registry ("Registry Keys Affected by WOW64"
+    // on Microsoft Learn). HKLM\Software is redirected to its WOW6432Node
+    // key, except for the shared keys below. HKLM\Software\Classes is shared
+    // too, but has a WOW6432Node of its own for a few class keys.
+    static bool redirected(std::u16string_view path) {
+        constexpr std::u16string_view node = u"wow6432node";
+        if (path == node || path.starts_with(u"wow6432node\\")) return false;
+        constexpr std::u16string_view shared[]{u"classes",u"clients",u"policies",u"registeredapplications",
+            u"microsoft\\com3",u"microsoft\\eventsystem",u"microsoft\\ole",u"microsoft\\rpc",
+            u"microsoft\\cryptography\\calais\\current",u"microsoft\\cryptography\\calais\\readers",
+            u"microsoft\\notepad\\defaultfonts",u"microsoft\\shared tools\\msinfo",
+            u"microsoft\\systemcertificates",u"microsoft\\termservlicensing",u"microsoft\\transaction server",
+            u"microsoft\\software\\microsoft\\shared tools\\msinfo",
+            u"microsoft\\windows\\currentversion\\control panel\\cursors\\schemes",
+            u"microsoft\\windows\\currentversion\\explorer\\autoplayhandlers",
+            u"microsoft\\windows\\currentversion\\explorer\\driveicons",
+            u"microsoft\\windows\\currentversion\\explorer\\kindmap",
+            u"microsoft\\windows\\currentversion\\group policy",u"microsoft\\windows\\currentversion\\policies",
+            u"microsoft\\windows\\currentversion\\previewhandlers",u"microsoft\\windows\\currentversion\\setup",
+            u"microsoft\\windows\\currentversion\\telephony\\locations",
+            u"microsoft\\windows nt\\currentversion\\console",u"microsoft\\windows nt\\currentversion\\fontdpi",
+            u"microsoft\\windows nt\\currentversion\\fontlink",u"microsoft\\windows nt\\currentversion\\fontmapper",
+            u"microsoft\\windows nt\\currentversion\\fonts",u"microsoft\\windows nt\\currentversion\\fontsubstitutes",
+            u"microsoft\\windows nt\\currentversion\\gre_initialize",
+            u"microsoft\\windows nt\\currentversion\\image file execution options",
+            u"microsoft\\windows nt\\currentversion\\languagepack",
+            u"microsoft\\windows nt\\currentversion\\networkcards",
+            u"microsoft\\windows nt\\currentversion\\perflib",u"microsoft\\windows nt\\currentversion\\ports",
+            u"microsoft\\windows nt\\currentversion\\print",u"microsoft\\windows nt\\currentversion\\profilelist",
+            u"microsoft\\windows nt\\currentversion\\time zones"};
+        return std::ranges::none_of(shared,[&](std::u16string_view key) {
+            return path == key || (path.starts_with(key) && path.size() > key.size() && path[key.size()] == u'\\');
+        });
+    }
+    // Names in both views of a path, or the path itself.
+    static std::u16string view32(const std::u16string& folded) {
+        constexpr std::u16string_view machine = u"hklm\\software", classes = u"hklm\\software\\classes\\";
+        if (folded == machine) return folded + u"\\wow6432node";
+        if (folded.starts_with(classes)) {
+            const auto rest = std::u16string_view(folded).substr(classes.size());
+            const auto first = rest.substr(0,rest.find(u'\\'));
+            for (const auto key : {u"clsid",u"directshow",u"interface",u"media type",u"mediafoundation"})
+                if (first == key) return std::u16string(classes) + u"wow6432node\\" + std::u16string(rest);
+            return folded;
+        }
+        if (!folded.starts_with(std::u16string(machine) + u"\\")) return folded;
+        const auto rest = std::u16string_view(folded).substr(machine.size()+1);
+        return redirected(rest) ? std::u16string(machine) + u"\\wow6432node\\" + std::u16string(rest) : folded;
+    }
+
+    struct Opened { OpenKey key; bool created, changed; };
+
+    // Windows checks no access to the parent, neither for opening nor for
+    // creating a subkey.
+    Opened open(const OpenKey& base, std::u16string_view path, Dword rights, bool create,
+                std::u16string_view category = {}, bool temporary = false) {
+        if (path.starts_with(u'\\')) {
+            if (base.path != u"hkcr") throw FileError(161,"registry path starts with a separator");
+            path.remove_prefix(1);
+        }
+        struct Part { std::u16string folded, name; };
+        std::vector<Part> parts;
         while (!path.empty()) {
             const auto separator = path.find(u'\\');
-            auto part = path.substr(0, separator);
-            if (part.empty() || part.size() > 255) throw FileError(87, "invalid registry key component");
+            const auto part = path.substr(0,separator);
             path.remove_prefix(separator == path.npos ? path.size() : separator + 1);
-            const auto parent = full.size();
-            full += u'\\';
-            full += fold_case(part);
-            if (full.size() > 32767) throw FileError(206, "registry key too long");
-            if (!keys.contains(full)) {
-                if (!create) throw FileError(2, "key not found");
-                base.require(create_sub_key);
-                if (next_id == UINT64_MAX) throw FileError(8, "registry key ids exhausted");
-                change(full.substr(0,parent),change_name);
-                keys.try_emplace(full, next_id++,part,path.empty() ? category : std::u16string_view{},file_time());
-                created = true;
+            if (part.empty()) continue; // repeated and trailing separators
+            if (part.size() > 255) throw FileError(87,"registry key component too long");
+            parts.push_back({fold_case(part),std::u16string(part)});
+        }
+        auto full = base.path;
+        std::size_t used = 0;
+        // HKEY_USERS\<SID> of the guest's account is HKEY_CURRENT_USER.
+        if (full == u"hku" && !parts.empty()) {
+            const auto user = fold_case(sids::user_text());
+            if (parts[0].folded == user) { full = u"hkcu"; used = 1; }
+            else if (parts[0].folded == user + u"_classes") { full = u"hkcu\\software\\classes"; used = 1; }
+        }
+        // The Classes key of the 32-bit view is the node of the shared one.
+        {
+            constexpr std::u16string_view alias = u"hklm\\software\\wow6432node\\classes";
+            auto prefix = full;
+            auto i = used;
+            while (prefix.size() < alias.size() && i < parts.size()) prefix += u'\\' + parts[i++].folded;
+            if (prefix == alias) {
+                full = u"hklm\\software\\classes";
+                parts.erase(parts.begin()+std::ptrdiff_t(used),parts.begin()+std::ptrdiff_t(i));
+                parts.insert(parts.begin()+std::ptrdiff_t(used),{u"wow6432node",u"WOW6432Node"});
             }
         }
-        return {{full, keys.at(full).id, rights}, created};
+        // Compare the whole path to find out where its 32-bit view branches
+        // off; `extra` names the inserted key.
+        bool changed = false;
+        if (rights & wow64_32) {
+            auto whole = full;
+            for (auto i = used; i < parts.size(); ++i) whole += u'\\' + parts[i].folded;
+            const auto other = view32(whole);
+            if (other != whole) {
+                const std::u16string node = u"wow6432node";
+                // Everything up to the node is shared by both spellings.
+                const auto at = other.find(u"\\" + node);
+                const auto parent = other.substr(0,at);
+                if (full.size() <= parent.size()) {
+                    auto prefix = full;
+                    auto i = used;
+                    while (prefix != parent) prefix += u'\\' + parts[i++].folded;
+                    parts.insert(parts.begin()+std::ptrdiff_t(i),{node,u"WOW6432Node"});
+                } else { // the base is already below a redirected key
+                    full = parent + u"\\" + node + full.substr(parent.size());
+                    if (!keys.contains(full)) {
+                        if (!create) throw FileError(2,"key not found");
+                        changed |= build(full);
+                    }
+                }
+                // Windows always has these nodes.
+                if (keys.contains(parent)) changed |= build(parent + u"\\" + node,u"WOW6432Node");
+            }
+        }
+        bool created = false;
+        if (!keys.contains(full)) {
+            if (!create) throw FileError(2,"key not found");
+            changed |= build(full);
+        }
+        for (auto i = used; i < parts.size(); ++i) {
+            const auto parent = full;
+            full += u'\\' + parts[i].folded;
+            if (full.size() > 32767) throw FileError(206,"registry key too long");
+            if (keys.contains(full)) continue;
+            if (!create) throw FileError(2,"key not found");
+            if (!temporary && keys.at(parent).temporary) throw FileError(1021,"child must be volatile");
+            if (next_id == UINT64_MAX) throw FileError(8,"registry key ids exhausted");
+            change(parent,change_name);
+            auto& key = keys.try_emplace(full,next_id++,parts[i].name,
+                i + 1 == parts.size() ? category : std::u16string_view{},file_time()).first->second;
+            key.temporary = temporary;
+            created = changed = true;
+        }
+        return {{full,keys.at(full).id,rights},created,changed};
+    }
+
+    // Create a key of the standard layout and its missing parents.
+    bool build(const std::u16string& path, std::u16string_view name = {}) {
+        if (keys.contains(path)) return false;
+        const auto slash = path.rfind(u'\\');
+        const auto parent = path.substr(0,slash);
+        build(parent);
+        change(parent,change_name);
+        keys.try_emplace(path,next_id++,name.empty() ? std::u16string_view(path).substr(slash+1) : name,
+                         std::u16string_view{},file_time());
+        return true;
+    }
+
+    // Give a key another name, with everything below it. Identities stay, so
+    // open handles follow (see Impl::lookup).
+    void rename(const std::u16string& path, std::u16string_view name) {
+        const auto slash = path.rfind(u'\\');
+        if (slash == path.npos) throw FileError(5,"cannot rename a predefined key");
+        if (name.empty() || name.size() > 255 || name.find(u'\\') != name.npos) throw FileError(87,"invalid registry key name");
+        const auto parent = path.substr(0,slash);
+        const auto target = parent + u'\\' + fold_case(name);
+        if (target != path && keys.contains(target)) throw FileError(5,"registry key exists");
+        change(parent,change_name);
+        std::vector<std::map<std::u16string,Key>::node_type> moved;
+        const auto prefix = path + u'\\';
+        for (auto it = keys.lower_bound(prefix); it != keys.end() && it->first.starts_with(prefix);)
+            moved.push_back(keys.extract(it++));
+        moved.push_back(keys.extract(path));
+        for (auto& node : moved) {
+            node.key() = target + node.key().substr(path.size());
+            keys.insert(std::move(node));
+        }
+        keys.at(target).name = name;
+    }
+
+    // Copy the values and subkeys of one key into another, over what is there.
+    void copy(const std::u16string& from, const std::u16string& to) {
+        if (to == from || to.starts_with(from + u'\\')) throw FileError(5,"registry tree copied into itself");
+        std::vector<std::pair<std::u16string,Key>> source{{to,keys.at(from)}};
+        const auto prefix = from + u'\\';
+        for (auto it = keys.lower_bound(prefix); it != keys.end() && it->first.starts_with(prefix); ++it)
+            source.emplace_back(to + it->first.substr(from.size()),it->second);
+        for (auto& [path,key] : source) {
+            if (!keys.contains(path)) {
+                build(path,key.name);
+                keys.at(path).category = key.category;
+                keys.at(path).temporary = key.temporary;
+            }
+            auto& values = keys.at(path).values;
+            for (auto& [name,value] : key.values) values.insert_or_assign(name,value);
+            change(path,last_set);
+        }
     }
 
     void remove(const OpenKey& base, std::u16string_view subkey, bool tree) {
-        if (!tree && subkey.empty()) throw FileError(87, "missing subkey");
-        auto key = open(base, subkey, 0, false).first;
+        auto key = open(base, subkey, base.rights & (wow64_32 | wow64_64), false).key;
+        if (!tree && key.path.find(u'\\') == key.path.npos) throw FileError(5, "cannot delete a predefined key");
         auto prefix = key.path + u"\\";
         auto next = keys.lower_bound(prefix);
         bool removed = false;
@@ -280,7 +506,7 @@ struct Store {
             next = keys.erase(next);
             removed = true;
         }
-        if (subkey.empty()) {
+        if (tree && subkey.empty()) {
             auto& values = keys.at(key.path).values;
             change(key.path,(removed ? change_name : 0) | (values.empty() ? 0 : last_set));
             values.clear();
@@ -339,7 +565,7 @@ void query_info(const Store& store, const OpenKey& base, bool wide, Call& call) 
     if (call.arg(3) || (out && !length)) throw FileError(87,"invalid key information arguments");
     const auto& key = store.keys.at(base.path);
     const EncodedName category(key.category,wide);
-    const bool small = out && m.read<Dword>(length) <= category.length();
+    const Dword room = out ? m.read<Dword>(length) : 0;
     Dword children = 0, longest = 0, longest_class = 0, value_name = 0, value_bytes = 0;
     if (call.arg(4) || call.arg(5) || call.arg(6)) {
         store.children(base,[&](const Key& child) {
@@ -352,9 +578,7 @@ void query_info(const Store& store, const OpenKey& base, bool wide, Call& call) 
     if (call.arg(8) || call.arg(9)) {
         for (const auto& [folded,value] : key.values) {
             value_name = std::max(value_name,EncodedName(value.name,wide).length());
-            const auto bytes = !wide && call.arg(9) && string_type(value.type)
-                ? to_narrow(value.data).size() : value.data.size();
-            value_bytes = std::max(value_bytes,Dword(bytes));
+            value_bytes = std::max(value_bytes,Dword(value.data.size())); // as stored, even for ANSI callers
         }
     }
     // The virtual key has the minimal self-relative descriptor, without
@@ -362,12 +586,22 @@ void query_info(const Store& store, const OpenKey& base, bool wide, Call& call) 
     constexpr Dword descriptor_size = 20;
     const Dword info[]{children,longest,longest_class,Dword(key.values.size()),value_name,
                        value_bytes,descriptor_size};
-    if (length) m.write(length,category.length());
+    // A class buffer of no size only stops the class from being copied. An
+    // ANSI caller gets as much of the class as fits, a wide caller nothing.
+    if (length) m.write(length,!out || room > category.length() ? category.length() :
+                                 !room ? 0 : wide ? category.length() : room-1);
     for (unsigned i=0; i<std::size(info); ++i) {
         if (const auto address = call.arg(4+i)) m.write(address,info[i]);
     }
     if (const auto stamp = call.arg(11)) m.write(stamp,key.modified);
-    if (small) throw FileError(234,"insufficient key class buffer");
+    if (!out || !room) return;
+    if (room <= category.length()) {
+        if (!wide) {
+            m.write(out,category.narrow.data(),room-1);
+            m.write(out+room-1,char{});
+        }
+        throw FileError(wide ? 122 : 234,"insufficient key class buffer");
+    }
     category.put(m,out);
 }
 
@@ -398,19 +632,30 @@ void enum_key(const Store& store, const OpenKey& base, bool wide, bool extended,
     if (const auto stamp = call.arg(7)) m.write(stamp,child->modified);
 }
 
+Bytes value_bytes(const Value& value, bool wide) {
+    return !wide && string_type(value.type) ? to_narrow(value.data) : value.data;
+}
+
+// A string that was stored without its NUL gets one when there is room, but
+// the reported size does not count it.
+void put_value(const Bytes& contents, Dword type, bool wide, Memory& m, Va data, Dword capacity) {
+    if (!data) return;
+    if (!contents.empty()) m.write(data,contents.data(),contents.size());
+    const std::size_t unit = wide ? 2 : 1;
+    if (!string_type(type) || contents.size() < unit || capacity < contents.size() + unit) return;
+    constexpr std::byte zero[2]{};
+    if (std::memcmp(contents.data() + contents.size() - unit,zero,unit)) m.write(data + contents.size(),zero,unit);
+}
+
 void copy_value(const Value& value, bool wide, Memory& m, Va type, Va data, Va bytes) {
     if (data && !bytes) throw FileError(87,"missing registry data capacity");
     const auto capacity = data ? m.read<Dword>(bytes) : 0;
+    const auto contents = value_bytes(value,wide);
     if (type) m.write(type,value.type);
-    if (!bytes) return;
-    const bool convert = !wide && string_type(value.type);
-    const Bytes converted = convert ? to_narrow(value.data) : Bytes{};
-    const auto& contents = convert ? converted : value.data;
-    m.write(bytes,Dword(contents.size()));
-    if (data && !contents.empty()) {
-        if (capacity < contents.size()) throw FileError(234,"insufficient value buffer");
-        m.write(data,contents.data(),contents.size());
-    }
+    if (bytes) m.write(bytes,Dword(contents.size()));
+    if (!data) return;
+    if (capacity < contents.size()) throw FileError(234,"insufficient value buffer");
+    put_value(contents,value.type,wide,m,data,capacity);
 }
 
 void enum_value(const Store& store, const OpenKey& base, bool wide, Call& call) {
@@ -423,11 +668,20 @@ void enum_value(const Store& store, const OpenKey& base, bool wide, Call& call) 
     const auto index = Dword(call.arg(1));
     if (index >= values.size()) throw FileError(259,"no more values");
     const auto& value = std::next(values.begin(),index)->second;
+    // The type and data size are reported even when the name does not fit.
     const EncodedName name(value.name,wide);
-    if (m.read<Dword>(n) <= name.length()) throw FileError(234,"insufficient value name buffer");
-    name.put(m,out);
-    m.write(n,name.length());
-    copy_value(value,wide,m,call.arg(5),data,bytes);
+    const auto contents = value_bytes(value,wide);
+    const auto room = m.read<Dword>(n), capacity = data ? m.read<Dword>(bytes) : 0;
+    if (const auto type = call.arg(5)) m.write(type,value.type);
+    if (bytes) m.write(bytes,Dword(contents.size()));
+    if (room <= name.length()) throw FileError(234,"insufficient value name buffer");
+    const bool fits = !data || capacity >= contents.size();
+    if (fits || wide) {
+        name.put(m,out);
+        m.write(n,name.length());
+    }
+    if (!fits) throw FileError(234,"insufficient value buffer");
+    put_value(contents,value.type,wide,m,data,capacity);
 }
 
 } // namespace
@@ -440,6 +694,26 @@ struct Registry::Impl {
 
     Expand expand;
     Impl(Files& files, Expand fn) : files(files), expand(std::move(fn)) {}
+
+    // The registry as last read. The prefix lock, held throughout
+    // update_state, guards it. Only operations that leave the store alone may
+    // use it: one that changes it and then fails would leave its traces.
+    struct { Bytes bytes; std::unique_ptr<Store> store; } parsed;
+    Store& current(const Bytes& bytes) {
+        if (!parsed.store || parsed.bytes != bytes) {
+            parsed.store.reset();
+            parsed.store = std::make_unique<Store>(bytes);
+            parsed.bytes = bytes;
+        }
+        return *parsed.store;
+    }
+    static bool reads_only(std::string_view op, const Call& call) {
+        constexpr std::string_view names[]{"RegOpenKey","RegQueryValueEx","RegQueryValue","RegEnumKey","RegEnumKeyEx",
+                                           "RegEnumValue","RegQueryInfoKey","RegFlushKey"};
+        // Opening the 32-bit view may create its key.
+        return std::ranges::find(names,op) != std::end(names) ||
+               (op == "RegOpenKeyEx" && !(call.arg(3) & wow64_32)) || (op == "RegGetValue" && !(call.arg(3) & 0x20000));
+    }
 
     struct Watch {
         Va token, teb;
@@ -525,7 +799,7 @@ struct Registry::Impl {
                 if (!activity || stopping || pending.empty()) continue;
                 files.update_state("registry-v1",state_limit,[&](Bytes& bytes) {
                     ++snapshots;
-                    const Store store(bytes);
+                    const Store& store = current(bytes);
                     finish(ready,[&](const Watch& w) { return w.changed(store); });
                     return false;
                 });
@@ -547,7 +821,7 @@ struct Registry::Impl {
         const auto token = call.arg(0);
         const bool subtree = Dword(call.arg(1))!=0, async = Dword(call.arg(4))!=0;
         const auto filter = Dword(call.arg(2));
-        if (!(filter & 15) || (filter & ~(thread_agnostic|15u)))
+        if (!filter || (filter & ~(thread_agnostic|15u)))
             throw FileError(87,"invalid registry notification filter");
         std::unique_lock lock(mutex);
         if (stopping) throw FileError(995,"registry stopping");
@@ -567,7 +841,7 @@ struct Registry::Impl {
             w->subtree = it->second.subtree;
         }
         files.update_state("registry-v1",state_limit,[&](Bytes& bytes) {
-            const Store store(bytes);
+            const Store& store = current(bytes);
             w->key = lookup(store,token);
             w->key.require(key_notify);
             const auto& key = store.keys.at(w->key.path);
@@ -617,33 +891,45 @@ struct Registry::Impl {
             data.assign(view.begin(),view.end());
             if (!wide) data = to_narrow(data);
         }
+        // For a REG_EXPAND_SZ the size is that of the longer of its two
+        // forms, and the ANSI function asks for one byte more in advance.
+        auto needed = Dword(data.size());
+        if (found->second.type == 2) {
+            needed = std::max(needed,Dword(value_bytes(found->second,wide).size()));
+            if (!wide && !call.arg(5)) ++needed;
+        }
         auto& m = call.memory;
         const auto output = call.arg(5), size = call.arg(6);
         const auto capacity = output ? m.read<Dword>(size) : 0;
         if (call.arg(4)) m.write(call.arg(4),type);
-        if (size) m.write(size,Dword(data.size()));
+        if (size) m.write(size,needed);
+        // A value of the wrong type is still copied when it fits.
+        const bool fits = capacity >= data.size();
+        if (output && fits && !data.empty()) m.write(output,data.data(),data.size());
         const auto types = flags & 0xffff;
         constexpr Dword masks[]{1,2,4,8,16,0,0,32,0,0,0,64};
         if (types && types != 0xffff && (type >= std::size(masks) || !(masks[type] & types)))
             throw FileError(1630, "registry type restriction");
         if (type == 3 && ((types == 0x18 && data.size() != 4) || (types == 0x48 && data.size() != 8)))
             throw FileError(1629, "binary registry value width");
-        if (output && !data.empty()) {
-            if (capacity < data.size()) throw FileError(234, "insufficient value buffer");
-            m.write(output,data.data(),data.size());
-        }
+        if (output && !fits) throw FileError(234, "insufficient value buffer");
     }
 
-    OpenKey lookup(const Store& store, Va handle) const {
+    OpenKey lookup(const Store& store, Va handle) {
         if (auto root = predefined(handle); !root.empty()) {
             std::u16string path(root);
             return {path, store.keys.at(path).id, all_access};
         }
         auto it = handles.find(handle);
         if (it == handles.end()) throw FileError(6, "invalid registry handle");
-        const auto& ref = it->second;
+        auto& ref = it->second;
         auto key = store.keys.find(ref.path);
-        if (key == store.keys.end() || key->second.id != ref.id) throw FileError(1018, "key deleted");
+        if (key == store.keys.end() || key->second.id != ref.id) {
+            // Renamed, or a parent was. Otherwise the key is gone.
+            key = std::ranges::find_if(store.keys,[&](const auto& item) { return item.second.id == ref.id; });
+            if (key == store.keys.end()) throw FileError(1018, "key deleted");
+            ref.path = key->first;
+        }
         return ref;
     }
 
@@ -686,8 +972,20 @@ struct Registry::Impl {
         Dword action{};
         std::optional<Store> committed;
         files.update_state("registry-v1", state_limit, [&](Bytes& bytes) {
-            Store store(bytes);
-            auto base = lookup(store, h);
+            std::optional<Store> own;
+            if (!reads_only(op,call)) own.emplace(bytes);
+            Store& store = own ? *own : current(bytes);
+            // RegOpenKey(NULL, NULL) succeeds with a null key.
+            if (op == "RegOpenKey" && !h && !arg(1) && arg(2)) { result = arg(2); return false; }
+            if (op == "RegRenameKey" && !arg(1) && !arg(2)) throw FileError(87, "missing registry key name");
+            const auto output = op == "RegOpenKey" ? arg(2) : op == "RegOpenKeyEx" ? arg(4) : 1;
+            if (!output) throw FileError(87, "missing registry key result");
+            OpenKey base;
+            try { base = lookup(store, h); }
+            catch (const FileError&) {
+                if (op == "RegOpenKeyEx" && wide && arg(4)) m.write(arg(4),Va{});
+                throw;
+            }
             if (op == "RegFlushKey") return false; // every update already commits synchronously
             if (op == "RegQueryInfoKey") {
                 query_info(store,base,wide,call);
@@ -706,10 +1004,9 @@ struct Registry::Impl {
                 const auto flags = dword(3);
                 if ((flags & ~0x3003ffffu) || (flags & 0x30000) == 0x30000 || (arg(5) && !arg(6)))
                     throw FileError(87, "invalid RegGetValue parameters");
-                if (!subkey.empty() && (flags & 0x20000)) throw FileError(50, "WOW64 view unavailable");
                 auto name = text(2);
                 if (name.size() > 16383) throw FileError(87, "registry value name too long");
-                if (!subkey.empty()) base = store.open(base,subkey,query_value,false).first;
+                if (!subkey.empty()) base = store.open(base,subkey,query_value | (flags & 0x30000) >> 8,false).key;
                 get_value(store,base,name,flags,wide,call);
                 return false;
             }
@@ -719,7 +1016,7 @@ struct Registry::Impl {
                 const bool set = op == "RegSetValue";
                 base.require(set ? set_value : query_value);
                 if (set && (dword(2) != 1 || !arg(3))) throw FileError(87,"invalid default value");
-                if (!subkey.empty()) base = store.open(base,subkey,base.rights,set).first;
+                if (!subkey.empty()) base = store.open(base,subkey,base.rights,set).key;
                 auto& key = store.keys.at(base.path);
                 if (!set) {
                     if (arg(2) && !arg(3)) throw FileError(87,"missing default value capacity");
@@ -735,46 +1032,95 @@ struct Registry::Impl {
             } else if (op.starts_with("RegOpenKey") || op.starts_with("RegCreateKey")) {
                 const bool create = op.starts_with("RegCreateKey");
                 const bool ex = op.ends_with("Ex");
-                if (ex && dword(2)) throw FileError(87, "invalid registry options");
-                if (create && ex && dword(4)) throw FileError(50, "unsupported key creation flags");
+                const auto options = ex ? dword(create ? 4 : 2) : 0;
+                if (create && ex && dword(2)) throw FileError(87, "invalid registry options");
+                // Symbolic links between keys are not supported.
+                if (options & ~(create ? option_volatile | option_backup : option_backup))
+                    throw FileError(options & ~0x1fu ? 87 : 50, "unsupported registry key options");
                 auto rights = ex ? dword(create ? 5 : 3) : all_access;
                 if ((rights & 0x300) == 0x300) throw FileError(87, "conflicting registry views");
-                if (rights & 0x200) throw FileError(50, "WOW64 registry view unavailable");
                 if (rights & 0x10000000) rights |= all_access;
                 if (rights & 0x80000000u) rights |= 0x20019;
                 if (rights & 0x40000000u) rights |= 0x20006;
-                result = arg(ex ? (create ? 7 : 4) : 2);
+                if ((options & option_backup) || (rights & 0x2000000)) rights |= all_access;
+                const auto target = arg(ex ? (create ? 7 : 4) : 2);
                 disposition = create && ex ? arg(8) : 0;
-                writable(m, result, sizeof(Va));
+                if (!target) throw FileError(create && ex ? 1010 : 87, "missing registry key result");
+                writable(m, target, sizeof(Va));
                 if (disposition) writable(m, disposition, sizeof(Dword));
-                const auto [key, created] = store.open(base, subkey, rights, create,
-                                                        create && ex ? text(3) : std::u16string{});
-                action = created ? 1 : 2;
-                if (!create && subkey.empty() && !predefined(h).empty()) token = h;
-                else {
-                    token = allocate();
-                    opened = key;
+                // The legacy functions and the predefined keys return the
+                // same handle for an empty path. A failed open clears it.
+                if (!create && subkey.empty() && (!ex || !predefined(h).empty())) {
+                    result = target;
+                    token = h;
+                    return false;
                 }
-                if (!created) return false;
+                Store::Opened key;
+                try {
+                    key = store.open(base,subkey,rights,create,create && ex ? text(3) : std::u16string{},
+                                     options & option_volatile);
+                } catch (const FileError&) {
+                    if (!create) m.write(target,Va{});
+                    throw;
+                }
+                result = target;
+                action = key.created ? 1 : 2;
+                token = allocate();
+                opened = std::move(key.key);
+                if (!key.changed) return false;
             } else if (op == "RegDeleteTree" || op == "RegDeleteKey" || op == "RegDeleteKeyEx") {
-                if (op == "RegDeleteKeyEx" && (dword(3) || (dword(2) & ~0x100u)))
+                if (op == "RegDeleteKeyEx" && (dword(3) || (dword(2) & ~0x300u)))
                     throw FileError(87, "invalid deletion options");
                 if (op == "RegDeleteTree") base.require(set_value);
+                if (op != "RegDeleteTree" && !arg(1)) throw FileError(87, "missing subkey");
+                if (op == "RegDeleteKeyEx" && dword(2)) base.rights = (base.rights & ~0x300u) | dword(2);
                 store.remove(base, subkey, op == "RegDeleteTree");
+            } else if (op == "RegRenameKey") {
+                base.require(create_sub_key);
+                auto key = subkey.empty() ? base : store.open(base,subkey,base.rights,false).key;
+                store.rename(key.path,text(2));
+            } else if (op == "RegCopyTree") {
+                const auto target = lookup(store,arg(2));
+                target.require(set_value | create_sub_key);
+                store.copy(store.open(base,subkey,base.rights,false).key.path,target.path);
             } else {
+                // The KeyValue functions name a subkey before the value.
+                unsigned first = 2;
+                if (op == "RegSetKeyValue" || op == "RegDeleteKeyValue") {
+                    const bool set = op == "RegSetKeyValue";
+                    if (!subkey.empty()) base = store.open(base,subkey,set_value,set).key;
+                    subkey = text(2);
+                    first = set ? 3 : 0;
+                }
                 if (subkey.size() > 16383) throw FileError(87, "registry value name too long");
                 auto name = fold_case(subkey);
                 auto& values = store.keys.at(base.path).values;
-                if (op == "RegDeleteValue") {
+                if (op == "RegDeleteValue" || op == "RegDeleteKeyValue") {
                     base.require(set_value);
                     if (!values.erase(name)) throw FileError(2, "value missing");
-                } else if (op == "RegSetValueEx") {
+                } else if (op == "RegSetValueEx" || op == "RegSetKeyValue") {
                     base.require(set_value);
-                    if (dword(2)) throw FileError(87, "reserved parameter");
-                    const auto type = dword(3), size = dword(5);
+                    if (first == 2) {
+                        if (dword(2)) throw FileError(87, "reserved parameter");
+                        first = 3;
+                    }
+                    const auto type = dword(first), size = dword(first+2);
+                    const auto source = arg(first+1);
                     if (size > state_limit) throw FileError(8, "registry value too large");
                     Bytes data(size);
-                    if (size) m.read(arg(4), data.data(), size);
+                    if (size) m.read(source, data.data(), size);
+                    // A string passed without its NUL is stored with it when
+                    // the NUL is what follows in memory.
+                    if (const std::size_t unit = wide ? 2 : 1; string_type(type) && size >= unit && size % unit == 0) {
+                        std::byte next[2]{};
+                        const auto last = std::span(data).last(unit);
+                        if (std::ranges::any_of(last,[](std::byte b) { return b != std::byte{}; })) {
+                            try {
+                                m.read(source+size,next,unit);
+                                if (next[0] == std::byte{} && next[1] == std::byte{}) data.resize(size+unit);
+                            } catch (const MemoryFault&) {}
+                        }
+                    }
                     if (!wide && string_type(type)) data = to_wide(data);
                     auto [it, inserted] = values.try_emplace(std::move(name));
                     if (inserted) it->second.name = subkey;
@@ -784,7 +1130,10 @@ struct Registry::Impl {
                     base.require(query_value);
                     if (arg(2) || (arg(4) && !arg(5))) throw FileError(87, "invalid query parameters");
                     auto found = values.find(name);
-                    if (found == values.end()) throw FileError(2, "value missing");
+                    if (found == values.end()) {
+                        if (arg(5) && !arg(4)) m.write<Dword>(arg(5),0);
+                        throw FileError(2, "value missing");
+                    }
                     copy_value(found->second,wide,m,arg(3),arg(4),arg(5));
                     return false;
                 }
@@ -897,7 +1246,7 @@ void Files::defer_move(std::u16string_view from, std::u16string_view to, bool re
     update_state("registry-v1",state_limit,[&](Bytes& bytes) {
         Store store(bytes);
         const OpenKey machine{u"hklm",store.keys.at(u"hklm").id,all_access};
-        auto key = store.open(machine,session_path,all_access,true).first;
+        auto key = store.open(machine,session_path,all_access,true).key;
         auto& values = store.keys.at(key.path).values;
         std::vector<PendingMove> moves;
         if (const auto it = values.find(pending_name); it != values.end())
@@ -952,6 +1301,14 @@ PendingMoves Files::apply_pending_moves() {
 }
 
 Registry::Registry(Files& files, Expand expand) : impl_(std::make_unique<Impl>(files,std::move(expand))) {}
+
+void Registry::prepare() {
+    impl_->files.update_state("registry-v1",state_limit,[&](Bytes& bytes) {
+        if (!bytes.empty() && Reader{bytes}.scalar<Dword>() == format) return false;
+        Store(bytes).publish(bytes);
+        return true;
+    });
+}
 Registry::~Registry() = default;
 
 std::optional<std::u16string> Registry::class_string(
@@ -960,7 +1317,7 @@ std::optional<std::u16string> Registry::class_string(
     std::optional<std::u16string> result;
     bool expand = false;
     impl_->files.update_state("registry-v1", state_limit, [&](Bytes& bytes) {
-        const Store store(bytes);
+        const Store& store = impl_->current(bytes);
         constexpr std::u16string_view sources[]{
             u"hkcu\\software\\classes\\", u"hkcr\\", u"hklm\\software\\classes\\"
         };
@@ -984,11 +1341,29 @@ std::optional<std::u16string> Registry::class_string(
     return result;
 }
 
+std::map<std::u16string,std::u16string> Registry::strings(std::u16string_view key) const {
+    std::map<std::u16string,std::u16string> result;
+    impl_->files.update_state("registry-v1", state_limit, [&](Bytes& bytes) {
+        const Store& store = impl_->current(bytes);
+        const auto found = store.keys.find(std::u16string(key));
+        if (found == store.keys.end()) return false;
+        for (const auto& [name,value] : found->second.values) {
+            const auto& [type,data,display] = value;
+            if (type != 1 || (data.size() & 1) || data.size() > 65536) continue;
+            std::u16string text(data.size()/2,0);
+            std::memcpy(text.data(),data.data(),data.size());
+            result[name] = text.substr(0,text.find(u'\0'));
+        }
+        return false;
+    });
+    return result;
+}
+
 std::u16string Registry::key_path(Va handle) const {
     std::lock_guard lock(impl_->mutex);
     std::u16string result;
     impl_->files.update_state("registry-v1",state_limit,[&](Bytes& bytes) {
-        const Store store(bytes);
+        const Store& store = impl_->current(bytes);
         const auto key = impl_->lookup(store,handle);
         // Keys are found by folded paths but keep the spelling of their names.
         const auto root = key.path.substr(0,key.path.find(u'\\'));
@@ -1051,7 +1426,7 @@ std::optional<Va> Registry::dispatch(std::string_view name, Call& call, Va teb) 
             output = call.arg(5);
             capacity = call.memory.read<Dword>(call.arg(6));
         }
-        impl_->invoke(op, name.ends_with('W'), call, teb);
+        impl_->invoke(op, !name.ends_with('A'), call, teb);
         return 0;
     } catch (const FileError& e) {
         status = e.code;

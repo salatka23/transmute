@@ -75,6 +75,9 @@ def main():
                 "http host wininet")
             run(runner, fixture, scratch, "host", 1, port,
                 b"winhttp put 15004\nwinhttp big see-other no-redirect refused\nwinhttp status callback\n", "http host winhttp")
+            run(runner, fixture, scratch, "host", 4, port, b"wininet cookies\nwinhttp cookies\n", "http host cookies")
+            run(runner, fixture, scratch, "host", 5, port, b"winhttp asynchronous\nwininet asynchronous\n",
+                "http host asynchronous")
             run(runner, fixture, scratch, "private", 3, port, b"private 12029 12007\n", "http private")
             pair = certificate(Path(keys))
             if pair:

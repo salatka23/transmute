@@ -20,3 +20,9 @@ EXPORTS
     LocaleNameToLCID
     LCIDToLocaleName
     IsValidLocaleName
+    lstrcmpW
+    lstrcmpiW
+    lstrcmpA
+    ResolveLocaleName
+    FoldStringW
+    GetNumberFormatEx

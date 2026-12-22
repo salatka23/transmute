@@ -555,9 +555,10 @@ std::vector<Scope> read_scopes(const Memory& memory, const SehModule& module, Va
     return scopes;
 }
 
-bool c_specific(const Memory& memory, const SehCallbacks& hooks, Va pc) {
-    if (!hooks.is_c_specific) return false;
-    if (hooks.is_c_specific(pc)) return true;
+// Whether `pc` is a function that `is` recognizes, or an import thunk of one.
+bool names(const Memory& memory, const std::function<bool(Va)>& is, Va pc) {
+    if (!is) return false;
+    if (is(pc)) return true;
     // COFF imports are commonly reached through a linker-generated
     // "jmp qword ptr [rip + disp32]" even when .xdata names the handler.
     std::array<Byte, 2> jump;
@@ -565,7 +566,10 @@ bool c_specific(const Memory& memory, const SehCallbacks& hooks, Va pc) {
     if (jump[0] != 0xff || jump[1] != 0x25) return false;
     std::int32_t disp;
     memory.fetch(pc + 2, &disp, sizeof(disp));
-    return hooks.is_c_specific(memory.read<Va>(pc + 6 + disp));
+    return is(memory.read<Va>(pc + 6 + disp));
+}
+bool c_specific(const Memory& memory, const SehCallbacks& hooks, Va pc) {
+    return names(memory, hooks.is_c_specific, pc);
 }
 
 struct Handler {
@@ -683,6 +687,10 @@ struct Dispatch {
                             cpu.gpr[Rax] = exception.code;
                             cpu.rip = target;
                             return true;
+                        }
+                        if (names(memory, hooks.is_noexcept, frame.handler)) {
+                            hooks.terminate();
+                            fail("terminate returned");
                         }
                     }
                 }

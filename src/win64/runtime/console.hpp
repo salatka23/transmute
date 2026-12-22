@@ -15,6 +15,8 @@ class Cancellation;
 class Console {
 public:
     enum class Device { none, input, output };
+    struct Screen;
+    using ScreenPtr = std::shared_ptr<Screen>;
     Console();
     ~Console();
     static bool supports(std::string_view name);
@@ -23,7 +25,11 @@ public:
     void detach();
     WaitSource wait_source(std::function<void()> wake);
     Va settings(std::string_view name, Call&);
-    Va invoke(std::string_view name, Call&, Device, unsigned access, Cancellation& stop);
+    // The screen buffer CONOUT$ means now, and a new one from the arguments
+    // of CreateConsoleScreenBuffer.
+    ScreenPtr active_screen() const;
+    ScreenPtr create_screen(Call&) const;
+    Va invoke(std::string_view name, Call&, Device, unsigned access, Cancellation& stop, const ScreenPtr& screen);
 
 private:
     struct Impl;

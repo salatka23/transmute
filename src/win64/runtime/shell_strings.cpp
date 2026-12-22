@@ -19,7 +19,6 @@ constexpr Name names[]{
     "PathRelativePathToW","PathRelativePathToA","PathAddExtensionW","PathAddExtensionA",
     "PathRenameExtensionW","PathRenameExtensionA","PathRemoveArgsW","PathRemoveArgsA",
     "PathGetArgsW","PathGetArgsA",
-    "PathUnExpandEnvStringsW","PathUnExpandEnvStringsA",
 };
 
 constexpr std::size_t max_path = 260;
@@ -319,7 +318,6 @@ Va dispatch_text(Name op, Call& c) {
         }
         return 0;
     }
-    if (op == "PathUnExpandEnvStrings") return 0; // no variable matches; callers keep the path
     if (op == "PathBuildRoot") {
         const auto drive = std::int32_t(c.arg(1));
         if (!p || drive < 0 || drive >= 26) return p;

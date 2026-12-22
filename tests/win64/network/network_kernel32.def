@@ -10,3 +10,5 @@ EXPORTS
     CloseHandle
     CreateEventW
     WaitForSingleObject
+    SetEvent
+    GetCurrentThreadId

@@ -21,13 +21,19 @@ using Offset = std::uint64_t;
 struct Range {
     Offset begin, end;
     bool exclusive;
-    bool overlaps(const Range& other) const { return begin < other.end && other.begin < end; }
+    // A lock of no bytes stands before the byte at its offset, so it only
+    // meets ranges that hold bytes on both sides of that place.
+    bool overlaps(const Range& other) const {
+        return begin < other.end && other.begin < end;
+    }
 };
 
 Range range_of(Offset begin, Offset size, bool exclusive = false) {
-    // A native zero-length lock would extend to infinity, unlike the requested byte count.
-    if (!size || begin > INT64_MAX || size > INT64_MAX - begin) throw FileError(87, "invalid lock extent");
-    return {begin, begin + size, exclusive};
+    // The end of a range up to the last of all bytes is not representable, so
+    // that byte, far beyond the end of any file, counts as the one before it.
+    if (size && size - 1 > UINT64_MAX - begin) throw FileError(307, "lock range wraps around");
+    if (size) begin = std::min(begin, UINT64_MAX - 1);
+    return {begin, size > UINT64_MAX - begin ? UINT64_MAX : begin + size, exclusive};
 }
 
 [[noreturn]] void fail(const char* operation) {
@@ -40,6 +46,11 @@ Range range_of(Offset begin, Offset size, bool exclusive = false) {
 }
 
 bool native(int fd, short type, Offset first, Offset end, bool query = false) {
+    // Darwin's offsets are signed. All ranges beyond them share one byte, and
+    // a length of zero, which would mean every byte from there, never occurs.
+    if (first == end) return true;
+    end = std::min<Offset>(end, INT64_MAX);
+    first = std::min<Offset>(first, end - 1);
 #if defined(F_OFD_GETLK) && defined(F_OFD_SETLK)
     struct flock lock{};
     lock.l_type = type;

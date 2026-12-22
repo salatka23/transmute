@@ -558,11 +558,6 @@ std::span<const CoreOps::Entry> CoreOps::nt_objects() {
             if (x.arg(3) > 21 && x.arg(3) < 32) throw Status{0xc00000f2}; // STATUS_INVALID_PARAMETER_4
             return map_view(x,x.arg(0),x.arg(1),x.arg(2),x.arg(5),x.arg(6),x.arg32(9));
         }); }},
-        {T,"NtMapViewOfSectionEx",[](Context& x) { return native(x,[&]() -> Va {
-            // (section, process, base*, offset*, size*, type, protection, parameters, count)
-            if (x.arg32(8)) throw Status{nt::invalid_parameter};
-            return map_view(x,x.arg(0),x.arg(1),x.arg(2),x.arg(3),x.arg(4),x.arg32(6));
-        }); }},
         // Completion ports
         {T,"NtCreateIoCompletion",[](Context& x) { return native(x,[&]() -> Va {
             return create(x,ObjectType::IoCompletion,[&](const std::u16string& path, Dword, Dword) {
@@ -848,8 +843,10 @@ std::span<const CoreOps::Entry> CoreOps::nt_objects() {
         }); }},
         {T,"NtAlertMultipleThreadByThreadId",[](Context& x) { return native(x,[&]() -> Va {
             // (thread IDs, count, reserved, reserved)
-            for (Dword i = 0; i < x.arg32(1); ++i)
-                if (!x.r.threads_.alert(Dword(x.m.read<Va>(x.arg(0)+8*i)))) return invalid_cid;
+            std::vector<Va> threads;
+            for (Dword i = 0; i < x.arg32(1); ++i) threads.push_back(x.m.read<Va>(x.arg(0)+8*i));
+            for (const auto id : threads) if (!x.r.threads_.known_thread(Dword(id))) return invalid_cid;
+            for (const auto id : threads) x.r.threads_.alert(Dword(id));
             return 0;
         }); }},
         {T,"NtWaitForAlertByThreadId",[](Context& x) { return native(x,[&]() -> Va {
@@ -880,17 +877,6 @@ std::span<const CoreOps::Entry> CoreOps::nt_objects() {
             if (x.arg(1)) expect(x,x.arg(1),ObjectType::Reserve,0);
             const std::array<Va,3> args{x.arg(4),x.arg(5),x.arg(6)};
             if (!x.r.threads_.queue_apc(thread,x.arg(3),args)) throw Status{0xc0000001};
-            return 0;
-        }); }},
-        // Memory of this process and its children
-        {T,"NtReadVirtualMemory",[](Context& x) { return native(x,[&]() -> Va {
-            const auto done = invoke(x,K,"ReadProcessMemory",{x.arg(0),x.arg(1),x.arg(2),x.arg(3),x.arg(4)});
-            if (!done) throw Status{x.c.error() == 299 ? 0x8000000du : status_of(x.c.error())}; // STATUS_PARTIAL_COPY
-            return 0;
-        }); }},
-        {T,"NtWriteVirtualMemory",[](Context& x) { return native(x,[&]() -> Va {
-            const auto done = invoke(x,K,"WriteProcessMemory",{x.arg(0),x.arg(1),x.arg(2),x.arg(3),x.arg(4)});
-            if (!done) throw Status{x.c.error() == 299 ? 0x8000000du : status_of(x.c.error())};
             return 0;
         }); }},
         {T,"NtFlushInstructionCache",[](Context& x) { return native(x,[&]() -> Va {

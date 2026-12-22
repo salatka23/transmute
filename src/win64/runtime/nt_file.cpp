@@ -324,7 +324,7 @@ void get_file_information(Files& files, OpenFile& object, Call& c) try {
 } catch (Status status) {
     switch (status.code) {
     case no_more: throw FileError(18,"end of directory");
-    case bad_length: throw FileError(122,"file information buffer too small");
+    case bad_length: throw FileError(24,"file information buffer too small");
     case overflow: throw FileError(234,"incomplete file information");
     case not_directory: throw FileError(267,"not a directory");
     default: throw FileError(87,"file information query");
@@ -337,10 +337,14 @@ void set_file_information(OpenFile& object, Call& c) try {
     case 0: update(object,c,4,size); break;
     case 5: update(object,c,19,size); break;
     case 6: update(object,c,20,size); break;
+    case 12: // FILE_IO_PRIORITY_HINT_INFO is what it says; the host gets no such hint
+        if (size<4) throw Status{bad_length};
+        if (c.memory.read<Dword>(c.arg(2))>2) throw FileError(87,"invalid I/O priority");
+        break;
     default: throw FileError(87,"invalid file update class");
     }
 } catch (Status status) {
-    throw FileError(status.code==bad_length ? 122 : 87,"file information update");
+    throw FileError(status.code==bad_length ? 24 : 87,"file information update");
 }
 
 bool nt_file_service(std::string_view name) {

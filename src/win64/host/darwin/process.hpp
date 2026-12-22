@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,7 +24,17 @@ class Files;
 
 namespace darwin {
 
+// What STARTUPINFO tells a child besides its standard handles.
+struct StartupFields {
+    // dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars,
+    // dwFillAttribute, dwFlags, wShowWindow
+    std::array<std::uint32_t,9> values{};
+    std::u16string title, desktop;
+};
 std::optional<std::u16string> inherited_environment();
+// Empty in a program that was not started by another; valid after
+// inherited_environment().
+const std::optional<StartupFields>& inherited_startup();
 int inherited_image_descriptor();
 std::uint32_t guest_process_id();
 // Give a runner that was not started by a guest its process ID. Without this
@@ -84,6 +95,32 @@ private:
     std::mutex mutex_;
 };
 
+// The private socket between a child and the process that launched it. It
+// answers requests about the child's memory and starts a suspended child.
+class Link {
+public:
+    using Bytes = std::vector<std::uint8_t>;
+    explicit Link(int fd) : fd_(fd) {}
+    ~Link();
+    Link(const Link&) = delete;
+    Link& operator=(const Link&) = delete;
+    // Parent: one request and its answer. Empty when the child is gone.
+    Bytes request(std::span<const std::uint8_t> data);
+    // Child: the next request, empty when the parent is gone.
+    Bytes receive();
+    bool send(std::span<const std::uint8_t> data);
+    // Wake both sides for good.
+    void close() noexcept;
+private:
+    int fd_;
+    std::mutex exchange_;
+};
+// The first byte of the message that starts a child.
+constexpr std::uint8_t start_child = 1;
+// In a child: the link, and whether it has to wait for its start.
+std::shared_ptr<Link> parent_link();
+bool launched_suspended();
+
 struct Redirect {
     Pipe::Ptr pipe;
     int standard = -1; // select an existing stdio stream, or -1 for /dev/null
@@ -94,10 +131,15 @@ class Child {
 public:
     static std::shared_ptr<Child> spawn(const File& image, std::vector<std::string> arguments,
                                         const std::array<Redirect, 3>& redirects,
-                                        std::u16string environment, std::uint32_t guest_id, int identifiers,
-                                        bool suspended = false);
+                                        std::u16string environment, StartupFields startup,
+                                        std::uint32_t guest_id, int identifiers, bool suspended = false);
     ~Child();
     unsigned resume_primary();
+    // Asks the child's runtime (child_control.cpp). Empty: it has ended.
+    Link::Bytes request(std::span<const std::uint8_t> data) { return link_->request(data); }
+    bool started();
+    // The message that starts a suspended child, made when it is resumed.
+    void start_with(std::function<Link::Bytes()> order);
     void cancel_start();
     std::uint32_t id() const { return id_; }
     bool wait(std::uint32_t milliseconds, Cancellation& stop, bool primary = false);
@@ -111,7 +153,9 @@ public:
 
 private:
     std::uint32_t id_{}, host_pid_{};
-    int start_fd_{-1};
+    std::shared_ptr<Link> link_;
+    bool started_{};
+    std::function<Link::Bytes()> order_;
     std::mutex mutex_;
     std::condition_variable changed_;
     std::optional<std::uint32_t> code_, primary_code_, termination_;

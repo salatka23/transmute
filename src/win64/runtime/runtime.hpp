@@ -21,7 +21,6 @@
 #include "win64/runtime/process.hpp"
 #include "win64/runtime/environment.hpp"
 #include "win64/runtime/cache.hpp"
-#include "win64/runtime/digest.hpp"
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/system_services.hpp"
 #include "win64/runtime/multimedia.hpp"
@@ -62,7 +61,7 @@ struct Launch {
     std::vector<GuiCommand> events;
     std::vector<std::string> arguments, environment;
     std::string command_line, cwd;
-    bool trace{}, cache{}, wait_children{}, show_window{};
+    bool trace{}, trace_children{}, cache{}, wait_children{}, show_window{};
     // Opt-in third-party Direct3D (`--d3d dxvk`, `--d3d vkd3d`): these
     // System32 names load from the given host PE files instead of the
     // built-in modules. The specs are passed on to child processes.
@@ -122,6 +121,7 @@ private:
     friend struct DebugHelp; // dbghelp.cpp
     std::map<std::string,std::shared_ptr<void>,std::less<>> core_state_; // private to each service file
     std::mutex core_mutex_;
+    std::atomic<int> heap_locks_{}; // HeapLock calls in force
     struct Module {
         std::string name;
         std::u16string path;
@@ -143,7 +143,7 @@ private:
     enum class Route : unsigned {
         Fibers, Compat, Profile, Security, WinRt, NtStrings, KernelCore, ShlwapiText, KernelExtra,
         Loader, NtThreads, ShellExec, Gl, Devices, HostSocket, System, ProcessStatus, Environment,
-        Resources, Version, Digests, Com, Clipboard, Gui, Automation, Text, Toolhelp, Platform,
+        Resources, Version, Com, Clipboard, Gui, Automation, Text, Toolhelp, Platform,
         Process, Threads, Registry, Memory, StreamFiles, Files, SystemExtra, Apps, CrtExtra, Core,
         LibraryPaths, Streams, Drawing
     };
@@ -189,7 +189,7 @@ private:
     FunctionTables function_tables_;
     Streams streams_{files_,vm_};
     crt::Locale crt_locale_{vm_};
-    crt::Time crt_time_{vm_,crt_locale_};
+    crt::Time crt_time_{vm_,crt_locale_,[this] { return env_.get(u"TZ"); }};
     crt::Signals signals_{vm_};
     StlSync stl_sync_{memory_,vm_};
     SystemServices system_services_{files_,vm_,memory_,options_.network};
@@ -218,7 +218,6 @@ private:
     GdiPlus gdiplus_{memory_,vm_,gui_,files_};
     Clipboard clipboard_{vm_,gui_};
     Com com_{vm_,gui_,&registry_,&files_};
-    Digests digests_;
     Graphics graphics_{memory_,vm_};
     Vulkan vulkan_{memory_,vm_};
     std::unique_ptr<PersistentCache> cache_;
@@ -250,6 +249,7 @@ private:
     static constexpr Va parameters = peb + 0x1000;
     static constexpr Va process_strings = peb + 0x2000;
     static constexpr Va loader_data = peb + 0xf00; // PEB_LDR_DATA, after the PEB
+    static constexpr Va loader_section = peb + 0xf60; // the critical section PEB.LoaderLock names
     void ldr_link(Module& m);
     void ldr_initialized(Module& m);
     void ldr_unlink(Module& m);
@@ -373,7 +373,6 @@ private:
     std::optional<Va> fiber_api(std::string_view name, Call& call, GuestThread& thread);
     bool is_fiber(Va teb);
     std::optional<Va> shell_exec_api(std::string_view name, Call& call, GuestThread& thread);
-    Va extract_icons(std::string_view name, Call& call, GuestThread& thread, bool wide);
     Va file_operation(Call& call, bool wide);
     std::optional<Va> compat_api(std::string_view name, Call& call, GuestThread& thread);
     Va atom_api(std::string_view name, Call& call);
@@ -412,6 +411,21 @@ private:
     Va register_service(std::string_view library, std::string_view name, bool unavailable = false);
     void dispatch(GuestThread& thread);
     std::optional<Va> system_api(std::string_view name, Call& call, GuestThread& thread);
+    Va next_service_ = service_base;
+    void add_service(Va address, std::string_view library, std::string_view name, bool unavailable);
+    void adopt_service(Va address, std::string_view library, std::string_view name, bool unavailable);
+
+    // child_control.cpp: a child answers its parent, and a suspended one
+    // waits for its start. Returns the context the parent gave it, if any.
+    struct Premapped { PeImage image; Va base; };
+    std::optional<Premapped> premapped_;
+    Va map_image(const PeImage& image, const std::string& name);
+    void premap_image();
+    std::optional<Cpu> await_parent();
+    std::vector<std::uint8_t> answer_parent(std::span<const std::uint8_t> request);
+    struct ParentServer;
+    // Last: it stops before anything it answers about goes away.
+    std::shared_ptr<ParentServer> parent_server_;
 };
 
 } // namespace transmute::win64

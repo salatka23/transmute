@@ -32,8 +32,10 @@ inline std::u16string group_integer(std::u16string_view integer, const DecimalFo
         return static_cast<unsigned>(widths[std::min(index, widths.size() - 1)] - '0');
     };
     std::size_t groups = 0, first = integer.size();
-    while (const auto n = width(groups)) {
-        if (first <= n) break;
+    // A zero before other widths is a group without digits.
+    for (;;) {
+        const auto n = width(groups);
+        if (first <= n || (!n && groups + 1 >= widths.size())) break;
         first -= n;
         ++groups;
     }
@@ -63,10 +65,8 @@ inline std::optional<std::u16string> format_decimal(std::u16string_view value,
         format.negative_order >= (currency ? std::size(negative_money) : std::size(negative_number)) ||
         (currency && format.positive_order >= std::size(positive_money))) return std::nullopt;
     // LOCALE_SGROUPING holds up to five single-digit widths, separated by
-    // semicolons. Zero may terminate a sequence, never separate two widths.
+    // semicolons.
     if (format.grouping > 99999) return std::nullopt;
-    for (auto rest = format.grouping / 10; rest; rest /= 10)
-        if (rest % 10 == 0) return std::nullopt;
 
     const bool minus = value.starts_with(u'-');
     if (minus) value.remove_prefix(1);

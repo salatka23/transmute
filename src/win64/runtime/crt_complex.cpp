@@ -69,7 +69,6 @@ std::span<const CoreOps::Entry> CoreOps::complex_math() {
         MEASURE(cabs), MEASURE(carg), MEASURE(cimag), MEASURE(creal),
         {ucrt,"clog10",map<log10_of>},{ucrt,"clog10l",map<log10_of>},{ucrt,"clog10f",map_float<log10_of_float>},
         {ucrt,"norm",measure<norm>},{ucrt,"norml",measure<norm>},{ucrt,"normf",measure_float<norm_float>},
-        {ucrt,"_cabs",measure<::cabs>},
         {ucrt,"cpow",[](Context& x) -> Va { return store(x,::cpow(load(x,1),load(x,2))); }},
         {ucrt,"cpowl",[](Context& x) -> Va { return store(x,::cpow(load(x,1),load(x,2))); }},
         {ucrt,"cpowf",[](Context& x) -> Va { return store(::cpowf(load_float(x,0),load_float(x,1))); }},

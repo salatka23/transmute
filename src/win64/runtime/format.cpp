@@ -21,15 +21,16 @@ constexpr std::size_t max_output = 1u << 20;
 // The common UCRT entry points receive one 64-bit option word, then
 // their normal arguments, a guest locale and a pointer to the va_list.
 constexpr Va legacy_termination = 1, standard_snprintf = 2, legacy_wide = 4;
-constexpr Va three_digit_exponent = 16, standard_rounding = 32;
+constexpr Va legacy_spelling = 8, three_digit_exponent = 16, standard_rounding = 32;
 
 Va common_options(Call& c, unsigned locale, bool counted) {
     const auto flags = c.arg(0);
     constexpr Va termination = legacy_termination | standard_snprintf;
-    constexpr Va supported = legacy_wide | three_digit_exponent | standard_rounding;
-    // Explicit locale objects and pre-UCRT compatibility formatting
-    // (bit 3, including historical non-finite spellings) are unsupported.
-    if (c.arg(locale) || (flags & ~(supported | (counted ? termination : 0))) ||
+    constexpr Va supported = legacy_wide | legacy_spelling | three_digit_exponent | standard_rounding;
+    // Every supported locale formats numbers like the C locale, so an
+    // explicit locale object changes nothing.
+    static_cast<void>(locale);
+    if ((flags & ~(supported | (counted ? termination : 0))) ||
         (flags & termination) == termination)
         throw FileError(87, "unsupported UCRT printf options or locale");
     return flags;
@@ -38,7 +39,30 @@ Va common_options(Call& c, unsigned locale, bool counted) {
 struct RenderOptions {
     bool user{}, indirect{}, positional{};
     std::optional<Va> common{};
+    bool legacy{}; // the numbers of msvcrt.dll and msvcr120.dll
+    bool loose{};  // and the grammar of msvcrt.dll
+    std::size_t longest{}; // of the wsprintf family, when it is not its usual one
 };
+
+// msvcrt.dll spells a value that is not finite like a number with the digits
+// 1#INF, 1#IND or 1#QNAN, and rounds and pads those digits as usual.
+std::string legacy_non_finite(double number, char type, int precision, bool alternate, bool long_exponent) {
+    const bool negative = std::signbit(number);
+    const auto quiet = std::bit_cast<Va>(number) & (Va{1} << 51);
+    std::string digits = std::isinf(number) ? "#INF" : !quiet ? "#SNAN" : negative ? "#IND" : "#QNAN";
+    const bool general = type == 'g' || type == 'G';
+    const bool hex = type == 'a' || type == 'A';
+    if (precision < 0) precision = hex ? 13 : 6;
+    const auto places = std::size_t(general ? std::max(precision,1)-1 : precision);
+    const bool up = places && places < digits.size() && digits[places] >= '5';
+    if (!general || alternate || places < digits.size()) digits.resize(places,'0');
+    if (up) ++digits.back();
+    std::string text = negative ? "-1" : "1";
+    if (!digits.empty() || alternate) text += '.' + digits;
+    if (hex) { text.insert(negative,type == 'a' ? "0x" : "0X"); text += type == 'a' ? "p+0" : "P+0"; }
+    if (type == 'e' || type == 'E') { text += type; text += long_exponent ? "+000" : "+00"; }
+    return text;
+}
 
 int bounded(std::int64_t n) {
     if (n > max_width || n < -max_width) throw std::length_error("excessive guest printf width");
@@ -139,7 +163,26 @@ bool legacy_increment(double number, char type, int precision) {
     return true;
 }
 
-std::string decimal(double number, char type, int precision, bool alternate, std::optional<Va> common) {
+std::string decimal(double number, char type, int precision, bool alternate, std::optional<Va> common, bool legacy) {
+    if (legacy) {
+        if (!std::isfinite(number)) return legacy_non_finite(number, type, precision, alternate, true);
+        common = three_digit_exponent; // and exact halves away from zero
+        if (type == 'f' || type == 'e' || type == 'E') {
+            // msvcrt.dll computes 17 significant digits. Zeros follow them.
+            char probe[40];
+            std::snprintf(probe, sizeof(probe), "%.16e", number);
+            const int exponent = number ? std::atoi(std::strchr(probe, 'e')+1) : 0;
+            const int wanted = precision < 0 ? 6 : precision, most = type == 'f' ? 16-exponent : 16;
+            if (wanted > most && most > 0 && number) {
+                auto text = decimal(std::strtod(probe, nullptr), type, most, true, common, false);
+                const auto e = text.find_first_of("eE");
+                text.insert(e == text.npos ? text.size() : e, wanted-most, '0');
+                return text;
+            }
+        } else if (precision > 17 && (type == 'g' || type == 'G') && !alternate) precision = 17;
+    }
+    if (common && (*common & legacy_spelling) && !std::isfinite(number))
+        return legacy_non_finite(number, type, precision, alternate, *common & three_digit_exponent);
     if (common && !std::isfinite(number)) {
         const auto bits = std::bit_cast<Va>(number);
         std::string text = std::isinf(number) ? "inf" :
@@ -175,6 +218,16 @@ std::string decimal(double number, char type, int precision, bool alternate, std
     }
     if (n < 0 || static_cast<unsigned>(n) >= sizeof(buffer)) throw std::runtime_error("guest decimal overflow");
     std::string field(buffer, n);
+    if (hex && std::fpclassify(number) == FP_SUBNORMAL) {
+        // The CRT keeps the exponent of the smallest normal number and a leading 0.
+        const auto shifted = std::copysign(1+std::ldexp(std::fabs(number),1022),number);
+        n = std::snprintf(buffer, sizeof(buffer), alternate ? "%#.*a" : "%.*a", precision, shifted);
+        field.assign(buffer, n);
+        const auto lead = field.find('x')+1, exponent = field.find('p');
+        field[lead] = field.substr(exponent) == "p+0" && field[lead] == '1' ? '0' : '1';
+        field.replace(exponent, field.npos, "p-1022");
+        if (type == 'A') for (auto& ch : field) if (ch >= 'a' && ch <= 'z') ch -= 'a'-'A';
+    }
     if (increment) {
         const auto end = field.find_first_of(hex ? "pP" : "eE");
         auto last = (end == field.npos ? field.size() : end)-1;
@@ -254,12 +307,13 @@ std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, uns
     constexpr std::size_t user_limit = 1024 / sizeof(Char) - 1;
     const bool user = options.user;
     const bool windows_wide = wide && (!options.common || (*options.common & legacy_wide));
-    const auto limit = user ? user_limit : max_output;
+    const auto limit = options.longest ? options.longest : user ? user_limit : max_output;
     Arguments arguments(c, arg, options.indirect, options.positional);
     std::basic_string<Char> result;
     for (std::size_t i = 0; i < text.size(); ++i) {
         if (result.size() >= limit) throw std::length_error("excessive guest printf output");
         if (text[i] != '%') { result += text[i]; continue; }
+        if (options.loose && i+1 == text.size()) break;
         if (text.at(++i) == '%') { result += '%'; continue; }
         const auto position = arguments.position(text, i);
         bool left = false, zero = false, plus = false, space = false, alternate = false;
@@ -283,13 +337,43 @@ std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, uns
             while (text.at(i) >= '0' && text[i] <= '9') n = bounded(n*10 + text[i++] - '0');
             return n;
         };
-        int width = count();
+        int width;
+        if (text.at(i) == '*') {
+            width = count();
+            // msvcrt.dll appends digits after the star, and later libraries
+            // replace the width with them.
+            const int digits = text.at(i) >= '0' && text[i] <= '9' ? count() : -1;
+            if (digits >= 0) width = options.loose ? bounded(width*10ll + digits) : digits;
+        } else width = count();
         if (width < 0) { left = true; width = -width; }
         int precision = -1;
         if (text.at(i) == '.') { ++i; precision = count(true); }
         unsigned bits = 32; // LLP64: long stays 32 bits
         bool long_type = false, tchar = false;
-        if (!user && text.at(i) == 'T') {
+        if (options.loose) {
+            // Size prefixes repeat and combine. A character that is neither
+            // a prefix nor a conversion prints itself.
+            const auto integer = [&](std::size_t at) {
+                return at < text.size() && static_cast<unsigned>(text[at]) < 128 &&
+                       std::string_view("diouxX").find(static_cast<char>(text[at])) != std::string_view::npos;
+            };
+            const auto matches = [&](std::size_t at, std::string_view word) {
+                for (std::size_t j = 0; j < word.size(); ++j)
+                    if (at+j >= text.size() || text[at+j] != Char(word[j])) return false;
+                return true;
+            };
+            for (;; ++i) {
+                if (matches(i, "ll")) { ++i; bits = 64; long_type = true; }
+                else if (matches(i, "l") || matches(i, "w")) long_type = true;
+                else if (matches(i, "h")) { bits = 16; long_type = false; }
+                else if (matches(i, "I64")) { i += 2; bits = 64; }
+                else if (matches(i, "I32")) { i += 2; bits = 32; }
+                else if ((matches(i, "I") || matches(i, "z") || matches(i, "t") || matches(i, "j")) && integer(i+1)) bits = 64;
+                else if (matches(i, "Ts") || matches(i, "Tc")) tchar = true;
+                else if (!matches(i, "L") && !matches(i, "F") && !matches(i, "N")) break;
+            }
+            if (i >= text.size()) break;
+        } else if (!user && text.at(i) == 'T') {
             // UCRT's %Ts/%Tc: the string or character width of the
             // function itself (MFC's "%Ts%Ts.dll" in wide code).
             ++i;
@@ -316,10 +400,23 @@ std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, uns
             if (text.at(i) == '6' && text.at(i+1) == '4') i += 2;
             else if (text[i] == '3' && text.at(i+1) == '2') { i += 2; bits = 32; }
         }
+        if (options.common && (*options.common & legacy_spelling))
+            while (text.at(i) == 'F' || text[i] == 'N') ++i; // prefixes without effect
         const auto type = static_cast<char>(text.at(i));
         if (user && (static_cast<unsigned>(text[i]) > 127 ||
                      std::string_view("sScCdiuxXp").find(type) == std::string_view::npos)) {
             result += text[i];
+            continue;
+        }
+        if (options.loose && (static_cast<unsigned>(text[i]) > 127 ||
+                               std::string_view("sScCdiouxXpneEfgGaA").find(type) == std::string_view::npos)) {
+            result += text[i];
+            continue;
+        }
+        if (options.loose && type == 'n') {
+            const auto target = arguments.get(position, Kind::pointer);
+            if (bits == 16) c.memory.write(target, static_cast<std::uint16_t>(result.size()));
+            else c.memory.write(target, static_cast<std::uint32_t>(result.size()));
             continue;
         }
         const bool string = type == 's' || type == 'S';
@@ -343,7 +440,7 @@ std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, uns
         if (string) {
             if constexpr (wide) characters = read_wide(c, value, source_wide, precision);
             else characters = read_text(c, value, source_wide, precision);
-            zero = false;
+            zero = zero && options.loose;
         } else if (type == 'c' || type == 'C') {
             const auto ch = static_cast<char16_t>(value & (source_wide ? 0xffffu : 0xffu));
             if (ch || !user) {
@@ -351,7 +448,7 @@ std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, uns
                 else if (source_wide) characters = utf8(std::u16string(1, ch));
                 else characters += static_cast<char>(ch);
             }
-            zero = false;
+            zero = zero && options.loose;
         } else if (std::string_view("diuxXop").find(type) != std::string_view::npos) {
             if (user && precision == 0) precision = 1;
             if (type == 'p') { bits = 64; precision = 16; }
@@ -378,10 +475,11 @@ std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, uns
             if (alternate && radix == 8 && (field.empty() || field.front() != '0')) prefix = "0";
         } else {
             const auto number = std::bit_cast<double>(value);
-            field = decimal(number, type, precision, alternate, options.common);
+            field = decimal(number, type, precision, alternate, options.common, options.legacy);
             signed_type = true;
             if (field.starts_with('-')) { prefix = "-"; field.erase(0, 1); }
-            if (!std::isfinite(number)) zero = false;
+            const bool digits = options.legacy || (options.common && (*options.common & legacy_spelling));
+            if (!std::isfinite(number)) zero = zero && digits;
         }
         if (signed_type && prefix.empty()) prefix = plus ? "+" : space ? " " : "";
         if (kind == Kind::fp && (field.starts_with("0x") || field.starts_with("0X"))) {
@@ -456,6 +554,8 @@ Va put_buffer(Call& c, const Entry& entry) {
     const auto capacity = count ? 0 : policy == Policy::full ? UINT64_MAX : c.arg(first+1);
     const auto maximum = policy == Policy::limit ? c.arg(first+2) : UINT64_MAX;
     RenderOptions options{.indirect=entry.indirect, .positional=policy == Policy::positional};
+    options.legacy = !common && c.legacy_crt;
+    options.loose = !common && c.msvcrt;
     if (common) {
         const auto flags = common_options(c, index+1, policy == Policy::bounded);
         options.common = flags;
@@ -500,7 +600,8 @@ Va put_buffer(Call& c, const Entry& entry) {
     // Include the terminator in the same checked write. A fault on the
     // following guest page cannot silently leave a partially updated result.
     c.memory.write(dst, text.c_str(), (copied+1) * sizeof(Char));
-    return (secure || policy == Policy::bounded) && copied != length ? ~Va{} : length;
+    if (copied == length) return length;
+    return policy == Policy::bounded ? static_cast<Va>(-2) : secure ? ~Va{} : length;
 }
 
 template<class F> auto checked_format(F format) {
@@ -523,11 +624,11 @@ std::optional<Va> format_buffer(Call& c, std::string_view name) {
 }
 
 std::string format_guest(Call& c, Va address, unsigned first, bool indirect) {
-    return checked_format([&] { return render(c, c.narrow(address), first, {.indirect=indirect}); });
+    return checked_format([&] { return render(c, c.narrow(address), first, {.indirect=indirect, .legacy=c.legacy_crt, .loose=c.msvcrt}); });
 }
 
 std::u16string format_guest_wide(Call& c, Va address, unsigned first, bool indirect) {
-    return checked_format([&] { return render(c, c.wide(address), first, {.indirect=indirect}); });
+    return checked_format([&] { return render(c, c.wide(address), first, {.indirect=indirect, .legacy=c.legacy_crt, .loose=c.msvcrt}); });
 }
 
 bool supports_common_stream_format(std::string_view name) {
@@ -565,9 +666,13 @@ Va format_user(Call& c, bool wide, bool indirect) {
     return 0;
 }
 
-std::u16string format_user_text(Call& c, Va format, unsigned first, bool wide, bool indirect) {
-    if (wide) return render(c, c.wide(format), first, {.user=true, .indirect=indirect});
-    return utf16(render(c, c.narrow(format), first, {.user=true, .indirect=indirect}));
+std::u16string format_user_text(Call& c, Va format, unsigned first, bool wide, bool indirect, std::size_t limit) {
+    // The grammar is the one of NTDLL and msvcrt.dll.
+    const RenderOptions options{.indirect=indirect, .legacy=true, .loose=true, .longest=limit};
+    if (wide) return render(c, c.wide(format), first, options);
+    std::u16string units;
+    for (const unsigned char byte : render(c, c.narrow(format), first, options)) units += byte;
+    return units;
 }
 
 std::u16string format_insert(Call& c, std::u16string_view spec, Va value, bool wide) {

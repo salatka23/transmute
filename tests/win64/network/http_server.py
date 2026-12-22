@@ -8,6 +8,7 @@ import socketserver
 import ssl
 import sys
 import threading
+import time
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -26,6 +27,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
+            time.sleep(0.02)  # the head arrives alone
             self.wfile.write(body)
 
     def do_HEAD(self):
@@ -51,6 +53,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path.startswith("/redirect-abs"):
             host = self.headers.get("Host")
             self.reply(301, b"", [("Location", "http://%s/headers" % host)])
+        elif path == "/cookies":
+            self.reply(302, b"", [("Set-Cookie", "first=1; Path=/"), ("Set-Cookie", "second=two; Path=/headers; HttpOnly"),
+                                  ("Set-Cookie", "elsewhere=x; Path=/other"), ("Set-Cookie", "secret=x; Secure"),
+                                  ("Set-Cookie", "gone=x; Max-Age=0"), ("Location", "/headers")])
         elif path == "/headers":
             text = "".join("%s: %s\n" % (k, v) for k, v in self.headers.items())
             self.reply(200, text.encode())

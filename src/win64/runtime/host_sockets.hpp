@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/memory.hpp"
+#include "win64/runtime/network.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -30,6 +31,7 @@ public:
         std::function<Va(std::string_view)> service;
         // PostMessageW for WSAAsyncSelect notifications.
         std::function<void(Va,std::uint32_t,Va,Va)> post;
+        AlertableWait alerts;
     };
     // The service behind a SIO_GET_EXTENSION_FUNCTION_POINTER GUID.
     static std::optional<std::string_view> extension(const void* guid);

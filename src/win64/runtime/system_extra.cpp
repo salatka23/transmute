@@ -232,6 +232,8 @@ std::optional<Va> Runtime::system_extra_api(std::string_view library, std::strin
             return reg("RegGetValue",{c.arg(0),c.arg(1),c.arg(2),any_type,c.arg(3),c.arg(4),c.arg(5)});
         if (name.starts_with("SHQueryValueEx"))
             return reg("RegGetValue",{c.arg(0),0,c.arg(1),any_type,c.arg(3),c.arg(4),c.arg(5)});
+        // SRRF_RT_REG_EXPAND_SZ needs SRRF_NOEXPAND.
+        if (name.starts_with("SHRegGetValue") && (c.arg(3) & 0x10000004) == 4 && (c.arg(3) & any_type) != any_type) return 87;
         if (name.starts_with("SHRegGetValue"))
             return reg("RegGetValue",{c.arg(0),c.arg(1),c.arg(2),c.arg(3),c.arg(4),c.arg(5),c.arg(6)});
         if (name.starts_with("SHSetValue"))
@@ -325,8 +327,9 @@ std::optional<Va> Runtime::system_extra_api(std::string_view library, std::strin
                 else end = acp::decode(std::string(c.narrow(c.arg(0)).substr(0,c.arg(1)-c.arg(0)))).size();
                 end = std::min(end,source.size());
             }
-            if (search.empty() || search.size() > end) return 0;
-            for (std::size_t at = end-search.size()+1; at-- > 0;) {
+            // The match starts before the end. It may go on behind it.
+            if (search.empty() || search.size() > source.size()) return 0;
+            for (std::size_t at = std::min(end,source.size()-search.size()+1); at-- > 0;) {
                 bool match = true;
                 for (std::size_t k = 0; k < search.size() && match; ++k) match = fold(source[at+k]) == fold(search[k]);
                 if (!match) continue;
@@ -347,7 +350,7 @@ std::optional<Va> Runtime::system_extra_api(std::string_view library, std::strin
             const auto prefix = scheme ? lower.substr(0,colon) : std::u16string{};
             switch (static_cast<unsigned>(c.arg(1))) {
             case 0: return scheme;                                                          // URLIS_URL
-            case 1: return prefix == u"mailto" || prefix == u"news" || prefix == u"javascript" ||
+            case 1: return prefix == u"mailto" || prefix == u"javascript" ||
                            prefix == u"vbscript" || prefix == u"about" || prefix == u"shell"; // URLIS_OPAQUE
             case 2: return prefix == u"mailto" || prefix == u"javascript" || prefix == u"about"; // URLIS_NOHISTORY
             case 3: return prefix == u"file";                                                // URLIS_FILEURL

@@ -51,8 +51,9 @@ struct Header {
 struct Position { Dword type, value, unused; };
 
 // Device classes the guest never has: MIDI ports, mixer lines, joysticks,
-// wave input and MCI devices, plus multimedia timer events. Enumeration finds none and every open, query or the MIDI
-// mapper reports a bad device ID, as on a machine without those drivers.
+// wave input and MCI devices. Enumeration finds none and every open, query
+// or the MIDI mapper reports a bad device ID, as on a machine without those
+// drivers.
 constexpr Name absent_devices[]{
     "midiInGetNumDevs","midiOutGetNumDevs","midiInGetDevCapsA","midiInGetDevCapsW",
     "midiOutGetDevCapsA","midiOutGetDevCapsW","midiInOpen","midiOutOpen",
@@ -63,17 +64,12 @@ constexpr Name absent_devices[]{
     "mciSendStringA","mciSendStringW","mciSendCommandA","mciSendCommandW",
     "mciGetErrorStringA","mciGetErrorStringW",
     "waveInGetDevCapsA","waveInGetDevCapsW","waveInOpen","waveInMessage","waveOutMessage",
-    "timeSetEvent","timeKillEvent",
 };
 constexpr Dword joy_unplugged = 167, mci_cannot_load_driver = 266, no_driver = 6;
 
 std::optional<Dword> absent(Name name, Call& c) {
     if (std::ranges::find(absent_devices,name) == std::end(absent_devices)) return std::nullopt;
     if (name.ends_with("GetNumDevs")) return 0;
-    // Multimedia timer events would run guest callbacks on a separate
-    // timer thread; creation fails, which callers (Qt) answer with SetTimer.
-    if (name == "timeSetEvent") return 0;
-    if (name == "timeKillEvent") return timer_error;
     if (name.starts_with("joyGetPos")) return joy_unplugged;
     if (name.starts_with("joy")) return no_driver;
     if (name.starts_with("mciGetErrorString")) {
@@ -143,9 +139,9 @@ bool supported_format(Memory& m, Va address, Format& f) {
 template<class Char>
 Dword write_caps(Memory& m, Va address, Dword bytes) {
     if (!address) return invalid_param;
-    // All standard mono/stereo PCM flags through 96 kHz. Only sample-accurate
-    // position is advertised. Offline output never waits for a hardware clock.
-    Caps<Char> caps{0,1,0x0100,{},0x000fffff,2,0,0x20};
+    // All standard mono/stereo PCM flags through 96 kHz, a volume and a
+    // sample-accurate position. Offline output never waits for a hardware clock.
+    Caps<Char> caps{0,1,0x0100,{},0x000fffff,2,0,0x2c}; // WAVECAPS_VOLUME, _LRVOLUME, _SAMPLEACCURATE
     constexpr Name label = "Transmute Offline PCM";
     std::copy(label.begin(),label.end(),caps.name);
     m.write(address,&caps,std::min<std::size_t>(bytes,sizeof(caps)));
@@ -254,13 +250,13 @@ struct Stream {
 };
 
 Dword position(Call& c, const Stream& stream) {
-    if (!c.arg(1) || Dword(c.arg(2)) < sizeof(Position)) return invalid_param;
+    if (!c.arg(1)) return invalid_param;
+    if (Dword(c.arg(2)) < sizeof(Position)) return 1; // MMSYSERR_ERROR
     auto p = c.memory.read<Position>(c.arg(1));
     const auto frames = stream.position;
-    const auto rate = stream.format.rate;
-    if (p.type == 1) p.value = Dword(frames / rate * 1000 + frames % rate * 1000 / rate);
-    else if (p.type == 4) p.value = Dword(frames * stream.format.align);
-    else { p.type = 2; p.value = Dword(frames); } // TIME_SAMPLES is also our fallback.
+    // Samples and bytes are kept, and bytes stand in for every other unit.
+    if (p.type == 2) p.value = Dword(frames);
+    else { p.type = 4; p.value = Dword(frames * stream.format.align); }
     c.memory.write(c.arg(1),p);
     return 0;
 }

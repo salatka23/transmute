@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/time_zone.hpp"
 #include "win64/runtime/vm.hpp"
 
 #include <algorithm>
@@ -10,7 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <ctime>
+#include <chrono>
 #include <functional>
 #include <vector>
 #include <limits>
@@ -28,6 +29,10 @@
 
 namespace transmute::win64 {
 namespace {
+int current_year() {
+    using namespace std::chrono;
+    return int(year_month_day{floor<days>(sys_seconds{seconds{local_time_now()/10000000-11644473600}})}.year());
+}
 using Short=std::uint16_t;
 using Word=std::uint32_t;
 __extension__ typedef unsigned __int128 u128;
@@ -382,10 +387,7 @@ std::optional<double> parse_date(std::u16string_view input) {
         if (date.size()==1) {
             day=date[0];
             if (day<0) return {};
-            std::time_t now=std::time(nullptr);
-            std::tm local{};
-            localtime_r(&now,&local);
-            year=local.tm_year+1900;
+            year=current_year();
         } else if (date.size()==2) {
             if (date[0]<0) { year=-date[0]-1; day=date[1]; }
             else if (date[0]>31) { year=date[0]; day=date[1]; }
@@ -398,10 +400,7 @@ std::optional<double> parse_date(std::u16string_view input) {
         if (date[0]<0) return {};
         month=date[0];
         day=date[1];
-        std::time_t now=std::time(nullptr);
-        std::tm local{};
-        localtime_r(&now,&local);
-        year=local.tm_year+1900;
+        year=current_year();
         if (month>12 && day<=12) std::swap(month,day);
     } else if (date.empty()) have_date=false;
     else return {};

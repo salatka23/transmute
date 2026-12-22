@@ -404,6 +404,33 @@ void reentrant_filter() {
           s.cpu.rip == base + 0x1290, "reentrant filter");
 }
 
+void noexcept_handler() {
+    // __C_specific_handler_noexcept: an exception that no scope of the
+    // function handles ends in terminate() before any outer frame is asked.
+    struct Terminated {};
+    Setup s;
+    s.nested();
+    auto hooks = s.hooks();
+    unsigned filters = 0;
+    hooks.is_noexcept = hooks.is_c_specific;
+    hooks.terminate = [] { throw Terminated{}; };
+    hooks.invoke = [&](Va, std::span<const Va>) -> Va { ++filters; return 1; };
+    bool terminated = false;
+    try { dispatch_seh(s.cpu,s.memory,exception,hooks,scratch,page_size); }
+    catch (const Terminated&) { terminated = true; }
+    check(terminated && !filters,"noexcept function let an exception out");
+
+    // A scope that handles it works as in any other function.
+    Setup t;
+    t.nested();
+    t.words(0x200c,{0x1800,1,0x100a,0x1030,1,0x1028});
+    hooks = t.hooks();
+    hooks.is_noexcept = hooks.is_c_specific;
+    hooks.terminate = [] { throw Terminated{}; };
+    check(dispatch_seh(t.cpu,t.memory,exception,hooks,scratch,page_size) && t.cpu.rip == base + 0x1028,
+          "noexcept function lost its own handler");
+}
+
 void generic_handler() {
     Setup s;
     s.nested();
@@ -505,6 +532,7 @@ int main() try {
     chained_frames();
     split_function();
     dispatch();
+    noexcept_handler();
     generic_handler();
     reentrant_filter();
     explicit_unwind();

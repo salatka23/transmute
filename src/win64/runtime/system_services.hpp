@@ -12,6 +12,7 @@ namespace transmute::win64 {
 class Call;
 class Files;
 class VirtualMemory;
+class HttpSessions;
 
 // Process-local system services with explicit module and thread identity.
 // In the default private network mode no guest handle is a native machine
@@ -22,6 +23,7 @@ public:
     ~SystemServices();
     void request_stop();
     Network network() const;
+    HttpSessions& http();
     // Host mode: event, APC, completion port and service-thunk hooks.
     void bind_network(HostSockets::Hooks hooks);
     // Processes of one guest process tree share private TCP ports.

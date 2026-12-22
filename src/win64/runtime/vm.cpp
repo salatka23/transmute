@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <map>
+#include <unordered_map>
 #include <mutex>
 #include <system_error>
 
@@ -23,15 +24,27 @@ constexpr Va vm_end = 0x40000000000;
 // Reservations that cannot fit the 1 TiB window above (GHC's runtime
 // reserves 1 TiB + 1 MiB for its heap up front) come from this range,
 // which nothing else maps. Windows offers 128 TiB of user address space.
+constexpr Va address_max = 0x7ffffffeffff; // lpMaximumApplicationAddress
 constexpr Va large_start = 0x100000000000, large_end = 0x300000000000;
 constexpr Word commit = 0x1000, reserve = 0x2000, decommit = 0x4000, release_all = 0x8000;
 constexpr Word free_region = 0x10000, private_region = 0x20000, image_region = 0x1000000;
 constexpr Word top_down = 0x100000, guard = 0x100, reset = 0x80000;
+// VirtualAlloc2 only: reserve a placeholder, or allocate in place of one.
+constexpr Word reserve_placeholder = 0x40000, replace_flag = 0x4000;
+// With MEM_RELEASE: join placeholders, or leave one where the pages were.
+constexpr Word coalesce_flag = 1, preserve_flag = 2;
 // PAGE_TARGETS_INVALID for VirtualAlloc and PAGE_TARGETS_NO_UPDATE for
 // VirtualProtect share the same bit. Neither grants write or execute access.
 constexpr Word targets_modifier = 0x40000000;
+// PAGE_NOCACHE and PAGE_WRITECOMBINE belong to a whole allocation. They only
+// describe how a processor caches it, so they are remembered and reported.
+constexpr Word cache_modifiers = 0x600;
 constexpr Word invalid_handle = 6, no_memory = 8, invalid_parameter = 87, invalid_address = 487, no_access = 998;
 constexpr Word heap_zero = 8, heap_in_place = 16;
+// What NtFreeVirtualMemory returns. VirtualFree has fewer error codes.
+constexpr Word status_conflict = 0xc0000018, status_unable = 0xc000001a, status_not_at_base = 0xc000009f,
+               status_not_allocated = 0xc00000a0, status_size = 0xc00000f1, status_type = 0xc00000f2,
+               status_parameter = 0xc000000d;
 
 constexpr Va down(Va n, Va alignment = page_size) { return n & ~(alignment - 1); }
 constexpr Va up(Va n, Va alignment = page_size) { return down(n + alignment - 1, alignment); }
@@ -40,9 +53,20 @@ struct Failure {
     Word error;
 };
 
+Word win32_error(Word status) {
+    switch (status) {
+    case status_conflict: case status_not_at_base: case status_not_allocated: return invalid_address;
+    default: return invalid_parameter;
+    }
+}
+
 unsigned access(Word protection) {
     unsigned rights = protection & guard ? Guard : None;
     if ((protection & targets_modifier) && !(protection & 0x70)) throw Failure{invalid_parameter};
+    if (protection & cache_modifiers) {
+        if (rights || (protection & 1) || (protection & cache_modifiers) == cache_modifiers) throw Failure{invalid_parameter};
+        protection &= ~cache_modifiers;
+    }
     switch (protection & ~(guard | targets_modifier)) {
     case 1: if (!rights) return None; break;
     case 2: return rights | Read;
@@ -64,6 +88,31 @@ Va range_end(Va address, Va length) {
     if (!length || address >= service_base || length > service_base - address)
         throw Failure{invalid_parameter};
     return up(address + length);
+}
+
+// The same search with the limits of MEM_ADDRESS_REQUIREMENTS.
+Va free_address(const Memory& memory, const VirtualMemory::Placement& where, Va size, bool from_top) {
+    const auto alignment = std::max(granule, where.alignment);
+    const auto low = std::max(where.lowest, granule);
+    const auto high = where.highest ? std::min(where.highest + 1, service_base) : service_base;
+    const auto search = [&](Va first, Va end) -> Va {
+        while (first < end && size <= end - first) {
+            Va at = from_top ? down(end - size, alignment) : up(first, alignment);
+            if (at < first || at > end - size) return 0;
+            // Move past the mapping that ends (or starts) inside the candidate.
+            const auto region = memory.region(at);
+            if (region.allocation_base) {
+                if (from_top) end = down(region.base); else first = region.end;
+            } else if (region.end - at < size) {
+                if (from_top) end = at + size - page_size; else first = region.end;
+            } else return at;
+        }
+        return 0;
+    };
+    // Prefer the ranges that hold other allocations, away from images.
+    if (const auto at = search(std::max(low, vm_start), std::min(high, vm_end))) return at;
+    if (const auto at = search(std::max(low, large_start), std::min(high, large_end))) return at;
+    return search(low, high);
 }
 
 // Search only ranges owned by this runtime. Fixed requests are checked
@@ -113,10 +162,14 @@ void copy_range(Memory& memory, Va destination, Va source, Va size) {
 enum class State { Reserved, Committed };
 
 struct Reservation {
+    // A placeholder only holds addresses. A replacement took the place of one
+    // and can turn into one again.
+    enum class Kind { Plain, Placeholder, Replacement };
     Va end;
     Word initial;
     std::map<Va, State> runs;
     std::map<Va, bool> blocked;
+    Kind kind{Kind::Plain};
 
     bool target_blocked(Va address) const {
         const auto after = blocked.upper_bound(address);
@@ -178,6 +231,7 @@ struct Reservation {
 // One index finds a best-fit extent, the other coalesces neighboring free
 // blocks. All metadata stays outside guest storage and is scoped to one heap.
 struct Heap {
+    static constexpr Va max_alignment = Va{1} << 30;
     using Sizes = std::multimap<Va, Va>;
     struct Available {
         Va size, chunk;
@@ -186,7 +240,7 @@ struct Heap {
     struct Block {
         Va size, capacity, chunk;
     };
-    bool fixed{};
+    bool fixed{}, serialized{true};
     unsigned rights{};
     std::map<Va, Va> chunks;
     std::map<Va, Block> blocks;
@@ -235,26 +289,30 @@ struct Heap {
         return base;
     }
 
-    Va allocate(Memory& memory, Va bytes, bool zero, Va alignment = 16, Va growth = granule) {
-        if (bytes >= vm_start - heap_start || (fixed && bytes >= 0x100000) ||
-            !std::has_single_bit(alignment) || alignment > granule) return 0;
+    // The address plus the offset is a multiple of the alignment.
+    Va allocate(Memory& memory, Va bytes, bool zero, Va alignment = 16, Va offset = 0, Va growth = granule) {
+        if (bytes >= vm_start - heap_start || (fixed && bytes >= 0x100000) || (alignment & (alignment-1)) ||
+            alignment > max_alignment) return 0;
         alignment = std::max<Va>(16, alignment);
+        offset &= alignment-1;
+        auto place = [&](Va start) { return up(start + offset, alignment) - offset; };
         const auto capacity = up(std::max<Va>(1, bytes), 16);
         auto fit = sizes.lower_bound(capacity);
         for (; fit != sizes.end(); ++fit) {
-            const auto padding = up(fit->second, alignment) - fit->second;
+            const auto padding = place(fit->second) - fit->second;
             if (fit->first - capacity >= padding) break;
         }
         const bool fresh = fit == sizes.end();
         Va start;
         if (fresh) {
             if (fixed) return 0;
-            start = grow(memory, std::max(growth, up(capacity, granule)), false);
+            start = grow(memory, std::max(growth, up(capacity + (offset || alignment > granule ? alignment : 0), granule)),
+                         false);
             if (!start) return 0;
         } else {
             start = fit->second;
         }
-        const auto address = up(start, alignment);
+        const auto address = place(start);
         const auto it = free.find(start);
         const auto chunk = it->second.chunk;
         const auto limit = start + it->second.size;
@@ -278,7 +336,8 @@ struct Heap {
     Va resize(Memory& memory, Va address, Va bytes, bool zero, bool in_place, Va alignment = 16) {
         const auto it = blocks.find(address);
         if (it == blocks.end() || bytes >= vm_start - heap_start || (fixed && bytes >= 0x100000) ||
-            !std::has_single_bit(alignment) || alignment > granule) return 0;
+            (alignment & (alignment-1)) || alignment > max_alignment) return 0;
+        alignment = std::max<Va>(16, alignment);
         auto& old = it->second;
         const auto capacity = up(std::max<Va>(1, bytes), 16);
         const auto next = free.find(address + old.capacity);
@@ -335,11 +394,12 @@ struct VirtualMemory::Impl {
     Va next_resource = 0x310000000000;
     std::map<Va, Heap> heaps;
     struct Movable {
-        Va address;
-        Word locks{};
+        Va address; // zero: discarded
+        Word locks{}, flags{};
         bool system_owned{};
     };
-    std::map<Va, Movable> movable;
+    std::map<Va, Movable> movable; // by handle
+    std::unordered_map<Va, Va> handles; // by address
     Va vm_hint = vm_start;
     // Locks nest in this order only: `mutex`, then an arena of `small`.
     SmallHeap small;
@@ -362,6 +422,7 @@ struct VirtualMemory::Impl {
             throw Failure{invalid_parameter};
         Heap heap;
         heap.fixed = maximum != 0;
+        heap.serialized = !(flags & 1); // HEAP_NO_SERIALIZE
         heap.rights = Read | Write;
         if (flags & 0x40000) heap.rights |= Execute;
         const auto size = maximum ? up(maximum) : up(std::max<Va>(initial, granule), granule);
@@ -377,26 +438,78 @@ struct VirtualMemory::Impl {
         return reservations.end();
     }
 
+    // Make `at` the start of a reservation of its own. No page changes.
+    void cut(Va at) {
+        const auto it = reservation(at);
+        if (it == reservations.end() || it->first == at) return;
+        auto& low = it->second;
+        Reservation high{low.end, low.initial, {}, {}, low.kind};
+        const auto run = low.split(at);
+        high.runs.insert(run, low.runs.end());
+        if (low.target_blocked(at)) high.blocked.emplace(at, true);
+        high.blocked.insert(low.blocked.upper_bound(at), low.blocked.end());
+        low.runs.erase(run, low.runs.end());
+        low.blocked.erase(low.blocked.lower_bound(at), low.blocked.end());
+        low.end = at;
+        reservations.emplace(at, std::move(high));
+    }
+
+    void add_placeholder(Va begin, Va size) {
+        memory.map(begin, size, None, MappingOrigin::GuestAllocation);
+        reservations.insert_or_assign(begin, Reservation{begin + size, 1, {{begin, State::Reserved}}, {},
+                                                         Reservation::Kind::Placeholder});
+    }
+
+    // The placeholder with exactly this range.
+    auto placeholder(Va address, Va size) {
+        const auto it = reservations.find(address);
+        if (it == reservations.end() || it->second.kind != Reservation::Kind::Placeholder ||
+            it->second.end - address != size) throw Failure{invalid_address};
+        return it;
+    }
+
     Va discard(Va address, Va length, DiscardMode mode) {
         if (mode == DiscardMode::RequireReadWrite && ((address | length) & (page_size - 1)))
             throw Failure{invalid_parameter};
         const auto begin = down(address);
         const auto stop = range_end(address, length);
         const auto owner = reservation(begin);
-        if (owner == reservations.end() || stop > owner->second.end || !owner->second.committed(begin, stop))
+        if (owner == reservations.end() || stop > owner->second.end) throw Failure{invalid_address};
+        // Pages that hold nothing have nothing to lose.
+        if (!owner->second.committed(begin, stop)) {
+            if (mode == DiscardMode::PreserveRights) return begin;
             throw Failure{invalid_address};
+        }
         memory.discard(begin, stop - begin, mode);
         return begin;
     }
 
     // Public VirtualAlloc semantics use 64 KiB reservation addresses and
     // 4 KiB commit boundaries regardless of Darwin's native page size.
-    Va virtual_alloc(Va address, Va length, Word type, Word protect) {
+    Va virtual_alloc(Va address, Va length, Word type, Word protect, const Placement* where = nullptr) {
         if (type == reset) {
             (void)access(protect); // Valid but ignored. Retain the current protection.
             return discard(address, length, DiscardMode::PreserveRights);
         }
         if (type & 0x20000000) throw Failure{1314}; // large pages unavailable
+        if (where && (type & replace_flag)) {
+            type &= ~replace_flag;
+            if (!(type & reserve) || (type & ~(commit | reserve)) || !address || ((address | length) & (page_size - 1)))
+                throw Failure{invalid_parameter};
+            const auto rights = access(protect);
+            const auto it = placeholder(address, length);
+            const bool committed = type & commit;
+            if (committed) memory.protect(address, length, rights);
+            it->second = Reservation{address + length, protect,
+                {{address, committed ? State::Committed : State::Reserved}}, {}, Reservation::Kind::Replacement};
+            if (committed && (protect & targets_modifier)) it->second.mark_targets(address, address + length, true);
+            return address;
+        }
+        const bool holds = where && (type & reserve_placeholder);
+        if (holds) {
+            type &= ~reserve_placeholder;
+            if (!(type & reserve) || (type & commit) || protect != 1) throw Failure{invalid_parameter};
+        }
         if (!(type & (commit | reserve)) || (type & ~(commit | reserve | top_down)))
             throw Failure{invalid_parameter};
         const auto rights = access(protect);
@@ -404,7 +517,20 @@ struct VirtualMemory::Impl {
         if (address && !(type & reserve)) {
             const auto begin = down(address);
             const auto it = reservation(begin);
-            if (it == reservations.end() || it->second.end < stop) throw Failure{invalid_address};
+            // A view's pages, SEC_RESERVE ones too, have storage from the
+            // start. Committing them only sets their protection.
+            if (const auto view = memory.region(begin);
+                it == reservations.end() && view.allocation_base && view.origin == MappingOrigin::MappedView) {
+                for (auto at = view; at.end < stop;) {
+                    at = memory.region(at.end);
+                    if (at.allocation_base != view.allocation_base) throw Failure{invalid_address};
+                }
+                if (rights & ~(view.allocation_rights | Guard)) throw Failure{5};
+                memory.protect(begin, stop - begin, rights);
+                return begin;
+            }
+            if (it == reservations.end() || it->second.end < stop ||
+                it->second.kind == Reservation::Kind::Placeholder) throw Failure{invalid_address};
             it->second.change(memory, begin, stop, true, rights);
             if (rights & Execute) it->second.mark_targets(begin,stop,protect & targets_modifier);
             return begin;
@@ -415,6 +541,9 @@ struct VirtualMemory::Impl {
             if (!begin) throw Failure{invalid_address};
             const auto region = memory.region(begin);
             if (region.allocation_base || region.end < stop) throw Failure{invalid_address};
+        } else if (where && (where->lowest || where->highest || where->alignment)) {
+            begin = free_address(memory, *where, size, bool(type & top_down));
+            if (!begin) throw Failure{no_memory};
         } else {
             if (type & top_down) {
                 begin = free_address(memory, vm_start, vm_end, size, true);
@@ -428,6 +557,7 @@ struct VirtualMemory::Impl {
         const bool committed = type & commit;
         Reservation info{begin + size, protect, {{begin, committed ? State::Committed : State::Reserved}}, {}};
         if (committed && (protect & targets_modifier)) info.mark_targets(begin,info.end,true);
+        if (holds) info.kind = Reservation::Kind::Placeholder;
         memory.map(begin, size, committed ? rights : None, MappingOrigin::GuestAllocation);
         try {
             reservations.emplace(begin, std::move(info));
@@ -435,32 +565,78 @@ struct VirtualMemory::Impl {
             memory.unmap(begin, size);
             throw;
         }
-        if (!address && !(type & top_down)) vm_hint = up(begin + size, granule);
+        if (!address && !where && !(type & top_down)) vm_hint = up(begin + size, granule);
         return begin;
     }
 
-    Va virtual_free(Va address, Va length, Word type) {
-        if (type != release_all && type != decommit) throw Failure{invalid_parameter};
-        const auto it = reservation(address);
-        if (it == reservations.end()) throw Failure{invalid_address};
-        const auto begin = it->first;
-        auto& info = it->second;
-        if (type == release_all) {
-            if (begin != address || length) throw Failure{invalid_parameter};
-            memory.unmap(begin, info.end - begin);
-            reservations.erase(it);
+    // NtFreeVirtualMemory. `address` and `length` receive the pages it freed.
+    Word free_pages(Va& address, Va& length, Word type) {
+        using Kind = Reservation::Kind;
+        const auto extra = type & (coalesce_flag | preserve_flag);
+        type &= ~(coalesce_flag | preserve_flag);
+        if ((type != release_all && type != decommit) || (extra && type != release_all) || extra == 3) return status_type;
+        if (extra && !length) return status_size;
+        const auto begin = down(address);
+        if (begin >= service_base || length > service_base - address) return status_parameter;
+        const auto it = reservation(begin);
+        if (it == reservations.end())
+            return begin >= granule && memory.region(begin).allocation_base ? status_parameter : status_not_allocated;
+        if (!length && begin != it->first) return status_not_at_base;
+        const auto stop = length ? up(address + length) : it->second.end;
+        if (extra == coalesce_flag) {
+            auto last = it;
+            while (last != reservations.end() && last->second.kind == Kind::Placeholder && last->second.end < stop) {
+                const auto next = std::next(last);
+                if (next == reservations.end() || next->first != last->second.end) return status_conflict;
+                last = next;
+            }
+            if (last == it || last == reservations.end() || it->first != begin || last->second.end != stop ||
+                last->second.kind != Kind::Placeholder) return status_conflict;
+            memory.unmap(begin, stop - begin);
+            reservations.erase(it, std::next(last));
+            add_placeholder(begin, stop - begin);
+        } else if (extra) {
+            const bool whole = begin == it->first && stop == it->second.end;
+            if (stop > it->second.end) return status_unable;
+            if (it->second.kind == Kind::Plain || (it->second.kind == Kind::Placeholder && whole)) return status_conflict;
+            const bool replaced = it->second.kind == Kind::Replacement;
+            if (stop < it->second.end) cut(stop);
+            cut(begin);
+            if (replaced) {
+                memory.unmap(begin, stop - begin);
+                add_placeholder(begin, stop - begin);
+            }
+        } else if (type == release_all) {
+            if (stop > it->second.end) return status_unable;
+            if (stop < it->second.end) cut(stop);
+            cut(begin);
+            memory.unmap(begin, stop - begin);
+            reservations.erase(begin);
             if (begin >= vm_start && begin < vm_hint) vm_hint = begin;
         } else {
-            if (!length && address != begin) throw Failure{invalid_parameter};
-            const auto end = length ? range_end(address, length) : info.end;
-            if (end > info.end) throw Failure{invalid_address};
-            info.change(memory, down(address), end, false);
-            info.mark_targets(down(address),end,false);
+            if (stop > it->second.end) return status_unable;
+            it->second.change(memory, begin, stop, false);
+            it->second.mark_targets(begin, stop, false);
+            address = begin;
+            if (length) length = stop - begin;
+            return 0;
         }
+        address = begin;
+        length = stop - begin;
+        return 0;
+    }
+
+    Va virtual_free(Va address, Va length, Word type) {
+        if (type == release_all && length) throw Failure{invalid_parameter};
+        if (const auto status = free_pages(address, length, type)) throw Failure{win32_error(status)};
         return 1;
     }
 
     Va virtual_protect(Va address, Va length, Word protect, Va old) {
+        // The pages of an image are this process's own copy from the start.
+        if (const auto plain = protect & ~(0x100u | targets_modifier);
+            (plain == 8 || plain == 0x80) && images.contains(memory.region(down(address)).allocation_base))
+            protect ^= plain ^ (plain == 8 ? 4 : 0x40);
         const auto rights = access(protect);
         const auto begin = down(address);
         const auto stop = range_end(address, length);
@@ -484,7 +660,8 @@ struct VirtualMemory::Impl {
             }
         }
         // Validate the guest out-pointer before changing any page rights.
-        memory.write(old, protection(memory.rights(begin)));
+        const Word cached = it != reservations.end() ? it->second.initial & cache_modifiers : 0;
+        memory.write(old, protection(memory.rights(begin)) | cached);
         memory.protect(begin, stop - begin, rights);
         if (it != reservations.end() && (rights & Execute) && !(protect & targets_modifier))
             it->second.mark_targets(begin,stop,false);
@@ -495,7 +672,8 @@ struct VirtualMemory::Impl {
         if (length < sizeof(BasicInfo) || address >= service_base) throw Failure{invalid_parameter};
         const auto start = down(address);
         const auto region = memory.region(start);
-        const auto allocation = region.allocation_base;
+        const auto held = reservation(start);
+        const auto allocation = held != reservations.end() ? held->first : region.allocation_base;
         auto stop = std::min(region.end, service_base);
         BasicInfo info;
         info.base = start;
@@ -506,10 +684,11 @@ struct VirtualMemory::Impl {
             info.state = commit;
             info.protection = protection(region.rights);
             info.type = private_region;
-            if (const auto it = reservations.find(allocation); it != reservations.end()) {
-                const auto& reservation = it->second;
+            if (held != reservations.end()) {
+                const auto& reservation = held->second;
                 info.allocation_protection = reservation.initial;
                 stop = std::min(stop, reservation.query_end(start));
+                info.protection |= reservation.initial & cache_modifiers;
                 if (!reservation.committed(start, start + page_size)) {
                     info.state = reserve;
                     info.protection = 0;
@@ -541,17 +720,17 @@ struct VirtualMemory::Impl {
     std::unique_lock<std::mutex> guard(Held held) {
         return held == Held::Yes ? std::unique_lock<std::mutex>() : std::unique_lock(mutex);
     }
-    Va allocate(Held held, Va bytes, bool zero, Va alignment = 16) {
-        if (bytes > SmallHeap::limit || alignment > 16 || !std::has_single_bit(alignment)) {
+    Va allocate(Held held, Va bytes, bool zero, Va alignment = 16, Va offset = 0) {
+        if (bytes > SmallHeap::limit || alignment > 16 || !std::has_single_bit(alignment) || offset & 15) {
             const auto lock = guard(held);
-            return process().allocate(memory, bytes, zero, alignment);
+            return process().allocate(memory, bytes, zero, alignment, offset);
         }
         for (;;) {
             if (const auto address = small.allocate(bytes, zero)) return address;
             Va run;
             {
                 const auto lock = guard(held);
-                run = process().allocate(memory, SmallHeap::run_size, false, granule, run_growth);
+                run = process().allocate(memory, SmallHeap::run_size, false, granule, 0, run_growth);
             }
             if (!run) return 0;
             small.add(run, bytes);
@@ -581,8 +760,8 @@ struct VirtualMemory::Impl {
             return process().resize(memory, address, bytes, zero, in_place, alignment);
         }
         const auto old = small.size(address);
-        if (!old || !std::has_single_bit(alignment)) return 0;
-        if (!(address % alignment) && small.resize(address, bytes, zero)) return address;
+        if (!old || (alignment & (alignment-1))) return 0;
+        if (!(address % std::max<Va>(16, alignment)) && small.resize(address, bytes, zero)) return address;
         if (in_place) return 0;
         const auto moved = allocate(held, bytes, zero, alignment);
         if (!moved) return 0;
@@ -596,62 +775,141 @@ struct VirtualMemory::Impl {
         return moved;
     }
 
-    Va local(string_view name, Call& call) {
+    // GlobalAlloc and LocalAlloc. The handle of a movable block points behind
+    // the flags of an entry {flags, address} that some programs read.
+    static constexpr Word handle_live = 3, handle_discardable = 4, handle_discarded = 8, handle_shared = 0x8000;
+    static constexpr Word modify = 0x80, moveable = 2, zeroed = 0x40, discardable = 0x100, shared = 0x2000;
+    void publish(Va handle, const Movable& block) {
+        memory.write<Va>(handle-8, block.flags | (block.address ? 0 : handle_discarded) | block.locks << 16);
+        memory.write<Va>(handle, block.address);
+    }
+    Va new_handle(Va address, Word flags) {
+        constexpr auto held = Held::Yes;
+        const auto storage = allocate(held, 16, true);
+        if (!storage) {
+            release(held, address);
+            throw Failure{no_memory};
+        }
+        Movable block{address};
+        block.flags = handle_live | (flags & discardable ? handle_discardable : 0) | (flags & shared ? handle_shared : 0);
+        publish(storage+8, block);
+        movable.emplace(storage+8, block);
+        if (address) handles[address] = storage+8;
+        return storage+8;
+    }
+
+    Va local(string_view name, Call& call, bool global) {
         constexpr auto held = Held::Yes;
         const auto key = call.arg(0);
         if (name == "Alloc") {
-            const auto pointer = allocate(held, call.arg(1), key & 0x40);
-            if (!pointer || !(key & 2)) return pointer;
-            const auto storage = allocate(held, 16, true);
-            if (!storage) {
-                release(held, pointer);
-                throw Failure{no_memory};
-            }
-            const auto handle = storage + 2;
-            movable.emplace(handle, Movable{pointer});
-            return handle;
+            const auto flags = static_cast<Word>(key);
+            const auto bytes = call.arg(1);
+            // A movable block of no size starts out discarded.
+            if ((flags & moveable) && movable.size() >= 0x10000) throw Failure{no_memory}; // the documented limit
+            if ((flags & moveable) && !bytes) return new_handle(0, flags);
+            const auto pointer = allocate(held, bytes, flags & zeroed);
+            return pointer && (flags & moveable) ? new_handle(pointer, flags) : pointer;
         }
         const auto it = movable.find(key);
         const bool moves = it != movable.end();
         const auto pointer = moves ? it->second.address : key;
+        // What is left of a freed handle, which no pointer looks like.
+        const bool stale = !moves && (key & 15) == 8;
         if (moves && it->second.system_owned && (name == "Free" || name == "ReAlloc")) {
             call.error(5);
             return name == "Free" ? key : 0;
         }
         if (name == "Free") {
-            if (!release(held, pointer)) {
+            if (stale || !release(held, pointer)) {
                 call.error(invalid_handle);
                 return key;
             }
             if (moves) {
-                release(held, key - 2);
+                handles.erase(pointer);
+                release(held, key - 8);
                 movable.erase(it);
             }
             return 0;
         }
-        const auto bytes = size(held, pointer);
-        if (bytes == ~Va{}) throw Failure{invalid_handle};
+        if (name == "Unlock" && !moves) {
+            // Fixed blocks are not locked. GlobalUnlock does not look at them.
+            if (stale) call.error(invalid_handle);
+            if (global) return 1;
+            throw Failure{stale || size(held, pointer) == ~Va{} ? invalid_handle : 158u}; // ERROR_NOT_LOCKED
+        }
+        const auto bytes = moves && !pointer ? 0 : stale ? ~Va{} : size(held, pointer);
+        if (bytes == ~Va{}) {
+            if (name != "Flags") throw Failure{invalid_handle};
+            call.error(invalid_handle);
+            return 0x8000; // GMEM_INVALID_HANDLE
+        }
         if (name == "Size") return bytes;
+        if (name == "Flags") {
+            if (!moves) return 0;
+            const auto& block = it->second;
+            return block.locks | (block.flags & handle_discardable ? discardable : 0) |
+                   (block.flags & handle_shared ? shared : 0) | (block.address ? 0 : 0x4000); // GMEM_DISCARDED
+        }
         if (name == "Lock") {
-            if (moves) ++it->second.locks;
+            if (!moves) return pointer;
+            if (!pointer) throw Failure{157}; // ERROR_DISCARDED
+            if (it->second.locks < 0xff) ++it->second.locks;
+            publish(key, it->second);
             return pointer;
         }
         if (name == "Unlock") {
-            if (!moves || !it->second.locks) throw Failure{158}; // ERROR_NOT_LOCKED
-            if (--it->second.locks) return 1;
+            if (!it->second.locks) throw Failure{158}; // ERROR_NOT_LOCKED
+            const auto left = --it->second.locks;
+            publish(key, it->second);
+            if (left) return 1;
             call.error(0);
             return 0;
         }
         if (name == "Handle") {
-            for (const auto& [handle, block] : movable) if (block.address == pointer) return handle;
-            return pointer;
+            if (moves) return key;
+            const auto found = handles.find(pointer);
+            return found == handles.end() ? pointer : found->second;
         }
-        const auto flags = call.arg(2);
-        const bool in_place = moves ? it->second.locks != 0 : !(flags & 2);
-        const auto resized = resize(held, pointer, call.arg(1), flags & 0x40, in_place);
+
+        // ReAlloc
+        const auto wanted = call.arg(1);
+        const auto flags = static_cast<Word>(call.arg(2));
+        if (flags & modify) { // changes what the block is, not its size
+            if (moves) {
+                if (flags & discardable) it->second.flags |= handle_discardable;
+                publish(key, it->second);
+                return key;
+            }
+            if (!global) return key; // LocalReAlloc never turns a fixed block into another kind
+            if (!(flags & moveable)) {
+                if (flags & discardable) throw Failure{invalid_parameter};
+                return key;
+            }
+            const auto copy = allocate(held, bytes, false);
+            if (!copy) throw Failure{no_memory};
+            copy_range(memory, copy, pointer, bytes);
+            const auto handle = new_handle(copy, flags);
+            release(held, pointer);
+            return handle;
+        }
+        if (flags & discardable) throw Failure{invalid_parameter};
+        if (moves && !wanted) { // discards the block
+            if (it->second.locks || !(flags & moveable)) throw Failure{invalid_parameter};
+            handles.erase(pointer);
+            release(held, pointer);
+            it->second.address = 0;
+            publish(key, it->second);
+            return key;
+        }
+        const bool in_place = !(flags & moveable) && (!moves || it->second.locks);
+        const auto resized = pointer ? resize(held, pointer, wanted, flags & zeroed, in_place)
+                                     : allocate(held, wanted, flags & zeroed);
         if (!resized) throw Failure{no_memory};
         if (!moves) return resized;
+        handles.erase(pointer);
+        handles[resized] = key;
         it->second.address = resized;
+        publish(key, it->second);
         return key;
     }
 
@@ -670,6 +928,7 @@ struct VirtualMemory::Impl {
         if (name == "HeapCreate") return create_heap(call.arg(0), call.arg(1), call.arg(2));
         const auto handle = call.arg(0);
         const auto it = heaps.find(handle);
+        if ((name == "HeapFree" || name == "RtlFreeHeap") && !call.arg(2)) return 1; // whatever the heap
         if (it == heaps.end()) {
             if (name == "HeapSize" || name == "RtlSizeHeap") return ~Va{};
             throw Failure{invalid_handle};
@@ -683,6 +942,21 @@ struct VirtualMemory::Impl {
         }
         const auto flags = call.arg(1);
         const auto value = call.arg(2);
+        // The value that belongs to a block is the handle of a movable one.
+        if (name == "RtlGetUserInfoHeap" || name == "RtlSetUserValueHeap") {
+            const auto bytes = handle == process_heap ? size(Held::Yes, value) : heap.size(value);
+            if (bytes == ~Va{}) throw Failure{invalid_parameter};
+            const auto found = handles.find(value);
+            if (name == "RtlSetUserValueHeap") {
+                handles[value] = call.arg(3);
+                return 1;
+            }
+            if (call.arg(3)) memory.write<Va>(call.arg(3), found == handles.end() ? 0 : found->second);
+            if (call.arg(4)) memory.write<Word>(call.arg(4), found == handles.end() ? 0 : 0x200);
+            return 1;
+        }
+        if (name == "HeapValidate" || name == "RtlValidateHeap")
+            if (movable.contains(value+8)) return 0; // the entry of a handle
         if (handle == process_heap) {
             constexpr auto held = Held::Yes;
             if (name == "HeapAlloc" || name == "RtlAllocateHeap") return allocate(held, value, flags & heap_zero);
@@ -706,6 +980,8 @@ struct VirtualMemory::Impl {
         const auto pointer = call.arg(0);
         if (name == "malloc") return allocate(held, pointer, false);
         if (name == "_aligned_malloc") return allocate(held, pointer, false, call.arg(1));
+        if (name == "_aligned_offset_malloc")
+            return allocate(held, pointer, false, call.arg(1), call.arg(2));
         if (name == "_msize" || name == "_aligned_msize") return size(held, pointer);
         if (name == "free" || name == "_aligned_free") {
             release(held, pointer);
@@ -753,8 +1029,8 @@ struct VirtualMemory::Impl {
                 return virtual_protect(call.arg(i), call.arg(i + 1), call.arg(i + 2), call.arg(i + 3));
             return query(call.arg(i), call.arg(i + 1), call.arg(i + 2));
         }
-        if (name.starts_with("Local")) return local(name.substr(5), call);
-        if (name.starts_with("Global")) return local(name.substr(6), call);
+        if (name.starts_with("Local")) return local(name.substr(5), call, false);
+        if (name.starts_with("Global")) return local(name.substr(6), call, true);
         if (name.starts_with("Heap") || name.starts_with("Rtl") || name.starts_with("GetProcessHeap") ||
             name == "_get_heap_handle") return heap_api(name, call);
         return crt(name, call);
@@ -771,10 +1047,11 @@ bool VirtualMemory::supports(string_view name) {
         "FlushInstructionCache", "GetLargePageMinimum", "GetProcessHeap", "GetProcessHeaps",
         "HeapAlloc", "HeapReAlloc", "HeapFree", "HeapSize", "HeapCreate", "HeapDestroy", "HeapValidate",
         "RtlAllocateHeap", "RtlReAllocateHeap", "RtlFreeHeap", "RtlSizeHeap", "RtlValidateHeap",
-        "GlobalAlloc", "GlobalReAlloc", "GlobalFree", "GlobalLock", "GlobalUnlock", "GlobalSize", "GlobalHandle",
-        "LocalAlloc", "LocalReAlloc", "LocalFree", "LocalLock", "LocalUnlock", "LocalSize", "LocalHandle",
+        "RtlGetUserInfoHeap", "RtlSetUserValueHeap",
+        "GlobalAlloc", "GlobalReAlloc", "GlobalFree", "GlobalLock", "GlobalUnlock", "GlobalSize", "GlobalHandle", "GlobalFlags",
+        "LocalAlloc", "LocalReAlloc", "LocalFree", "LocalLock", "LocalUnlock", "LocalSize", "LocalHandle", "LocalFlags",
         "malloc", "calloc", "free", "realloc", "_recalloc", "_expand", "_msize", "_get_heap_handle",
-        "_aligned_malloc", "_aligned_realloc", "_aligned_msize", "_aligned_free"
+        "_aligned_malloc", "_aligned_offset_malloc", "_aligned_realloc", "_aligned_msize", "_aligned_free"
     };
     return std::find(std::begin(names), std::end(names), name) != std::end(names);
 }
@@ -797,6 +1074,56 @@ std::optional<Va> VirtualMemory::dispatch(string_view name, Call& call) {
     if (name == "DiscardVirtualMemory") return error; // DWORD status, no SetLastError.
     call.error(error);
     return 0;
+}
+
+VirtualMemory::Outcome VirtualMemory::allocate_pages(Va address, Va size, Word type, Word protect,
+                                                    const Placement& where) {
+    const bool limited = where.lowest || where.highest || where.alignment;
+    if (limited && (address || !(type & reserve))) return {0, invalid_parameter};
+    if (where.lowest & (granule - 1) || (where.highest + 1) & (page_size - 1) & -Va(where.highest != 0) ||
+        where.lowest > address_max || where.highest > address_max || (where.highest && where.highest <= where.lowest) ||
+        (where.alignment && (where.alignment < granule || !std::has_single_bit(where.alignment))))
+        return {0, invalid_parameter};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        return {impl_->virtual_alloc(address, size, type, protect, &where), 0};
+    } catch (Failure e) {
+        return {0, e.error};
+    } catch (const std::bad_alloc&) {
+    } catch (const std::system_error&) {
+    }
+    return {0, no_memory};
+}
+
+Word VirtualMemory::free_pages(Va& address, Va& size, Word type) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->free_pages(address, size, type);
+}
+
+Va VirtualMemory::free_range(Va size, const Placement& where) const {
+    std::lock_guard lock(impl_->mutex);
+    return free_address(impl_->memory, where, size, false);
+}
+
+bool VirtualMemory::replace_placeholder(Va address, Va size, const std::function<void()>& map) {
+    std::lock_guard lock(impl_->mutex);
+    try {
+        const auto it = impl_->placeholder(address, size);
+        impl_->memory.unmap(address, size);
+        try { map(); }
+        catch (...) {
+            impl_->memory.map(address, size, None, MappingOrigin::GuestAllocation);
+            throw;
+        }
+        impl_->reservations.erase(it);
+        return true;
+    } catch (Failure) { return false; }
+}
+
+void VirtualMemory::restore_placeholder(Va address, Va size, const std::function<void()>& unmap) {
+    std::lock_guard lock(impl_->mutex);
+    unmap();
+    impl_->add_placeholder(address, size);
 }
 
 std::optional<VirtualMemory::Quick> VirtualMemory::quick(string_view name) {
@@ -890,6 +1217,12 @@ void VirtualMemory::unmap_resource(Va base) {
     impl_->resources.erase(found);
 }
 
+std::optional<bool> VirtualMemory::serialized(Va handle) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto it = impl_->heaps.find(handle);
+    return it == impl_->heaps.end() ? std::nullopt : std::optional(it->second.serialized);
+}
+
 std::vector<Va> VirtualMemory::heap_handles() const {
     std::lock_guard lock(impl_->mutex);
     std::vector<Va> result;
@@ -965,8 +1298,9 @@ void VirtualMemory::release_global(Va handle) {
     std::lock_guard lock(impl_->mutex);
     auto it = impl_->movable.find(handle);
     if (it == impl_->movable.end() || !it->second.system_owned) return;
+    impl_->handles.erase(it->second.address);
     impl_->release(Impl::Held::Yes, it->second.address);
-    impl_->release(Impl::Held::Yes, handle-2);
+    impl_->release(Impl::Held::Yes, handle-8);
     impl_->movable.erase(it);
 }
 

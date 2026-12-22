@@ -187,7 +187,7 @@ bool Runtime::system_export(Name library, Name name) {
         (name=="__CxxFrameHandler3" || name=="_CxxThrowException")) return true;
     if (library == "vcruntime140_1.dll") return name == "__CxxFrameHandler4";
     if (library == "vcruntime140.dll") {
-        constexpr Name runtime[]{"__intrinsic_setjmp","_setjmp","_setjmpex","longjmp","memcpy","memmove","memset","memcmp","__C_specific_handler","wcsstr",
+        constexpr Name runtime[]{"__intrinsic_setjmp","_setjmp","_setjmpex","longjmp","memcpy","memmove","memset","memcmp","__C_specific_handler","__C_specific_handler_noexcept","wcsstr",
                                  "memchr","strchr","strrchr","strstr","wcschr","wcsrchr",
                                  "__std_type_info_compare","__std_type_info_name","__std_type_info_destroy_list",
                                  "__std_exception_copy","__std_exception_destroy","__std_terminate","_purecall"};
@@ -214,7 +214,8 @@ bool Runtime::system_export(Name library, Name name) {
         "__dllonexit","_onexit","atexit","_cexit","_c_exit","_isatty","_get_osfhandle","exit","_exit","_Exit","_endthreadex",
         "printf","puts","getenv","_wgetenv","_fileno"
     };
-    if (contains(strings,name) || name == "__C_specific_handler") return crt || nt;
+    if (contains(strings,name) ) return crt || nt;
+    if (name == "__C_specific_handler") return crt || nt || library == "kernel32.dll";
     if (contains(startup,name)) return crt;
     // The remaining classifications can use prefixes only after checking
     // the complete spelling against the implemented APIs.
@@ -242,10 +243,10 @@ bool Runtime::system_export(Name library, Name name) {
         name == "realloc" || name == "free") return crt;
     if (name == "GetUserNameExW" || name == "GetUserNameExA" || SecurityPackages::supports(name))
         return library == "secur32.dll" || library == "sspicli.dll";
-    if (name == "RtlGenRandom" || name == "SystemFunction036" || name.starts_with("Crypt") ||
+    if (name == "RtlGenRandom" || name == "SystemFunction036" ||
         name.starts_with("Event") || Registry::supports(name) || name == "OpenProcessToken" ||
         name == "LsaOpenPolicy" || name.starts_with("GetUserName") ||
-        name == "GetTokenInformation" || name.starts_with("LookupPrivilegeValue") ||
+        name == "GetTokenInformation" ||
         name == "AdjustTokenPrivileges" || name.find("Sid") != name.npos || name == "CheckTokenMembership" ||
         name.starts_with("DuplicateToken") || name == "OpenThreadToken" || name == "ImpersonateSelf" ||
         name == "RevertToSelf" || name == "MapGenericMask" ||
@@ -265,8 +266,6 @@ bool Runtime::system_export(Name library, Name name) {
     if (psapi_supports(name))
         return (name.starts_with("K32") || name.starts_with("QueryFullProcessImageName"))
             ? kernel : library=="psapi.dll";
-    if (name=="ProcessPrng") return library=="bcryptprimitives.dll";
-    if (name.starts_with("BCrypt")) return library == "bcrypt.dll";
     if (name.starts_with("GetUserProfileDirectory")) return library == "userenv.dll";
     if (name == "WinVerifyTrust") return library == "wintrust.dll";
     if (name == "IsNetworkAlive" || name == "IsDestinationReachableW") return library == "sensapi.dll";

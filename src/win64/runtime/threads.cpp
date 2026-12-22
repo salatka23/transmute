@@ -37,12 +37,14 @@ constexpr Word invalid_handle = 6, invalid_parameter = 87;
 constexpr Word maximum_suspend_count = 127, signal_refrained = 156; // STATUS_SUSPEND_COUNT_EXCEEDED
 constexpr Word synchronize = 0x100000, inherit = 1, protect_from_close = 2;
 constexpr Va first_handle = 0x30000, end_handle = 0x40000, current_thread = ~Va{1};
+constexpr Va pseudo_handles = ~Va{5}; // process, thread and the four token pseudo handles
 
 using Failure = ThreadFailure;
 struct Stop {};
 using Terminated = ThreadTerminated;
 
-// Opaque objects are never signaled and carry another service's data.
+// Opaque objects carry another service's data and are not waited on, but
+// for keyed events.
 enum class Kind { Thread, Event, Mutex, Semaphore, Timer, External, Opaque };
 
 struct Object {
@@ -94,13 +96,18 @@ struct Object {
         Va timer{};
     };
     std::deque<Apc> apcs;
+    std::function<void()> interrupt; // wakes a wait outside the monitor
+    void push(Apc apc) {
+        apcs.push_back(std::move(apc));
+        if (interrupt) interrupt();
+    }
     std::atomic_size_t reserved_apcs{};
 
     bool ready(Identity self) const {
         if (kind == Kind::External) return external();
         if (kind == Kind::Mutex) return !count || owner == self;
         if (kind == Kind::Thread) return completed;
-        if (kind == Kind::Opaque) return false;
+        if (kind == Kind::Opaque) return type == ObjectType::KeyedEvent; // always, on Windows too
         return count != 0;
     }
 
@@ -179,6 +186,8 @@ struct ThreadApi::Impl final : UserSync::Blocking {
     std::mutex mutex;
     std::condition_variable changed;
     std::map<Va, Entry> handles;
+    std::vector<std::weak_ptr<Object>> mutexes; // every live mutex, and expired ones until the next sweep
+    std::size_t mutex_sweep{64};
     ObjectNames names;
     std::list<std::thread> workers;
     std::map<Identity, Handle> active;
@@ -315,7 +324,8 @@ struct ThreadApi::Impl final : UserSync::Blocking {
     }
 
     Entry& entry(Va handle) {
-        const auto it = handles.find(handle);
+        // The two low bits of a handle belong to the program.
+        const auto it = handles.find(handle & ~Va{3});
         if (it == handles.end()) throw Failure{invalid_handle};
         return it->second;
     }
@@ -348,7 +358,7 @@ struct ThreadApi::Impl final : UserSync::Blocking {
         auto& handle=entry(token);
         if (handle.flags & protect_from_close) throw Failure{invalid_handle};
         if (handle.object->timer && handle.object.use_count()==1) cancel_timer(*handle.object->timer);
-        handles.erase(token);
+        handles.erase(token & ~Va{3});
     }
 
     // Only the monitor owns the deadline queue. Guest code runs on the
@@ -364,7 +374,7 @@ struct ThreadApi::Impl final : UserSync::Blocking {
             }
             if (std::ranges::none_of(task->apcs,[&](const Object::Apc& item) { return item.timer==timer.id; })) {
                 const auto utc=time::file_time();
-                task->apcs.push_back({timer.callback,{timer.argument,Word(utc),Word(utc>>32)},3,timer.id});
+                task->push({timer.callback,{timer.argument,Word(utc),Word(utc>>32)},3,timer.id});
             }
         }
         object->count=1;
@@ -493,12 +503,22 @@ struct ThreadApi::Impl final : UserSync::Blocking {
         return true;
     }
 
+    // A waiting thread keeps a mutex alive after its last handle is closed,
+    // so an ending owner abandons every live mutex, not only the open ones.
+    void track_mutex(const Handle& object) {
+        if (mutexes.size() >= mutex_sweep) {
+            std::erase_if(mutexes, [](const auto& item) { return item.expired(); });
+            mutex_sweep = std::max<std::size_t>(64, mutexes.size()*2);
+        }
+        mutexes.push_back(object);
+    }
+
     void complete(const Handle& task, Word code) {
         const auto key = std::this_thread::get_id();
         live.erase(task->id);
-        for (auto& [_, item] : handles) {
-            auto& obj = item.object;
-            if (obj->kind == Kind::Mutex && obj->owner == key) {
+        for (const auto& item : mutexes) {
+            const auto obj = item.lock();
+            if (obj && obj->owner == key) {
                 obj->owner = {};
                 obj->count = 0;
                 obj->abandoned = true;
@@ -803,6 +823,18 @@ struct ThreadApi::Impl final : UserSync::Blocking {
         changed.notify_all();
     }
 
+    // Generic rights stand for the rights of the object's type. An unknown
+    // bit stays set, so that opening the object can refuse it.
+    static Word specific(Kind kind, Word access) {
+        const Word query = 1, modify = kind == Kind::Mutex ? 0 : 2, read_control = 0x20000;
+        Word rights = access & 0x0dffffffu;
+        if (access & 0x80000000u) rights |= read_control | query;
+        if (access & 0x40000000u) rights |= read_control | modify;
+        if (access & 0x20000000u) rights |= read_control | synchronize;
+        if (access & 0x12000000u) rights |= 0x1f0000u | query | modify; // GENERIC_ALL, MAXIMUM_ALLOWED
+        return rights;
+    }
+
     Va named(string_view name, Call& call) {
         const bool open = name.starts_with("Open");
         const bool extended = name.ends_with("ExW") || name.ends_with("ExA");
@@ -814,14 +846,17 @@ struct ThreadApi::Impl final : UserSync::Blocking {
         if (kind==Kind::Timer && extended && (Word(call.arg(2))&~3u)) throw Failure{invalid_parameter};
         const auto key = object_name(call, call.arg(index), name.ends_with('W'));
         const auto flags = open ? Word(call.arg(1) != 0) : security_flags(call);
-        const auto rights = open ? Word(call.arg(0)) : extended ? Word(call.arg(kind == Kind::Semaphore ? 5 : 3))
-                                                                : UINT32_MAX;
+        if (open && !call.arg(2)) throw Failure{invalid_parameter};
+        const auto rights = open || extended ? specific(kind,Word(call.arg(open ? 0 : kind == Kind::Semaphore ? 5 : 3)))
+                                             : UINT32_MAX;
         std::u16string path;
         if (!key.empty()) {
             const auto existing = names.find_win32(key);
             if (existing.status) throw Failure{ObjectNames::win32_error(existing.status)};
             if (existing.type != ObjectType::None) {
                 if (existing.type != type_of(kind)) throw Failure{invalid_handle};
+                // The object grants its own rights and the standard ones.
+                if (open && (!rights || rights & (0x0de0ffffu & (kind == Kind::Mutex ? ~1u : ~3u)))) throw Failure{5};
                 if (!open) call.error(183); // ERROR_ALREADY_EXISTS
                 return insert(std::static_pointer_cast<Object>(existing.object),rights,flags);
             }
@@ -838,6 +873,7 @@ struct ThreadApi::Impl final : UserSync::Blocking {
             object->manual = extended ? call.arg(2) & 1 : call.arg(1) != 0;
             object->count = extended ? (call.arg(2) >> 1) & 1 : call.arg(2) != 0;
         } else if (kind == Kind::Mutex) {
+            track_mutex(object);
             if (extended ? (call.arg(2) & 1) : call.arg(1)) object->acquire(std::this_thread::get_id());
         } else {
             object->count = call.arg(1);
@@ -954,6 +990,8 @@ struct ThreadApi::Impl final : UserSync::Blocking {
         call.memory.read(call.arg(1), values.data(), count * sizeof(Va));
         std::array<Handle, 64> objects;
         for (Word i = 0; i < count; ++i) {
+            // Pseudo handles are allowed only in the single-object waits.
+            if (values[i] >= pseudo_handles) throw Failure{invalid_handle};
             const auto obj = wait_handle(lock,values[i]);
             for (Word j = 0; j < i; ++j)
                 if (values[i] == values[j] || obj == objects[j]) throw Failure{invalid_parameter};
@@ -981,7 +1019,7 @@ struct ThreadApi::Impl final : UserSync::Blocking {
             const auto task = get(call.arg(1), Kind::Thread, 0x10);
             if (task->completed) throw Failure{31};
             if (task->apcs.size()+task->reserved_apcs >= 16384) throw Failure{8};
-            task->apcs.push_back({call.arg(0),{call.arg(2)},1});
+            task->push({call.arg(0),{call.arg(2)},1});
             changed.notify_all();
             return 1;
         }
@@ -1093,7 +1131,7 @@ struct ThreadApi::Impl final : UserSync::Blocking {
             return 1;
         }
         if (name == "ReleaseMutex") {
-            signal(get(call.arg(0), Kind::Mutex, 1));
+            signal(get(call.arg(0), Kind::Mutex)); // any handle of the owner will do
             return 1;
         }
         if (name == "ReleaseSemaphore") {
@@ -1150,6 +1188,7 @@ Va ThreadApi::create_object(const ObjectRequest& request) {
         object->timer = std::make_unique<Object::Timer>();
         object->timer->id = impl_->next_timer_id++;
     } else if (kind == Kind::Mutex) {
+        impl_->track_mutex(object);
         if (request.count) object->acquire(std::this_thread::get_id());
     } else object->count = request.count;
     if (!request.path.empty()) {
@@ -1204,13 +1243,24 @@ bool ThreadApi::keyed_event(const std::shared_ptr<void>& event, Va key, bool rel
     return impl_->meet(lock,event.get(),key,release,milliseconds);
 }
 
+bool ThreadApi::known_thread(unsigned thread) {
+    Lock lock(impl_->mutex);
+    if (impl_->live.contains(thread)) return true;
+    // A thread that has ended keeps its identifier while a handle is open.
+    return std::ranges::any_of(impl_->handles,[&](const auto& item) {
+        return item.second.object->kind == Kind::Thread && item.second.object->id == thread;
+    });
+}
+
 bool ThreadApi::alert(unsigned thread) {
     Lock lock(impl_->mutex);
-    const auto it = impl_->live.find(thread);
-    if (it == impl_->live.end()) return false;
-    it->second->alerted = true;
-    impl_->changed.notify_all();
-    return true;
+    if (const auto it = impl_->live.find(thread); it != impl_->live.end()) {
+        it->second->alerted = true;
+        impl_->changed.notify_all();
+        return true;
+    }
+    lock.unlock();
+    return known_thread(thread);
 }
 
 bool ThreadApi::wait_alert(unsigned milliseconds) {
@@ -1224,10 +1274,11 @@ bool ThreadApi::queue_apc(Va thread, Va callback, std::span<const Va> arguments)
     Lock lock(impl_->mutex);
     const auto task = impl_->get(thread,Kind::Thread,0x10);
     if (task->completed) return false;
+    if (!callback) return true; // accepted, and delivers nothing
     if (task->apcs.size()+task->reserved_apcs >= 16384) throw Failure{8};
     Object::Apc apc{callback,{},unsigned(std::min<std::size_t>(arguments.size(),3))};
     std::copy_n(arguments.begin(),apc.count,apc.arguments.begin());
-    task->apcs.push_back(apc);
+    task->push(apc);
     impl_->changed.notify_all();
     return true;
 }
@@ -1235,6 +1286,11 @@ bool ThreadApi::queue_apc(Va thread, Va callback, std::span<const Va> arguments)
 bool ThreadApi::apc_pending() const {
     Lock lock(impl_->mutex);
     return !impl_->self()->apcs.empty();
+}
+
+void ThreadApi::interrupt_with(std::function<void()> wake) {
+    Lock lock(impl_->mutex);
+    impl_->self()->interrupt = std::move(wake);
 }
 
 bool ThreadApi::test_alert(Call& call) {
@@ -1317,7 +1373,7 @@ std::function<void(unsigned,unsigned)> ThreadApi::io_apc(Va callback, Va overlap
             request->issuer.reset();
             --task->reserved_apcs;
             if (task->completed || monitor->stopping) return;
-            task->apcs.push_back({callback,{error,bytes,overlap},3});
+            task->push({callback,{error,bytes,overlap},3});
             monitor->changed.notify_all();
         }
     };
@@ -1328,7 +1384,7 @@ bool ThreadApi::queue_io_apc(Va callback, Va first, Va second, Va third) {
     if (!callback || impl_->stopping) return false;
     auto task=impl_->self();
     if (task->apcs.size()+task->reserved_apcs>=16384) return false;
-    task->apcs.push_back({callback,{first,second,third},3});
+    task->push({callback,{first,second,third},3});
     impl_->changed.notify_all();
     return true;
 }

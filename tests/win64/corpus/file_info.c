@@ -40,11 +40,16 @@ static U quad(const B *p) {
 static int directory(H dir,U id,D kind,D header) {
     _Alignas(8) B buf[512];
     CHECK(!GET(dir,kind,buf,header) && GetLastError()==234);
-    CHECK(GET(dir,kind,buf,header+10) && !word(buf));
-    CHECK(GET(dir,kind-1,buf,header+10) && !word(buf));
-    CHECK(!GET(dir,kind-1,buf,sizeof buf) && GetLastError()==18);
+    CHECK(GET(dir,kind,buf,header+10) && !word(buf) && match(buf+header,word(buf+60),L"."));
+    CHECK(GET(dir,kind-1,buf,header+10) && !word(buf) && match(buf+header,word(buf+60),L".."));
+    CHECK(GET(dir,kind-1,buf,sizeof buf) && !GET(dir,kind-1,buf,sizeof buf) && GetLastError()==18);
     CHECK(GET(dir,kind,buf,sizeof buf));
     D seen=0,offset=0;
+    for (D i=0;i<2;++i) { // the directory itself and its parent
+        CHECK(word(buf+offset) && (word(buf+offset+56)&0x10));
+        CHECK(match(buf+offset+header,word(buf+offset+60),i ? L".." : L"."));
+        offset+=word(buf+offset);
+    }
     for (D i=0;i<2;++i) {
         CHECK(offset+header+10<=sizeof buf);
         const B *entry=buf+offset;
@@ -86,7 +91,7 @@ D entry(void) {
     CHECK(GET(f,8,q,16) && quad(q)==8 && !quad(q+8));
     CHECK(GET(f,16,q,28) && word(q)==512 && word(q+4)>=512 && word(q+12)>=512);
     CHECK(GET(f,17,q,4) && !word(q));
-    CHECK(!GET(f,0,q,39) && GetLastError()==122);
+    CHECK(!GET(f,0,q,39) && GetLastError()==24); // ERROR_BAD_LENGTH
     CHECK(!GET(f,3,q,40) && GetLastError()==87);
     CHECK(!GET(f,10,q,sizeof q) && GetLastError()==267);
     CHECK(!GET(f,2,q,8) && GetLastError()==234 && word(q)==sizeof(original)-6);

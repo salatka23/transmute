@@ -62,7 +62,10 @@ Va string_call(Name name,Call& c,VirtualMemory& heap) {
         auto fold=[&](unsigned x) { return insensitive && x>='A' && x<='Z' ? x+32 : x; };
         for (Va n=0;n<limit;++n) {
             unsigned a=fold(read(first,n)), b=fold(read(second,n));
-            if (a!=b || !a) return a-b;
+            if (a==b) { if (!a) return 0; continue; }
+            // Programs store these results: the order alone, as in Windows.
+            if (name=="strcmp" || name=="wcscmp" || name=="strncmp") return a<b ? static_cast<unsigned>(-1) : 1u;
+            return a-b;
         }
         return 0;
     }
@@ -219,16 +222,34 @@ unsigned checked_text(Call& c,Op op) {
     }
     if (append && !count) return 0;
 
+    const auto room=capacity-length;
+    const auto target=dst+length*width;
+    if (arg<=target && target-arg<=std::min(room,count)*width && target-arg<=bounded_length<Unit>(m,arg,std::min(room,count))*width) {
+        // The copy runs forward, so a source that overlaps it repeats.
+        for (Va i=0;i<room;++i) {
+            const auto unit=i<count ? m.read<Unit>(arg+i*width) : Unit{};
+            m.write(target+i*width,unit);
+            if (!unit) return 0;
+        }
+        if (count!=truncate_count || !counted) return reset(range);
+        m.write(dst+(capacity-1)*width,Unit{});
+        return truncated;
+    }
+
     // Inspect at most the available space, including the slot for the NUL.
     // A finite count may end at an unreadable page without a terminator.
-    const auto room=capacity-length;
     auto n=bounded_length<Unit>(m,arg,std::min(room,count));
     const bool shortened=n==room;
+    const auto out=target;
     if (shortened) {
-        if (!counted || count!=truncate_count) return reset(range);
+        if (!counted || count!=truncate_count) {
+            // Only the first element is cleared after the copy has failed.
+            check_split_write(m,dst,capacity*width);
+            transfer(m,out,arg,room*width);
+            return reset(range);
+        }
         --n;
     }
-    const auto out=dst+length*width;
     check_split_write(m,out,(n+1)*width);
     transfer(m,out,arg,n*width);
     m.write(out+n*width,Unit{});

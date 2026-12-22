@@ -20,6 +20,12 @@
 #include <set>
 #include <vector>
 
+// The macOS SDK ships only some headers of its ICU library.
+extern "C" {
+std::int32_t u_charDigitValue(std::int32_t);
+std::int8_t u_charType(std::int32_t);
+}
+
 namespace transmute::win64 {
 namespace {
 
@@ -33,7 +39,7 @@ constexpr Name extra_names[]{
     "EnumResourceNamesW","EnumResourceNamesA","EnumResourceNamesExW","EnumResourceNamesExA",
     "EnumResourceLanguagesW","EnumResourceLanguagesA","EnumResourceLanguagesExW","EnumResourceLanguagesExA",
     "SearchPathW","SearchPathA","SetSearchPathMode","NeedCurrentDirectoryForExePathW",
-    "NeedCurrentDirectoryForExePathA","ReadProcessMemory","WriteProcessMemory","VirtualLock",
+    "NeedCurrentDirectoryForExePathA","VirtualLock",
     "GetSystemTimeAdjustment","SetSystemTimeAdjustment","SetSystemTime","SetLocalTime",
     "SetThreadLocale","GetThreadLocale","HeapCompact","HeapQueryInformation","HeapSummary",
     "FoldStringW","FoldStringA",
@@ -41,7 +47,7 @@ constexpr Name extra_names[]{
     "GetVolumeNameForVolumeMountPointW","DefineDosDeviceW","SetVolumeMountPointW","DeleteVolumeMountPointW",
     "GetVolumePathNamesForVolumeNameW","SetVolumeLabelW","SetVolumeLabelA",
     "GetProcessIoCounters","GetProcessWorkingSetSize","GetProcessWorkingSetSizeEx",
-    "SetProcessWorkingSetSize","SetProcessWorkingSetSizeEx","GlobalFlags",
+    "SetProcessWorkingSetSize","SetProcessWorkingSetSizeEx",
     "CreateActCtxW","CreateActCtxA","ActivateActCtx","DeactivateActCtx","ReleaseActCtx","AddRefActCtx",
     "GetCurrentActCtx","ZombifyActCtx","FindActCtxSectionStringW","FindActCtxSectionStringA",
     "FindActCtxSectionGuid","QueryActCtxW","IsBadStringPtrW","IsBadStringPtrA","IsBadReadPtr",
@@ -66,19 +72,55 @@ Va next_context = 0x7e5b0000;
 std::map<Va,std::vector<Va>> activation_stacks; // TEB -> active contexts
 Va next_cookie = 1;
 
-// Digits of the Unicode Nd ranges whose zero is at a multiple of 16 plus
-// 0 or 6, which covers the scripts NLS folds with MAP_FOLDDIGITS.
-char16_t fold_digit(char16_t c) {
-    static constexpr char16_t zeros[]{0x0660,0x06f0,0x07c0,0x0966,0x09e6,0x0a66,0x0ae6,0x0b66,0x0be6,
-                                      0x0c66,0x0ce6,0x0d66,0x0e50,0x0ed0,0x0f20,0x1040,0x17e0,0x1810,
-                                      0xff10};
-    for (auto zero : zeros) if (c >= zero && c < zero+10) return u'0'+(c-zero);
-    if (c >= 0x2070 && c <= 0x2079 && c != 0x2071 && c != 0x2072 && c != 0x2073) return u'0'+(c-0x2070);
-    if (c == 0x00b9) return u'1';
-    if (c == 0x00b2) return u'2';
-    if (c == 0x00b3) return u'3';
-    if (c >= 0x2080 && c <= 0x2089) return u'0'+(c-0x2080);
-    return c;
+// The value of a digit in any script, or of a digit in a circle, in brackets
+// or raised, as MAP_FOLDDIGITS reads it; -1 for everything else.
+int digit_value(std::int32_t point) {
+    if (point < 0x80) return point >= '0' && point <= '9' ? point - '0' : -1;
+    if (const auto value = u_charDigitValue(point); value >= 0 && u_charType(point) == 9) return value; // Nd
+    struct Range { std::int32_t first; int value, count; };
+    static constexpr Range ranges[]{
+        {0xb2,2,2}, {0xb9,1,1}, {0xc78,0,4}, {0xc7c,1,3}, {0x1369,1,9}, {0x19da,1,1}, {0x2070,0,1}, {0x2074,4,6},
+        {0x2080,0,10}, {0x2460,1,9}, {0x2474,1,9}, {0x2488,1,9}, {0x24ea,0,1}, {0x24f5,1,9}, {0x24ff,0,1},
+        {0x2776,1,9}, {0x2780,1,9}, {0x278a,1,9}, {0x3007,0,1}, {0x3021,1,9}, {0xa8e0,0,10},
+        {0x10107,1,9}, {0x10320,1,1}, {0x10321,5,1}, {0x10a40,1,4}, {0x10e60,1,9}, {0x11052,1,9},
+        {0x1f100,0,1}, {0x1f101,0,10},
+    };
+    for (const auto& range : ranges)
+        if (point >= range.first && point < range.first + range.count) return range.value + (point - range.first);
+    return -1;
+}
+
+Text fold_digits(const Text& text) {
+    Text result;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        std::int32_t point = text[i];
+        const bool pair = (point & 0xfc00) == 0xd800 && i + 1 < text.size() && (text[i+1] & 0xfc00) == 0xdc00;
+        if (pair) point = 0x10000 + ((point & 0x3ff) << 10) + (text[i+1] & 0x3ff);
+        const auto value = digit_value(point);
+        result += value < 0 ? text[i] : char16_t(u'0' + value);
+        if (pair && value < 0) result += text[i+1];
+        i += pair;
+    }
+    return result;
+}
+
+// The letters that MAP_EXPAND_LIGATURES makes of one.
+Text expand_ligatures(const Text& text) {
+    static constexpr struct { char16_t ligature; std::u16string_view letters; } all[]{
+        {0xc6,u"AE"}, {0xde,u"TH"}, {0xdf,u"ss"}, {0xe6,u"ae"}, {0xfe,u"th"}, {0x132,u"IJ"}, {0x133,u"ij"},
+        {0x152,u"OE"}, {0x153,u"oe"}, {0x1c4,u"D\u017d"}, {0x1c5,u"D\u017e"}, {0x1c6,u"d\u017e"}, {0x1c7,u"LJ"},
+        {0x1c8,u"Lj"}, {0x1c9,u"lj"}, {0x1ca,u"NJ"}, {0x1cb,u"Nj"}, {0x1cc,u"nj"}, {0x1e2,u"\u0100\u0112"},
+        {0x1e3,u"\u0101\u0113"}, {0x1f1,u"DZ"}, {0x1f2,u"Dz"}, {0x1f3,u"dz"}, {0x1fc,u"\u00c1\u00c9"},
+        {0x1fd,u"\u00e1\u00e9"}, {0x5f0,u"\u05d5\u05d5"}, {0x5f1,u"\u05d5\u05d9"}, {0x5f2,u"\u05d9\u05d9"},
+        {0xfb00,u"ff"}, {0xfb01,u"fi"}, {0xfb02,u"fl"}, {0xfb03,u"ffi"}, {0xfb04,u"ffl"}, {0xfb05,u"\u017ft"}, {0xfb06,u"st"},
+    };
+    Text result;
+    for (const auto ch : text) {
+        const auto found = std::ranges::find(all,ch,[](const auto& entry) { return entry.ligature; });
+        if (found == std::end(all)) result += ch;
+        else result += found->letters;
+    }
+    return result;
 }
 
 Text normalize(const Text& text, CFStringNormalizationForm form) {
@@ -347,27 +389,6 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
             if (exe.find(u'\\') != Text::npos) return 1;
             return !env_.get(u"NoDefaultCurrentDirectoryInExePath");
         }
-        if (name == "ReadProcessMemory" || name == "WriteProcessMemory") {
-            if (!self(c.arg(0))) throw Fail{5};
-            const auto size = c.arg(3);
-            const bool write = name.starts_with("Write");
-            const auto from = write ? c.arg(2) : c.arg(1), to = write ? c.arg(1) : c.arg(2);
-            std::vector<std::uint8_t> buffer(4096);
-            Va done = 0;
-            try {
-                while (done < size) {
-                    const auto n = std::min<Va>(buffer.size(),size-done);
-                    m.read(from+done,buffer.data(),n);
-                    m.write(to+done,buffer.data(),n);
-                    done += n;
-                }
-            } catch (const MemoryFault&) {
-                if (c.arg(4)) m.write<Va>(c.arg(4),done);
-                throw Fail{299}; // ERROR_PARTIAL_COPY
-            }
-            if (c.arg(4)) m.write<Va>(c.arg(4),done);
-            return 1;
-        }
         if (name == "VirtualLock") {
             // Guest pages are never paged out by the runtime; locking only
             // requires that the whole range is committed.
@@ -422,8 +443,16 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
         }
         if (name == "HeapSummary") {
             valid_heap(c.arg(0));
-            if (!c.arg(2) || m.read<std::uint32_t>(c.arg(2)) < 40) throw Fail{87};
-            m.write(c.arg(2)+8,std::array<Va,4>{0,0,0,0});
+            // HEAP_SUMMARY { cb; allocated; committed; reserved; largest reserve }
+            if (!c.arg(2) || m.read<std::uint32_t>(c.arg(2)) != 40) throw Fail{87};
+            Va allocated = 0, regions = 0, largest = 0;
+            if (const auto items = vm_.heap_items(c.arg(0)))
+                for (const auto& item : *items) {
+                    if (item.kind == VirtualMemory::HeapItem::Busy) allocated += item.size;
+                    if (item.kind == VirtualMemory::HeapItem::Region) regions += item.size;
+                    if (item.kind == VirtualMemory::HeapItem::Free) largest = std::max(largest,item.size);
+                }
+            m.write(c.arg(2)+8,std::array<Va,4>{allocated,std::max(allocated,regions),std::max(allocated,regions),largest});
             return 1;
         }
         if (name.starts_with("FoldString")) {
@@ -434,6 +463,7 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
                 ((flags & precomposed) && (flags & (composite|ligatures))) ||
                 ((flags & composite) && (flags & ligatures))) throw Fail{1004}; // ERROR_INVALID_FLAGS
             const auto length = static_cast<int>(c.arg(2));
+            if (!length || length < -1 || !c.arg(1) || c.arg(1) == c.arg(3) || static_cast<int>(c.arg(4)) < 0) throw Fail{87};
             Text source;
             if (wide) source = length < 0 ? c.wide(c.arg(1)) + u'\0' : [&] {
                 Text s(static_cast<std::size_t>(length),0);
@@ -445,10 +475,9 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
                 if (length > 0) m.read(c.arg(1),s.data(),s.size());
                 source = acp::decode(s);
             }
-            if (!length || (length < -1)) throw Fail{87};
             Text out;
+            if (flags & digits) source = fold_digits(source);
             for (auto ch : source) {
-                if (flags & digits) ch = fold_digit(ch);
                 if (flags & czone) {
                     if (ch >= 0xff01 && ch <= 0xff5e) ch = static_cast<char16_t>(ch-0xff01+0x21);
                     else if (ch == 0x3000) ch = u' ';
@@ -456,8 +485,8 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
                 out += ch;
             }
             if (flags & precomposed) out = normalize(out,kCFStringNormalizationFormC);
-            if (flags & (composite|ligatures)) out = normalize(out,flags & ligatures ? kCFStringNormalizationFormKD :
-                                                                  kCFStringNormalizationFormD);
+            if (flags & composite) out = normalize(out,kCFStringNormalizationFormD);
+            if (flags & ligatures) out = expand_ligatures(out);
             const auto capacity = static_cast<std::size_t>(static_cast<int>(c.arg(4)));
             if (wide) {
                 if (!capacity) return out.size();
@@ -539,7 +568,6 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
             if (low != ~Va{} && (low > high)) throw Fail{87};
             return 1;
         }
-        if (name == "GlobalFlags") return 0; // fixed, unlocked, not discarded
         if (name.starts_with("CreateActCtx")) {
             // ACTCTX: cbSize, dwFlags, lpSource. Only one assembly version of
             // each system component exists here, so a context is a token.

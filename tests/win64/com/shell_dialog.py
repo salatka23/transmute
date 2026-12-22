@@ -22,7 +22,7 @@ second = "two words.txt"
 script = (
     choose("veto.txt") + choose(first) + choose(f'"{first}" "{second}"')
     + choose("Nested") + action(2) + choose(first) + action(7) + choose("new Ω")
-    + choose(first) + action(6) + choose("..\\..\\outside") + choose("link.txt")
+    + choose(first) + action(6) + choose("..\\..\\none\\outside") + choose("link.txt")
     + choose(first) + choose(second)
 )
 expected_events = sum(len(line.removeprefix("class=Edit text ").encode("utf-16le")) // 2

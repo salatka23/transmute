@@ -18,12 +18,6 @@ EXPORTS
     _mkgmtime32
     _difftime64
     _difftime32
-    asctime
-    asctime_s
-    _ctime64
-    _wctime64_s
-    strftime
-    wcsftime
     _tzset
     _get_timezone
     _get_daylight
@@ -34,5 +28,4 @@ EXPORTS
     _dstbias DATA
     _tzname DATA
     _errno
-    setlocale
     printf

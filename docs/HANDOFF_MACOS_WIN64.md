@@ -221,7 +221,7 @@ Previous baseline, with `feat/gui-apps` merged: 227 programs load (111 do not) w
 
 Previous baseline, with `feat/blender` and its checkpoints of `feat/core-gaps` and `feat/gui-apps` merged: 227 programs load (111 do not) with 621 units: 109 clean, 134 skipped, 147 failed, 101 stopped at a missing service, 124 crashed and 6 timed out; 4,830,870 checks executed and 58,896 failed. Eight units became clean (`advapi32:cred`, three of `dnsapi`, three of `netapi32`, `msvcp140_1`). Seven are below the previous baseline, all looked at:
 
-- `kernel32:process` times out. Named pipes work now, so `test_SuspendProcessState` gets as far as `SetThreadContext` on the first thread of a suspended child, which the child ignores. It then runs normally and the parent waits for its pipe for ever. **Open.**
+- `kernel32:process` runs to its end again: `SetThreadContext` reaches the first thread of a suspended child (see [below](#kernel-crt-security-and-network-services-featcore-gaps)).
 - `services.exe:service` times out. Commit `785d3287` on `feat/core-gaps` fixes it.
 - `kernel32:directory` and `ws2_32:afd` lose one or two checks because native calls now report `STATUS_INVALID_HANDLE` where a stub returned success.
 - `crypt32:cert` crashes and `crypt32:base64` fails three more checks after a failed call left a `malloc` block unwritten. The result depended on what the previous block contained. The calls themselves are missing: `CertCreateSelfSignCertificate`'s key provider property and `CryptBinaryToStringW` with `CRYPT_STRING_BINARY`.
@@ -296,7 +296,7 @@ Two runtime gaps blocked the harness itself and are fixed here: `kernel32/ntdll!
 | Sockets | TCP and UDP over IPv4 (`loopback.cpp`), TCP also between a program and its child processes. Blocking and non-blocking, `select`, `WSAPoll`, `WSAEventSelect`/`WSAEnumNetworkEvents` with kernel events, `WSAAsyncSelect` window messages, socket options and `WSAIoctl`. Wildcard (`INADDR_ANY`) binds share the loopback port space (see below). `WSARecvMsg`, `WSASendMsg` and `WSAPoll` are also reachable through `SIO_GET_EXTENSION_FUNCTION_POINTER` | Darwin sockets (`host_sockets.cpp`). TCP and UDP over IPv4 and IPv6, everything in the private column, plus overlapped `WSASend`/`WSARecv`, IOCP and completion modes, APCs, `AcceptEx`, `ConnectEx`, `DisconnectEx`, `GetAcceptExSockaddrs`, `WSARecvMsg`, `WSASendMsg` and `WSAPoll` through `SIO_GET_EXTENSION_FUNCTION_POINTER`. `errno` values map to WSA errors |
 | Names (`resolver.cpp`) | Numeric hosts, `localhost` and the guest host name `TRANSMUTE`. Anything else returns `WSAHOST_NOT_FOUND` | The macOS resolver. `getaddrinfo`/`GetAddrInfoW`, `getnameinfo`, `gethost*`, `getserv*`, `getproto*` and `inet_*` results live in guest heap memory |
 | IP Helper (`interfaces.cpp`) | One loopback interface, 127.0.0.1/8, LUID `0x18000000000000`, index 1 | `getifaddrs` interfaces with MACs, MTUs and counters. Gateways come from the PF_ROUTE default routes and DNS servers from `/etc/resolv.conf`. `GetBestRoute2` asks the host stack which source address a UDP socket would use |
-| WinINet and WinHTTP (`http_client.cpp`) | Requests fail with `ERROR_INTERNET_NAME_NOT_RESOLVED` (12007), or `ERROR_INTERNET_CANNOT_CONNECT` (12029) for loopback hosts | Synchronous HTTP/1.1 with redirects, chunked bodies, uploads, header queries and timeouts. HTTPS uses Network.framework, and `SecTrust` checks the server against the macOS trust store. Certificate errors map to `ERROR_INTERNET_INVALID_CA`/`SEC_CERT_*` or `ERROR_WINHTTP_SECURE_FAILURE`, and security flags relax them. `WinHttpSetStatusCallback` reports the steps in the calling thread; a TLS connection reports only name resolution and failures. Asynchronous sessions are refused (`WinHttpOpen` fails with 50) |
+| WinINet and WinHTTP (`http_client.cpp`) | Requests reach servers that listen inside the guest. Others fail with `ERROR_INTERNET_NAME_NOT_RESOLVED` (12007), or `ERROR_INTERNET_CANNOT_CONNECT` (12029) for loopback hosts | Synchronous and asynchronous HTTP/1.1 with redirects, chunked bodies, uploads, header queries and timeouts. HTTPS uses Network.framework, and `SecTrust` checks the server against the macOS trust store. Certificate errors map to `ERROR_INTERNET_INVALID_CA`/`SEC_CERT_*` or `ERROR_WINHTTP_SECURE_FAILURE`, and security flags relax them. Status callbacks report the steps, in the calling thread or, for an asynchronous session, in a worker; a TLS connection reports only name resolution and failures |
 
 crypt32 system stores (`ROOT`, `CA`, `MY`, …) open empty (`cert_store.cpp`). Python therefore starts, but OpenSSL programs that load Windows roots cannot verify servers. `SSL_CERT_FILE` with a PEM bundle is the workaround.
 
@@ -314,10 +314,10 @@ Servers bind 127.0.0.1 or ::1 only. Run these tests outside any sandbox that blo
 
 Gaps:
 
-- Private sockets have no overlapped I/O or IOCP. libuv (node) and other completion-based runtimes need host mode. Blocking Winsock calls are not alertable: a queued APC does not run while `accept` or `recv` waits (Wine's `ws2_32:sock` times out in `test_accept` for this reason).
+- Private sockets have no overlapped I/O or IOCP. libuv (node) and other completion-based runtimes need host mode. Blocking Winsock calls run queued APCs while they wait.
 - No AFD (`\Device\Afd` `IOCTL_AFD_POLL`), which tokio/mio uses. uv also stops earlier: its interpreter query fails with "Access denied".
 - No `WSADuplicateSocket`, raw sockets, multicast group options, `IP_PKTINFO` control data, or the `Notify*Change` callbacks.
-- WinINet/WinHTTP: no asynchronous sessions, proxies, authentication schemes, cookies, cache or FTP.
+- WinINet/WinHTTP: no proxies, authentication other than Basic, cache, WebSockets or FTP. Cookies last as long as the process.
 - No Schannel (TLS through SSPI) or Kerberos; secur32 offers Negotiate and NTLM only (see below). crypt32 has no trusted roots and does not fetch AIA issuers or revocation data.
 
 ## Reproducible checkpoints
@@ -843,10 +843,8 @@ Not done:
 Found in other areas:
 
 - **Double Commander** sometimes ends with 217 on a loaded machine: a null read in its own code while it shuts down, after a close that arrives as soon as its window is shown. It happened in 4 of 28 runs here and in 1 of 28 on `d915e088`, which has none of this work. Alone it passed 6 of 6.
-- **CopyQ** sometimes starts with every child process (`copyq: onItemsLoaded()` and the like) ending with 1, and then does not answer its clients. That happened in 1 of 30 runs here and in 1 of 30 on `d915e088`, side by side on a loaded machine. The null read in the log is its SnoreToast helper, which starts only to report those failures.
+- **CopyQ** sometimes started with every child process ending with 1. A pipe server that was just starting could be taken for one that had ended; fixed on `feat/core-gaps`, 80 of 80 runs pass.
 - **OpenTTD with OpenGL** (`-v win32-opengl`) ends with a message box: `wglMakeCurrent` fails with error 8 on its probe window, whose client area is empty, so it never finds `wglCreateContextAttribsARB`. The corpus case `openttd-gl` used to pass `win32:opengl`, which selects the GDI driver, so it had never tested OpenGL.
-- **OpenTTD's console** (any `-d` option) stops at `SetConsoleScreenBufferSize`.
-- **Flameshot** stops at shell32 ordinal 6.
 
 ## Win32 GUI threads (`feat/gui-threads`)
 
@@ -1468,7 +1466,7 @@ The programs and the script live in the ignored `artifacts/win64/blender-full/` 
 - `crt_apps.cpp`, `crt_complex.cpp`, `platform_apps.cpp` and `dbghelp.cpp` hold the CRT, `<complex.h>`, kernel and DbgHelp names that Blender, its Python and its USD libraries import.
 - A standard handle redirected to a regular file answers the file services (`GetFileInformationByHandle`, `SetFilePointer` and so on), which Python requires at start.
 - Both processor-information calls describe virtual caches with 64-byte lines.
-- Not bound yet: `VirtualAlloc2` and `MapViewOfFile3` (Blender reports `BLI_mmap: Could not load necessary functions`), `capCreateCaptureWindowA`, `OleCreatePropertyFrame`, `VariantToString`.
+- Not bound yet: `capCreateCaptureWindowA`, `OleCreatePropertyFrame`, `VariantToString`.
 
 ### Vulkan application profiles
 
@@ -1506,6 +1504,91 @@ Every service call used to compare its name with some forty tables, and one mute
 | `PeekMessageW` (routes only) | 2,284 | 873 |
 
 Blender from process start to its first screenshot, shader cache cleared, three alternating pairs: 248, 278, 236 s before and 53, 50, 57 s after. Fallback was zero with the new runner. What remains is mostly translated code and translation.
+
+## Kernel, CRT, security and network services (`feat/core-gaps`)
+
+This work went through Wine's units of the lower libraries and through the programs of `apps.py`, and added what stopped them. This section explains the parts that later work has to know.
+
+### Where services live
+
+Most new services are entries of `CoreOps` tables (`service_table.hpp`): a library, a name and a handler `Va(*)(Context&)`.
+
+- `kernel32.dll` in a table also covers kernelbase and the API sets, `Nt*` also `Zw*`, and `crt` covers ucrtbase, msvcrt and msvcr120.
+- A name has one owner. The runtime refuses to start when two tables hold the same name.
+- A new file needs its table in `service_table.hpp`, in `find()` of `service_table.cpp` and in `cmake/TransmuteDarwinWin64.cmake`.
+- **A handler that calls guest code in a loop must look at `x.t.exited`** after each `CoreOps::invoke` or `callback`, or a thread that ends inside the callback never leaves the loop.
+- `with_state<State>(x,"key",fn)` holds state per process. `CoreOps::invoke` calls another service by name.
+
+| Files (`src/win64/runtime`) | Contents |
+|---|---|
+| `kernel_apps`, `kernel_extra`, `base_apps`, `library_apps`, `memory_apps`, `resource_update` | kernel32: heaps and movable blocks, `UpdateResource`, INI files, views and placeholders, libraries as data files |
+| `nt_files`, `nt_registry`, `mailslots`, `child_control` | ntdll files and registry, mailslots, contexts of children |
+| `security`, `security_apps`, `advapi_apps`, `compat` | access control, trustees, LSA, credentials, event log, ETW, service control |
+| `crt_multibyte`, `crt_services`, `crt_time`, `format`, `scan_input.inc` | the CRT's code pages, processes and pipes, dates, `printf` and `scanf` |
+| `cng`, `capi`, `crypt_text`, `cert_keys`, `cert_store` | bcrypt, CryptoAPI and crypt32 over `host/darwin/crypto`, `number` and `key_pairs` |
+| `locale`, `locales`, `collation`, `user_formats`, `time_zone` | languages, sort order, the user's formats, time zones |
+| `http_client`, `http_apps`, `loopback`, `urls` | WinINet and WinHTTP |
+| `ole_objects`, `ole_pictures`, `ole_monikers`, `ole_apps`, `com_bind`, `media_timers` | OLE objects, pictures and fonts, monikers and the running object table, winmm timers |
+| `shlwapi_text`, `survey_apps`, `icon_files` | shlwapi, single names found by the survey, icons in files |
+
+### Rules by area
+
+- **Images at a fixed base.** Only `IMAGE_FILE_RELOCS_STRIPPED` forbids moving an image. An image that has no relocation directory but lacks the flag simply has nothing to fix, and moves (ICU's data library in CopyQ).
+- **Loader lock.** `PEB.LoaderLock` points to a critical section whose owner is the thread that runs an entry point or a TLS callback. Crashpad reads it.
+- **Named pipes between processes.** `PipeDirectory` gives each serving process a socket `pipe-PROCESS-RANDOM` in the prefix. The name appears only once the socket listens. Others delete it only when that process has ended.
+- **Waits.** `SleepEx`, the wait functions, completion ports, pipes and blocking Winsock calls all run queued APCs. Closing or `CancelSynchronousIo` ends a blocked pipe call.
+- **Locks.** A slim lock has no owner: any thread may release it. Its word holds 1 while it is owned and 16*n+1 for n readers, and the program may write it. An ending thread abandons every mutex it owns, also one whose handles are closed but which another thread waits for. The two low bits of a handle are ignored. Pseudo handles work in the single waits only.
+- **Children.** A child that was created suspended has a channel through which `GetThreadContext` and `SetThreadContext` reach its first thread. It receives the whole `STARTUPINFO` except `lpReserved2`. Of the handles only the standard streams are inherited.
+- **Memory.** `VirtualAlloc2`, `MapViewOfFile3` and `UnmapViewOfFile2` split, replace and coalesce placeholders. `HeapLock` keeps other threads out but does not wait for a heap call that is already running.
+- **x87.** The control word starts at `0x27f` (53 bits), as on Windows x64.
+- **Paths.** `..` above the root stays at the root. Byte locks reach 2^64-1.
+- **Registry.** The file format is TRG5. 32-bit views, volatile keys, rename, copy and notification exist. `Wow6432Node\Classes` is an alias. Symbolic links and `HKEY_PERFORMANCE_DATA` do not exist.
+- **Streams.** `_setmode(_O_U16TEXT)`, `_O_U8TEXT` and `ccs=` work (`Streams::unicode_mode`).
+- **Time zones.** The guest uses the Mac's zone. `--time-zone NAME` or `TRANSMUTE_TIME_ZONE` takes an IANA or a Windows name; CTest sets UTC. `scripts/win64/generate-time-zones.py` writes the table from public CLDR and IANA data.
+- **Locales.** `locales` knows the identifiers of MS-LCID. Formats and names come from the host's CLDR data. `collation::compare` and the sort keys use the host's ICU with tailoring for Windows' order: use it for sorted lists too. NTDLL's `toupper` leaves lone high bytes alone, because the ANSI code page is UTF-8.
+- **Messages.** `messages.inc` holds texts of our own for system errors. Do not copy Microsoft's.
+- **Crypto.** Session keys from a Diffie-Hellman agreement use a rule of our own. Key wrap blobs, TLS key derivation through CryptoAPI, CMS signing and PFX import are missing. ncrypt can be built on `key_pairs`.
+- **HTTP.** With `--network private` the clients reach servers that listen inside the guest (`Loopback::dial`) and nothing else. Cookies live as long as the process. Basic authentication works; Digest, NTLM, HTTP caches, proxies and WebSockets do not.
+
+### Debugging
+
+- `--trace-children` traces the whole process tree. `--process-id N` fixes the first process id.
+- `apps.py` has `FIRST_RUN_EVENTS` for windows that appear only in a new prefix, and `CLIENTS` for programs that serve other instances of themselves.
+
+### Results
+
+Wine units of the 27 libraries this work touched, 203 units, against the baseline above (`winetest.py -j 2`, 90 s each). The baseline file is not regenerated here:
+
+| State | Before | After |
+|---|---:|---:|
+| clean | 30 | 45 |
+| failed checks only | 52 | 66 |
+| stopped at a missing service | 58 | 28 |
+| crashed | 41 | 46 |
+| skipped | 18 | 10 |
+| timed out | 4 | 8 |
+
+- **Clean now:** `advapi32:crypt`, `lsa`; `bcrypt`, `dssenh`, `rsaenh`; `crypt32:base64`; `kernel32:comm`, `drive`, `format_msg`; `msvcrt:time`; `ucrtbase:thread`; `ole32:hglobalstream`; `shlwapi:istream`, `string`, `thread`; `wininet:ftp`; `winmm:timer`. In the baseline eight of them stopped at a missing service or were skipped, three crashed, the others failed checks.
+- **Run to the end now:** `advapi32:eventlog`; `crypt32:cert`; `kernel32:locale`, `process`, `profile`, `resource`, `sync`; `msvcrt:dir`, `misc`, `printf`; `ntdll:path`, `sync`; `oleaut32:olefont`, `olepicture`, `vartest`; `shlwapi:url`; `ucrtbase:file`, `string`; `userenv`; `wininet:url`.
+- **More crashes and time-outs** come from units that used to stop, or to be skipped, before their first check. `ntdll:pipe` and `ntdll:reg` counted as clean or crashed with no check at all; `ntdll:pipe`, `kernel32:console`, `kernel32:virtual`, `msvcrt:file` and `winhttp:notification` now run until they wait for something that is missing. `kernel32:heap` needs 48 s alone and exceeds the limit on a busy machine.
+- `kernel32:sync` runs some 400,000 checks, a number that varies, and fails 2,097. 2,000 of the failures come from one loop that suspends a running child process, which `SuspendThread` cannot do. 29 more come from object names made of `__FILE__`, which clang writes with backslashes for a Windows target. Windows refuses such names with `ERROR_PATH_NOT_FOUND` too. Building the tests with `-fno-file-reproducible` should avoid that; it is not tried.
+
+All programs of `apps.py` that are on this machine end with code 0, in a new prefix. Three did not start before:
+
+| Program | Before | Now |
+|---|---|---|
+| qView | stopped at `_Aligned_get_default_resource` | opens its window with an image, 1.0 s |
+| Flameshot | stopped at `_Aligned_get_default_resource` | opens its configuration window, 1.7 s |
+| CopyQ | "fixed PE base collision for icuuc.dll" | server and clients exchange clipboard items, 2.8 s; 80 of 80 repeats |
+| Audacity | ended with 3 | opens its project window, 9.0 s |
+
+### Left to do
+
+- **Inheritance of handles other than standard streams**, and events, mutexes, jobs and sections shared by name between processes. Audacity's Crashpad handler ends with an error because of this, without harm to Audacity.
+- `CreateRemoteThread` into a child, nested jobs, hard links, `SEC_IMAGE` sections of files.
+- INF parsing in setupapi (102 names), most of rpcrt4 (150 names), msi, propsys, performance counters.
+- The `WinHttp.WinHttpRequest` COM class.
+- ntdll: `NtCreateMailslotFile`, directory change notification, debug objects, atom tables, timer queues.
 
 ## Current blockers and next steps
 

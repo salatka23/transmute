@@ -207,7 +207,8 @@ Va path_api(std::string_view op,Call& c,Files& files) {
     const bool match_ex=op=="PathMatchSpecEx", url=op=="PathCreateFromUrl";
     auto fail=[&](unsigned error) -> Va {
         if (match_ex || url) return error==998 ? bad_pointer : 0x80070000u|error;
-        c.error(error);
+        // A bad argument or a long result leaves the last error alone.
+        if ((error!=87 && error!=206) || op=="PathCanonicalize") c.error(error);
         return op=="PathGetDriveNumber" ? 0xffffffffu : 0;
     };
     auto input=[&](Va address,std::size_t limit=max_path) -> String {

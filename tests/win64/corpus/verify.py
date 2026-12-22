@@ -1,21 +1,30 @@
-"""Run an FX corpus PE in both native Darwin engines against its checked-in answers."""
+"""Run an FX corpus PE in both native Darwin engines against its checked-in answers.
+
+--installed runs a copy inside the prefix, for programs that start themselves.
+"""
 
 from difflib import unified_diff
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
-runner, fixture, expected, scratch = map(Path, sys.argv[1:])
+installed = "--installed" in sys.argv
+runner, fixture, expected, scratch = map(Path, (a for a in sys.argv[1:] if a != "--installed"))
 case = expected.stem
 answer = expected.read_text()
 for mode in ("interp", "jit"):
     with tempfile.TemporaryDirectory(dir=scratch) as root:
+        program = fixture
+        if installed:
+            program = Path(root) / fixture.name
+            shutil.copyfile(fixture, program)
         start = time.perf_counter()
         run = subprocess.run([runner, "--engine", mode, "--stats", "--prefix", root,
-                              "--limit", "500000000", fixture],
+                              "--limit", "500000000", program],
                              capture_output=True, timeout=180)
         ms = 1000 * (time.perf_counter() - start)
         output = run.stdout.decode().replace("\r\n", "\n")

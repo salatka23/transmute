@@ -42,6 +42,12 @@ class Call {
 
 public:
     Memory& memory;
+    // The caller imports this service from msvcrt.dll or msvcr120.dll, whose
+    // number formats and error rules predate the Universal C Runtime.
+    bool legacy_crt{};
+    // Only msvcrt.dll also keeps the loose format grammar of the 1990s: no hh
+    // size, %n enabled, and unknown conversions that print themselves.
+    bool msvcrt{};
     explicit Call(GuestThread& thread) : thread_(&thread), memory(thread.memory) {}
     Call(Memory& m, std::span<const Va> args) : arguments_(args), memory(m) {}
     // Another service on behalf of the same guest thread, with its own

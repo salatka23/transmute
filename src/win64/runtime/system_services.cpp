@@ -11,7 +11,6 @@
 #include "win64/runtime/sspi.hpp"
 #include "win64/host/darwin/metrics.hpp"
 #include "win64/runtime/message.hpp"
-#include "win64/runtime/random.hpp"
 #include "win64/runtime/vm.hpp"
 
 #include <algorithm>
@@ -537,7 +536,6 @@ struct SystemServices::Impl {
     VirtualMemory& vm;
     Winsock winsock;
     DesktopServices desktop;
-    RandomProviders random;
     EventProviders events;
     CertStores certificates;
     SecurityPackages security;
@@ -546,7 +544,9 @@ struct SystemServices::Impl {
 
     Impl(Files& files, VirtualMemory& vm, Memory& memory, Network network)
         : files(files), vm(vm), winsock(memory,vm,network), certificates(vm,files), security(vm), interfaces(vm,network),
-          http(network) {}
+          http(network) {
+        http.bind_loopback([this](std::uint16_t port) { return winsock.loopback.dial(port); });
+    }
 };
 
 SystemServices::SystemServices(Files& files, VirtualMemory& vm, Memory& memory, Network network)
@@ -555,12 +555,14 @@ SystemServices::~SystemServices() = default;
 void SystemServices::request_stop() {
     impl_->winsock.loopback.request_stop();
     if (impl_->winsock.host) impl_->winsock.host->request_stop();
+    impl_->http.request_stop();
 }
+HttpSessions& SystemServices::http() { return impl_->http; }
 void SystemServices::join_network(const std::string& group) { impl_->winsock.loopback.join(group); }
 std::string SystemServices::share_network() { return impl_->winsock.loopback.share(); }
 Network SystemServices::network() const { return impl_->winsock.network; }
 void SystemServices::bind_network(HostSockets::Hooks hooks) {
-    impl_->winsock.loopback.bind_events(hooks.event,hooks.reset_event,hooks.post,hooks.service);
+    impl_->winsock.loopback.bind_events(hooks.event,hooks.reset_event,hooks.post,hooks.service,hooks.alerts);
     if (impl_->winsock.host) impl_->winsock.host->bind(std::move(hooks));
 }
 bool SystemServices::owns_socket(Va handle) {
@@ -630,21 +632,18 @@ std::string_view SystemServices::ordinal(Name library, unsigned ordinal) {
 bool SystemServices::supports(Name name) {
     return !DesktopServices::owner(name).empty() || name == "GetLogicalProcessorInformation" ||
            name == "VerSetConditionMask" || name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA" ||
-           name == "FormatMessageA" || name == "FormatMessageW" || name == "RtlNtStatusToDosError" ||
+           name == "RtlNtStatusToDosError" ||
            name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation" ||
-           RandomProviders::supports(name) || EventProviders::supports(name) || Winsock::supports(name) ||
+           EventProviders::supports(name) || Winsock::supports(name) ||
            CertStores::supports(name) || SecurityPackages::supports(name) || Interfaces::supports(name) || HttpSessions::supports(name);
 }
 
 std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va teb) {
     if (auto value=impl_->desktop.dispatch(name,c)) return value;
     if (EventProviders::supports(name)) return impl_->events.dispatch(name, c, teb);
-    if (RandomProviders::supports(name)) return impl_->random.dispatch(name, c);
     if (name == "GetLogicalProcessorInformation") return processor_topology(c);
     if (name == "VerSetConditionMask") return set_version_mask(c);
     if (name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA") return verify_version(c, name.ends_with('W'));
-    if (name == "FormatMessageA" || name == "FormatMessageW")
-        return format_message(c, impl_->vm, name.ends_with('W'));
     if (name == "RtlNtStatusToDosError") return dos_error(static_cast<Dword>(c.arg(0)));
     if (name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation") {
         try { return query_information(c, teb, name == "NtQueryInformationProcess"); }

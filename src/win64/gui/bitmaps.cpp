@@ -481,7 +481,8 @@ struct Bitmaps::Impl {
     // The map and all HIMAGELIST mutations are serialized independently
     // of guest memory. No guest callback runs with this lock held.
     std::mutex image_mutex;
-    Va system_small{},system_large{};
+    std::map<int, Va> system_lists; // by icon size
+    std::function<Va(int)> allocate_list;
     handles::Map<ImageList> lists{table};
     handles::Map<Image> icons{table};
     std::map<std::tuple<Va, Va, int, int, bool>, Va> shared;
@@ -2247,18 +2248,37 @@ Bitmaps::Bitmaps(ResourceApi* api, handles::Table& handles, Selected selected)
     : impl_(std::make_unique<Impl>(api, handles, std::move(selected))) {}
 Bitmaps::~Bitmaps() = default;
 
-shell_images::Handles Bitmaps::shell_icon(shell_images::Glyph glyph, unsigned flags) {
-    std::lock_guard lock(impl_->image_mutex);
-    const int side=(flags&1) ? 16 : 32;
-    auto& id=side==16 ? impl_->system_small : impl_->system_large;
-    if (!id) {
-        ImageList list{side,side,0x21,{},{},true};
-        for (unsigned i=0;i<shell_images::count;++i)
-            list.images.push_back(glyph_image(shell_images::Glyph(i),side));
-        auto value=impl_->list_handle();
-        impl_->lists.emplace(value,std::move(list));
-        id=value;
+Va Bitmaps::shell_list(int side) {
+    {
+        std::lock_guard lock(impl_->image_mutex);
+        if (const auto it=impl_->system_lists.find(side); it!=impl_->system_lists.end()) return it->second;
     }
+    ImageList list{side,side,0x21,{},{},true};
+    for (unsigned i=0;i<shell_images::count;++i)
+        list.images.push_back(glyph_image(shell_images::Glyph(i),side));
+    // The object lives in guest memory, so create it outside the lock.
+    const auto value=impl_->allocate_list ? impl_->allocate_list(side) : impl_->list_handle();
+    if (!value) return 0;
+    std::lock_guard lock(impl_->image_mutex);
+    const auto [it,added]=impl_->system_lists.emplace(side,value);
+    if (added) impl_->lists.emplace(value,std::move(list));
+    return it->second;
+}
+
+void Bitmaps::bind_shell_lists(std::function<Va(int)> allocate) { impl_->allocate_list=std::move(allocate); }
+
+Va Bitmaps::shell_glyph(shell_images::Glyph glyph, int width, int height) {
+    auto image=glyph_image(glyph,std::max(width,height));
+    if (width!=height) image=scale(image,width,height);
+    std::lock_guard lock(impl_->image_mutex);
+    const auto id=impl_->icon_handle();
+    impl_->icons.emplace(id,std::move(image));
+    return id;
+}
+
+shell_images::Handles Bitmaps::shell_icon(shell_images::Glyph glyph, unsigned flags) {
+    const auto id=shell_list((flags&1) ? 16 : 32);
+    std::lock_guard lock(impl_->image_mutex);
     shell_images::Handles result{id,0};
     if (flags&0x100) {
         auto image=impl_->lists.at(id).images.at(glyph);

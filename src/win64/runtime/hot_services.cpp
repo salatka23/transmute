@@ -108,6 +108,7 @@ template<Op O, bool Zero> bool HotServices::synchronize(Runtime& r, GuestThread&
 }
 
 template<Quick Q> bool HotServices::heap(Runtime& r, GuestThread& t) {
+    if (r.heap_locks_.load(std::memory_order_acquire)) return false;
     Call call(t);
     const auto result = r.vm_.quick(Q,call);
     if (result) t.complete(*result);
@@ -166,6 +167,7 @@ bool HotServices::error_cell(Runtime& r, GuestThread& t) {
 bool HotServices::math(Runtime& r, GuestThread& t) {
     Call call(t);
     const auto* service = r.service_index_.find(t.cpu.rip);
+    call.msvcrt = call.legacy_crt = service->library == "msvcrt.dll";
     const auto result = crt::math(service->name,call,t,r.streams_);
     if (result) t.complete(*result);
     return result.has_value();

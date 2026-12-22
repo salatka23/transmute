@@ -10226,6 +10226,16 @@ shell_images::Handles Gui::shell_icon(shell_images::Glyph glyph,unsigned flags) 
     return impl_->bitmaps.shell_icon(glyph,flags);
 }
 
+Va Gui::shell_list(int side) {
+    Impl::Guard guard(impl_->user);
+    return impl_->bitmaps.shell_list(side);
+}
+void Gui::bind_shell_lists(std::function<Va(int side)> allocate) { impl_->bitmaps.bind_shell_lists(std::move(allocate)); }
+Va Gui::shell_glyph(shell_images::Glyph glyph,int width,int height) {
+    Impl::Guard guard(impl_->user);
+    return impl_->bitmaps.shell_glyph(glyph,width,height);
+}
+
 bool Gui::supports(std::string_view name) {
     if (user_services::supports(name)) return true;
     if (name.find(window_classes::Procedures::suffix) != name.npos) return true;

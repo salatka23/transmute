@@ -173,7 +173,7 @@ static int invalid(void) {
         SHGetFileInfoW(SAMPLE,0,&w,sizeof(w),executable|display) ||
         SHGetFileInfoW(SAMPLE,0,&w,sizeof(w),icon|attrs|mask)) return 25;
     if (SHGetFileInfoW(W("escape"),0,&w,sizeof(w),list) || GetLastError()!=5 ||
-        SHGetFileInfoW(W("..\\outside"),0,&w,sizeof(w),display) || GetLastError()!=5) return 26;
+        SHGetFileInfoW(W("..\\outside"),0,&w,sizeof(w),display) || GetLastError()!=2) return 26;
     st.size=sizeof(st)-1;
     if (SHGetStockIconInfo(3,icon,&st)!=0x80070057u) return 27;
     st.size=sizeof(st);

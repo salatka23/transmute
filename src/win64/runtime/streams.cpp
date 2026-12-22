@@ -15,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -280,6 +281,11 @@ struct Stream {
     enum Activity { Idle, Reading, Writing } active{Idle};
     bool text{}, eof{}, failure{}, no_inherit{}, append{}, can_push{};
     bool readable{}, writable{};
+    // _O_WTEXT, _O_U16TEXT or _O_U8TEXT when the stream carries Unicode text.
+    // UTF-16 files are binary at the byte level, and the wide functions
+    // translate their line ends. Consoles and UTF-8 files take UTF-8 text.
+    unsigned unicode{};
+    char16_t low_half{};
     int pushed{-1};
     // Keep an unmatched character in the FILE, even on a pipe. Four raw
     // bytes suffice for a UTF-8 scalar, a UTF-16 word or a translated CRLF.
@@ -295,7 +301,70 @@ struct Stream {
     void reset() {
         eof = can_push = false;
         pushed = -1;
-        queued = wide_tail = 0;
+        queued = wide_tail = low_half = 0;
+    }
+
+    // One UTF-16 unit of Unicode text, or -1 at the end.
+    int get_unit(bool raw) {
+        if (low_half) return std::exchange(low_half,0);
+        if (!text) {
+            const int low = peek_byte(0,raw), high = low < 0 ? -1 : peek_byte(1,raw);
+            if (high < 0 || (low == 0x1a && !high)) { eof = true; return -1; }
+            if (low == '\r' && !high && peek_byte(2,raw) == '\n' && peek_byte(3,raw) == 0) {
+                consume_bytes(4);
+                return '\n';
+            }
+            consume_bytes(2);
+            if (raw && queued && file) { file->seek(-static_cast<std::int64_t>(queued),1); queued = 0; }
+            return low | high << 8;
+        }
+        const int first = get(raw);
+        if (first < 0x80) return first;
+        const unsigned size = first >= 0xf0 && first < 0xf5 ? 4 : first >= 0xe0 && first < 0xf0 ? 3 : first >= 0xc2 && first < 0xe0 ? 2 : 0;
+        if (!size) return 0xfffd;
+        char32_t scalar = first & (0x7f >> size);
+        for (unsigned i = 1; i < size; ++i) {
+            const int next = peek_byte(0,raw);
+            if (next < 0 || (next & 0xc0) != 0x80) return 0xfffd;
+            consume_bytes(1);
+            scalar = scalar << 6 | (next & 0x3f);
+        }
+        if (scalar < 0x10000) return static_cast<int>(scalar);
+        low_half = static_cast<char16_t>(0xdc00 | ((scalar-0x10000) & 0x3ff));
+        return static_cast<int>(0xd800 | ((scalar-0x10000) >> 10));
+    }
+
+    // Unicode text as the bytes that write() takes for this stream.
+    std::string encode(std::u16string_view units) const {
+        if (text) return utf8(units);
+        std::string bytes;
+        for (const auto unit : units) {
+            if (unit == u'\n') bytes.append("\r\0",2);
+            bytes += static_cast<char>(unit);
+            bytes += static_cast<char>(unit >> 8);
+        }
+        return bytes;
+    }
+
+    // _read and _write move UTF-16 text whatever the file's encoding is.
+    Va transfer_units(Memory& memory, Va address, unsigned count, bool writing) {
+        if (count & 1) throw FileError(87,"odd Unicode transfer");
+        std::u16string units;
+        if (writing) {
+            units.resize(count/2);
+            if (count) memory.read(address,units.data(),count);
+            write(encode(units),true);
+            return count;
+        }
+        while (units.size() < count/2) {
+            const int unit = get_unit(true);
+            if (unit < 0) break;
+            units += static_cast<char16_t>(unit);
+            if (!file && unit == '\n') break;
+        }
+        if (!units.empty()) memory.write(address,units.data(),units.size()*2);
+        eof = eof && units.empty();
+        return units.size()*2;
     }
 
     // FILE positions count physical bytes, including text-mode CRLFs. A
@@ -507,6 +576,7 @@ struct Streams::Impl {
     Va error_list{};
     std::map<int, Stream> descriptors;
     std::map<Va, int> handles;
+    std::set<Va> temporary; // handles from tmpfile
     FileApi* file_api{};
     ProcessIO bridge{vm};
     std::function<Va()> iob;
@@ -608,6 +678,18 @@ struct Streams::Impl {
         return secure ? 0 : dst;
     }
 
+    const Stream* find(Va file) const {
+        int fd;
+        if (const auto found = handles.find(file); found != handles.end()) fd = found->second;
+        else {
+            const auto offset = iob ? file-iob() : failed;
+            if (offset > 96 || offset%48) return nullptr;
+            fd = static_cast<int>(offset/48);
+        }
+        const auto entry = descriptors.find(fd);
+        return entry == descriptors.end() ? nullptr : &entry->second;
+    }
+
     int available() const {
         int fd = 3;
         while (descriptors.contains(fd)) ++fd;
@@ -615,9 +697,17 @@ struct Streams::Impl {
         return fd;
     }
 
-    static void file_mode(Stream& stream, std::string_view mode) {
+    // Returns whether the file disappears when it is closed.
+    static bool file_mode(Stream& stream, std::string_view mode) {
+        if (const auto comma = mode.find(','); comma != mode.npos) {
+            std::string encoding;
+            for (const char ch : mode.substr(comma+1)) if (ch != ' ') encoding += static_cast<char>(ch >= 'A' && ch <= 'Z' ? ch+32 : ch);
+            stream.unicode = encoding == "ccs=unicode" ? 0x10000 : encoding == "ccs=utf-16le" ? 0x20000 : encoding == "ccs=utf-8" ? 0x40000 : 0;
+            mode = mode.substr(0,comma);
+            if (!stream.unicode || mode.find('b') != mode.npos) throw FileError(87,"invalid CRT stream encoding");
+        }
         if (mode.empty() || (mode.front()!='r' && mode.front()!='w' && mode.front()!='a') ||
-            mode.find_first_not_of("btx+NSR",1) != mode.npos ||
+            mode.find_first_not_of("btx+NSRTDcn ",1) != mode.npos ||
             (mode.find('b') != mode.npos && mode.find('t') != mode.npos) ||
             (mode.front() != 'w' && mode.find('x') != mode.npos))
             throw FileError(87,"invalid CRT open mode");
@@ -627,6 +717,7 @@ struct Streams::Impl {
         stream.readable = mode.front() == 'r' || update;
         stream.writable = mode.front() != 'r' || update;
         stream.append = mode.front() == 'a';
+        return mode.find('D') != mode.npos;
     }
 
     Va attach(Memory& memory, Stream& stream, int fd) {
@@ -682,15 +773,15 @@ struct Streams::Impl {
         bool temporary = false;
         if (high_level) {
             const auto mode = utf8(file_argument(c,first+1,wide,true));
-            file_mode(result,mode);
-            if (mode.find_first_of("bt") == mode.npos && binary_default(c.memory)) result.text = false;
+            temporary = file_mode(result,mode);
+            if (!result.unicode && mode.substr(0,mode.find(',')).find_first_of("bt") == mode.npos && binary_default(c.memory)) result.text = false;
             if (result.append) disposition = 4;
             if (mode.front() == 'w') disposition = mode.find('x') == mode.npos ? 2 : 1;
         } else {
             const auto flags = static_cast<unsigned>(c.arg(first+1));
             const bool create = flags & 0x100, truncate = flags & 0x200;
             if ((flags & 3) == 3 || (flags & 0xc000) == 0xc000 || ((flags & 3) == 0 && truncate) ||
-                (flags & ~(0x8000u|0x4000u|0x1000u|0x700u|0x80u|0x40u|0x30u|0x08u|3u)))
+                (flags & ~(0x70000u|0x8000u|0x4000u|0x1000u|0x700u|0x80u|0x40u|0x30u|0x08u|3u)))
                 throw FileError(87,"invalid CRT open flags");
             if (create || secure) {
                 const auto permissions = static_cast<unsigned>(c.arg(first+2+shared));
@@ -704,6 +795,7 @@ struct Streams::Impl {
             result.append = flags & 8;
             temporary = flags & 0x40; // _O_TEMPORARY: delete when the last descriptor closes
             result.text = flags & 0x4000 || (!(flags & 0x8000) && !binary_default(c.memory));
+            result.unicode = flags & 0x40000 ? 0x40000 : flags & 0x30000;
             disposition = create ? flags & 0x400 ? 1 : truncate ? 2 : 4 : truncate ? 5 : 3;
         }
         const auto sharing = shared ? static_cast<unsigned>(c.arg(first+2)) : secure ? 0x80u : 0x40u;
@@ -714,7 +806,23 @@ struct Streams::Impl {
         if (result.writable)
             access |= result.append && disposition != 2 && disposition != 5 ? append_access : write_access;
         if (temporary) access |= 0x10000;
+        // A byte order mark in the file overrides the requested encoding.
+        // Without one, _O_WTEXT means the ANSI text of an existing file.
+        std::array<unsigned char,3> mark{};
+        std::size_t marked = 0;
+        if (result.unicode && disposition != 1 && disposition != 2 && disposition != 5) {
+            try { marked = files.open(path,read_access,7,3,0)->read(mark.data(),mark.size()); }
+            catch (const FileError&) {}
+        }
+        const bool utf16_mark = marked >= 2 && mark[0] == 0xff && mark[1] == 0xfe;
+        const bool utf8_mark = marked == 3 && mark[0] == 0xef && mark[1] == 0xbb && mark[2] == 0xbf;
+        if (utf16_mark || utf8_mark) result.unicode = utf8_mark ? 0x40000 : 0x20000;
+        else if (marked && result.unicode == 0x10000) result.unicode = 0;
+        if (result.unicode) result.text = result.unicode == 0x40000;
         result.file = files.open(path,access,share,disposition,attributes);
+        if (utf16_mark || utf8_mark) { if (!result.append) result.file->seek(utf8_mark ? 3 : 2,0); }
+        else if (result.unicode && !marked && result.writable)
+            result.file->write(result.text ? "\xef\xbb\xbf" : "\xff\xfe",result.text ? 3 : 2);
         if (temporary) files.set_disposition(*result.file,9);
         auto& stream = descriptors.emplace(fd,std::move(result)).first->second;
         try {
@@ -866,7 +974,7 @@ struct Streams::Impl {
             if ((mode.readable && !stream.readable) || (mode.writable && !stream.writable))
                 throw FileError(87,"inconsistent stream and descriptor access");
             auto ptr = attach(c.memory,stream,fd);
-            stream.text = mode.text;
+            if (!stream.unicode) stream.text = mode.text;
             stream.stream_read = mode.readable;
             stream.stream_write = mode.writable;
             stream.append |= mode.append;
@@ -875,9 +983,12 @@ struct Streams::Impl {
         }
         if (name == "_setmode") {
             const auto mode = static_cast<unsigned>(c.arg(1));
-            if (mode != 0x4000 && mode != 0x8000) throw FileError(87,"unsupported descriptor mode");
-            const auto previous = stream.text ? 0x4000 : 0x8000;
-            stream.text = mode == 0x4000;
+            const bool unicode = mode == 0x10000 || mode == 0x20000 || mode == 0x40000;
+            if (mode != 0x4000 && mode != 0x8000 && !unicode) throw FileError(87,"unsupported descriptor mode");
+            const auto previous = stream.unicode ? stream.unicode : stream.text ? 0x4000u : 0x8000u;
+            stream.unicode = unicode ? mode : 0;
+            stream.text = mode == 0x4000 || mode == 0x40000 ||
+                          (unicode && !stream.file && bridge.call("GetFileType",{stream.token}) == 2);
             update_descriptor(c.memory,fd);
             return previous;
         }
@@ -885,7 +996,7 @@ struct Streams::Impl {
         if (name == "setvbuf") { stream.configure(c); return 0; }
         if (name == "fflush") { stream.flush(); return 0; }
         const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" ||
-                             name == "ungetc";
+                             name == "ungetc" || name == "transmute.fgetwc";
         const bool writing = name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" ||
                              name == "fputwc" || name == "fputws" || stream_print(name);
         if ((reading && !stream.stream_read) || (writing && !stream.stream_write))
@@ -896,6 +1007,8 @@ struct Streams::Impl {
         if (name == "_read" || name == "_write") {
             const auto count = static_cast<unsigned>(c.arg(2));
             if (count > INT32_MAX) throw FileError(87,"invalid descriptor transfer size");
+            if (name == "_read" ? !stream.readable : !stream.writable) throw FileError(6,"descriptor access");
+            if (stream.unicode) return stream.transfer_units(c.memory,c.arg(1),count,name == "_write");
             return stream.transfer(c.memory,c.arg(1),1,count,name == "_write",true);
         }
         if (name == "fseek" || name == "_fseeki64" || name == "_lseek" || name == "_lseeki64" ||
@@ -948,6 +1061,10 @@ struct Streams::Impl {
             stream.eof = false;
             return stream.pushed = static_cast<unsigned char>(c.arg(0));
         }
+        if (name == "transmute.fgetwc") {
+            const int unit = stream.get_unit(false);
+            return unit < 0 ? 0xffff : static_cast<Va>(unit);
+        }
         if (name == "fgetc" || name == "getc") return static_cast<Va>(stream.get());
         if (name == "fputc" || name == "putc") {
             const auto ch = static_cast<unsigned char>(c.arg(0));
@@ -955,16 +1072,6 @@ struct Streams::Impl {
             return ch;
         }
         if (name == "fputs") { stream.write(c.narrow(c.arg(0),1u<<24)); return 0; }
-        if (name == "fputwc" || name == "fputws") {
-            // Text streams receive UTF-8 and binary streams the UTF-16 code
-            // units, matching the wide printf family.
-            const bool single = name == "fputwc";
-            const auto units = single ? std::u16string(1,static_cast<char16_t>(c.arg(0)))
-                                      : c.wide(c.arg(0),1u<<24);
-            stream.write(stream.text ? utf8(units)
-                                     : std::string(reinterpret_cast<const char*>(units.data()),2*units.size()));
-            return single ? units[0] : 0;
-        }
         if (name == "fgets") {
             const auto cap = static_cast<int>(c.arg(1));
             if (cap <= 0) throw FileError(87,"invalid fgets count");
@@ -980,7 +1087,13 @@ struct Streams::Impl {
             return c.arg(0);
         }
         if (supports_common_stream_format(name)) {
-            const auto result = format_common_stream(c,name,stream.text);
+            if (stream.unicode && !name.starts_with("__stdio_common_vfw")) throw FileError(87,"narrow text on a Unicode stream");
+            auto result = format_common_stream(c,name,stream.text);
+            if (stream.unicode && !stream.text) {
+                std::u16string units(result.bytes.size()/2,u'\0');
+                std::memcpy(units.data(),result.bytes.data(),result.bytes.size());
+                result.bytes = stream.encode(units);
+            }
             stream.write(result.bytes);
             return result.count;
         }
@@ -1066,6 +1179,7 @@ struct Streams::Impl {
         if (name == "_errno") return error_cell(teb);
         if (name == "__doserrno") return error_cell(teb)+4;
         if (name == "_get_doserrno") {
+            if (!c.arg(0)) return 22;
             store_result(c.memory,c.arg(0),c.memory.read<unsigned>(error_cell(teb)+4));
             return 0;
         }
@@ -1142,7 +1256,7 @@ struct Streams::Impl {
             update_descriptor(c.memory,fd);
             return 0;
         }
-        const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" || scan;
+        const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" || name == "transmute.fgetwc" || scan;
         const bool writing = name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" ||
                              name == "fputwc" || name == "fputws" || name == "fflush" || stream_print(name);
         try {
@@ -1188,18 +1302,30 @@ void Streams::flush_all() {
     impl_->flush_all(lock);
 }
 
+std::vector<Va> Streams::open_files(bool temporary) {
+    std::lock_guard lock(impl_->mutex);
+    std::erase_if(impl_->temporary,[&](Va file) { return !impl_->handles.contains(file); });
+    std::vector<Va> files;
+    for (const auto& [file,fd] : impl_->handles)
+        if (!temporary || impl_->temporary.contains(file)) files.push_back(file);
+    return files;
+}
+
+void Streams::mark_temporary(Va file) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->temporary.insert(file);
+}
+
 std::optional<bool> Streams::text_mode(Va file) {
     std::lock_guard lock(impl_->mutex);
-    int fd;
-    if (const auto found = impl_->handles.find(file); found != impl_->handles.end()) fd = found->second;
-    else {
-        const auto offset = impl_->iob ? file-impl_->iob() : failed;
-        if (offset > 96 || offset%48) return std::nullopt;
-        fd = static_cast<int>(offset/48);
-    }
-    const auto entry = impl_->descriptors.find(fd);
-    if (entry == impl_->descriptors.end()) return std::nullopt;
-    return entry->second.text;
+    const auto* stream = impl_->find(file);
+    return stream ? std::optional(stream->text) : std::nullopt;
+}
+
+unsigned Streams::unicode_mode(Va file) {
+    std::lock_guard lock(impl_->mutex);
+    const auto* stream = impl_->find(file);
+    return !stream || !stream->unicode ? 0 : stream->text ? 2 : 1;
 }
 
 Va Streams::error_table(Memory& memory, bool count) {
@@ -1235,7 +1361,7 @@ bool Streams::supports(std::string_view name) {
         "_lseeki64", "_fseeki64", "_ftelli64", "_telli64", "_tell", "_filelengthi64", "_commit", "_chsize_s",
         "_get_osfhandle", "_open_osfhandle", "_setmode", "_isatty", "_dup", "_dup2", "_fdopen", "_wfdopen",
         "_getcwd", "_wgetcwd", "_wrename", "_wremove", "_unlink", "_wunlink",
-        "ferror", "clearerr", "getc", "putc", "ungetc", "setvbuf", "printf", "puts", "vprintf", "vfprintf",
+        "ferror", "clearerr", "transmute.fgetwc", "getc", "putc", "ungetc", "setvbuf", "printf", "puts", "vprintf", "vfprintf",
         "qsort_s", "bsearch", "bsearch_s", "wcsrchr", "_errno", "_stat64", "_open", "_close", "_read", "_write", "_lseek",
         "_fileno", "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fread",
         "fwrite", "fseek", "ftell", "feof", "rewind", "fprintf", "rename", "remove"};

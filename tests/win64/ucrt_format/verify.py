@@ -92,7 +92,8 @@ def reference():
                 buffer(label, cap, sample[:cap], 6 if cap >= 6 else -1, nul=cap > 6)
             else:
                 written = sample[:cap-1] if cap else None
-                buffer(label, cap, written, 6 if policy == "C99" or cap > 6 else -1)
+                # Without a policy flag a cut text returns -2, and no room at all -1.
+                buffer(label, cap, written, 6 if policy == "C99" or cap > 6 else -2 if cap else -1)
         buffer(f"{policy} query", 0, result=length(f"π:{1.25:<7.2f}:11"))
     buffer("null destination with capacity", 3, None, -1, EINVAL)
     buffer("secure fit", 4, "abc")
@@ -123,8 +124,10 @@ def reference():
     for label in ("disabled %n", "incomplete", "null format", "mixed positions", "omitted position"):
         buffer(label, 8, "", -1, EINVAL)
     buffer("position type conflict", 8, "", -1, EINVAL, wide=True)
-    for label in ("conflicting modes", "old MSVCRT", "unknown high bit", "unsupported locale"):
-        buffer(label, 8, None, -1, EINVAL)
+    buffer("conflicting modes", 8, None, -1, EINVAL)
+    buffer("old MSVCRT", 8, "old")
+    buffer("unknown high bit", 8, None, -1, EINVAL)
+    buffer("explicit locale", 8, "good") # formats like the C locale
     buffer("INT_MIN width", 8, None, -1, ERANGE)
     buffer("malformed UTF-16", 8, None, -1, EILSEQ)
     buffer("malformed UTF-8", 8, None, -1, EILSEQ, wide=True)

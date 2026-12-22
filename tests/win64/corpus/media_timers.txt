@@ -1,0 +1,4 @@
+periodic: in time, other thread 1, quiet after the end 1
+single: 0
+event: 97
+at most 16

@@ -6,6 +6,7 @@
 #include "win64/runtime/locale.hpp"
 #include "win64/runtime/text.hpp"
 #include "win64/runtime/format.hpp"
+#include "win64/gui/message_acp.hpp"
 
 #include <algorithm>
 #include <array>
@@ -96,7 +97,7 @@ bool unsafe(char16_t ch) {
 
 // Percent-escape. Narrow URLs carry bytes; wide URLs keep characters
 // above 0x7f unless UTF-8 escaping is requested.
-String escape(std::u16string_view url, Dword flags, bool wide) {
+String escape(std::u16string_view url, Dword flags, bool) {
     String out;
     const bool segment = flags & escape_segment_only;
     auto emit = [&](unsigned byte) {
@@ -113,12 +114,16 @@ String escape(std::u16string_view url, Dword flags, bool wide) {
         }
         bool escaped;
         if (flags & escape_spaces_only) escaped = ch == u' ';
-        else escaped = unsafe(ch) || (ch == u'%' && (flags & escape_percent)) ||
+        else escaped = unsafe(ch) || (ch == u'&' && (flags & as_utf8)) || (ch == u'%' && (flags & escape_percent)) ||
                        (segment && (ch == u'/' || ch == u'?' || ch == u'#'));
-        if (ch >= 0x80) escaped = !wide || (flags & as_utf8);
+        if (ch >= 0x80) escaped = ch < 0x100 || (flags & as_utf8);
         if (!escaped) { out += ch; continue; }
-        if (ch >= 0x80 && wide) {
-            for (const unsigned char byte : utf8(String(1,ch))) emit(byte);
+        if (ch >= 0x80 && (flags & as_utf8)) {
+            String character(1,ch);
+            const bool high = ch >= 0xd800 && ch < 0xdc00, low = ch >= 0xdc00 && ch < 0xe000;
+            if (high && i+1 < url.size() && url[i+1] >= 0xdc00 && url[i+1] < 0xe000) character += url[++i];
+            else if (high || low) character = u"\xfffd";
+            for (const unsigned char byte : utf8(character)) emit(byte);
         } else emit(ch & 0xff);
     }
     return out;
@@ -128,7 +133,7 @@ String unescape(std::u16string_view url, Dword flags, bool wide) {
     String out;
     std::string pending; // UTF-8 bytes in AS_UTF8 mode
     auto flush = [&] {
-        if (!pending.empty()) out += utf16(pending);
+        if (!pending.empty()) out += acp::decode(pending);
         pending.clear();
     };
     for (std::size_t i = 0; i < url.size(); ++i) {
@@ -207,6 +212,43 @@ Parts split(std::u16string_view url) {
     return p;
 }
 
+// UrlGetPart: one part of a URL, S_FALSE for an empty one, E_INVALIDARG for
+// a missing one and E_FAIL where the scheme has no such part.
+Va url_part(std::u16string_view url, Dword part, bool keep, String& result) {
+    auto slash = [](char16_t ch) { return ch == u'/' || ch == u'\\'; };
+    const auto length = scheme_length(url);
+    String scheme(url.substr(0,length));
+    for (auto& ch : scheme) ch = lower(ch);
+    if (part == 1) return result = scheme, length ? ok : s_false;
+    if (part == 6) return result = split(url).query, result.empty() ? s_false : ok;
+    if (part < 2 || part > 5) return e_invalidarg;
+    constexpr std::u16string_view hosted[]{u"ftp",u"http",u"gopher",u"https",u"news",u"nntp",u"snews",u"telnet"};
+    const bool file = scheme == u"file";
+    if (!file && std::ranges::find(hosted,scheme) == std::end(hosted)) return e_fail;
+    auto rest = url.substr(length+1);
+    const bool authority = rest.size() >= 2 && slash(rest[0]) && slash(rest[1]);
+    if (file && (part != 2 || !authority)) return part == 2 ? s_false : e_fail;
+    if (!authority) return e_fail;
+    rest = rest.substr(2,rest.find_first_of(u"/\\?#",2)-2);
+    if (file) { // the whole authority, unless it is a drive
+        if (rest.size() == 2 && rest[1] == u':') return s_false;
+        return result = rest, rest.empty() ? s_false : ok;
+    }
+    const auto at = rest.find(u'@');
+    const auto user = at == rest.npos ? std::u16string_view() : rest.substr(0,at);
+    const auto host = at == rest.npos ? rest : rest.substr(at+1);
+    const auto whole = part == 2 || part == 5 ? host : user;
+    if (whole.data() == nullptr && part != 2) return e_invalidarg; // no user at all
+    const auto colon = whole.find(u':');
+    if (part == 2 || part == 3) result = whole.substr(0,colon);
+    else {
+        if (colon == whole.npos) return e_invalidarg;
+        result = whole.substr(colon+1);
+    }
+    if (keep) result = scheme + u":" + result;
+    return result.empty() ? s_false : ok;
+}
+
 String join(const Parts& p) {
     String out;
     if (!p.scheme.empty()) out += p.scheme + u":";
@@ -217,21 +259,33 @@ String join(const Parts& p) {
     return out;
 }
 
+String path_to_url(std::u16string_view path);
+
 String canonicalize(std::u16string_view url, Dword flags) {
+    // A path with a drive names a file.
+    if (url.size() > 1 && url[1] == u':' && ((url[0] | 32) >= u'a' && (url[0] | 32) <= u'z'))
+        return canonicalize(path_to_url(url),flags);
     Parts p = split(url);
     const int number = scheme_number(p.scheme);
     const bool web = number == 1 || number == 2 || number == 11 || p.has_authority;
     if (web || number == 9) std::replace(p.path.begin(),p.path.end(),u'\\',u'/');
     if (web && p.has_authority && p.path.empty()) p.path = u"/";
+    const auto lower = [](String& text) { for (auto& ch : text) if (ch >= u'A' && ch <= u'Z') ch |= 32; };
+    lower(p.scheme);
+    // Letter case means nothing in a host name; a user name keeps its own.
+    if (web && p.authority.find(u'@') == String::npos) lower(p.authority);
     if (!(flags & dont_simplify) && (web || p.path.starts_with(u'/'))) p.path = remove_dots(p.path);
     auto result = join(p);
     if (flags & url_unescape) result = unescape(result,0,true);
     if (flags & (escape_unsafe | escape_spaces_only | escape_percent | escape_segment_only))
         result = escape(result,flags,true);
     else {
+        // Only the hierarchical schemes have spaces escaped, and not in what
+        // the caller wants unescaped.
+        const bool encode = !(flags & url_unescape) && (web || number == 9 || p.scheme.empty());
         String spaces;
         for (const auto ch : result) {
-            if (ch == u' ') spaces += u"%20";
+            if (ch == u' ' && encode) spaces += u"%20";
             else spaces += ch;
         }
         result = spaces;
@@ -239,9 +293,11 @@ String canonicalize(std::u16string_view url, Dword flags) {
     return result;
 }
 
-String combine(std::u16string_view base, std::u16string_view relative) {
+String combine(std::u16string_view base, std::u16string_view relative, bool simplify) {
     if (scheme_length(relative)) return String(relative);
     Parts b = split(base);
+    auto remove_dots = [simplify](String path) { return simplify ? win64::remove_dots(std::move(path)) : path; };
+    b.path = remove_dots(b.path);
     String rel(relative);
     std::replace(rel.begin(),rel.end(),u'\\',u'/');
     Parts r = split(rel);
@@ -283,6 +339,7 @@ String path_to_url(std::u16string_view path) {
     String prefix;
     if (body.starts_with(u"//")) { prefix = u"file:"; }
     else if (body.size() >= 2 && body[1] == u':') prefix = u"file:///";
+    else if (body.starts_with(u"/")) prefix = u"file://";
     else prefix = u"file:";
     String escaped;
     for (const auto ch : body) {
@@ -316,11 +373,11 @@ String grouped(std::uint64_t value) {
 // StrFormatByteSize: bytes below 1 KB, otherwise three significant digits
 // of the largest binary unit, truncated unless rounding is requested.
 String byte_size(std::uint64_t bytes, bool round) {
-    if (bytes < 1024) return utf16(std::to_string(bytes)) + u" bytes";
+    if (std::int64_t(bytes) < 1024) return utf16(std::to_string(std::int64_t(bytes))) + u" bytes";
     constexpr const char16_t* units[]{u" KB", u" MB", u" GB", u" TB", u" PB", u" EB"};
     unsigned unit = 0;
     long double value = static_cast<long double>(bytes) / 1024;
-    while (value >= 1024 && unit < 5) { value /= 1024; ++unit; }
+    while (value >= 1000 && unit < 5) { value /= 1024; ++unit; } // three digits at most
     const int decimals = value < 10 ? 2 : value < 100 ? 1 : 0;
     long double scale = decimals == 2 ? 100 : decimals == 1 ? 10 : 1;
     auto scaled = static_cast<std::uint64_t>(round ? value * scale + 0.5L : value * scale);
@@ -351,7 +408,8 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
         return wide ? m.read<char16_t>(p + 2*i) : char16_t(m.read<std::uint8_t>(p + i));
     };
     // Read a guest string as UTF-16; narrow strings are UTF-8.
-    auto read = [&](Va p) -> String { return wide ? c.wide(p,longest) : utf16(c.narrow(p,longest)); };
+    // Bytes that are no text of the code page do not stop a URL or a path.
+    auto read = [&](Va p) -> String { return wide ? c.wide(p,longest) : acp::decode(c.narrow(p,longest)); };
     // Raw code units, so returned pointers can be computed from indices.
     auto units = [&](Va p) {
         String s;
@@ -417,13 +475,16 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
         // (buffer, characters, format, arguments...) with wsprintf rules.
         const auto buffer = c.arg(0);
         const auto capacity = static_cast<int>(c.arg(1));
+        if (buffer && capacity < 0) wide ? m.write<char16_t>(buffer,0) : m.write<char>(buffer,0);
         if (!buffer || capacity <= 0 || !c.arg(2)) return Va(Dword(-1));
         const bool indirect = name.starts_with("wv");
-        String text;
-        try { text = format_user_text(c,c.arg(2),3,wide,indirect); }
+        String text; // of bytes for the narrow forms
+        try { text = format_user_text(c,c.arg(2),3,wide,indirect,1u << 24); }
         catch (const FileError&) { return Va(Dword(-1)); }
-        const bool whole = bounded(buffer,Va(capacity),text);
-        return whole ? length_of(text) : Va(Dword(-1));
+        const bool whole = text.size() < std::size_t(capacity);
+        if (!whole) text.resize(std::size_t(capacity) - 1);
+        put_units(buffer,text);
+        return whole ? text.size() : Va(Dword(-1));
     }
     if (name.starts_with("StrToInt64Ex")) {
         if (c.arg(2)) m.write<std::int64_t>(c.arg(2),0);
@@ -446,17 +507,18 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
             value = value * base + unsigned(d);
             any = true;
         }
-        if (c.arg(2)) m.write<std::int64_t>(c.arg(2),negative ? -std::int64_t(value) : std::int64_t(value));
+        if (c.arg(2)) m.write<std::int64_t>(c.arg(2),negative && base == 10 ? -std::int64_t(value) : std::int64_t(value));
         return any;
     }
     if (name.starts_with("StrStrN") || name.starts_with("StrChrN")) {
-        // The search covers at most the given number of characters.
+        // The match starts within the given number of characters.
         const bool chr = name.starts_with("StrChrN");
         const bool folded = name.ends_with("IW");
         if (!c.arg(0) || (!chr && !c.arg(1))) return 0;
         const auto limit = Dword(c.arg(2));
         String hay;
-        for (std::size_t i = 0; i < limit; ++i) {
+        const auto more = chr ? 0 : units(c.arg(1)).size();
+        for (std::size_t i = 0; limit && i < limit + more; ++i) {
             const auto ch = unit_at(c.arg(0),i);
             if (!ch) break;
             hay += ch;
@@ -465,7 +527,7 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
         const auto needle = chr ? String(1,char16_t(c.arg(1))) : units(c.arg(1));
         if (needle.empty()) return 0;
         const auto at = fold(hay).find(fold(needle));
-        return at == String::npos ? 0 : c.arg(0) + 2*at;
+        return at >= limit ? 0 : c.arg(0) + 2*at;
     }
     if (name.starts_with("StrPBrk")) {
         if (!c.arg(0) || !c.arg(1)) return 0;
@@ -490,10 +552,13 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
         const auto dst = c.arg(0);
         const auto size = Dword(c.arg(1));
         auto at = Dword(c.arg(2));
-        if (!dst || !size) return at;
+        if (!dst) return at;
         if (at == Dword(-1)) at = Dword(units(dst).size());
-        // An index past the end terminates the buffer at its last slot.
-        if (at >= size) {
+        if (!size) return at;
+        // An index at the end terminates the buffer at its last slot. One
+        // behind it changes nothing.
+        if (at > size) return at;
+        if (at == size) {
             m.write<char16_t>(dst + 2*(size - 1),0);
             return size - 1;
         }
@@ -508,7 +573,8 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
         return i;
     }
     if (name.starts_with("ChrCmpI")) {
-        return upper(char16_t(c.arg(0))) == upper(char16_t(c.arg(1))) ? 0 : 1;
+        const Va mask = wide ? 0xffff : 0xff;
+        return upper(char16_t(c.arg(0) & mask)) == upper(char16_t(c.arg(1) & mask)) ? 0 : 1;
     }
     if (name.starts_with("StrIsIntlEqual") || name.starts_with("IntlStrEqWorker")) {
         // (case sensitive, first, second, characters)
@@ -524,7 +590,7 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
     }
     if (name.starts_with("StrFormatKBSize")) {
         // (size, buffer, characters): whole kilobytes, rounded up.
-        const auto bytes = c.arg(0);
+        const auto bytes = std::int64_t(c.arg(0)) < 0 ? 0 : c.arg(0);
         const auto kb = bytes / 1024 + (bytes % 1024 ? 1 : 0);
         if (!c.arg(1)) return 0;
         bounded(c.arg(1),Dword(c.arg(2)),grouped(kb) + u" KB");
@@ -535,7 +601,11 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
             // (size, flags, buffer, characters) returns an HRESULT.
             const auto flags = Dword(c.arg(1));
             if ((flags != 1 && flags != 2) || !c.arg(2) || !Dword(c.arg(3))) return e_invalidarg;
-            return bounded(c.arg(2),Dword(c.arg(3)),byte_size(c.arg(0),flags == 1)) ? ok : Va{0x8007007a};
+            // Always wide, although the name does not say so.
+            const auto text = byte_size(c.arg(0),flags == 1);
+            const auto count = std::min<std::size_t>(text.size(),Dword(c.arg(3))-1);
+            for (std::size_t i = 0; i <= count; ++i) m.write<char16_t>(c.arg(2)+2*i,i < count ? text[i] : u'\0');
+            return count == text.size() ? ok : Va{0x8007007a};
         }
         const auto bytes = name == "StrFormatByteSizeA" ? Va(Dword(c.arg(0))) : c.arg(0);
         if (!c.arg(1)) return 0;
@@ -555,21 +625,27 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
         else m.write<char>(out,0);
         if (!strret) return e_invalidarg;
         String text;
-        switch (m.read<Dword>(strret)) {
+        const auto type = m.read<Dword>(strret);
+        switch (type) {
         case 0: {
             const auto owned = m.read<Va>(strret + 8);
-            if (owned) {
-                text = c.wide(owned,longest);
-                vm_.release(owned);
-                m.write<Va>(strret + 8,0);
-            }
+            if (!owned) return e_fail;
+            text = c.wide(owned,longest);
+            vm_.release(owned);
+            m.write<Va>(strret + 8,0);
             break;
         }
         case 1: text = utf16(c.narrow(c.arg(1) + m.read<Dword>(strret + 8),longest)); break;
         case 2: text = utf16(c.narrow(strret + 8,260)); break;
-        default: return e_invalidarg;
+        default: return e_fail;
         }
-        if (!to_string) { bounded(out,Dword(c.arg(3)),text); return ok; }
+        if (!to_string) {
+            // Only an allocated string reports that it was cut, and is not kept.
+            if (bounded(out,Dword(c.arg(3)),text) || type) return ok;
+            if (wide) m.write<char16_t>(out,0);
+            else m.write<char>(out,0);
+            return Va{0x8007007a};
+        }
         const auto bytes = encode(text);
         const auto copy = vm_.allocate(bytes.size(),false);
         if (!copy) return Va{0x8007000e};
@@ -666,8 +742,9 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
         const auto text = units(c.arg(0));
         std::size_t i = 0;
         if (ex) while (i < text.size() && (text[i] == u' ' || text[i] == u'\t' || text[i] == u'\n')) ++i;
+        // The simple form knows a minus only.
         bool negative = false;
-        if (i < text.size() && (text[i] == u'-' || text[i] == u'+')) negative = text[i++] == u'-';
+        if (i < text.size() && (text[i] == u'-' || (ex && text[i] == u'+'))) negative = text[i++] == u'-';
         unsigned base = 10;
         if (ex && (Dword(c.arg(1)) & 1) && i + 1 < text.size() && text[i] == u'0' && (text[i+1] | 32) == u'x') {
             base = 16;
@@ -681,7 +758,7 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
             value = value * base + d;
             any = true;
         }
-        const int result = static_cast<int>(negative ? -value : value);
+        const int result = static_cast<int>(negative && base == 10 ? -value : value); // hexadecimal has no sign
         if (!ex) return Va(Dword(result));
         if (c.arg(2)) m.write<int>(c.arg(2),result);
         return any;
@@ -690,7 +767,7 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
         // (buffer, characters, milliseconds, significant digits)
         const auto buffer = c.arg(0);
         const auto capacity = static_cast<unsigned>(c.arg(1));
-        auto seconds = Dword(c.arg(2)) / 1000;
+        const auto seconds = Dword((Va(Dword(c.arg(2))) + 500) / 1000);
         int budget = std::clamp(static_cast<int>(c.arg(3)), 1, 6);
         const unsigned values[]{seconds / 3600, seconds / 60 % 60, seconds % 60};
         const char16_t* labels[]{u" hr", u" min", u" sec"};
@@ -721,7 +798,7 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
         const auto text = units(url);
         const auto n = scheme_length(text);
         if (!n) {
-            m.write<int>(out+36,-1);
+            m.write<Va>(out+8,0); // the scheme stays as it was
             return invalid_syntax;
         }
         m.write<Va>(out+8,url);
@@ -741,8 +818,9 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
         std::vector<std::uint8_t> data;
         Va out, size;
         if (name == "HashData") {
-            if (!c.arg(0) || !c.arg(2) || !Dword(c.arg(1)) || !Dword(c.arg(3)) || Dword(c.arg(3)) > 256)
+            if (!c.arg(0) || !c.arg(2) || Dword(c.arg(3)) > 256)
                 return e_invalidarg;
+            if (!Dword(c.arg(1)) || !Dword(c.arg(3))) return ok; // neither buffer is touched
             data.resize(Dword(c.arg(1)));
             m.read(c.arg(0),data.data(),data.size());
             out = c.arg(2); size = Dword(c.arg(3));
@@ -765,14 +843,20 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
         const auto url = c.arg(0);
         const auto flags = Dword(c.arg(3));
         if (!url) return e_invalidarg;
-        const auto text = unescape(read(url),flags,wide);
-        if (flags & unescape_inplace) { write(url,text); return ok; }
-        return store(c.arg(1),c.arg(2),text);
+        // The narrow form replaces bytes. It does not look at characters.
+        const auto text = unescape(units(url),flags,wide);
+        if (flags & unescape_inplace) return put_units(url,text), ok;
+        if (!c.arg(1) || !c.arg(2) || !m.read<Dword>(c.arg(2))) return e_invalidarg;
+        const bool fits = m.read<Dword>(c.arg(2)) > text.size();
+        m.write<Dword>(c.arg(2),Dword(text.size() + !fits));
+        if (fits) put_units(c.arg(1),text);
+        return fits ? ok : e_pointer;
     }
     if (name.starts_with("UrlEscape")) {
-        if (!c.arg(0) || !c.arg(2)) return e_invalidarg;
+        if (!c.arg(0) || !c.arg(1) || !c.arg(2)) return e_invalidarg;
         const auto flags = Dword(c.arg(3));
-        return store(c.arg(1),c.arg(2),escape(read(c.arg(0)),flags,wide));
+        if (!wide && (flags & as_utf8)) return 0x80004001; // E_NOTIMPL
+        return store(c.arg(1),c.arg(2),escape(units(c.arg(0)),flags,wide));
     }
     if (name.starts_with("UrlCreateFromPath")) {
         if (!c.arg(0) || !c.arg(2)) return e_invalidarg;
@@ -787,61 +871,36 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
         // (url, out, count*, part, flags)
         if (!c.arg(0) || !c.arg(1) || !c.arg(2) || !m.read<Dword>(c.arg(2))) return e_invalidarg;
         const auto url = read(c.arg(0));
-        const auto part = Dword(c.arg(3));
-        if (!scheme_length(url)) return e_invalidarg;
-        const auto p = split(url);
-        String user, password, host = p.authority, port;
-        if (const auto at = host.find_last_of(u'@'); at != String::npos) {
-            user = host.substr(0,at);
-            host.erase(0,at+1);
-            if (const auto colon = user.find(u':'); colon != String::npos) {
-                password = user.substr(colon+1);
-                user.erase(colon);
-            }
-        }
-        if (const auto colon = host.find_last_of(u':'); colon != String::npos) {
-            port = host.substr(colon+1);
-            host.erase(colon);
-        }
-        // A missing host, user, password or port is an error; a missing
-        // query is an empty one.
         String result;
-        switch (part) {
-        case 1: result = p.scheme; break;
-        case 2:
-            if (!p.has_authority) return e_fail;
-            result = host;
-            break;
-        case 3: result = user; break;
-        case 4: result = password; break;
-        case 5: result = port; break;
-        case 6: result = p.query; break;
-        default: return e_invalidarg;
-        }
-        // file: URLs have no user, password or port.
-        if ((result.empty() || scheme_number(p.scheme) == 9) && part >= 3 && part <= 5) return e_invalidarg;
-        if ((part == 2 || part == 6) && result.empty()) {
+        const auto status = url_part(url,Dword(c.arg(3)),Dword(c.arg(4)) & keep_scheme,result);
+        if (status == s_false) {
             write(c.arg(1),String());
             m.write<Dword>(c.arg(2),0);
-            return s_false;
+            return wide ? ok : s_false; // only the narrow form tells an empty part
         }
-        if (part >= 2 && part <= 5 && (Dword(c.arg(4)) & keep_scheme)) result = p.scheme + u":" + result;
-        return store(c.arg(1),c.arg(2),result);
+        return status == ok ? store(c.arg(1),c.arg(2),result) : status;
     }
     if (name.starts_with("UrlCanonicalize")) {
-        if (!c.arg(0) || !c.arg(2)) return e_invalidarg;
-        return store(c.arg(1),c.arg(2),canonicalize(read(c.arg(0)),Dword(c.arg(3))));
+        if (!c.arg(0) || !c.arg(1) || !c.arg(2)) return e_invalidarg;
+        auto url = read(c.arg(0));
+        while (!url.empty() && url.back() <= u' ') url.pop_back();
+        url.erase(0,std::min(url.size(),url.find_first_not_of(std::u16string_view(
+            u"\1\2\3\4\5\6\7\10\11\12\13\14\15\16\17\20\21\22\23\24\25\26\27\30\31\32\33\34\35\36\37 "))));
+        return store(c.arg(1),c.arg(2),canonicalize(url,Dword(c.arg(3))));
     }
     if (name.starts_with("UrlCombine")) {
         // (base, relative, out, count*, flags)
         if (!c.arg(0) || !c.arg(1) || !c.arg(3)) return e_invalidarg;
-        const auto result = combine(read(c.arg(0)),read(c.arg(1)));
-        return store(c.arg(2),c.arg(3),canonicalize(result,Dword(c.arg(4))));
+        const auto flags = Dword(c.arg(4));
+        const auto result = canonicalize(combine(read(c.arg(0)),read(c.arg(1)),!(flags & dont_simplify)),flags);
+        if (m.read<Dword>(c.arg(3))) return store(c.arg(2),c.arg(3),result);
+        m.write<Dword>(c.arg(3),Dword(length_of(result)+1)); // only this one tells the size for no room at all
+        return e_pointer;
     }
     if (name.starts_with("UrlApplyScheme")) {
         // (input, out, count*, flags): GUESSSCHEME 2, GUESSFILE 4,
         // DEFAULT 1, FORCEAPPLY 8.
-        if (!c.arg(0) || !c.arg(2)) return e_invalidarg;
+        if (!c.arg(0) || !c.arg(1) || !c.arg(2)) return e_invalidarg;
         const auto text = read(c.arg(0));
         const auto flags = Dword(c.arg(3));
         if (scheme_length(text) > 1 && !(flags & 8)) return s_false;
@@ -893,9 +952,10 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
     }
     if (name.starts_with("PathMakePretty")) {
         if (!c.arg(0)) return 0;
+        // Only the first character keeps its case.
         auto text = units(c.arg(0));
         if (std::ranges::any_of(text,[](char16_t ch) { return ch >= u'a' && ch <= u'z'; })) return 0;
-        for (std::size_t i = 0; i < text.size(); ++i) {
+        for (std::size_t i = 1; i < text.size(); ++i) {
             const auto ch = lower(text[i]);
             if (wide) m.write<char16_t>(c.arg(0) + 2*i,ch);
             else if (text[i] < 0x80) m.write<std::uint8_t>(c.arg(0) + i,std::uint8_t(ch));
@@ -918,8 +978,8 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
     if (name.starts_with("PathUnquoteSpaces")) {
         if (!c.arg(0)) return 0;
         const auto text = units(c.arg(0));
-        if (text.size() < 2 || text.front() != u'"' || text.back() != u'"') return 0;
-        for (std::size_t i = 1; i < text.size(); ++i) {
+        if (text.empty() || text.front() != u'"' || text.back() != u'"') return 0;
+        for (std::size_t i = 1; i < std::max<std::size_t>(text.size(),2); ++i) {
             const char16_t ch = i + 1 < text.size() ? text[i] : 0;
             if (wide) m.write<char16_t>(c.arg(0) + 2*(i-1),ch);
             else m.write<std::uint8_t>(c.arg(0) + i-1,std::uint8_t(ch));
@@ -934,9 +994,9 @@ std::optional<Va> Runtime::shlwapi_text_api(std::string_view name, Call& c) {
         const auto name_start = slash == String::npos ? 0 : slash + 1;
         auto dot = text.find_last_of(u'.');
         if (dot == String::npos || dot < name_start) dot = text.size();
-        if (dot < name_start + 3 || text[dot-1] != u']') return 0;
+        if (dot < name_start + 3 || text[dot-1] != u']') return 0; // the shortest is a[]
         const auto open = text.find_last_of(u'[',dot-1);
-        if (open == String::npos || open < name_start || open + 2 > dot - 1) return 0;
+        if (open == String::npos || open <= name_start) return 0;
         for (auto i = open + 1; i < dot - 1; ++i)
             if (text[i] < u'0' || text[i] > u'9') return 0;
         text.erase(open,dot - open);

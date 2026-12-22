@@ -42,4 +42,5 @@ API int WriteFile(H,const void*,D,D*,H);
 #define CHECK(expr) do { if (!(expr)) return __LINE__; } while(0)
 #define FAILED(hr) ((int)(hr)<0)
 #define INVALID_FUNCTION 0x80030001u
+#define SEEK_ERROR 0x80030019u
 #define STG_INVALID_POINTER 0x80030009u

@@ -1,6 +1,7 @@
 // KUSER_SHARED_DATA layout follows the public Windows SDK definition. Only
 // fields that user-mode programs are documented or known to read are set.
 #include "win64/runtime/shared_data.hpp"
+#include "win64/runtime/time_zone.hpp"
 #include "win64/x64/features.hpp"
 
 #include <sys/mman.h>
@@ -85,6 +86,7 @@ struct SharedUserData::Impl final : MemoryView {
         time(tick_count,interrupt / 156250);
     }
     void run() {
+        time(time_zone_bias,std::uint64_t(file_time_now()-local_time_now()));
         std::unique_lock lock(mutex);
         while (!wake.wait_for(lock,std::chrono::milliseconds(1),[&] { return stopping; })) update();
     }
@@ -93,7 +95,6 @@ struct SharedUserData::Impl final : MemoryView {
 SharedUserData::SharedUserData(Memory& memory) : impl_(std::make_shared<Impl>()) {
     auto& p = *impl_;
     p.put<std::uint32_t>(tick_multiplier,multiplier);
-    p.time(time_zone_bias,0);
     p.put<std::uint16_t>(image_number,0x8664);
     p.put<std::uint16_t>(image_number+2,0x8664);
     constexpr char16_t root[] = u"C:\\Windows";
@@ -107,7 +108,7 @@ SharedUserData::SharedUserData(Memory& memory) : impl_(std::make_shared<Impl>())
     for (unsigned feature = 0; feature < 64; ++feature)
         p.put<std::uint8_t>(processor_features+feature,processor_feature(feature));
     p.put<std::int64_t>(qpc_frequency,10000000);
-    p.put<std::uint32_t>(active_processors,std::max(1u,std::thread::hardware_concurrency()));
+    p.put<std::uint32_t>(active_processors,8);
     p.update();
     memory.map_view(address,Read,impl_);
     p.updater = std::thread([impl = impl_.get()] { impl->run(); });

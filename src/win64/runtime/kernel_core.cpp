@@ -28,7 +28,7 @@ constexpr Name kernel_names[]{
 };
 constexpr Name nt_names[]{
     "NtQuerySystemTime","ZwQuerySystemTime","NtQueryTimerResolution","NtSetTimerResolution",
-    "NtAllocateVirtualMemory","ZwAllocateVirtualMemory","NtFreeVirtualMemory","ZwFreeVirtualMemory",
+    "NtFreeVirtualMemory","ZwFreeVirtualMemory",
     "NtProtectVirtualMemory","ZwProtectVirtualMemory","NtQueryVirtualMemory","ZwQueryVirtualMemory",
     "RtlQueueWorkItem","RtlWow64EnableFsRedirection","RtlWow64EnableFsRedirectionEx",
     "RtlRegisterWait","RtlDeregisterWait","RtlDeregisterWaitEx",
@@ -232,6 +232,7 @@ std::optional<Va> Runtime::kernel_core_api(std::string_view name, Call& c, Guest
         if (!length) { c.error(87); return 0; }
         constexpr Dword needed = 8 * 8;
         const auto capacity = m.read<Dword>(length);
+        if (!buffer && capacity) return 1;
         m.write<Dword>(length,needed);
         if (!buffer) return 1;
         if (capacity < needed) { c.error(24); return 0; } // ERROR_BAD_LENGTH
@@ -288,54 +289,79 @@ std::optional<Va> Runtime::kernel_core_api(std::string_view name, Call& c, Guest
         return status_success;
     }
     const bool virtual_memory = name.ends_with("VirtualMemory");
-    if (virtual_memory && !current(c.arg(0))) return status_invalid_handle;
-    if (name.ends_with("AllocateVirtualMemory")) {
-        // (process, base*, zero bits, size*, type, protect)
-        if (!c.arg(1) || !c.arg(3)) return status_access_violation;
-        if (c.arg(2) > 21 && c.arg(2) < 32) return 0xc00000f3; // STATUS_INVALID_PARAMETER_3
-        const auto base = m.read<Va>(c.arg(1)), size = m.read<Va>(c.arg(3));
-        if (!size) return 0xc00000f4; // STATUS_INVALID_PARAMETER_4
-        const auto result = forward(vm_,"VirtualAlloc",{base,size,Dword(c.arg(4)),Dword(c.arg(5))});
-        if (!result) return status_from_error(c.error());
-        const auto end = ((base ? base : result) + size + 0xfff) & ~Va{0xfff};
-        m.write<Va>(c.arg(1),result);
-        m.write<Va>(c.arg(3),end - result);
-        return status_success;
-    }
+    // A child runs the service for its parent (child_control.cpp).
+    const bool foreign = virtual_memory && !current(c.arg(0));
+    if (foreign && !process_.remote(c.arg(0))) return status_invalid_handle;
+    auto remote = [&](Name service, std::initializer_list<Va> args) -> Va {
+        const auto last = c.error();
+        c.error(0);
+        const auto value = t.call(resolve(t,load(t,"kernel32.dll",true),service,0,true),std::span(args.begin(),args.size()));
+        const auto status = value ? status_success : status_from_error(c.error());
+        c.error(last);
+        return status;
+    };
     if (name.ends_with("FreeVirtualMemory")) {
         // (process, base*, size*, type)
         if (!c.arg(1) || !c.arg(2)) return status_access_violation;
-        const auto base = m.read<Va>(c.arg(1)), size = m.read<Va>(c.arg(2));
-        const auto type = Dword(c.arg(3));
-        Va region = size;
-        if (type == 0x8000) {
-            // A release frees the whole region: report its size.
-            std::array<std::uint8_t,48> info{};
-            const auto scratch = vm_.allocate(48,true);
-            if (scratch && forward(vm_,"VirtualQuery",{base,scratch,48})) {
-                m.read(scratch,info.data(),info.size());
-                std::memcpy(&region,info.data() + 24,8);
-            }
-            if (scratch) vm_.release(scratch);
-        }
-        if (!forward(vm_,"VirtualFree",{base,size,type})) return status_from_error(c.error());
-        m.write<Va>(c.arg(1),base & ~Va{0xfff});
-        m.write<Va>(c.arg(2),type == 0x8000 ? region : ((base + size + 0xfff) & ~Va{0xfff}) - (base & ~Va{0xfff}));
+        auto base = m.read<Va>(c.arg(1)), size = m.read<Va>(c.arg(2));
+        if (foreign) return remote("VirtualFreeEx",{c.arg(0),base,size,Dword(c.arg(3))});
+        if (const auto status = vm_.free_pages(base,size,Dword(c.arg(3)))) return status;
+        m.write<Va>(c.arg(1),base);
+        m.write<Va>(c.arg(2),size);
         return status_success;
     }
     if (name.ends_with("ProtectVirtualMemory")) {
         // (process, base*, size*, new protection, old protection*)
         if (!c.arg(1) || !c.arg(2) || !c.arg(4)) return status_access_violation;
         const auto base = m.read<Va>(c.arg(1)), size = m.read<Va>(c.arg(2));
-        if (!forward(vm_,"VirtualProtect",{base,size,Dword(c.arg(3)),c.arg(4)})) return status_from_error(c.error());
+        if (foreign) {
+            if (const auto status = remote("VirtualProtectEx",{c.arg(0),base,size,Dword(c.arg(3)),c.arg(4)})) return status;
+        } else if (!forward(vm_,"VirtualProtect",{base,size,Dword(c.arg(3)),c.arg(4)})) {
+            if (c.error() == 87 && size) return 0xc0000045; // STATUS_INVALID_PAGE_PROTECTION
+            if (c.error() != 487) return status_from_error(c.error());
+            m.write<Dword>(c.arg(4),1); // PAGE_NOACCESS
+            return memory_.region(base & ~Va{0xfff}).allocation_base ? 0xc000002d : 0xc0000018; // STATUS_NOT_COMMITTED
+        }
         m.write<Va>(c.arg(1),base & ~Va{0xfff});
         m.write<Va>(c.arg(2),((base + size + 0xfff) & ~Va{0xfff}) - (base & ~Va{0xfff}));
         return status_success;
     }
     if (name.ends_with("QueryVirtualMemory")) {
-        // (process, base, class, buffer, length, returned*). Only
-        // MemoryBasicInformation (0) is available.
+        // (process, base, class, buffer, length, returned*): the classes
+        // MemoryBasicInformation (0) and MemoryRegionInformation (3).
+        if (c.arg(2) == 3 && !foreign) {
+            // Allocation base, protection, flags (1: private), size, commit
+            // size and, in longer versions, a partition and node.
+            if (c.arg(4) < 40) return 0xc0000004;
+            const auto scratch = vm_.allocate(48,true);
+            if (!scratch) return 0xc0000017;
+            std::array<Va,5> info{};
+            for (Va at = c.arg(1) & ~Va{0xfff};;) {
+                if (!forward(vm_,"VirtualQuery",{at,scratch,48})) break;
+                const auto region = m.read<std::array<Va,6>>(scratch);
+                if (!region[1] || (info[0] && region[1] != info[0])) break;
+                if (!info[0]) {
+                    info[0] = region[1];
+                    info[1] = Dword(region[2]) | Va(Dword(region[5]) == 0x20000) << 32;
+                    if (at != region[1]) { at = region[1]; continue; }
+                }
+                info[2] += region[3];
+                if (Dword(region[4]) == 0x1000) info[3] += region[3];
+                at = region[0]+region[3];
+            }
+            vm_.release(scratch);
+            if (!info[0]) return 0xc0000141; // STATUS_INVALID_ADDRESS
+            const auto bytes = std::min<Va>(c.arg(4),info.size()*8);
+            m.write(c.arg(3),info.data(),bytes);
+            if (c.arg(5)) m.write<Va>(c.arg(5),bytes);
+            return status_success;
+        }
         if (c.arg(2) != 0) return status_invalid_info_class;
+        if (foreign) {
+            const auto status = remote("VirtualQueryEx",{c.arg(0),c.arg(1),c.arg(3),c.arg(4)});
+            if (!status && c.arg(5)) m.write<Va>(c.arg(5),48);
+            return status;
+        }
         if (c.arg(4) < 48) return 0xc0000004; // STATUS_INFO_LENGTH_MISMATCH
         const auto written = forward(vm_,"VirtualQuery",{c.arg(1),c.arg(3),c.arg(4)});
         if (!written) return status_from_error(c.error());

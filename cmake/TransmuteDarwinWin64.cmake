@@ -38,8 +38,10 @@ add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.
     src/win64/runtime/directory_changes.cpp src/win64/host/darwin/directory_changes.cpp
     src/win64/host/darwin/sections.cpp src/win64/host/darwin/byte_locks.cpp
     src/win64/runtime/file_api.cpp src/win64/runtime/object_names.cpp src/win64/runtime/completion.cpp src/win64/runtime/nt_file.cpp
-    src/win64/runtime/nt_open.cpp src/win64/runtime/file_copy.cpp src/win64/runtime/registry.cpp)
-target_link_libraries(win64_files PUBLIC win64_engine PRIVATE "-framework CoreFoundation")
+    src/win64/runtime/nt_open.cpp src/win64/runtime/file_copy.cpp src/win64/runtime/registry.cpp
+    src/win64/runtime/registry_defaults.cpp
+    src/win64/runtime/time_zone.cpp src/win64/host/darwin/time_zone.cpp)
+target_link_libraries(win64_files PUBLIC win64_engine win64_vm PRIVATE "-framework CoreFoundation")
 target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_language(OBJCXX)
@@ -118,10 +120,11 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/system_services.cpp src/win64/runtime/loopback.cpp src/win64/runtime/loopback_group.cpp src/win64/runtime/multimedia.cpp
     src/win64/runtime/network.cpp src/win64/runtime/host_sockets.cpp src/win64/runtime/resolver.cpp src/win64/runtime/cert_store.cpp
     src/win64/runtime/crypt32_codec.cpp src/win64/runtime/der.cpp src/win64/runtime/sspi.cpp
-    src/win64/runtime/interfaces.cpp src/win64/runtime/http_client.cpp src/win64/host/darwin/tls.cpp
-    src/win64/runtime/message.cpp src/win64/runtime/random.cpp src/win64/runtime/urls.cpp
-    src/win64/runtime/platform.cpp src/win64/runtime/locale.cpp src/win64/host/darwin/metrics.cpp
-    src/win64/host/darwin/cache.cpp src/win64/host/darwin/digest.cpp src/win64/host/darwin/decimal.cpp
+    src/win64/runtime/interfaces.cpp src/win64/runtime/http_client.cpp src/win64/runtime/cookies.cpp src/win64/runtime/http_apps.cpp src/win64/host/darwin/tls.cpp
+    src/win64/runtime/message.cpp src/win64/runtime/urls.cpp
+    src/win64/runtime/platform.cpp src/win64/runtime/locale.cpp
+    src/win64/runtime/locales.cpp src/win64/runtime/collation.cpp src/win64/host/darwin/metrics.cpp
+    src/win64/host/darwin/cache.cpp src/win64/host/darwin/digest.cpp src/win64/host/darwin/crypto.cpp src/win64/host/darwin/decimal.cpp
     src/win64/runtime/shell.cpp src/win64/runtime/environment.cpp
     src/win64/runtime/clipboard.cpp src/win64/runtime/com_clipboard.cpp src/win64/runtime/com_drag.cpp
     src/win64/runtime/com.cpp src/win64/runtime/com_activation.cpp
@@ -131,7 +134,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/com_marshal.cpp src/win64/runtime/com_operations.cpp
     src/win64/runtime/com_native.cpp src/win64/runtime/com_stream.cpp src/win64/runtime/com_storage.cpp src/win64/runtime/com_propvariant.cpp src/win64/runtime/com_persist.cpp
     src/win64/runtime/process.cpp src/win64/runtime/jobs.cpp src/win64/runtime/nt_thread.cpp src/win64/runtime/toolhelp.cpp src/win64/runtime/psapi.cpp
-    src/win64/host/darwin/process.cpp src/win64/host/darwin/pipe_directory.cpp src/win64/runtime/named_pipes.cpp
+    src/win64/host/darwin/process.cpp src/win64/host/darwin/pipe_directory.cpp src/win64/runtime/named_pipes.cpp src/win64/runtime/mailslots.cpp
     src/win64/runtime/nt_io.cpp
     src/win64/runtime/console.cpp
     src/win64/runtime/library_paths.cpp src/win64/runtime/assembly.cpp
@@ -144,10 +147,26 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/exceptions.cpp src/win64/runtime/function_tables.cpp
     src/win64/runtime/nt_objects.cpp
     src/win64/runtime/nt_rtl.cpp
+    src/win64/runtime/nt_registry.cpp
+    src/win64/runtime/security_apps.cpp
+    src/win64/runtime/icon_files.cpp
+    src/win64/runtime/advapi_apps.cpp
+    src/win64/runtime/nt_files.cpp
+    src/win64/runtime/crt_services.cpp src/win64/runtime/number.cpp src/win64/runtime/key_pairs.cpp
+    src/win64/runtime/cng.cpp
+    src/win64/runtime/capi.cpp
+    src/win64/runtime/cert_keys.cpp
+    src/win64/runtime/crypt_text.cpp
+    src/win64/runtime/crt_multibyte.cpp
     src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp src/win64/runtime/user_sync.cpp
     src/win64/runtime/hot_services.cpp src/win64/runtime/once.cpp
     src/win64/runtime/thread_pool.cpp
     src/win64/runtime/crt_apps.cpp src/win64/runtime/crt_complex.cpp src/win64/runtime/platform_apps.cpp
+    src/win64/runtime/memory_apps.cpp src/win64/runtime/library_apps.cpp
+    src/win64/runtime/resource_update.cpp
+    src/win64/runtime/survey_apps.cpp src/win64/runtime/media_timers.cpp src/win64/runtime/ole_objects.cpp
+    src/win64/runtime/ole_pictures.cpp src/win64/runtime/ole_monikers.cpp src/win64/runtime/ole_apps.cpp
+    src/win64/runtime/base_apps.cpp src/win64/runtime/child_control.cpp
     src/win64/runtime/dbghelp.cpp
     src/win64/runtime/service_table.cpp src/win64/runtime/msvcp_memory.cpp src/win64/runtime/kernel_apps.cpp
     src/win64/runtime/dnsapi.cpp src/win64/runtime/accounts.cpp
@@ -265,4 +284,10 @@ if(BUILD_TESTING)
     add_test(NAME win64_m1_compute COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/win64/compute.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/compute.exe")
+endif()
+
+# Results do not depend on where the machine is.
+get_property(win64_tests DIRECTORY PROPERTY TESTS)
+if(win64_tests)
+    set_property(TEST ${win64_tests} APPEND PROPERTY ENVIRONMENT "TRANSMUTE_TIME_ZONE=UTC")
 endif()

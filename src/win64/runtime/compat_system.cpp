@@ -30,7 +30,7 @@ constexpr unsigned processors = 8;
 constexpr Name names[]{
     "GetProcessGroupAffinity","GetLogicalProcessorInformationEx","GetNumaHighestNodeNumber",
     "GetNumaProcessorNode","GetNumaProcessorNodeEx","GetNumaNodeProcessorMask","GetNumaNodeProcessorMaskEx",
-    "VirtualAllocExNuma","VirtualLock","VirtualUnlock","FlushProcessWriteBuffers",
+    "VirtualLock","VirtualUnlock","FlushProcessWriteBuffers",
     "CreateMemoryResourceNotification","QueryMemoryResourceNotification",
     "QueryThreadCycleTime","QueryProcessCycleTime",
     "InitializeContext","InitializeContext2","CopyContext","LocateXStateFeature",
@@ -259,12 +259,6 @@ std::optional<Va> Runtime::compat_system_api(std::string_view name, Call& c, Gue
         if (ex) memory_.write(c.arg(1),std::array<Va,2>{processor_mask,0});
         else memory_.write<Va>(c.arg(1),processor_mask);
         return 1;
-    }
-    if (name == "VirtualAllocExNuma") {
-        // The single node 0 holds all memory. NUMA_NO_PREFERRED_NODE is ~0.
-        const auto node = static_cast<Dword>(c.arg(5));
-        if (node != 0 && node != ~Dword{}) { c.error(invalid_parameter); return 0; }
-        return forward(vm_,"VirtualAllocEx",{c.arg(0),c.arg(1),c.arg(2),c.arg(3),c.arg(4)});
     }
     if (name == "VirtualLock" || name == "VirtualUnlock") {
         // Pages are never locked into the working set. Locking a committed

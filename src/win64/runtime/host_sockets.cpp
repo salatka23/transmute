@@ -330,9 +330,10 @@ struct HostSockets::Impl {
 
     // ---- waiting ---------------------------------------------------------
 
-    // Wait until one of `fds` is ready, the deadline passes (false), or a
-    // close/stop wakes this thread. The caller re-checks state afterwards.
-    bool wait(Lock& lock, std::vector<pollfd>& fds, std::optional<Clock::time_point> deadline) {
+    // Wait until one of `fds` is ready, the deadline passes (false), an APC
+    // has run, or a close/stop wakes this thread. The caller re-checks state
+    // afterwards, since an APC can use or close any socket.
+    bool wait(Lock& lock, Call& c, std::vector<pollfd>& fds, std::optional<Clock::time_point> deadline) {
         if (stopping) throw Failure{wsa_interrupted};
         auto& pipe = thread_pipe();
         if (pipe.read_end < 0) throw Failure{wsa_no_buffers};
@@ -342,24 +343,41 @@ struct HostSockets::Impl {
             if (left <= 0) return false;
             timeout = int(std::min<long long>(left,INT32_MAX));
         }
+        const auto& alerts = hooks.alerts;
+        const bool alertable = alerts.pending && alerts.run && alerts.wake;
+        if (alertable) {
+            // Register first: an APC queued from here on leaves a byte in the pipe.
+            alerts.wake([fd=pipe.write_end] { poke(fd); });
+            if (alerts.pending()) {
+                alerts.wake({});
+                lock.unlock();
+                struct Relock { Lock& lock; ~Relock() { lock.lock(); } } relock{lock};
+                alerts.run(c);
+                return true;
+            }
+        }
         fds.push_back({pipe.read_end,POLLIN,0});
         waiters.insert(pipe.write_end);
         lock.unlock();
         const int n = ::poll(fds.data(),nfds_t(fds.size()),timeout);
         lock.lock();
         waiters.erase(pipe.write_end);
+        if (alertable) alerts.wake({});
         pipe.drain();
         fds.pop_back();
         if (stopping) throw Failure{wsa_interrupted};
         return n != 0;
     }
 
-    void wait_one(Lock& lock, const Shared& s, short events, Dword timeout_ms) {
+    void wait_one(Lock& lock, Call& c, const Shared& s, short events, Dword timeout_ms) {
         std::optional<Clock::time_point> deadline;
         if (timeout_ms) deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
         std::vector<pollfd> fds{{s->fd,events,0}};
-        if (!wait(lock,fds,deadline)) throw Failure{wsa_timed_out};
-        if (s->closed) throw Failure{wsa_interrupted};
+        do {
+            fds[0].revents = 0;
+            if (!wait(lock,c,fds,deadline)) throw Failure{wsa_timed_out};
+            if (s->closed) throw Failure{wsa_interrupted};
+        } while (!fds[0].revents); // an APC ran; the time limit still counts from the start
     }
 
     // ---- event select ----------------------------------------------------
@@ -957,7 +975,7 @@ struct HostSockets::Impl {
         wake_watcher();
         if (s->nonblocking) throw Failure{wsa_would_block};
         for (;;) {
-            wait_one(lock,s,POLLOUT,0);
+            wait_one(lock,c,s,POLLOUT,0);
             settle_connect(*s);
             if (!s->connecting) break;
         }
@@ -1021,7 +1039,7 @@ struct HostSockets::Impl {
             if (errno != EAGAIN) throw Failure{wsa_error(errno)};
             reenable(*listener,fd_accept);
             if (listener->nonblocking) throw Failure{wsa_would_block};
-            wait_one(lock,listener,POLLIN,0);
+            wait_one(lock,c,listener,POLLIN,0);
         }
     }
 
@@ -1151,7 +1169,7 @@ struct HostSockets::Impl {
                 if (total) return complete_sync(t,total);
                 throw Failure{wsa_would_block};
             }
-            wait_one(lock,s,(flags & MSG_OOB) ? POLLPRI : POLLIN,s->receive_timeout);
+            wait_one(lock,c,s,(flags & MSG_OOB) ? POLLPRI : POLLIN,s->receive_timeout);
         }
     }
 
@@ -1197,7 +1215,7 @@ struct HostSockets::Impl {
                 reenable(*s,fd_write);
                 throw Failure{wsa_would_block};
             }
-            wait_one(lock,s,POLLOUT,s->send_timeout);
+            wait_one(lock,c,s,POLLOUT,s->send_timeout);
         }
     }
 
@@ -1295,7 +1313,7 @@ struct HostSockets::Impl {
                 return total;
             }
             for (auto& fd : fds) fd.revents = 0;
-            wait(lock,fds,deadline);
+            wait(lock,c,fds,deadline);
         }
     }
 
@@ -1365,7 +1383,7 @@ struct HostSockets::Impl {
             }
             for (auto& fd : fds) fd.revents = 0;
             std::erase_if(fds,[](const pollfd& p) { return p.fd < 0; });
-            wait(lock,fds,deadline);
+            wait(lock,c,fds,deadline);
         }
     }
 
