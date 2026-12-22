@@ -41,7 +41,7 @@ IMPORT void keybd_event(u8,u8,u32,u64);
 IMPORT void mouse_event(u32,u32,u32,u32,u64);
 IMPORT u32 SendInput(u32,const input*,int);
 
-enum { QS_KEY = 1, QS_MOUSEBUTTON = 4, QS_POSTMESSAGE = 8, QS_TIMER = 0x10, QS_ALLINPUT = 0x4ff,
+enum { QS_KEY = 1, QS_MOUSEBUTTON = 4, QS_POSTMESSAGE = 8, QS_TIMER = 0x10, QS_ALLPOSTMESSAGE = 0x100, QS_ALLINPUT = 0x4ff,
        WM_USER = 0x400, PM_REMOVE = 1, TIMEOUT = 258, INPUTAVAILABLE = 4 };
 static window_class cls;
 static handle main_window, posted_event;
@@ -84,7 +84,7 @@ int entry(void) {
     if (!PostMessageW(main_window, WM_USER, 1, 2)) return 4;
     if (GetQueueStatus(QS_POSTMESSAGE) != ((QS_POSTMESSAGE << 16) | QS_POSTMESSAGE)) return 5;
     if (GetQueueStatus(QS_POSTMESSAGE) != (QS_POSTMESSAGE << 16)) return 6;
-    if (GetQueueStatus(0x80000000u) || GetLastError() != 87) return 7;
+    if (GetQueueStatus(0x80000000u) || GetLastError() != 1004) return 7; // ERROR_INVALID_FLAGS
 
     // Without MWMO_INPUTAVAILABLE only new input wakes the wait.
     message m;
@@ -106,6 +106,8 @@ int entry(void) {
     if (MsgWaitForMultipleObjects(1, &idle, 0, 0, QS_POSTMESSAGE) != TIMEOUT) return 16;
     PostMessageW(main_window, WM_USER + 2, 0, 0);
     if (MsgWaitForMultipleObjects(1, &idle, 0, 100, QS_POSTMESSAGE) != 1) return 17;
+    // Event loops commonly wait for QS_ALLINPUT | QS_ALLPOSTMESSAGE.
+    if (MsgWaitForMultipleObjectsEx(1, &idle, 0, QS_ALLINPUT | QS_ALLPOSTMESSAGE, INPUTAVAILABLE) != 1) return 41;
     if (MsgWaitForMultipleObjects(1, &idle, 0, 100, QS_KEY) != TIMEOUT) return 18;
     drain();
     if (MsgWaitForMultipleObjects(1, &idle, 0, 20, QS_ALLINPUT) != TIMEOUT) return 19;

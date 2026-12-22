@@ -1203,6 +1203,10 @@ struct Gui::Impl {
 
     void show(Call& c, const Hwnd& win, bool show) {
         if (show == bool(win->style & visible)) return;
+        if (logs_dialogs() && !(win->style & child_style))
+            std::fprintf(stderr, "window %s: %#llx %s \"%s\"%s\n", show ? "shown" : "hidden",
+                         static_cast<unsigned long long>(win->hwnd), utf8(win->name).c_str(),
+                         utf8(win->title).c_str(), enabled(win) ? "" : " (disabled)");
         if (show) { win->style |= visible; win->invalidate(win->area, true); }
         else win->style &= ~visible;
         send(c, win, wm_show_window, show);
@@ -1229,6 +1233,8 @@ struct Gui::Impl {
             auto at = p.after == 1 ? order.end() : order.begin();
             if (p.after > 1 && p.after < Va(-2)) at = std::next(std::ranges::find(order, p.after));
             order.insert(at, win->hwnd);
+            if (p.after == Va(-1)) win->extended |= 8; // WS_EX_TOPMOST
+            else if (p.after == Va(-2)) win->extended &= ~8u;
         }
         const bool resized = p.width != win->area.right || p.height != win->area.bottom;
         win->screen = {p.x, p.y, p.x + p.width, p.y + p.height};
@@ -3738,11 +3744,51 @@ struct Gui::Impl {
 
     bool script_eligible(const GuiCommand& item, const Hwnd& win) {
         return win && !win->destroying && shown(win) && enabled(win) &&
-               (item.class_name.empty() || folded(win->name) == item.class_name);
+               (item.target != GuiCommand::Target::Class || folded(win->name) == item.class_name);
+    }
+
+    // Notification area icons, by owner window and identifier or by GUID.
+    struct TrayIcon {
+        Va hwnd{};
+        Word id{};
+        std::array<std::byte,16> guid{};
+        bool by_guid{};
+        Word callback{}, version{};
+    };
+    std::vector<TrayIcon> tray;
+
+    TrayIcon* tray_icon() {
+        for (auto& icon : tray)
+            if (auto win = window(icon.hwnd); win && !win->destroying && icon.callback) return &icon;
+        return nullptr;
+    }
+
+    // What the shell posts when a mouse button is clicked on an icon.
+    // Version 4 icons get the position and a combined event and identifier.
+    void click_tray(Word release) {
+        const auto icon = *tray_icon();
+        auto notify = [&](Word event) {
+            if (icon.version >= 4)
+                enqueue(icon.hwnd, icon.callback, packed(pointer), Va(event) | Va(icon.id & 0xffff) << 16);
+            else enqueue(icon.hwnd, icon.callback, icon.id, event);
+        };
+        notify(release - 1); // WM_LBUTTONDOWN, WM_RBUTTONDOWN
+        notify(release);
+        if (release == 0x202 && icon.version >= 3) notify(0x400);      // NIN_SELECT
+        if (release == 0x205 && icon.version >= 4) notify(0x7b);       // WM_CONTEXTMENU
     }
 
     // The window a script action would be delivered to now, if any.
     Va script_target(const GuiCommand& item) {
+        if (item.target == GuiCommand::Target::Tray) {
+            const auto* icon = tray_icon();
+            return icon ? icon->hwnd : 0;
+        }
+        if (item.target == GuiCommand::Target::Title) {
+            for (const auto& [id, win] : windows)
+                if (!(win->style & child_style) && win->title == item.class_name && script_eligible(item, win)) return id;
+            return 0;
+        }
         if (item.target == GuiCommand::Target::Focus)
             return script_eligible(item, window(focus)) ? focus : 0;
         if (item.target == GuiCommand::Target::Class) {
@@ -3853,7 +3899,7 @@ struct Gui::Impl {
     Va wait_for_input(Call& c, Word count, Word mask, Word flags, Word timeout,
                       const std::function<Va(Word)>& poll) {
         constexpr Va failed = 0xffffffff, timed_out = 258;
-        if ((mask & ~0x1cffu) || (flags & ~7u)) return fail(c, 87, failed);
+        if ((mask & ~0x1dffu) || (flags & ~7u)) return fail(c, 87, failed);
         using Clock = events::Timers::Clock;
         auto& q = self(c);
         const Word me = q.id;
@@ -3955,7 +4001,7 @@ struct Gui::Impl {
         auto& q = self(c);
         if (name == "GetQueueStatus") {
             const Word wanted = Word(c.arg(0));
-            if (wanted & ~0x1cffu) return fail(c, 87);
+            if (wanted & ~0x1dffu) return fail(c, 1004); // ERROR_INVALID_FLAGS
             const Word level = level_classes(q.id);
             Word now = posted_classes(q) | level;
             Word added = q.fresh | (level & ~q.reported_levels);
@@ -4029,10 +4075,13 @@ struct Gui::Impl {
 
     // TRANSMUTE_LOG_DIALOGS also shows which window each scripted action
     // reached, with the text of its visible children.
-    void log_script(const GuiCommand& item, Va hwnd) {
+    static bool logs_dialogs() {
         static const bool enabled = std::getenv("TRANSMUTE_LOG_DIALOGS") != nullptr;
+        return enabled;
+    }
+    void log_script(const GuiCommand& item, Va hwnd) {
         auto win = window(hwnd);
-        if (!enabled || !win) return;
+        if (!logs_dialogs() || !win) return;
         std::fprintf(stderr, "script: message %#x to %#llx %s \"%s\" %dx%d\n", item.message,
                      static_cast<unsigned long long>(hwnd), utf8(win->name).c_str(), utf8(win->title).c_str(),
                      win->area.right, win->area.bottom);
@@ -4054,6 +4103,12 @@ struct Gui::Impl {
         }
         if (commands.empty()) return false;
         const auto& item = commands.front();
+        if (item.target == GuiCommand::Target::Tray) {
+            log_script(item, script_target(item));
+            click_tray(item.message);
+            commands.pop_front();
+            return false; // the caller finds the posted messages
+        }
         // A PM_NOREMOVE observation retains the same target and time unless
         // the application destroys or hides the target before removal.
         if (staged && !script_eligible(item, window(staged->hwnd))) staged.reset();
@@ -4454,6 +4509,7 @@ struct Gui::Impl {
             // pump. A filtered query must never materialize or consume input.
             if (!hwnd && !first && !last && (!peek || !(Word(flags) >> 16)) &&
                 scripted_message(c,output,!peek || (flags&1),ansi)) return 1;
+            if (!hwnd && !first && !last && !q.posted.empty()) continue; // a scripted tray click
             if (peek && !wait) return 0;
             if (c.stopping()) return peek ? 0 : fail(c, 1444, Va(-1));
             if (!appkit_waits(q) && deadline == Clock::time_point::max() && commands.empty() &&
@@ -7248,6 +7304,9 @@ struct Gui::Impl {
         }
         std::optional<Menus::Selection> chosen;
         Word id{};
+        if (logs_dialogs())
+            for (const auto& [number, text] : menus.commands(menu))
+                std::fprintf(stderr, "script: popup menu command %u \"%s\"\n", number, utf8(text).c_str());
         if (!commands.empty() && !staged) {
             const auto& head = commands.front();
             if (head.target == GuiCommand::Target::Class && head.class_name == u"#32768") {
@@ -8488,13 +8547,54 @@ void Gui::library_loaded(std::string_view library) {
     impl_->common_controls |= richedit::library_classes(library);
 }
 
+bool Gui::notify_icon(Call& c, bool wide) {
+    constexpr Word add = 0, modify = 1, remove = 2, set_version = 4; // 3: NIM_SETFOCUS
+    constexpr Word has_message = 1, has_guid = 0x20;
+    const auto operation = Word(c.arg(0));
+    const auto data = c.arg(1);
+    if (!data || operation > set_version) { c.error(87); return false; }
+    // NOTIFYICONDATA for Win64. The text fields double in the Unicode form.
+    const auto size = c.memory.read<Word>(data);
+    const Va version_at = wide ? 816 : 432, guid_at = wide ? 952 : 504;
+    Impl::TrayIcon wanted{c.memory.read<Va>(data + 8), c.memory.read<Word>(data + 16)};
+    const auto flags = c.memory.read<Word>(data + 20);
+    if ((flags & has_guid) && size >= guid_at + 16) {
+        c.memory.read(data + guid_at, wanted.guid.data(), wanted.guid.size());
+        wanted.by_guid = true;
+    }
+    Impl::Guard guard(impl_->user);
+    auto& tray = impl_->tray;
+    // The shell drops the icon of a window that no longer exists.
+    std::erase_if(tray, [&](const auto& icon) { return !impl_->window(icon.hwnd); });
+    const auto found = std::ranges::find_if(tray, [&](const auto& icon) {
+        return wanted.by_guid ? icon.by_guid && icon.guid == wanted.guid
+                              : !icon.by_guid && icon.hwnd == wanted.hwnd && icon.id == wanted.id;
+    });
+    if (operation == add) {
+        if (found != tray.end() || !impl_->window(wanted.hwnd)) return false;
+        if (flags & has_message) wanted.callback = c.memory.read<Word>(data + 24);
+        tray.push_back(wanted);
+        return true;
+    }
+    if (found == tray.end()) return false;
+    if (operation == modify && (flags & has_message)) found->callback = c.memory.read<Word>(data + 24);
+    if (operation == remove) tray.erase(found);
+    if (operation == set_version) {
+        const auto version = c.memory.read<Word>(data + version_at);
+        if (version && version != 3 && version != 4) return false;
+        found->version = version;
+    }
+    return true;
+}
+
 void Gui::script(std::vector<GuiCommand> commands) {
     Impl::Guard guard(impl_->user);
     std::deque<GuiCommand> checked;
     for (auto& item : commands) {
         using Target = GuiCommand::Target;
-        if ((item.target != Target::Main && item.target != Target::Focus && item.target != Target::Class) ||
-            (item.target == Target::Class && item.class_name.empty()) || item.class_name.size() > 256 ||
+        const bool named = item.target == Target::Class || item.target == Target::Title;
+        if ((!named && item.target != Target::Main && item.target != Target::Focus && item.target != Target::Tray) ||
+            (named && item.class_name.empty()) || item.class_name.size() > 256 ||
             item.class_name.find(u'\0') != item.class_name.npos)
             throw std::invalid_argument("invalid guest message target");
         if (item.expected_row) {
@@ -8502,11 +8602,14 @@ void Gui::script(std::vector<GuiCommand> commands) {
                 item.message!=0x1073 || item.wparam>0x7fffffffu || item.expected_row->size()>32767 ||
                 item.expected_row->find(u'\0')!=item.expected_row->npos)
                 throw std::invalid_argument("invalid list row assertion");
+        } else if (item.target == Target::Tray) {
+            if ((item.message != 0x202 && item.message != 0x205) || item.wparam)
+                throw std::invalid_argument("invalid notification icon action");
         } else if (!((item.message == close && !item.wparam) ||
               ((item.message == 0x100 || item.message == 0x101) && item.wparam <= 0xff) ||
               ((item.message == 0x102 || item.message == command) && item.wparam <= 0xffff)))
             throw std::invalid_argument("invalid guest message or parameter");
-        item.class_name = folded(std::move(item.class_name));
+        if (item.target == Target::Class) item.class_name = folded(std::move(item.class_name));
         checked.push_back(std::move(item));
     }
     impl_->commands.swap(checked);

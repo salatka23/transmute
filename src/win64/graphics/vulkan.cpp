@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -501,6 +502,11 @@ struct Vulkan::Impl {
     Va enumerate_extensions(Ctx& x, bool device);
     Va create_instance(Ctx& x, std::size_t index);
     Va create_device(Ctx& x, std::size_t index);
+    // Core features the guest is told about beyond the driver's own.
+    std::atomic<std::uint64_t> profile_features{};
+    void apply_profile(const std::byte* application);
+    std::uint64_t reported_features() const;
+    bool geometry_pipeline(Ctx& x);
     Va allocate_memory(Ctx& x, std::size_t index);
     Va free_memory(Ctx& x, std::size_t index);
     Va map_memory(Ctx& x, void* device, std::uint64_t memory, std::uint64_t offset, Va output);
@@ -864,6 +870,7 @@ Va Vulkan::Impl::create_instance(Ctx& x, std::size_t index) {
     const Va g = x.arg(0);
     auto* s = x.copy_structs(g, std::uint16_t(Ctx::lookup(1u)), 1, false); // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
     if (!s) throw MemoryFault(g, Read);
+    apply_profile(rd<const std::byte*>(s + 24)); // pApplicationInfo
     // ppEnabledExtensionNames: VK_KHR_win32_surface becomes the Metal surface.
     const auto count = rd<std::uint32_t>(s + 48);
     auto* names = rd<const char**>(s + 56);
@@ -894,12 +901,22 @@ Va Vulkan::Impl::create_instance(Ctx& x, std::size_t index) {
     return Va(std::uint32_t(r));
 }
 
-// ---- diagnostic feature pretence ------------------------------------------
-// TRANSMUTE_VULKAN_PRETEND=geometryShader,... advertises the named
-// VkPhysicalDeviceFeatures members although the driver lacks them, and
-// strips them again before vkCreateDevice. It exists only to measure what a
-// guest Vulkan client (DXVK, vkd3d-proton) requires beyond the driver:
-// using a pretended feature still fails or misrenders.
+// ---- reported features ------------------------------------------------------
+// VkPhysicalDeviceFeatures members that the guest sees although the driver
+// lacks them. They are stripped again before vkCreateDevice, and a pipeline
+// with a geometry stage fails with VK_ERROR_FEATURE_NOT_PRESENT. Two sources:
+// - Application profiles, keyed on VkApplicationInfo as in GPU drivers, for
+//   programs that insist on a feature their shaders do without.
+// - TRANSMUTE_VULKAN_PRETEND=geometryShader,... which only measures what a
+//   client (DXVK, vkd3d-proton) requires beyond the driver.
+struct ApplicationProfile {
+    std::string_view application;
+    std::uint64_t features;
+};
+constexpr unsigned geometry_shader = 4;
+// Blender 5 refuses a device without geometry shaders, but only uses them
+// where VK_KHR_fragment_shader_barycentric is missing. MoltenVK has that.
+constexpr ApplicationProfile application_profiles[]{{"Blender",std::uint64_t(1) << geometry_shader}};
 constexpr std::string_view core_features[55]{
     "robustBufferAccess", "fullDrawIndexUint32", "imageCubeArray", "independentBlend", "geometryShader",
     "tessellationShader", "sampleRateShading", "dualSrcBlend", "logicOp", "multiDrawIndirect",
@@ -916,40 +933,67 @@ constexpr std::string_view core_features[55]{
     "sparseResidencyImage3D", "sparseResidency2Samples", "sparseResidency4Samples", "sparseResidency8Samples",
     "sparseResidency16Samples", "sparseResidencyAliased", "variableMultisampleRate", "inheritedQueries"};
 
-static const std::vector<unsigned>& pretended_features() {
-    static const std::vector<unsigned> list = [] {
-        std::vector<unsigned> result;
+static std::uint64_t diagnostic_features() {
+    static const std::uint64_t mask = [] {
+        std::uint64_t result = 0;
         const char* value = std::getenv("TRANSMUTE_VULKAN_PRETEND");
         std::string_view text = value ? value : "";
         while (!text.empty()) {
             const auto comma = text.find(',');
             const auto name = text.substr(0, comma);
             for (unsigned i = 0; i < std::size(core_features); ++i)
-                if (core_features[i] == name) result.push_back(i);
+                if (core_features[i] == name) result |= std::uint64_t(1) << i;
             text = comma == text.npos ? std::string_view{} : text.substr(comma + 1);
         }
-        if (!result.empty())
-            std::fprintf(stderr, "transmute-win64: vulkan-1.dll: pretending %zu unsupported core features "
-                                 "(TRANSMUTE_VULKAN_PRETEND, diagnostics only)\n", result.size());
+        if (result)
+            std::fprintf(stderr, "transmute-win64: vulkan-1.dll: pretending %d unsupported core features "
+                                 "(TRANSMUTE_VULKAN_PRETEND, diagnostics only)\n", std::popcount(result));
         return result;
     }();
-    return list;
+    return mask;
 }
 
-static void pretend_features(Memory& memory, Va features) {
-    for (const auto i : pretended_features()) memory.write<std::uint32_t>(features + 4 * i, 1);
+void Vulkan::Impl::apply_profile(const std::byte* application) {
+    // VkApplicationInfo.pApplicationName
+    const auto* name = application ? rd<const char*>(application + 16) : nullptr;
+    if (!name) return;
+    for (const auto& profile : application_profiles) {
+        if (profile.application != name || (profile_features.fetch_or(profile.features) & profile.features)) continue;
+        std::fprintf(stderr, "transmute-win64: vulkan-1.dll: application profile \"%s\" reports", name);
+        for (unsigned i = 0; i < std::size(core_features); ++i)
+            if (profile.features >> i & 1) std::fprintf(stderr, " %s", core_features[i].data());
+        std::fprintf(stderr, ", which the driver lacks\n");
+    }
 }
 
-static void strip_features(std::byte* features) {
-    if (!features) return;
-    for (const auto i : pretended_features()) wr<std::uint32_t>(features + 4 * i, 0);
+std::uint64_t Vulkan::Impl::reported_features() const { return diagnostic_features() | profile_features.load(); }
+
+template <class Visit> static void each_feature(std::uint64_t mask, Visit visit) {
+    for (; mask; mask &= mask - 1) visit(unsigned(std::countr_zero(mask)));
+}
+
+// VkGraphicsPipelineCreateInfo: 144 bytes, stageCount at 20, pStages at 24.
+// VkPipelineShaderStageCreateInfo: 48 bytes, stage at 20.
+bool Vulkan::Impl::geometry_pipeline(Ctx& x) {
+    const auto count = std::uint32_t(x.arg(2));
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const Va info = x.arg(3) + 144ull * i;
+        const auto stages = x.c.memory.read<std::uint32_t>(info + 20);
+        const auto first = x.c.memory.read<Va>(info + 24);
+        for (std::uint32_t s = 0; first && s < stages; ++s)
+            if (x.c.memory.read<std::uint32_t>(first + 48ull * s + 20) == 8) return true;
+    }
+    return false;
 }
 
 Va Vulkan::Impl::create_device(Ctx& x, std::size_t index) {
     const Va g = x.arg(1);
     auto* s = x.copy_structs(g, std::uint16_t(Ctx::lookup(3u)), 1, false); // VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
     if (!s) throw MemoryFault(g, Read);
-    if (!pretended_features().empty()) {
+    if (const auto reported = reported_features()) {
+        const auto strip_features = [&](std::byte* features) {
+            if (features) each_feature(reported,[&](unsigned i) { wr<std::uint32_t>(features + 4 * i, 0); });
+        };
         // pEnabledFeatures at 64, or a VkPhysicalDeviceFeatures2 in the chain.
         strip_features(rd<std::byte*>(s + 64));
         for (auto* next = rd<std::byte*>(s + 8); next; next = rd<std::byte*>(next + 8))
@@ -1480,9 +1524,16 @@ Va Vulkan::Impl::dispatch(std::size_t index, Ctx& x) {
     if (name == "vkCreateDevice") return create_device(x, index);
     if (name == "vkGetPhysicalDeviceFeatures" || name.starts_with("vkGetPhysicalDeviceFeatures2")) {
         const auto result = command_table[index].thunk(x);
-        if (!pretended_features().empty() && x.arg(1))
-            pretend_features(x.c.memory, x.arg(1) + (name == "vkGetPhysicalDeviceFeatures" ? 0 : 16));
+        const Va features = x.arg(1) + (name == "vkGetPhysicalDeviceFeatures" ? 0 : 16);
+        if (x.arg(1)) each_feature(reported_features(),[&](unsigned i) {
+            x.c.memory.write<std::uint32_t>(features + 4 * i, 1);
+        });
         return result;
+    }
+    if (name == "vkCreateGraphicsPipelines" && (reported_features() >> geometry_shader & 1) && geometry_pipeline(x)) {
+        std::fprintf(stderr, "transmute-win64: vulkan-1.dll: refused a pipeline with a geometry shader\n");
+        for (std::uint32_t i = 0; i < std::uint32_t(x.arg(2)); ++i) x.c.memory.write<Va>(x.arg(5) + 8ull * i, 0);
+        return Va(std::uint32_t(-8)); // VK_ERROR_FEATURE_NOT_PRESENT
     }
     if (name == "vkAllocateMemory") return allocate_memory(x, index);
     if (name == "vkFreeMemory") return free_memory(x, index);

@@ -53,6 +53,13 @@ fetch hyperfine "$gh/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine-v1.19
     3e488eea6d930f54a43b1b2c8c01226286c7c01b5ba7211d7beb9029918a616c zip
 fetch delta "$gh/dandavison/delta/releases/download/0.18.2/delta-0.18.2-x86_64-pc-windows-msvc.zip" \
     6ea59864091b4cfca89d9ee38388ff1a3ccdc8244b6e1cdd5201259de89b0b06 zip
+# DirectDraw: the last GZDoom series with a DirectDraw software renderer
+# (source available, but not all of it under a free licence), and Freedoom.
+fetch gzdoom https://zdoom.org/files/gzdoom/bin/gzdoom-bin-2-1-1-x64.zip \
+    e37d2caa79213dcba5cd671355f871fff9ae4cc993f88360d1fce0dd765fb740 zip
+fetch freedoom "$gh/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.13.0.zip" \
+    3f9b264f3e3ce503b4fb7f6bdcb1f419d93c7b546f4df3e874dd878db9688f59 zip
+test -f "$dir/gzdoom/freedoom1.wad" || cp "$dir/freedoom/freedoom-0.13.0/freedoom1.wad" "$dir/gzdoom/"
 # Second batch (feat/app-blockers): Haskell, MinGW-w64/MSYS2, CMake-built
 # MSVC, Go, Win32/MFC and Qt GUI programs.
 fetch pandoc "$gh/jgm/pandoc/releases/download/3.6/pandoc-3.6-windows-x86_64.zip" \

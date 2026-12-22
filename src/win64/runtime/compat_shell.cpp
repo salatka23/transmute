@@ -5,6 +5,7 @@
 // association exists. Nothing is handed to the host's Launch Services.
 #include "win64/runtime/runtime.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/library_paths.hpp"
 #include "win64/runtime/registry.hpp"
 #include "win64/gui/message_acp.hpp"
 
@@ -19,7 +20,8 @@ using Name = std::string_view;
 using Text = std::u16string;
 
 constexpr Name shell_exec_names[]{"ShellExecuteW","ShellExecuteA","ShellExecuteExW","ShellExecuteExA",
-                                  "SHFileOperationW","SHFileOperationA"};
+                                  "SHFileOperationW","SHFileOperationA",
+                                  "ExtractIconW","ExtractIconA","ExtractIconExW","ExtractIconExA"};
 
 Text lower(Text text) {
     for (auto& c : text) if (c >= u'A' && c <= u'Z') c += 32;
@@ -66,7 +68,7 @@ bool Runtime::shell_exec_export(std::string_view library, std::string_view name)
     return library == "shell32.dll" && std::ranges::find(shell_exec_names, name) != std::end(shell_exec_names);
 }
 
-std::optional<Va> Runtime::shell_exec_api(std::string_view name, Call& c) {
+std::optional<Va> Runtime::shell_exec_api(std::string_view name, Call& c, GuestThread& t) {
     if (std::ranges::find(shell_exec_names, name) == std::end(shell_exec_names)) return std::nullopt;
     const bool wide = name.ends_with('W');
     auto input = [&](Va address) -> Text {
@@ -75,6 +77,7 @@ std::optional<Va> Runtime::shell_exec_api(std::string_view name, Call& c) {
     };
 
     if (name.starts_with("SHFileOperation")) return file_operation(c, wide);
+    if (name.starts_with("ExtractIcon")) return extract_icons(name, c, t, wide);
 
     // Gather the request from ShellExecute's arguments or SHELLEXECUTEINFO.
     const bool extended = name.starts_with("ShellExecuteEx");
@@ -167,6 +170,60 @@ std::optional<Va> Runtime::shell_exec_api(std::string_view name, Call& c) {
     }
     close(process_handle);
     return 42;
+}
+
+// ExtractIcon and ExtractIconEx: icon groups of a PE file, by position or by
+// negative resource identifier. Index -1 asks for the number of groups.
+Va Runtime::extract_icons(std::string_view name, Call& c, GuestThread& t, bool wide) {
+    const bool extended = name.starts_with("ExtractIconEx");
+    const auto file = c.arg(extended ? 0 : 1);
+    const auto index = static_cast<std::int32_t>(c.arg(extended ? 1 : 2));
+    const Va large = extended ? c.arg(2) : 0, small = extended ? c.arg(3) : 0;
+    const auto wanted = extended ? static_cast<std::uint32_t>(c.arg(4)) : 1u;
+    if (!file) { c.error(87); return 0; }
+    const auto path = wide ? c.wide(file) : acp::decode(c.narrow(file));
+    auto storage = scratch(2 * (path.size() + 1));
+    memory_.write(storage.address, path.c_str(), 2 * (path.size() + 1));
+    const std::array<Va, 3> library{storage.address, 0, LibraryPaths::as_datafile};
+    Call loading(memory_, library);
+    const auto module = library_api("LoadLibraryExW", loading, t).value_or(0);
+    if (!module) {
+        c.error(loading.error());
+        if (extended) return 0xffffffffu;
+        return loading.error() == 193 ? 1 : 0; // 1: not an executable, DLL or icon file
+    }
+    std::vector<ResourceApi::Listed> groups;
+    resources_.list(c, module, 14, 0, 1, true, groups); // RT_GROUP_ICON
+    Va result = 0;
+    if (index == -1 && !large && !small) result = groups.size();
+    else {
+        auto load = [&](Va id, Va size) {
+            const std::array<Va, 6> args{module, id, 1, size, size, 0};
+            Call request(memory_, args);
+            return gui_.dispatch("LoadImageW", request).value_or(0);
+        };
+        for (std::uint32_t i = 0; i < wanted; ++i) {
+            Va id = 0;
+            Text label;
+            if (index < 0) { if (!i) id = -Va(std::int64_t(index)); }
+            else if (Va(index) + i < groups.size()) {
+                const auto& group = groups[index + i];
+                if (auto number = std::get_if<std::uint32_t>(&group)) id = *number;
+                else label = std::get<Text>(group);
+            }
+            if (!id && label.empty()) break;
+            auto named = scratch(2 * (label.size() + 1));
+            if (!label.empty()) memory_.write(id = named.address, label.c_str(), 2 * (label.size() + 1));
+            if (!extended) { result = load(id, 32); break; }
+            const Va big = large ? load(id, 32) : 0, little = small ? load(id, 16) : 0;
+            if (!big && !little) break;
+            if (large) memory_.write(large + 8 * i, big);
+            if (small) memory_.write(small + 8 * i, little);
+            ++result;
+        }
+    }
+    unload(t, module);
+    return result;
 }
 
 // SHFileOperation: FO_MOVE 1, FO_COPY 2, FO_DELETE 3, FO_RENAME 4. Source

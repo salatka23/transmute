@@ -276,11 +276,19 @@ void pool() {
     const auto gate = h("CreateEventW", {0, 1, 0, 0});
     const auto entered = h("CreateSemaphoreW", {0, 0, 16, 0});
     const auto done = h.event();
-    const auto work = h("CreateThreadpoolWork", {1, 0x1234, 0});
-    const auto canceled = h("CreateThreadpoolWork", {2, 0x5678, 0});
+    // A pool of four threads, named by a version 1 callback environment.
+    const auto four = h("CreateThreadpool", {0});
+    h("SetThreadpoolThreadMaximum", {four, 4});
+    constexpr Va environment = data + 0x200;
+    h.memory.write(environment, 1u);
+    h.memory.write<Va>(environment + 8, four);
+    const auto work = h("CreateThreadpoolWork", {1, 0x1234, environment});
+    const auto canceled = h("CreateThreadpoolWork", {2, 0x5678, environment});
     std::atomic<unsigned> blockers{}, started{}, timers{}, waits{}, result{};
     check(!h("CreateThreadpoolWork", {0, 0, 0}, 87), "null pool callback");
-    check(!h("CreateThreadpoolTimer", {1, 0, 1}, 50), "unsupported callback environment");
+    check(!h("CreateThreadpoolTimer", {1, 0, 1}, 998), "unreadable callback environment");
+    h.memory.write<Word>(data, 2);
+    check(!h("CreateThreadpoolTimer", {1, 0, data}, 87), "unknown callback environment version");
     h.task = [&](Word id, Va pc, std::span<const Va> args) -> Word {
         check(id > 1, "pool work executed on submitter");
         if (pc == 1) {
@@ -308,7 +316,7 @@ void pool() {
         return 0;
     };
 
-    // Occupy all four workers, then cancel a separate target while its work
+    // Occupy all four threads, then cancel a separate target while its work
     // is still queued. No sleep or ordering assumption about callback starts.
     for (unsigned i = 0; i < 4; ++i) h("SubmitThreadpoolWork", {work});
     for (unsigned i = 0; i < 4; ++i) h.wait(entered);
@@ -323,6 +331,7 @@ void pool() {
     h("CloseThreadpoolWork", {work});
     h("CloseThreadpoolWork", {canceled});
     h("SubmitThreadpoolWork", {work}, 6);
+    h("CloseThreadpool", {four});
 
     const auto timer = h("CreateThreadpoolTimer", {3, 13, 0});
     h.memory.write<Va>(data, Va{1} << 63);

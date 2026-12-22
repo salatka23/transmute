@@ -73,7 +73,6 @@ struct CrtExtraState {
     std::array<LockOwner,8> locks{};
     std::condition_variable lock_wait;
     Va classic_locimp{}, global_locimp{};
-    Va facet_ids{};
     std::array<Va,8> standard_streams{};
     std::array<int,8> standard_opens{};
     std::once_flag msvcp_block_once, msvcp_streams_once;

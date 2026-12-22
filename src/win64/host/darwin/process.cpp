@@ -172,6 +172,13 @@ namespace darwin {
 int inherited_image_descriptor() { return runner_child() ? image_fd : -1; }
 std::uint32_t guest_process_id() { return current_id.load(); }
 std::uint32_t guest_parent_id() { return parent_id.load(); }
+void begin_launch_tree(std::uint32_t id) {
+    // Programs keep process IDs in lock files and temporary names, and take
+    // a lock file with their own ID for a live owner. So the first process
+    // of a tree gets a new ID each time: a multiple of four, as on Windows,
+    // and unrelated to the host's ID.
+    if (!runner_child()) current_id = id ? id : 4*(256+arc4random_uniform(16128));
+}
 
 std::optional<std::u16string> inherited_environment() {
     if (!runner_child()) return std::nullopt;
@@ -202,7 +209,10 @@ std::optional<std::u16string> inherited_environment() {
 }
 
 Identifiers::Identifiers() {
-    if (!runner_child()) return;
+    if (!runner_child()) {
+        next_ = current_id+2; // the root's own ID and its primary thread's
+        return;
+    }
     struct stat status{};
     if (fstat(identifiers_fd,&status) || !S_ISREG(status.st_mode) ||
         status.st_nlink != 0 || status.st_size != 0 || status.st_uid != geteuid() ||
@@ -347,11 +357,12 @@ unsigned Pipe::standard_type(unsigned index) {
 }
 
 Pipe::Ptr Pipe::inherited_stream(unsigned index) {
-    if (!runner_child() && index == 0) {
+    struct stat status{};
+    if (index == 0 && (!runner_child() || (!fstat(0,&status) && S_ISREG(status.st_mode)))) {
         // A top-level runner forwards redirected host input (a pipe, socket
-        // or regular file). Terminals and devices remain an empty stream, so
-        // an unattended launch never waits for interactive input.
-        struct stat status{};
+        // or regular file), and a child forwards an inherited file.
+        // Terminals and devices remain an empty stream, so an unattended
+        // launch never waits for interactive input.
         if (fstat(0,&status) ||
             !(S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode) || S_ISREG(status.st_mode))) return {};
         const int source = fcntl(0,F_DUPFD_CLOEXEC,3);
@@ -380,7 +391,6 @@ Pipe::Ptr Pipe::inherited_stream(unsigned index) {
         return std::move(ends[0]);
     }
     if (!runner_child() || index >= 3) return {};
-    struct stat status{};
     if (fstat(static_cast<int>(index),&status) || !S_ISSOCK(status.st_mode)) return {};
     return Ptr(new Pipe(duplicate(static_cast<int>(index)).release(), !index));
 }
@@ -485,7 +495,8 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     std::vector<Fd> sources;
     for (int i = 0; i < 3; ++i) {
         const auto& redirect = redirects[i];
-        const int from = redirect.pipe ? redirect.pipe->fd_ : redirect.standard;
+        const int from = redirect.pipe ? redirect.pipe->fd_
+            : redirect.file ? redirect.file->descriptor() : redirect.standard;
         if (from < 0) launch.redirect(-1, i);
         else launch.redirect(sources.emplace_back(duplicate(from)).value, i);
     }

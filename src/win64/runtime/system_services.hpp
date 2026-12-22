@@ -24,6 +24,9 @@ public:
     Network network() const;
     // Host mode: event, APC, completion port and service-thunk hooks.
     void bind_network(HostSockets::Hooks hooks);
+    // Processes of one guest process tree share private TCP ports.
+    void join_network(const std::string& group);
+    std::string share_network();
     // Kernel32 handle services (CloseHandle, CreateIoCompletionPort, ...)
     // addressed to a guest socket.
     bool owns_socket(Va handle);

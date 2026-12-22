@@ -12,7 +12,7 @@
 
 namespace transmute::win64 {
 
-namespace darwin { class Child; class DirectoryObserver; class Identifiers; }
+namespace darwin { class Child; class DirectoryObserver; class Identifiers; class PipeDirectory; }
 
 struct FileError : std::runtime_error {
     unsigned code; // Win32 last-error value
@@ -104,6 +104,9 @@ public:
                                std::uint32_t share, std::uint32_t disposition, std::uint32_t flags = 0,
                                const NativeOpen* native = nullptr);
     FileInfo info(std::u16string_view path) const;
+    // The regular file the host attached to a standard stream (0 to 2). It
+    // shares the stream's position. Other kinds of stream are not files.
+    std::shared_ptr<File> standard_stream(unsigned index);
     FileSpace space() const;
     std::vector<FileInfo> find(std::u16string_view pattern) const;
     std::vector<FileInfo> find(const File& directory, std::u16string_view pattern) const;
@@ -138,6 +141,7 @@ private:
     friend class FileSection;
     friend class darwin::DirectoryObserver;
     friend class darwin::Identifiers;
+    friend class darwin::PipeDirectory;
     int state_directory() const;
     int section_descriptor(const File& file, bool writable, std::uint64_t& size) const;
     friend class Registry;

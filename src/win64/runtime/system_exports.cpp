@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/service_table.hpp"
 #include "win64/runtime/shell_strings.hpp"
 #include "win64/runtime/loopback.hpp"
 #include "win64/runtime/resolver.hpp"
@@ -129,6 +130,8 @@ bool Runtime::system_export(Name library, Name name) {
     if (library == "kernel32.dll" && name.starts_with("W") &&
         (name == "WaitOnAddress" || name == "WakeByAddressAll" || name == "WakeByAddressSingle"))
         return false;
+    if (library == "ddrawex.dll") return name == "DllGetClassObject";
+    if (CoreOps::find(library,name)) return true;
     if (compat_export(library,name) || profile_export(library,name) || shell_exec_export(library,name) ||
         fiber_export(library,name) || security_export(library,name) || winrt_export(library,name) ||
         nt_string_export(library,name) || kernel_core_export(library,name) || shlwapi_text_export(library,name) ||
@@ -245,7 +248,7 @@ bool Runtime::system_export(Name library, Name name) {
         name == "GetTokenInformation" || name.starts_with("LookupPrivilegeValue") ||
         name == "AdjustTokenPrivileges" || name.find("Sid") != name.npos || name == "CheckTokenMembership" ||
         name.starts_with("DuplicateToken") || name == "OpenThreadToken" || name == "ImpersonateSelf" ||
-        name == "RevertToSelf" || name == "MapGenericMask" || name == "AccessCheck" ||
+        name == "RevertToSelf" || name == "MapGenericMask" ||
         name.find("SecurityDescriptor") != name.npos ||
         name.starts_with("GetFileSecurity") || name.starts_with("SetFileSecurity"))
         return library == "advapi32.dll";
@@ -286,9 +289,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (DirectWrite::supports(name)) return library == "dwrite.dll";
     if (Direct2D::supports(name)) return library == "d2d1.dll";
     if (GdiPlus::supports(name)) return library == "gdiplus.dll";
-    if (Graphics::direct3d9(name)) return library == "d3d9.dll";
-    if (Graphics::supports(name))
-        return library == (name.starts_with("CreateDXGIFactory") ? "dxgi.dll" : "d3d11.dll");
+    if (Graphics::supports(name)) return library == Graphics::owner(name);
     return kernel;
 }
 

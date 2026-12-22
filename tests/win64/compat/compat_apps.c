@@ -189,12 +189,15 @@ int entry(void) {
     }
 
     // ntdll's object queries, netapi32's workstation, IsTextUnicode.
-    u8 info[64];
+    // A standard stream is an unnamed "File"; its type needs a larger buffer.
+    u8 info[128];
     u32 returned = 0;
     fn query = get("ntdll", "NtQueryObject");
-    if (query(GetStdHandle((u32)-11), 1, info, sizeof info, &returned) || *(u16*)info || returned != 18 ||
+    if (query(GetStdHandle((u32)-11), 1, info, sizeof info, &returned) || *(u16*)info || returned != 16 ||
         query(GetStdHandle((u32)-11), 1, info, 8, &returned) != 0xc0000004u ||
-        query(GetStdHandle((u32)-11), 2, info, sizeof info, (u64)0) != 0xc0000003u) return 36;
+        query(GetStdHandle((u32)-11), 2, info, 64, &returned) != 0xc0000004u || returned != 114 ||
+        query(GetStdHandle((u32)-11), 2, info, sizeof info, (u64)0) || *(u16*)info != 8 ||
+        query(GetStdHandle((u32)-11), 9, info, sizeof info, (u64)0) != 0xc0000003u) return 36;
     u16* group = 0;
     u32 status = 0;
     if (get("netapi32", "NetGetJoinInformation")(0, &group, &status) || status != 2 || !group ||
@@ -216,7 +219,11 @@ int entry(void) {
     fn section = get("gdi32", "CreateDIBSection"), remove = get("gdi32", "DeleteObject");
     handle dib = (handle)section(0, header, 0, &bits, (u64)0, (u64)0);
     if (!dib || !bits || !remove(dib)) return 40;
+    // Masks may overlap, as on Windows, but not be absent.
     header[10] = 0xff;
+    dib = (handle)section(0, header, 0, &bits, (u64)0, (u64)0);
+    if (!dib || !remove(dib)) return 41;
+    header[10] = header[11] = header[12] = 0;
     if (section(0, header, 0, &bits, (u64)0, (u64)0)) return 41;
 
     // Failures as documented: nothing to cancel, no symlink privilege,

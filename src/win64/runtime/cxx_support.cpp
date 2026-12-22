@@ -73,6 +73,9 @@ constexpr Name cvt_u16_slots = "msvcp.facet.sdtor msvcp.facet.incref msvcp.facet
 constexpr Name cvt_u32_slots = "msvcp.facet.sdtor msvcp.facet.incref msvcp.facet.decref "
     "msvcp.cvt.noconv_false msvcp.cvt.utf_max msvcp.cvt.zero msvcp.cvt.u32_in msvcp.cvt.u32_out "
     "msvcp.cvt.unshift_ok msvcp.cvt.u32_length";
+constexpr Name wide_streambuf_slots = "msvcp.wsb.sdtor msvcp.wsb.lock msvcp.wsb.unlock msvcp.wsb.overflow "
+    "msvcp.wsb.pbackfail msvcp.wsb.showmanyc msvcp.wsb.underflow msvcp.wsb.uflow msvcp.wsb.xsgetn "
+    "msvcp.wsb.xsputn msvcp.wsb.seekoff msvcp.wsb.seekpos msvcp.wsb.setbuf msvcp.wsb.sync msvcp.wsb.imbue";
 constexpr ClassSpec class_specs[]{
     {"std::exception", ".?AVexception@std@@", "", 24, exception_slots, true, 0, 0},
     {"std::bad_alloc", ".?AVbad_alloc@std@@", "std::exception", 24, exception_slots, true, 0, 0},
@@ -114,11 +117,22 @@ constexpr ClassSpec class_specs[]{
      "msvcp.ostream.vdtor", false, 16, 4},
     {"std::basic_iostream<char>", ".?AV?$basic_iostream@DU?$char_traits@D@std@@@std@@", "", 0x80,
      "msvcp.iostream.vdtor", false, 32, 4},
+    {"std::basic_streambuf<wchar_t>", ".?AV?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@", "", 0x68,
+     wide_streambuf_slots, false, 0, 0},
+    {"std::basic_ios<wchar_t>", ".?AV?$basic_ios@_WU?$char_traits@_W@std@@@std@@", "std::ios_base", 0x60,
+     "msvcp.wios.sdtor", false, 0, 0},
+    {"std::basic_istream<wchar_t>", ".?AV?$basic_istream@_WU?$char_traits@_W@std@@@std@@", "", 0x78,
+     "msvcp.wistream.vdtor", false, 24, 4},
+    {"std::basic_ostream<wchar_t>", ".?AV?$basic_ostream@_WU?$char_traits@_W@std@@@std@@", "", 0x70,
+     "msvcp.wostream.vdtor", false, 16, 4},
     {"std::locale::facet", ".?AVfacet@locale@std@@", "", 16, facet_slots, false, 0, 0},
     {"std::locale::_Locimp", ".?AV_Locimp@locale@std@@", "std::locale::facet", 56,
      "msvcp.locimp.sdtor msvcp.facet.incref msvcp.facet.decref", false, 0, 0},
     {"std::ctype<char>", ".?AV?$ctype@D@std@@", "std::locale::facet", 48, ctype_slots, false, 0, 0},
     {"std::ctype<wchar_t>", ".?AV?$ctype@_W@std@@", "std::locale::facet", 88, wctype_slots, false, 0, 0},
+    {"std::time_put<char>", ".?AV?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@",
+     "std::locale::facet", 32,
+     "msvcp.facet.sdtor msvcp.facet.incref msvcp.facet.decref msvcp.time_put.do_put", false, 0, 0},
     {"std::codecvt<char,char>", ".?AV?$codecvt@DDU_Mbstatet@@@std@@", "std::locale::facet", 16,
      cvt_char_slots, false, 0, 0},
     {"std::codecvt<wchar_t,char>", ".?AV?$codecvt@_WDU_Mbstatet@@@std@@", "std::locale::facet", 0x3c,

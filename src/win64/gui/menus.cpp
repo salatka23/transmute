@@ -590,6 +590,20 @@ unsigned Menus::style(Va menu) const {
     return it == impl_->menus.end() ? 0 : it->second.details.style;
 }
 
+std::vector<std::pair<unsigned,std::u16string>> Menus::commands(Va menu) const {
+    std::vector<std::pair<unsigned,std::u16string>> found;
+    auto visit = [&](auto&& self, Va id) -> void {
+        const auto it = impl_->menus.find(id);
+        if (it == impl_->menus.end()) return;
+        for (const auto& item : it->second.items) {
+            if (item.submenu) self(self,item.submenu);
+            else if (!(item.type & separator)) found.emplace_back(item.id,item.text);
+        }
+    };
+    visit(visit,menu);
+    return found;
+}
+
 Va Menus::system_menu(Call& c,unsigned style) {
     try {
         auto id=impl_->create();

@@ -218,6 +218,7 @@ static inline float4 d3d_nrm(float4 s) {
     float d = dot(s.xyz, s.xyz);
     return d == 0 ? float4(0) : s * rsqrt(d);
 }
+static inline float4 d3d_project(float4 s) { return s.w == 0 ? float4(0) : s / s.w; }
 )";
 
 std::string number(float value) {
@@ -281,6 +282,7 @@ std::string texture_type(unsigned type) {
     switch (type) {
     case 3: return "texturecube<float>";
     case 4: return "texture3d<float>";
+    case ShadowMap: return "depth2d<float>";
     default: return "texture2d<float>";
     }
 }
@@ -290,6 +292,24 @@ std::string coordinates(unsigned type, const std::string& value) {
     case 3: case 4: return "(" + value + ").xyz";
     default: return "(" + value + ").xy";
     }
+}
+
+// Reads a bound texture. Depth textures compare the third coordinate, as
+// shadow maps do on Direct3D 8 and 9 hardware.
+std::string sample_texture(unsigned type, const std::string& stage, const std::string& coord, const std::string& extra = "") {
+    if (type == ShadowMap)
+        return "float4(s" + stage + ".sample_compare(z" + stage + ", (" + coord + ").xy, saturate((" + coord + ").z)" + extra + "))";
+    return "s" + stage + ".sample(z" + stage + ", " + coordinates(type, coord) + extra + ")";
+}
+
+// Point sprites replace every texture coordinate.
+const char* sprite_coordinates(const PixelLink& link) {
+    return link.point_sprite ? "    in.t0 = in.t1 = in.t2 = in.t3 = in.t4 = in.t5 = in.t6 = in.t7 = float4(sprite, 0, 1);\n" : "";
+}
+
+// D3DTTFF_PROJECTED. The fixed vertex pipeline moves the divisor to w.
+std::string divide(const std::string& coord, bool projected) {
+    return projected ? "d3d_project(" + coord + ")" : coord;
 }
 
 // The common vertex epilogue: half-pixel alignment, fog depth, clipping, size.
@@ -311,7 +331,7 @@ std::string pixel_epilogue(const PixelLink& link, bool fog) {
         case 1: out << "        f = in.fog;\n"; break;
         case 2: out << "        f = exp(-in.fogz * M.fog.z);\n"; break;
         case 3: out << "        f = exp(-(in.fogz * M.fog.z) * (in.fogz * M.fog.z));\n"; break;
-        default: out << "        f = M.fog.y == M.fog.x ? 1.0f : (M.fog.y - in.fogz) / (M.fog.y - M.fog.x);\n"; break;
+        default: out << "        f = M.fog.y == M.fog.x ? float(in.fogz < M.fog.y) : (M.fog.y - in.fogz) / (M.fog.y - M.fog.x);\n"; break;
         }
         out << "        f = saturate(f);\n        o.c0.rgb = mix(M.fog_color.rgb, o.c0.rgb, f);\n    }\n";
     }
@@ -378,7 +398,7 @@ public:
         for (unsigned i = 0; i < 16; ++i)
             if (link.inputs[i] != Attribute::Absent) out << "    v[" << i << "] = float4(in.v" << i << ");\n";
         out << "    float4 r[32] = {};\n    int4 a0 = 0;\n    int aL = 0;\n    bool4 p0 = false;\n";
-        out << "    float4 oPos = float4(0, 0, 0, 1), oFog = 0, oPts = float4(1), oD[2] = {}, oT[8] = {}, o[12] = {};\n";
+        out << "    float4 oPos = float4(0, 0, 0, 1), oFog = 0, oPts = float4(1), oD[2] = {float4(1), float4(0)}, oT[8] = {}, o[12] = {};\n";
         out << body();
         // Copy outputs into varyings.
         if (p.major >= 3) {
@@ -422,17 +442,22 @@ public:
                 }
             }
         }
+        for (unsigned i = 0; i < 16; ++i)
+            if (types[i] == 2 && link.textures[i] == ShadowMap) types[i] = ShadowMap;
         sampler_types = types;
+        projected = link.projected;
         out << prelude << varyings(link.extras, 0, false, link.flat);
         out << pixel_output(link.targets, writes_depth());
         out << "fragment O tm_pixel(V in [[stage_in]], bool front [[front_facing]], "
-               "constant float4* C [[buffer(1)]], constant PixelMisc& M [[buffer(2)]]";
+               "constant float4* C [[buffer(1)]], constant PixelMisc& M [[buffer(2)]]"
+            << (link.point_sprite ? ", float2 sprite [[point_coord]]" : "");
         for (unsigned i = 0; i < 16; ++i) {
             if (!types[i]) continue;
             out << ", " << texture_type(types[i]) << " s" << i << " [[texture(" << i << ")]], sampler z" << i
                 << " [[sampler(" << i << ")]]";
         }
-        out << ") {\n    O o = {};\n    float4 r[32] = {};\n    float4 v[12] = {};\n    float4 t[8] = {};\n";
+        out << ") {\n" << sprite_coordinates(link);
+        out << "    O o = {};\n    float4 r[32] = {};\n    float4 v[12] = {};\n    float4 t[8] = {};\n";
         out << "    float4 tc[8] = {in.t0, in.t1, in.t2, in.t3, in.t4, in.t5, in.t6, in.t7};\n";
         out << "    int aL = 0;\n    bool4 p0 = false;\n    float4 oC[4] = {};\n    float oDepth = in.position.z;\n";
         out << "    float4 bumpenv = 0;\n";
@@ -468,6 +493,7 @@ private:
     std::map<unsigned, std::size_t> labels;
     std::set<unsigned> int_defs, bool_defs;
     std::array<std::uint8_t,16> sampler_types{};
+    std::array<bool,16> projected{};
     bool writes_point_size = false;
     int call_depth = 0;
 
@@ -631,8 +657,8 @@ private:
     }
 
     std::string scalar(const Param& r) {
-        // Replicate-swizzled scalar operand: the first selected component.
-        return "(" + source(r) + ").x";
+        // Replicate-swizzled scalar operand; an unswizzled one reads w.
+        return "(" + source(r) + ").w";
     }
 
     void store(const Instruction& in, const std::string& value) {
@@ -675,8 +701,7 @@ private:
 
     std::string sample(unsigned stage, const std::string& coord, const std::string& extra = "") {
         const auto type = sampler_types[stage & 15] ? sampler_types[stage & 15] : 2;
-        const auto s = std::to_string(stage);
-        return "s" + s + ".sample(z" + s + ", " + coordinates(type, coord) + extra + ")";
+        return sample_texture(type, std::to_string(stage), coord, extra);
     }
 
     void instruction(const Instruction& in) {
@@ -743,7 +768,9 @@ private:
         }
         case Cmp: store(in, "select(" + s(2) + ", " + s(1) + ", " + s(0) + " >= 0)"); return;
         case Cnd:
-            if (v < 0x104) store(in, "select(" + s(2) + ", " + s(1) + ", float4((" + s(0) + ").w > 0.5f))");
+            // Paired with an alpha instruction, the comparison always holds.
+            if (in.coissue && v < 0x104) store(in, s(1));
+            else if (v < 0x104) store(in, "((" + s(0) + ").w > 0.5f ? " + s(1) + " : " + s(2) + ")");
             else store(in, "select(" + s(2) + ", " + s(1) + ", " + s(0) + " > 0.5f)");
             return;
         case Dsx: store(in, "dfdx(" + s(0) + ")"); return;
@@ -934,10 +961,7 @@ private:
         }
     }
 
-    std::string project(unsigned stage, const std::string& coord) {
-        (void)stage;
-        return coord;
-    }
+    std::string project(unsigned stage, const std::string& coord) { return divide(coord, projected[stage & 15]); }
 
     std::string bool_source(const Param& r) {
         std::string value = r.type == ConstBool ? bool_value(r.reg) : "bool(" + source(r) + ".x)";
@@ -1081,7 +1105,8 @@ std::string fixed_vertex_msl(const FixedVertex& f, const VertexLink& link) {
             out << "            }\n        }\n";
         }
         out << "        out.c0 = saturate(float4(ce.rgb + ca.rgb * (F.ambient.rgb + amb) + cd.rgb * dif, cd.a));\n";
-        out << "        out.c1 = saturate(float4(cs.rgb * spe, cs.a));\n    }\n";
+        // Without D3DRS_SPECULARENABLE the vertex color passes through.
+        out << "        out.c1 = saturate(" << (f.highlights ? "float4(cs.rgb * spe, cs.a)" : "specular") << ");\n    }\n";
     } else {
         out << "    out.c0 = saturate(diffuse);\n    out.c1 = saturate(specular);\n";
     }
@@ -1091,9 +1116,10 @@ std::string fixed_vertex_msl(const FixedVertex& f, const VertexLink& link) {
         std::string value;
         unsigned size = 4;
         switch (generation) {
-        case 1: value = "float4(N, 1)"; break;
-        case 2: value = "float4(P, 1)"; break;
+        case 1: value = "float4(N, 1)"; size = 3; break;
+        case 2: value = "float4(P, 1)"; size = 3; break;
         case 3:
+            size = 3;
             value = std::string("float4(reflect(") + (f.local_viewer ? "normalize(P)" : "float3(0, 0, 1)") +
                     ", N), 1)";
             break;
@@ -1108,14 +1134,27 @@ std::string fixed_vertex_msl(const FixedVertex& f, const VertexLink& link) {
             } else value = "float4(0, 0, 0, 1)";
             break;
         }
-        const auto flags = f.texture_flags[s] & 0xff;
-        if (flags && !f.rhw) value = "(F.texture[" + std::to_string(s) + "] * " + expand(value, size) + ")";
+        if (!f.rhw) {
+            // Counts other than 2 to 4 leave the coordinates alone. Unused
+            // components are zero.
+            const bool projected = f.texture_flags[s] & 256;
+            if (const auto count = f.texture_flags[s] & ~256u; count >= 2 && count <= 4) {
+                value = "(F.texture[" + std::to_string(s) + "] * " + expand(value, size) + ")";
+                size = count;
+            }
+            if (size < 4) {
+                const std::string t = "t" + std::to_string(s);
+                out << "    float4 " << t << " = " << value << ";\n";
+                value = "float4(" + t + ".x, " + (size > 1 ? t + ".y" : "0") + ", " + (size > 2 ? t + ".z" : "0") + ", " +
+                        (projected ? t + "[" + std::to_string(size - 1) + "]" : "0") + ")";
+            }
+        }
         out << "    out.t" << s << " = " << value << ";\n";
     }
     // Vertex fog.
     if (f.vertex_fog && !f.rhw) {
         out << "    {\n        float d = " << (f.range_fog ? "length(P)" : "fabs(P.z)") << ";\n";
-        if (f.vertex_fog == 3) out << "        out.fog = M.fog.y == M.fog.x ? 1.0f : (M.fog.y - d) / (M.fog.y - M.fog.x);\n";
+        if (f.vertex_fog == 3) out << "        out.fog = M.fog.y == M.fog.x ? 0.0f : (M.fog.y - d) / (M.fog.y - M.fog.x);\n";
         else if (f.vertex_fog == 1) out << "        out.fog = exp(-d * M.fog.z);\n";
         else out << "        out.fog = exp(-(d * M.fog.z) * (d * M.fog.z));\n";
         out << "        out.fog = saturate(out.fog);\n    }\n";
@@ -1133,7 +1172,8 @@ std::string fixed_vertex_msl(const FixedVertex& f, const VertexLink& link) {
 std::string fixed_pixel_msl(const FixedPixel& f, const PixelLink& link) {
     std::ostringstream out;
     out << prelude << varyings({}, 0, false, link.flat) << pixel_output(link.targets, false);
-    out << "fragment O tm_pixel(V in [[stage_in]], constant PixelMisc& M [[buffer(2)]]";
+    out << "fragment O tm_pixel(V in [[stage_in]], constant PixelMisc& M [[buffer(2)]]"
+        << (link.point_sprite ? ", float2 sprite [[point_coord]]" : "");
     unsigned active = 0;
     while (active < 8 && f.stages[active].color_op > 1) ++active;
     auto uses_texture = [&](const FixedStage& s) {
@@ -1150,8 +1190,9 @@ std::string fixed_pixel_msl(const FixedPixel& f, const PixelLink& link) {
         out << ", " << texture_type(f.stages[s].texture) << " s" << s << " [[texture(" << s << ")]], sampler z" << s
             << " [[sampler(" << s << ")]]";
     }
-    out << ") {\n    O o = {};\n    float4 diffuse = in.c0, specular = in.c1, current = in.c0, temp = 0;\n";
+    out << ") {\n" << sprite_coordinates(link) << "    O o = {};\n    float4 diffuse = in.c0, specular = in.c1, current = in.c0, temp = 0;\n    float bump_luminance = 1;\n";
     out << "    float4 tc[8] = {in.t0, in.t1, in.t2, in.t3, in.t4, in.t5, in.t6, in.t7};\n";
+    bool dimmed = false;               // the stage before scales this one's texture
     for (unsigned s = 0; s < active; ++s) {
         auto st = f.stages[s];
         const auto n = std::to_string(s);
@@ -1166,10 +1207,10 @@ std::string fixed_pixel_msl(const FixedPixel& f, const PixelLink& link) {
         }
         out << "    {\n        float4 tex = float4(1);\n";
         if (uses_texture(st) && st.texture) {
-            std::string coord = "tc[" + n + "]";
-            if (st.projected > 1) coord = "(" + coord + " / " + coord + "[" + std::to_string(st.projected - 1) + "])";
-            out << "        tex = s" << n << ".sample(z" << n << ", " << coordinates(st.texture, coord) << ");\n";
+            out << "        tex = " << sample_texture(st.texture, n, divide("tc[" + n + "]", st.projected)) << ";\n";
+            if (dimmed) out << "        tex.rgb *= bump_luminance;\n";
         }
+        dimmed = false;
         auto arg = [&](std::uint8_t a, bool alpha) {
             std::string v;
             switch (a & 0xf) {
@@ -1219,6 +1260,10 @@ std::string fixed_pixel_msl(const FixedPixel& f, const PixelLink& link) {
             if (s + 1 < 8) {
                 const auto next = std::to_string(s + 1);
                 out << "        tc[" << next << "].xy += M.bump[" << n << "].xy * tex.x + M.bump[" << n << "].zw * tex.y;\n";
+            }
+            if (st.color_op == 23) {
+                out << "        bump_luminance = saturate(tex.z * M.luminance[" << n << "].x + M.luminance[" << n << "].y);\n";
+                dimmed = true;
             }
             out << "    }\n";
             continue;
