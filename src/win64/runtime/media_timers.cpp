@@ -37,7 +37,7 @@ template <class F> auto with(Context& x, F&& f) { return CoreOps::with_state<Tim
 Va run(Context& x) {
     const auto wake = x.arg(0);
     const auto thread = CoreOps::invoke(x,K,"GetCurrentThreadId",{});
-    for (;;) {
+    while (!x.t.exited) { // the process may end while this thread waits
         std::optional<Timer> due;
         Dword wait = 5000;
         with(x,[&](Timers& s) {
@@ -61,6 +61,7 @@ Va run(Context& x) {
         });
         if (!due) {
             const auto idle = CoreOps::invoke(x,K,"WaitForSingleObject",{wake,wait}) != 0;
+            if (x.t.exited) return 0;
             const bool over = with(x,[&](Timers& s) {
                 if (!idle || !s.list.empty()) return false;
                 s.thread = false; // the next timer starts another
@@ -83,6 +84,7 @@ Va run(Context& x) {
             });
         }
     }
+    return 0;
 }
 
 Va start(Context& x) { // timeSetEvent(delay, resolution, function or event, user, flags)

@@ -158,6 +158,7 @@ std::span<const CoreOps::Entry> CoreOps::pool() {
                 if (!io->expected && !io->running) return 0;
             }
             invoke(x,K,"Sleep",{1});
+            if (x.t.exited) return 0;
         }
     };
     static constexpr auto io_create = [](Context& x, Va file, Va callback, Va context, bool native) -> Va {
