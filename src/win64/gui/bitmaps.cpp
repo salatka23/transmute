@@ -74,8 +74,11 @@ void check(const Header& info, bool palette = false, Memory* memory = nullptr, V
         const auto masks = memory->read<std::array<Word,3>>(at + 40);
         bitfields = masks == std::array<Word,3>{0xff0000, 0xff00, 0xff};
     }
+    // Run lengths always go from the bottom row to the top.
+    const bool runs = memory && palette && info.height > 0 &&
+                      ((info.compression == 1 && d == 8) || (info.compression == 2 && d == 4));
     if ((info.size != 40 && !extended) || !valid(info.width, magnitude(info.height)) || info.planes != 1 ||
-        (info.compression && !bitfields) || !(d == 24 || d == 32 || (palette && (d == 1 || d == 4 || d == 8))))
+        (info.compression && !bitfields && !runs) || !(d == 24 || d == 32 || (palette && (d == 1 || d == 4 || d == 8))))
         throw Invalid{};
 }
 
@@ -159,12 +162,73 @@ void decode_indexed(std::span<Color> row, const Byte* p, int depth, const std::v
     }
 }
 
-// Any uncompressed 1, 4, 8, 24 or 32 bpp DIB, colour table included.
+// The colours a DIB of 1, 4 or 8 bpp gets when its bitmap has none of its
+// own: black and white, the sixteen VGA colours, or a 6x6x6 cube and grays.
+std::vector<Color> standard_colors(int depth) {
+    if (depth == 1) return {0, white};
+    if (depth == 4) return {0, 0x80, 0x8000, 0x8080, 0x800000, 0x800080, 0x808000, 0x808080,
+                            0xc0c0c0, 0xff, 0xff00, 0xffff, 0xff0000, 0xff00ff, 0xffff00, 0xffffff};
+    std::vector<Color> table;
+    for (Color b = 0; b < 6; ++b)
+        for (Color g = 0; g < 6; ++g)
+            for (Color r = 0; r < 6; ++r) table.push_back((b * 51) << 16 | (g * 51) << 8 | r * 51);
+    for (Color i = 1; i <= 40; ++i) table.push_back((i * 6) * 0x10101);
+    return table;
+}
+
+Byte closest(std::span<const Color> table, Color color) {
+    Byte best = 0;
+    long distance = std::numeric_limits<long>::max();
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        long d = 0;
+        for (int shift : {0, 8, 16}) {
+            const long delta = long((table[i] >> shift) & 255) - long((color >> shift) & 255);
+            d += delta * delta;
+        }
+        if (d < distance) { distance = d; best = Byte(i); }
+    }
+    return best;
+}
+
+// BI_RLE8 and BI_RLE4: pairs of a count and a value; a count of zero starts
+// an escape: end of line, end of bitmap, a move, or pixels as they are.
+Image read_runs(Memory& memory, const Header& h, const std::vector<Color>& table, Va bits) {
+    std::vector<Byte> data(std::min<Word>(h.length, 64 << 20));
+    memory.read(bits, data.data(), data.size());
+    Image image(h.width, h.height);
+    int x = 0, y = h.height - 1;
+    const auto put = [&](unsigned index) {
+        if (x < h.width && y >= 0) image.at(x, y) = index < table.size() ? table[index] : 0;
+        ++x;
+    };
+    const auto pixel = [&](Byte value, int i) { put(h.depth == 8 ? value : i & 1 ? value & 15 : value >> 4); };
+    for (std::size_t at = 0; at + 1 < data.size();) {
+        const int count = data[at], value = data[at + 1];
+        at += 2;
+        if (count) { for (int i = 0; i < count; ++i) pixel(Byte(value), i); continue; }
+        if (value == 0) { x = 0; --y; }
+        else if (value == 1) break;
+        else if (value == 2) {
+            if (at + 1 >= data.size()) break;
+            x += data[at], y -= data[at + 1];
+            at += 2;
+        } else {
+            const std::size_t bytes = h.depth == 8 ? std::size_t(value) : (std::size_t(value) + 1) / 2;
+            if (at + bytes > data.size()) break;
+            for (int i = 0; i < value; ++i) pixel(data[at + std::size_t(h.depth == 8 ? i : i / 2)], i);
+            at += (bytes + 1) & ~std::size_t{1};
+        }
+    }
+    return image;
+}
+
+// Any 1, 4, 8, 24 or 32 bpp DIB, colour table included.
 Image read_dib(Memory& memory, Va info_at, Va bits) {
     const auto h = memory.read<Header>(info_at);
     check(h, true, &memory, info_at);
     if (h.depth > 8) return read_image(memory, bits, h.width, h.height, h.depth);
     const auto table = color_table(memory, info_at, h);
+    if (h.compression) return read_runs(memory, h, table, bits);
     Image image(h.width, magnitude(h.height));
     const auto pitch = stride(h.width, h.depth);
     std::vector<Byte> row(std::size_t(pitch), 0);
@@ -213,16 +277,7 @@ struct Bitmap {
     Byte nearest(Color color) {
         color &= 0xffffff;
         if (auto it = nearest_cache.find(color); it != nearest_cache.end()) return it->second;
-        Byte best = 0;
-        long distance = std::numeric_limits<long>::max();
-        for (std::size_t i = 0; i < palette.size(); ++i) {
-            long d = 0;
-            for (int shift : {0, 8, 16}) {
-                const long delta = long((palette[i] >> shift) & 255) - long((color >> shift) & 255);
-                d += delta * delta;
-            }
-            if (d < distance) { distance = d; best = Byte(i); }
-        }
+        const Byte best = closest(palette, color);
         if (nearest_cache.size() > 4096) nearest_cache.clear();
         nearest_cache.emplace(color, best);
         return best;
@@ -733,13 +788,30 @@ struct Bitmaps::Impl {
             c.memory.write(c.arg(5), output);
             return 1;
         }
-        check(info, !get, &c.memory, c.arg(5));
-        const auto table = color_table(c.memory, c.arg(5), info);
+        check(info, true, &c.memory, c.arg(5));
+        if (get && info.depth <= 8 && info.compression) throw Invalid{50}; // run lengths are only read
+        std::vector<Color> table;
+        std::map<Color, Byte> indices;
+        if (get && info.depth <= 8) {
+            // The bitmap's own colours at the same depth, else fixed ones.
+            const bool own = bm.info.depth == info.depth && !bm.palette.empty();
+            table = own ? bm.palette : standard_colors(info.depth);
+            for (std::size_t i = 0; i < table.size(); ++i)
+                c.memory.write<Word>(c.arg(5) + info.size + 4 * i,
+                                     (table[i] & 255) << 16 | (table[i] & 0xff00) | ((table[i] >> 16) & 255));
+        } else table = color_table(c.memory, c.arg(5), info);
         const Word start = Word(c.arg(2));
         if (!c.arg(4) || start >= Word(area.bottom) || info.width != area.right ||
             magnitude(info.height) != area.bottom) throw Invalid{};
         const int count = int(std::min(Word(c.arg(3)), Word(area.bottom) - start));
         if (!count) return 0;
+        if (!get && info.compression && info.depth <= 8) {
+            if (start || count != area.bottom) throw Invalid{50}; // a part of a run-length image
+            auto all = read_runs(c.memory, info, table, c.arg(4));
+            for (int y = 0; y < area.bottom; ++y)
+                bm.blend_row({0, y, area.right, y + 1}, {&all.at(0, y), std::size_t(area.right)}, true);
+            return count;
+        }
         const int pitch = stride(info.width, info.depth);
         std::vector<Byte> data(pitch);
         std::vector<Color> colors(info.width);
@@ -748,7 +820,14 @@ struct Bitmaps::Impl {
             Rect line{0, y, area.right, y + 1};
             if (get) {
                 bm.blend_row(line, colors, false);
-                encode(data.data(), colors, info.depth);
+                if (info.depth <= 8) {
+                    std::ranges::fill(data, Byte{});
+                    for (int x = 0; x < info.width; ++x) {
+                        const auto [known, fresh] = indices.try_emplace(colors[std::size_t(x)] & 0xffffff);
+                        if (fresh) known->second = closest(table, known->first);
+                        data[std::size_t(x * info.depth / 8)] |= Byte(known->second << (8 - info.depth - (x * info.depth) % 8));
+                    }
+                } else encode(data.data(), colors, info.depth);
                 c.memory.write(c.arg(4) + i * pitch, data.data(), data.size());
             } else {
                 c.memory.read(c.arg(4) + i * pitch, data.data(), data.size());
