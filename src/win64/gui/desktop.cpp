@@ -54,6 +54,8 @@ unsigned metric(int i, Rect bounds = screen, unsigned resolution = dpi) {
     case 38: case 39: return scaled(75);
     case 43: return 3;
     case 45: case 46: return 2;
+    case 47: case 57: return scaled(154) + 6;
+    case 48: case 58: return scaled(22) + 6;
     case 49: case 50: return scaled(16);
     case 51: return scaled(22) + 1;
     case 52: case 53: return scaled(22);

@@ -16,7 +16,8 @@ constexpr unsigned composition_disabled = 0x80263001u;
 // and receive WM_THEMECHANGED, as it would when disabling styles at runtime.
 struct State {
     std::u16string app, classes;
-    unsigned texture{}, color_key{}, alpha{255}, layer_flags{}, nonclient{};
+    unsigned texture{}, color_key{}, alpha{}, layer_flags{}, nonclient{};
+    bool layered{}; // SetLayeredWindowAttributes was called
 };
 
 inline bool supports(std::string_view name) {

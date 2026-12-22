@@ -37,6 +37,7 @@ struct State {
 struct Extra {
     std::optional<std::u16string> shutdown_reason;
     Word help_context{}, control_dpi{}, dialog_dpi{};
+    bool flashed{}; // FlashWindow: the caption shows the other state
     std::vector<std::array<Word, 3>> gestures; // GESTURECONFIG: id, want, block
 };
 
@@ -49,7 +50,7 @@ constexpr std::string_view names[]{
     "DefRawInputProc", "RegisterShellHookWindow", "DeregisterShellHookWindow", "DisableProcessWindowsGhosting",
     "DlgDirListA", "DlgDirListW", "DlgDirListComboBoxA", "DlgDirListComboBoxW", "DlgDirSelectExA", "DlgDirSelectExW",
     "DlgDirSelectComboBoxExA", "DlgDirSelectComboBoxExW", "DrawCaption", "EnableMouseInPointer", "EndTask",
-    "EnumDesktopWindows", "ExcludeUpdateRgn", "GetAltTabInfoA", "GetAltTabInfoW", "GetCurrentInputMessageSource",
+    "EnumDesktopWindows", "ExcludeUpdateRgn", "FlashWindow", "FlashWindowEx", "GetAltTabInfoA", "GetAltTabInfoW", "GetCurrentInputMessageSource",
     "GetDialogControlDpiChangeBehavior", "SetDialogControlDpiChangeBehavior", "GetDialogDpiChangeBehavior",
     "SetDialogDpiChangeBehavior", "GetDisplayAutoRotationPreferences", "SetDisplayAutoRotationPreferences",
     "GetDoubleClickTime", "SetDoubleClickTime", "GetKBCodePage", "GetKeyboardType", "GetMouseMovePointsEx",
@@ -192,11 +193,11 @@ struct Services {
         std::vector<Hwnd> targets;
         for (auto id : ids)
             if (auto w = gui.window(id); w && (w->style & 0x10000000) && !(w->style & 0x20000000) && !w->message_only &&
-                !((how & 2) && (w->style & 0x08000000)) &&          // MDITILE_SKIPDISABLED
-                (parent || w->style & 0x00040000 || (w->style & 0xc00000) == 0xc00000))
+                w->parent == parent && (w->style & 0xc00000) == 0xc00000 &&
+                !((how & 2) && (w->style & 0x08000000)))            // MDITILE_SKIPDISABLED
                 targets.push_back(w);
         const int n = int(targets.size());
-        int row = 0, column = 0;
+        int row = 0, column = 0, x = room.left, y = room.top;
         int columns = 1;
         while (columns * columns < n) ++columns;
         if (how & 1) while (columns > 1 && columns * columns > n) --columns; // MDITILE_HORIZONTAL: wide tiles
@@ -205,20 +206,24 @@ struct Services {
             if (!gui.window(w->hwnd)) continue;
             Rect r;
             if (cascade) {
-                const int step = metric(4) + metric(33);            // SM_CYCAPTION + SM_CYSIZEFRAME
-                const int most = std::max(1, std::min(width(room), height(room)) / (4 * step));
-                const int at = i % most * step;
-                r = {room.left + at, room.top + at, room.left + at + width(room) * 3 / 4, room.top + at + height(room) * 3 / 4};
+                const int step = metric(4) + metric(8);             // SM_CYCAPTION + SM_CYDLGFRAME
+                const int wide = width(room) * 3 / 4, high = height(room) * 3 / 4;
+                if (x + wide > room.right) x = room.left;
+                if (y + high > room.bottom) y = room.top;
+                r = {x, y, x + wide, y + high};
+                x += step;
+                y += step;
             } else {
                 // The last columns take one more row when the windows do not fill a square.
                 const int base = n / columns, extra = n % columns;
                 const int rows = base + (column >= columns - extra ? 1 : 0);
-                r = {room.left + width(room) * column / columns, room.top + height(room) * row / rows,
-                     room.left + width(room) * (column + 1) / columns, room.top + height(room) * (row + 1) / rows};
+                const int wide = width(room) / columns, high = height(room) / rows;
+                r = {room.left + wide * column, room.top + high * row, room.left + wide * (column + 1), room.top + high * (row + 1)};
                 if (++row == rows) { row = 0; ++column; }
             }
             if (w->style & 0x01000000) gui.display(c, w, 9);
-            gui.position(c, w, {w->hwnd, 0, r.left, r.top, width(r), height(r), cascade ? 0x10u : 0x14u});
+            const Word fixed = w->style & 0x00040000 ? 0 : 1;       // without WS_THICKFRAME the size stays
+            gui.position(c, w, {w->hwnd, 0, r.left, r.top, width(r), height(r), (cascade ? 0x10u : 0x14u) | fixed});
         }
         return Va(n);
     }
@@ -327,6 +332,16 @@ struct Services {
         else if (scroll.arrows == 3 || (object == -4 && (win->style & 0x08000000))) info.state[0] = 1;
         c.memory.write(c.arg(2), info);
         return 1;
+    }
+
+    // Whether the window looked active before. The caption is not drawn
+    // here, so only this state changes; FLASHW_STOP (0) restores it.
+    Va flash(const Hwnd& win, Word how) {
+        auto& flashed = gui.extra(win).flashed;
+        const bool active = gui.input_of(win).active == win->hwnd;
+        const bool before = active != flashed;
+        flashed = how && !flashed;
+        return before;
     }
 
     Va title_bar(const Hwnd& win) {
@@ -570,6 +585,16 @@ struct Services {
             gui.nested("DeleteObject", c, {region});
             return kind ? result : 0;
         }
+        if (name == "FlashWindowEx") {
+            struct Request { Word size, pad; Va hwnd; Word flags, count, timeout, tail; };
+            static_assert(sizeof(Request) == 32);
+            Request request;
+            try { request = c.memory.read<Request>(c.arg(0)); }
+            catch (const MemoryFault&) { return fail(998); }
+            const auto win = gui.window(request.hwnd);
+            if (request.size != sizeof(Request) || !win) return fail(87);
+            return flash(win, request.flags & 7);
+        }
         if (name == "UserHandleGrantAccess") return gui.window(c.arg(0)) ? 1 : fail(1400);
 
         // The first argument is a window.
@@ -592,6 +617,7 @@ struct Services {
                 if (auto w = gui.window(id); w->parent == win->hwnd && (w->style & 0x20000000)) return metric(39);
             return 0;
         }
+        if (name == "FlashWindow") return flash(win, Word(c.arg(1)) ? 1 : 0);
         if (name == "CloseWindow") { gui.display(c, win, 6); return 1; }
         if (name.ends_with("GestureConfig")) return gestures(win);
         if (name == "RegisterShellHookWindow") { state.shell_hooks.insert(win->hwnd); return 1; }
@@ -618,7 +644,8 @@ struct Services {
         if (name == "InternalGetWindowIcon") {
             const Word kind = Word(c.arg(1));
             if (kind > 2) return fail(87);
-            const auto icon = gui.window_icon(win, kind);
+            auto icon = gui.window_icon(win, kind);
+            if (!icon) icon = gui.nested("LoadIconW", c, {0, 32512}); // IDI_APPLICATION
             return icon ? gui.nested("CopyIcon", c, {icon}) : 0;
         }
         if (name.find("LogicalPoint") != name.npos || name.find("PhysicalPoint") != name.npos)

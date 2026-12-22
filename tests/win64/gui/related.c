@@ -93,7 +93,8 @@ int entry(void) {
         !EnumThreadWindows(GetCurrentThreadId(),visit,0) || thread_mask != 3) return 4;
     point client = {12,15}, screen = {22,35};
     if (ChildWindowFromPointEx(root,client,0) != pane || WindowFromPoint(screen) != child) return 5;
-    if (EnableWindow(pane,0) || IsWindowEnabled(pane) || IsWindowEnabled(child) ||
+    /* IsWindowEnabled reports the window's own state, not that of its disabled parent. */
+    if (EnableWindow(pane,0) || IsWindowEnabled(pane) || !IsWindowEnabled(child) ||
         ChildWindowFromPointEx(root,client,2) != root || !EnableWindow(pane,1) ||
         enable_order != 123 || !IsWindowEnabled(child)) return 6;
     if (SetParent(pane,child) || GetParent(pane) != root || SetParent(pane,other) != root ||

@@ -379,7 +379,10 @@ struct Menus::Impl {
         auto handle = c.arg(0);
         if (name == "LoadMenuW" || name == "LoadMenuA") return load(c, handle, c.arg(1), name.ends_with('A'));
         if (name == "LoadMenuIndirectW" || name == "LoadMenuIndirectA") return parse(c, handle, max_template);
-        if (name == "IsMenu") return menus.contains(handle);
+        if (name == "IsMenu") {
+            if (!menus.contains(handle)) { c.error(1401); return 0; }
+            return 1;
+        }
         if (name == "LoadAcceleratorsW" || name == "LoadAcceleratorsA")
             return accelerators(c,handle,c.arg(1),name.ends_with('A'));
         if (name == "CreateAcceleratorTableW" || name == "CreateAcceleratorTableA") {
