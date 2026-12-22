@@ -78,9 +78,11 @@ struct GuestThread {
         Va sp;
         const Cpu& caller;
         const CallbackFrame* previous;
+        bool guarded; // an exception ends the callback instead of passing it
     };
     const CallbackFrame* bridge{};
     bool unwind_bridge(Cpu& cursor) const;
+    bool guarded_bridge(const Cpu& cursor) const;
     // True when the guest has moved RSP above the innermost callback frame
     // on the same stack without returning through it, for example a
     // context restore performed entirely in guest code.
@@ -96,6 +98,9 @@ struct GuestThread {
     void complete(Va result);
     void run_until_return();
     Va call(Va address, std::span<const Va> arguments, bool nested = true, const Cpu* unwind_caller = nullptr);
+    // As if the callback ran inside __try/__except(EXCEPTION_EXECUTE_HANDLER):
+    // an exception it does not handle ends it with the result zero.
+    Va call_guarded(Va address, std::span<const Va> arguments);
     Va call_fp(Va address, std::span<const Va> arguments, const CallbackFp& layout);
 
     // Entry state of a thread procedure (at most four register arguments)
@@ -106,7 +111,7 @@ struct GuestThread {
 
 private:
     Va invoke(Va address, std::span<const Va> arguments, bool nested, const Cpu* unwind_caller,
-              const CallbackFp* layout);
+              const CallbackFp* layout, bool guarded = false);
 };
 
 } // namespace transmute::win64

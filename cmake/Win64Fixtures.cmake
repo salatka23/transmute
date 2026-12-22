@@ -716,6 +716,17 @@ win64_fixture(nonclient SOURCE "${gui_tests}/nonclient.c" SUBSYSTEM windows
 add_test(NAME win64_gui_nonclient COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/nonclient.exe" "${CMAKE_CURRENT_BINARY_DIR}" "non-client area OK")
 set_tests_properties(win64_gui_nonclient PROPERTIES TIMEOUT 90)
+win64_import_library(activation_user32 "${gui_tests}")
+win64_fixture(activation SOURCE "${gui_tests}/activation.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/activation_user32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_activation COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/activation.exe" "${CMAKE_CURRENT_BINARY_DIR}" "activation OK")
+win64_fixture(timer_faults SOURCE "${gui_tests}/timer_faults.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${crt_lib}" "${guest_dir}/activation_user32.lib" HEADERS "${api_header}"
+    FLAGS -fms-extensions -funwind-tables -fexceptions -fasync-exceptions)
+add_test(NAME win64_gui_timer_faults COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/timer_faults.exe" "${CMAKE_CURRENT_BINARY_DIR}" "timer faults OK")
+set_tests_properties(win64_gui_activation win64_gui_timer_faults PROPERTIES TIMEOUT 90)
 win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")

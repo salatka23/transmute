@@ -35,6 +35,7 @@ struct State {
     Units units;
     Va own_font{};
     Word default_id{};
+    Va saved_focus{}; // the control that had the focus when the dialog became inactive
     bool modal{};
     std::optional<Va> result;
 };

@@ -31,6 +31,7 @@
 #include "win64/gui/regions.hpp"
 #include "win64/gui/spooler.hpp"
 #include "win64/gui/characters.hpp"
+#include "win64/gui/scratch.hpp"
 #include "win64/gui/stations.hpp"
 #include "win64/gui/accessibility.hpp"
 #include "win64/gui/dde.hpp"
@@ -77,7 +78,6 @@ enum : Word {
 constexpr Word visible = 0x10000000, child_style = 0x40000000;
 constexpr Word minimized = 0x20000000, maximized = 0x01000000, disabled = 0x08000000;
 constexpr Word invalid_color = 0xffffffff;
-constexpr Va scratch = 0x60000000000;
 
 // Win64 structures live only in Memory. No HWND, HDC or pointer passed to
 // a window procedure can be interpreted as a native AppKit object.
@@ -196,25 +196,6 @@ struct Staging {
         throw std::runtime_error("metafile staging exhausted");
     }
     ~Staging() { memory.unmap(address, length); }
-};
-
-struct Scratch {
-    Memory& memory;
-    Va address = scratch, length;
-    explicit Scratch(Memory& m, Va bytes = page_size)
-        : memory(m), length((bytes + page_size - 1) & ~(page_size - 1)) {
-        // Nested callbacks can have multiple live structures and strings.
-        while (address <= scratch + 0x100000 - length) {
-            const auto part = memory.region(address);
-            if (!part.allocation_base && part.end - address >= length) {
-                memory.map(address, length, Read | Write);
-                return;
-            }
-            address = part.end;
-        }
-        throw std::runtime_error("GUI callback nesting limit");
-    }
-    ~Scratch() { memory.unmap(address, length); }
 };
 
 struct Subclass {
@@ -353,11 +334,13 @@ struct Gui::Impl {
     Menus menus;
     InputMethod input;
     gdi::Bitmaps bitmaps;
-    Va focus{}, capture{};
     window_classes::Registry class_table;
     handles::Sequence<Hwnd> windows{table};
     std::vector<Va> order;
-    Va active_window{}, update_lock{};
+    Va update_lock{};
+    // GetForegroundWindow, and the thread that receives keyboard input.
+    Va foreground{};
+    Word foreground_thread{};
     handles::Map<std::vector<WindowPos>> deferred{table};
     std::map<std::u16string, Word> registered;
     std::atomic<Word> common_controls{};
@@ -492,7 +475,8 @@ struct Gui::Impl {
     // (SendNotifyMessage, SendMessageCallback). The receiver delivers it
     // while it retrieves or waits for messages, or itself sends one.
     struct Transfer {
-        enum Kind { send, notify, callback };
+        // `activation`: the receiver changes its own active window to `hwnd`.
+        enum Kind { send, notify, callback, activation };
         Va hwnd{};
         Word id{};
         Va w{}, l{};
@@ -506,6 +490,7 @@ struct Gui::Impl {
     using TransferRef = std::shared_ptr<Transfer>;
 
     // Every guest thread gets its queue on first use of USER or GDI.
+    struct InputState { Va active{}, focus{}, capture{}; };
     struct ThreadQueue {
         Word id{};
         std::deque<Posted> posted;
@@ -518,7 +503,8 @@ struct Gui::Impl {
         // classes reported by the last GetQueueStatus.
         Word fresh{}, reported_levels{};
         Word message_time{};
-        Word attached{};                    // AttachThreadInput partner
+        // Active, focus and capture windows, shared by attached threads.
+        std::shared_ptr<InputState> input = std::make_shared<InputState>();
         // Thread hooks. WH_GETMESSAGE, CALLWNDPROC and CALLWNDPROCRET run
         // in this thread. Kinds that no offscreen event triggers (keyboard,
         // mouse, message filter, idle, debug, shell) are kept so that
@@ -531,6 +517,7 @@ struct Gui::Impl {
         bool main{};                        // the host main thread
     };
     std::map<Word, std::unique_ptr<ThreadQueue>> queues;
+    std::set<std::pair<Word, Word>> attachments; // AttachThreadInput
     std::function<std::size_t()> thread_count;
     // Short slices let a blocked thread notice process teardown.
     static constexpr auto wait_slice = std::chrono::milliseconds(100);
@@ -548,6 +535,12 @@ struct Gui::Impl {
         if (offscreen::main_thread()) q.main = true;
         return q;
     }
+    InputState& input_of(Word thread) { return *queue_of(thread).input; }
+    InputState& input_of(const Hwnd& win) { return input_of(win->thread_id); }
+    InputState& input_of(Call& c) { return input_of(c.thread_id()); }
+    bool focused(const Hwnd& win) { return input_of(win).focus == win->hwnd; }
+    bool captured(const Hwnd& win) { return input_of(win).capture == win->hwnd; }
+
     ThreadQueue* existing_queue(Word thread) {
         auto it = queues.find(thread);
         return it == queues.end() ? nullptr : it->second.get();
@@ -1005,19 +998,139 @@ struct Gui::Impl {
         return old;
     }
 
-    Va activate(Call& c, const Hwnd& win) {
-        if (!enabled(win) || win->destroying) return 0;
-        auto top = root(win);
+    // The top-level window that activating or focusing `win` activates.
+    // Zero if it is hidden behind a disabled or minimized ancestor.
+    Va activation_root(Hwnd win) {
+        for (;;) {
+            if (win->destroying || (win->style & (disabled | minimized))) return 0;
+            if ((win->style & (child_style | 0x80000000u)) != child_style) return win->hwnd;
+            auto next = window(win->parent);
+            if (!next) return 0;
+            win = next;
+        }
+    }
+
+    // Move a window to the front, with the popups it owns above it.
+    void raise(const Hwnd& win) {
+        std::vector<Va> owned;
+        if (!(win->style & child_style))
+            for (auto id : order)
+                if (auto popup = window(id); popup->parent == win->hwnd && !(popup->style & child_style)) owned.push_back(id);
         std::erase(order, win->hwnd);
         order.insert(order.begin(), win->hwnd);
-        auto old = std::exchange(active_window, top);
-        if (old != top) {
-            if (auto prior = window(old)) input_send(c, prior, 6, 0, top);
-            if (auto current = window(top); current && active_window == top)
-                input_send(c, current, 6, 1, old);
-        }
-        return 1;
+        for (auto it = owned.rbegin(); it != owned.rend(); ++it) raise(window(*it));
     }
+
+    // WM_ACTIVATEAPP tells every top-level window of a thread that the
+    // activation came to it or left it.
+    void activate_thread(Call& c, Word thread, bool on, Word other) {
+        for (const auto& w : broadcast_targets())
+            if (w->thread_id == thread && !w->destroying) input_send(c, w, 0x1c, on, other);
+    }
+
+    // Change the active window of one input queue. `how` is WA_ACTIVE 1 or
+    // WA_CLICKACTIVE 2. The caller belongs to the queue.
+    bool set_active(Call& c, Word thread, Va top, Word how = 1) {
+        const auto state = queue_of(thread).input;
+        const Va old = state->active;
+        if (old == top) return true;
+        auto iconic = [](const Hwnd& w) { return w->style & minimized ? 0x10000u : 0u; };
+        const auto before = window(old);
+        const auto after = window(top);
+        if (before && !before->destroying) {
+            input_send(c, before, 0x86, 0, top); // WM_NCACTIVATE
+            if (state->active == old && !before->destroying) input_send(c, before, 6, iconic(before), top); // WM_ACTIVATE
+            if (state->active != old) return state->active == top; // the program activated another window
+        }
+        state->active = top;
+        if (foreground_thread == thread || !foreground || (after && foreground_thread == after->thread_id)) {
+            foreground = top;
+            if (after) foreground_thread = after->thread_id;
+        }
+        const Word from = before ? before->thread_id : 0, to = after ? after->thread_id : 0;
+        if (after && order.front() != top) {
+            position(c, after, {top, 0, 0, 0, 0, 0, 0x13}); // NOSIZE | NOMOVE | NOACTIVATE
+            if (after->destroying || state->active != top) return state->active == top;
+        }
+        if (from != to) {
+            if (before) activate_thread(c, from, false, to);
+            if (after && state->active == top) activate_thread(c, to, true, from);
+        }
+        if (after && !after->destroying && state->active == top) {
+            input_send(c, after, 0x86, 1, old);
+            if (state->active == top && !after->destroying)
+                input_send(c, after, 6, how | iconic(after), old); // DefWindowProc sets the focus
+        }
+        // The focus stays inside the active window.
+        if (state->active == top) {
+            const auto now = window(state->focus);
+            if (now ? !after || root(now) != top : after && !iconic(after)) focus_to(c, state, after && !iconic(after) ? top : 0);
+        }
+        return state->active == top;
+    }
+
+    // SetForegroundWindow. Another input queue changes its own windows when
+    // it next looks at its messages.
+    bool set_foreground(Call& c, const Hwnd& win, Word how = 1) {
+        const Va top = activation_root(win) ? activation_root(win) : win->style & minimized ? win->hwnd : 0;
+        const auto target = window(top);
+        if (!target || target->message_only) return false;
+        const auto old_state = queue_of(foreground_thread).input, state = queue_of(target->thread_id).input;
+        const Word left = foreground_thread;
+        const bool leaves = old_state != state && old_state->active;
+        foreground = top;
+        foreground_thread = target->thread_id;
+        if (leaves) {
+            if (old_state == input_of_shared(c)) set_active(c, left, 0);
+            else request_activation(left, 0);
+        }
+        if (!window(top)) return false;
+        if (state == input_of_shared(c)) return set_active(c, target->thread_id, top, how);
+        request_activation(target->thread_id, top);
+        return true;
+    }
+    std::shared_ptr<InputState> input_of_shared(Call& c) { return queue_of(c.thread_id()).input; }
+
+    void request_activation(Word thread, Va top) {
+        auto t = std::make_shared<Transfer>();
+        t->kind = Transfer::activation;
+        t->hwnd = top;
+        auto& target = queue_of(thread);
+        target.incoming.push_back(t);
+        wake(target);
+    }
+
+    // Perform what set_foreground requested, unless it changed again.
+    void settle_activation(Call& c, Va top) {
+        const Word thread = c.thread_id();
+        if (top ? foreground == top && window(top) != nullptr
+                : queue_of(foreground_thread).input != input_of_shared(c))
+            set_active(c, thread, top);
+    }
+
+    // The active window was hidden, minimized or destroyed: activate its
+    // owner or the next window that can be.
+    void yield_activation(Call& c, const Hwnd& win) {
+        const auto state = queue_of(win->thread_id).input;
+        if (state->active != win->hwnd) return;
+        const bool front = foreground == win->hwnd;
+        auto usable = [&](const Hwnd& w) {
+            return w && w != win && !w->destroying && !w->message_only && (w->style & visible) &&
+                   !(w->style & (child_style | disabled | minimized)) && !(w->extended & 0x08000000) &&
+                   (front || queue_of(w->thread_id).input == state);
+        };
+        auto next = window(win->parent);
+        if (next) next = window(root(next));
+        if (!usable(next)) {
+            next.reset();
+            for (auto id : order)
+                if (auto w = window(id); usable(w) && !(w->extended & 0x80)) { next = w; break; } // no tool windows
+        }
+        if (next && front) set_foreground(c, next);
+        else set_active(c, win->thread_id, next ? next->hwnd : 0);
+    }
+
+    Va activate(Call& c, const Hwnd& win) { return set_foreground(c, win); }
 
     Va enable(Call& c, const Hwnd& win) {
         bool was_disabled = win->style & disabled;
@@ -1027,8 +1140,8 @@ struct Gui::Impl {
             send(c, win, 0x1f); // WM_CANCELMODE precedes WM_ENABLE.
             if (win->destroying) return was_disabled;
             win->style |= disabled;
-            if (focus == win->hwnd) set_focus(c, 0);
-            if (capture == win->hwnd) set_capture(c, 0);
+            if (focused(win)) set_focus(c, 0);
+            if (captured(win)) set_capture(c, 0);
         } else win->style &= ~disabled;
         if (!win->destroying) send(c, win, 0x0a, enable);
         return was_disabled;
@@ -1089,13 +1202,23 @@ struct Gui::Impl {
     }
 
     void display(Call& c, const Hwnd& win, Word command) {
-        const Word state = win->style & (minimized | maximized);
+        const Word old = win->style & (minimized | maximized);
         if (command == 2 || command == 6 || command == 7 || command == 11) set_state(c, win, minimized);
         else if (command == 3) set_state(c, win, maximized);
-        else if (command == 9 && state == minimized && win->restore_maximized) set_state(c, win, maximized);
+        else if (command == 9 && old == minimized && win->restore_maximized) set_state(c, win, maximized);
         else if (command == 1 || command == 4 || command == 9) set_state(c, win, 0);
         if (win->destroying) return;
+        const auto state = queue_of(win->thread_id).input;
+        const bool was_minimized = old & minimized;
         show(c, win, command != 0);
+        if (win->destroying) return;
+        const bool now_minimized = win->style & minimized;
+        if (!command || command == 6 || command == 7) yield_activation(c, win); // hidden, or minimized and passed on
+        if (win->destroying) return;
+        if (!command && state->focus == win->hwnd && (win->style & child_style)) set_focus(c, win->parent);
+        if (now_minimized && window(state->focus) && root(window(state->focus)) == win->hwnd) focus_to(c, state, 0);
+        else if (was_minimized && !now_minimized && state->active == win->hwnd) send(c, win, 6, 1);
+        if (win->destroying) return;
         if (command == 1 || command == 2 || command == 3 || command == 5 || command == 9 || command == 10)
             show_activates(c, win);
     }
@@ -1230,7 +1353,7 @@ struct Gui::Impl {
     // documented for ShowWindow. WS_EX_NOACTIVATE windows never activate.
     void show_activates(Call& c, const Hwnd& win) {
         if (!window(win->hwnd) || win->destroying || (win->style & child_style) || win->message_only ||
-            (win->extended & 0x08000000) || !enabled(win) || active_window == win->hwnd)
+            (win->extended & 0x08000000) || !enabled(win) || foreground == win->hwnd)
             return;
         activate(c, win);
     }
@@ -1326,10 +1449,11 @@ struct Gui::Impl {
         if (!(p.flags & 4) && p.after != win->hwnd) {
             if (p.after > 1 && p.after != Va(-1) && p.after != Va(-2) && !window(p.after))
                 return fail(c, 1400);
-            std::erase(order, win->hwnd);
-            auto at = p.after == 1 ? order.end() : order.begin();
-            if (p.after > 1 && p.after < Va(-2)) at = std::next(std::ranges::find(order, p.after));
-            order.insert(at, win->hwnd);
+            if (!p.after || p.after >= Va(-2)) raise(win);
+            else {
+                std::erase(order, win->hwnd);
+                order.insert(p.after == 1 ? order.end() : std::next(std::ranges::find(order, p.after)), win->hwnd);
+            }
             if (p.after == Va(-1)) win->extended |= 8; // WS_EX_TOPMOST
             else if (p.after == Va(-2)) win->extended &= ~8u;
         }
@@ -1357,6 +1481,8 @@ struct Gui::Impl {
             c.memory.write(page.address, p);
             send(c, win, position_changed, 0, page.address);
         }
+        if (!(p.flags & 0x90) && !win->destroying && shown(win) && !(win->style & child_style) && // SWP_NOACTIVATE, SWP_HIDEWINDOW
+            foreground != win->hwnd) set_foreground(c, win);
         return 1;
     }
 
@@ -1381,13 +1507,13 @@ struct Gui::Impl {
         bool system=menus.action(sys,*id).has_value();
         auto menu=system ? sys : (win->style&child_style) ? 0 : win->menu;
         auto action=menus.action(menu,*id);
-        if (!enabled(win) || win->destroying || (action && (capture || (!system && (win->style&minimized)))))
+        if (!enabled(win) || win->destroying || (action && (input_of(win).capture || (!system && (win->style&minimized)))))
             return 1;
         if (action) {
             // Callbacks may remove or disable a command, replace the menu,
             // or destroy the window. Never reuse an iterator after sending.
             auto current=[&]() -> std::optional<Menus::Action> {
-                if (win->destroying || !enabled(win) || capture ||
+                if (win->destroying || !enabled(win) || input_of(win).capture ||
                     menu!=(system ? win->system_menu : win->menu)) return {};
                 return menus.action(menu,*id);
             };
@@ -1500,9 +1626,9 @@ struct Gui::Impl {
     void dialog_focus(Call& c,const Hwnd& win,const Hwnd& next) {
         if (!next || next==win || next->destroying || !enabled(next) || !dialog_member(win,next)) return;
         set_focus(c,next->hwnd);
-        if (next->destroying || win->destroying || focus!=next->hwnd) return;
+        if (next->destroying || win->destroying || !focused(next)) return;
         auto code=send(c,next,0x87); // DLGC_HASSETSEL
-        if (!next->destroying && focus==next->hwnd && (code&8)) send(c,next,0xb1,0,Va(-1));
+        if (!next->destroying && focused(next) && (code&8)) send(c,next,0xb1,0,Va(-1));
     }
 
     bool dialog_access_key(Call& c,const Hwnd& win,char16_t key) {
@@ -1528,7 +1654,7 @@ struct Gui::Impl {
         // Repeated access keys cycle focus. A unique button invokes its
         // normal click chain, while a static label names the next tab stop.
         for (std::size_t i=1;i<matches.size();++i)
-            if (matches[i-1]->hwnd==focus) chosen=matches[i];
+            if (focused(matches[i-1])) chosen=matches[i];
         if (chosen->control==0x82 || buttons::kind(chosen->style)==buttons::group)
             dialog_focus(c,win,window(next_control(win,chosen->hwnd,false,false)));
         else {
@@ -1600,9 +1726,17 @@ struct Gui::Impl {
             if (msg.id == quit) { post(c, 0, quit, msg.w, 0); break; }
             if (dialog_key(c,win,page.address)) continue;
             if (msg.id == 0x113 && msg.l)
-                c.callback(msg.l, std::array<Va, 4>{msg.hwnd, msg.id, msg.w, msg.time});
+                timer_callback(c, msg);
             else if (auto receiver = window(msg.hwnd)) deliver(c, receiver, msg.id, msg.w, msg.l);
         }
+    }
+
+    // DispatchMessage calls a TimerProc itself. An exception in it does not
+    // reach the program, unless that turned the suppression off.
+    void timer_callback(Call& c, const Message& m) {
+        const std::array<Va, 4> args{m.hwnd, m.id, m.w, m.time};
+        if (stations::suppresses_timer_exceptions()) c.callback_guarded(m.l, args);
+        else c.callback(m.l, args);
     }
 
     Hwnd make_task(Call& c, dialogs::Task task) {
@@ -1702,7 +1836,7 @@ struct Gui::Impl {
             std::ranges::find(task.buttons, selected, &dialogs::Task::Choice::id) == task.buttons.end())
             return fail(c, 1459);
         Constructing pending(selecting);
-        const auto old_focus=focus;
+        const auto old_focus=input_of(c).focus;
         auto win = make_task(c, std::move(task));
         if (!win) return fail(c, 8);
         Hwnd edit;
@@ -1731,7 +1865,10 @@ struct Gui::Impl {
             owner->style |= disabled;
             send(c, owner, 0x0a, 0);
         }
-        if (!win->destroying) show(c, win, true);
+        if (!win->destroying) {
+            show(c, win, true);
+            show_activates(c, win);
+        }
         if (edit && !edit->destroying) {
             set_focus(c,edit->hwnd);
             // Treat a run of UTF-16 input as one replacement. This avoids
@@ -1754,11 +1891,11 @@ struct Gui::Impl {
         }
         const auto result = win->dialog->result;
         if (edit && result==1) *field=edit->edit->state.text;
-        if (!win->destroying) remove(c, win);
         if (disable && !owner->destroying) {
             owner->style &= ~disabled;
             send(c, owner, 0x0a, 1);
         }
+        if (!win->destroying) remove(c, win);
         if (window(old_focus)) set_focus(c,old_focus);
         return result ? *result : fail(c, 1459);
     }
@@ -1904,29 +2041,43 @@ struct Gui::Impl {
         }
         if (proc) win->procedure_ansi.try_emplace(proc,ansi);
         std::memcpy(win->extra.data() + 8, &proc, sizeof(proc)); // DWLP_DLGPROC
-        const auto first=next_control(win,0,false,false);
+        const auto initial = first_control(win);
+        const auto first = initial ? initial->hwnd : 0;
         auto parent = window(owner);
-        const auto old_focus = focus;
+        const auto old_focus = input_of(c).focus;
         bool disable = modal && parent && !(parent->style & disabled);
         if (disable) {
             parent->style |= disabled;
             send(c, parent, 0x0a, 0);
         }
         if (!win->destroying && send(c, win, 0x110, first, c.arg(4)) && first &&
-            !state.result && !win->destroying) set_focus(c, first);
-        if (!state.result && !win->destroying && ((frame.style & visible) || modal))
+            !state.result && !win->destroying && ((frame.style & visible) || modal || !(frame.style & 0x400))) // DS_CONTROL
+            dialog_focus(c, win, window(first));
+        if (!state.result && !win->destroying && ((frame.style & visible) || modal)) {
             show(c, win, true);
+            show_activates(c, win);
+        }
         if (!modal) return win->destroying ? 0 : win->hwnd;
 
         modal_pump(c, win);
         const auto result = state.result.value_or(failure);
-        if (!win->destroying) remove(c, win);
+        // The owner is enabled first, so that it becomes active again.
         if (disable && !parent->destroying) {
             parent->style &= ~disabled;
             send(c, parent, 0x0a, 1);
         }
+        if (!win->destroying) remove(c, win);
         if (window(old_focus)) set_focus(c, old_focus);
         return result;
+    }
+
+    // The control that gets the focus of a new dialog: the first tab stop,
+    // or without one the first control.
+    Hwnd first_control(const Hwnd& win) {
+        if (auto stop=window(next_control(win,0,false,false))) return stop;
+        for (const auto& [id,child] : windows)
+            if (child->parent==win->hwnd && (child->style&child_style)) return child;
+        return {};
     }
 
     Va dialog_default(Call& c,const Hwnd& win,Word id,Va first,Va second,bool ansi) {
@@ -1945,8 +2096,22 @@ struct Gui::Impl {
             return 1;
         }
         if (id==0x28) { // WM_NEXTDLGCTL
-            Va target=(second&0xffff) ? first : next_control(win,focus,first!=0,false);
+            Va target=(second&0xffff) ? first : next_control(win,input_of(c).focus,first!=0,false);
             dialog_focus(c,win,window(target));
+            return 0;
+        }
+        if (id==6) { // WM_ACTIVATE: the focus returns to the control that had it
+            const auto now=window(input_of(win).focus);
+            if (!(first&0xffff)) state.saved_focus=now && dialog_member(win,now) ? now->hwnd : 0;
+            else if (!(first>>16&0xffff))
+                if (auto saved=window(std::exchange(state.saved_focus,Va{})); saved && dialog_member(win,saved) && enabled(saved))
+                    set_focus(c,saved->hwnd);
+            return 0;
+        }
+        if (id==7) { // WM_SETFOCUS: a dialog passes the focus to a control
+            auto target=window(std::exchange(state.saved_focus,Va{}));
+            if (!target || !dialog_member(win,target)) target=first_control(win);
+            dialog_focus(c,win,target);
             return 0;
         }
         return default_proc(c,win,id,first,second,ansi);
@@ -2028,15 +2193,15 @@ struct Gui::Impl {
                 set_focus(c,win->hwnd);
                 if (!win->destroying && enabled(win)) {
                     set_capture(c,win->hwnd);
-                    if (capture==win->hwnd) pushed(true);
+                    if (captured(win)) pushed(true);
                 }
             }
             return 0;
         case 0x200:
-            if (capture==win->hwnd) pushed(inside());
+            if (captured(win)) pushed(inside());
             return 0;
         case 0x202:
-            if (capture==win->hwnd) {
+            if (captured(win)) {
                 const bool click=state.pushed && inside();
                 set_capture(c,0);
                 if (click) button_action(c,win);
@@ -2045,14 +2210,14 @@ struct Gui::Impl {
         case 0x1f: case 0x215: case kill_focus: // cancel, capture lost, focus lost
             state.keyboard=false;
             pushed(false);
-            if (id!=0x215 && capture==win->hwnd) set_capture(c,0);
+            if (id!=0x215 && captured(win)) set_capture(c,0);
             if (id==kill_focus && (win->style & 0x4000)) notify(c,win,7);
             return 0;
         case gain_focus:
             if (win->style & 0x4000) notify(c,win,6); // BS_NOTIFY
             return 0;
         case 0x100:
-            if (first==32 && enabled(win) && focus==win->hwnd) {
+            if (first==32 && enabled(win) && focused(win)) {
                 state.keyboard=true;
                 pushed(true);
             }
@@ -2060,7 +2225,7 @@ struct Gui::Impl {
         case 0x101:
             if (first==32 && std::exchange(state.keyboard,false)) {
                 pushed(false);
-                if (focus==win->hwnd) button_action(c,win);
+                if (focused(win)) button_action(c,win);
             }
             return 0;
         case 0xf0: return state.check;
@@ -2068,7 +2233,7 @@ struct Gui::Impl {
             if (const auto old=state.check; state.set_check(win->style,Word(first)), old!=state.check)
                 win->invalidate(win->area,false);
             return 0;
-        case 0xf2: return state.bits(focus==win->hwnd);
+        case 0xf2: return state.bits(focused(win));
         case 0xf3: pushed(Word(first)!=0); return 0;
         case 0xf4: // BM_SETSTYLE changes the button type only.
             win->style=(win->style & ~15u) | buttons::kind(Word(first));
@@ -2348,7 +2513,7 @@ struct Gui::Impl {
         }
         unsigned mods=(keyboard.keys[16]&128 ? 4u : 0u) | (keyboard.keys[17]&128 ? 8u : 0u);
         controls::ListBox::Host host{c,win->hwnd,Word(win->menu),win->destroying,win->area,
-            focus==win->hwnd,mods,[&](Word code){ notify(c,win,code); },
+            focused(win),mods,[&](Word code){ notify(c,win,code); },
             [&](Word msg,void* record,std::size_t length) -> Va {
                 auto parent=window(win->parent);
                 if (!parent || parent->destroying) return 0;
@@ -2416,7 +2581,7 @@ struct Gui::Impl {
         auto& view=*win->list;
         if (view.label==active) view.label.reset();
         auto editor=window(active->hwnd);
-        if (editor && focus==active->hwnd && !win->destroying) set_focus(c,win->hwnd);
+        if (editor && focused(editor) && !win->destroying) set_focus(c,win->hwnd);
         if (editor && !editor->destroying) remove(c,editor);
         if (!win->destroying) win->invalidate(win->area,false);
     }
@@ -2447,7 +2612,7 @@ struct Gui::Impl {
         auto& view=*win->list;
         if (index==-1) { finish_label(c,win,true); return 0; }
         if (view.label || !(win->style&0x200) || !view.valid(index) ||
-            focus!=win->hwnd || win->destroying) return 0;
+            !focused(win) || win->destroying) return 0;
         lists::View::Cell cell;
         auto generation=view.revision;
         if (!view.cell(host,index,0,1,cell,32768) || view.revision!=generation ||
@@ -2552,7 +2717,7 @@ struct Gui::Impl {
             if (id == paint) view.draw(host);
             else result = view.message(host,id,first,second);
             if (view.label && view.editing(*view.label)<0) finish_label(c,win,true);
-            if ((id==0x202 || id==0x205 || id==0x1f) && capture==win->hwnd) set_capture(c,0);
+            if ((id==0x202 || id==0x205 || id==0x1f) && captured(win)) set_capture(c,0);
             if (view.dirty) {
                 view.top = std::min(view.top, std::max(0,view.count()-1));
                 win->invalidate(win->area,false);
@@ -2714,31 +2879,42 @@ struct Gui::Impl {
         return 0;
     }
 
-    // GetFocus, GetCapture and GetActiveWindow report a window only to
-    // the threads of its input queue.
-    Va visible_input(Call& c, Va hwnd) {
-        auto win = window(hwnd);
-        return win && shares_input(c, win) ? hwnd : 0;
-    }
-
     Va set_capture(Call& c, Va hwnd) {
         auto next = window(hwnd);
         if (hwnd && (!next || next->destroying)) return fail(c, 1400);
-        auto old = std::exchange(capture, hwnd);
+        auto old = std::exchange(input_of(c).capture, hwnd);
         if (old != hwnd)
             if (auto prior = window(old)) input_send(c, prior, 0x215, 0, hwnd); // WM_CAPTURECHANGED
         return old;
     }
 
+    // SetFocus: activates the top-level window first, and moves the focus
+    // only within the caller's input queue.
     Va set_focus(Call& c, Va hwnd) {
         const auto next = window(hwnd);
         if (hwnd && (!next || next->destroying)) return fail(c, 1400);
-        if (next && (next->style & 0x08000000)) return fail(c, 87);
-        const auto old = std::exchange(focus, hwnd);
+        const auto state = queue_of(c.thread_id()).input;
+        const Va before = state->focus; // activation below may move it
+        if (next) {
+            if (queue_of(next->thread_id).input != state) return fail(c, 5);
+            const auto top = activation_root(next);
+            if (!top) return fail(c, 87);
+            if (state->focus == hwnd) return hwnd;
+            if (!next->message_only && state->active != top) {
+                if (!foreground) foreground_thread = window(top)->thread_id;
+                if (!set_active(c, next->thread_id, top) || next->destroying) return 0;
+            }
+        }
+        focus_to(c, state, hwnd);
+        return before;
+    }
+
+    Va focus_to(Call& c, const std::shared_ptr<InputState>& state, Va hwnd) {
+        const auto old = std::exchange(state->focus, hwnd);
         if (old == hwnd) return old;
         if (auto prior = window(old)) input_send(c, prior, kill_focus, hwnd);
         // WM_KILLFOCUS may synchronously destroy or redirect focus.
-        if (next && !next->destroying && focus == hwnd) send(c, next, gain_focus, old);
+        if (auto next = window(hwnd); next && !next->destroying && state->focus == hwnd) input_send(c, next, gain_focus, old);
         return old;
     }
 
@@ -2750,8 +2926,8 @@ struct Gui::Impl {
     void render_edit(const Hwnd& win) {
         const auto& edit = *win->edit;
         auto& surface = *win->surface;
-        const auto focused = focus == win->hwnd;
-        const auto highlight = focused || (win->style & 0x100); // ES_NOHIDESEL
+        const auto has_focus = focused(win);
+        const auto highlight = has_focus || (win->style & 0x100); // ES_NOHIDESEL
         const auto text = std::u16string_view(edit.state.text);
         const int height = std::max(1, surface.measure(u"M").height);
         const std::array clip{win->area};
@@ -2769,7 +2945,7 @@ struct Gui::Impl {
             if (highlight && start < end)
                 surface.fill({x_at(start), y, x_at(end), y + height}, 0xffc080);
             surface.text(clip, 2, y, line, 0, 0xffffff, false);
-            if (focused && edit.start() == edit.end() && edit.start() >= offset &&
+            if (has_focus && edit.start() == edit.end() && edit.start() >= offset &&
                 edit.start() <= offset + line.size()) {
                 const auto x = x_at(edit.start());
                 surface.fill({x, y, x + 1, y + height}, 0);
@@ -2796,7 +2972,7 @@ struct Gui::Impl {
     Va rich_message(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         std::vector<std::unique_ptr<Scratch>> pages;
         auto parent = window(win->parent);
-        richedit::Host host{c, win->hwnd, win->menu, win->style, *win->surface, win->area, focus == win->hwnd, {}, {}, {}, {}, {}, {}, {}};
+        richedit::Host host{c, win->hwnd, win->menu, win->style, *win->surface, win->area, focused(win), {}, {}, {}, {}, {}, {}, {}};
         if (parent) host.parent = [&, parent](std::uint32_t message, Va w, Va l) -> Va {
             return parent->destroying ? 0 : send(c, parent, message, w, l);
         };
@@ -2805,7 +2981,7 @@ struct Gui::Impl {
             auto found = fonts.find(handle);
             return found == fonts.end() ? nullptr : &found->second;
         };
-        host.focus = [&] { if (focus != win->hwnd) set_focus(c, win->hwnd); };
+        host.focus = [&] { if (!focused(win)) set_focus(c, win->hwnd); };
         host.capture = [&](bool on) { set_capture(c, on ? win->hwnd : 0); };
         host.pressed = [this](int vk) { return (keyboard.keys[vk & 0xff] & 128) != 0; };
         host.scrollbar = [&](int bar, int low, int high, unsigned page, int position) {
@@ -3263,8 +3439,16 @@ struct Gui::Impl {
         }
         for (auto& t : q->receiving) complete(t, 0);
         // Others' hooks into this thread and its attachment end with it.
-        for (auto& [id, other] : queues)
-            if (other->attached == thread) other->attached = 0;
+        std::erase_if(attachments, [&](const auto& pair) { return pair.first == thread || pair.second == thread; });
+        if (foreground_thread == thread && !window(foreground)) foreground = 0;
+    }
+
+    // The window is no longer active, focused or capturing, silently.
+    void release_input(const Hwnd& win) {
+        auto& state = input_of(win);
+        for (Va* slot : {&state.active, &state.focus, &state.capture})
+            if (*slot == win->hwnd) *slot = 0;
+        if (foreground == win->hwnd) foreground = 0;
     }
 
     // Destroy a window without running guest code: its thread is gone.
@@ -3276,9 +3460,7 @@ struct Gui::Impl {
             if (child->parent == win->hwnd) children.push_back(child);
         for (const auto& child : children) forget(child);
         if (update_lock == win->hwnd) update_lock = 0;
-        if (focus == win->hwnd) focus = 0;
-        if (capture == win->hwnd) capture = 0;
-        if (active_window == win->hwnd) active_window = 0;
+        release_input(win);
         timers.remove(win->hwnd);
         input.remove(win->hwnd);
         if (tracking.hwnd == win->hwnd) tracking = {};
@@ -3301,13 +3483,15 @@ struct Gui::Impl {
         if (win->destroying) return;
         win->destroying = true;
         if (update_lock == win->hwnd) lock_updates(c, 0);
-        if (focus == win->hwnd) {
-            if (nonclient_only) focus = 0;
-            else set_focus(c, 0);
-        }
-        if (capture == win->hwnd) {
-            if (nonclient_only) capture = 0;
-            else set_capture(c, 0);
+        if (nonclient_only) release_input(win);
+        if (captured(win)) set_capture(c, 0);
+        // The activation goes to the owner or another window before
+        // WM_DESTROY, and the focus of a child to its parent.
+        yield_activation(c, win);
+        if (focused(win)) {
+            const auto parent = window(container(win));
+            focus_to(c, queue_of(win->thread_id).input,
+                     parent && !parent->destroying && activation_root(parent) == input_of(win).active ? parent->hwnd : 0);
         }
         if (!nonclient_only) send(c, win, destroy);
         if (auto client = window(win->parent); client && client->mdi && client->mdi->active == win->hwnd) {
@@ -3342,7 +3526,7 @@ struct Gui::Impl {
         if (caret.owner == win->hwnd) caret = {};
         if (win->dialog && win->dialog->own_font && !selected(win->dialog->own_font))
             fonts.erase(win->dialog->own_font);
-        if (active_window == win->hwnd) active_window = 0;
+        release_input(win);
         if (!(win->style & child_style) && win->menu) menus.destroy(win->menu);
         if (win->system_menu) menus.destroy(win->system_menu);
         erase_if(dcs, [&](const auto& e) { return e.second.window == win; });
@@ -3682,6 +3866,10 @@ struct Gui::Impl {
             auto t = q.incoming.front();
             q.incoming.pop_front();
             if (t->abandoned || t->replied) continue; // the sender gave up
+            if (t->kind == Transfer::activation) {
+                settle_activation(c, t->hwnd);
+                return true;
+            }
             q.receiving.push_back(t);
             struct Pop {
                 std::vector<TransferRef>& stack;
@@ -3896,7 +4084,10 @@ struct Gui::Impl {
             return 0;
         }
         if (item.target == GuiCommand::Target::Focus)
+        {
+            const Va focus = input_of(foreground_thread).focus;
             return script_eligible(item, window(focus)) ? focus : 0;
+        }
         if (item.target == GuiCommand::Target::Class) {
             for (auto id : order) if (script_eligible(item, window(id))) return id;
             return 0;
@@ -3944,10 +4135,44 @@ struct Gui::Impl {
     // A window of the calling thread, or of a thread whose input it is
     // attached to (AttachThreadInput), in either direction.
     bool shares_input(Call& c, const Hwnd& win) {
-        if (!c.has_thread() || win->thread_id == c.thread_id()) return true;
-        const auto* mine = existing_queue(c.thread_id());
-        const auto* theirs = existing_queue(win->thread_id);
-        return (mine && mine->attached == win->thread_id) || (theirs && theirs->attached == c.thread_id());
+        return !c.has_thread() || win->thread_id == c.thread_id() ||
+               queue_of(win->thread_id).input == queue_of(c.thread_id()).input;
+    }
+
+    // AttachThreadInput. Attached threads share one input state. The
+    // foreground thread's windows stay active in it.
+    Va attach_input(Call& c, Word from, Word to, bool attach) {
+        auto* source = existing_queue(from);
+        auto* target = existing_queue(to);
+        if (!source || !target || from == to) return fail(c, 87);
+        if (attach) {
+            attachments.insert({from, to});
+            const auto old = source->input, shared = target->input;
+            if (old == shared) return 1;
+            auto keep = *shared, other = *old;
+            if (queue_of(foreground_thread).input == old || !keep.active) std::swap(keep, other);
+            *shared = keep;
+            for (auto& [id, q] : queues) if (q->input == old) q->input = shared;
+            return 1;
+        }
+        if (!attachments.erase({from, to})) return fail(c, 87);
+        // Threads that no pair links to `from` any more keep the old state.
+        std::set<Word> reached{from};
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (const auto& [a, b] : attachments) {
+                if (reached.contains(a) && reached.insert(b).second) grew = true;
+                if (reached.contains(b) && reached.insert(a).second) grew = true;
+            }
+        }
+        if (reached.contains(to)) return 1;
+        const auto shared = source->input;
+        auto own = std::make_shared<InputState>();
+        for (auto member : {&InputState::active, &InputState::focus, &InputState::capture})
+            if (auto win = window((*shared).*member); win && reached.contains(win->thread_id))
+                std::swap((*shared).*member, (*own).*member);
+        for (auto id : reached) if (auto* q = existing_queue(id)) q->input = own;
+        return 1;
     }
 
     bool owned_by(Va hwnd, Word thread) {
@@ -4053,8 +4278,8 @@ struct Gui::Impl {
     // SendInput, keybd_event and mouse_event inject into the GUI queue.
     void inject_key(Word vk, Word scan, Word flags) {
         last_input = now_ms();
-        auto win = window(focus);
-        if (!win || win->destroying) win = window(active_window);
+        auto win = window(input_of(foreground_thread).focus);
+        if (!win || win->destroying) win = window(foreground);
         if (!win || win->destroying) return;
         const bool up = flags & 2;                     // KEYEVENTF_KEYUP
         if (flags & 4) {                               // KEYEVENTF_UNICODE
@@ -4073,6 +4298,12 @@ struct Gui::Impl {
         enqueue(win->hwnd, ((bits & (1u << 29)) ? 0x104 : 0x100) + unsigned(up), vk, bits);
     }
 
+    // The window that receives mouse input at the pointer.
+    Va pointer_target() {
+        const Va held = input_of(foreground_thread).capture;
+        return held ? held : hit_test(pointer.x, pointer.y);
+    }
+
     void inject_mouse(int dx, int dy, Word data, Word flags) {
         last_input = now_ms();
         if (flags & 1) { // MOUSEEVENTF_MOVE
@@ -4084,7 +4315,7 @@ struct Gui::Impl {
             }
             move_pointer(target);
         }
-        auto win = window(capture ? capture : hit_test(pointer.x, pointer.y));
+        auto win = window(pointer_target());
         if (!win || win->destroying) return;
         const Word modifiers = (keyboard.keys[0x10] & 128 ? 4u : 0u) | (keyboard.keys[0x11] & 128 ? 8u : 0u);
         struct Button { Word down, up, mask, message; };
@@ -4138,17 +4369,7 @@ struct Gui::Impl {
             return name == "InSendMessage" ? state != 0 : state;
         }
         if (name == "AttachThreadInput") {
-            // Every thread shares one offscreen input state (focus, capture,
-            // active window and key state), so attaching only records the
-            // pairing. Both threads must have message queues.
-            const Word from = Word(c.arg(0)), to = Word(c.arg(1));
-            auto* source = existing_queue(from);
-            auto* target = existing_queue(to);
-            if (!source || !target || from == to) return fail(c, 87);
-            if (c.arg(2)) source->attached = to;
-            else if (source->attached != to) return fail(c, 87);
-            else source->attached = 0;
-            return 1;
+            return attach_input(c, Word(c.arg(0)), Word(c.arg(1)), Word(c.arg(2)) != 0);
         }
         if (name == "keybd_event") {
             inject_key(Word(c.arg(0)) & 0xff, Word(c.arg(1)) & 0xff, Word(c.arg(2)));
@@ -4250,7 +4471,7 @@ struct Gui::Impl {
             return win && !win->destroying && !win->area.empty() && !win->message_only &&
                    (win->style & (visible|child_style|minimized|disabled)) == visible;
         };
-        if (auto active = window(active_window); eligible(active)) return active;
+        if (auto active = window(foreground); eligible(active)) return active;
         for (const auto& [id, win] : windows)
             if (!win->parent && eligible(win)) return win;
         // A modal dialog may disable its owner.
@@ -4360,7 +4581,7 @@ struct Gui::Impl {
     // area it takes the WM_NC* form with a hit-test code and screen position.
     void enqueue_mouse(const Hwnd& win, Word id, Word keys) {
         const auto client = screen_rect(win);
-        if (capture == win->hwnd || client.contains(pointer.x, pointer.y))
+        if (captured(win) || client.contains(pointer.x, pointer.y))
             enqueue(win->hwnd, id, keys, packed(local_pointer(client)));
         else enqueue(win->hwnd, id - 0x160, hit_code(win, pointer), packed(pointer));
     }
@@ -4389,7 +4610,7 @@ struct Gui::Impl {
 
     void move_pointer(Point desired) {
         if (!update_pointer(desired)) return;
-        auto win = window(capture ? capture : hit_test(pointer.x, pointer.y));
+        auto win = window(pointer_target());
         if (!win || win->destroying) return;
         const Word modifiers = (keyboard.keys[0x10] & 128 ? 4u : 0u) | (keyboard.keys[0x11] & 128 ? 8u : 0u);
         enqueue_mouse(win, 0x200, mouse_buttons | modifiers);
@@ -4432,7 +4653,7 @@ struct Gui::Impl {
         if (!top || top->destroying || !shown(top) || !enabled(top)) return;
         if (input.kind == Kind::Close) return enqueue(top->hwnd, close, 0, 0);
         if (input.kind == Kind::KeyDown || input.kind == Kind::KeyUp || input.kind == Kind::Character) {
-            auto win = window(focus);
+            auto win = window(input_of(foreground_thread).focus);
             if (!win || win->destroying || !shown(win) || !enabled(win) || root(win) != top->hwnd) win = top;
             if (input.kind == Kind::Character) return enqueue(win->hwnd, 0x102, input.code & 0xffff, 1);
             if (!input.code || input.code > 255) return;
@@ -4446,7 +4667,7 @@ struct Gui::Impl {
             return enqueue(win->hwnd, (system ? 0x104 : 0x100) + unsigned(up), input.code, bits);
         }
         update_pointer({int(Word(top->screen.left)+Word(input.x)), int(Word(top->screen.top)+Word(input.y))});
-        auto win = window(capture);
+        auto win = window(input_of(top).capture);
         if (!win || root(win) != top->hwnd) {
             win.reset();
             const auto pt = local_pointer(top->screen);
@@ -4470,7 +4691,8 @@ struct Gui::Impl {
             id = 0x201 + input.code*3;
             if (input.kind == Kind::Down) {
                 mouse_buttons |= mask;
-                set_focus(c, win->hwnd);
+                if (queue_of(top->thread_id).input != input_of_shared(c)) set_foreground(c, top, 2);
+                else set_focus(c, win->hwnd);
                 if (win->destroying) return;
             } else {
                 mouse_buttons &= ~mask;
@@ -4911,15 +5133,15 @@ struct Gui::Impl {
             if (thread && thread != c.thread_id() && !existing_queue(thread)) return failed(87);
             struct { Word size, flags; Va active, focus, capture, menu, move, caret; Rect area; } info{};
             info.size = 72;
-            info.active = active_window;
-            info.focus = focus;
-            info.capture = capture;
+            const auto& state = input_of(thread ? thread : foreground_thread);
+            info.active = state.active;
+            info.focus = state.focus;
+            info.capture = state.capture;
             if (caret.owner && window(caret.owner)) {
                 info.caret = caret.owner;
                 info.area = {caret.x, caret.y, caret.x + caret.width, caret.y + caret.height};
                 if (!caret.hidden) info.flags |= 1; // GUI_CARETBLINKING
             }
-            if (capture) info.flags |= 0; // no menu or move-size loop is running
             c.memory.write(c.arg(1), info);
             return done(1);
         }
@@ -4976,7 +5198,7 @@ struct Gui::Impl {
             info.border_y = Word(edge.top);
             info.style = win->style;
             info.extended = win->extended;
-            info.status = root(win) == active_window ? 1 : 0; // WS_ACTIVECAPTION
+            info.status = root(win) == input_of(win).active ? 1 : 0; // WS_ACTIVECAPTION
             info.type = std::uint16_t(win->atom);
             info.version = 0x0400;
             c.memory.write(c.arg(1), &info, 60);
@@ -5709,7 +5931,7 @@ struct Gui::Impl {
         if (auto now = window(target); now && !now->destroying) {
             send(c, now, 0x86, 1);
             send(c, now, 0x222, previous, target);
-            if (window(target) && root(now) == active_window) set_focus(c, target);
+            if (window(target) && root(now) == input_of(now).active) set_focus(c, target);
         }
     }
 
@@ -7730,6 +7952,10 @@ struct Gui::Impl {
             c.memory.write(second, p);
             return 0;
         }
+        case 6: // WM_ACTIVATE: an active window that is not minimized takes the focus
+            if ((first & 0xffff) && !(first >> 16 & 0xffff)) set_focus(c, win->hwnd);
+            return 0;
+        case 0x86: return 1; // WM_NCACTIVATE
         case 0x84: { // WM_NCHITTEST
             const Point at{std::int16_t(second & 0xffff), std::int16_t((second >> 16) & 0xffff)};
             return hit_code(win, at);
@@ -7982,7 +8208,7 @@ struct Gui::Impl {
             return accessibility::dispatch(name, c, host).value();
         }
         if (name.starts_with("Imm")) {
-            return input.dispatch(name,c,focus,[&](Va hwnd, Word id, Word flags) {
+            return input.dispatch(name,c,input_of(c).focus,[&](Va hwnd, Word id, Word flags) {
                 if (auto win=window(hwnd)) send(c,win,id,0,flags);
             });
         }
@@ -8187,7 +8413,7 @@ struct Gui::Impl {
         if (name=="DispatchMessageW" || name=="DispatchMessageA") {
             auto m = c.memory.read<Message>(c.arg(0));
             if (m.id == 0x113 && m.l) {
-                c.callback(m.l, std::array<Va, 4>{m.hwnd, m.id, m.w, m.time});
+                timer_callback(c, m);
                 return 0;
             }
             auto win = window(m.hwnd);
@@ -8464,19 +8690,20 @@ struct Gui::Impl {
             c.memory.write(page.address, request);
             return send(c, client, 0x220, 0, page.address);
         }
-        if (name == "GetForegroundWindow") return active_window;
-        if (name == "GetActiveWindow") return visible_input(c, active_window);
+        if (name == "GetForegroundWindow") return foreground;
+        if (name == "GetActiveWindow") return input_of(c).active;
         if (name.ends_with("DeferWindowPos")) return defer(name, c);
         if (name == "TrackMouseEvent" || name == "_TrackMouseEvent") return track(c);
         if (name == "SetCapture") return set_capture(c, c.arg(0));
-        if (name == "GetCapture") return visible_input(c, capture);
+        if (name == "GetCapture") return input_of(c).capture;
         if (name == "ReleaseCapture") { set_capture(c, 0); return 1; }
-        if (name == "SetFocus") {
-            // Focus moves only within the caller's (attached) input queue.
-            if (auto target = window(c.arg(0)); target && !shares_input(c, target)) return 0;
-            return set_focus(c, c.arg(0));
+        if (name == "SetFocus") return c.arg(0) == desktop::window ? fail(c, 5) : set_focus(c, c.arg(0));
+        if (name == "SetActiveWindow" && !c.arg(0)) {
+            const Va old = input_of(c).active;
+            set_active(c, c.thread_id(), 0);
+            return old;
         }
-        if (name == "GetFocus") return visible_input(c, focus);
+        if (name == "GetFocus") return input_of(c).focus;
         // The desktop token identifies the guest coordinate space. Keep it
         // out of the application's HWND map, focus order and presentation.
         if (c.arg(0) == desktop::window) {
@@ -8576,7 +8803,7 @@ struct Gui::Impl {
             return fail(c, 87);
         }
         if (name == "GetLastActivePopup") {
-            auto current = window(active_window);
+            auto current = window(input_of(win).active);
             return current && current->parent == win->hwnd ? current->hwnd : win->hwnd;
         }
         if (name == "SetParent") return reparent(c, win);
@@ -8585,8 +8812,9 @@ struct Gui::Impl {
         if (name == "SetForegroundWindow" || name == "BringWindowToTop") return activate(c, win);
         if (name == "SetActiveWindow") {
             if (!shares_input(c, win)) return 0;
-            const auto old = active_window; // the previously active top-level window
-            return activate(c, win) ? old : 0;
+            const auto old = input_of(c).active;
+            const auto top = activation_root(win);
+            return top && set_active(c, win->thread_id, top) ? old : 0;
         }
         if (name == "GetWindowPlacement" || name == "SetWindowPlacement")
             return placement(c, win, name == "SetWindowPlacement");

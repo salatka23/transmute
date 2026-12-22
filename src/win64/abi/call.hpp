@@ -107,6 +107,12 @@ public:
         Outside outside;
         return thread_->call(target, args);
     }
+    // An exception the callback does not handle ends it with the result zero.
+    Va callback_guarded(Va target, std::span<const Va> args) {
+        if (!thread_) throw std::runtime_error("callback outside guest execution");
+        Outside outside;
+        return thread_->call_guarded(target, args);
+    }
     Va callback_fp(Va target, std::span<const Va> args, const CallbackFp& layout) {
         if (!thread_) throw std::runtime_error("callback outside guest execution");
         Outside outside;
