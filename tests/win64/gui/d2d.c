@@ -160,8 +160,8 @@ int entry(void) {
     SLOT(push_clip,target,45)(target,&clip,1);
     if (SLOT(finish,target,49)(target,&first,&second_tag)!=STACK ||
         first!=0x100000002ull || second_tag!=0x300000004ull) return 13;
-    // Targets of one factory share a device, and so their brushes. Those of
-    // another factory do not take them.
+    // Here targets of one factory share a device, and so their brushes; Windows
+    // documents that only for some targets. Another factory never takes them.
     static const bounds nothing;
     if (create(factory,&props,&second) || bind(second,dc,&area)) return 14;
     BEGIN(second);

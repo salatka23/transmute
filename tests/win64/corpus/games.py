@@ -32,7 +32,7 @@ CASES = {
     "chocolate-doom": ("chocolate-doom/chocolate-doom.exe", ["-iwad", "freedoom1.wad", "-nosound", "-nomusic", "-window"], 60),
     "ddnet": ("ddnet/DDNet.exe", [], 90),
     "openttd-gdi": ("openttd/openttd.exe", ["-v", "win32", "-s", "null", "-m", "null"], 90),
-    "openttd-gl": ("openttd/openttd.exe", ["-v", "win32:opengl", "-s", "null", "-m", "null"], 90),
+    "openttd-gl": ("openttd/openttd.exe", ["-v", "win32-opengl", "-s", "null", "-m", "null"], 90),
     "blender-version": ("blender/blender.exe", ["--version"], 60),
     "blender-cycles": ("blender/blender.exe", ["--background", "--factory-startup", "--python-expr",
         "import bpy;s=bpy.context.scene;s.render.engine='CYCLES';s.cycles.device='CPU';"
