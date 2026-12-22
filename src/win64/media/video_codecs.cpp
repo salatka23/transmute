@@ -335,47 +335,14 @@ bool reads_planar(const Dib& d) {
 }
 template<class T> std::unique_ptr<VideoDecoder> open(const Dib& d) { return std::make_unique<T>(d); }
 
-constexpr VideoCodec codecs[] = {
-    {fourcc('m', 'r', 'l', 'e'), fourcc('M', 'R', 'L', 'E'), u"MS-RLE", u"Microsoft RLE", u"msrle32.dll",
-     1 | 2 | 4, reads_rle, rle_bits, open_rle, 1, false}, // QUALITY, CRUNCH, TEMPORAL
-    {fourcc('m', 's', 'v', 'c'), fourcc('M', 'S', 'V', 'C'), u"MS-CRAM", u"Microsoft Video 1", u"msvidc32.dll",
-     0, reads_video1, own_bits, open<Video1>, 4, true},
-    {fourcc('c', 'v', 'i', 'd'), fourcc('c', 'v', 'i', 'd'), u"Cinepak", u"Cinepak Video Decoder", u"iccvid.dll",
-     0, reads_cinepak, true_color, open<Cinepak>, 1, true},
-    {fourcc('u', 'y', 'v', 'y'), fourcc('U', 'Y', 'V', 'Y'), u"MS-YUV", u"Microsoft YUV", u"msyuv.dll",
-     0, reads_packed, true_color, open<Yuv>, 1, true},
-    {fourcc('y', 'u', 'y', '2'), fourcc('Y', 'U', 'Y', '2'), u"MS-YUV", u"Microsoft YUV", u"msyuv.dll",
-     0, reads_packed, true_color, open<Yuv>, 1, true},
-    {fourcc('y', 'v', 'y', 'u'), fourcc('Y', 'V', 'Y', 'U'), u"MS-YUV", u"Microsoft YUV", u"msyuv.dll",
-     0, reads_packed, true_color, open<Yuv>, 1, true},
-    {fourcc('i', '4', '2', '0'), fourcc('I', '4', '2', '0'), u"I420", u"Planar YUV", u"iyuv_32.dll",
-     0, reads_planar, true_color, open<Yuv>, 1, true},
-    {fourcc('i', 'y', 'u', 'v'), fourcc('I', 'Y', 'U', 'V'), u"IYUV", u"Planar YUV", u"iyuv_32.dll",
-     0, reads_planar, true_color, open<Yuv>, 1, true},
-};
+// ---- Encoders ----------------------------------------------------------
 
-} // namespace
+bool rle_takes(const Dib& d) { return d.h.compression == bi_rgb && d.h.bits == 8 && d.h.height > 0 && sane(d.h); }
+Dword rle_limit(const BitmapHeader& h) { return Dword((2 * std::size_t(h.width) + 2) * h.height + 2); }
 
-std::span<const VideoCodec> video_codecs() { return codecs; }
-
-const VideoCodec* find_codec(Dword handler) {
-    for (int i = 0; i < 32; i += 8)
-        if (const auto c = handler >> i & 255; c >= 'A' && c <= 'Z') handler |= 0x20u << i;
-    if (handler == fourcc('c', 'r', 'a', 'm') || handler == fourcc('w', 'h', 'a', 'm')) handler = fourcc('m', 's', 'v', 'c');
-    for (const auto& c : codecs)
-        if (c.handler == handler) return &c;
-    return nullptr;
-}
-
-std::unique_ptr<VideoDecoder> open_decoder(const Dib& input) {
-    if (!sane(input.h)) return nullptr;
-    if (input.plain()) return std::make_unique<Raw>(input);
-    for (const auto& c : codecs)
-        if (c.reads(input)) return c.open(input);
-    return nullptr;
-}
-
-std::vector<Byte> encode_rle8(Long width, Long height, std::span<const Byte> next, std::span<const Byte> previous) {
+// Nothing is lost, so quality and size do not matter.
+std::vector<Byte> encode_rle8(const Dib& input, std::span<const Byte> next, std::span<const Byte> previous, Dword, Dword) {
+    const auto width = input.h.width, height = input.h.height;
     std::vector<Byte> out;
     const auto stride = row_bytes(width, 8);
     const auto emit = [&](std::initializer_list<int> bytes) { for (int b : bytes) out.push_back(Byte(b)); };
@@ -421,6 +388,192 @@ std::vector<Byte> encode_rle8(Long width, Long height, std::span<const Byte> nex
     }
     emit({0, 1});
     return out;
+}
+
+bool video1_takes(const Dib& d) {
+    return d.plain() && d.h.bits >= 16 && sane(d.h) && !(d.h.width & 3) && !(rows(d.h) & 3);
+}
+Dword video1_limit(const BitmapHeader& h) { return Dword(std::size_t(h.width / 4) * (rows(h) / 4) * 18 + 2); }
+
+using Block = std::array<Dword, 16>; // bottom row first
+int channel(Dword c, int shift) { return int(c >> shift & 255); }
+// Squared difference of two colors.
+Dword apart(Dword a, Dword b) {
+    Dword sum = 0;
+    for (int s = 0; s < 24; s += 8) {
+        const int d = channel(a, s) - channel(b, s);
+        sum += Dword(d * d);
+    }
+    return sum;
+}
+Word to555(Dword c) {
+    const auto part = [&](int s) { return Word((channel(c, s) * 31 + 127) / 255); };
+    return Word(part(16) << 10 | part(8) << 5 | part(0));
+}
+
+// The two colors that stand for the pixels chosen by `members`, which are
+// divided at their mean brightness.
+struct Pair {
+    std::array<Word, 2> color{};
+    Word first{}; // pixels that take color[0]
+    Dword error{};
+};
+Pair divide(const Block& block, Word members) {
+    const auto brightness = [](Dword c) { return 2 * channel(c, 16) + 5 * channel(c, 8) + channel(c, 0); };
+    int sum = 0, count = 0;
+    for (unsigned i = 0; i < 16; ++i)
+        if (members >> i & 1) { sum += brightness(block[i]); ++count; }
+    Pair p;
+    for (unsigned i = 0; i < 16; ++i)
+        if (members >> i & 1 && brightness(block[i]) * count > sum) p.first |= Word(1u << i);
+    for (unsigned side = 0; side < 2; ++side) {
+        const Word part = side ? members & ~p.first : p.first;
+        std::array<int, 3> total{};
+        int n = 0;
+        for (unsigned i = 0; i < 16; ++i)
+            if (part >> i & 1) {
+                for (int c = 0; c < 3; ++c) total[c] += channel(block[i], 8 * c);
+                ++n;
+            }
+        if (n) p.color[side] = to555(rgb(total[2] / n, total[1] / n, total[0] / n));
+    }
+    if (!p.first) p.color[0] = p.color[1];
+    for (unsigned i = 0; i < 16; ++i)
+        if (members >> i & 1) p.error += apart(block[i], rgb555(p.color[p.first >> i & 1 ? 0 : 1]));
+    return p;
+}
+
+std::vector<Byte> encode_video1(const Picture& next, const Picture* previous, Dword allowed) {
+    std::vector<Byte> out;
+    const auto word = [&](unsigned v) { out.push_back(Byte(v)); out.push_back(Byte(v >> 8)); };
+    unsigned skipped = 0;
+    const auto flush = [&] {
+        if (skipped) word(0x8400 | std::exchange(skipped, 0));
+    };
+    for (Long row = next.height / 4; row-- > 0;)
+        for (Long column = 0; column < next.width / 4; ++column) {
+            const auto load = [&](const Picture& p) {
+                Block b;
+                for (Long i = 0; i < 16; ++i) b[i] = p.at(4 * column + i % 4, 4 * row + 3 - i / 4) & 0xffffff;
+                return b;
+            };
+            const auto block = load(next);
+            if (previous) {
+                const auto old = load(*previous);
+                Dword error = 0;
+                for (unsigned i = 0; i < 16; ++i) error += apart(block[i], old[i]);
+                if (error <= allowed) {
+                    if (++skipped == 1023) flush();
+                    continue;
+                }
+            }
+            flush();
+            std::array<int, 3> total{};
+            for (const auto c : block)
+                for (int s = 0; s < 3; ++s) total[s] += channel(c, 8 * s);
+            const auto single = to555(rgb(total[2] / 16, total[1] / 16, total[0] / 16));
+            Dword error = 0;
+            for (const auto c : block) error += apart(c, rgb555(single));
+            const auto two = divide(block, 0xffff);
+            // A single color with this much red would read as a skip.
+            const bool expressible = (single >> 10) != 1;
+            if (expressible && (error <= allowed || error <= two.error)) {
+                word(0x8000 | single);
+                continue;
+            }
+            // Every pair is stored so that the last pixel, whose bit marks
+            // the kind of block, has the second color.
+            const auto swapped = [](Pair p, Word members, unsigned last) {
+                if (p.first >> last & 1) {
+                    p.first = Word(members & ~p.first);
+                    std::swap(p.color[0], p.color[1]);
+                }
+                return p;
+            };
+            if (two.error > allowed) {
+                std::array<Pair, 4> quarter;
+                Dword sum = 0;
+                Word first = 0;
+                for (unsigned q = 0; q < 4; ++q) {
+                    const Word members = Word(0x0033u << (q & 1) * 2 << (q & 2) * 4);
+                    quarter[q] = divide(block, members);
+                    if (q == 3) quarter[q] = swapped(quarter[q], members, 15);
+                    sum += quarter[q].error;
+                    first |= quarter[q].first;
+                }
+                if (sum < two.error) {
+                    word(first);
+                    for (unsigned q = 0; q < 4; ++q) {
+                        word(quarter[q].color[0] | (q ? 0 : 0x8000));
+                        word(quarter[q].color[1]);
+                    }
+                    continue;
+                }
+            }
+            const auto p = swapped(two, 0xffff, 15);
+            word(p.first);
+            word(p.color[0]);
+            word(p.color[1]);
+        }
+    flush();
+    return out;
+}
+std::vector<Byte> encode_video1(const Dib& input, std::span<const Byte> next, std::span<const Byte> previous, Dword quality,
+                                Dword size) {
+    const auto picture = Picture::load(input, next);
+    std::optional<Picture> old;
+    if (!previous.empty()) old = Picture::load(input, previous);
+    // The error a pixel may have, which grows as the square of the loss of
+    // quality; RGB555 alone accounts for about 16.
+    const auto loss = (10000 - std::min<Dword>(quality, 10000)) / 100;
+    Dword allowed = 16 * (16 + loss * loss / 2);
+    for (;; allowed *= 2) {
+        auto out = encode_video1(picture, old ? &*old : nullptr, allowed);
+        if (!size || out.size() <= size || allowed > 16 * 3 * 255 * 255) return out;
+    }
+}
+
+constexpr VideoEncoder rle_encoder{bi_rle8, 8, rle_takes, rle_limit, encode_rle8};
+constexpr VideoEncoder video1_encoder{fourcc('C', 'R', 'A', 'M'), 16, video1_takes, video1_limit, encode_video1};
+
+constexpr VideoCodec codecs[] = {
+    {fourcc('m', 'r', 'l', 'e'), fourcc('M', 'R', 'L', 'E'), u"MS-RLE", u"Microsoft RLE", u"msrle32.dll",
+     1 | 2 | 4, reads_rle, rle_bits, open_rle, 1, false, &rle_encoder}, // QUALITY, CRUNCH, TEMPORAL
+    {fourcc('m', 's', 'v', 'c'), fourcc('M', 'S', 'V', 'C'), u"MS-CRAM", u"Microsoft Video 1", u"msvidc32.dll",
+     1 | 2 | 4, reads_video1, own_bits, open<Video1>, 4, true, &video1_encoder},
+    {fourcc('c', 'v', 'i', 'd'), fourcc('c', 'v', 'i', 'd'), u"Cinepak", u"Cinepak Video Decoder", u"iccvid.dll",
+     0, reads_cinepak, true_color, open<Cinepak>, 1, true},
+    {fourcc('u', 'y', 'v', 'y'), fourcc('U', 'Y', 'V', 'Y'), u"MS-YUV", u"Microsoft YUV", u"msyuv.dll",
+     0, reads_packed, true_color, open<Yuv>, 1, true},
+    {fourcc('y', 'u', 'y', '2'), fourcc('Y', 'U', 'Y', '2'), u"MS-YUV", u"Microsoft YUV", u"msyuv.dll",
+     0, reads_packed, true_color, open<Yuv>, 1, true},
+    {fourcc('y', 'v', 'y', 'u'), fourcc('Y', 'V', 'Y', 'U'), u"MS-YUV", u"Microsoft YUV", u"msyuv.dll",
+     0, reads_packed, true_color, open<Yuv>, 1, true},
+    {fourcc('i', '4', '2', '0'), fourcc('I', '4', '2', '0'), u"I420", u"Planar YUV", u"iyuv_32.dll",
+     0, reads_planar, true_color, open<Yuv>, 1, true},
+    {fourcc('i', 'y', 'u', 'v'), fourcc('I', 'Y', 'U', 'V'), u"IYUV", u"Planar YUV", u"iyuv_32.dll",
+     0, reads_planar, true_color, open<Yuv>, 1, true},
+};
+
+} // namespace
+
+std::span<const VideoCodec> video_codecs() { return codecs; }
+
+const VideoCodec* find_codec(Dword handler) {
+    for (int i = 0; i < 32; i += 8)
+        if (const auto c = handler >> i & 255; c >= 'A' && c <= 'Z') handler |= 0x20u << i;
+    if (handler == fourcc('c', 'r', 'a', 'm') || handler == fourcc('w', 'h', 'a', 'm')) handler = fourcc('m', 's', 'v', 'c');
+    for (const auto& c : codecs)
+        if (c.handler == handler) return &c;
+    return nullptr;
+}
+
+std::unique_ptr<VideoDecoder> open_decoder(const Dib& input) {
+    if (!sane(input.h)) return nullptr;
+    if (input.plain()) return std::make_unique<Raw>(input);
+    for (const auto& c : codecs)
+        if (c.reads(input)) return c.open(input);
+    return nullptr;
 }
 
 } // namespace transmute::win64::media

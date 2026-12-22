@@ -13,9 +13,11 @@ APPS_TRACE=1 adds --trace (needed for GetProcAddress misses); APPS_LIMIT
 overrides the per-program time limit.
 """
 import json
+import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -73,6 +75,8 @@ def add_survey_cases():
         "notepad4": ("survey/notepad4", "Notepad4.exe", [], 40, True),
         "mpchc": ("survey/mpchc", "mpc-hc64.exe", [], 60, True),
         "virtualdub": ("survey/virtualdub", "Veedub64.exe", [], 60, True),
+        # Compresses sound and video, then opens the result and decodes it.
+        "virtualdub-job": ("survey/virtualdub", "Veedub64.exe", ["/s", "C:\\Temp\\job.vdscript", "/x"], 60, False),
         "sqlitebrowser": ("survey/sqlitebrowser", "DB Browser for SQLite.exe", [], 90, True),
         "ditto": ("survey/ditto/Ditto", "Ditto.exe", [], 40, True),
         "sqlite3": ("census/sqlite", "sqlite3.exe", ["-version"], 30, False),
@@ -110,7 +114,57 @@ MARKDOWN = "# Title\n\nSome *emphasis* and a [link](http://example.com).\n\n- on
 # Eight seconds of two-tone 4:2:0 video whose samples are all ASCII.
 VIDEO = "YUV4MPEG2 W160 H120 F10:1 Ip A1:1 C420jpeg\n" + 80 * (
     "FRAME\n" + "Q" * 9600 + "(" * 9600 + "Z" * 2400 + "n" * 2400 + "p" * 2400 + "P" * 2400)
+
+
+def avi():
+    """One second of 64x48 RGB video at 15 frames a second with a 441 Hz tone."""
+    width, height, frames, rate = 64, 48, 15, 22050
+    count = rate // frames
+
+    def chunk(kind, data):
+        return kind + struct.pack("<I", len(data)) + data + bytes(len(data) & 1)
+
+    def group(kind, data):
+        return chunk(b"LIST", kind + data)
+
+    def stream(kind, scale, rate_, length, size, sample):
+        return chunk(b"strh", struct.pack("<4s4sIHHIIIIIIII4h", kind, bytes(4), 0, 0, 0, 0, scale, rate_, 0, length, size, 0,
+                                          sample, 0, 0, width, height))
+
+    size = width * height * 3
+    video = stream(b"vids", 1, frames, frames, size, 0) + chunk(
+        b"strf", struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0, size, 0, 0, 0, 0))
+    audio = stream(b"auds", 2, 2 * rate, frames * count, 2 * count, 2) + chunk(
+        b"strf", struct.pack("<HHIIHHH", 1, 1, rate, 2 * rate, 2, 16, 0))
+    header = chunk(b"avih", struct.pack("<10I4I", 1000000 // frames, 0, 0, 0x10, frames, 0, 2, size, width, height, 0, 0, 0, 0))
+    movie = index = b""
+    for n in range(frames):
+        picture = b"".join(bytes((x * 4 + n * 8 & 255, y * 5 & 255, 255 if (x + n) % 16 < 8 else 0))
+                           for y in reversed(range(height)) for x in range(width))
+        sound = struct.pack(f"<{count}h", *(int(8000 * math.sin(2 * math.pi * 441 * (n * count + i) / rate))
+                                            for i in range(count)))
+        for kind, data in ((b"00db", picture), (b"01wb", sound)):
+            index += kind + struct.pack("<III", 0x10, 4 + len(movie), len(data))
+            movie += chunk(kind, data)
+    return chunk(b"RIFF", b"AVI " + group(b"hdrl", header + group(b"strl", video) + group(b"strl", audio)) +
+                 group(b"movi", movie) + chunk(b"idx1", index))
+
+
+VDSCRIPT = """VirtualDub.Open("C:\\\\Temp\\\\in.avi");
+VirtualDub.audio.SetMode(1);
+VirtualDub.audio.SetCompression(17,22050,1,4,11100,512,2,"+QM=");
+VirtualDub.video.SetMode(3);
+VirtualDub.video.SetCompression(0x6376736d,5,9000,0);
+VirtualDub.SaveAVI("C:\\\\Temp\\\\small.avi");
+VirtualDub.Open("C:\\\\Temp\\\\small.avi");
+VirtualDub.video.SetCompression();
+VirtualDub.audio.SetCompression();
+VirtualDub.SaveWAV("C:\\\\Temp\\\\out.wav");
+VirtualDub.SaveAVI("C:\\\\Temp\\\\out.avi");
+VirtualDub.Close();
+"""
 INPUTS = {
+    "virtualdub-job": {"Temp/in.avi": avi, "Temp/job.vdscript": VDSCRIPT},
     "vlc-ddraw": {"Temp/bars.y4m": VIDEO},
     "pandoc-md": {"Temp/in.md": MARKDOWN},
     "cmake-e": {"Temp/in.md": MARKDOWN},
@@ -120,6 +174,9 @@ INPUTS = {
     # every run starts at the first-run "check for updates?" question.
     "keepassxc": {"Apps/census_keepassxc_KeePassXC-2.7.9-Win64/config/keepassxc.ini": "[General]\nConfigVersion=2\n"},
 }
+
+# Files a program should write. The report has their sizes.
+OUTPUTS = {"virtualdub-job": ["Temp/small.avi", "Temp/out.wav", "Temp/out.avi"]}
 
 # Scripted input per GUI case; each line is consumed in order (see
 # --events). The default closes the main window.
@@ -147,7 +204,13 @@ def run(runner, prefix, name, trace):
     for path, text in INPUTS.get(name, {}).items():
         target = Path(prefix) / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text)
+        if callable(text):
+            target.write_bytes(text())
+        else:
+            target.write_text(text)
+    outputs = [Path(prefix) / path for path in OUTPUTS.get(name, ())]
+    for path in outputs:
+        path.unlink(missing_ok=True)
     guest_dir = "C:\\Apps\\" + dest.name
     with tempfile.TemporaryDirectory() as scratch:
         events = Path(scratch) / "events"
@@ -184,7 +247,8 @@ def run(runner, prefix, name, trace):
                 pass
     gui_stats = {k: stats.get(k) for k in ("windows", "paints", "presents", "exit_code") if k in stats}
     return {"name": name, "code": code, "seconds": round(elapsed, 1), "first": first.strip()[:240],
-            **gui_stats, "misses": misses[:8], "stdout": out.decode("utf-8", "replace")[-200:]}
+            **gui_stats, **({"files": {p.name: p.stat().st_size if p.exists() else None for p in outputs}} if outputs else {}),
+            "misses": misses[:8], "stdout": out.decode("utf-8", "replace")[-200:]}
 
 
 def main():

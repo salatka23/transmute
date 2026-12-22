@@ -17,6 +17,18 @@ public:
     Picture frame;
 };
 
+struct VideoEncoder {
+    Dword compression;
+    unsigned bits;
+    bool (*takes)(const Dib& input); // which uncompressed pictures
+    Dword (*limit)(const BitmapHeader& input); // for the size of the result
+    // Encodes `next`; with `previous`, in the same format, only what differs
+    // from it. `quality` is 0 to 10000. A `size` other than zero is a limit
+    // to aim at by giving up quality.
+    std::vector<Byte> (*encode)(const Dib& input, std::span<const Byte> next, std::span<const Byte> previous, Dword quality,
+                                Dword size);
+};
+
 struct VideoCodec {
     Dword handler;             // as registered, in lower case
     Dword identity;            // as reported by ICM_GETINFO
@@ -29,6 +41,7 @@ struct VideoCodec {
     std::unique_ptr<VideoDecoder> (*open)(const Dib& input);
     Long grid;                 // pictures are cut to multiples of this size
     bool accepts_top_down;     // for the output
+    const VideoEncoder* encoder{};
 };
 
 // In the order they are asked for a format. The first is the default.
@@ -36,9 +49,5 @@ std::span<const VideoCodec> video_codecs();
 const VideoCodec* find_codec(Dword handler);
 // A decoder for a format in a file, without going through a driver.
 std::unique_ptr<VideoDecoder> open_decoder(const Dib& input);
-
-// Encodes `next`, 8 bits per pixel and bottom row first, as RLE8. With
-// `previous`, only the difference. Returns the compressed picture.
-std::vector<Byte> encode_rle8(Long width, Long height, std::span<const Byte> next, std::span<const Byte> previous);
 
 } // namespace transmute::win64::media

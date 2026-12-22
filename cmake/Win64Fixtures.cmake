@@ -228,6 +228,10 @@ win64_fixture(multimedia SOURCE "${media_tests}/multimedia.c" HEADERS "${api_hea
 add_test(NAME win64_m6_multimedia COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/verify.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/multimedia.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_multimedia PROPERTIES TIMEOUT 60)
+win64_fixture(media_files SOURCE "${media_tests}/files.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_files COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/files.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_files.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_files PROPERTIES TIMEOUT 120)
 
 win64_fixture(nested HEADERS "${api_header}" LIBS "${kernel_lib}")
 add_dependencies(win64_fixture_nested win64_fixture_late64 win64_fixture_math64)

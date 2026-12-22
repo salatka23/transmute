@@ -263,22 +263,20 @@ Long decode(Context& x, Compressor& ic, const DecompressExCall& c, bool part) {
     return ok;
 }
 
-bool compressible(const Dib& d) { return d.h.compression == bi_rgb && d.h.bits == 8 && d.h.height > 0 && sane(d.h); }
-Dword compressed_limit(const BitmapHeader& h) { return Dword((2 * std::size_t(h.width) + 2) * h.height + 2); }
-
-Long encode(Context& x, const CompressCall& c) {
+Long encode(Context& x, const VideoEncoder& encoder, const CompressCall& c) {
     const auto in = Dib::read(x.memory, c.in, false);
-    if (!compressible(in)) return bad_format;
+    if (!encoder.takes(in)) return bad_format;
     const auto size = image_bytes(in.h);
     const auto next = read_array<Byte>(x.memory, c.bits, size);
     std::vector<Byte> previous;
     const bool key = (c.flags & 1) || !c.previous || !c.previous_bits;
     if (!key) {
         const auto old = Dib::read(x.memory, c.previous, false);
-        if (!compressible(old) || old.h.width != in.h.width || old.h.height != in.h.height) return bad_format;
+        if (std::tie(old.h.width, old.h.height, old.h.bits, old.h.compression) !=
+            std::tie(in.h.width, in.h.height, in.h.bits, in.h.compression)) return bad_format;
         previous = read_array<Byte>(x.memory, c.previous_bits, size);
     }
-    const auto packed = encode_rle8(in.h.width, in.h.height, next, previous);
+    const auto packed = encoder.encode(in, next, previous, c.quality, c.size);
     x.memory.write(c.data, packed.data(), packed.size());
     x.memory.write<Dword>(c.out + offsetof(BitmapHeader, image_size), Dword(packed.size()));
     if (c.chunk) x.memory.write<Dword>(c.chunk, fourcc('0', '0', 'd', 'c'));
@@ -288,7 +286,8 @@ Long encode(Context& x, const CompressCall& c) {
 
 std::int64_t builtin(Context& x, Compressor& ic, Dword message, Va first, Va second) {
     const auto& codec = *ic.codec;
-    const bool encodes = codec.handler == fourcc('m', 'r', 'l', 'e');
+    const auto* const encoder = codec.encoder;
+    const bool encodes = encoder != nullptr;
     auto& m = x.memory;
     const auto input = [&] { return Dib::read(m, first, false); };
     switch (message) {
@@ -320,32 +319,34 @@ std::int64_t builtin(Context& x, Compressor& ic, Dword message, Va first, Va sec
     case icm_compress_query: {
         if (!encodes || !first) return encodes ? bad_param : unsupported;
         const auto in = input();
-        if (!compressible(in)) return bad_format;
+        if (!encoder->takes(in)) return bad_format;
         if (!second) return ok;
         const auto out = m.read<BitmapHeader>(second);
-        return out.compression == bi_rle8 && out.bits == 8 && out.width == in.h.width && out.height == in.h.height ? ok : bad_format;
+        return out.compression == encoder->compression && out.bits == encoder->bits && out.width == in.h.width && rows(out) == rows(in.h) ? ok : bad_format;
     }
     case icm_compress_get_format: {
         if (!encodes) return unsupported;
         auto in = input();
-        if (!compressible(in)) return bad_format;
-        if (!second) return std::int64_t(in.header_bytes());
+        if (!encoder->takes(in)) return bad_format;
+        if (!second) return std::int64_t(encoder->bits > 8 ? 40 : in.header_bytes());
         in = Dib::read(m, first);
         auto h = in.h;
         h.size = 40;
-        h.compression = bi_rle8;
-        h.image_size = compressed_limit(h);
-        h.colors_used = Dword(in.palette_size());
+        h.height = Long(rows(h));
+        h.bits = Word(encoder->bits);
+        h.compression = encoder->compression;
+        h.image_size = encoder->limit(h);
+        h.colors_used = encoder->bits > 8 ? 0 : Dword(in.palette_size());
         m.write(second, h);
-        m.write(second + 40, in.colors.data(), 4 * in.colors.size());
+        if (encoder->bits <= 8) m.write(second + 40, in.colors.data(), 4 * in.colors.size());
         return ok;
     }
     case icm_compress_get_size: {
         const auto in = input();
-        return encodes && compressible(in) ? compressed_limit(in.h) : 0;
+        return encodes && encoder->takes(in) ? encoder->limit(in.h) : 0;
     }
-    case icm_compress_begin: return !encodes ? unsupported : compressible(input()) ? ok : bad_format;
-    case icm_compress: return encodes ? encode(x, m.read<CompressCall>(first)) : unsupported;
+    case icm_compress_begin: return !encodes ? unsupported : encoder->takes(input()) ? ok : bad_format;
+    case icm_compress: return encodes ? encode(x, *encoder, m.read<CompressCall>(first)) : unsupported;
     case icm_compress_end: case icm_frames_info: return encodes ? ok : unsupported;
 
     case icm_decompress_get_format: return first ? output_format(x, codec, first, second) : bad_param;
@@ -416,7 +417,7 @@ Va open_driver(Context& x, const Driver& d, Dword type, Dword handler, Dword mod
     ic->function = d.function;
     const auto token = x.core.state<Manager>().next += 16;
     if (d.codec) {
-        if ((mode == mode_compress || mode == mode_fast_compress) && d.codec->handler != fourcc('m', 'r', 'l', 'e')) return 0;
+        if ((mode == mode_compress || mode == mode_fast_compress) && !d.codec->encoder) return 0;
         if (mode == mode_draw) return 0;
     } else {
         Scratch open(x, sizeof(Open) + d.module.size() + 16);
