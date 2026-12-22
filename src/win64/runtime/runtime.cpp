@@ -82,6 +82,7 @@ Runtime::Runtime(Launch options)
         {[this] { return threads_.apc_pending(); },[this](Call& call) { threads_.test_alert(call); },
          [this](std::function<void()> wake) { threads_.interrupt_with(std::move(wake)); }}});
     if (options_.network == Network::Private) system_services_.join_network(options_.network_group);
+    if (options_.trace_children) process_.trace_children();
     process_.inherit_network(options_.network == Network::Host,[this] { return system_services_.share_network(); });
     process_.inherit_d3d(options_.d3d_routes);
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
@@ -150,6 +151,9 @@ void Runtime::environment() {
     memory_.write(peb+0x20,parameters);
     env_.initialize(parameters,options_.environment);
     memory_.write(peb+0x30,VirtualMemory::process_heap);
+    // Programs compare the owner of the loader lock with their thread.
+    memory_.write(peb+0x110,loader_section);
+    memory_.write(loader_section,std::array<Va,5>{~Va{},0xffffffff,0,0,0});
     memory_.write<unsigned>(peb+0xb8,8); // as GetSystemInfo reports
     memory_.write<unsigned>(peb+0x2c0,1); // SessionId, as ProcessIdToSessionId reports it
     memory_.write<unsigned>(peb+0x118,10);

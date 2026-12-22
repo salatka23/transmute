@@ -295,7 +295,7 @@ struct ProcessApi::Impl {
     Mode mode;
     Va limit;
     Environment* environment;
-    bool wait_children{}, host_network{};
+    bool wait_children{}, host_network{}, trace_children{};
     std::function<std::string()> network_group;
     std::vector<std::string> d3d_routes;
     std::vector<ChildPtr> supervised;
@@ -932,6 +932,7 @@ struct ProcessApi::Impl {
             mode == Mode::Jit ? "jit" : "interp", "--limit", std::to_string(limit),
             "--command-line", utf8(command), "--cwd", utf8(cwd)};
         if (wait_children) arguments.push_back("--wait-children");
+        if (trace_children) arguments.push_back("--trace-children");
         if (host_network) {
             arguments.push_back("--network");
             arguments.push_back("host");
@@ -1301,6 +1302,8 @@ void ProcessApi::set_console_subsystem(bool console) {
     std::lock_guard lock(impl_->mutex);
     impl_->console_subsystem = console;
 }
+void ProcessApi::trace_children() { impl_->trace_children = true; }
+
 void ProcessApi::inherit_network(bool host, std::function<std::string()> group) {
     impl_->host_network = host;
     impl_->network_group = std::move(group);

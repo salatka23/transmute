@@ -40,6 +40,7 @@ public:
     ProcessApi(const ProcessApi&) = delete;
     ProcessApi& operator=(const ProcessApi&) = delete;
 
+    void trace_children(); // children print their service calls too
     // Children of a `--network host` process use the host network too.
     // `group` names the private network a child joins (unused with host).
     void inherit_network(bool host, std::function<std::string()> group);

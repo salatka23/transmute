@@ -102,15 +102,17 @@ static int acls(void) {
     u8 small[16];
     if (!InitializeAcl(small, sizeof small, 2) || AddAccessAllowedAce(small, 2, 1, world) ||
         GetLastError() != 1344) return 26;
-    // EXPLICIT_ACCESS_W: grant Everyone read, then revoke SYSTEM.
+    // EXPLICIT_ACCESS_W: grant Everyone read and revoke SYSTEM, which
+    // leaves what SYSTEM is denied. The denial stays first.
     u64 entries[12] = {0};
     u32* e = (u32*)entries;
     e[0] = 0x120089; e[1] = 1; e[2] = 3; e[7] = 0; entries[5] = (u64)world;
     e[12] = 0; e[13] = 4; entries[11] = (u64)system;
     void* result = 0;
     if (SetEntriesInAclW(2, entries, acl, &result) || !result) return 27;
-    if (!GetAclInformation(result, sizes, sizeof sizes, 2) || sizes[0] != 1) return 28;
-    if (!GetAce(result, 0, (void**)&ace) || ace[0] != 0 || ace[1] != 3 || !EqualSid(ace+8, world)) return 29;
+    if (!GetAclInformation(result, sizes, sizeof sizes, 2) || sizes[0] != 2) return 28;
+    if (!GetAce(result, 0, (void**)&ace) || ace[0] != 1 || !EqualSid(ace+8, system)) return 29;
+    if (!GetAce(result, 1, (void**)&ace) || ace[0] != 0 || ace[1] != 3 || !EqualSid(ace+8, world)) return 29;
     LocalFree(result);
     return 0;
 }

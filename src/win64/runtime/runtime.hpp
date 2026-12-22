@@ -60,7 +60,7 @@ struct Launch {
     std::vector<GuiCommand> events;
     std::vector<std::string> arguments, environment;
     std::string command_line, cwd;
-    bool trace{}, cache{}, wait_children{}, show_window{};
+    bool trace{}, trace_children{}, cache{}, wait_children{}, show_window{};
     // Opt-in third-party Direct3D (`--d3d dxvk`, `--d3d vkd3d`): these
     // System32 names load from the given host PE files instead of the
     // built-in modules. The specs are passed on to child processes.
@@ -247,6 +247,7 @@ private:
     static constexpr Va parameters = peb + 0x1000;
     static constexpr Va process_strings = peb + 0x2000;
     static constexpr Va loader_data = peb + 0xf00; // PEB_LDR_DATA, after the PEB
+    static constexpr Va loader_section = peb + 0xf60; // the critical section PEB.LoaderLock names
     void ldr_link(Module& m);
     void ldr_initialized(Module& m);
     void ldr_unlink(Module& m);

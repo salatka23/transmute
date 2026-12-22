@@ -185,6 +185,16 @@ void Runtime::notify(GuestThread& t, Module& m, unsigned reason, bool terminatin
             }
         }
     };
+    // The thread owns the loader lock while the image's code runs.
+    struct Owner {
+        Memory& memory;
+        std::array<Va,2> before; // the counts and the thread
+        Owner(Memory& m, Va thread) : memory(m), before(m.read<std::array<Va,2>>(loader_section+8)) {
+            const Va depth = before[1] == thread ? (before[0] >> 32) + 1 : 1;
+            memory.write(loader_section+8,std::array<Va,2>{depth << 32 | 0xfffffffe,thread});
+        }
+        ~Owner() { memory.write(loader_section+8,before); }
+    } owner{memory_,memory_.read<Va>(t.cpu.gs_base+0x48)};
     const bool attaching = reason == 1 || reason == 2;
     if (attaching) callbacks();
     if (m.image->is_dll() && m.image->entry_rva()) {

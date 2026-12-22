@@ -494,6 +494,159 @@ std::span<const CoreOps::Entry> CoreOps::security() {
             return 0;
         });
     };
+    // ---- Trustees and explicit entries ----
+    // TRUSTEE: pMultipleTrustee, operation (8), form (12), type (16), name (24).
+    // EXPLICIT_ACCESS: permissions, mode (4), inheritance (8), a TRUSTEE (16).
+    enum Form : Dword { is_sid, is_name, objects_and_sid = 3, objects_and_name = 4 };
+    static constexpr auto write_trustee = [](Context& x, Va trustee, Dword form, Va name) {
+        x.m.write(trustee,std::array<Va,4>{0,Va(form) << 32,0,name}); // NO_MULTIPLE_TRUSTEE, TRUSTEE_IS_UNKNOWN
+    };
+    static constexpr Handler explicit_access = [](Context& x) -> Va { // (entry, name, permissions, mode, inheritance)
+        x.m.write(x.arg(0),std::array<Dword,4>{x.arg32(2),x.arg32(3),x.arg32(4),0});
+        write_trustee(x,x.arg(0)+16,is_name,x.arg(1));
+        return 0;
+    };
+    static constexpr Handler trustee_objects = [](Context& x) -> Va { // (trustee, objects, object guid, inherited guid, sid)
+        const auto objects = x.arg(1);
+        const Dword present = (x.arg(2) ? 1 : 0) | (x.arg(3) ? 2 : 0);
+        x.m.write(objects,present);
+        for (unsigned i = 0; i < 2; ++i)
+            x.m.write(objects+4+16*i,x.arg(2+i) ? x.m.read<std::array<Dword,4>>(x.arg(2+i)) : std::array<Dword,4>{});
+        x.m.write(objects+40,x.arg(4));
+        write_trustee(x,x.arg(0),objects_and_sid,objects);
+        return 0;
+    };
+    static constexpr Handler trustee_object_names = [](Context& x) -> Va { // (trustee, objects, type, object, inherited, name)
+        const auto objects = x.arg(1);
+        const Dword present = (x.arg(3) ? 1 : 0) | (x.arg(4) ? 2 : 0);
+        x.m.write(objects,std::array<Dword,2>{present,x.arg32(2)});
+        x.m.write(objects+8,std::array<Va,3>{x.arg(3),x.arg(4),x.arg(5)});
+        write_trustee(x,x.arg(0),objects_and_name,objects);
+        return 0;
+    };
+    static constexpr Handler multiple_trustee = [](Context& x) -> Va {
+        if (!x.arg(0)) return 0;
+        return x.name.starts_with("GetMultipleTrusteeOperation") ? x.m.read<Dword>(x.arg(0)+8) : x.m.read<Va>(x.arg(0));
+    };
+    // The inverse of SetEntriesInAcl: one entry for each ACE that allows, denies or audits.
+    static constexpr Handler explicit_entries = [](Context& x) -> Va { // (acl, count*, entries**)
+        if (!x.arg(1) || !x.arg(2)) return 87;
+        x.m.write<Dword>(x.arg(1),0);
+        x.m.write<Va>(x.arg(2),0);
+        if (!x.arg(0)) return 0;
+        const auto acl = part_bytes(x,x.arg(0),false);
+        struct Found { Dword mask, mode, flags; Bytes sid; };
+        std::vector<Found> found;
+        std::size_t sids = 0;
+        Word count;
+        std::memcpy(&count,acl.data()+4,2);
+        for (std::size_t at = 8; count; --count) {
+            Word size;
+            std::memcpy(&size,acl.data()+at+2,2);
+            if (const auto type = acl[at]; type <= 2) {
+                Found f{0,type == 0 ? 1u : type == 1 ? 3u : acl[at+1] & 0x40 ? 5u : 6u,acl[at+1] & 0x1fu,
+                        Bytes(acl.begin()+std::ptrdiff_t(at)+8,acl.begin()+std::ptrdiff_t(at)+size)};
+                std::memcpy(&f.mask,acl.data()+at+4,4);
+                sids += f.sid.size();
+                found.push_back(std::move(f));
+            }
+            at += size;
+        }
+        if (found.empty()) return 0;
+        const auto block = invoke(x,K,"LocalAlloc",{0,found.size()*48+sids});
+        if (!block) return 8;
+        Va entry = block, sid = block+found.size()*48;
+        for (const auto& f : found) {
+            x.m.write(entry,std::array<Dword,4>{f.mask,f.mode,f.flags,0});
+            write_trustee(x,entry+16,is_sid,sid);
+            x.m.write(sid,f.sid.data(),f.sid.size());
+            sid += f.sid.size();
+            entry += 48;
+        }
+        x.m.write(x.arg(1),Dword(found.size()));
+        x.m.write(x.arg(2),block);
+        return 0;
+    };
+    static constexpr Handler build_descriptor = [](Context& x) -> Va {
+        // (owner, group, access count, access, audit count, audit, old, size*, new**)
+        try {
+            const bool wide = x.wide();
+            const auto old = x.arg(6);
+            if (old && !(x.m.read<Word>(old+2) & self_relative)) return 1338;
+            auto d = old ? read_descriptor(x,old) : Descriptor{};
+            for (unsigned i = 0; i < 2; ++i) {
+                const auto trustee = x.arg(i);
+                if (!trustee) continue;
+                const auto form = x.m.read<Dword>(trustee+12);
+                const auto name = x.m.read<Va>(trustee+24);
+                if (form == is_sid) { d.part[i] = part_bytes(x,name,true); continue; }
+                if (form != is_name) return 87;
+                const auto space = scratch(x,68+16+1024);
+                x.m.write(space.address+68,std::array<Dword,3>{68,512,0});
+                advapi(x,wide ? "LookupAccountNameW" : "LookupAccountNameA",
+                       {0,name,space.address,space.address+68,space.address+84,space.address+72,space.address+76});
+                d.part[i] = part_bytes(x,space.address,true);
+            }
+            for (unsigned i = 0; i < 2; ++i) {
+                const auto count = x.arg32(i ? 4 : 2);
+                if (!count) continue;
+                auto& list = d.part[i ? 2 : 3];
+                const auto space = scratch(x,8+list.size());
+                if (!list.empty()) x.m.write(space.address+8,list.data(),list.size());
+                const auto error = Dword(invoke(x,A,wide ? "SetEntriesInAclW" : "SetEntriesInAclA",
+                    {count,x.arg(i ? 5 : 3),list.empty() ? 0 : space.address+8,space.address}));
+                if (error) return error;
+                const auto made = x.m.read<Va>(space.address);
+                list = part_bytes(x,made,false);
+                service::local_free(x,made);
+                d.control |= i ? sacl_present : dacl_present;
+            }
+            const auto bytes = relative(d,owner_info|group_info|dacl_info|sacl_info);
+            const auto block = invoke(x,K,"LocalAlloc",{0,bytes.size()});
+            if (!block) return 8;
+            x.m.write(block,bytes.data(),bytes.size());
+            if (x.arg(7)) x.m.write(x.arg(7),Dword(bytes.size()));
+            x.m.write(x.arg(8),block);
+            return 0;
+        } catch (const Error& e) { return e.code; }
+    };
+
+    // ---- Domains of security identifiers ----
+    // S-1-5-21-a-b-c is the domain of S-1-5-21-a-b-c-r, S-1-5-32 that of S-1-5-32-r.
+    static constexpr auto domain_of = [](Context& x, Va sid) -> Bytes {
+        auto bytes = part_bytes(x,sid,true);
+        if (bytes.empty()) throw Error{1337};
+        Dword first = 0;
+        if (bytes[1]) std::memcpy(&first,bytes.data()+8,4);
+        const unsigned parts = first == 21 && bytes[1] >= 4 ? 4 : first == 32 ? 1 : 0;
+        constexpr std::array<std::uint8_t,6> nt{0,0,0,0,0,5};
+        if (!parts || !std::equal(nt.begin(),nt.end(),bytes.begin()+2)) return {};
+        bytes[1] = std::uint8_t(parts);
+        bytes.resize(8+4*parts);
+        return bytes;
+    };
+    static constexpr Handler equal_domain = [](Context& x) -> Va { // (sid, sid, equal*)
+        return win32_service(x,[&] {
+            const auto a = domain_of(x,x.arg(0)), b = domain_of(x,x.arg(1));
+            if (!x.arg(2)) throw Error{87};
+            if (a.empty() || b.empty()) throw Error{1258}; // ERROR_NON_DOMAIN_SID
+            x.m.write<Dword>(x.arg(2),a == b);
+            x.c.error(0);
+        });
+    };
+    static constexpr Handler account_domain = [](Context& x) -> Va { // (sid, domain, size*)
+        return win32_service(x,[&] {
+            const auto domain = domain_of(x,x.arg(0));
+            if (!x.arg(2)) throw Error{87};
+            if (domain.size() != 24) throw Error{1257}; // ERROR_NON_ACCOUNT_SID
+            const auto room = x.m.read<Dword>(x.arg(2));
+            x.m.write<Dword>(x.arg(2),24);
+            if (!x.arg(1)) throw Error{87};
+            if (room < 24) throw Error{122};
+            x.m.write(x.arg(1),domain.data(),domain.size());
+        });
+    };
+
     static constexpr Handler status_error = [](Context& x) -> Va { return invoke(x,T,"RtlNtStatusToDosError",{x.arg32(0)}); };
 
     static constexpr Entry entries[]{
@@ -511,6 +664,14 @@ std::span<const CoreOps::Entry> CoreOps::security() {
         {T,"NtDuplicateToken",nt_duplicate_token},{T,"NtAccessCheck",nt_access_check},
         {T,"NtAllocateLocallyUniqueId",nt_luid},{T,"RtlAdjustPrivilege",adjust_privilege},
         {T,"RtlConvertSidToUnicodeString",sid_string},{A,"LsaNtStatusToWinError",status_error},
+        {A,"BuildExplicitAccessWithNameA",explicit_access},{A,"BuildExplicitAccessWithNameW",explicit_access},
+        {A,"BuildTrusteeWithObjectsAndSidA",trustee_objects},{A,"BuildTrusteeWithObjectsAndSidW",trustee_objects},
+        {A,"BuildTrusteeWithObjectsAndNameA",trustee_object_names},{A,"BuildTrusteeWithObjectsAndNameW",trustee_object_names},
+        {A,"GetMultipleTrusteeA",multiple_trustee},{A,"GetMultipleTrusteeW",multiple_trustee},
+        {A,"GetMultipleTrusteeOperationA",multiple_trustee},{A,"GetMultipleTrusteeOperationW",multiple_trustee},
+        {A,"GetExplicitEntriesFromAclA",explicit_entries},{A,"GetExplicitEntriesFromAclW",explicit_entries},
+        {A,"BuildSecurityDescriptorA",build_descriptor},{A,"BuildSecurityDescriptorW",build_descriptor},
+        {A,"EqualDomainSid",equal_domain},{A,"GetWindowsAccountDomainSid",account_domain},
     };
     return entries;
 }

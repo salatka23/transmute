@@ -449,7 +449,79 @@ public:
         const std::array<Va,1 + sizeof...(extra)> args{address, static_cast<Va>(extra)...};
         return static_cast<Dword>(call.callback(callback, args)) != 0;
     }
+
+    // For callbacks whose text is not the first argument.
+    Va place(View text, unsigned slot = 0) {
+        constexpr unsigned size = page_size / 4;
+        const auto target = address + slot * size;
+        output_string(call, target, size / (wide ? 2 : 1), wide, text);
+        return target;
+    }
+    bool visit(std::initializer_list<Va> args) {
+        return static_cast<Dword>(call.callback(callback, std::vector<Va>(args))) != 0;
+    }
 };
+
+Text hexadecimal(Dword value, int digits) {
+    Text text;
+    for (int shift = digits * 4 - 4; shift >= 0; shift -= 4) text += u"0123456789ABCDEF"[(value >> shift) & 15];
+    return text;
+}
+
+// The seventeen language groups (LGRPID_*), which collect the locales that
+// share a script. All of them are installed.
+constexpr View language_groups[]{
+    u"Western Europe", u"Central Europe", u"Baltic", u"Greek", u"Cyrillic", u"Turkic", u"Japanese", u"Korean",
+    u"Traditional Chinese", u"Simplified Chinese", u"Thai", u"Hebrew", u"Arabic", u"Vietnamese", u"Indic",
+    u"Georgian", u"Armenian"};
+
+Dword language_group(Dword id) {
+    const auto page = id == en_us ? 1252 : locales::field(id, 0x1004)->number.value_or(0);
+    switch (page) {
+    case 1252: return 1;  case 1250: return 2;  case 1257: return 3;  case 1253: return 4;
+    case 1251: return 5;  case 1254: return 6;  case 932: return 7;   case 949: return 8;
+    case 950: return 9;   case 936: return 10;  case 874: return 11;  case 1255: return 12;
+    case 1256: return 13; case 1258: return 14;
+    }
+    switch (id & 0x3ff) { // languages that have only Unicode
+    case 0x37: return 16;
+    case 0x2b: return 17;
+    case 0x39: case 0x45: case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a: case 0x4b: case 0x4c:
+    case 0x4d: case 0x4e: case 0x4f: case 0x57: case 0x61: return 15;
+    }
+    return 0;
+}
+
+Va language_group_api(Call& c, std::string_view name, bool wide) {
+    constexpr Dword installed = 1, supported = 2, groups = std::size(language_groups);
+    if (name == "IsValidLanguageGroup") {
+        const auto group = static_cast<Dword>(c.arg(0)), flags = static_cast<Dword>(c.arg(1));
+        return group && group <= groups && (flags == installed || flags == supported);
+    }
+    if (name.starts_with("EnumSystem")) { // (callback, flags, parameter)
+        auto flags = static_cast<Dword>(c.arg(1));
+        if (!c.arg(0)) throw FileError(invalid, "missing language group callback");
+        if (!flags) flags = installed;
+        if (flags != installed && flags != supported) throw FileError(bad_flags, "invalid language group flags");
+        Enumeration items(c, wide);
+        for (Dword group = 1; group <= groups; ++group) {
+            const auto number = items.place(hexadecimal(group, group > 15 ? 2 : 1));
+            if (!items.visit({group, number, items.place(language_groups[group - 1], 1), flags, c.arg(2)})) break;
+        }
+        return 1;
+    }
+    // (callback, group, reserved, parameter)
+    const auto group = static_cast<Dword>(c.arg(1));
+    if (!c.arg(0) || !group || group > groups || static_cast<Dword>(c.arg(2)))
+        throw FileError(invalid, "invalid language group enumeration");
+    Enumeration items(c, wide);
+    auto emit = [&](Dword id) { return items.visit({group, id, items.place(hexadecimal(id, 8)), c.arg(3)}); };
+    if (group == 1 && !emit(en_us)) return 1;
+    locales::each([&](Dword id) {
+        return id == en_us || locales::neutral(id) || language_group(id) != group || emit(id);
+    });
+    return 1;
+}
 
 Va enumerate_system(Call& c, bool locales, bool extended, bool wide) {
     constexpr Dword installed = 1, supported = 2, alternate = 4;
@@ -475,9 +547,7 @@ Va enumerate_system(Call& c, bool locales, bool extended, bool wide) {
     } else if (!extended) {
         bool more = true;
         auto emit = [&](Dword id) {
-            Text text;
-            for (int shift = 28; shift >= 0; shift -= 4) text += u"0123456789ABCDEF"[(id >> shift) & 15];
-            return more = items.emit(text);
+            return more = items.emit(hexadecimal(id, 8));
         };
         if (flags != alternate) emit(en_us);
         if (more && (flags & supported))
@@ -875,7 +945,9 @@ bool Locale::supports(std::string_view name) {
         "GetUserPreferredUILanguages", "GetSystemPreferredUILanguages", "GetThreadPreferredUILanguages",
         "GetCalendarInfoEx", "GetCalendarInfoW", "GetCalendarInfoA", "EnumCalendarInfoExEx",
         "FindNLSString", "FindNLSStringEx", "ResolveLocaleName", "GetUserGeoID",
-        "GetGeoInfoW", "GetGeoInfoA", "EnumUILanguagesW", "EnumUILanguagesA", "SetThreadUILanguage"};
+        "GetGeoInfoW", "GetGeoInfoA", "EnumUILanguagesW", "EnumUILanguagesA", "SetThreadUILanguage",
+        "IsValidLanguageGroup", "EnumSystemLanguageGroupsA", "EnumSystemLanguageGroupsW",
+        "EnumLanguageGroupLocalesA", "EnumLanguageGroupLocalesW"};
     return std::ranges::find(names, name) != std::end(names);
 }
 
@@ -883,6 +955,7 @@ std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
     if (!supports(name)) return std::nullopt;
     try {
         const bool extended = name.ends_with("Ex"), wide = !name.ends_with('A');
+        if (name.find("LanguageGroup") != name.npos) return language_group_api(c, name, wide);
         if (name.starts_with("EnumSystem"))
             return enumerate_system(c, name.starts_with("EnumSystemLocales"), extended, wide);
         if (name.starts_with("EnumDateFormats") || name.starts_with("EnumTimeFormats"))
