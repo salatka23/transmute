@@ -5,8 +5,9 @@
 
 // Shared mode streams. A thread of the program runs a period every ten
 // milliseconds: it takes the sound of the streams that play, mixes it into
-// the offline output and sets their events. Exclusive use of the device is
-// refused, as Windows does when its user turned that off.
+// the offline output and sets their events. A stream in exclusive mode takes
+// the same way, but alone: it ends the shared streams of the program, and its
+// format is one that a usual sound card plays.
 namespace transmute::win64::media {
 namespace wasapi {
 namespace {
@@ -26,7 +27,7 @@ std::vector<float> take(Stream& s) {
         s.queue.erase(s.queue.begin(), s.queue.begin() + std::ptrdiff_t(bytes));
         s.taken += frames;
         const auto channels = s.layout.channels;
-        for (std::size_t i = 0; i < sound.size(); ++i) sound[i] *= s.levels[i % channels];
+        if (!s.exclusive) for (std::size_t i = 0; i < sound.size(); ++i) sound[i] *= s.levels[i % channels];
         if (channels != mix_channels) sound = mix_sound(sound, channels, mix_channels, usual_mix(channels, mix_channels));
         const auto rate = Dword(std::lrint(s.rate));
         if (rate == mix_rate && !s.resampler) s.ready.insert(s.ready.end(), sound.begin(), sound.end());
@@ -46,9 +47,19 @@ std::vector<float> take(Stream& s) {
     const auto now = std::ptrdiff_t(std::min(size, s.ready.size()));
     std::vector<float> out(s.ready.begin(), s.ready.begin() + now);
     s.ready.erase(s.ready.begin(), s.ready.begin() + now);
+    if (s.exclusive) return out;
     if (const auto& session = *s.session; session.mute) std::ranges::fill(out, 0.0f);
     else for (std::size_t i = 0; i < out.size(); ++i) out[i] *= session.volume * session.levels[i % mix_channels];
     return out;
+}
+
+// Whether to tell a stream with two buffers that one is empty: once, and
+// again when it does nothing about it for as long as a buffer lasts.
+bool empty(Stream& s) {
+    if (!s.running || s.queued() > s.capacity) return false;
+    if (std::exchange(s.asked, true) && ++s.waited * s.rate / passes_per_second < s.capacity) return false;
+    s.waited = 0;
+    return true;
 }
 
 // Gives a stream that records what the device plays its copy.
@@ -109,7 +120,7 @@ void Engine::pass(Context& x) {
     }
     for (const auto& [s, frames] : told) if (s->played) s->played(x, *s, frames);
     std::vector<Va> events;
-    for (const auto& s : streams) if (s->begun && s->event) events.push_back(s->event);
+    for (const auto& s : streams) if (s->event && (s->alternates() ? empty(*s) : s->begun)) events.push_back(s->event);
     for (const auto e : events) x.set_event(e);
 }
 
@@ -156,7 +167,8 @@ using namespace wasapi;
 constexpr Dword share_shared = 0, share_exclusive = 1;
 constexpr Dword flag_loopback = 0x20000, flag_event = 0x40000, flag_rate = 0x100000, flag_quality = 0x08000000, flag_convert = 0x80000000,
                 known_flags = 0xf81f0000;
-constexpr Va period = 100000, smallest_period = 30000; // of 100 ns
+constexpr Va period = 100000; // of 100 ns; no stream has a shorter one
+constexpr std::int64_t longest_period = 5'000'000, longest_buffer = 20'000'000;
 constexpr Dword silent_data = 2;
 
 // The clock of IAudioClock: the performance counter in units of 100 ns.
@@ -175,6 +187,12 @@ std::optional<SoundLayout> layout_of(const Wave& w) {
     if (l.real ? l.bits != 32 && l.bits != 64 : l.bits != 8 && l.bits != 16 && l.bits != 24 && l.bits != 32) return {};
     if (!l.channels || l.channels > 32 || l.rate < 1000 || l.rate > 768000 || w.align != l.frame()) return {};
     return l;
+}
+// What the device plays without the help of the audio engine.
+bool device_format(const Wave& w) {
+    constexpr Dword rates[] = {44100, 48000, 88200, 96000, 176400, 192000};
+    const auto l = layout_of(w);
+    return l && !l->real && l->bits >= 16 && l->channels == mix_channels && std::ranges::find(rates, l->rate) != std::end(rates);
 }
 bool plain_many(const Wave& w) { return w.channels > 2 && w.tag != tag_extensible; }
 
@@ -204,13 +222,15 @@ struct Client : Object {
 
     // ---- IAudioClient --------------------------------------------------
 
-    Va start_with(Context& x, Dword flags, std::uint32_t capacity, const Wave& format, Va session) {
+    Va start_with(Context& x, Dword flags, std::uint32_t capacity, const Wave& format, Va session, std::uint32_t exclusive_period = 0) {
         if (stream) return au_already_initialized;
         const auto layout = layout_of(format);
         if (plain_many(format)) return e_invalid_arg;
         if (!layout) return au_unsupported_format;
         const bool converts = flags & flag_convert;
-        if (!converts && (layout->channels != mix_channels || (!(flags & flag_rate) && layout->rate != mix_rate))) return au_unsupported_format;
+        const auto& others = x.core.state<Engine>().streams;
+        if (std::ranges::any_of(others, &Stream::exclusive)) return au_in_use;
+        if (!exclusive_period && !converts && (layout->channels != mix_channels || (!(flags & flag_rate) && layout->rate != mix_rate))) return au_unsupported_format;
         auto s = std::make_shared<Stream>();
         s->format = format;
         s->layout = *layout;
@@ -218,12 +238,42 @@ struct Client : Object {
         s->flags = flags;
         s->capacity = capacity;
         s->levels.assign(layout->channels, 1.0f);
+        s->exclusive = exclusive_period;
+        s->period = exclusive_period;
+        if (s->exclusive) take_device(x);
         area = std::make_unique<Scratch>(x, std::size_t{capacity} * format.align);
         s->session = find_session(x, session ? x.memory.read<Guid>(session) : null_guid);
         s->session->streams.push_back(s);
         x.core.state<Engine>().streams.push_back(s);
         stream = std::move(s);
         return s_ok;
+    }
+    // The shared streams of the program end. Those that other parts of
+    // Windows play for it go on.
+    static void take_device(Context& x) {
+        std::vector<std::shared_ptr<Session>> sessions;
+        for (const auto& s : x.core.state<Engine>().streams) {
+            if (s->played) continue;
+            s->lost = true;
+            s->running = s->begun = false;
+            if (std::ranges::find(sessions, s->session) == sessions.end()) sessions.push_back(s->session);
+        }
+        for (const auto& s : sessions) state_changed(x, s), overridden(x, s);
+    }
+    Va initialize_exclusive(Context& x, Dword flags, const Wave& format) {
+        if (flags & (flag_convert | flag_loopback)) return e_invalid_arg;
+        if (plain_many(format)) return e_invalid_arg;
+        if (!device_format(format)) return au_unsupported_format;
+        auto length = std::int64_t(x.arg(3)), step = std::int64_t(x.arg(4));
+        if (length < 0 || step < 0) return e_invalid_arg;
+        const bool events = flags & flag_event;
+        if (events && length != step) return au_periods_differ;
+        if (length > (events ? longest_period : longest_buffer)) return au_buffer_size;
+        step = step ? std::clamp(step, std::int64_t(period), longest_period) : std::int64_t(period);
+        const auto frames = [&](std::int64_t time) { return std::llround(double(time) * 1e-7 * format.rate); };
+        // Whole periods make up the buffer.
+        const auto part = frames(step);
+        return start_with(x, flags, std::uint32_t(events ? part : std::max(2LL, frames(length) / part) * part), format, x.arg(6), std::uint32_t(part));
     }
     Va Initialize(Context& x) {
         const auto mode = x.u32(1), flags = x.u32(2);
@@ -232,22 +282,31 @@ struct Client : Object {
         if (stream) return au_already_initialized;
         if (flags & ~known_flags) return au_invalid_flag;
         const auto format = Wave::read(x.memory, x.arg(5));
-        if (mode == share_exclusive) return flags & (flag_convert | flag_loopback) ? e_invalid_arg : au_exclusive_not_allowed;
+        if (mode == share_exclusive) return initialize_exclusive(x, flags, format);
         const auto duration = std::int64_t(x.arg(3));
         if (duration < 0) return e_invalid_arg;
         const auto frames = std::llround(std::min(duration, std::int64_t{20'000'000}) * 1e-7 * format.rate);
         return start_with(x, flags, std::uint32_t(std::max<std::int64_t>(frames, 2 * std::int64_t{format.rate} / passes_per_second)), format, x.arg(6));
     }
     Va GetBufferSize(Context& x) { return !stream ? au_not_initialized : x.put(1, stream->capacity) ? s_ok : e_pointer; }
-    Va GetStreamLatency(Context& x) { return !stream ? au_not_initialized : x.put(1, period) ? s_ok : e_pointer; }
-    Va GetCurrentPadding(Context& x) { return !stream ? au_not_initialized : x.put(1, stream->queued()) ? s_ok : e_pointer; }
+    Va GetStreamLatency(Context& x) {
+        if (!stream) return au_not_initialized;
+        const auto time = stream->exclusive ? Va(std::ceil(stream->period * 1e7 / stream->layout.rate)) : period;
+        return x.put(1, time) ? s_ok : e_pointer;
+    }
+    Va GetCurrentPadding(Context& x) {
+        if (!stream) return au_not_initialized;
+        if (stream->lost) return au_invalidated;
+        const auto frames = stream->queued();
+        return x.put(1, stream->alternates() ? std::min(frames, stream->capacity) : frames) ? s_ok : e_pointer;
+    }
     Va IsFormatSupported(Context& x) {
         const auto mode = x.u32(1);
         if (x.arg(3)) x.memory.write(x.arg(3), Va{0});
         if (!x.arg(2) || (mode == share_shared && !x.arg(3))) return e_pointer;
-        if (mode == share_exclusive) return au_exclusive_not_allowed;
-        if (mode != share_shared) return e_invalid_arg;
+        if (mode != share_shared && mode != share_exclusive) return e_invalid_arg;
         const auto format = Wave::read(x.memory, x.arg(2));
+        if (mode == share_exclusive) return device_format(format) ? s_ok : au_unsupported_format;
         if (plain_many(format)) return au_unsupported_format;
         if (layout_of(format) && format.rate == mix_rate && format.channels == mix_channels) return s_ok;
         write_mix(x, x.arg(3));
@@ -263,11 +322,12 @@ struct Client : Object {
     Va GetDevicePeriod(Context& x) {
         if (!x.arg(1) && !x.arg(2)) return e_pointer;
         x.put(1, period);
-        x.put(2, smallest_period);
+        x.put(2, period);
         return s_ok;
     }
     Va Start(Context& x) {
         if (!stream) return au_not_initialized;
+        if (stream->lost) return au_invalidated;
         if (stream->running) return au_not_stopped;
         if (stream->flags & flag_event && !stream->event) return au_event_not_set;
         stream->running = stream->begun = true;
@@ -292,6 +352,7 @@ struct Client : Object {
         stream->resampler.reset();
         stream->taken = stream->captured = 0;
         stream->part = 0;
+        stream->asked = false;
         return s_ok;
     }
     Va SetEventHandle(Context& x) {
@@ -374,7 +435,12 @@ struct RenderClient : Service {
         x.put(2, Va{0});
         auto& s = stream();
         if (client->pending) return au_out_of_order;
-        if (frames > s.capacity - s.queued()) return au_too_large;
+        if (s.lost) return au_invalidated;
+        if (s.alternates()) {
+            // A late program may be asked once more than there is room for.
+            if (frames && frames != s.capacity) return au_buffer_size;
+            if (s.queued() > 2 * s.capacity) return au_too_large;
+        } else if (frames > s.capacity - s.queued()) return au_too_large;
         if (!frames) return s_ok;
         const std::vector<Byte> silence(std::size_t{frames} * s.format.align, s.layout.bits == 8 ? 0x80 : 0);
         x.memory.write(*client->area, silence.data(), silence.size());
@@ -392,6 +458,7 @@ struct RenderClient : Service {
         const auto old = s.queue.size(), bytes = std::size_t{frames} * s.format.align;
         s.queue.resize(old + bytes, s.layout.bits == 8 ? 0x80 : 0);
         if (!flags) x.memory.read(*client->area, s.queue.data() + old, bytes);
+        s.asked = false;
         client->pending = 0;
         return s_ok;
     }
@@ -439,13 +506,16 @@ struct AudioClock : Service {
     std::vector<const Interface*> interfaces() const override { return {&clock_type, &clock2_type}; }
 
     std::uint64_t frames() const { return stream().loopback() ? stream().captured : stream().taken; }
+    // Positions count bytes, or frames where the device is not shared.
+    Va unit() const { return stream().exclusive ? 1 : stream().format.align; }
     // The position is right for the start of the current period.
     void when(Context& x, unsigned argument) const {
         if (x.arg(argument)) x.put(argument, stream().running ? moment(x, stream().time) : moment(x));
     }
-    Va GetFrequency(Context& x) { return x.put(1, Va{stream().layout.rate} * stream().format.align) ? s_ok : e_pointer; }
+    Va GetFrequency(Context& x) { return x.put(1, Va{stream().layout.rate} * unit()) ? s_ok : e_pointer; }
     Va GetPosition(Context& x) {
-        if (!x.put(1, frames() * stream().format.align)) return e_pointer;
+        if (stream().lost) return au_invalidated;
+        if (!x.put(1, frames() * unit())) return e_pointer;
         when(x, 2);
         return s_ok;
     }

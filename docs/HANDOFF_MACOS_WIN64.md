@@ -1606,7 +1606,7 @@ The multimedia DLLs of Windows, written from Microsoft's public documentation an
 | `controllers`, `controllers_host.mm`, `xinput`, `dinput_pad`, `joystick` | Game controllers, which XInput, DirectInput and winmm all show as an Xbox 360 pad |
 | `dsound*`, `dsp.hpp` | DirectSound with its effects and 3D positions |
 | `xaudio2`, `xapo`, `x3daudio` | XAudio2 2.7, 2.8 and 2.9 |
-| `mmdevice`, `audio_client`, `audio_session`, `propsys` | WASAPI in shared mode, with loopback |
+| `mmdevice`, `audio_client`, `audio_session`, `propsys` | WASAPI in shared mode, with loopback, and in exclusive mode |
 | `mf_*`, `mfplay`, `transform`, `mp3_object`, `raster`, `sound` | Media Foundation: platform, source resolver, transforms, reader, writer, topologies, session, renderers, MFPlay |
 | `container`, `mp4*`, `muxer`, `asf`, `h264`, `host_codec` | Files taken apart and put together. H.264, HEVC, AAC, MP3 and MPEG-1 go through VideoToolbox and AudioToolbox |
 | `evr*` | The parts of the enhanced video renderer that programs replace or use alone: `evr_mixer` (an `IMFTransform` on Direct3D 9 surfaces), `evr_presenter` (owns the device and shows pictures on time), `evr_host` (joins the two for a renderer), `evr_surface` (samples on surfaces) |
@@ -1622,6 +1622,8 @@ Rules that are easy to break:
 - **Tables.** An interface needs a name of its own for each method set. A DLL has to be in `system_library` in `core.cpp`.
 
 `--audio paced` (the default) plays in real time, `--audio instant` completes buffers at once.
+
+WASAPI's exclusive mode takes 16, 24 and 32 bit whole numbers in stereo at 44.1 to 192 kHz, as sound cards do; 16 bits at 44.1 kHz reach the output unchanged. The shortest period is 10 ms, the step of the engine. An exclusive stream ends the shared streams of its process (`AUDCLNT_E_DEVICE_INVALIDATED`, `OnSessionDisconnected`), but not winmm, DirectSound or streams of other processes. Nothing can be recorded except by loopback: there is no capture device, so macOS never asks for the microphone.
 
 `--controllers none` (the default) connects no controller. `host` uses those of the Mac through GameController.framework. A file name connects what the file says, one line for each slot: `0 buttons=0x1000 lt=255 lx=-32768 wireless charge=2`, in the units of XInput. The file may change while the program runs, and motor speeds are appended to `FILE.motors`. Child processes inherit the option.
 

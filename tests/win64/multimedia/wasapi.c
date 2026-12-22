@@ -73,7 +73,9 @@ static u32 on_volume(void* self, float volume, u32 mute, const Guid* why) {
 }
 static u32 on_levels(void* self, u32 count, const float* v, u32 changed, const Guid* why) { (void)self; (void)count; (void)v; (void)changed; (void)why; return 0; }
 static u32 on_state(void* self, u32 state) { (void)self; state_events |= 1 << state; SetEvent(told); return 0; }
-static void* session_table[] = {any_query, any_add, any_release, on_text, on_text, on_volume, on_levels, on_text, on_state, on_state};
+static u32 disconnections;
+static u32 on_disconnected(void* self, u32 why) { (void)self; disconnections |= 1 << why; SetEvent(told); return 0; }
+static void* session_table[] = {any_query, any_add, any_release, on_text, on_text, on_volume, on_levels, on_text, on_state, on_disconnected};
 static void** session_listener[] = {session_table};
 static u32 on_activated(void* self, void** operation) {
     (void)self;
@@ -201,6 +203,57 @@ static u32 converted(void** client, u32 rate, u32 channels, const Guid* session,
     return 0;
 }
 
+// The device alone, with two buffers of ten milliseconds that take turns.
+static u32 exclusive(void** device) {
+    static const Format whole = {1, 2, 44100, 176400, 4, 16, 0, 0, 0, {0}}, real = {3, 2, 44100, 352800, 8, 32, 0, 0, 0, {0}};
+    enum { buffers = 40 };
+    void **shared, **control, **client, **late, **render, **clock, **levels, *closest = &told;
+    u32 size, held, written = 0;
+    u64 usual, shortest, position, frequency, time;
+    i16* data;
+    CHECK(!CALL(device, 3, &iid_client, 23, (void*)0, &shared) && !CALL(device, 3, &iid_client, 23, (void*)0, &client));
+    CHECK(!CALL(shared, initialize, 0, 0, 1000000ull, 0ull, &real, (void*)0) && !CALL(shared, start));
+    CHECK(!CALL(shared, get_service, &iid_control, &control) && !CALL(control, 10, session_listener));
+
+    CHECK(!CALL(client, supported, 1, &whole, &closest) && !closest && !CALL(client, supported, 1, &whole, (void*)0));
+    CHECK(CALL(client, supported, 1, &real, (void*)0) == 0x88890008); // sound cards take whole numbers
+    CHECK(!CALL(client, device_period, &usual, &shortest) && shortest == 100000);
+    CHECK(CALL(client, initialize, 1, 0x40000, 200000ull, 100000ull, &whole, (void*)0) == 0x88890013);
+    CHECK(CALL(client, initialize, 1, 0x40000, 100000ull, 100000ull, &real, (void*)0) == 0x88890008);
+    disconnections = 0;
+    CHECK(!CALL(client, initialize, 1, 0x40000, 100000ull, 100000ull, &whole, (void*)0));
+
+    // The shared stream is over, and there is no other.
+    for (u32 i = 0; disconnections != 1 << 5; ++i) { CHECK(i < 5000); Sleep(1); }
+    CHECK(CALL(shared, padding, &held) == 0x88890004 && CALL(shared, start) == 0x88890004);
+    CHECK(!CALL(control, 11, session_listener) && CALL(control, release) == 0 && !CALL(shared, release));
+    CHECK(!CALL(device, 3, &iid_client, 23, (void*)0, &late));
+    CHECK(CALL(late, initialize, 0, 0, 1000000ull, 0ull, &real, (void*)0) == 0x8889000a && !CALL(late, release));
+
+    const handle empty = CreateEventW(0, 0, 0, 0);
+    CHECK(!CALL(client, buffer_size, &size) && size == 441 && !CALL(client, set_event, empty));
+    CHECK(!CALL(client, get_service, &iid_render, &render) && !CALL(client, get_service, &iid_clock, &clock));
+    CHECK(!CALL(client, get_service, &iid_levels, &levels) && !LEVEL(levels, 0, 0.5f) && !CALL(levels, release)); // no effect
+    CHECK(CALL(render, 3, 100, &data) == 0x88890016 && !data);
+    do {
+        CHECK(!CALL(render, 3, size, &data));
+        for (u32 i = 0; i < 2 * size; ++i) data[i] = noise();
+        CHECK(!CALL(render, 4, size, 0));
+        if (!written++) CHECK(!CALL(client, start));
+        CHECK(!WaitForSingleObject(empty, 5000));
+    } while (written < buffers);
+    for (held = 1; held; Sleep(1)) CHECK(!CALL(client, padding, &held) && held <= size);
+    CHECK(!CALL(clock, 3, &frequency) && frequency == 44100 && !CALL(clock, 4, &position, &time) && position == buffers * size);
+    CHECK(!CALL(client, stop) && !CALL(clock, release) && !CALL(render, release) && !CALL(client, release));
+
+    // Without the event it is one buffer of whole periods. The device is free again.
+    CHECK(!CALL(device, 3, &iid_client, 23, (void*)0, &client));
+    CHECK(!CALL(client, initialize, 1, 0, 1000000ull, 150000ull, &whole, (void*)0) && !CALL(client, buffer_size, &size) && size == 6 * 662);
+    CHECK(!CALL(client, latency, &time) && time >= 150000 && !CALL(client, release));
+    CloseHandle(empty);
+    return 0;
+}
+
 static u32 properties(void** device) {
     static const Key name = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14},
                      form = {{0x1da5d803, 0xd492, 0x4edd, {0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}}, 0},
@@ -230,6 +283,8 @@ static u32 test(void) {
     if ((line = converted(client, 48000, 2, &quiet_session, 1))) return line;
 
     users = 0;
+    if ((line = exclusive(device))) return line;
+    for (u32 i = 0; users; ++i) { CHECK(i < 5000); Sleep(1); }
     WaitForSingleObject(told, 0); // forget the changes of state
     CHECK(!ActivateAudioInterfaceAsync(W("{E6327CAD-DCEC-4949-AE8A-991E976A79D2}"), &iid_client, 0, completion, &operation));
     CHECK(!WaitForSingleObject(told, 5000) && !activations && activated);
