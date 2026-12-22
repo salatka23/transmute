@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/hot_services.hpp"
 #include "win64/runtime/assembly.hpp"
 #include "win64/runtime/automation_ordinals.hpp"
 
@@ -496,7 +497,10 @@ Va Runtime::register_service(std::string_view library, std::string_view name, bo
     if (services_.size() >= (return_pc-service_base)/16)
         throw std::runtime_error("Win64 service table exhausted");
     const Va address = service_base + 16 * services_.size();
-    services_.emplace(address,Service{std::string(library),std::string(name),unavailable});
+    const auto item = services_.emplace(address,Service{std::string(library),std::string(name),unavailable,
+        unavailable || options_.trace ? nullptr : HotServices::find(library,name),
+        find_routes(library,name)}).first;
+    service_index_.insert(address,&item->second);
     return address;
 }
 

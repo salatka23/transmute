@@ -3,6 +3,7 @@
 #include "win64/cpu.hpp"
 #include "win64/memory.hpp"
 #include "win64/runtime/object_names.hpp"
+#include "win64/runtime/user_sync.hpp"
 #include "win64/runtime/wait_source.hpp"
 
 #include <optional>
@@ -44,6 +45,8 @@ public:
     std::function<void(unsigned,unsigned)> io_apc(Va callback, Va overlap);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
+    // Locks and waits on guest memory, already identified by UserSync::find.
+    Va user_sync(UserSync::Op op, Call& call);
 
     // The NT view of the same objects (nt_objects.cpp). Failures are
     // ThreadFailure with a Win32 error. An unnamed object has no path.

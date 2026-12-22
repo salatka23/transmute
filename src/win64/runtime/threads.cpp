@@ -2,6 +2,7 @@
 #include "win64/runtime/vm.hpp"
 #include "win64/runtime/thread_pool.hpp"
 #include "win64/runtime/deadline.hpp"
+#include "win64/runtime/user_sync.hpp"
 
 #include "win64/abi/call.hpp"
 #include "win64/abi/seh.hpp"
@@ -32,7 +33,7 @@ using std::string_view;
 
 constexpr Word wait_failed = 0xffffffff, infinite = 0xffffffff;
 constexpr Word wait_abandoned = 0x80, wait_timeout = 258, still_active = 259;
-constexpr Word invalid_handle = 6, invalid_parameter = 87, error_timeout = 1460;
+constexpr Word invalid_handle = 6, invalid_parameter = 87;
 constexpr Word maximum_suspend_count = 127, signal_refrained = 156; // STATUS_SUSPEND_COUNT_EXCEEDED
 constexpr Word synchronize = 0x100000, inherit = 1, protect_from_close = 2;
 constexpr Va first_handle = 0x30000, end_handle = 0x40000, current_thread = ~Va{1};
@@ -82,6 +83,7 @@ struct Object {
     GuestThread* guest{};
     std::optional<Cpu> start;  // context of a thread that has not yet entered its procedure
     std::optional<Cpu> staged; // SetThreadContext image applied when the thread resumes
+    std::shared_ptr<UserSync::Parker> parker; // inside a UserSync wait
     std::optional<Word> terminate; // pending TerminateThread exit code
     Va entry{}, affinity{0xff};
     std::vector<Va> arguments;
@@ -145,17 +147,6 @@ Word security_flags(Call& call) {
 }
 
 
-struct UserLock {
-    bool critical{};
-    Identity owner;
-    Word depth{}, waiting_writers{};
-    std::map<Identity, Word> readers;
-};
-using User = std::shared_ptr<UserLock>;
-
-struct Waiter { bool signalled{}; };
-using Queue = std::multimap<Va, Waiter*>;
-
 std::u16string object_name(Call& call, Va pointer, bool wide) {
     if (!pointer) return {};
     if (wide) return call.wide(pointer);
@@ -175,7 +166,7 @@ bool owns(Va handle) {
 // One process-local monitor serializes readiness tests and consumption. A
 // failed wait-all never consumes a semaphore token, a mutex or an auto event.
 // The monitor is never held while executing a guest callback or joining.
-struct ThreadApi::Impl {
+struct ThreadApi::Impl final : UserSync::Blocking {
     Impl(RunThread run, VirtualMemory* vm) : run(std::move(run)), vm(vm) {
         main->id = 1;
         main->clock->start();
@@ -195,8 +186,7 @@ struct ThreadApi::Impl {
     // suspended child even after its last external handle was closed.
     std::map<Word, Handle> live;
     Handle main = std::make_shared<Object>(Kind::Thread);
-    std::map<Va, User> locks;
-    Queue conditions, addresses;
+    UserSync user{*this};
     Va next_handle = first_handle;
     Word next_id = 2;
     std::function<Word()> allocate_id;
@@ -206,6 +196,7 @@ struct ThreadApi::Impl {
         return id;
     }
     bool stopping{};
+    std::atomic_bool halted{}; // `stopping` for services outside the monitor
     // Every worker has been joined after a process exit. The exiting thread
     // still runs DLL detach code, which may use uncontended locks, events
     // and handles; nothing else can wake a blocked wait any more.
@@ -248,9 +239,65 @@ struct ThreadApi::Impl {
         },
         [this](std::exception_ptr error) {
             if (!failure) failure = error;
-            stopping = true;
+            halt();
         }
     }};
+
+    void halt() {
+        stopping = true;
+        halted = true;
+        changed.notify_all();
+        if (main->parker) main->parker->signal();
+        for (const auto& [_, task] : active) if (task->parker) task->parker->signal();
+    }
+
+    // The waits of UserSync sleep outside the monitor, but a suspender or
+    // terminator finds the thread through it.
+    bool begin(const std::shared_ptr<UserSync::Parker>& parker, bool timed) override {
+        Lock lock(mutex);
+        if (exiting_thread()) {
+            if (timed) return false;
+            throw Failure{995}; // it would hang
+        }
+        const auto task = self();
+        check_interrupted(*task);
+        task->parker = parker;
+        ++task->blocked;
+        changed.notify_all();
+        return true;
+    }
+    void end() override {
+        Lock lock(mutex);
+        const auto task = self();
+        task->parker = nullptr;
+        --task->blocked;
+        check_interrupted(*task);
+    }
+    Word thread_id() override {
+        Lock lock(mutex);
+        return self()->id;
+    }
+    void check_interrupted(const Object& task) const {
+        check_stop();
+        if (task.terminate && &task != main.get()) throw Terminated{*task.terminate};
+    }
+
+    Va user_sync(UserSync::Op op, Call& call) {
+        try {
+            if (halted.load(std::memory_order_acquire)) {
+                Lock lock(mutex);
+                check_stop();
+            }
+            const auto result = user.invoke(op,call);
+            if (result.error) call.error(result.error);
+            return result.value;
+        } catch (Failure e) {
+            call.error(e.error);
+        } catch (const MemoryFault&) {
+            call.error(998);
+        }
+        return 0;
+    }
 
     Handle self() const {
         const auto it = active.find(std::this_thread::get_id());
@@ -346,8 +393,7 @@ struct ThreadApi::Impl {
             }
         } catch (...) {
             if (!failure) failure=std::current_exception();
-            stopping=true;
-            changed.notify_all();
+            halt();
         }
     }
 
@@ -497,7 +543,7 @@ struct ThreadApi::Impl {
         complete(task, code);
         if (error && !failure) {
             failure = error;
-            stopping = true;
+            halt();
         }
     }
 
@@ -917,150 +963,6 @@ struct ThreadApi::Impl {
                             alertable ? &call : nullptr);
     }
 
-    void wake(Queue& queue, Va key, bool all) {
-        const auto [first, end] = queue.equal_range(key);
-        for (auto it = first; it != end; ++it) {
-            if (it->second->signalled) continue;
-            it->second->signalled = true;
-            if (!all) break;
-        }
-        changed.notify_all();
-    }
-
-    bool park(Lock& lock, Queue& queue, Va key, Word milliseconds) {
-        Waiter token;
-        const auto registration = queue.emplace(key, &token);
-        bool result;
-        try {
-            result = wait(lock, milliseconds, [&] { return token.signalled; });
-        } catch (...) {
-            queue.erase(registration);
-            throw;
-        }
-        queue.erase(registration);
-        return result;
-    }
-
-    User user_lock(Call& call, Va key, bool critical) {
-        auto it = locks.find(key);
-        if (it == locks.end()) {
-            if (critical || call.memory.read<Va>(key)) throw Failure{invalid_parameter};
-            it = locks.emplace(key, std::make_shared<UserLock>()).first; // static SRWLOCK_INIT
-        }
-        if (it->second->critical != critical) throw Failure{invalid_parameter};
-        return it->second;
-    }
-
-    void publish(Call& call, Va key, const User& user) {
-        if (user->critical) {
-            // LockCount, RecursionCount, OwningThread. No host identities or
-            // pointers are stored in the guest CRITICAL_SECTION.
-            const Va count = (Va{user->depth} << 32) | (user->depth - 1);
-            call.memory.write(key + 8, std::array<Va, 2>{count, user->depth ? self()->id : 0});
-        }
-    }
-
-    bool acquire(Lock& lock, Call& call, Va key, const User& user, bool shared, bool attempt) {
-        const auto who = std::this_thread::get_id();
-        const auto ready = [&] {
-            if (shared) return !user->depth && !user->waiting_writers;
-            if (user->critical && user->owner == who) return true;
-            return !user->depth && user->readers.empty();
-        };
-        if (!ready()) {
-            if (attempt) return false;
-            if (!shared) ++user->waiting_writers;
-            try {
-                wait(lock, infinite, ready);
-            } catch (...) {
-                if (!shared) --user->waiting_writers;
-                throw;
-            }
-            if (!shared) --user->waiting_writers;
-        }
-        if (shared) {
-            ++user->readers[who];
-        } else {
-            user->owner = who;
-            ++user->depth;
-        }
-        publish(call, key, user);
-        return true;
-    }
-
-    void unlock(Call& call, Va key, const User& user, bool shared) {
-        const auto who = std::this_thread::get_id();
-        if (shared) {
-            const auto it = user->readers.find(who);
-            if (it == user->readers.end()) throw Failure{288};
-            if (!--it->second) user->readers.erase(it);
-        } else {
-            if (user->owner != who) throw Failure{288};
-            if (!--user->depth) user->owner = {};
-        }
-        publish(call, key, user);
-        if (!user->depth && user->readers.empty()) changed.notify_all();
-    }
-
-    Va sync_lock(Lock& lock, string_view name, Call& call) {
-        const auto key = call.arg(0);
-        const bool critical = name.find("CriticalSection") != string_view::npos;
-        if (name.starts_with("Initialize")) {
-            const auto user = std::make_shared<UserLock>();
-            user->critical = critical;
-            if (critical) {
-                const Word spin = name == "InitializeCriticalSection" ? 0 : call.arg(1);
-                call.memory.write(key, std::array<Va, 5>{0, 0xffffffff, 0, 0, spin});
-            } else {
-                call.memory.write(key, Va{0});
-            }
-            locks.insert_or_assign(key, user);
-            return 1;
-        }
-        const auto user = user_lock(call, key, critical);
-        if (name == "DeleteCriticalSection") {
-            if (user->depth || user->waiting_writers) throw Failure{invalid_parameter};
-            locks.erase(key);
-            return 0;
-        }
-        if (name == "SetCriticalSectionSpinCount") {
-            const auto old = call.memory.read<Word>(key + 32);
-            call.memory.write(key + 32, static_cast<Va>(static_cast<Word>(call.arg(1))));
-            return old;
-        }
-        const bool shared = name.ends_with("Shared");
-        if (name.starts_with("Release") || name == "LeaveCriticalSection") {
-            unlock(call, key, user, shared);
-            return 0;
-        }
-        return acquire(lock, call, key, user, shared, name.starts_with("Try"));
-    }
-
-    Va condition(Lock& lock, string_view name, Call& call) {
-        const auto cv = call.arg(0);
-        if (name == "InitializeConditionVariable") {
-            call.memory.write(cv, Va{0});
-            return 0;
-        }
-        if (name.starts_with("Wake")) {
-            wake(conditions, cv, name == "WakeAllConditionVariable");
-            return 0;
-        }
-        const auto key = call.arg(1);
-        const auto milliseconds = static_cast<Word>(call.arg(2));
-        const auto flags = name.ends_with("CS") ? 0 : call.arg(3);
-        if (flags > 1) throw Failure{invalid_parameter};
-        const auto user = user_lock(call, key, name.ends_with("CS"));
-        if (user->critical && user->depth != 1) throw Failure{invalid_parameter};
-        // Monitor remains held between release and waiter registration, so
-        // a racing WakeConditionVariable cannot be lost.
-        unlock(call, key, user, flags);
-        const auto signalled = park(lock, conditions, cv, milliseconds);
-        acquire(lock, call, key, user, flags, false);
-        if (!signalled) throw Failure{error_timeout};
-        return 1;
-    }
-
     Va invoke(Lock& lock, string_view name, Call& call) {
         if (name == "DuplicateHandle") return duplicate(call);
         if (name == "GetHandleInformation") {
@@ -1095,6 +997,7 @@ struct ThreadApi::Impl {
             task->terminate = code;
             refresh(*task);
             changed.notify_all();
+            if (task->parker) task->parker->signal();
             return 1;
         }
         if (name == "SuspendThread" || name == "ResumeThread") {
@@ -1210,21 +1113,7 @@ struct ThreadApi::Impl {
         }
         if (name.starts_with("WaitForMultipleObjects"))
             return multiple(lock, call, name.ends_with("Ex") && call.arg(4));
-        if (name == "WaitOnAddress") {
-            const auto key = call.arg(0), size = call.arg(2);
-            if (size != 1 && size != 2 && size != 4 && size != 8) throw Failure{invalid_parameter};
-            Va actual{}, expected{};
-            call.memory.read(call.arg(1), &expected, size);
-            call.memory.read(key, &actual, size);
-            if (actual != expected || park(lock, addresses, key, call.arg(3))) return 1;
-            throw Failure{error_timeout};
-        }
-        if (name.starts_with("WakeByAddress")) {
-            wake(addresses, call.arg(0), name == "WakeByAddressAll");
-            return 0;
-        }
-        if (name.find("ConditionVariable") != string_view::npos) return condition(lock, name, call);
-        return sync_lock(lock, name, call);
+        throw Failure{invalid_parameter};
     }
 };
 
@@ -1513,8 +1402,7 @@ void ThreadApi::wait_for_stop() {
 
 void ThreadApi::request_stop() {
     std::lock_guard lock(impl_->mutex);
-    impl_->stopping = true;
-    impl_->changed.notify_all();
+    impl_->halt();
 }
 
 void ThreadApi::join_all() {
@@ -1558,20 +1446,16 @@ bool ThreadApi::supports(string_view name) {
         "OpenSemaphoreW", "CreateSemaphoreExA", "CreateSemaphoreExW", "ReleaseSemaphore",
         "CreateMutexA", "CreateMutexW", "CreateMutexExA", "CreateMutexExW", "OpenMutexA", "OpenMutexW",
         "ReleaseMutex", "WaitForSingleObject", "WaitForSingleObjectEx", "WaitForMultipleObjects",
-        "WaitForMultipleObjectsEx", "SignalObjectAndWait", "WaitOnAddress", "WakeByAddressSingle",
-        "WakeByAddressAll", "InitializeCriticalSection", "InitializeCriticalSectionEx",
-        "InitializeCriticalSectionAndSpinCount", "SetCriticalSectionSpinCount", "DeleteCriticalSection",
-        "EnterCriticalSection", "TryEnterCriticalSection", "LeaveCriticalSection", "InitializeSRWLock",
-        "AcquireSRWLockShared", "AcquireSRWLockExclusive", "TryAcquireSRWLockShared",
-        "TryAcquireSRWLockExclusive", "ReleaseSRWLockShared", "ReleaseSRWLockExclusive",
-        "InitializeConditionVariable", "SleepConditionVariableCS", "SleepConditionVariableSRW",
-        "WakeConditionVariable", "WakeAllConditionVariable"
+        "WaitForMultipleObjectsEx", "SignalObjectAndWait"
     };
     return std::find(std::begin(names), std::end(names), name) != std::end(names) ||
-           ThreadPool::supports(name);
+           UserSync::find(name) || ThreadPool::supports(name);
 }
 
+Va ThreadApi::user_sync(UserSync::Op op, Call& call) { return impl_->user_sync(op,call); }
+
 std::optional<Va> ThreadApi::dispatch(string_view name, Call& call) {
+    if (const auto op = UserSync::find(name)) return impl_->user_sync(*op,call);
     if (!supports(name)) return std::nullopt;
     if (name == "DuplicateHandle" && !owns(call.arg(1))) return std::nullopt;
     if ((name == "CloseHandle" || name == "GetHandleInformation" || name == "SetHandleInformation" ||

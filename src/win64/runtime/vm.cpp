@@ -1,4 +1,5 @@
 #include "win64/runtime/vm.hpp"
+#include "win64/runtime/small_heap.hpp"
 
 #include "win64/abi/call.hpp"
 
@@ -234,7 +235,7 @@ struct Heap {
         return base;
     }
 
-    Va allocate(Memory& memory, Va bytes, bool zero, Va alignment = 16) {
+    Va allocate(Memory& memory, Va bytes, bool zero, Va alignment = 16, Va growth = granule) {
         if (bytes >= vm_start - heap_start || (fixed && bytes >= 0x100000) ||
             !std::has_single_bit(alignment) || alignment > granule) return 0;
         alignment = std::max<Va>(16, alignment);
@@ -248,7 +249,7 @@ struct Heap {
         Va start;
         if (fresh) {
             if (fixed) return 0;
-            start = grow(memory, up(capacity, granule), false);
+            start = grow(memory, std::max(growth, up(capacity, granule)), false);
             if (!start) return 0;
         } else {
             start = fit->second;
@@ -340,8 +341,11 @@ struct VirtualMemory::Impl {
     };
     std::map<Va, Movable> movable;
     Va vm_hint = vm_start;
+    // Locks nest in this order only: `mutex`, then an arena of `small`.
+    SmallHeap small;
+    static constexpr Va run_growth = 1u << 20;
 
-    explicit Impl(Memory& memory) : memory(memory) {
+    explicit Impl(Memory& memory) : memory(memory), small(memory, heap_start, vm_start) {
         if (create_heap(0, 0, 0) != process_heap) throw std::runtime_error("process heap address unavailable");
     }
 
@@ -530,15 +534,77 @@ struct VirtualMemory::Impl {
         return sizeof(info);
     }
 
+    // Blocks of the process heap. `Held` says whether the caller owns `mutex`.
+    // Only a small block that fits a run already present needs no lock.
+    enum class Held : bool { No, Yes };
+    Heap& process() { return heaps.at(process_heap); }
+    std::unique_lock<std::mutex> guard(Held held) {
+        return held == Held::Yes ? std::unique_lock<std::mutex>() : std::unique_lock(mutex);
+    }
+    Va allocate(Held held, Va bytes, bool zero, Va alignment = 16) {
+        if (bytes > SmallHeap::limit || alignment > 16 || !std::has_single_bit(alignment)) {
+            const auto lock = guard(held);
+            return process().allocate(memory, bytes, zero, alignment);
+        }
+        for (;;) {
+            if (const auto address = small.allocate(bytes, zero)) return address;
+            Va run;
+            {
+                const auto lock = guard(held);
+                run = process().allocate(memory, SmallHeap::run_size, false, granule, run_growth);
+            }
+            if (!run) return 0;
+            small.add(run, bytes);
+        }
+    }
+    bool release(Held held, Va address) {
+        if (!address) return true;
+        if (!small.owns(address)) {
+            const auto lock = guard(held);
+            return process().release(memory, address);
+        }
+        const auto released = small.release(address);
+        if (released.run) {
+            const auto lock = guard(held);
+            process().release(memory, released.run);
+        }
+        return released.valid;
+    }
+    Va size(Held held, Va address) {
+        if (small.owns(address)) return small.size(address).value_or(~Va{});
+        const auto lock = guard(held);
+        return process().size(address);
+    }
+    Va resize(Held held, Va address, Va bytes, bool zero, bool in_place, Va alignment = 16) {
+        if (!small.owns(address)) {
+            const auto lock = guard(held);
+            return process().resize(memory, address, bytes, zero, in_place, alignment);
+        }
+        const auto old = small.size(address);
+        if (!old || !std::has_single_bit(alignment)) return 0;
+        if (!(address % alignment) && small.resize(address, bytes, zero)) return address;
+        if (in_place) return 0;
+        const auto moved = allocate(held, bytes, zero, alignment);
+        if (!moved) return 0;
+        try {
+            copy_range(memory, moved, address, std::min(bytes, *old));
+        } catch (...) {
+            release(held, moved);
+            throw;
+        }
+        release(held, address);
+        return moved;
+    }
+
     Va local(string_view name, Call& call) {
-        auto& heap = heaps.at(process_heap);
+        constexpr auto held = Held::Yes;
         const auto key = call.arg(0);
         if (name == "Alloc") {
-            const auto pointer = heap.allocate(memory, call.arg(1), key & 0x40);
+            const auto pointer = allocate(held, call.arg(1), key & 0x40);
             if (!pointer || !(key & 2)) return pointer;
-            const auto storage = heap.allocate(memory, 16, true);
+            const auto storage = allocate(held, 16, true);
             if (!storage) {
-                heap.release(memory, pointer);
+                release(held, pointer);
                 throw Failure{no_memory};
             }
             const auto handle = storage + 2;
@@ -553,18 +619,19 @@ struct VirtualMemory::Impl {
             return name == "Free" ? key : 0;
         }
         if (name == "Free") {
-            if (!heap.release(memory, pointer)) {
+            if (!release(held, pointer)) {
                 call.error(invalid_handle);
                 return key;
             }
             if (moves) {
-                heap.release(memory, key - 2);
+                release(held, key - 2);
                 movable.erase(it);
             }
             return 0;
         }
-        if (!heap.blocks.contains(pointer)) throw Failure{invalid_handle};
-        if (name == "Size") return heap.size(pointer);
+        const auto bytes = size(held, pointer);
+        if (bytes == ~Va{}) throw Failure{invalid_handle};
+        if (name == "Size") return bytes;
         if (name == "Lock") {
             if (moves) ++it->second.locks;
             return pointer;
@@ -581,7 +648,7 @@ struct VirtualMemory::Impl {
         }
         const auto flags = call.arg(2);
         const bool in_place = moves ? it->second.locks != 0 : !(flags & 2);
-        const auto resized = heap.resize(memory, pointer, call.arg(1), flags & 0x40, in_place);
+        const auto resized = resize(held, pointer, call.arg(1), flags & 0x40, in_place);
         if (!resized) throw Failure{no_memory};
         if (!moves) return resized;
         it->second.address = resized;
@@ -616,6 +683,15 @@ struct VirtualMemory::Impl {
         }
         const auto flags = call.arg(1);
         const auto value = call.arg(2);
+        if (handle == process_heap) {
+            constexpr auto held = Held::Yes;
+            if (name == "HeapAlloc" || name == "RtlAllocateHeap") return allocate(held, value, flags & heap_zero);
+            if (name == "HeapReAlloc" || name == "RtlReAllocateHeap")
+                return resize(held, value, call.arg(3), flags & heap_zero, flags & heap_in_place);
+            if (name == "HeapSize" || name == "RtlSizeHeap") return size(held, value);
+            if (name == "HeapValidate" || name == "RtlValidateHeap") return !value || size(held, value) != ~Va{};
+            return release(held, value);
+        }
         if (name == "HeapAlloc" || name == "RtlAllocateHeap")
             return heap.allocate(memory, value, flags & heap_zero);
         if (name == "HeapReAlloc" || name == "RtlReAllocateHeap")
@@ -626,19 +702,19 @@ struct VirtualMemory::Impl {
     }
 
     Va crt(string_view name, Call& call) {
-        auto& heap = heaps.at(process_heap);
+        constexpr auto held = Held::Yes;
         const auto pointer = call.arg(0);
-        if (name == "malloc") return heap.allocate(memory, pointer, false);
-        if (name == "_aligned_malloc") return heap.allocate(memory, pointer, false, call.arg(1));
-        if (name == "_msize" || name == "_aligned_msize") return heap.size(pointer);
+        if (name == "malloc") return allocate(held, pointer, false);
+        if (name == "_aligned_malloc") return allocate(held, pointer, false, call.arg(1));
+        if (name == "_msize" || name == "_aligned_msize") return size(held, pointer);
         if (name == "free" || name == "_aligned_free") {
-            heap.release(memory, pointer);
+            release(held, pointer);
             return 0;
         }
         if (name == "calloc") {
             const auto element = call.arg(1);
             if (element && pointer > ~Va{} / element) return 0;
-            return heap.allocate(memory, pointer * element, true);
+            return allocate(held, pointer * element, true);
         }
         auto bytes = call.arg(1);
         if (name == "_recalloc") {
@@ -647,12 +723,12 @@ struct VirtualMemory::Impl {
             bytes *= element;
         }
         const auto alignment = name == "_aligned_realloc" ? call.arg(2) : 16;
-        if (!pointer) return heap.allocate(memory, bytes, name == "_recalloc", alignment);
+        if (!pointer) return allocate(held, bytes, name == "_recalloc", alignment);
         if (!bytes) {
-            heap.release(memory, pointer);
+            release(held, pointer);
             return 0;
         }
-        return heap.resize(memory, pointer, bytes, name == "_recalloc", name == "_expand", alignment);
+        return resize(held, pointer, bytes, name == "_recalloc", name == "_expand", alignment);
     }
 
     Va invoke(string_view name, Call& call) {
@@ -723,6 +799,53 @@ std::optional<Va> VirtualMemory::dispatch(string_view name, Call& call) {
     return 0;
 }
 
+std::optional<VirtualMemory::Quick> VirtualMemory::quick(string_view name) {
+    static constexpr std::pair<string_view,Quick> names[]{
+        {"malloc",Quick::Malloc},{"free",Quick::Free},{"calloc",Quick::Calloc},{"realloc",Quick::Realloc},
+        {"HeapAlloc",Quick::HeapAlloc},{"RtlAllocateHeap",Quick::HeapAlloc},{"HeapFree",Quick::HeapFree},
+        {"RtlFreeHeap",Quick::HeapFree},
+    };
+    for (const auto& [key,op] : names) if (key == name) return op;
+    return std::nullopt;
+}
+
+std::optional<Va> VirtualMemory::quick(Quick op, Call& call) {
+    constexpr auto held = Impl::Held::No;
+    const auto allocate = [&](Va bytes, bool zero) -> std::optional<Va> {
+        const auto address = impl_->allocate(held, bytes, zero);
+        return address ? std::optional(address) : std::nullopt;
+    };
+    const auto first = call.arg(0);
+    try {
+        switch (op) {
+        case Quick::Malloc: return allocate(first, false);
+        case Quick::Calloc: {
+            Va bytes;
+            if (__builtin_mul_overflow(first, call.arg(1), &bytes)) return std::nullopt;
+            return allocate(bytes, true);
+        }
+        case Quick::Free: return impl_->release(held, first) ? std::optional<Va>(0) : std::nullopt;
+        case Quick::Realloc: {
+            const auto bytes = call.arg(1);
+            if (!first) return allocate(bytes, false);
+            if (!bytes) return std::nullopt;
+            const auto address = impl_->resize(held, first, bytes, false, false);
+            return address ? std::optional(address) : std::nullopt;
+        }
+        case Quick::HeapAlloc:
+            if (first != process_heap) return std::nullopt;
+            return allocate(call.arg(2), call.arg(1) & heap_zero);
+        case Quick::HeapFree:
+            if (first != process_heap || !impl_->release(held, call.arg(2))) return std::nullopt;
+            return 1;
+        }
+    } catch (const MemoryFault&) {
+    } catch (const std::bad_alloc&) {
+    } catch (const std::system_error&) {
+    }
+    return std::nullopt; // the ordinary service reports the failure
+}
+
 bool VirtualMemory::valid_call_target(Va address) const {
     std::lock_guard lock(impl_->mutex);
     if ((impl_->memory.rights(address) & (Execute | Guard)) != Execute) return false;
@@ -791,7 +914,14 @@ std::optional<std::vector<VirtualMemory::HeapItem>> VirtualMemory::heap_items(Va
             const bool busy = block != heap.blocks.end() && block->second.chunk == base;
             const bool open = free != heap.free.end() && free->second.chunk == base;
             if (!busy && !open) break;
-            if (busy && (!open || block->first < free->first)) {
+            const bool next = busy && (!open || block->first < free->first);
+            if (next && handle == process_heap && impl_->small.owns(block->first)) {
+                impl_->small.walk(block->first, [&](const SmallHeap::Slot& slot) {
+                    if (slot.size) items.push_back({HeapItem::Busy,slot.address,*slot.size,slot.capacity-*slot.size,region});
+                    else items.push_back({HeapItem::Free,slot.address,slot.capacity,0,region});
+                });
+                ++block;
+            } else if (next) {
                 items.push_back({HeapItem::Busy,block->first,block->second.size,
                                  block->second.capacity-block->second.size,region});
                 ++block;
@@ -806,24 +936,21 @@ std::optional<std::vector<VirtualMemory::HeapItem>> VirtualMemory::heap_items(Va
 }
 
 Va VirtualMemory::allocate(std::size_t bytes, bool zero) {
-    std::lock_guard lock(impl_->mutex);
-    return impl_->heaps.at(process_heap).allocate(impl_->memory, bytes, zero);
+    return impl_->allocate(Impl::Held::No, bytes, zero);
 }
 
 bool VirtualMemory::release(Va address) {
-    std::lock_guard lock(impl_->mutex);
-    return impl_->heaps.at(process_heap).release(impl_->memory, address);
+    return impl_->release(Impl::Held::No, address);
 }
 
 Va VirtualMemory::resize(Va address, std::size_t bytes, bool zero) {
-    std::lock_guard lock(impl_->mutex);
-    auto& heap = impl_->heaps.at(process_heap);
-    if (!address) return heap.allocate(impl_->memory, bytes, zero);
+    constexpr auto held = Impl::Held::No;
+    if (!address) return impl_->allocate(held, bytes, zero);
     if (!bytes) {
-        heap.release(impl_->memory, address);
+        impl_->release(held, address);
         return 0;
     }
-    return heap.resize(impl_->memory, address, bytes, zero, false);
+    return impl_->resize(held, address, bytes, zero, false);
 }
 
 bool VirtualMemory::take_global(Va handle) {
@@ -838,15 +965,13 @@ void VirtualMemory::release_global(Va handle) {
     std::lock_guard lock(impl_->mutex);
     auto it = impl_->movable.find(handle);
     if (it == impl_->movable.end() || !it->second.system_owned) return;
-    auto& heap = impl_->heaps.at(process_heap);
-    heap.release(impl_->memory,it->second.address);
-    heap.release(impl_->memory,handle-2);
+    impl_->release(Impl::Held::Yes, it->second.address);
+    impl_->release(Impl::Held::Yes, handle-2);
     impl_->movable.erase(it);
 }
 
 Va VirtualMemory::allocation_size(Va address) const {
-    std::lock_guard lock(impl_->mutex);
-    return impl_->heaps.at(process_heap).size(address);
+    return impl_->size(Impl::Held::No, address);
 }
 
 } // namespace transmute::win64

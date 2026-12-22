@@ -31,7 +31,7 @@ target_compile_options(win64_engine PRIVATE -Wall -Wextra -Wpedantic)
 add_library(win64_seh src/win64/abi/seh.cpp src/win64/abi/jump.cpp src/win64/abi/cxx_eh.cpp)
 target_link_libraries(win64_seh PUBLIC win64_engine win64_pe)
 target_compile_options(win64_seh PRIVATE -Wall -Wextra -Wpedantic)
-add_library(win64_vm src/win64/runtime/vm.cpp)
+add_library(win64_vm src/win64/runtime/vm.cpp src/win64/runtime/small_heap.cpp)
 target_link_libraries(win64_vm PUBLIC win64_engine)
 target_compile_options(win64_vm PRIVATE -Wall -Wextra -Wpedantic)
 add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.cpp
@@ -138,7 +138,8 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/exceptions.cpp src/win64/runtime/function_tables.cpp
     src/win64/runtime/nt_objects.cpp
     src/win64/runtime/nt_rtl.cpp
-    src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp src/win64/runtime/once.cpp
+    src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp src/win64/runtime/user_sync.cpp
+    src/win64/runtime/hot_services.cpp src/win64/runtime/once.cpp
     src/win64/runtime/thread_pool.cpp
     src/win64/runtime/crt_apps.cpp src/win64/runtime/crt_complex.cpp src/win64/runtime/platform_apps.cpp
     src/win64/runtime/dbghelp.cpp
