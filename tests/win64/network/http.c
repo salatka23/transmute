@@ -27,6 +27,12 @@ IMPORT int InternetQueryDataAvailable(Net,u32*,u32,u64);
 IMPORT Net InternetOpenUrlW(Net,const u16*,const u16*,u32,u32,u64);
 IMPORT int InternetSetOptionW(Net,u32,const void*,u32);
 IMPORT int InternetCloseHandle(Net);
+IMPORT void* InternetSetStatusCallbackW(Net,void*);
+IMPORT void* WinHttpSetStatusCallback(Net,void*,u32,u64);
+IMPORT void* CreateEventW(void*,int,int,const u16*);
+IMPORT int SetEvent(void*);
+IMPORT u32 WaitForSingleObject(void*,u32);
+IMPORT int CloseHandle(void*);
 IMPORT int InternetSetCookieW(const u16*,const u16*,const u16*);
 IMPORT int InternetGetCookieW(const u16*,const u16*,u16*,u32*);
 IMPORT Net WinHttpOpen(const u16*,u32,const u16*,const u16*,u32);
@@ -298,6 +304,99 @@ static u32 jars(void) {
     return 0;
 }
 
+// What the callbacks have heard, in order.
+static struct Told { u32 count, status[64], error, thread; u64 result; void* event; } told;
+static u32 total_read;
+IMPORT u32 GetCurrentThreadId(void);
+
+// Drives a request from its own callback, as asynchronous programs do.
+static void on_http(Net r, u64 context, u32 what, void* info, u32 size) {
+    struct Told* t = (struct Told*)context;
+    if (t->count < 64) t->status[t->count++] = what;
+    switch (what) {
+    case 0x400000: WinHttpReceiveResponse(r, 0); break;
+    case 0x20000: WinHttpQueryDataAvailable(r, 0); break;
+    case 0x40000: {
+        u32 n = *(u32*)info;
+        if (!n || size != 4) { SetEvent(t->event); break; }
+        if (n > 3000) n = 3000;
+        WinHttpReadData(r, body + total_read, n, 0);
+        break;
+    }
+    case 0x80000:
+        if (info == body + total_read) total_read += size;
+        WinHttpQueryDataAvailable(r, 0);
+        break;
+    case 0x200000: t->result = *(u64*)info; t->error = *(u32*)((u8*)info + 8); SetEvent(t->event); break;
+    case 0x800: if (*(Net*)info == r) t->thread = GetCurrentThreadId(); SetEvent(t->event); break;
+    }
+}
+static void on_inet(Net r, u64 context, u32 what, void* info, u32 size) {
+    struct Told* t = (struct Told*)context;
+    (void)r;
+    if (t->count < 64) t->status[t->count++] = what;
+    if (what == 100 && size == 16) { t->result = *(u64*)info; t->error = *(u32*)((u8*)info + 8); SetEvent(t->event); }
+}
+static int heard(const u32* expected, u32 n) {
+    if (told.count < n) return 0;
+    for (u32 i = 0; i < n; ++i) if (told.status[i] != expected[i]) return 0;
+    return 1;
+}
+static u32 asynchronous(void) {
+    static const u32 begun[] = {0x400, 0x400, 1, 2, 4, 8, 0x10, 0x20, 0x400000, 0x40, 0x80, 0x20000, 0x40000, 0x80000};
+    told.event = CreateEventW(0, 0, 0, 0);
+    Net session = WinHttpOpen(W("transmute-fixture"), 1, 0, 0, 0x10000000);
+    u64 context = (u64)&told;
+    CHECK(session && !WinHttpSetStatusCallback(session, on_http, 0xffffffff, 0));
+    CHECK(WinHttpSetOption(session, 45, &context, 8));
+    Net connection = WinHttpConnect(session, W("127.0.0.1"), port, 0);
+    Net r = WinHttpOpenRequest(connection, W("GET"), W("/big/20000"), 0, 0, 0, 0);
+    CHECK(r && WinHttpSendRequest(r, W("X-Own: 1\r\n"), (u32)-1, 0, 0, 0, 0));
+    CHECK(WaitForSingleObject(told.event, 20000) == 0 && heard(begun, 14) && !told.error);
+    CHECK(total_read == 20000);
+    for (u32 i = 0; i < 20000; ++i) CHECK(body[i] == (u8)(i * 7 + 3));
+    CHECK(WinHttpCloseHandle(r) && WaitForSingleObject(told.event, 20000) == 0 && told.status[told.count - 1] == 0x800);
+    CHECK(told.thread && told.thread != GetCurrentThreadId());
+    CHECK(WinHttpCloseHandle(connection) && told.thread == GetCurrentThreadId() && WaitForSingleObject(told.event, 0) == 0);
+    // A server that is not there: the call succeeds, its request fails.
+    told.count = 0;
+    connection = WinHttpConnect(session, W("127.0.0.1"), 1, 0);
+    r = WinHttpOpenRequest(connection, W("GET"), W("/"), 0, 0, 0, 0);
+    CHECK(WinHttpSendRequest(r, 0, 0, 0, 0, 0, 0) && WaitForSingleObject(told.event, 20000) == 0);
+    CHECK(told.result == 5 && told.error == 12029);
+    // Without the notices of a callback the calls still end.
+    CHECK(WinHttpSetStatusCallback(r, 0, 0, 0) == (void*)on_http && WinHttpCloseHandle(r));
+    CHECK(WinHttpCloseHandle(connection) && WinHttpCloseHandle(session));
+    CHECK(WinHttpSetStatusCallback(session, on_http, 0, 0) == (void*)-1 && GetLastError() == 6);
+    SAY("winhttp asynchronous\n");
+
+    static const u32 opened[] = {60, 10, 11, 20, 21, 30, 31, 40, 41, 100};
+    while (WaitForSingleObject(told.event, 0) == 0) {}
+    told.count = 0;
+    session = InternetOpenW(W("transmute-fixture"), 1, 0, 0, 0x10000000);
+    CHECK(session && !InternetSetStatusCallbackW(session, on_inet));
+    CHECK(!InternetOpenUrlW(session, url("http", "127.0.0.1", port, "/chunked"), 0, 0, 0, context) && GetLastError() == 997);
+    CHECK(WaitForSingleObject(told.event, 20000) == 0 && heard(opened, 10) && told.result && !told.error);
+    r = (Net)told.result;
+    CHECK(status(r) == 200);
+    u32 total = 0;
+    for (;;) {
+        static u32 n; // written when the read ends
+        n = 0;
+        if (!InternetReadFile(r, body + total, 1000, &n)) {
+            CHECK(GetLastError() == 997 && WaitForSingleObject(told.event, 20000) == 0 && told.result && !told.error);
+        }
+        if (!n) break;
+        total += n;
+    }
+    CHECK(total == 5011 && InternetCloseHandle(r));
+    // Without a context every call is synchronous.
+    r = InternetOpenUrlW(session, url("http", "127.0.0.1", port, "/hello"), 0, 0, 0, 0);
+    CHECK(r && status(r) == 200 && InternetCloseHandle(r) && InternetCloseHandle(session) && CloseHandle(told.event));
+    SAY("wininet asynchronous\n");
+    return 0;
+}
+
 // A self-signed loopback certificate: rejected by default, accepted when
 // the caller ignores the unknown authority.
 static u32 https(void) {
@@ -359,6 +458,7 @@ u32 entry(u32 tag, u32 phase, u32 server) {
     case 2: TRY(https()); break;
     case 3: TRY(isolated()); break;
     case 4: TRY(jars()); break;
+    case 5: TRY(asynchronous()); break;
     default: return __LINE__;
     }
     return 0;

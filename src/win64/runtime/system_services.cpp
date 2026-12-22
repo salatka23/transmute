@@ -553,7 +553,9 @@ SystemServices::~SystemServices() = default;
 void SystemServices::request_stop() {
     impl_->winsock.loopback.request_stop();
     if (impl_->winsock.host) impl_->winsock.host->request_stop();
+    impl_->http.request_stop();
 }
+HttpSessions& SystemServices::http() { return impl_->http; }
 void SystemServices::join_network(const std::string& group) { impl_->winsock.loopback.join(group); }
 std::string SystemServices::share_network() { return impl_->winsock.loopback.share(); }
 Network SystemServices::network() const { return impl_->winsock.network; }

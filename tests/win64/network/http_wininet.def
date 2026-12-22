@@ -16,3 +16,4 @@ EXPORTS
     InternetCloseHandle
     InternetSetCookieW
     InternetGetCookieW
+    InternetSetStatusCallbackW

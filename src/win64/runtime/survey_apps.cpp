@@ -338,11 +338,8 @@ std::span<const CoreOps::Entry> CoreOps::survey() {
 
         {H,"InternetGetConnectedState",connected},{H,"InternetGetConnectedStateEx",connected},
         {H,"InternetGetConnectedStateExA",connected},{H,"InternetGetConnectedStateExW",connected},
-        // Requests are read in order only and report no progress.
+        // Requests are read in order only.
         {H,"InternetSetFilePointer",[](Context& x) { return x.fail(12016,0xffffffff); }},
-        {H,"InternetSetStatusCallback",[](Context& x) { return x.fail(120,~Va{}); }},
-        {H,"InternetSetStatusCallbackA",[](Context& x) { return x.fail(120,~Va{}); }},
-        {H,"InternetSetStatusCallbackW",[](Context& x) { return x.fail(120,~Va{}); }},
 
         {"crypt32.dll","PFXIsPFXBlob",is_pfx},
         {"crt","__unDName",undecorate},

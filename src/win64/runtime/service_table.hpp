@@ -64,6 +64,7 @@ struct CoreOps {
             if (address-module.base < module.size) return module.path;
         return x.r.file_api_.mapped_file(address);
     }
+    static HttpSessions& http(Context& x) { return x.r.system_services_.http(); }
     static bool is_token(Context& x, Va handle) { return bool(x.r.platform_.token_handle(handle)); }
     // The access a service manager handle was opened with; zero when it is none.
     static std::uint32_t service_access(Context& x, Va handle) {
@@ -159,6 +160,7 @@ struct CoreOps {
     static std::span<const Entry> monikers();   // ole_monikers.cpp
     static std::span<const Entry> ole();        // ole_apps.cpp
     static std::span<const Entry> media_timers(); // media_timers.cpp
+    static std::span<const Entry> http_requests(); // http_apps.cpp
     static std::span<const Entry> ole_objects(); // ole_objects.cpp
     static std::span<const Entry> cng();        // cng.cpp
     static std::span<const Entry> capi();       // capi.cpp

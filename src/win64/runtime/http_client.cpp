@@ -118,6 +118,8 @@ struct Transport {
     // Bytes read, 0 at end of stream. Throws Failure.
     virtual std::size_t receive(char* data, std::size_t size, unsigned timeout) = 0;
     virtual void abort() = 0;
+    // The numeric address of the server, where it is known.
+    virtual std::optional<string> address() const { return std::nullopt; }
 };
 
 int poll_timeout(unsigned ms) { return ms ? static_cast<int>(std::min<unsigned>(ms,INT32_MAX)) : -1; }
@@ -174,6 +176,15 @@ struct Tcp final : Transport {
     void abort() override {
         aborted = true;
         ::shutdown(fd,SHUT_RDWR);
+    }
+    std::optional<string> address() const override {
+        sockaddr_storage peer{};
+        socklen_t size = sizeof(peer);
+        char text[NI_MAXHOST];
+        if (::getpeername(fd,reinterpret_cast<sockaddr*>(&peer),&size) != 0 ||
+            ::getnameinfo(reinterpret_cast<sockaddr*>(&peer),size,text,sizeof(text),nullptr,0,NI_NUMERICHOST) != 0)
+            return std::nullopt;
+        return text;
     }
 
     static std::unique_ptr<Transport> open(const string& host, std::uint16_t port, unsigned timeout) {
@@ -331,10 +342,19 @@ struct Settings {
 
 enum class Framing { None, Length, Chunked, Close };
 
-struct Handle {
+// Steps of a request, as the codes of the two libraries' status callbacks.
+struct Step { Dword inet, http; };
+constexpr Step resolving{10,1}, resolved{11,2}, connecting{20,4}, connected{21,8}, sending{30,0x10}, sent{31,0x20},
+    receiving{40,0x40}, received{41,0x80}, closing{50,0x100}, closed{51,0x200}, redirecting{110,0x4000};
+
+} // namespace
+
+// A handle. The library's own code calls it that.
+class HttpSessions::Object {
+public:
     Kind kind;
     bool winhttp;
-    std::shared_ptr<Handle> parent;
+    std::shared_ptr<Object> parent;
     Settings settings;
     Va context{};
     std::recursive_mutex mutex;
@@ -354,6 +374,12 @@ struct Handle {
     std::vector<Header> sent;          // as last sent
     std::mutex link;                   // guards replacing `transport` against close()
     std::unique_ptr<Transport> transport;
+    bool ended{};                      // closed or stopped: no new connection
+    // Status callbacks. Children start with those of their parent.
+    bool asynchronous{};
+    Watcher watcher;
+    std::mutex watching;               // guards the watcher and the notices
+    std::vector<Notice> notices;
     enum class Stage { Idle, Sending, Received } stage = Stage::Idle;
     string body;                       // request body supplied up front
     std::uint64_t total{}, written{};
@@ -368,15 +394,41 @@ struct Handle {
     string raw, ready;
     bool eof{};
 
-    Handle(Kind k, bool w) : kind(k), winhttp(w) {}
+    Object(Kind k, bool w) : kind(k), winhttp(w) {}
+
+    void adopt(std::shared_ptr<Object> from) {
+        parent = std::move(from);
+        settings = parent->settings;
+        asynchronous = parent->asynchronous;
+        if (winhttp) context = parent->context;
+        std::lock_guard lock(parent->watching);
+        watcher = parent->watcher;
+    }
+    void note(Step step, string text = {}, std::optional<Dword> number = {}) {
+        Notice notice{winhttp ? step.http : step.inet,std::move(text),{}};
+        if (number) {
+            notice.data.resize(4);
+            std::memcpy(notice.data.data(),&*number,4);
+        }
+        std::lock_guard lock(watching);
+        if (watcher.callback) notices.push_back(std::move(notice));
+    }
 
     void attach(std::unique_ptr<Transport> t) {
         std::lock_guard lock(link);
+        if (t && ended) fail(e_operation_cancelled);
         transport = std::move(t);
+    }
+    void disconnect() {
+        if (!transport) return;
+        note(closing);
+        attach(nullptr);
+        note(closed);
     }
     // Called by InternetCloseHandle/WinHttpCloseHandle from any thread.
     void abort() {
         std::lock_guard lock(link);
+        ended = true;
         if (transport) transport->abort();
     }
 
@@ -388,6 +440,9 @@ struct Handle {
         return (secure ? "https://" : "http://") + authority(host,port,secure) + path;
     }
 };
+
+namespace {
+using Handle = HttpSessions::Object;
 
 std::optional<string> find_header(const std::vector<Header>& list, std::string_view name, unsigned index = 0) {
     for (const auto& h : list)
@@ -457,7 +512,7 @@ std::optional<std::array<std::uint16_t,8>> http_date(const string& text) {
 struct HttpSessions::Impl {
     Network network;
     std::mutex mutex;
-    std::map<Va,std::shared_ptr<Handle>> handles;
+    std::map<Va,Ref> handles;
     Va next{first_handle};
     Settings defaults;
     std::shared_ptr<CookieJar> cookies = std::make_shared<CookieJar>(); // of every WinINet session
@@ -493,16 +548,30 @@ struct HttpSessions::Impl {
                 net::parse_ipv4(r.host,v4) || net::parse_ipv6(r.host,v6);
             fail(local ? e_cannot_connect : e_name);
         }
+        r.note(resolving,r.host);
         Dword security = r.settings.security;
         if (r.flags & flag_ignore_cn) security |= security_cn;
         if (r.flags & flag_ignore_date) security |= security_date;
-        r.attach(r.secure ? Tls::open(r.host,r.port,security,r.settings.connect)
-                          : Tcp::open(r.host,r.port,r.settings.connect));
+        try {
+            r.attach(r.secure ? Tls::open(r.host,r.port,security,r.settings.connect)
+                              : Tcp::open(r.host,r.port,r.settings.connect));
+        } catch (const Failure& f) {
+            if (f.code != e_name) { r.note(resolved,r.host); r.note(connecting,r.host); }
+            // WINHTTP_CALLBACK_STATUS_FLAG_*: what is wrong with the certificate.
+            const Dword wrong = f.code == e_invalid_ca ? 8 : f.code == e_cn ? 0x10 : f.code == e_date ? 0x20 :
+                                f.code == e_channel ? 0x80000000u : 0;
+            if (wrong && r.winhttp) r.note({0,0x10000},{},wrong);
+            throw;
+        }
+        const auto address = r.transport->address().value_or(r.host);
+        r.note(resolved,address);
+        r.note(connecting,address);
+        r.note(connected,address);
     }
 
     // Open a connection and send the request head and any body given up front.
     void begin(Handle& r) {
-        r.attach(nullptr);
+        r.disconnect();
         r.response.clear();
         r.status = 0;
         r.raw.clear();
@@ -537,13 +606,16 @@ struct HttpSessions::Impl {
         for (const auto& h : head) text += h.name + ": " + h.value + "\r\n";
         text += "\r\n";
         r.sent = std::move(head);
+        r.note(sending);
         r.transport->send(text.data(),text.size(),r.settings.send);
         if (!r.body.empty()) r.transport->send(r.body.data(),r.body.size(),r.settings.send);
         r.written = r.body.size();
+        r.note(sent,{},static_cast<Dword>(text.size()+r.body.size()));
         r.stage = Handle::Stage::Sending;
     }
 
     void write(Handle& r, const char* data, std::size_t size) {
+        if (r.ended) fail(e_operation_cancelled);
         if (r.stage != Handle::Stage::Sending || !r.transport) fail(e_handle_state);
         r.streamed = true;
         r.transport->send(data,size,r.settings.send);
@@ -714,6 +786,8 @@ struct HttpSessions::Impl {
             r.ready.erase(0,n);
             done += n;
         }
+        if (r.eof && r.ready.empty())
+            if (const auto how = find_header(r.response,"Connection"); how && iequal(*how,"close")) r.disconnect();
         return done;
     }
 
@@ -727,7 +801,9 @@ struct HttpSessions::Impl {
     void finish(Handle& r) {
         if (r.stage != Handle::Stage::Sending) fail(e_handle_state);
         for (int hop = 0;; ++hop) {
+            r.note(receiving);
             read_head(r);
+            r.note(received,{},static_cast<Dword>(r.ready.size()));
             const bool redirect = r.status == 301 || r.status == 302 || r.status == 303 ||
                                   r.status == 307 || r.status == 308;
             if (!redirect || !r.settings.redirects || (r.flags & flag_no_redirect) ||
@@ -750,11 +826,12 @@ struct HttpSessions::Impl {
             }
             if (!iequal(target->host,r.host) || target->port != r.port)
                 std::erase_if(r.headers,[](const Header& h) { return iequal(h.name,"Authorization"); });
-            r.attach(nullptr);
+            r.disconnect();
             r.host = target->host;
             r.port = target->port;
             r.secure = target->secure;
             r.path = target->path;
+            r.note(redirecting,r.url());
             begin(r);
         }
     }
@@ -1025,8 +1102,7 @@ struct HttpSessions::Impl {
     std::shared_ptr<Handle> new_request(std::shared_ptr<Handle> connection, string verb, string object,
                                         string version, Dword flags, bool winhttp) {
         auto r = std::make_shared<Handle>(Kind::Request,winhttp);
-        r->parent = connection;
-        r->settings = connection->settings;
+        r->adopt(connection);
         r->flags = flags;
         r->secure = flags & flag_secure;
         r->host = connection->host;
@@ -1098,12 +1174,12 @@ struct HttpSessions::Impl {
         }
         if (name == "InternetOpenW" || name == "InternetOpenA" || name == "WinHttpOpen") {
             const auto flags = static_cast<Dword>(c.arg(4));
-            if (flags & 0x10000000) fail(not_supported); // asynchronous sessions
             auto h = std::make_shared<Handle>(Kind::Session,winhttp);
             {
                 std::lock_guard lock(mutex);
                 h->settings = defaults;
             }
+            h->asynchronous = flags & 0x10000000;
             h->agent = text_arg(c,c.arg(0),wide);
             h->jar = winhttp ? std::make_shared<CookieJar>() : cookies;
             return insert(std::move(h));
@@ -1116,8 +1192,7 @@ struct HttpSessions::Impl {
             const auto port = static_cast<std::uint16_t>(c.arg(2));
             if (!winhttp && static_cast<Dword>(c.arg(5)) != 3) fail(not_supported); // HTTP only
             auto h = std::make_shared<Handle>(Kind::Connect,winhttp);
-            h->parent = session;
-            h->settings = session->settings;
+            h->adopt(session);
             h->host = host.front() == '[' && host.back() == ']' ? host.substr(1,host.size() - 2) : host;
             h->port = port;
             h->default_port = port == 0;
@@ -1151,8 +1226,7 @@ struct HttpSessions::Impl {
             const auto url = parse_url(text);
             if (!url) fail(text.find("://") == string::npos ? e_invalid_url : e_scheme);
             auto connection = std::make_shared<Handle>(Kind::Connect,false);
-            connection->parent = session;
-            connection->settings = session->settings;
+            connection->adopt(session);
             connection->host = url->host;
             connection->port = url->port;
             auto flags = static_cast<Dword>(c.arg(4));
@@ -1161,6 +1235,8 @@ struct HttpSessions::Impl {
             r->context = c.arg(5);
             std::lock_guard lock(r->mutex);
             if (c.arg(2)) add_headers(r->headers,text_arg(c,c.arg(2),static_cast<Dword>(c.arg(3)),wide),replace | add);
+            // The caller sends an asynchronous request itself.
+            if (r->asynchronous && r->context) return insert(std::move(r));
             begin(*r);
             finish(*r);
             return insert(std::move(r));
@@ -1184,7 +1260,7 @@ struct HttpSessions::Impl {
             }
             r->streamed = false;
             r->total = winhttp ? std::max<std::uint64_t>(static_cast<Dword>(c.arg(5)),optional_size) : optional_size;
-            if (winhttp) r->context = c.arg(6);
+            if (winhttp && c.arg(6)) r->context = c.arg(6);
             begin(*r);
             if (!winhttp) finish(*r);
             return 1;
@@ -1330,7 +1406,7 @@ struct HttpSessions::Impl {
             m.write(c.arg(0),direct);
             return 1;
         }
-        if (name == "WinHttpGetProxyForUrl") fail(12180); // ERROR_WINHTTP_AUTODETECTION_FAILED
+        if (name == "WinHttpGetProxyForUrl" || name == "WinHttpDetectAutoProxyConfigUrl") fail(12180); // ERROR_WINHTTP_AUTODETECTION_FAILED
         if (name == "InternetGetLastResponseInfoW" || name == "InternetGetLastResponseInfoA") {
             // Only FTP and Gopher servers leave extended response text.
             if (!c.arg(0) || !c.arg(2)) fail(invalid_parameter);
@@ -1350,6 +1426,35 @@ struct HttpSessions::Impl {
 
 HttpSessions::HttpSessions(Network network) : impl_(std::make_unique<Impl>()) { impl_->network = network; }
 HttpSessions::~HttpSessions() = default;
+
+void HttpSessions::request_stop() {
+    std::lock_guard lock(impl_->mutex);
+    for (const auto& [value,handle] : impl_->handles) handle->abort();
+}
+HttpSessions::Ref HttpSessions::object(Va handle) {
+    std::lock_guard lock(impl_->mutex);
+    const auto it = impl_->handles.find(handle);
+    return it == impl_->handles.end() ? nullptr : it->second;
+}
+bool HttpSessions::asynchronous(const Object& object) { return object.asynchronous; }
+bool HttpSessions::is_request(const Object& object) { return object.kind == Kind::Request; }
+bool HttpSessions::buffered(const Object& object) {
+    std::lock_guard lock(const_cast<Object&>(object).mutex);
+    return object.stage == Object::Stage::Received && (object.eof || !object.ready.empty());
+}
+Va HttpSessions::context(const Object& object) { return object.context; }
+HttpSessions::Watcher HttpSessions::watcher(const Object& object) {
+    std::lock_guard lock(const_cast<Object&>(object).watching);
+    return object.watcher;
+}
+HttpSessions::Watcher HttpSessions::watch(Object& object, Watcher next) {
+    std::lock_guard lock(object.watching);
+    return std::exchange(object.watcher,next);
+}
+std::vector<HttpSessions::Notice> HttpSessions::take_notices(Object& object) {
+    std::lock_guard lock(object.watching);
+    return std::exchange(object.notices,{});
+}
 
 bool HttpSessions::supports(std::string_view name) {
     constexpr std::string_view api[]{
@@ -1375,7 +1480,7 @@ bool HttpSessions::supports(std::string_view name) {
         "WinHttpReceiveResponse","WinHttpWriteData","WinHttpQueryHeaders","WinHttpReadData",
         "WinHttpQueryDataAvailable","WinHttpCloseHandle","WinHttpSetOption","WinHttpQueryOption",
         "WinHttpSetTimeouts","WinHttpCheckPlatform","WinHttpGetIEProxyConfigForCurrentUser",
-        "WinHttpGetDefaultProxyConfiguration","WinHttpGetProxyForUrl"
+        "WinHttpGetDefaultProxyConfiguration","WinHttpGetProxyForUrl","WinHttpDetectAutoProxyConfigUrl"
     };
     return std::ranges::find(api,name) != std::end(api);
 }
