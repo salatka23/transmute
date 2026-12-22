@@ -592,7 +592,7 @@ struct FileApi::Impl {
 
     Va temporary_name(Request r) {
         auto folder = r.path(0);
-        auto prefix = r.path(1);
+        auto prefix = r.arg(1) ? r.path(1) : std::u16string{};
         const auto requested = r.dword(2);
         const auto out = r.arg(3);
         if ((r.wide ? folder.size() : utf8(folder).size()) > 260 - 14)
