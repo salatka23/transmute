@@ -85,6 +85,13 @@ bool remove(std::string_view key);
 // Faces from bytes without making them selectable by name.
 std::vector<FacePtr> load(std::shared_ptr<const File> file);
 
+// GDI's view of one more face of the host, described by a CTFontDescriptorRef.
+std::shared_ptr<Face> describe_host(const void* descriptor);
+// The names each_family visits, and the faces of one of them. Asking for the
+// names alone opens no font.
+std::vector<std::u16string> family_names();
+std::vector<FacePtr> family_faces(const std::u16string& name);
+
 // A face at a size in device pixels.
 struct Realized {
     const void* font{};   // CTFontRef including stretch and simulated slant

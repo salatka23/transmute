@@ -108,11 +108,8 @@ Runtime::Runtime(Launch options)
 
     d2d_.bind([this](std::string_view name) { return register_service("d2d1.dll",name); });
     gdiplus_.bind([this](std::string_view name) { return register_service("gdiplus.dll",name); });
-    dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); });
-    dwrite_.bind_gdi([this](std::string_view name, std::span<const Va> args) {
-        Call call(memory_, args);
-        return gui_.dispatch(name, call).value_or(0);
-    });
+    dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); },
+        [this](Call& c, std::string_view name, std::span<const Va> args) { return nested_service(c,name,args); });
     graphics_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
                                   std::span<const std::byte> data) {
         return gui_.present_window(window,width,height,bgra,data);
@@ -136,6 +133,7 @@ Va Runtime::nested_service(Call& c, std::string_view name, std::span<const Va> a
     if (!result && Gui::supports(name)) result = gui_.dispatch(name,nested);
     if (!result && Automation::supports(name)) result = automation_.dispatch(name,nested,c.teb());
     if (!result && ProcessApi::supports(name)) result = process_.dispatch(name,nested);
+    if (!result && ThreadApi::supports(name)) result = threads_.dispatch(name,nested);
     if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,nested);
     if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,nested);
     if (!result) throw std::runtime_error("unimplemented nested service " + std::string(name));

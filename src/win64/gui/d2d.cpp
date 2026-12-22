@@ -3,6 +3,7 @@
 #include "win64/abi/call.hpp"
 #include "win64/gui/bitmaps.hpp"
 #include "win64/gui/dwrite.hpp"
+#include "win64/gui/dwrite_core.hpp"
 #include "win64/gui/gui.hpp"
 #include "win64/runtime/vm.hpp"
 
@@ -492,26 +493,21 @@ struct Batch {
         }
     }
 
-    void text(const Device& matrix, Pair origin, const DirectWrite::Mask& mask,
-              float scale, Color color, Word options, bool aliased) {
-        if (!mask.width || !mask.height || !color.a || !matrix.determinant()) return;
-        auto box = matrix.map({origin.x + mask.x / double(scale), origin.y + mask.y / double(scale),
-                               origin.x + (mask.x + mask.width) / double(scale),
-                               origin.y + (mask.y + mask.height) / double(scale)});
-        auto r = box.pixels(clip(), false);
+    // Text coverage in device pixels, inside `area` in DIPs if given.
+    void text(const Device& matrix, const DirectWrite::Layer& mask, Color color, const Bounds* area) {
+        if (!color.a) return;
+        const auto r = Box{double(mask.x), double(mask.y), double(mask.x) + mask.width, double(mask.y) + mask.height}.pixels(clip(), false);
         if (r.empty()) return;
         touch(r);
         for (int y = r.top; y < r.bottom; ++y) {
             for (int x = r.left; x < r.right; ++x) {
-                auto p = matrix.inverse(x + .5, y + .5);
-                auto u = (p.x - origin.x) * scale, v = (p.y - origin.y) * scale;
-                if ((options & 2) && (u < 0 || u >= mask.layout_width || v < 0 || v >= mask.layout_height))
-                    continue;
-                u -= mask.x; v -= mask.y;
-                if (!(u >= 0 && u < mask.width && v >= 0 && v < mask.height)) continue;
+                if (area) {
+                    const auto p = matrix.inverse(x + .5, y + .5);
+                    if (p.x < area->left || p.x >= area->right || p.y < area->top || p.y >= area->bottom) continue;
+                }
+                const auto sample = mask.coverage[std::size_t(y - mask.y) * std::size_t(mask.width) + std::size_t(x - mask.x)];
                 auto& dest = pixels[y*width+x];
-                auto sample = mask.coverage[int(v)*mask.width + int(u)];
-                dest = over(dest, color, aliased ? double(sample >= 128) : sample / 255.);
+                if (sample) dest = over(dest, color, sample / 255.);
             }
         }
     }
@@ -851,37 +847,44 @@ struct Direct2D::Impl {
         draw(outline.get());
     }
 
-    void draw_text(Call& c, Object& target, bool layout) {
+    // DrawText, DrawTextLayout and DrawGlyphRun. Drawing effects and inline
+    // objects may call the program, so the target is held meanwhile.
+    void draw_text(Call& c, Object& target, Word slot) {
         auto& rt = *target.rendering;
-        auto color = ink(c.arg(layout ? 3 : 5), target);
-        auto options = Word(c.arg(layout ? 4 : 6));
-        if ((options & ~3u) || (!layout && Word(c.arg(7)))) throw Failure{unsupported};
-        auto world = rt.device();
+        const bool layout = slot == 28, run = slot == 29;
+        const auto color = ink(c.arg(slot == 27 ? 5 : 3), target);
+        const auto options = run ? 1 : Word(c.arg(layout ? 4 : 6));
+        const auto measuring = Word(c.arg(run ? 4 : 7));
+        if (options & ~15u || (!layout && measuring > 2)) throw Failure{invalid};
+        const auto world = rt.device();
         if (!world.determinant()) return;
-        auto factor = std::max(std::hypot(world.xx, world.xy), std::hypot(world.yx, world.yy));
-        auto scale = float(std::clamp(factor, 1., 64.));
-        std::optional<DirectWrite::Mask> mask;
-        Pair origin;
-        if (layout) {
-            origin = point(c, 1);
-            mask = text.rasterize(c.arg(2), scale);
+        DirectWrite::View view{{float(world.xx), float(world.xy), float(world.yx), float(world.yy), float(world.x), float(world.y)},
+                               0, 0, !(options & 1), rt.text_antialias == 3};
+        const auto address = c.arg(0);
+        const auto length = Word(c.arg(2));
+        if (slot == 27 && length > (1u << 20)) throw Failure{invalid};
+        Bounds area = slot == 27 ? bounds(c, 4) : Bounds{};
+        const auto origin = slot == 27 ? Pair{area.left, area.top} : point(c, 1);
+        view.x = origin.x;
+        view.y = origin.y;
+        DirectWrite::Drawing drawn;
+        ++target.refs;
+        if (slot == 27) {
+            drawn = text.draw_text(c, c.arg(1), length, c.arg(3), area.right - area.left, area.bottom - area.top, measuring, view);
         } else {
-            const auto length = Word(c.arg(2));
-            if (length > (1u << 20)) throw Failure{invalid};
-            const auto rect = bounds(c, 4);
-            std::u16string string(length, 0);
-            if (length) memory.read(c.arg(1), string.data(), length * 2);
-            origin = {rect.left, rect.top};
-            mask = text.rasterize_text(c.arg(3), string, rect.right - rect.left,
-                                       rect.bottom - rect.top, scale);
+            drawn = layout ? text.draw_layout(c, c.arg(2), view) : text.draw_run(c, c.arg(2), view);
+            area = {origin.x, origin.y, origin.x + drawn.width, origin.y + drawn.height};
         }
-        if (!mask) throw Failure{invalid};
-        if (!(options & 1) && !world.xy && !world.yx) {
-            // Snap the first baseline in physical pixels, not in DIPs.
-            auto baseline = world.map(origin.x, origin.y + mask->baseline / double(scale)).y;
-            world.y += std::round(baseline) - baseline;
+        if (target.refs == 1) { release(address); return; }
+        --target.refs;
+        if (drawn.error) throw Failure{drawn.error};
+        if (!rt.drawing || !rt.batch) return;
+        for (const auto& layer : drawn.layers) {
+            const auto brush = objects.find(layer.effect);
+            const bool own = brush != objects.end() && brush->second.kind == Brush && brush->second.factory == target.factory &&
+                             brush->second.domain == target.domain;
+            rt.batch->text(world, layer, own ? ink(layer.effect, target) : color, options & 2 ? &area : nullptr);
         }
-        rt.batch->text(world, origin, *mask, scale, color, options, rt.text_antialias == 3);
     }
 
     Va target_method(Call& c, Object& target, Word slot) {
@@ -936,7 +939,7 @@ struct Direct2D::Impl {
         case 17:
             rt.batch->fill(rt.device(), bounds(c, 1), ink(c.arg(2), target), rt.antialias != 0);
             break;
-        case 27: case 28: draw_text(c, target, slot == 28); break;
+        case 27: case 28: case 29: draw_text(c, target, slot); break;
         case 45: {
             auto b = bounds(c, 1);
             if (Word(c.arg(2)) > 1) throw Failure{invalid};
@@ -1008,7 +1011,7 @@ bool Direct2D::supports(Name name) { return name == "D2D1CreateFactory"; }
 
 std::optional<Va> Direct2D::dispatch(Name name, Call& c) {
     if (!supports(name) && !name.starts_with("D2D.")) return {};
-    std::lock_guard lock(impl_->mutex);
+    dwrite::Hold lock(impl_->mutex); // released while DirectWrite calls the program
     try { return supports(name) ? impl_->factory(c) : impl_->method(name, c); }
     catch (Failure e) { return e.code; }
     catch (const MemoryFault&) { return bad_pointer; }

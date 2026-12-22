@@ -438,33 +438,42 @@ std::vector<FacePtr> faces(std::u16string_view family) {
     }
 }
 
+std::shared_ptr<Face> describe_host(const void* descriptor) {
+    @autoreleasepool {
+        return std::const_pointer_cast<Face>(describe(static_cast<CTFontDescriptorRef>(descriptor), nullptr, 0));
+    }
+}
+
+std::vector<std::u16string> family_names() {
+    auto& lib = library();
+    std::scoped_lock hold(lib.lock);
+    std::map<std::u16string, std::u16string> names;
+    @autoreleasepool { names = lib.families(); }
+    for (const auto& added : lib.guest)
+        if (added.listed) for (const auto& face : added.faces) names.emplace(fold_case(face->family), face->family);
+    std::vector<std::u16string> out;
+    for (auto& [folded, name] : names) out.push_back(std::move(name));
+    return out;
+}
+
+std::vector<FacePtr> family_faces(const std::u16string& name) {
+    auto& lib = library();
+    std::scoped_lock hold(lib.lock);
+    const auto folded = fold_case(name);
+    std::vector<FacePtr> out;
+    for (const auto& added : lib.guest)
+        if (added.listed) for (const auto& face : added.faces) if (fold_case(face->family) == folded) out.push_back(face);
+    @autoreleasepool {
+        const auto& host = lib.host_faces(folded);
+        out.insert(out.end(), host.begin(), host.end());
+    }
+    return out;
+}
+
 void each_family(const std::function<bool(const std::u16string&, const std::vector<FacePtr>&)>& visitor) {
     // The visitor may call back into the guest, so no lock is held for it.
-    auto& lib = library();
-    std::map<std::u16string, std::u16string> names;
-    std::map<std::u16string, std::vector<FacePtr>> guest;
-    {
-        std::scoped_lock hold(lib.lock);
-        @autoreleasepool { names = lib.families(); }
-        for (const auto& added : lib.guest)
-            if (added.listed) for (const auto& face : added.faces) {
-                auto folded = fold_case(face->family);
-                names.emplace(folded, face->family);
-                guest[folded].push_back(face);
-            }
-    }
-    for (const auto& [folded, name] : names) {
-        std::vector<FacePtr> list;
-        if (auto it = guest.find(folded); it != guest.end()) list = it->second;
-        {
-            std::scoped_lock hold(lib.lock);
-            @autoreleasepool {
-                const auto& host = lib.host_faces(folded);
-                list.insert(list.end(), host.begin(), host.end());
-            }
-        }
-        if (!list.empty() && !visitor(name, list)) return;
-    }
+    for (const auto& name : family_names())
+        if (const auto list = family_faces(name); !list.empty() && !visitor(name, list)) return;
 }
 
 std::vector<FacePtr> load(std::shared_ptr<const File> file) {

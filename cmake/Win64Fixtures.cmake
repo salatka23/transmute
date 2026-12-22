@@ -1529,3 +1529,10 @@ add_test(NAME win64_gui_dwinterop COMMAND "${Python3_EXECUTABLE}" -B "${gui_test
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/dwinterop.exe" "${CMAKE_CURRENT_BINARY_DIR}"
     "GUI DirectWrite interop OK")
 set_tests_properties(win64_gui_dwinterop PROPERTIES TIMEOUT 90)
+win64_fixture(dwguest SOURCE "${gui_tests}/dwguest.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/gdi32.lib" "${guest_dir}/dwrite.lib" "${guest_dir}/d2d.lib"
+    HEADERS "${api_header}" "${guest_source}/testfont.h")
+add_test(NAME win64_gui_dwguest COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/dwguest.exe" "${CMAKE_CURRENT_BINARY_DIR}"
+    "GUI guest fonts OK")
+set_tests_properties(win64_gui_dwguest PROPERTIES TIMEOUT 90)

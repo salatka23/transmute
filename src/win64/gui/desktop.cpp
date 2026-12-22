@@ -111,6 +111,9 @@ bool parameters(Call& c, Rect bounds) {
         m.write(dest, 1u); return true;
     case 0x103e: case 0x1048: // UI effects and ClearType are disabled.
         m.write(dest, 0u); return true;
+    case 0x200a: m.write(dest, 1u); return true;    // standard font smoothing
+    case 0x200c: m.write(dest, 1400u); return true; // its contrast
+    case 0x2012: m.write(dest, 1u); return true;    // and RGB pixels
     case 0x68: case 0x6c: m.write(dest, 3u); return true; // wheel lines and characters
     case 0x6a: m.write(dest, 400u); return true; // menu show delay
     case 0x2006: m.write(dest, 1u); return true; // caret width
