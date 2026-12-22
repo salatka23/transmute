@@ -338,10 +338,16 @@ void play(Context& x, const std::shared_ptr<Stream>& s) {
             const auto now = now_seconds();
             const auto left = std::max(length() - s->clock.seconds(), next - now);
             if (left <= 0) {
+                // This thread can wake late. Buffers that became due meanwhile are
+                // reported over the next periods: a program that waits for an event
+                // per buffer would miss one that is set twice in a row. Two periods
+                // of sound per report are enough to catch up with short buffers.
+                double reported = 0;
                 for (auto played = s->clock.seconds(); !s->queue.empty() && !s->paused && !s->closed;) {
                     const auto n = length();
-                    if (n > std::min(played, s->clock.seconds())) break;
+                    if (n > std::min(played, s->clock.seconds()) || (reported && reported + n > 2 * period)) break;
                     played -= n;
+                    reported += n;
                     finish(x, s);
                 }
                 next = now_seconds() + period;

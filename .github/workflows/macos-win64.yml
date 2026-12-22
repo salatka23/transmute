@@ -46,8 +46,9 @@ jobs:
           path: artifacts/win64/survey
           key: win64-survey-${{ hashFiles('scripts/win64/fetch-survey.sh') }}
 
-      - name: Cache Wine test programs
-        uses: actions/cache@v4
+      - name: Restore Wine test programs
+        id: winetest
+        uses: actions/cache/restore@v4
         with:
           path: artifacts/win64/winetest/bin
           key: win64-winetest-${{ hashFiles('scripts/win64/fetch-winetest.sh', 'tests/win64/winetest/baseline.json') }}
@@ -66,6 +67,14 @@ jobs:
           test -f artifacts/win64/winetest/bin/.complete ||
             WINETEST_JOBS="$(sysctl -n hw.ncpu)" ./scripts/win64/fetch-winetest.sh \
               $(python3 -B scripts/win64/winetest.py --quick-dlls tests/win64/winetest/baseline.json)
+
+      # Saved before the tests, so that a run after a failed one need not build them again.
+      - name: Save Wine test programs
+        if: steps.winetest.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: artifacts/win64/winetest/bin
+          key: ${{ steps.winetest.outputs.cache-primary-key }}
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRANSMUTE_DARWIN_WIN64=ON

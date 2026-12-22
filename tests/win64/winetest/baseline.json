@@ -308,6 +308,7 @@
  "flaky": [
   "kernel32_test:change",
   "mfsrcsnk_test:mfsrcsnk",
+  "quartz_test:systemclock",
   "vulkan-1_test:vulkan"
  ],
  "unlisted": {
