@@ -528,6 +528,7 @@ std::unique_ptr<Container> open_mp4(Context& x, StreamReader in) {
         if (size == 1 && head.size() == 16) { size = be64(head.data() + 8); skip = 16; }
         else if (!size) size = in.size() - at;
         if (size < skip) break;
+        bool whole = false;
         if (type == box("moov") || type == box("moof")) {
             if (size > 1 << 28) break;
             const auto body = in.bytes(x, at + skip, std::size_t(size) - skip);
@@ -536,7 +537,9 @@ std::unique_ptr<Container> open_mp4(Context& x, StreamReader in) {
                 for (const auto& b : boxes(body))
                     if (b.type == box("trak"))
                         if (auto s = read_track(b.body)) streams.push_back(std::move(*s));
-                for (const auto& b : boxes(find(body, box("mvex")))) {
+                const auto fragments = find(body, box("mvex"));
+                whole = fragments.empty() && !streams.empty();
+                for (const auto& b : boxes(fragments)) {
                     if (b.type != box("trex")) continue;
                     Fields f(b.body);
                     f.skip(4);
@@ -549,6 +552,7 @@ std::unique_ptr<Container> open_mp4(Context& x, StreamReader in) {
                 }
             }
         }
+        if (whole) break; // the rest is what this describes
         at += size;
     }
     std::erase_if(streams, [](const Stream& s) { return s.units.empty(); });

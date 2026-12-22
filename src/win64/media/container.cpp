@@ -110,35 +110,98 @@ public:
 
 // ---- MPEG audio and AAC ------------------------------------------------
 
-// Frames that follow each other, each with a header.
+// Frames that follow each other, each with the same number of samples. A file
+// is searched for all of them at once. What comes from a network is searched
+// as it is read, and its length and the places in it are estimates then.
 class FrameFile : public Container {
-    StreamReader in_;
-    struct Frame { Va at; Dword size; };
-    std::vector<Frame> frames_;
-    std::size_t next_{};
-    Va samples_; // in a frame
-    Dword rate_;
-    Time time_of(std::size_t frame) const { return scaled(frame * samples_, second, rate_); }
 public:
-    FrameFile(StreamReader in, Items type, Va samples, Dword rate) : in_(std::move(in)), samples_(samples), rate_(rate) {
+    // What starts at a place: `skip` bytes that are not passed on come first.
+    struct Frame { Va at; Dword size, skip; };
+    using Parse = std::function<std::optional<Frame>(Context&, StreamReader&, Va)>;
+private:
+    StreamReader in_;
+    Parse parse_;
+    Va start_, end_; // the place of the first frame, and where the search goes on
+    Va samples_;
+    Dword rate_, slack_; // slack: how many bytes between frames to pass over
+    std::vector<Frame> frames_;
+    Va first_{};         // the number of the first one in the list
+    Va next_{};
+    Va bytes_{};
+    Va total_{};         // how many there are, as far as that is known
+    std::optional<Va> wanted_;
+    Time time_of(Va frame) const { return scaled(frame * samples_, second, rate_); }
+
+    bool more(Context& x) {
+        for (Dword lost = 0; end_ + 4 <= in_.size() && lost < slack_; ++end_, ++lost) {
+            const auto f = parse_(x, in_, end_);
+            if (!f) {
+                if (in_.bytes(x, end_, 1).empty()) return false;
+                continue;
+            }
+            if (end_ + f->size > in_.size()) return false;
+            frames_.push_back(*f);
+            bytes_ += f->size - f->skip;
+            end_ += f->size;
+            return true;
+        }
+        return false;
+    }
+    // Goes to a frame that may be far from those that are known.
+    void go(Context& x, Va frame) {
+        next_ = frame;
+        if (frame >= first_ && frame <= first_ + frames_.size()) return;
+        if (!in_.distant()) {
+            next_ = std::min<Va>(frame, frames_.size());
+            return;
+        }
+        if (total_ && in_.size() != StreamReader::unknown_size) {
+            frames_.clear();
+            first_ = next_ = std::min(frame, total_);
+            end_ = start_ + Va(static_cast<unsigned __int128>(in_.size() - start_) * first_ / total_);
+            // Bytes that look like a frame are one only if another follows.
+            for (Dword n = 0; n < 0x10000; ++n, ++end_) {
+                const auto f = parse_(x, in_, end_);
+                if (f && (end_ + f->size + 4 > in_.size() || parse_(x, in_, end_ + f->size))) return;
+            }
+            return;
+        }
+        while (first_ + frames_.size() < frame && more(x)) {}
+        next_ = std::min<Va>(frame, first_ + frames_.size());
+    }
+public:
+    FrameFile(StreamReader in, Items type, Va samples, Dword rate, Va start, Dword slack, Parse parse)
+        : in_(std::move(in)), parse_(std::move(parse)), start_(start), end_(start), samples_(samples), rate_(rate), slack_(slack) {
         tracks.push_back({0, std::move(type), {}, 0});
     }
-    StreamReader& in() { return in_; }
-    void add(Va at, Dword size) { frames_.push_back({at, size}); }
-    void done() { duration = tracks[0].duration = time_of(frames_.size()); }
-    std::size_t count() const { return frames_.size(); }
+    // Finds the frames, or the first one of a distant file, whose header may say how many there are.
+    bool search(Context& x, Va told) {
+        if (!in_.distant()) {
+            while (more(x)) {}
+            total_ = frames_.size();
+        } else if (more(x)) {
+            const auto& f = frames_[0];
+            total_ = told ? told : in_.size() == StreamReader::unknown_size ? 0 : std::max<Va>(1, (in_.size() - start_) / f.size);
+            bytes_ = (f.size - f.skip) * std::max<Va>(1, total_);
+        }
+        duration = tracks[0].duration = time_of(total_);
+        return !frames_.empty();
+    }
+    // Bytes in a second, times a factor.
+    Dword average(unsigned factor = 1) const { return duration ? Dword(scaled(factor * bytes_, second, Va(duration))) : 0; }
     bool read(Context& x, std::size_t, Packet& out) override {
-        if (next_ >= frames_.size()) return false;
-        const auto& f = frames_[next_];
-        out.data = in_.bytes(x, f.at, f.size);
+        if (const auto frame = std::exchange(wanted_, {})) go(x, *frame);
+        if (next_ >= first_ + frames_.size() && !(in_.distant() && more(x))) return false;
+        const auto f = frames_[next_ - first_];
+        out.data = in_.bytes(x, f.at + f.skip, f.size - f.skip);
+        if (out.data.size() < f.size - f.skip) return false;
         out.time = time_of(next_);
         out.duration = time_of(++next_) - out.time;
         out.key = true;
         return true;
     }
-    void seek(Context&, Time time) override {
-        next_ = std::min<std::size_t>(frames_.size(), std::size_t(scaled(Va(std::max<Time>(0, time)), rate_, Va(second) * samples_)));
-    }
+    // Reads nothing itself: another thread may be reading.
+    void seek(Context&, Time time) override { wanted_ = Va(scaled(Va(std::max<Time>(0, time)), rate_, Va(second) * samples_)); }
 };
 
 Va skip_tags(Context& x, StreamReader& in) {
@@ -182,27 +245,27 @@ std::unique_ptr<Container> open_mpeg_audio(Context& x, StreamReader& in) {
         w.align = Word(h->size);
         type = audio_type(w.bytes());
     }
-    // A first frame that only describes the others.
+    // A first frame that only describes the others, with their number.
+    Va told{};
     if (h->layer == 3) {
         const auto frame = in.bytes(x, at, h->size);
         const auto side = 4 + (h->version == 1 ? h->channels == 1 ? 17 : 32 : h->channels == 1 ? 9 : 17);
-        if (frame.size() > std::size_t(side) + 4 && (!std::memcmp(&frame[side], "Xing", 4) || !std::memcmp(&frame[side], "Info", 4))) at += h->size;
-        else if (frame.size() > 40 && !std::memcmp(&frame[36], "VBRI", 4)) at += h->size;
+        if (frame.size() > std::size_t(side) + 12 && (!std::memcmp(&frame[side], "Xing", 4) || !std::memcmp(&frame[side], "Info", 4))) {
+            if (frame[side + 7] & 1) told = be32(&frame[side + 8]);
+            at += h->size;
+        } else if (frame.size() > 54 && !std::memcmp(&frame[36], "VBRI", 4)) {
+            told = be32(&frame[50]);
+            at += h->size;
+        }
     }
-    auto file = std::make_unique<FrameFile>(std::move(in), std::move(type), h->samples, h->rate);
-    Va bytes{};
-    for (unsigned lost = 0; at + 4 <= file->in().size() && lost < 0x10000;) {
-        const auto f = MpegAudioHeader::parse(file->in().bytes(x, at, 4));
-        if (!f || f->rate != h->rate || f->layer != h->layer) { ++at; ++lost; continue; }
-        if (at + f->size > file->in().size()) break;
-        file->add(at, f->size);
-        bytes += f->size;
-        at += f->size;
-        lost = 0;
-    }
-    if (!file->count()) return {};
-    file->done();
-    if (file->duration) file->tracks[0].type.set(mt_average_bytes, Dword(scaled(bytes, second, Va(file->duration))));
+    auto file = std::make_unique<FrameFile>(std::move(in), std::move(type), h->samples, h->rate, at, 0x10000,
+        [rate = h->rate, layer = h->layer](Context& x, StreamReader& in, Va at) -> std::optional<FrameFile::Frame> {
+            const auto f = MpegAudioHeader::parse(in.bytes(x, at, 4));
+            if (!f || f->rate != rate || f->layer != layer) return {};
+            return FrameFile::Frame{at, f->size, 0};
+        });
+    if (!file->search(x, told)) return {};
+    if (file->duration) file->tracks[0].type.set(mt_average_bytes, file->average());
     file->mime = u"audio/mpeg";
     return file;
 }
@@ -210,28 +273,26 @@ std::unique_ptr<Container> open_mpeg_audio(Context& x, StreamReader& in) {
 std::unique_ptr<Container> open_adts(Context& x, StreamReader& in) {
     auto at = skip_tags(x, in);
     struct Head { Dword size{}, skip{}, rate_index{}, channels{}, object{}; };
-    const auto header = [&](StreamReader& from, Va where) -> std::optional<Head> {
+    const auto header = [](Context& x, StreamReader& from, Va where) -> std::optional<Head> {
         const auto b = from.bytes(x, where, 7);
         if (b.size() < 7 || b[0] != 0xff || (b[1] & 0xf6) != 0xf0) return {};
         Head h{Dword(b[3] & 3) << 11 | Dword(b[4]) << 3 | Dword(b[5] >> 5), b[1] & 1 ? 7u : 9u, Dword(b[2] >> 2 & 15), Dword(b[2] & 1) << 2 | Dword(b[3] >> 6), Dword(b[2] >> 6) + 1};
         if (h.size <= h.skip || h.rate_index > 12) return {};
         return h;
     };
-    const auto first = header(in, at);
-    if (!first || (at + first->size < in.size() && !header(in, at + first->size))) return {};
+    const auto first = header(x, in, at);
+    if (!first || (at + first->size < in.size() && !header(x, in, at + first->size))) return {};
     const std::array<Byte, 2> config{Byte(first->object << 3 | first->rate_index >> 1), Byte(first->rate_index << 7 | first->channels << 3)};
     const auto parsed = AacConfig::parse(config);
     if (!parsed) return {};
-    auto file = std::make_unique<FrameFile>(std::move(in), Items{}, 1024, parsed->rate);
-    Va bytes{};
-    while (const auto h = header(file->in(), at)) {
-        if (at + h->size > file->in().size()) break;
-        file->add(at + h->skip, h->size - h->skip);
-        bytes += h->size - h->skip;
-        at += h->size;
-    }
-    file->done();
-    file->tracks[0].type = aac_type(config, *parsed, file->duration ? Dword(scaled(8 * bytes, second, Va(file->duration))) : 0);
+    auto file = std::make_unique<FrameFile>(std::move(in), Items{}, 1024, parsed->rate, at, 1,
+        [header](Context& x, StreamReader& in, Va at) -> std::optional<FrameFile::Frame> {
+            const auto h = header(x, in, at);
+            if (!h) return {};
+            return FrameFile::Frame{at, h->size, h->skip};
+        });
+    (void)file->search(x, 0);
+    file->tracks[0].type = aac_type(config, *parsed, file->average(8));
     file->mime = u"audio/aac";
     return file;
 }

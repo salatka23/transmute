@@ -42,6 +42,11 @@ topology and the media session, and through the MFPlay player with a window,
 a pause and a seek. Every picture must reach the program's callback and every
 frame of the sound the output, unchanged.
 
+`web.py` is a web server on the loopback interface for `web.c`, which reads
+files as byte streams, plays a film, a song from its middle and a song
+without a length, and closes a stream while the server says nothing. The
+server sends parts of files or not, breaks connections and moves files.
+
 `directshow.py` runs `directshow.c`, which plays the same film through a
 DirectShow filter graph in the renderer's own window, from the middle after
 a still picture, through a sample grabber, and into a new AVI file with the

@@ -1645,6 +1645,7 @@ All are in `tests/win64/multimedia` and run under both engines. Each script make
 | `win64_m6_media_input` | DirectInput from the event script |
 | `win64_m6_media_foundation`, `codecs`, `record`, `play` | source resolver, transforms, reader and writer, session and MFPlay |
 | `win64_m6_media_directshow` | playback, still picture, sample grabber, AVI capture |
+| `win64_m6_media_web` | byte streams, films, songs and transmissions from a web server that the test starts on the loopback interface |
 | `win64_m6_media_evr` | a presenter and a mixer of the program in the EVR, as a filter and as a media sink: every picture with its time |
 | `win64_m6_media_dsound`, `xaudio2`, `wasapi` | the checksum of every frame that reaches the output |
 
@@ -1699,7 +1700,8 @@ A film in WMV 9 nearly always has WMA sound, so a VC-1 decoder alone gives pictu
 ### Left to do
 
 - **DirectShow:** amstream, `IAMTimeline`, the ASF reader and writer, more than one stream in the VMR and the EVR, overlays, MPEG-2 files, script interfaces (`IMediaControl::AddSourceFilter`, `get_FilterCollection`). `RenderFile` connects a null renderer that is already in the graph to the undecoded stream.
-- **Media Foundation:** WMV and WMA, HTTP, third-party byte stream handlers, HEVC in the MP4 writer. The sink writer never slows down its caller. The test programs mf and mfsrcsnk have races of their own, which show under load: mf.c:7633 closes a session and shuts its source down without waiting, and the timed-out wait in mfsrcsnk.c leaves a `BeginGetEvent` behind that can take the first event of the second start (lines 579 to 594). Delays of 30 to 50 ms in the test's favour or against it turn both on and off.
+- **Media Foundation over HTTP:** `mf_http.cpp` makes requests through WinINet for http, https, httpd, httpsd and mms, keeps what has come in a temporary file without a name, and asks a server that can send parts for the part it needs. It loads nothing ahead of what is read, so `IMFByteStreamBuffering` is not offered. MPEG audio and AAC from a network are indexed as they play: their length comes from the Xing or VBRI header or from the size of the first frame. An ASF file is still read to its end when it is opened, and so is an MP4 file whose `moov` box comes last on a server without ranges. Shoutcast metadata and playlists (HLS, ASX) are not understood.
+- **Media Foundation:** WMV and WMA, third-party byte stream handlers, HEVC in the MP4 writer. The sink writer never slows down its caller. The test programs mf and mfsrcsnk have races of their own, which show under load: mf.c:7633 closes a session and shuts its source down without waiting, and the timed-out wait in mfsrcsnk.c leaves a `BeginGetEvent` behind that can take the first event of the second start (lines 579 to 594). Delays of 30 to 50 ms in the test's favour or against it turn both on and off.
 - **Sound:** exclusive mode and capture in WASAPI, `ISpatialAudioClient`, `IDeviceTopology`; WMA and XMA in XAudio2, its versions before 2.7 and XACT; reverb presets in DirectSound.
 - **Input:** an exclusive keyboard still sends key messages, and an exclusive mouse does not hide the pointer. There is no joystick and no force feedback.
 - **MCI:** no CD, MIDI or recording device.

@@ -229,6 +229,7 @@ target_sources(win64_runtime PRIVATE
     src/win64/media/mf_copier.cpp
     src/win64/media/mf_picture.cpp
     src/win64/media/mf_presentation.cpp
+    src/win64/media/mf_http.cpp
     src/win64/media/mf_source.cpp
     src/win64/media/mf_stream.cpp
     src/win64/media/mf_transform.cpp

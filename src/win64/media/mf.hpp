@@ -318,13 +318,18 @@ extern const Interface byte_stream_type;
 class StreamReader {
     Ptr stream_;
     Va size_{};
+    bool distant_{};
     Va start_{}; // of the bytes kept from the last read
     std::vector<Byte> kept_;
     std::size_t fetch(Context& x, Va at, std::span<Byte> out);
 public:
     StreamReader(Context& x, Va stream);
     Va stream() const { return stream_.get(); }
+    // More than any file has when nobody knows the size, as in a transmission.
     Va size() const { return size_; }
+    static constexpr Va unknown_size = Va{1} << 62;
+    // Whether what lies ahead still has to come from a network.
+    bool distant() const { return distant_; }
     // Less than asked for at the end.
     std::vector<Byte> bytes(Context& x, Va at, std::size_t count);
 };

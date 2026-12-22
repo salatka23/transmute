@@ -1,4 +1,4 @@
-#include "win64/media/mf.hpp"
+#include "win64/media/mf_stream.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -6,92 +6,6 @@
 // Byte streams on files and on IStream, and IStream on byte streams.
 namespace transmute::win64::media::mf {
 namespace {
-
-enum : Dword { can_read = 1, can_write = 2, can_seek = 4, no_network = 0x800 };
-constexpr Dword io_queue = multithreaded_queue; // reads may wait for long
-
-struct Transfer { Dword done{}; bool write{}; };
-
-struct ByteStream : Object, Attributes {
-    Va position{};
-    bool closed{};
-
-    // Moves bytes between a place of the stream and guest memory.
-    virtual Dword move(Context& x, bool write, Va at, Va data, Dword size, Dword& done) = 0;
-    virtual Dword capabilities() const = 0;
-    virtual Dword length(Context& x, Va& size) = 0;
-    virtual Dword resize(Context& x, Va size) = 0;
-    virtual void flush(Context&) {}
-    virtual void close(Context&) {}
-    void closing(Context& x) override { close(x); }
-    std::vector<const Interface*> interfaces() const override { return {&byte_stream_type, &attributes_type}; }
-
-    Va GetCapabilities(Context& x) { return x.put(1, capabilities()) ? s_ok : e_invalid_arg; }
-    Va GetLength(Context& x) {
-        if (!x.arg(1)) return e_invalid_arg;
-        Va size{};
-        const auto hr = length(x, size);
-        if (!failed(hr)) x.put(1, size);
-        return hr;
-    }
-    Va SetLength(Context& x) { return resize(x, x.arg(1)); }
-    Va GetCurrentPosition(Context& x) { return x.put(1, position) ? s_ok : e_invalid_arg; }
-    Va SetCurrentPosition(Context& x) { return position = x.arg(1), s_ok; }
-    Va IsEndOfStream(Context& x) {
-        if (!x.arg(1)) return e_invalid_arg;
-        Va size{};
-        const auto hr = length(x, size);
-        if (!failed(hr)) x.put(1, Dword(position >= size));
-        return hr;
-    }
-    Dword transfer(Context& x, bool write, Va data, Dword size, Dword& done) {
-        // Others may move the position while this waits.
-        const auto at = position;
-        const auto hr = move(x, write, at, data, size, done);
-        position = at + done;
-        return hr;
-    }
-    Va run(Context& x, bool write) {
-        if (!x.arg(1) || !x.arg(3)) return e_invalid_arg;
-        Dword done{};
-        const auto hr = transfer(x, write, x.arg(1), x.u32(2), done);
-        x.put(3, done);
-        return hr;
-    }
-    Va begin(Context& x, bool write) {
-        if (!x.arg(1) || !x.arg(3)) return e_invalid_arg;
-        const auto result = make_result(x, pointer(byte_stream_type), x.arg(3), x.arg(4));
-        auto done = std::make_shared<Transfer>(Transfer{0, write});
-        result->payload = done;
-        run_later(x, io_queue, [self = std::static_pointer_cast<ByteStream>(shared_from_this()), result, done, write, data = x.arg(1), size = x.u32(2)](Context& x) {
-            const auto hr = self->transfer(x, write, data, size, done->done);
-            complete(x, result, hr);
-            x.core.release(x, *result);
-        });
-        return s_ok;
-    }
-    Va end(Context& x, bool write) {
-        const auto result = x.core.as<AsyncResult>(x.arg(1));
-        if (!result || !x.arg(2)) return e_invalid_arg;
-        const auto done = std::static_pointer_cast<Transfer>(result->payload);
-        if (!done || done->write != write) return e_invalid_arg;
-        x.put(2, done->done);
-        return result->status(x);
-    }
-    Va Read(Context& x) { return run(x, false); }
-    Va BeginRead(Context& x) { return begin(x, false); }
-    Va EndRead(Context& x) { return end(x, false); }
-    Va Write(Context& x) { return run(x, true); }
-    Va BeginWrite(Context& x) { return begin(x, true); }
-    Va EndWrite(Context& x) { return end(x, true); }
-    Va Seek(Context& x) {
-        position = (x.u32(1) == 1 ? position : 0) + x.arg(2); // msoCurrent, msoBegin
-        x.put(4, position);
-        return s_ok;
-    }
-    Va Flush(Context& x) { return flush(x), s_ok; }
-    Va Close(Context& x) { return close(x), s_ok; }
-};
 
 constexpr Method byte_stream_methods[] = {
     MEDIA_METHOD(ByteStream, GetCapabilities), MEDIA_METHOD(ByteStream, GetLength), MEDIA_METHOD(ByteStream, SetLength),
@@ -274,7 +188,7 @@ Va begin_create_file(Context& x) {
         result->add_ref();
         x.put(6, pointer(*result));
     }
-    run_later(x, io_queue, [result, opened, access = x.u32(0), mode = x.u32(1), flags = x.u32(2), path = x.text(x.arg(3), true)](Context& x) {
+    run_later(x, stream_queue, [result, opened, access = x.u32(0), mode = x.u32(1), flags = x.u32(2), path = x.text(x.arg(3), true)](Context& x) {
         Dword hr = e_abort;
         if (!opened->canceled) hr = open_file_stream(x, access, mode, flags, path, opened->stream);
         complete(x, result, hr);
@@ -375,7 +289,9 @@ std::optional<std::u16string> url_path(Context& x, const std::u16string& url) {
 
 StreamReader::StreamReader(Context& x, Va stream) : stream_(Ptr::add(x, stream)) {
     const Scratch s(x, 8);
-    if (!failed(Dword(x.invoke(stream, 4, s)))) size_ = x.memory.read<Va>(s);
+    const auto hr = Dword(x.invoke(stream, 4, s));
+    size_ = hr == e_unknown_length ? unknown_size : failed(hr) ? 0 : x.memory.read<Va>(s);
+    if (!failed(Dword(x.invoke(stream, 3, s)))) distant_ = x.memory.read<Dword>(s) & partly_here;
 }
 std::size_t StreamReader::fetch(Context& x, Va at, std::span<Byte> out) {
     if (at >= size_) return 0;
@@ -395,7 +311,8 @@ std::size_t StreamReader::fetch(Context& x, Va at, std::span<Byte> out) {
 std::vector<Byte> StreamReader::bytes(Context& x, Va at, std::size_t count) {
     count = at < size_ ? std::min<Va>(count, size_ - at) : 0;
     std::vector<Byte> out(count);
-    constexpr std::size_t window = 0x10000;
+    // A transmission may take seconds for what a file gives at once.
+    const std::size_t window = size_ == unknown_size ? 0x1000 : 0x10000;
     if (count >= window) {
         out.resize(fetch(x, at, out));
         return out;
