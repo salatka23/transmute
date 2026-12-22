@@ -1,4 +1,4 @@
-# Sound and video files
+# Sound, video and input
 
 Run `python3 -B tests/win64/multimedia/verify.py --reference-only` for the
 independent sample vectors and checksums. The full verifier accepts the
@@ -10,6 +10,11 @@ fresh prefix. The PE requires a private entry argument.
 sound with the ACM and pictures with Video for Windows, plays the results
 through MCI and PlaySound, and reads them back. The script then parses and
 decodes the files with readers written for it alone.
+
+`input.py` runs `input.c` with an event script. The guest reads the
+scripted keys and its own `mouse_event` calls through DirectInput 8:
+immediate and buffered data, notification, exclusive access and device
+enumeration. No host input is read or sent.
 
 ## Device contract
 

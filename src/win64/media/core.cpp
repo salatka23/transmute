@@ -17,7 +17,7 @@ thread_local std::vector<Va> dropped; // references to release before the servic
 Va query_interface(Object& self, Context& x) {
     const auto id = x.arg(1), out = x.arg(2);
     if (!out) return e_pointer;
-    if (!id) return e_invalid_arg;
+    if (!id) return e_pointer;
     if (self.outer) return x.invoke(self.outer, 0, id, out);
     return self.query(x, x.memory.read<Guid>(id), out);
 }
@@ -72,6 +72,26 @@ Ptr Ptr::add(Context& x, Va borrowed) {
 
 void Ptr::reset() noexcept {
     if (const auto p = std::exchange(p_, 0); p && active) dropped.push_back(p);
+}
+
+// ---- Input -------------------------------------------------------------
+
+void InputFeed::publish(const InputEvent& event) {
+    std::vector<Va> events;
+    {
+        std::lock_guard lock(mutex);
+        for (const auto& l : listeners_)
+            if (const auto e = l->receive(event)) events.push_back(e);
+    }
+    for (const auto e : events) signal(e);
+}
+void InputFeed::add(std::shared_ptr<Listener> listener) {
+    std::lock_guard lock(mutex);
+    listeners_.push_back(std::move(listener));
+}
+void InputFeed::remove(const Listener& listener) {
+    std::lock_guard lock(mutex);
+    std::erase_if(listeners_, [&](const auto& l) { return l.get() == &listener; });
 }
 
 // ---- Objects -----------------------------------------------------------
@@ -259,11 +279,11 @@ namespace {
 
 std::span<const std::span<const Export>> export_tables() {
     static const std::array tables{vfw_exports(), drawdib_exports(), acm_exports(), avifile_exports(), wave_exports(), winmm_exports(),
-                                   mmio_exports(), mci_exports(), mciwnd_exports()};
+                                   mmio_exports(), mci_exports(), mciwnd_exports(), dinput_exports(), xinput_exports()};
     return tables;
 }
 std::span<const std::span<const Class>> class_tables() {
-    static const std::array tables{avifile_classes()};
+    static const std::array tables{avifile_classes(), dinput_classes()};
     return tables;
 }
 
@@ -314,6 +334,9 @@ Media::~Media() = default;
 
 void Media::bind(std::function<Va(Name, Name)> register_service) { impl_->register_service = std::move(register_service); }
 
+void Media::bind_input_signal(std::function<void(Va)> set_event) { impl_->input.signal = std::move(set_event); }
+void Media::input(const InputEvent& event) { impl_->input.publish(event); }
+
 AudioStats Media::audio_statistics() const {
     std::lock_guard lock(impl_->mutex);
     const auto& output = impl_->state<AudioOutput>();
@@ -321,7 +344,8 @@ AudioStats Media::audio_statistics() const {
 }
 
 bool Media::system_library(Name library) {
-    constexpr Name names[] = {"msvfw32.dll", "msacm32.dll", "avifil32.dll"};
+    constexpr Name names[] = {"msvfw32.dll", "msacm32.dll", "avifil32.dll", "dinput.dll", "dinput8.dll",
+                              "xinput1_1.dll", "xinput1_2.dll", "xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll"};
     return std::ranges::find(names, library) != std::end(names);
 }
 

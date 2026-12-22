@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/abi/call.hpp"
+#include "win64/gui/input_event.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/vm.hpp"
 
@@ -164,6 +165,26 @@ public:
 // Module state that outlives a call. Each part keeps its own, found by type.
 struct State { virtual ~State() = default; };
 
+// Hands keys and mouse actions to whoever reads devices. USER calls it with
+// its own lock held, so listeners have a lock of their own and never take
+// the one of Core.
+class InputFeed {
+public:
+    struct Listener {
+        virtual ~Listener() = default;
+        // Returns an event to set, or zero.
+        virtual Va receive(const InputEvent& event) = 0;
+    };
+    std::mutex mutex; // guards the listeners too
+    std::function<void(Va event)> signal;
+
+    void publish(const InputEvent& event);
+    void add(std::shared_ptr<Listener> listener);
+    void remove(const Listener& listener);
+private:
+    std::vector<std::shared_ptr<Listener>> listeners_;
+};
+
 class Core {
 public:
     Core(Memory& m, VirtualMemory& v) : memory(m), vm(v) {}
@@ -173,6 +194,7 @@ public:
     std::mutex mutex;
     std::function<Va(Name, Name)> register_service;
     bool instant_audio{}; // buffers are done as soon as they are written
+    InputFeed input;
 
     Va service(Name library, Name name);
     Va vtable(const Interface& type);
@@ -297,6 +319,9 @@ std::span<const Export> winmm_exports();
 std::span<const Export> mmio_exports();
 std::span<const Export> mci_exports();
 std::span<const Export> mciwnd_exports();
+std::span<const Export> dinput_exports();
+std::span<const Export> xinput_exports();
 std::span<const Class> avifile_classes();
+std::span<const Class> dinput_classes();
 
 } // namespace transmute::win64::media

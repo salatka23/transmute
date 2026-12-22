@@ -3748,9 +3748,23 @@ struct Gui::Impl {
         }
     }
 
+    std::function<void(const InputEvent&)> observe_input;
+    void observed(InputEvent event) {
+        if (!observe_input) return;
+        event.foreground = active_window;
+        observe_input(event);
+    }
+    void observed_key(Word vk, bool up) {
+        const auto scan = events::Keyboard::map(vk, 4);
+        observed({.kind = InputEvent::Kind::Key, .key = vk, .scan = scan & 255, .extended = scan > 255, .up = up});
+    }
+
     // SendInput, keybd_event and mouse_event inject into the GUI queue.
     void inject_key(Word vk, Word scan, Word flags) {
         last_input = now_ms();
+        if (!(flags & 4))
+            observed({.kind = InputEvent::Kind::Key, .key = flags & 8 ? events::Keyboard::map(scan, 1) : vk & 255,
+                      .scan = scan & 255, .extended = bool(flags & 1), .up = bool(flags & 2)});
         auto win = window(focus);
         if (!win || win->destroying) win = window(active_window);
         if (!win || win->destroying) return;
@@ -3773,6 +3787,7 @@ struct Gui::Impl {
 
     void inject_mouse(int dx, int dy, Word data, Word flags) {
         last_input = now_ms();
+        const auto before = pointer;
         if (flags & 1) { // MOUSEEVENTF_MOVE
             Point target{pointer.x + dx, pointer.y + dy};
             if (flags & 0x8000) { // MOUSEEVENTF_ABSOLUTE: 0..65535 over the primary screen
@@ -3781,7 +3796,14 @@ struct Gui::Impl {
                           int(std::int64_t(dy) * (screen.bottom - screen.top) / 65536) + screen.top};
             }
             move_pointer(target);
-        }
+            if (flags & 0x8000) { dx = pointer.x - before.x; dy = pointer.y - before.y; }
+        } else dx = dy = 0;
+        const auto mask = [&](Word left) { // from the flag for the left button
+            return Word(bool(flags & left)) | Word(bool(flags & left << 2)) << 1 | Word(bool(flags & left << 4)) << 2 |
+                   (flags & left << 6 ? (data & 3) << 3 : 0);
+        };
+        observed({.kind = InputEvent::Kind::Mouse, .dx = dx, .dy = dy, .wheel = flags & 0x800 ? int(data) : 0,
+                  .pressed = mask(2), .released = mask(4)});
         auto win = window(capture ? capture : hit_test(pointer.x, pointer.y));
         if (!win || win->destroying) return;
         const Word modifiers = (keyboard.keys[0x10] & 128 ? 4u : 0u) | (keyboard.keys[0x11] & 128 ? 8u : 0u);
@@ -3911,6 +3933,7 @@ struct Gui::Impl {
                 script_gate_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
             }
             keyboard.consume(staged->id, staged->w);
+            if (staged->id == 0x100 || staged->id == 0x101) observed_key(Word(staged->w), staged->id == 0x101);
             staged.reset();
             commands.pop_front();
             if (pair) commands.pop_front();
@@ -4077,9 +4100,15 @@ struct Gui::Impl {
             if (system) bits |= 1u << 29;
             if (up || input.repeat) bits |= 1u << 30;
             if (up) bits |= 1u << 31;
+            observed_key(input.code, up);
             return enqueue(win->hwnd, (system ? 0x104 : 0x100) + unsigned(up), input.code, bits);
         }
+        const auto before = pointer;
         update_pointer({int(Word(top->screen.left)+Word(input.x)), int(Word(top->screen.top)+Word(input.y))});
+        const Word button = input.code < 3 ? 1u << input.code : 0;
+        observed({.kind = InputEvent::Kind::Mouse, .dx = pointer.x - before.x, .dy = pointer.y - before.y,
+                  .wheel = input.kind == Kind::Wheel ? int(input.delta) : 0, .pressed = input.kind == Kind::Down ? button : 0,
+                  .released = input.kind == Kind::Up ? button : 0});
         auto win = window(capture);
         if (!win || root(win) != top->hwnd) {
             win.reset();
@@ -8619,6 +8648,8 @@ void Gui::library_loaded(std::string_view library) {
     Impl::Guard guard(impl_->user);
     impl_->common_controls |= richedit::library_classes(library);
 }
+
+void Gui::observe_input(std::function<void(const InputEvent&)> observe) { impl_->observe_input = std::move(observe); }
 
 void Gui::script(std::vector<GuiCommand> commands) {
     Impl::Guard guard(impl_->user);

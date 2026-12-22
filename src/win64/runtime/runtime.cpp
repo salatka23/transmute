@@ -110,12 +110,17 @@ Runtime::Runtime(Launch options)
         return gui_.present_window(window,width,height,bgra,data);
     });
     gl_.bind([this](std::string_view name) { return register_service("opengl32.dll",name); });
-    devices_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
     graphics_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
     for (const auto& id : Graphics::classes())
         com_.add_class(id,[this,id](Call&, const Graphics::ClassId& iid, Va out) { return graphics_.create(id,iid,out); });
     media_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
     media_.add_classes(com_);
+    media_.bind_input_signal([this](Va event) {
+        const std::array<Va,1> args{event};
+        Call proxy(memory_,args);
+        threads_.dispatch("SetEvent",proxy);
+    });
+    gui_.observe_input([this](const InputEvent& event) { media_.input(event); });
     vulkan_.bind([this](std::string_view name) { return register_service("vulkan-1.dll",name); });
     vulkan_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
                                 std::span<const std::byte> data) {

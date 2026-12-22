@@ -64,13 +64,14 @@ void entry(void) {
     xinput_state get_state = (xinput_state)GetProcAddress(xinput, "XInputGetState");
     CHECK(get_state && get_state(0, state) == 1167 && get_state(3, state) == 1167 && get_state(4, state) == 160);
 
-    // DirectInput 8 enumerates no devices and creates none.
+    // DirectInput 8 offers the keyboard and the mouse, and no controller.
+    // multimedia/input.c reads them.
     {
         static const guid iid_w = {0xbf798031, 0x483a, 0x4da2, {0xaa, 0x99, 0x5d, 0x64, 0xed, 0x36, 0x97, 0x00}};
         static const guid keyboard = {0x6f1d2b61, 0xd5a0, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0, 0}};
         dinput_create create = (dinput_create)GetProcAddress(dinput, "DirectInput8Create");
         void** object = 0;
-        CHECK(create && create(GetModuleHandleW(0), 0x0700, &iid_w, (void**)&object, 0) == 0x8007047e && !object);
+        CHECK(create && create(GetModuleHandleW(0), 0x0700, &iid_w, (void**)&object, 0) == 0x80070481 && !object);
         CHECK(create(GetModuleHandleW(0), 0x0800, &iid_w, (void**)&object, 0) == 0 && object);
         void** vtbl = *(void***)object;
         u32 (*add_ref)(void*) = (u32 (*)(void*))vtbl[1];
@@ -78,8 +79,11 @@ void entry(void) {
         u32 (*create_device)(void*, const guid*, void**, void*) = (u32 (*)(void*, const guid*, void**, void*))vtbl[3];
         u32 (*enum_devices)(void*, u32, void*, void*, u32) = (u32 (*)(void*, u32, void*, void*, u32))vtbl[4];
         void* device = (void*)1;
-        CHECK(enum_devices(object, 0, (void*)count_device, 0, 0) == 0 && enum_calls == 0);
-        CHECK(create_device(object, &keyboard, &device, 0) == 0x80040154 && !device);
+        CHECK(enum_devices(object, 4, (void*)count_device, 0, 0) == 0 && enum_calls == 0);
+        CHECK(enum_devices(object, 0, (void*)count_device, 0, 0) == 0 && enum_calls == 2);
+        CHECK(create_device(object, &iid_w, &device, 0) == 0x80040154 && !device);
+        CHECK(create_device(object, &keyboard, &device, 0) == 0 && device);
+        CHECK(((u32 (*)(void*))(*(void***)device)[2])(device) == 0);
         CHECK(add_ref(object) == 2 && release(object) == 1 && release(object) == 0);
     }
 

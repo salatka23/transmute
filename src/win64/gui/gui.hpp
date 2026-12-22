@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/abi/call.hpp"
+#include "win64/gui/input_event.hpp"
 #include "win64/gui/shell_images.hpp"
 
 #include <cstddef>
@@ -104,6 +105,10 @@ public:
     // A system DLL that registers window classes (riched20, msftedit,
     // riched32) was loaded.
     void library_loaded(std::string_view library);
+
+    // DirectInput reads devices, not messages. `observe` runs inside USER
+    // and must not call back into it.
+    void observe_input(std::function<void(const InputEvent&)> observe);
 
     void script(std::vector<GuiCommand> commands);
     std::size_t pending_script() const;

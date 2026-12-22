@@ -162,7 +162,7 @@ private:
     std::optional<Va> toolhelp_api(std::string_view name, Call& call);
     Gui gui_{&resources_};
     Gl gl_{gui_,vm_};
-    Devices devices_{vm_};
+    Devices devices_;
     DirectWrite dwrite_{memory_,vm_};
     Direct2D d2d_{memory_,vm_,gui_,dwrite_};
     GdiPlus gdiplus_{memory_,vm_,gui_,files_};

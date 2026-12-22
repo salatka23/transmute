@@ -12,6 +12,7 @@ namespace transmute::win64 {
 class Call;
 class Com;
 class VirtualMemory;
+struct InputEvent;
 
 struct AudioStats {
     Va frames{};   // completed stereo frames across all streams
@@ -19,8 +20,8 @@ struct AudioStats {
 };
 
 // The built-in multimedia DLLs: Video for Windows (msvfw32, avifil32), the
-// Audio Compression Manager (msacm32), winmm, DirectInput, DirectSound, Media Foundation and DirectShow. All of
-// it runs offscreen and offline: no host audio, camera or input device is
+// Audio Compression Manager (msacm32), winmm, DirectInput and XInput. All of it runs
+// offscreen and offline: no host audio, camera or input device is
 // ever opened. See media/core.hpp for the object model the parts share.
 class Media {
 public:
@@ -37,6 +38,10 @@ public:
     static std::string_view ordinal(std::string_view library, unsigned number);
 
     void bind(std::function<Va(std::string_view, std::string_view)> register_service);
+    // Keys and mouse actions for DirectInput, and how to set the event of a
+    // program that waits for them.
+    void bind_input_signal(std::function<void(Va)> set_event);
+    void input(const InputEvent& event);
     // Offers the COM classes to CoCreateInstance.
     void add_classes(Com& com);
     // Exports by name, and COM methods as "MEDIA:<interface>.<method>".
