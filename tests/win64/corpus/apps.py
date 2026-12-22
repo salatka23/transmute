@@ -119,16 +119,16 @@ INPUTS = {
     "cmake-e": {"Temp/in.md": MARKDOWN},
     "dot": {"Temp/g.dot": "digraph G { a -> b; b -> c; a -> c; }\n"},
     "ahk": {"Temp/hello.ahk": 'FileAppend "AutoHotkey " A_AhkVersion " says " (6*7) "`n", "*"\nExitApp 7\n'},
-    # Portable KeePassXC keeps settings beside the executable. Reset them so
-    # every run starts at the first-run "check for updates?" question.
-    "keepassxc": {"Apps/census_keepassxc_KeePassXC-2.7.9-Win64/config/keepassxc.ini": "[General]\nConfigVersion=2\n"},
+    # Portable KeePassXC keeps settings beside the executable. The first-run
+    # "check for updates?" question opens on a timer, before or after the
+    # scripted close of the main window, so mark it as answered.
+    "keepassxc": {"Apps/census_keepassxc_KeePassXC-2.7.9-Win64/config/keepassxc.ini":
+                  "[General]\nConfigVersion=2\nUpdateCheckMessageShown=true\n"},
 }
 
 # Scripted input per GUI case; each line is consumed in order (see
 # --events). The default closes the main window.
 EVENTS = {
-    # First-run question box (owned, modal), then the main window.
-    "keepassxc": "main close\nmain close\n",
     # Qt shows the warnings logged during startup in a box after the main
     # window appears. Transmute still triggers two (IDWriteFactory::
     # GetGdiInterop and the NetworkListManager class are missing); when
