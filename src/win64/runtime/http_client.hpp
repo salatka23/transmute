@@ -1,8 +1,10 @@
 #pragma once
 
 #include "win64/memory.hpp"
+#include "win64/runtime/loopback_group.hpp"
 #include "win64/runtime/network.hpp"
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -15,9 +17,10 @@ class Call;
 
 // WinINet and WinHTTP sessions. Host mode speaks HTTP/1.1 over
 // Darwin sockets and HTTPS through Network.framework with the macOS trust
-// store. Private mode has no route off the guest: requests fail with
+// store. Private mode has no route off the guest: only a server inside it can
+// be reached, over plain HTTP. Other requests fail with
 // ERROR_INTERNET_NAME_NOT_RESOLVED, or ERROR_INTERNET_CANNOT_CONNECT for
-// loopback and numeric hosts. Every call here runs to its end: http_apps.cpp
+// numeric hosts. Every call here runs to its end: http_apps.cpp
 // gives the calls of asynchronous sessions a thread, and passes the notices
 // that requests collect on to the program's status callback.
 class HttpSessions {
@@ -26,6 +29,9 @@ public:
     ~HttpSessions();
     HttpSessions(const HttpSessions&) = delete;
     HttpSessions& operator=(const HttpSessions&) = delete;
+
+    // How private mode connects to a port of the guest's own network.
+    void bind_loopback(std::function<HostFd(std::uint16_t)> dial);
 
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
@@ -43,6 +49,8 @@ public:
     class Object; // a handle's object, which outlives the handle
     using Ref = std::shared_ptr<Object>;
     Ref object(Va handle);
+    std::vector<Va> below(const Object& object); // open handles of its requests and connections
+    static bool answered(const Object& object);  // a response has come
     static bool asynchronous(const Object& object);
     static bool is_request(const Object& object);
     static bool buffered(const Object& object); // a read needs no network

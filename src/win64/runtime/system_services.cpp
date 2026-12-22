@@ -544,7 +544,9 @@ struct SystemServices::Impl {
 
     Impl(Files& files, VirtualMemory& vm, Memory& memory, Network network)
         : files(files), vm(vm), winsock(memory,vm,network), certificates(vm,files), security(vm), interfaces(vm,network),
-          http(network) {}
+          http(network) {
+        http.bind_loopback([this](std::uint16_t port) { return winsock.loopback.dial(port); });
+    }
 };
 
 SystemServices::SystemServices(Files& files, VirtualMemory& vm, Memory& memory, Network network)

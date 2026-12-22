@@ -37,7 +37,7 @@ struct Worker {
     Ref object;
     std::deque<Job> jobs;
     Va wake{}; // an event
-    bool closing{};
+    bool closing{}, busy{};
 };
 struct Workers {
     std::map<Va,std::shared_ptr<Worker>> all; // by a number of their own
@@ -122,7 +122,8 @@ Va run(Context& x) {
     while (!x.t.exited) {
         std::optional<Job> job;
         const bool closing = with(x,[&](Workers& s) {
-            if (!worker->jobs.empty()) { job = worker->jobs.front(); worker->jobs.pop_front(); }
+            worker->busy = !worker->jobs.empty();
+            if (worker->busy) { job = worker->jobs.front(); worker->jobs.pop_front(); }
             else if (worker->closing) s.all.erase(id);
             return worker->closing;
         });
@@ -180,6 +181,40 @@ bool creates(Name name) {
            name == "WinHttpConnect" || name == "WinHttpOpenRequest";
 }
 
+// Close one handle and send its last notice.
+bool close(Context& x, Va handle, const Ref& object, bool winhttp) {
+    const std::array<Va,1> arg{handle};
+    Call call(x.m,arg);
+    if (!CoreOps::http(x).dispatch(winhttp ? "WinHttpCloseHandle" : "InternetCloseHandle",call).value_or(0)) return false;
+    const auto wake = with(x,[&](Workers& s) -> Va {
+        const auto it = s.current.find(handle);
+        if (it == s.current.end()) return 0;
+        auto& worker = *s.all.at(it->second);
+        worker.closing = true;
+        s.current.erase(it);
+        return worker.wake;
+    });
+    if (wake) CoreOps::invoke(x,K,"SetEvent",{wake}); // that thread has the last word
+    else tell_closed(x,handle,*object,winhttp);
+    return true;
+}
+Va close_handle(Context& x) {
+    auto& http = CoreOps::http(x);
+    const auto handle = x.arg(0);
+    const bool winhttp = is_winhttp(x.name);
+    const auto object = http.object(handle);
+    if (!object) return x.fail(6);
+    const auto error = x.c.error();
+    // WinINet closes what was opened with the handle too. The handles are
+    // all gone before the first notice.
+    std::vector<std::pair<Va,Ref>> closing;
+    if (!winhttp) for (const auto child : http.below(*object)) closing.emplace_back(child,http.object(child));
+    for (const auto& [child,its] : closing) if (its) close(x,child,its,false);
+    if (!close(x,handle,object,winhttp)) return x.fail(6);
+    x.c.error(winhttp ? 0 : error);
+    return 1;
+}
+
 Va http_call(Context& x) {
     auto& http = CoreOps::http(x);
     const auto handle = x.arg(0);
@@ -188,8 +223,17 @@ Va http_call(Context& x) {
     const auto later = [&](const HttpSessions::Object& o) {
         return HttpSessions::asynchronous(o) && (winhttp || HttpSessions::context(o));
     };
-    if (object && HttpSessions::is_request(*object) && waits(x.name) && later(*object) &&
-        !(!winhttp && x.name.starts_with("Internet") && HttpSessions::buffered(*object))) {
+    // WinINet answers a read at once when it needs no network, or when there
+    // is no response and none is on its way.
+    const auto at_once = [&] {
+        if (winhttp || !x.name.starts_with("Internet")) return false;
+        if (HttpSessions::answered(*object)) return HttpSessions::buffered(*object);
+        return with(x,[&](Workers& s) {
+            const auto it = s.current.find(handle);
+            return it == s.current.end() || !(s.all.at(it->second)->busy || !s.all.at(it->second)->jobs.empty());
+        });
+    };
+    if (object && HttpSessions::is_request(*object) && waits(x.name) && later(*object) && !at_once()) {
         Job job{x.name,{handle,x.arg(1),x.arg(2),x.arg(3),x.arg(4),x.arg(5),x.arg(6)}};
         if (x.name == "WinHttpSendRequest" || x.name == "HttpSendRequestA" || x.name == "HttpSendRequestW") {
             // The headers are the caller's again when the call returns.
@@ -210,7 +254,8 @@ Va http_call(Context& x) {
     const auto error = x.c.error();
     if (creates(x.name) && result)
         if (const auto child = http.object(result)) {
-            tell(x,result,*child,winhttp,winhttp ? http_codes.created : inet_codes.created,result);
+            // WinINet names the handle the call was made with.
+            tell(x,winhttp ? result : handle,*child,winhttp,winhttp ? http_codes.created : inet_codes.created,result);
             if (x.name.starts_with("InternetOpenUrl")) {
                 if (later(*child)) {
                     if (!leave(x,result,child,{"HttpSendRequestW",{result},result},false)) return x.fail(8);
@@ -219,20 +264,7 @@ Va http_call(Context& x) {
                 pass_on(x,result,*child,false);
             }
         }
-    if (object) {
-        const bool closed = result && x.name.ends_with("CloseHandle");
-        const auto wake = !closed ? Va{} : with(x,[&](Workers& s) -> Va {
-            const auto it = s.current.find(handle);
-            if (it == s.current.end()) return 0;
-            auto& worker = *s.all.at(it->second);
-            worker.closing = true;
-            s.current.erase(it);
-            return worker.wake;
-        });
-        if (wake) CoreOps::invoke(x,K,"SetEvent",{wake}); // that thread has the last word
-        else if (closed) tell_closed(x,handle,*object,winhttp);
-        else pass_on(x,handle,*object,winhttp);
-    }
+    if (object) pass_on(x,handle,*object,winhttp);
     x.c.error(winhttp && result ? 0 : error);
     return result;
 }
@@ -260,10 +292,10 @@ std::span<const CoreOps::Entry> CoreOps::http_requests() {
         {I,"HttpEndRequestA",http_call},{I,"HttpEndRequestW",http_call},
         {I,"InternetWriteFile",http_call},{I,"InternetReadFile",http_call},
         {I,"InternetReadFileExA",http_call},{I,"InternetReadFileExW",http_call},
-        {I,"InternetQueryDataAvailable",http_call},{I,"InternetCloseHandle",http_call},
+        {I,"InternetQueryDataAvailable",http_call},{I,"InternetCloseHandle",close_handle},
         {H,"WinHttpConnect",http_call},{H,"WinHttpOpenRequest",http_call},{H,"WinHttpSendRequest",http_call},
         {H,"WinHttpReceiveResponse",http_call},{H,"WinHttpWriteData",http_call},{H,"WinHttpReadData",http_call},
-        {H,"WinHttpQueryDataAvailable",http_call},{H,"WinHttpCloseHandle",http_call},
+        {H,"WinHttpQueryDataAvailable",http_call},{H,"WinHttpCloseHandle",close_handle},
         {P,"run",run}};
     return table;
 }

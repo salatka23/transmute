@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/memory.hpp"
+#include "win64/runtime/loopback_group.hpp"
 #include "win64/runtime/network.hpp"
 
 #include <cstdint>
@@ -39,6 +40,9 @@ public:
     void join(const std::string& path);
     // The group a child process must join. Starts sharing this process's ports.
     std::string share();
+    // Connects the runtime's own HTTP client to a port of this network. The
+    // result is a nonblocking stream, or empty if nothing listens.
+    HostFd dial(std::uint16_t port);
     void request_stop(); // terminal, wakes all waiters before worker join
     void reset();        // final WSACleanup, permits another WSAStartup
 

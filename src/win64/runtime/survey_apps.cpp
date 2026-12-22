@@ -338,6 +338,8 @@ std::span<const CoreOps::Entry> CoreOps::survey() {
 
         {H,"InternetGetConnectedState",connected},{H,"InternetGetConnectedStateEx",connected},
         {H,"InternetGetConnectedStateExA",connected},{H,"InternetGetConnectedStateExW",connected},
+        // (url, size, how): neither DHCP nor DNS names a proxy script.
+        {H,"DetectAutoProxyUrl",[](Context& x) { return x.fail(12180); }},
         // Requests are read in order only.
         {H,"InternetSetFilePointer",[](Context& x) { return x.fail(12016,0xffffffff); }},
 

@@ -458,6 +458,15 @@ struct Loopback::Impl {
         changed.notify_all();
     }
 
+    static void prepare(int fd) {
+        const int on = 1, room = int(byte_limit);
+        fcntl(fd,F_SETFD,FD_CLOEXEC);
+        fcntl(fd,F_SETFL,O_NONBLOCK);
+        setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&on,sizeof on);
+        setsockopt(fd,SOL_SOCKET,SO_SNDBUF,&room,sizeof room);
+        setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&room,sizeof room);
+    }
+
     void carry() {
         Lock lock(mutex);
         std::vector<Va> waiting; // the listener of each arrival
@@ -485,12 +494,7 @@ struct Loopback::Impl {
             for (const auto& p : published) {
                 HostFd fd(::accept(p.fd.get(),nullptr,nullptr));
                 if (!fd) continue;
-                const int on = 1, room = int(byte_limit);
-                fcntl(fd.get(),F_SETFD,FD_CLOEXEC);
-                fcntl(fd.get(),F_SETFL,O_NONBLOCK);
-                setsockopt(fd.get(),SOL_SOCKET,SO_NOSIGPIPE,&on,sizeof on);
-                setsockopt(fd.get(),SOL_SOCKET,SO_SNDBUF,&room,sizeof room);
-                setsockopt(fd.get(),SOL_SOCKET,SO_RCVBUF,&room,sizeof room);
+                prepare(fd.get());
                 arrivals.push_back(std::move(fd));
                 waiting.push_back(p.token);
             }
@@ -648,6 +652,36 @@ struct Loopback::Impl {
         if (!fd) return refuse(s);
         links.push_back({std::move(fd),link});
         return establish(s,std::move(link));
+    }
+
+    // A connection the runtime makes itself: one end of a socket pair, whose
+    // other end the carrier moves as it does one to another process.
+    HostFd dial(Lock& lock, Word port) {
+        if (stopping) return {};
+        auto* listener = owner(port,false);
+        if (!listener) {
+            if (!group || !group->taken(port)) return {};
+            const auto shared_group = *group;
+            const auto source = choose_port(false);
+            lock.unlock();
+            return shared_group.dial(port,source);
+        }
+        if (!listener->backlog || listener->pending.size() >= listener->backlog || sockets.size() + queued >= endpoint_limit)
+            return {};
+        start_carrier();
+        int ends[2];
+        if (::socketpair(AF_UNIX,SOCK_STREAM,0,ends)) return {};
+        HostFd near(ends[0]), far(ends[1]);
+        for (const int fd : ends) prepare(fd);
+        auto connection = std::make_shared<Connection>();
+        connection->client_port = choose_port(false);
+        connection->server_port = port;
+        listener->pending.push_back(connection);
+        ++queued;
+        links.push_back({std::move(far),std::move(connection),true});
+        changed.notify_all();
+        wake();
+        return near;
     }
 
     Va connect(Lock& lock, Va token, Call& c) {
@@ -1403,6 +1437,12 @@ std::string Loopback::share() {
         if (impl.carrier.joinable()) impl.wake();
     }
     return impl.group->path();
+}
+
+HostFd Loopback::dial(std::uint16_t port) {
+    Lock lock(impl_->mutex);
+    try { return impl_->dial(lock,port); }
+    catch (Failure) { return {}; }
 }
 
 void Loopback::request_stop() { impl_->stop(); }

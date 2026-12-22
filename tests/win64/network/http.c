@@ -436,7 +436,7 @@ static u32 isolated(void) {
     Net r = HttpOpenRequestW(connection, W("GET"), W("/"), 0, 0, 0, SECURE, 0);
     CHECK(r && !HttpSendRequestW(r, 0, 0, 0, 0) && GetLastError() == 12007);
     u32 size = 4, code;
-    CHECK(!HttpQueryInfoW(r, 19 | NUMBER, &code, &size, 0) && GetLastError() == 12019);
+    CHECK(HttpQueryInfoW(r, 19 | NUMBER, &code, &size, 0) && !code); // no response has the status zero
     CHECK(InternetCloseHandle(r) && InternetCloseHandle(connection) && InternetCloseHandle(session));
     session = WinHttpOpen(W("transmute-fixture"), 0, 0, 0, 0);
     connection = WinHttpConnect(session, W("localhost"), port, 0);
