@@ -1,0 +1,21 @@
+LIBRARY USP10.dll
+EXPORTS
+    ScriptBreak
+    ScriptCPtoX
+    ScriptFreeCache
+    ScriptGetLogicalWidths
+    ScriptGetProperties
+    ScriptItemize
+    ScriptJustify
+    ScriptLayout
+    ScriptPlace
+    ScriptShape
+    ScriptStringAnalyse
+    ScriptStringCPtoX
+    ScriptStringFree
+    ScriptStringOut
+    ScriptStringXtoCP
+    ScriptString_pSize
+    ScriptString_pcOutChars
+    ScriptTextOut
+    ScriptXtoCP

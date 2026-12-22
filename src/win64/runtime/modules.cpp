@@ -47,6 +47,7 @@ std::string key(std::string_view name) {
         const auto end = result.find("-l",start);
         if (end != std::string::npos) return result.substr(start,end-start) + ".dll";
     }
+    if (result == "cryptsp.dll") return "advapi32.dll"; // the same CryptoAPI functions
     return result;
 }
 
@@ -184,6 +185,16 @@ void Runtime::notify(GuestThread& t, Module& m, unsigned reason, bool terminatin
             }
         }
     };
+    // The thread owns the loader lock while the image's code runs.
+    struct Owner {
+        Memory& memory;
+        std::array<Va,2> before; // the counts and the thread
+        Owner(Memory& m, Va thread) : memory(m), before(m.read<std::array<Va,2>>(loader_section+8)) {
+            const Va depth = before[1] == thread ? (before[0] >> 32) + 1 : 1;
+            memory.write(loader_section+8,std::array<Va,2>{depth << 32 | 0xfffffffe,thread});
+        }
+        ~Owner() { memory.write(loader_section+8,before); }
+    } owner{memory_,memory_.read<Va>(t.cpu.gs_base+0x48)};
     const bool attaching = reason == 1 || reason == 2;
     if (attaching) callbacks();
     if (m.image->is_dll() && m.image->entry_rva()) {
@@ -197,6 +208,40 @@ void Runtime::notify(GuestThread& t, Module& m, unsigned reason, bool terminatin
         if (!reason) ++stats_.dll_detaches;
     }
     if (!attaching) callbacks();
+}
+
+// Maps an image at its preferred base, or elsewhere when that is taken.
+Va Runtime::map_image(const PeImage& image, const std::string& name) {
+    auto base = image.preferred_base();
+    auto free_at = [&](Va address) {
+        if (address < 0x10000 || address >= service_base || image.size() > service_base - address) return false;
+        const auto region = memory_.region(address);
+        return !region.allocation_base && region.end - address >= image.size();
+    };
+    if (!free_at(base)) {
+        if (!image.relocatable()) throw LoadError(487,"fixed PE base collision for " + name);
+        while (!free_at(next_base_)) {
+            if (next_base_ >= 0x10000000000) throw LoadError(8,"guest module space exhausted");
+            next_base_ += 0x10000;
+        }
+        base = next_base_;
+        next_base_ += (image.size() + Va{0xffff}) & ~Va{0xffff};
+        ++stats_.relocations;
+    }
+    if (options_.trace) std::fprintf(stderr,"  map %s at 0x%llx size 0x%llx\n",name.c_str(),
+        static_cast<unsigned long long>(base),static_cast<unsigned long long>(image.size()));
+    image.map(memory_,base);
+    vm_.register_image(base,image.size());
+    return base;
+}
+
+// The parent of a suspended child finds its image in place, unbound.
+void Runtime::premap_image() {
+    auto image = PeImage::load(child_image_source(options_.image));
+    if (image.is_dll()) throw std::runtime_error("unexpected PE image type");
+    const auto base = map_image(image,options_.image.filename().string());
+    memory_.write(peb+0x10,base);
+    premapped_.emplace(Premapped{std::move(image),base});
 }
 
 Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool main,
@@ -238,12 +283,16 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         ldr_link(modules_.at(base));
         ldr_initialized(modules_.at(base));
         native_resources(base,name);
-        gui_.library_loaded(name);
+        gui_.library_loaded(name,base);
         link(modules_.at(base));
         return base;
     }
 
-    if (main) {
+    if (main && premapped_) {
+        mod.path = image_name_;
+        mod.image.emplace(std::move(premapped_->image));
+        mod.base = premapped_->base;
+    } else if (main) {
         mod.path = image_name_;
         mod.image.emplace(PeImage::load(child_image_source(options_.image)));
     } else if (replaced != options_.d3d_libraries.end()) {
@@ -257,28 +306,9 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         mod.image.emplace(std::move(library->image));
     }
     if (main == mod.image->is_dll()) throw std::runtime_error("unexpected PE image type for " + name);
-    mod.base = mod.image->preferred_base();
-    auto free_at = [&](Va address) {
-        if (address < 0x10000 || address >= service_base || mod.image->size() > service_base - address)
-            return false;
-        const auto region = memory_.region(address);
-        return !region.allocation_base && region.end - address >= mod.image->size();
-    };
-    if (!free_at(mod.base)) {
-        if (!mod.image->relocatable()) throw LoadError(487,"fixed PE base collision for " + name);
-        while (!free_at(next_base_)) {
-            if (next_base_ >= 0x10000000000) throw LoadError(8,"guest module space exhausted");
-            next_base_ += 0x10000;
-        }
-        mod.base = next_base_;
-        next_base_ += (mod.image->size() + Va{0xffff}) & ~Va{0xffff};
-        ++stats_.relocations;
-    }
+    if (!main || !premapped_) mod.base = map_image(*mod.image,name);
+    if (main) premapped_.reset();
     const auto base = mod.base;
-    if (options_.trace) std::fprintf(stderr,"  map %s at 0x%llx size 0x%llx\n",name.c_str(),
-        static_cast<unsigned long long>(base),static_cast<unsigned long long>(mod.image->size()));
-    mod.image->map(memory_,base);
-    vm_.register_image(base,mod.image->size());
     if (main) {
         image_base_ = base;
         version_.set_image(image_name_,memory_,base,mod.image->resource_directory());
@@ -392,6 +422,10 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
     if (library == "combase.dll" && !name.empty() && !system_export(library,name) &&
         system_export("ole32.dll",name))
         library = "ole32.dll";
+    // The system's own components import the CRT's functions under a private
+    // prefix (api-ms-win-crt-private).
+    if (library == "ucrtbase.dll" && name.starts_with("_o_") && system_export(library,std::string_view(name).substr(3)))
+        name.erase(0,3);
     // SHCORE holds the implementations that SHLWAPI and SHELL32 re-export.
     if (library == "shcore.dll" && !name.empty() && !system_export(library,name))
         for (auto host : {"shlwapi.dll","shell32.dll","ole32.dll"})
@@ -409,12 +443,25 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
         if (std::ranges::find(ansi,name) != std::end(ansi)) name += 'A';
     }
     if (name.empty() && library == "oleaut32.dll") name = automation_ordinal(ordinal);
-    if (name.empty() && library == "shlwapi.dll" && ordinal == 12) name = "SHCreateMemStream";
-    if (name.empty() && library == "shlwapi.dll" && (ordinal == 1 || ordinal == 2))
-        name = ordinal == 1 ? "ParseURLA" : "ParseURLW";
+    if (name.empty() && library == "shlwapi.dll") {
+        // The ordinals that the documentation of these functions gives.
+        constexpr std::pair<unsigned,std::string_view> table[]{
+            {1,"ParseURLA"},{2,"ParseURLW"},{7,"SHAllocShared"},{8,"SHLockShared"},{9,"SHUnlockShared"},{10,"SHFreeShared"},
+            {12,"SHCreateMemStream"},{13,"GetAcceptLanguagesW"},{14,"GetAcceptLanguagesA"},{16,"SHCreateThread"},
+            {168,"ConnectToConnectionPoint"},{169,"IUnknown_AtomicRelease"},{172,"IUnknown_GetWindow"},{174,"IUnknown_SetSite"},
+            {176,"IUnknown_QueryService"},{199,"IUnknown_Set"},{215,"SHAnsiToUnicode"},{217,"SHUnicodeToAnsi"},{219,"QISearch"},
+            {345,"SHAnsiToAnsi"},{346,"SHUnicodeToUnicode"},{353,"SHFormatDateTimeA"},{354,"SHFormatDateTimeW"},{437,"IsOS"},{487,"SHLoadIndirectString"}};
+        for (const auto& [number,service] : table) if (number == ordinal) name = service;
+    }
     // SHELL32 exports the item-ID list helpers by ordinal.
     if (name.empty() && library == "shell32.dll") {
         switch (ordinal) {
+        case 3: name = "SHDefExtractIconA"; break;
+        case 6: name = "SHDefExtractIconW"; break;
+        case 71: name = "Shell_GetImageLists"; break;
+        case 180: name = "SHGetNewLinkInfoW"; break;
+        case 680: name = "IsUserAnAdmin"; break;
+        case 727: name = "SHGetImageList"; break;
         case 16: name = "ILFindLastID"; break;
         case 17: name = "ILRemoveLastID"; break;
         case 18: name = "ILClone"; break;
@@ -438,6 +485,8 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
         case 381: name = "LoadIconWithScaleDown"; break;
         }
     }
+    // Import libraries refer to this UXTHEME function by number only.
+    if (name.empty() && library == "uxtheme.dll" && ordinal == 47) name = "DrawThemeBackgroundEx";
     // COMCTL32 historically exported the subclass helpers by ordinal.
     if (name.empty() && library == "comctl32.dll" && ordinal >= 410 && ordinal <= 413) {
         constexpr std::string_view helpers[]{
@@ -447,6 +496,13 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
     }
     if (name.empty()) name = SystemServices::ordinal(library,ordinal);
     if (name.empty()) name = Media::ordinal(library,ordinal);
+    if (name.empty() && library == "riched20.dll" && ordinal >= 2 && ordinal <= 10) {
+        constexpr std::string_view exports[]{
+            "IID_IRichEditOle","IID_IRichEditOleCallback","CreateTextServices","IID_ITextServices",
+            "IID_ITextHost","IID_ITextHost2","REExtendedRegisterClass","RichEdit10ANSIWndProc","RichEditANSIWndProc"
+        };
+        name = exports[ordinal - 2];
+    }
     if (name.empty()) name = "#" + std::to_string(ordinal);
     ImportBinding::Kind kind;
     if (!system_library(library)) kind = ImportBinding::External;
@@ -456,6 +512,7 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
                                            name == "g_rgSCardRawPci"))
         kind = ImportBinding::Data;
     else if (library == "msvcp140.dll" && msvcp_data_export(name)) kind = ImportBinding::Data;
+    else if (is_richedit_data(library,name)) kind = ImportBinding::Data;
     else kind = system_export(library,name) ? ImportBinding::Service : ImportBinding::Missing;
     return {std::move(library),std::move(name),kind};
 }
@@ -488,7 +545,8 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     const auto& name = entry.target;
     if (entry.kind == ImportBinding::Data)
         return entry.library == "winscard.dll" ? smartcard_data(name)
-             : entry.library == "msvcp140.dll" ? msvcp_data(name) : crt_data(name);
+             : entry.library == "msvcp140.dll" ? msvcp_data(name)
+             : is_richedit_data(entry.library,name) ? richedit_data(name) : crt_data(name);
     // A cached static import can be an unsupported-service trap. Never
     // publish that slot as an export to a dynamic caller.
     const bool available = entry.kind == ImportBinding::Service;
@@ -503,14 +561,25 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
 
 Va Runtime::register_service(std::string_view library, std::string_view name, bool unavailable) {
     std::lock_guard lock(addresses_mutex_);
-    if (services_.size() >= (return_pc-service_base)/16)
-        throw std::runtime_error("Win64 service table exhausted");
-    const Va address = service_base + 16 * services_.size();
+    if (next_service_ >= return_pc) throw std::runtime_error("Win32 service table exhausted");
+    const Va address = std::exchange(next_service_,next_service_+16);
+    add_service(address,library,name,unavailable);
+    return address;
+}
+
+void Runtime::add_service(Va address, std::string_view library, std::string_view name, bool unavailable) {
     const auto item = services_.emplace(address,Service{std::string(library),std::string(name),unavailable,
         unavailable || options_.trace ? nullptr : HotServices::find(library,name),
         find_routes(library,name)}).first;
     service_index_.insert(address,&item->second);
-    return address;
+}
+
+// A service at the address it has in the parent process.
+void Runtime::adopt_service(Va address, std::string_view library, std::string_view name, bool unavailable) {
+    std::lock_guard lock(addresses_mutex_);
+    if (address < service_base || address >= return_pc || address % 16 || services_.contains(address)) return;
+    add_service(address,library,name,unavailable);
+    next_service_ = std::max(next_service_,address+16);
 }
 
 namespace {

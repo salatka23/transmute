@@ -689,6 +689,11 @@ win64_fixture(buttons SOURCE "${gui_tests}/buttons.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/buttons_user32.lib"
     HEADERS "${api_header}")
 win64_integration(m5_buttons buttons)
+win64_import_library(faces_user32 "${gui_tests}")
+win64_import_library(faces_gdi32 "${gui_tests}")
+win64_fixture(faces SOURCE "${gui_tests}/faces.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/faces_user32.lib" "${guest_dir}/faces_gdi32.lib" HEADERS "${api_header}")
+win64_integration(m5_faces faces)
 win64_import_library(classes_user32 "${gui_tests}")
 win64_fixture(classes SOURCE "${gui_tests}/classes.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/classes_user32.lib"
@@ -755,6 +760,43 @@ win64_fixture(superclass SOURCE "${gui_tests}/superclass.c" SUBSYSTEM windows
 add_test(NAME win64_gui_superclass COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/superclass.exe" "${CMAKE_CURRENT_BINARY_DIR}" "superclass OK")
 set_tests_properties(win64_gui_superclass PROPERTIES TIMEOUT 90)
+win64_import_library(nonclient_user32 "${gui_tests}")
+win64_fixture(nonclient SOURCE "${gui_tests}/nonclient.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/nonclient_user32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_nonclient COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/nonclient.exe" "${CMAKE_CURRENT_BINARY_DIR}" "non-client area OK")
+set_tests_properties(win64_gui_nonclient PROPERTIES TIMEOUT 90)
+win64_import_library(activation_user32 "${gui_tests}")
+win64_fixture(activation SOURCE "${gui_tests}/activation.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/activation_user32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_activation COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/activation.exe" "${CMAKE_CURRENT_BINARY_DIR}" "activation OK")
+win64_fixture(timer_faults SOURCE "${gui_tests}/timer_faults.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${crt_lib}" "${guest_dir}/activation_user32.lib" HEADERS "${api_header}"
+    FLAGS -fms-extensions -funwind-tables -fexceptions -fasync-exceptions)
+add_test(NAME win64_gui_timer_faults COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/timer_faults.exe" "${CMAKE_CURRENT_BINARY_DIR}" "timer faults OK")
+set_tests_properties(win64_gui_activation win64_gui_timer_faults PROPERTIES TIMEOUT 90)
+win64_import_library(common_classes_user32 "${gui_tests}")
+win64_fixture(common_classes SOURCE "${gui_tests}/common_classes.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/common_classes_user32.lib" "${guest_dir}/comctl32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_common_classes COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/common_classes.exe" "${CMAKE_CURRENT_BINARY_DIR}" "common classes OK")
+set_tests_properties(win64_gui_common_classes PROPERTIES TIMEOUT 90)
+# A dialog box as the main window, with a property sheet and a toolbar.
+win64_import_library(sheet_user32 "${gui_tests}")
+win64_import_library(sheet_comctl32 "${gui_tests}")
+win64_fixture(sheet SOURCE "${gui_tests}/sheet.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/sheet_user32.lib" "${guest_dir}/sheet_comctl32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_sheet COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/sheet.exe" "${CMAKE_CURRENT_BINARY_DIR}" "dialog programs OK" "main close")
+set_tests_properties(win64_gui_sheet PROPERTIES TIMEOUT 90)
+win64_import_library(dropdown_user32 "${gui_tests}")
+win64_fixture(dropdown SOURCE "${gui_tests}/dropdown.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/dropdown_user32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_dropdown COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/dropdown.exe" "${CMAKE_CURRENT_BINARY_DIR}" "drop-down lists OK")
+set_tests_properties(win64_gui_dropdown PROPERTIES TIMEOUT 90)
 win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")
@@ -1125,6 +1167,17 @@ foreach(program d2d geometry)
             "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" HEADERS "${api_header}")
     win64_integration(m6_${program} ${program})
 endforeach()
+win64_fixture(canvas SOURCE "${gui_tests}/canvas.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/d2d.lib" "${guest_dir}/ole32.lib"
+        "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" HEADERS "${api_header}")
+win64_integration(m6_canvas canvas)
+win64_fixture(owndc SOURCE "${gui_tests}/owndc.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" HEADERS "${api_header}")
+win64_integration(m6_owndc owndc)
+win64_import_library(usp10 "${gui_tests}")
+win64_fixture(uniscribe SOURCE "${gui_tests}/uniscribe.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/usp10.lib" "${guest_dir}/gdi32.lib" HEADERS "${api_header}")
+win64_integration(m6_uniscribe uniscribe)
 
 win64_import_library(imm32 "${gui_tests}")
 win64_fixture(ime SOURCE "${gui_tests}/ime.c" SUBSYSTEM windows
@@ -1535,7 +1588,7 @@ set_tests_properties(win64_msvcp_streams PROPERTIES TIMEOUT 120)
 foreach(library surface_user32 surface_gdi32 gdiplus winspool printing_comdlg32 misc_user32 text_gdi32 text_user32 commdlg_comdlg32 mdi_user32
         imaging_gdi32 imaging_msimg32 imaging_user32 imaging_comctl32 curves_gdi32
         uxframe_user32 uxframe_uxtheme uxframe_dwmapi uxframe_oleacc uxframe_imm32 dde_user32
-        metafile_gdi32 uxframe_comctl32 richedit_user32 gdipaths_gdi32 dwinterop_gdi32)
+        metafile_gdi32 uxframe_comctl32 richedit_user32 gdipaths_gdi32 dwinterop_gdi32 gdicore_gdi32 gditext_gdi32)
     win64_import_library(${library} "${gui_tests}")
 endforeach()
 set(surface_libs "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
@@ -1576,10 +1629,31 @@ win64_surface(uxframe "GUI theme, DWM, oleacc and frames OK")
 win64_surface(dde "GUI DDE OK")
 win64_surface(metafile "GUI metafiles OK")
 win64_surface(richedit "GUI RichEdit OK")
+win64_surface(richedit_com "GUI RichEdit COM OK")
 win64_surface(gdipaths "GUI paths and text info OK")
+win64_fixture(gdicore SOURCE "${gui_tests}/gdicore.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/gdicore_gdi32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_gdicore COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gdicore.exe" "${CMAKE_CURRENT_BINARY_DIR}"
+    "GUI drawing core OK")
+set_tests_properties(win64_gui_gdicore PROPERTIES TIMEOUT 90)
+win64_fixture(gditext SOURCE "${gui_tests}/gditext.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gditext_gdi32.lib"
+    HEADERS "${api_header}" "${guest_source}/testfont.h")
+add_test(NAME win64_gui_gditext COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gditext.exe" "${CMAKE_CURRENT_BINARY_DIR}"
+    "GUI fonts and text layout OK")
+set_tests_properties(win64_gui_gditext PROPERTIES TIMEOUT 90)
 win64_fixture(dwinterop SOURCE "${gui_tests}/dwinterop.c" SUBSYSTEM windows
     LIBS ${surface_libs} "${guest_dir}/dwinterop_gdi32.lib" "${guest_dir}/dwrite.lib" HEADERS "${api_header}")
 add_test(NAME win64_gui_dwinterop COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/dwinterop.exe" "${CMAKE_CURRENT_BINARY_DIR}"
     "GUI DirectWrite interop OK")
 set_tests_properties(win64_gui_dwinterop PROPERTIES TIMEOUT 90)
+win64_fixture(dwguest SOURCE "${gui_tests}/dwguest.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/gdi32.lib" "${guest_dir}/dwrite.lib" "${guest_dir}/d2d.lib"
+    HEADERS "${api_header}" "${guest_source}/testfont.h")
+add_test(NAME win64_gui_dwguest COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/dwguest.exe" "${CMAKE_CURRENT_BINARY_DIR}"
+    "GUI guest fonts OK")
+set_tests_properties(win64_gui_dwguest PROPERTIES TIMEOUT 90)

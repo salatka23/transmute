@@ -83,6 +83,7 @@ constexpr ClassSpec class_specs[]{
     {"std::length_error", ".?AVlength_error@std@@", "std::logic_error", 24, exception_slots, true, 0, 0},
     {"std::out_of_range", ".?AVout_of_range@std@@", "std::logic_error", 24, exception_slots, true, 0, 0},
     {"std::invalid_argument", ".?AVinvalid_argument@std@@", "std::logic_error", 24, exception_slots, true, 0, 0},
+    {"std::future_error", ".?AVfuture_error@std@@", "std::logic_error", 40, exception_slots, true, 0, 0},
     {"std::runtime_error", ".?AVruntime_error@std@@", "std::exception", 24, exception_slots, true, 0, 0},
     {"std::overflow_error", ".?AVoverflow_error@std@@", "std::runtime_error", 24, exception_slots, true, 0, 0},
     {"std::regex_error", ".?AVregex_error@std@@", "std::runtime_error", 32, exception_slots, true, 0, 0},
@@ -232,6 +233,8 @@ constexpr Name msvcp_names[]{
     "?__ExceptionPtrCreate@@YAXPEAX@Z","?__ExceptionPtrDestroy@@YAXPEAX@Z",
     "?__ExceptionPtrCopy@@YAXPEAXPEBX@Z","?__ExceptionPtrAssign@@YAXPEAXPEBX@Z",
     "?__ExceptionPtrCompare@@YA_NPEBX0@Z","?__ExceptionPtrToBool@@YA_NPEBX@Z",
+    "?_Throw_C_error@std@@YAXH@Z","?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z",
+    "?_Rethrow_future_exception@std@@YAXVexception_ptr@1@@Z","?_Future_error_map@std@@YAPEBDH@Z",
     "?__ExceptionPtrSwap@@YAXPEAX0@Z","?__ExceptionPtrCurrentException@@YAXPEAX@Z",
     "?__ExceptionPtrRethrow@@YAXPEBX@Z","?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z"};
 
@@ -376,6 +379,10 @@ Va Runtime::cxx_symbol(Name key) {
         for (const auto& [code,message] : errno_texts) symbols["errno:"+std::to_string(code)] = text(message);
         for (unsigned code = 0; code < 15; ++code) symbols["regex:"+std::to_string(code)] = text(regex_text(code));
         symbols["regex:other"] = text(regex_text(~0u));
+        symbols["future:1"] = text("broken promise");
+        symbols["future:2"] = text("future already retrieved");
+        symbols["future:3"] = text("promise already satisfied");
+        symbols["future:4"] = text("no state");
         extra_.cxx_image_size = image_bytes;
         extra_.cxx_image = base;
     }
@@ -742,8 +749,20 @@ bool Runtime::cxx_support_api(Name name, Call& c, GuestThread& t, Name library) 
         const auto found = std::ranges::find(win32_errno,code,&std::pair<int,int>::first);
         return finish(found != std::end(win32_errno) ? Va(found->second) : 0);
     }
-    if (name == "?_Throw_Cpp_error@std@@YAXH@Z") {
+    if (name == "?_Future_error_map@std@@YAPEBDH@Z") {
         const auto code = static_cast<std::uint32_t>(c.arg(0));
+        return finish(code >= 1 && code <= 4 ? cxx_symbol("future:"+std::to_string(code)) : 0);
+    }
+    if (name == "?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z") { // (const error_code&)
+        const auto code = m.read<std::uint32_t>(c.arg(0));
+        const auto text = cxx_symbol(code >= 1 && code <= 4 ? "future:"+std::to_string(code) : std::string("text:unknown_error"));
+        return raise_object("std::future_error",text,{{24,code},{32,m.read<Va>(c.arg(0)+8)}});
+    }
+    if (name == "?_Throw_Cpp_error@std@@YAXH@Z" || name == "?_Throw_C_error@std@@YAXH@Z") {
+        auto code = static_cast<std::uint32_t>(c.arg(0));
+        // The results of <xthreads.h>: no memory, timed out, busy, error. What
+        // the standard has a mutex and a thread report for them.
+        if (name.starts_with("?_Throw_C_error")) code = code == 2 ? 4 : code == 3 ? 0 : 6;
         const int condition = code < std::size(cpp_error_errno) ? cpp_error_errno[code] : 22;
         const auto text = cxx_symbol("errno:"+std::to_string(condition));
         return raise_object("std::system_error",text,{{24,Va(condition)},{32,cxx_symbol("object:generic_category")}});
@@ -867,7 +886,7 @@ bool Runtime::cxx_support_api(Name name, Call& c, GuestThread& t, Name library) 
         release_block(previous);
         return finish(0);
     }
-    if (name == "?__ExceptionPtrRethrow@@YAXPEBX@Z") {
+    if (name == "?__ExceptionPtrRethrow@@YAXPEBX@Z" || name == "?_Rethrow_future_exception@std@@YAXVexception_ptr@1@@Z") {
         const auto control = m.read<Va>(c.arg(0)+8);
         if (!control) {
             // Rethrowing a null exception_ptr is undefined; MSVC raises bad_exception.

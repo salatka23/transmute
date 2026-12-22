@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/gui/bitmaps.hpp"
+#include "win64/gui/message_acp.hpp"
 #include "win64/runtime/files.hpp"
 
 #include <algorithm>
@@ -16,7 +17,7 @@ using offscreen::Rect;
 
 inline Text read_text(Call& c, Va source, bool wide) {
     if (!source) return {};
-    return wide ? c.wide(source) : utf16(c.narrow(source));
+    return wide ? c.wide(source) : acp::decode(c.narrow(source));
 }
 
 inline unsigned copy_text(Call& c, Va dest, int capacity, const Text& text, bool wide) {

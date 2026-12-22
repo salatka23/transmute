@@ -32,6 +32,8 @@ bool supports(std::string_view name);
 std::string_view owner(std::string_view name);
 std::optional<Va> dispatch(std::string_view name, Call& c);
 
+class Services;
+
 struct Host {
     Call& call;
     Va hwnd{}, id{};
@@ -50,6 +52,16 @@ struct Host {
     std::function<bool(int vk)> pressed;
     // Scroll bar range and position (bar 0 horizontal, 1 vertical).
     std::function<void(int bar, int low, int high, unsigned page, int position)> scrollbar;
+    // COM objects, the clipboard and other Win32 services.
+    Services* services{};
+    // A windowless control (ITextServices) reports to its ITextHost instead
+    // of a parent window: the notification code and its data.
+    std::function<Va(std::uint32_t code, Va data)> text_notify{};
+    std::function<void()> view_changed{};
+    std::function<void(int dx, int dy)> scrolled{};
+    bool transparent{};                       // paint over the existing pixels
+    Va parent_hwnd{};                         // the parent or owner window
+    bool client_edge{};                       // WS_EX_CLIENTEDGE
 };
 
 class Control {
@@ -65,9 +77,16 @@ public:
     void paint(Host& host);
     bool dirty() const;
 
-private:
+    // COM methods arrive outside a window message; `enter` runs a visitor
+    // with the Host of the control's window.
+    using Visitor = std::function<void(Host&)>;
+    using Enter = std::function<void(Call&, const Visitor&)>;
+    void bind(Enter enter);
+
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+
+private:
+    std::shared_ptr<Impl> impl_;
 };
 
 } // namespace transmute::win64::richedit

@@ -1,7 +1,11 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/locale.hpp"
+#include "win64/runtime/user_formats.hpp"
+#include "win64/gui/richedit_com.hpp"
 #include "win64/runtime/service_table.hpp"
 #include "win64/abi/cxx_eh.hpp"
 #include "win64/runtime/text.hpp"
+#include "win64/host/darwin/process.hpp"
 #include "win64/runtime/fallback_services.hpp"
 #include "win64/runtime/nt_io.hpp"
 #include "win64/runtime/urls.hpp"
@@ -54,6 +58,9 @@ Runtime::Runtime(Launch options)
     process_.bind_names(threads_.object_names());
     process_.bind_files([this](Va token, bool input) { return file_api_.inherited_stream(token,input); });
     process_.bind_events([this](Va handle) { return threads_.io_event(handle); });
+    try { registry_.prepare(); }
+    catch (const FileError&) {} // no prefix to write to: the first real access reports it
+    Locale::bind([this] { return registry_.strings(u"hkcu\\"+fold_case(user_formats_key)); });
     registry_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     file_api_.bind_environment([this](std::u16string_view name) { return env_.get(name); });
     file_api_.bind_events([this](Va handle) { return threads_.io_event(handle); },
@@ -72,8 +79,11 @@ Runtime::Runtime(Launch options)
             const std::array<Va,4> args{window,message,wparam,lparam};
             Call proxy(memory_,args);
             gui_.dispatch("PostMessageW",proxy);
-        }});
+        },
+        {[this] { return threads_.apc_pending(); },[this](Call& call) { threads_.test_alert(call); },
+         [this](std::function<void()> wake) { threads_.interrupt_with(std::move(wake)); }}});
     if (options_.network == Network::Private) system_services_.join_network(options_.network_group);
+    if (options_.trace_children) process_.trace_children();
     process_.inherit_network(options_.network == Network::Host,[this] { return system_services_.share_network(); });
     process_.inherit_audio(options_.instant_audio);
     process_.inherit_d3d(options_.d3d_routes);
@@ -84,11 +94,17 @@ Runtime::Runtime(Launch options)
     stats_.events = options_.events.size();
     if (options_.show_window) gui_.show_window(true);
     gui_.bind_files(files_);
+    gui_.bind_shell_lists([this](int side) { return CoreOps::shell_image_list(*this,side); });
     gui_.bind_procedures([this](std::string_view library, std::string_view name) {
         return register_service(library,name);
     });
     gui_.bind_threads([this] { return threads_.live_threads().size(); });
     gui_.script(std::move(options_.events));
+    richedit::Hooks rich;
+    rich.service = [this](std::string_view name) { return register_service("riched20.dll",name); };
+    rich.system = [this](Call& c, std::string_view name, std::span<const Va> args) { return nested_service(c,name,args); };
+    rich.type_info = [this](Call& c, unsigned type) { return automation_.type_info(c.memory,richedit::tom_library(),type); };
+    gui_.bind_richedit(std::move(rich));
     com_.bind_clipboard(clipboard_);
     com_.bind_drag([this](std::string_view name) { return register_service("user32.dll",name); });
     com_.bind([this](std::string_view name) { return register_service("ole32.dll",name); });
@@ -96,11 +112,9 @@ Runtime::Runtime(Launch options)
 
     d2d_.bind([this](std::string_view name) { return register_service("d2d1.dll",name); });
     gdiplus_.bind([this](std::string_view name) { return register_service("gdiplus.dll",name); });
-    dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); });
-    dwrite_.bind_gdi([this](std::string_view name, std::span<const Va> args) {
-        Call call(memory_, args);
-        return gui_.dispatch(name, call).value_or(0);
-    });
+    dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); },
+        [this](Call& c, std::string_view name, std::span<const Va> args) { return nested_service(c,name,args); });
+    uniscribe_.bind([this](Call& c, std::string_view name, std::span<const Va> args) { return nested_service(c,name,args); });
     graphics_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
                                   std::span<const std::byte> data) {
         return gui_.present_window(window,width,height,bgra,data);
@@ -117,6 +131,25 @@ Runtime::Runtime(Launch options)
         threads_.dispatch("SetEvent",proxy);
     });
     gui_.observe_input([this](const InputEvent& event) { media_.input(event); });
+    // Classes made of CoreOps services take the two halves of the IID, the
+    // place of the result and, for monikers, the number of the class.
+    const auto native_class = [this](std::uint32_t number, bool standard_class, std::string_view library, std::string_view name) {
+        std::array<std::uint8_t,16> id{};
+        std::memcpy(id.data(),&number,4);
+        if (standard_class) {
+            constexpr std::array<std::uint8_t,12> standard{0x91,0x8f,0xce,0x11,0x9d,0xe3,0,0xaa,0,0x4b,0xb8,0x51}; // StdFont, StdPicture
+            std::copy(standard.begin(),standard.end(),id.begin()+4);
+        } else id[8] = 0xc0, id[15] = 0x46;
+        const auto service = register_service(library,name);
+        com_.add_class(id,[service,number](Call& c, const std::array<std::uint8_t,16>& iid, Va out) {
+            std::array<Va,4> args{0,0,out,number};
+            std::memcpy(args.data(),iid.data(),16);
+            return unsigned(c.callback(service,args));
+        });
+    };
+    native_class(0x0be35203,true,"ole.pictures","new.font");
+    native_class(0x0be35204,true,"ole.pictures","new.picture");
+    for (const std::uint32_t number : {0x303,0x304,0x305,0x306,0x309,0x31a}) native_class(number,false,"ole.monikers","new");
     vulkan_.bind([this](std::string_view name) { return register_service("vulkan-1.dll",name); });
     vulkan_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
                                 std::span<const std::byte> data) {
@@ -124,14 +157,38 @@ Runtime::Runtime(Launch options)
     });
 }
 
+Va Runtime::nested_service(Call& c, std::string_view name, std::span<const Va> args) {
+    Call nested(c,args);
+    std::optional<Va> result;
+    if (Com::supports(name)) result = com_.dispatch(name,nested,c.teb());
+    if (!result && ResourceApi::supports(name)) result = resources_.dispatch(name,nested);
+    if (!result && Clipboard::supports(name)) result = clipboard_.dispatch(name,nested,c.teb());
+    if (!result && Gui::supports(name)) result = gui_.dispatch(name,nested);
+    if (!result && Automation::supports(name)) result = automation_.dispatch(name,nested,c.teb());
+    if (!result && ProcessApi::supports(name)) result = process_.dispatch(name,nested);
+    if (!result && ThreadApi::supports(name)) result = threads_.dispatch(name,nested);
+    if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,nested);
+    if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,nested);
+    if (!result) throw std::runtime_error("unimplemented nested service " + std::string(name));
+    return *result;
+}
+
 void Runtime::environment() {
     shared_data_ = std::make_unique<SharedUserData>(memory_);
-    memory_.map(peb,0x40000,Read|Write);
+    memory_.map(peb,0x70000,Read|Write);
     memory_.write(peb+0x20,parameters);
     env_.initialize(parameters,options_.environment);
     memory_.write(peb+0x30,VirtualMemory::process_heap);
-    memory_.write<unsigned>(peb+0xb8,4);
+    // Programs compare the owner of the loader lock with their thread.
+    memory_.write(peb+0x110,loader_section);
+    memory_.write(loader_section,std::array<Va,5>{~Va{},0xffffffff,0,0,0});
+    memory_.write<unsigned>(peb+0xb8,8); // as GetSystemInfo reports
+    memory_.write<unsigned>(peb+0x2c0,1); // SessionId, as ProcessIdToSessionId reports it
     memory_.write<unsigned>(peb+0x118,10);
+    memory_.write<unsigned>(peb+0x124,2); // OSPlatformId: VER_PLATFORM_WIN32_NT
+    memory_.write<std::int64_t>(peb+0xc0,-30ll*24*3600*10000000); // CriticalSectionTimeout: 30 days
+    // Default heap segment reserve and commit, and decommit thresholds.
+    memory_.write(peb+0xc8,std::array<Va,4>{0x100000,0x2000,0x10000,0x1000});
     memory_.write<std::uint16_t>(peb+0x120,19045);
     // External tools get a synthetic drive-root name. Programs installed
     // inside the prefix retain their full guest path, independent of cwd.
@@ -172,7 +229,22 @@ void Runtime::environment() {
     const auto image_ansi = utf8(image_name_);
     memory_.write(process_strings+0x20000,image_ansi.c_str(),image_ansi.size()+1);
     for (unsigned i=0; i<3; ++i) memory_.write<Va>(parameters+0x20+8*i,0x100+i);
-    process_.bind_parameters(parameters);
+    // The window fields of STARTUPINFO, and its strings in both widths.
+    auto startup = darwin::inherited_startup().value_or(
+        darwin::StartupFields{{0,0,0,0,0,0,0,0x100,0},image_name_,u"WinSta0\\Default"});
+    memory_.write(parameters+0x88,startup.values);
+    std::array<Va,2> narrow{};
+    constexpr std::array<std::array<Va,3>,2> places{{{0xb0,0x40000,0x50000},{0xc0,0x68000,0x6a000}}};
+    for (unsigned i=0; i<2; ++i) {
+        auto& text = i ? startup.desktop : startup.title;
+        if (i) text.resize(std::min<std::size_t>(text.size(),0xfff));
+        unicode(parameters+places[i][0],peb+places[i][1],text);
+        auto ansi_text = utf8(text);
+        ansi_text.resize(std::min<std::size_t>(ansi_text.size(),i ? 0x3fff : 0x17fff));
+        narrow[i] = peb+places[i][2];
+        memory_.write(narrow[i],ansi_text.c_str(),ansi_text.size()+1);
+    }
+    process_.bind_parameters(parameters,narrow);
 }
 
 void Runtime::setup_thread(GuestThread& t, unsigned id) {
@@ -195,12 +267,16 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
     t.cpu.tsc_aux = threads_.virtual_processor((slot-1)&7);
     t.cpu.gpr[Rsp] = stack+size;
     t.cpu.rflags = 0x202;
+    t.cpu.x87.control = 0x27f; // the x64 ABI starts programs with 53-bit precision
     memory_.write(teb+8,stack+size);
     memory_.write(teb+0x10,t.stack.guard+page_size);
     memory_.write(teb+0x1478,allocation);
     memory_.write(teb+0x30,teb);
     memory_.write<Va>(teb+0x40,ProcessApi::current_id());
     memory_.write<Va>(teb+0x48,id);
+    memory_.write(teb+0x7d8,std::array<Va,2>{ProcessApi::current_id(),id}); // RealClientId
+    memory_.write<std::uint16_t>(teb+0x125a,2*261); // StaticUnicodeString over StaticUnicodeBuffer
+    memory_.write(teb+0x1260,teb+0x1268);
     memory_.write(teb+0x58,teb+0x3000);
     memory_.write(teb+0x60,peb);
     memory_.write(teb+0x1780,teb+0x12000);
@@ -216,6 +292,18 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
             thread.stack.exhausted=true;
             memory_.write(thread.cpu.gs_base+16,thread.stack.bottom);
             code=0xc00000fd; // STATUS_STACK_OVERFLOW
+        } else if (code==0x80000001 && info.size()==2) {
+            // A stack the program made and named in the TEB grows as on
+            // Windows: the guard page below the limit moves down.
+            const auto teb = thread.cpu.gs_base, guard = info[1] & ~Va{page_size-1};
+            if (guard+page_size==memory_.read<Va>(teb+16) && guard>memory_.read<Va>(teb+0x1478)+page_size) {
+                const std::array<Va,4> next{guard-page_size,page_size,0x1000,0x104}; // MEM_COMMIT, guarded
+                Call commit(memory_,next);
+                if (vm_.dispatch("VirtualAlloc",commit).value_or(0)) {
+                    memory_.write(teb+16,guard);
+                    return true;
+                }
+            }
         }
         return raise(thread,SehException{code,0,address,{info.begin(),info.end()}});
     };
@@ -282,6 +370,7 @@ std::uint32_t Runtime::run() try {
         const auto primary = ProcessApi::current_id()+1;
         setup_thread(main_,primary);
         threads_.attach(main_);
+        const auto context = await_parent();
         load(main_,"ntdll.dll",true);
         const auto base = load(main_,options_.image.filename().string(),true,true);
         auto& exe = modules_.at(base);
@@ -294,7 +383,18 @@ std::uint32_t Runtime::run() try {
         // A CLI-only PE32+ may have no native bootstrap. Enter the same
         // service through the ABI so nested P/Invoke sees a valid guest stack.
         const auto entry = exe.image->entry_rva();
-        value = entry ? main_.call(base+entry,options_.entry_args,false)
+        // A parent may have moved the first thread before it started.
+        const auto* first = context ? service_index_.find(context->rip) : nullptr;
+        if (context && !(first && first->name == "RtlUserThreadStart")) {
+            auto start = main_.cpu;
+            const auto teb = start.gs_base;
+            const auto processor = start.tsc_aux;
+            start = *context;
+            start.gs_base = teb;
+            start.tsc_aux = processor;
+            value = main_.enter(start);
+        } else if (context) value = main_.call(context->gpr[Rcx],std::array<Va,1>{context->gpr[Rdx]},false);
+        else value = entry ? main_.call(base+entry,options_.entry_args,false)
                       : main_.call(register_service("mscoree.dll","_CorExeMain"),{},false);
         if (main_.exited && !stopping_) {
             // An explicit thread exit does not terminate other threads.
@@ -358,14 +458,14 @@ bool Runtime::supports(std::string_view name) {
         "RtlAddVectoredExceptionHandler","RtlRemoveVectoredExceptionHandler",
         "RaiseException","RtlRaiseException","DebugBreak","RtlLookupFunctionEntry","RtlLookupFunctionTable","RtlVirtualUnwind","RtlCaptureContext",
         "RtlUnwind","RtlUnwindEx","RtlRestoreContext",
-        "SetUnhandledExceptionFilter","UnhandledExceptionFilter","__C_specific_handler","TlsAlloc","TlsFree","TlsGetValue",
+        "SetUnhandledExceptionFilter","UnhandledExceptionFilter","__C_specific_handler","__C_specific_handler_noexcept","TlsAlloc","TlsFree","TlsGetValue",
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
         FunctionTables::supports(name) || Com::supports(name) || Clipboard::supports(name) || InitOnce::supports(name) ||
-        SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
+        SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) ||
         name == "MsgWaitForMultipleObjects" || name == "MsgWaitForMultipleObjectsEx" ||
-        Direct2D::supports(name) || GdiPlus::supports(name) || DirectWrite::supports(name) || Graphics::supports(name) || !Gl::owner(name).empty() ||
+        Direct2D::supports(name) || GdiPlus::supports(name) || DirectWrite::supports(name) || Uniscribe::supports(name) || Graphics::supports(name) || !Gl::owner(name).empty() ||
         shell_supports(name) || Environment::supports(name) || Urls::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
         Automation::supports(name) || Text::supports(name) || Platform::supports(name) ||
@@ -480,10 +580,10 @@ Runtime::Routes Runtime::find_routes(std::string_view library, std::string_view 
     add(Route::Environment,Environment::supports(name));
     add(Route::Resources,ResourceApi::supports(name));
     add(Route::Version,VersionApi::supports(name));
-    add(Route::Digests,Digests::supports(name));
     add(Route::Com,(Com::supports(name) || (library=="ole32.dll" && name.starts_with("COM."))));
     add(Route::Clipboard,Clipboard::supports(name));
     add(Route::Gui,Gui::supports(name));
+    add(Route::Drawing,library=="gdi32.dll" && routes.has(Route::Gui));
     add(Route::Automation,(Automation::supports(name) || (library=="oleaut32.dll" && name.starts_with("AUTO."))));
     add(Route::Text,Text::supports(name));
     add(Route::Toolhelp,(Toolhelp::supports(name) || name=="DuplicateHandle" || name=="SetHandleInformation" || name=="GetHandleInformation"));
@@ -509,6 +609,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!found) throw MemoryFault(t.cpu.rip,Execute);
     if (found->hot && found->hot(*this,t)) return;
     auto service = *found;
+    std::optional<CoreOps::TimedResult> timed; // of GetOverlappedResultEx
     const auto& name = service.name;
     if (options_.trace) std::fprintf(stderr, "[%llx] %s!%s (%llx, %llx, %llx, %llx) ret=%llx\n",
         static_cast<unsigned long long>(t.cpu.gs_base >> 20),
@@ -536,7 +637,14 @@ void Runtime::dispatch(GuestThread& t) {
     else if (name == "GetOverlappedResultEx") {
         // (handle, overlapped, bytes, milliseconds, alertable). Any nonzero
         // timeout waits for completion; zero polls like bWait = FALSE.
-        t.cpu.gpr[R9] = t.cpu.gpr[R9] != 0;
+        Call request(t);
+        timed = CoreOps::await_event(*this,request,t);
+        if (t.exited) return;
+        if (timed->refused) {
+            t.complete(*timed->refused);
+            return;
+        }
+        t.cpu.gpr[R9] = timed->milliseconds != 0;
         service.name = "GetOverlappedResult";
     }
     // NtWaitForSingleObject(handle, alertable, timeout) shares the Win32 wait
@@ -602,6 +710,8 @@ void Runtime::dispatch(GuestThread& t) {
     // next time the GUI thread enters the runtime, e.g. in its message loop.
     if (vulkan_.frames_waiting() && pthread_main_np()) vulkan_.flush_frames();
     Call call(t);
+    call.msvcrt = service.library == "msvcrt.dll";
+    call.legacy_crt = call.msvcrt || service.library == "msvcr120.dll";
     if (service.library == "vulkan-1.dll") {
         const auto result = vulkan_.dispatch(name,call);
         if (!result) throw std::runtime_error("unimplemented Win64 service vulkan-1.dll!" + name);
@@ -618,6 +728,14 @@ void Runtime::dispatch(GuestThread& t) {
             static_cast<unsigned long long>(result.value_or(0)));
         if (!t.exited) t.complete(result.value_or(0));
         return;
+    }
+    // Drawing calls are frequent, and no stage before the GUI claims them.
+    if (routes.has(Route::Drawing)) {
+        const auto result = gui_.dispatch(name,call,true);
+        if (options_.trace && result) std::fprintf(stderr, "[%llx]   -> %s = %llx (error %u)\n",
+            static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
+            static_cast<unsigned long long>(*result), memory_.read<unsigned>(t.cpu.gs_base + 0x68));
+        if (result) { if (!t.exited) t.complete(*result); return; }
     }
     // Kernel handle services addressed to a host socket.
     if (routes.has(Route::HostSocket) && system_services_.owns_socket(call.arg(0))) {
@@ -746,12 +864,12 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && routes.has(Route::Environment)) result = env_.dispatch(name,call);
     if (!result && routes.has(Route::Resources)) result = resources_.dispatch(name,call);
     if (!result && routes.has(Route::Version)) result = version_.dispatch(name,call);
-    if (!result && routes.has(Route::Digests)) result = digests_.dispatch(name,call);
     if (!result && (service.library=="wininet.dll" || service.library=="winhttp.dll"))
         result = Urls::dispatch(name,call);
     if (!result && service.library=="d2d1.dll") result = d2d_.dispatch(name,call);
     if (!result && service.library=="gdiplus.dll") result = gdiplus_.dispatch(name,call);
     if (!result && service.library=="dwrite.dll") result = dwrite_.dispatch(name,call);
+    if (!result && service.library=="usp10.dll") result = uniscribe_.dispatch(name,call);
     if (!result && (service.library=="d3d11.dll" || service.library=="dxgi.dll" || service.library=="d3d9.dll" ||
                     service.library=="d3d8.dll" || service.library=="ddraw.dll"))
         result = graphics_.dispatch(name,call);
@@ -785,7 +903,7 @@ void Runtime::dispatch(GuestThread& t) {
         else result = gui_.wait_for_input(call, unsigned(count), mask, flags, timeout,
                                           count ? std::function<Va(unsigned)>(poll) : std::function<Va(unsigned)>());
     }
-    if (!result && routes.has(Route::Gui)) result = gui_.dispatch(name,call);
+    if (!result && routes.has(Route::Gui)) result = gui_.dispatch(name,call,true);
     if (!result && routes.has(Route::Automation))
         result = automation_.dispatch(name,call,t.cpu.gs_base);
     if (!result && routes.has(Route::Text)) result = Text::dispatch(name,call);
@@ -799,7 +917,11 @@ void Runtime::dispatch(GuestThread& t) {
             t.cpu.tsc_aux = threads_.virtual_processor(t.cpu.tsc_aux);
     }
     if (!result && routes.has(Route::Registry)) result = registry_.dispatch(name,call,t.cpu.gs_base);
-    if (!result && routes.has(Route::Memory)) result = vm_.dispatch(name,call);
+    if (!result && routes.has(Route::Memory)) {
+        std::optional<CoreOps::HeapTurn> turn;
+        if (heap_locks_.load(std::memory_order_acquire)) turn.emplace(*this,name,call,t);
+        result = vm_.dispatch(name,call);
+    }
     if (!result && routes.has(Route::StreamFiles))
         if (const auto index = process_.standard_stream(call.arg(0))) result = file_api_.stream(name,call,*index);
     if (!result && routes.has(Route::Files)) {
@@ -817,13 +939,18 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && routes.has(Route::CrtExtra)) result = crt_extra_api(name,call,t,service.library);
     if (!result && cxx_support_api(name,call,t,service.library)) return; // completes or raises itself
     if (!result) result = fallback_services::dispatch(service.library,name,call);
+    // Not a file: the request alone tells the outcome.
+    if (!result && name == "GetOverlappedResult") {
+        result = CoreOps::overlapped_result(*this,call,t,timed);
+        if (t.exited) return;
+    }
     // Every handle table declined the handle: report it as invalid.
     if (!result && (service.library == "kernel32.dll" || service.library == "kernelbase.dll")) {
         static constexpr std::string_view handle_services[]{
             "ReadFile","WriteFile","DuplicateHandle","GetHandleInformation","SetHandleInformation",
             "GetFileType","FlushFileBuffers","SetEndOfFile","GetFileInformationByHandle","GetFileSize",
             "GetFileSizeEx","SetFilePointer","SetFilePointerEx","LockFile","LockFileEx","UnlockFile",
-            "UnlockFileEx","GetFileTime","SetFileTime","CancelIo","CancelIoEx","GetOverlappedResult",
+            "UnlockFileEx","GetFileTime","SetFileTime","CancelIo","CancelIoEx",
             "ConnectNamedPipe","DisconnectNamedPipe","PeekNamedPipe","TransactNamedPipe","GetNamedPipeInfo",
             "SetNamedPipeHandleState","GetNamedPipeHandleStateA","GetNamedPipeHandleStateW",
             "GetNamedPipeClientProcessId","GetNamedPipeServerProcessId"};

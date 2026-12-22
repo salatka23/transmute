@@ -20,20 +20,21 @@ struct Size { int width, height; };
 struct Style {
     int height{-13}, weight{400};
     bool mono{}, italic{}, underline{}, strike{};
+    unsigned family{};   // fonts::intern, 0 for the host's interface font
+    int width{};         // average character width in pixels, 0 for the font's own
+    float stretch{1};    // horizontal scale when no width is given
+    bool aliased{};
 };
+// The linear part of a map from text space, y down, to the device.
+struct Turn {
+    double a{1}, b{}, c{}, d{1};
+    bool operator==(const Turn&) const = default;
+};
+namespace fonts { struct Layout; }
 struct Metrics {
     int ascent, descent, leading, em, average, maximum;
 };
 Metrics metrics(Style style);
-struct Family {
-    std::u16string name, full, style, script;
-    Metrics metrics;
-    bool mono, bold, italic;
-    unsigned units, charset, codepages, unicode[4];
-};
-void font_families(std::u16string_view requested, unsigned charset,
-                   const std::function<bool(const Family&)>& visitor);
-
 bool main_thread();
 void signal(); // Thread-safe AppKit wakeup for a posted guest message.
 unsigned receive(bool wait, unsigned timeout_ms = ~0u);
@@ -64,6 +65,10 @@ public:
     Size measure(std::u16string_view text, Style style = {}, std::span<int> widths = {}) const;
     void text(std::span<const Rect> clip, int x, int y, std::u16string_view text,
               Color ink, Color background, bool opaque, Style style = {});
+    // Draw laid-out text with its baseline starting at (x, y), over its
+    // cell filled with `background` when one is given.
+    void draw(std::span<const Rect> clip, double x, double y, const fonts::Layout& layout, Color ink,
+              const Color* background, const Style& style, const Turn& turn = {});
     void present();
 
 private:

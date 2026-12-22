@@ -205,10 +205,13 @@ struct FileSection::Impl {
 struct FileSection::View final : MemoryView {
     Ptr owner;
     std::span<std::byte> mapped;
+    // A Windows page offset may start inside a host page: the bytes before
+    // the view that had to be mapped with it.
+    std::size_t lead{};
     bool private_copy{};
 
     ~View() override {
-        if (!mapped.empty()) munmap(mapped.data(),mapped.size());
+        if (!mapped.empty()) munmap(mapped.data()-lead,mapped.size()+lead);
     }
     std::span<std::byte> bytes() const noexcept override { return mapped; }
     MemoryFence& fence() const noexcept override { return owner->impl_->gate; }
@@ -224,8 +227,9 @@ struct FileSection::View final : MemoryView {
             throw FileError(87, "invalid flush range");
         if (private_copy || !owner->impl_->file) return;
         if (!length) length = mapped.size() - offset;
+        offset += lead;
         const auto start = offset - offset % static_cast<std::size_t>(getpagesize());
-        if (msync(mapped.data()+start, offset-start+length, MS_SYNC)) fail("flush Windows view");
+        if (msync(mapped.data()-lead+start, offset-start+length, MS_SYNC)) fail("flush Windows view");
     }
 };
 
@@ -234,6 +238,8 @@ FileSection::~FileSection() = default;
 
 Va FileSection::size() const { return impl_->size; }
 unsigned FileSection::protection() const { return impl_->protection; }
+bool FileSection::of_file() const { return bool(impl_->file); }
+std::shared_ptr<File> FileSection::file() const { return impl_->file; }
 
 FileSection::Ptr FileSection::disk(Files& files, std::shared_ptr<File> file, Va size, unsigned protection) {
     if (size > maximum) throw FileError(8, "section too large");
@@ -248,7 +254,8 @@ FileSection::Ptr FileSection::disk(Files& files, std::shared_ptr<File> file, Va 
     p.gate.open(directory.value);
     p.storage.value = files.section_descriptor(*file,protection == 4,size);
     if (size > maximum) throw FileError(8, "section too large");
-    p.file = std::move(file);
+    // The section outlives the handle, but not the handle's sharing.
+    p.file = files.section_file(*file,protection == 4);
     p.size = size;
     p.protection = protection;
     return section;
@@ -323,17 +330,18 @@ FileSection::Ptr FileSection::pagefile(Files& files, std::u16string_view name, V
 }
 
 std::shared_ptr<MemoryView> FileSection::view(Va offset, Va length, unsigned rights, bool copy) {
-    if (!length || offset >= size() || length > size()-offset || offset % 65536)
+    if (!length || offset >= size() || length > size()-offset || offset % 4096)
         throw FileError(87,"invalid section extent");
     auto view = std::make_shared<View>();
     view->owner = shared_from_this();
     view->private_copy = copy;
     const auto bytes = round_pages(length);
-    const auto pos = (impl_->file ? 0 : data_offset) + offset;
+    view->lead = offset % static_cast<Va>(getpagesize());
+    const auto pos = (impl_->file ? 0 : data_offset) + offset - view->lead;
     // Darwin MAP_PRIVATE would detach an entire 16 KiB host page. Memory
     // implements FILE_MAP_COPY with sparse private 4 KiB guest pages instead.
-    auto* address = map_pages(impl_->storage.value,pos,bytes,!copy && (rights & Write));
-    view->mapped = {static_cast<std::byte*>(address), static_cast<std::size_t>(bytes)};
+    auto* address = map_pages(impl_->storage.value,pos,bytes+view->lead,!copy && (rights & Write));
+    view->mapped = {static_cast<std::byte*>(address)+view->lead, static_cast<std::size_t>(bytes)};
     return view;
 }
 

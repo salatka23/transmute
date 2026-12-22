@@ -2,6 +2,7 @@
 #include "win64/runtime/com_file.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/runtime/byte_locks.hpp"
 #include "win64/runtime/vm.hpp"
 
 #include <algorithm>
@@ -20,8 +21,9 @@ constexpr Guid wic_stream{0x60,0xf8,0x5f,0x13,0xb7,0x22,0xdf,0x4d,0xb0,0xf6,0x21
 constexpr Word invalid=0x80070057, bad_pointer=0x80004003, no_interface=0x80004002, no_memory=0x8007000e;
 constexpr Word bad_function=0x80030001, bad_handle=0x80030006, bad_address=0x80030009;
 constexpr Word write_fault=0x8003001d, medium_full=0x80030070, bad_flag=0x800300ff;
-constexpr Word access_denied=0x80030005;
+constexpr Word access_denied=0x80030005, lock_violation=0x80030021;
 constexpr Word wrong_state=0x88982f04, not_initialized=0x88982f0c, not_implemented=0x80004001;
+constexpr Word seek_error=0x80030019, owner_gone=no_memory; // the program freed the handle
 constexpr std::string_view prefix="COM.Stream.";
 constexpr Va chunk_size=65536, movable_zeroed=0x42;
 struct StreamError { Word code; };
@@ -38,17 +40,21 @@ struct Stat {
 static_assert(sizeof(Stat)==80 && offsetof(Stat,mode)==48);
 
 // https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-createstreamonhglobal
-// The movable guest handle, including all GlobalLock and GlobalReAlloc
+// The guest handle, movable or fixed, including all GlobalLock and GlobalReAlloc
 // bookkeeping, is shared by the stream and clones. No host storage aliases it.
 struct Storage {
     VirtualMemory& vm;
     Memory& memory;
-    Va handle{};
+    mutable Va handle{};
     Va borrowed{},capacity{};
     bool owner{},shell{};
     std::shared_ptr<File> file;
+    std::vector<Va> empty_locks; // the starts of locked regions without a byte
     Word mode{};
-    bool can_read() const { return !file || (mode&3)!=1; }
+    bool plain{}; // a file stream of SHCreateStreamOnFile, not one of WIC
+    // The stream of CreateStreamOnHGlobal, whose positions have 32 bits.
+    bool global() const { return !file && !shell && !borrowed; }
+    bool can_read() const { return !file || plain || (mode&3)!=1; }
     bool can_write() const { return !file || (mode&3)!=0; }
     Storage(VirtualMemory& vm, Memory& memory) : vm(vm), memory(memory) {}
 
@@ -56,7 +62,7 @@ struct Storage {
         const std::array args{handle,value,flags};
         Call nested(memory,args);
         const auto result=vm.dispatch(name,nested).value();
-        if (name=="GlobalSize" && nested.error()) throw StreamError{bad_handle};
+        if (name=="GlobalSize" && nested.error()) throw StreamError{owner_gone};
         return result;
     }
 
@@ -76,7 +82,10 @@ struct Storage {
         if (bytes>UINT32_MAX) return bad_function;
         if (bytes==size()) return 0;
         if (borrowed) return medium_full;
-        return call("GlobalReAlloc",bytes,movable_zeroed)==handle ? 0u : medium_full;
+        // A fixed block may have to move, which gives it another handle.
+        const auto moved=call("GlobalReAlloc",bytes,movable_zeroed);
+        if (moved) handle=moved;
+        return moved ? 0u : medium_full;
     }
 
     struct Access {
@@ -84,7 +93,7 @@ struct Storage {
         const Va address;
         explicit Access(const Storage& storage)
             : storage(storage), address(storage.borrowed ? storage.borrowed : storage.call("GlobalLock")) {
-            if (!address || address==storage.handle) throw StreamError{bad_handle};
+            if (!address) throw StreamError{owner_gone};
         }
         ~Access() { if (!storage.borrowed) storage.call("GlobalUnlock"); }
     };
@@ -128,6 +137,7 @@ struct Stream {
         return base<length ? std::min(length-base,limit) : 0;
     }
     Word resize(Va bytes) const {
+        if (!imaging && storage->global()) bytes=Word(bytes);
         if (parent) return bytes==size() ? 0u : medium_full;
         return storage->resize(bytes);
     }
@@ -192,6 +202,15 @@ struct Stream {
         return 0;
     }
     Word seek(Va distance,Word origin,Va out) {
+        if (!imaging && storage->global()) {
+            // Only the low half of the distance counts, with its sign.
+            const auto anchor=origin==1 ? position : origin==2 ? size() : 0;
+            const auto next=std::int64_t(anchor)+std::int32_t(Word(distance));
+            const bool good=origin<=2 && next>=0 && next<=std::int64_t(UINT32_MAX);
+            if (out) storage->memory.write(out,good ? Va(next) : position);
+            if (good) position=Va(next);
+            return good ? 0u : seek_error;
+        }
         if (origin>2) return bad_function;
         // SEEK_SET interprets the 64-bit displacement as unsigned.
         Va next=distance;
@@ -281,7 +300,8 @@ struct Com::NativeStreams {
         constexpr Word create=0x1000;
         const auto access=mode&3u;
         if ((mode&~(create|0x73u)) || access==3) return bad_flag;
-        const auto desired=(access==1 ? 0u : 0x80000000u)|(access ? 0x40000000u : 0u);
+        // A stream for writing can read its file too.
+        const auto desired=(access==1 && !storage.plain ? 0u : 0x80000000u)|(access ? 0x40000000u : 0u);
         Word share{};
         switch (mode&0x70) {
         case 0x10: share=0; break; // STGM_SHARE_EXCLUSIVE
@@ -304,7 +324,7 @@ struct Com::NativeStreams {
     // https://learn.microsoft.com/windows/win32/api/shlwapi/nf-shlwapi-shcreatememstream
     Va memory_stream(Call& c) {
         const auto source=c.arg(0);
-        const auto count=Word(c.arg(1));
+        const auto count=source ? Word(c.arg(1)) : 0u;
         if (count) check_source(c.memory,source,count);
         auto storage=std::make_shared<Storage>(vm,c.memory);
         const std::array<Va,2> args{movable_zeroed,count};
@@ -329,13 +349,22 @@ struct Com::NativeStreams {
         if (!output) return bad_pointer;
         auto& m=c.memory;
         m.write<Va>(output,0);
+        if (!c.arg(0) && name.ends_with('A')) return 0x80070003; // ERROR_PATH_NOT_FOUND
         if (!owner.files_ || !c.arg(0) || (extended && c.arg(4))) return invalid;
-        const auto mode=Word(c.arg(1));
+        auto mode=Word(c.arg(1));
+        // STGM_TRANSACTED, STGM_CONVERT and STGM_DELETEONRELEASE. The simple
+        // form refuses them. The extended one takes the last two but gives
+        // them no effect: the file stays after the release. We do not
+        // implement transactions, so that a commit is never pretended.
+        constexpr Word transacted=0x10000, convert=0x20000, delete_on_release=0x04000000;
+        if (mode&(extended ? transacted : transacted|convert|delete_on_release)) return invalid;
+        mode&=~(convert|delete_on_release);
         const auto attributes=extended ? Word(c.arg(2)) : 0u;
         const auto path=stream_files::name(c,c.arg(0),name.ends_with('A'));
         if (path.empty()) return invalid;
         auto storage=std::make_shared<Storage>(vm,m);
         const bool create_new=extended && Word(c.arg(3));
+        storage->plain=true;
         if (const auto status=open_file(*storage,path,mode,attributes,create_new)) return status;
         return publish(storage,0,output);
     }
@@ -375,10 +404,7 @@ struct Com::NativeStreams {
             storage->handle=vm.dispatch("GlobalAlloc",allocate).value();
             if (!storage->handle) return no_memory;
             storage->owner=true; // undo the allocation on construction failure
-        } else {
-            Storage::Access check(*storage);
-            if (storage->size()>UINT32_MAX) return invalid;
-        }
+        } else if (storage->size()>UINT32_MAX) return invalid;
         const auto result=publish(storage,0,out);
         if (!result) storage->owner=Word(c.arg(1))!=0;
         return result;
@@ -504,7 +530,10 @@ struct Com::NativeStreams {
             written+=accepted;
             if (writes) m.write(writes,written);
             if (result>>31) return result;
-            if (accepted!=count) return write_fault;
+            if (accepted!=count) {
+                if (source->storage->global() && !source->imaging) break; // the counts tell
+                return write_fault;
+            }
         }
         return 0;
     }
@@ -554,14 +583,19 @@ struct Com::NativeStreams {
         case 3: case 4: {
             const auto buffer=c.arg(1), counter=c.arg(3);
             const auto count=Word(c.arg(2));
+            const bool plain=stream->storage->plain;
+            if (plain && slot==4 && !stream->storage->can_write()) return access_denied;
             if (counter) memory.write<Word>(counter,0);
+            if (plain && !count) return 0;
             if (!buffer) return bad_address;
             if (slot==3) {
-                const auto actual=stream->read(buffer,count);
+                Va actual{};
+                try { actual=stream->read(buffer,count); }
+                catch (const StreamError& e) { if (e.code!=owner_gone) throw; }
                 if (counter) memory.write(counter,Word(actual));
-                // The HGLOBAL implementation has a special zero-byte EOF
-                // result. Shell streams and IWICStream follow S_FALSE.
-                if (!actual && !stream->storage->shell && !stream->imaging) return 0;
+                // The HGLOBAL implementation never says that it came short.
+                // Shell streams and IWICStream follow S_FALSE.
+                if (stream->storage->global() && !stream->imaging) return 0;
                 return actual==count ? 0 : 1;
             }
             const auto before=stream->position;
@@ -574,14 +608,41 @@ struct Com::NativeStreams {
             if (counter) memory.write(counter,Word(stream->position-before));
             return result;
         }
-        case 5: return stream->seek(c.arg(1),Word(c.arg(2)),c.arg(3));
+        case 5:
+            if (stream->storage->plain && Word(c.arg(2))>2) return invalid;
+            return stream->seek(c.arg(1),Word(c.arg(2)),c.arg(3));
         case 6: return stream->resize(c.arg(1));
-        case 7: return copy(c,lock,stream);
+        case 7:
+            if (stream->storage->plain && !c.arg(2)) {
+                for (const auto count : {c.arg(3),c.arg(4)}) if (count) memory.write<Va>(count,0);
+                return 0;
+            }
+            return copy(c,lock,stream);
         case 8:
             if (stream->storage->file && stream->storage->can_write()) stream->storage->file->flush();
             return 0;
-        case 9: return 0; // Direct mode has no transacted changes to revert.
-        case 10: case 11: return bad_function; // no region locks
+        case 9: // Direct mode has no transacted changes to revert.
+            return stream->storage->plain ? not_implemented : 0u;
+        case 10: case 11: {
+            if (!stream->storage->plain) return bad_function; // no region locks
+            if (!c.arg(2)) { // an empty region excludes nobody
+                auto& empty=stream->storage->empty_locks;
+                if (slot==10) return empty.push_back(c.arg(1)), 0;
+                const auto lock_at=std::ranges::find(empty,c.arg(1));
+                if (lock_at==empty.end()) return lock_violation;
+                return empty.erase(lock_at), 0;
+            }
+            auto& locks=stream->storage->file->byte_locks();
+            try {
+                static const std::atomic<bool> never{false};
+                if (slot==10) locks.acquire(c.arg(1),c.arg(2),true,true,false,never);
+                else locks.release(c.arg(1),c.arg(2));
+            } catch (const FileError& e) {
+                if (e.code==33 || e.code==158) return lock_violation;
+                throw;
+            }
+            return 0;
+        }
         case 12: {
             if (!c.arg(1)) return bad_address;
             if (Word(c.arg(2))>2) return bad_flag;
@@ -602,6 +663,7 @@ struct Com::NativeStreams {
         case 13:
             if (!c.arg(1)) return bad_address;
             memory.write<Va>(c.arg(1),0);
+            if (stream->storage->plain) return not_implemented;
             return publish(stream->storage,stream->position,c.arg(1),stream->imaging,stream.get());
         default: return invalid;
         }

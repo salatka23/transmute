@@ -28,6 +28,7 @@ public:
     // The name below \Device\NamedPipe, or null for a bad handle.
     std::optional<std::u16string> name(Va token);
     void request_stop();
+    bool cancel_wait(unsigned thread); // ends a synchronous request of that thread
 
 private:
     struct Impl;

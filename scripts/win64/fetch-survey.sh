@@ -101,4 +101,10 @@ fetch mpg123 https://www.mpg123.de/download/win64/1.32.10/mpg123-1.32.10-x86-64.
     3299edc2a29bb0b4a2015d1c2e2492c33575b21a66a021f58b9d2b79fdf6ba81 zip
 fetch openmpt https://download.openmpt.org/archive/openmpt/1.31/OpenMPT-1.31.15.00-portable-amd64.zip \
     9014a70b6c03344184d1e837586a6bfb0bf83d0cb3a83b9a4e21fd6dd2ef8588 zip
+# Text and imaging (feat/gdi-dwrite-crashes): Scintilla draws with GDI or
+# with DirectWrite and Direct2D; JPEGView draws with GDI and GDI+.
+fetch scite https://www.scintilla.org/wscite570.zip \
+    2a3913b267d1b243715751fa25231bf0dc0cee023823d12311358e08349133f9 zip
+fetch jpegview "$gh/sylikc/jpegview/releases/download/v1.3.46/JPEGView_1.3.46.zip" \
+    ba71d5983b6c9e2dc55abbec0da53be54e67cf3251d6e9d2d8be82fe7d85bbe5 zip
 echo "survey programs ready in $dir"

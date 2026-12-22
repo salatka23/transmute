@@ -41,15 +41,15 @@ bool Platform::supports(std::string_view name) {
         "GetSystemTimePreciseAsFileTime","QueryPerformanceCounter","QueryPerformanceFrequency",
         "GetTickCount","GetTickCount64","GetProcessAffinityMask","SetProcessAffinityMask",
         "GetProcessTimes","SetConsoleCtrlHandler","GetACP","GetOEMCP",
-        "OpenProcessToken","LookupPrivilegeValueW","DuplicateToken","DuplicateTokenEx","OpenThreadToken",
+        "OpenProcessToken","DuplicateToken","DuplicateTokenEx","OpenThreadToken",
         "ImpersonateSelf","RevertToSelf","MapGenericMask",
         "InitializeSecurityDescriptor","GetSecurityDescriptorControl",
         "SetSecurityDescriptorDacl","GetSecurityDescriptorDacl",
         "AllocateAndInitializeSid","FreeSid","GetSidSubAuthority","GetSidSubAuthorityCount",
         "GetLengthSid","IsValidSid","EqualSid","CheckTokenMembership",
-        "LookupPrivilegeValueA","AdjustTokenPrivileges","GetTokenInformation","CloseHandle",
+        "AdjustTokenPrivileges","GetTokenInformation","CloseHandle",
         "SystemFunction036","RtlGenRandom","InitializeSListHead","QueryDepthSList",
-        "InterlockedPushEntrySList","InterlockedPopEntrySList","InterlockedFlushSList",
+        "InterlockedPushEntrySList","InterlockedPopEntrySList","InterlockedFlushSList","InterlockedPushListSListEx",
         "EncodePointer","DecodePointer","IsDebuggerPresent"
     };
     return std::ranges::find(api,name) != std::end(api) || Locale::supports(name);
@@ -163,12 +163,6 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         }
         m.write<unsigned>(c.arg(1),bool(flags&present));
         return 1;
-    }
-    if (name == "LsaOpenPolicy") {
-        // The guest has no authority over local or remote security policy.
-        // Return NTSTATUS directly, without changing Win32 last error.
-        if (!c.arg(1) || !c.arg(3)) return 0xc000000du;
-        return 0xc0000022u;
     }
     if (name == "GetUserNameExW" || name == "GetUserNameExA") {
         // EXTENDED_NAME_FORMAT on a standalone workstation: only the SAM
@@ -289,7 +283,7 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
     if (name == "IsDebuggerPresent") return 0;
     if (name == "InitializeSListHead" || name == "QueryDepthSList" ||
         name == "InterlockedPushEntrySList" || name == "InterlockedPopEntrySList" ||
-        name == "InterlockedFlushSList") {
+        name == "InterlockedFlushSList" || name == "InterlockedPushListSListEx") {
         // The aligned Win64 head carries a depth and sequence number beside
         // a 16-byte-aligned first entry. Serialize native list operations.
         const auto p = c.arg(0);
@@ -306,9 +300,15 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
             m.write(c.arg(1),first);
             head[1] = c.arg(1);
             ++count;
+        } else if (name == "InterlockedPushListSListEx") { // (head, first, last, count)
+            m.write(c.arg(2),first);
+            head[1] = c.arg(1);
+            count = std::uint16_t(count+c.arg(3));
         } else if (first) {
-            head[1] = name == "InterlockedFlushSList" ? 0 : m.read<Va>(first);
-            count = head[1] ? count-1 : 0;
+            // A pop counts down from whatever depth the list was given.
+            const bool flush = name == "InterlockedFlushSList";
+            head[1] = flush ? 0 : m.read<Va>(first);
+            count = flush ? 0 : count-1;
         } else return 0;
         head[0] = ((head[0] + 65536) & ~Va{65535}) | count;
         m.write(p,head);
@@ -375,8 +375,15 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         if (c.arg(0) != ~Va{}) return fail(6);
         std::lock_guard lock(mutex_);
         if (next_token_ == 0x70000) return fail(4);
+        // Generic rights and MAXIMUM_ALLOWED become the token's own rights.
+        auto access = static_cast<unsigned>(c.arg(1));
+        constexpr unsigned everything = 0xf01ff;
+        if (access & 0x12000000) access |= everything;
+        if (access & 0x80000000) access |= 0x20008; // TOKEN_READ
+        if (access & 0x40000000) access |= 0x200e0; // TOKEN_WRITE
+        if (access & 0x20000000) access |= 0x20000; // TOKEN_EXECUTE
         m.write(c.arg(2),next_token_);
-        tokens_.emplace(next_token_++,static_cast<unsigned>(c.arg(1)));
+        tokens_.emplace(next_token_++,access & ~0xf2000000u);
         return 1;
     }
     if (name == "DuplicateToken" || name == "DuplicateTokenEx") {
@@ -425,23 +432,8 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
     }
     if (name == "CloseHandle" && c.arg(0) >= 0x60000 && c.arg(0) < 0x70000) {
         std::lock_guard lock(mutex_);
+        default_dacls_.erase(c.arg(0));
         return tokens_.erase(c.arg(0)) ? 1 : fail(6);
-    }
-    if (name == "LookupPrivilegeValueW" || name == "LookupPrivilegeValueA") {
-        if (c.arg(0)) return fail(53);
-        std::u16string priv;
-        if (name.back() == 'A') {
-            auto text = c.narrow(c.arg(1));
-            priv.assign(text.begin(),text.end());
-        } else priv = c.wide(c.arg(1));
-        for (auto& ch : priv) if (ch >= 'A' && ch <= 'Z') ch += 'a'-'A';
-        constexpr std::pair<std::u16string_view,Va> known[]{
-            {u"selockmemoryprivilege",4}, {u"sesecurityprivilege",8}, {u"sebackupprivilege",17},
-            {u"serestoreprivilege",18}, {u"seshutdownprivilege",19}, {u"sedebugprivilege",20},
-            {u"semanagevolumeprivilege",28}, {u"secreatesymboliclinkprivilege",35}
-        };
-        for (auto [key,id] : known) if (key == priv) { m.write(c.arg(2),id); return 1; }
-        return fail(1313);
     }
     if (name == "AdjustTokenPrivileges" || name == "GetTokenInformation") {
         std::lock_guard lock(mutex_);
@@ -485,6 +477,13 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
                 return sids_result(16,{user},[&](auto& p) { m.write(out,std::array<Va,2>{p[0],0}); });
             if (cls == 4 || cls == 5) // TokenOwner, TokenPrimaryGroup
                 return sids_result(8,{cls == 4 ? user : none},[&](auto& p) { m.write<Va>(out,p[0]); });
+            if (cls == 6) { // TokenDefaultDacl: the user and SYSTEM, full access
+                std::vector<std::uint8_t> acl{2,0,64,0,2,0,0,0, 0,0,36,0,0,0,0,0x10};
+                acl.insert(acl.end(),user.begin(),user.end());
+                acl.insert(acl.end(),{0,0,20,0,0,0,0,0x10,1,1,0,0,0,0,0,5,18,0,0,0});
+                if (const auto set = default_dacls_.find(c.arg(0)); set != default_dacls_.end()) acl = set->second;
+                return sids_result(8,{acl},[&](auto& p) { m.write<Va>(out,acl.empty() ? 0 : p[0]); });
+            }
             if (cls == 2) { // TokenGroups: None, Everyone, Users, Interactive, Authenticated Users
                 std::vector<std::vector<std::uint8_t>> groups{none,{1,1,0,0,0,0,0,1,0,0,0,0},
                     {1,2,0,0,0,0,0,5,32,0,0,0,0x21,2,0,0},{1,1,0,0,0,0,0,5,4,0,0,0},

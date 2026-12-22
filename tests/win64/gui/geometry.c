@@ -145,8 +145,10 @@ int entry(void) {
     SLOT(fetch,disk,17)(disk,&saved_ellipse);
     SLOT(fetch,round_box,17)(round_box,&saved_round);
     if (saved_ellipse.center.x!=34 || saved_ellipse.rx!=4 || saved_round.box.t!=25 ||
-        saved_round.ry!=3 || SLOT(measure,disk,13)(disk,0,.25f,&value) ||
-        !(value>50.265f && value<50.266f) ||
+        saved_round.ry!=3 || SLOT(measure,disk,13)(disk,0,.0005f,&value) ||
+        !(value>50.25f && value<50.28f) ||
+        // Curves count as lines within the tolerance; a huge one leaves a square.
+        SLOT(measure,disk,13)(disk,0,100,&value) || !(value>31.999f && value<32.001f) ||
         SLOT(measure,disk,14)(disk,0,.25f,&value) || !(value>25.132f && value<25.133f)) return 9;
     if (D2D1CreateFactory(0,&factory_id,0,&alien) ||
         SLOT(make,alien,5)(alien,&source,&other) || RELEASE(alien)!=1) return 10;

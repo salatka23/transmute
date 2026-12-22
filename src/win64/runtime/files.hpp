@@ -88,6 +88,7 @@ private:
 // file table belong to this guest process, independent of Darwin's cwd.
 class Files {
 public:
+    static constexpr std::u16string_view volume_guid = u"Volume{5452414e-534d-5554-4500-000000000001}";
     // Extra NT create semantics. An optional root is a pinned guest directory
     // handle, never a host path or the process's current working directory.
     struct NativeOpen {
@@ -108,7 +109,8 @@ public:
     // shares the stream's position. Other kinds of stream are not files.
     std::shared_ptr<File> standard_stream(unsigned index);
     FileSpace space() const;
-    std::vector<FileInfo> find(std::u16string_view pattern) const;
+    // The entries "." and ".." come first where the caller asks for them.
+    std::vector<FileInfo> find(std::u16string_view pattern, bool dots = false) const;
     std::vector<FileInfo> find(const File& directory, std::u16string_view pattern) const;
     void move(std::u16string_view from, std::u16string_view to, bool replace = false);
     void rename(const File& object, std::u16string_view name, std::uint32_t flags, const File* root = nullptr);
@@ -143,6 +145,9 @@ private:
     friend class darwin::Identifiers;
     friend class darwin::PipeDirectory;
     int state_directory() const;
+    // The same file for a section, which only keeps others from forbidding
+    // writes while it can write itself.
+    std::shared_ptr<File> section_file(const File& file, bool write);
     int section_descriptor(const File& file, bool writable, std::uint64_t& size) const;
     friend class Registry;
     friend class Gui; // Per-prefix virtual display preferences.
@@ -168,12 +173,14 @@ private:
     // returns true to atomically replace the previous state.
     void update_state(std::string_view name, std::size_t limit,
                       const std::function<bool(std::vector<std::byte>&)>& edit);
-    std::vector<FileInfo> enumerate_directory(int dir, bool root, std::u16string_view glob) const;
+    std::vector<FileInfo> enumerate_directory(int dir, bool root, std::u16string_view glob, bool dots) const;
     using Path = std::vector<std::u16string>;
     static Path resolve(std::u16string_view path, const Path& cwd, bool pattern = false,
                         bool wildcards = false);
     static std::u16string full_name(const Path& path);
     static bool matches(std::u16string_view pattern, std::u16string_view name);
+    static std::u16string lexical_path(std::u16string_view input, std::u16string_view current);
+    static std::u16string search_expression(std::u16string pattern, bool final_dot);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

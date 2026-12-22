@@ -51,6 +51,9 @@ public:
 private:
     std::shared_ptr<Offer> retire();
     unsigned render(Call&,Va thread,unsigned id,std::unique_lock<std::mutex>& lock);
+    void add_converted();
+    void drop_converted();
+    unsigned convert(Call&,Va thread,unsigned id,std::unique_lock<std::mutex>& lock);
     void notify(Memory&);
     VirtualMemory& vm_;
     Gui& gui_;
@@ -58,6 +61,8 @@ private:
     std::vector<std::u16string> formats_;
     std::map<std::u16string,unsigned> names_;
     std::vector<std::pair<unsigned,Va>> contents_;
+    // Formats the system makes, and the format each one is made from.
+    std::map<unsigned,unsigned> converted_;
     std::set<Va> listeners_;
     Va thread_{}, window_{}, owner_{}, viewer_{};
     unsigned serial_{1};

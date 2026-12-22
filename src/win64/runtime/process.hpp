@@ -4,7 +4,9 @@
 #include "win64/child_report.hpp"
 #include "win64/runtime/wait_source.hpp"
 
+#include <array>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,6 +20,7 @@ class File;
 class Environment;
 class CompletionPorts;
 class ObjectNames;
+namespace darwin { class Child; }
 
 // Microsoft CRT parsing rules, including the special program-name field.
 std::vector<std::u16string> split_command_line(std::u16string_view command);
@@ -37,6 +40,7 @@ public:
     ProcessApi(const ProcessApi&) = delete;
     ProcessApi& operator=(const ProcessApi&) = delete;
 
+    void trace_children(); // children print their service calls too
     // Children of a `--network host` process use the host network too.
     // `group` names the private network a child joins (unused with host).
     void inherit_network(bool host, std::function<std::string()> group);
@@ -51,10 +55,16 @@ public:
     // canonical guest path retained at launch, even after its image is moved.
     std::optional<std::u16string> inspect_process(Va token, unsigned required_access) const;
     std::uint32_t allocate_thread_id();
+    bool cancel_wait(unsigned thread); // CancelSynchronousIo
+    // The process or primary thread behind a handle of this table; no child
+    // for this process itself. Empty for other handles.
+    struct Remote { std::shared_ptr<darwin::Child> child; bool thread; std::uint32_t access; };
+    std::optional<Remote> remote(Va handle) const;
     // NtQueryInformationProcess on a handle from this table. Returns the
     // NTSTATUS for a child; nullopt when the handle names this process.
     std::optional<Va> query_process(Call& call);
-    void bind_parameters(Va parameters);
+    // `narrow`: the ANSI title and desktop name of STARTUPINFO.
+    void bind_parameters(Va parameters, std::array<Va,2> narrow);
     // A console-subsystem image starts with a console. The session is
     // created on first use of CONIN$ or CONOUT$; the standard handles are
     // whatever the host supplied.

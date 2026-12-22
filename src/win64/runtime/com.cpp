@@ -78,6 +78,15 @@ bool registered_id(const Registry* registry, std::u16string name, Guid& result) 
 
 } // namespace
 
+Guid Com::treated_as(Guid id) const {
+    // A chain of replacements is followed, but not around in circles.
+    for (unsigned hop=0;registry_ && hop<8;++hop) {
+        const auto other=registry_->class_string(class_key(id)+u"\\TreatAs",u"",true);
+        if (!other || !parse(*other,id)) break;
+    }
+    return id;
+}
+
 std::u16string Com::class_key(const Guid& id) {
     return std::u16string(u"CLSID\\")+format(id).data();
 }

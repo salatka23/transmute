@@ -61,7 +61,12 @@ int main(void) {
     if (!CloseHandle(file) || query(file,&io,buf,8,14) != 0xc0000008) return 34;
     HANDLE dir = CreateFileA("nt",GENERIC_READ,3,NULL,OPEN_EXISTING,0x02000000,NULL);
     if (dir == INVALID_HANDLE_VALUE || list(dir,NULL,NULL,NULL,&io,buf,sizeof buf,12,TRUE,NULL,TRUE)) return 35;
-    if (io.info < 22 || ((DWORD*)buf)[2] != 10 || memcmp((BYTE*)buf+12,L"alpha",10)) return 36;
+    // A directory lists itself and its parent first.
+    if (io.info < 14 || ((DWORD*)buf)[2] != 2 || memcmp((BYTE*)buf+12,L".",2)) return 36;
+    if (list(dir,NULL,NULL,NULL,&io,buf,sizeof buf,12,TRUE,NULL,FALSE) ||
+        ((DWORD*)buf)[2] != 4 || memcmp((BYTE*)buf+12,L"..",4)) return 47;
+    if (list(dir,NULL,NULL,NULL,&io,buf,sizeof buf,12,TRUE,NULL,FALSE)) return 48;
+    if (io.info < 22 || ((DWORD*)buf)[2] != 10 || memcmp((BYTE*)buf+12,L"alpha",10)) return 49;
     if (list(dir,NULL,NULL,NULL,&io,buf,sizeof buf,12,TRUE,NULL,FALSE) != 0x80000006) return 37;
     if (!CloseHandle(dir) || !DeleteFileA("nt\\alpha") || !RemoveDirectoryA("nt")) return 38;
     printf("NT process=1 cpu=8 page=4096 file=5 seek=2 entry=alpha\n");

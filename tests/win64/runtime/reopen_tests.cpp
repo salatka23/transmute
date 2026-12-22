@@ -109,7 +109,7 @@ void identity(const fs::path& drive,const fs::path& outside) {
           "failed temporary name left a file");
     check(!p("GetTempFileNameW",{path,prefix,0,0}) && fs::is_empty(drive/"Temp"),"null output created file");
     p.name(path,u"C:\\..\\outside");
-    check(!p("GetTempFileNameW",{path,prefix,0,out}) && p.error==5,"temporary path escaped prefix");
+    check(!p("GetTempFileNameW",{path,prefix,0,out}) && p.error==267,"temporary path escaped prefix");
     p.name(path,u"C:\\Temp");
     Va n;
     const auto first=p.temp(n);
@@ -139,10 +139,11 @@ void contend(const fs::path& drive) {
             for (unsigned j=0;j<per_client;++j) {
                 Va n;
                 auto name=p.temp(n);
-                unsigned expected{};
                 const auto leaf=utf8(name.substr(8));
-                check(leaf.size()==11 && leaf.starts_with("WiN") && leaf.ends_with(".TMP")
-                      && std::sscanf(leaf.c_str()+3,"%4X",&expected)==1 && n==expected,
+                // The number has no leading zeros; the clock chooses the first one.
+                char expected[16];
+                std::snprintf(expected,sizeof expected,"WiN%X.TMP",unsigned(n));
+                check(n && n<65536 && leaf==expected,
                       "prefix truncation or hexadecimal suffix");
                 check(fs::file_size(drive/"Temp"/leaf)==0,"missing empty file");
                 check(results[i].insert(name).second,"same-process duplicate");

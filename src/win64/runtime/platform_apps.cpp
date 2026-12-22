@@ -20,7 +20,7 @@ using Dword = std::uint32_t;
 using Context = CoreOps::Context;
 using Handler = CoreOps::Handler;
 using Entry = CoreOps::Entry;
-constexpr std::string_view K = "kernel32.dll", N = "ntdll.dll", A = "advapi32.dll";
+constexpr std::string_view K = "kernel32.dll", N = "ntdll.dll";
 
 struct Snapshots {
     std::mutex mutex;
@@ -108,10 +108,6 @@ std::span<const CoreOps::Entry> CoreOps::platform_apps() {
             if (needed && x.arg32(3) != needed) return x.fail(24);
             return 1;
         }},
-        {K,"UnmapViewOfFileEx",[](Context& x) -> Va {
-            if (x.arg32(1) & ~3u) return x.fail(87);
-            return invoke(x,K,"UnmapViewOfFile",{x.arg(0)});
-        }},
         {K,"GenerateConsoleCtrlEvent",[](Context& x) -> Va {
             if (x.arg32(0) > 1) return x.fail(87);
             const auto group = x.arg32(1);
@@ -135,22 +131,6 @@ std::span<const CoreOps::Entry> CoreOps::platform_apps() {
         }},
         {N,"RtlGetLastNtStatus",[](Context& x) -> Va { return x.m.read<Dword>(x.t.cpu.gs_base+0x1250); }},
 
-        {A,"LsaNtStatusToWinError",[](Context& x) { return invoke(x,N,"RtlNtStatusToDosError",{x.arg32(0)}); }},
-        {A,"RegSaveKeyW",[](Context&) -> Va { return 1314; }}, // ERROR_PRIVILEGE_NOT_HELD
-        {A,"RegSaveKeyA",[](Context&) -> Va { return 1314; }},
-        {A,"RegSaveKeyExW",[](Context&) -> Va { return 1314; }},
-        {A,"RegConnectRegistryW",[](Context& x) -> Va {
-            if (x.arg(0) && x.m.read<char16_t>(x.arg(0))) return 53; // ERROR_BAD_NETPATH
-            if (!x.arg(2)) return 87;
-            x.m.write<Va>(x.arg(2),x.arg(1));
-            return 0;
-        }},
-        {A,"RegConnectRegistryA",[](Context& x) -> Va {
-            if (x.arg(0) && x.m.read<char>(x.arg(0))) return 53;
-            if (!x.arg(2)) return 87;
-            x.m.write<Va>(x.arg(2),x.arg(1));
-            return 0;
-        }},
         {"cfgmgr32.dll","CM_Open_DevNode_Key",[](Context&) -> Va { return 0x0d; }}, // CR_NO_SUCH_DEVINST
 
         {"imm32.dll","ImmGetConversionStatus",[](Context& x) -> Va {
@@ -163,26 +143,6 @@ std::span<const CoreOps::Entry> CoreOps::platform_apps() {
         {"imm32.dll","ImmGetIMEFileNameA",zero},
         {"imm32.dll","ImmGetIMEFileNameW",zero},
 
-        {"shlwapi.dll","PathIsDirectoryEmptyW",[](Context& x) -> Va {
-            if (!x.arg(0)) return 0;
-            auto path = x.c.wide(x.arg(0));
-            if (path.empty()) return 0;
-            if (path.back() != u'\\') path += u'\\';
-            path += u'*';
-            const auto data = scratch(x,2048);
-            const Va pattern = data.address+592;
-            if (path.size() > 700) return 0;
-            x.m.write(pattern,path.c_str(),(path.size()+1)*2);
-            const auto find = invoke(x,K,"FindFirstFileW",{pattern,data.address});
-            if (find == ~Va{}) return 0;
-            bool empty = true;
-            do {
-                const auto name = x.c.wide(data.address+44,260);
-                empty = name == u"." || name == u"..";
-            } while (empty && Dword(invoke(x,K,"FindNextFileW",{find,data.address})));
-            invoke(x,K,"FindClose",{find});
-            return empty;
-        }},
         {"shlwapi.dll","AssocQueryKeyA",[](Context&) -> Va { return 0x80070483; }}, // ERROR_NO_ASSOCIATION
         {"shlwapi.dll","AssocQueryKeyW",[](Context&) -> Va { return 0x80070483; }},
 

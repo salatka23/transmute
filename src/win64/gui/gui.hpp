@@ -20,6 +20,7 @@ class Files;
 class ResourceApi;
 namespace gdi { struct Target; class Bitmaps; }
 namespace presentation { class Endpoint; }
+namespace richedit { struct Hooks; }
 
 // Scalar, process-local messages for the offscreen guest queue. Class names
 // are matched at delivery so a script can span creation of new controls.
@@ -50,7 +51,8 @@ public:
     Gui& operator=(const Gui&) = delete;
 
     static bool supports(std::string_view name);
-    std::optional<Va> dispatch(std::string_view name, Call& call);
+    // `known` skips the check that this name belongs here.
+    std::optional<Va> dispatch(std::string_view name, Call& call, bool known = false);
     GuiStats statistics() const;
 
     // MsgWaitForMultipleObjects(Ex) for the calling thread. `poll` waits on
@@ -82,6 +84,10 @@ public:
     // File dialogs share the guest process's drive and current directory.
     void bind_files(Files& files);
 
+    // Services outside USER32 and GDI32 that RichEdit's COM objects use. The
+    // font, key state and drawing hooks are filled in here.
+    void bind_richedit(richedit::Hooks hooks);
+
     // Shell pickers share the standard dialog's explicit offscreen events.
     struct FolderHooks {
         std::function<void(Va,bool,std::u16string_view)> notify;
@@ -95,6 +101,9 @@ public:
     // Safe for shell lookups on workers. This does not create a host DC,
     // start AppKit or touch a window. Only the returned HICON is owned.
     shell_images::Handles shell_icon(shell_images::Glyph glyph, unsigned flags);
+    Va shell_list(int side);
+    void bind_shell_lists(std::function<Va(int side)> allocate);
+    Va shell_glyph(shell_images::Glyph glyph, int width, int height);
 
     // A native compositor may borrow a DC only for a synchronous draw on
     // the GUI thread. Neither the surface nor the clip may escape the visit.
@@ -115,7 +124,7 @@ public:
 
     // A system DLL that registers window classes (riched20, msftedit,
     // riched32) was loaded.
-    void library_loaded(std::string_view library);
+    void library_loaded(std::string_view library, Va base);
 
     // DirectInput reads devices, not messages. `observe` runs inside USER
     // and must not call back into it.

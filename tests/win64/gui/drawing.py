@@ -103,8 +103,6 @@ def winding(x, y):
 
 def mixing(x, y):
     d = seed(x, y)
-    if y == 12 and 3 <= x < 39:
-        return d & 0xffffff
     if 19 <= y <= 23 and not (20 <= x < 23 and 20 <= y < 23):
         overhang = 1 if y in (19, 23) else 2
         if 10 - overhang <= x <= 34 + overhang:
@@ -112,10 +110,10 @@ def mixing(x, y):
     if y != 1 and not 3 <= y < 9:
         return d
     p = GREEN if x % 3 == 1 and 4 <= y < 8 else RED
-    # Explicit R2_* Boolean operations, including a true no-op on alpha.
+    # Explicit R2_* Boolean operations on whole pixels, fourth byte included.
     ops = (0, ~(d | p), d & ~p, ~p, p & ~d, ~d, d ^ p, ~(d & p),
-           d & p, ~(d ^ p), d, d | ~p, p, p | ~d, d | p, 0xffffff)
-    return d if x // 3 == 10 else ops[x // 3] & 0xffffff
+           d & p, ~(d ^ p), d, d | ~p, p, p | ~d, d | p, 0xffffffff)
+    return d if x // 3 == 10 else ops[x // 3] & 0xffffffff
 
 
 def reference():

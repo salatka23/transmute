@@ -36,7 +36,7 @@ Word ntstatus(Word error,bool regular) {
     case 303: return 0xc0000056; // STATUS_DELETE_PENDING
     case 998: return bad_memory;
     case 1224: return 0xc0000243;
-    default: return invalid;
+    default: return error >= 0xc0000000 ? error : invalid; // some errors have only a native form
     }
 }
 

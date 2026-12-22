@@ -390,8 +390,6 @@ std::span<const Export> mf_audio_renderer_exports();
 std::span<const Export> mf_video_renderer_exports();
 std::span<const Export> mfplay_exports();
 std::span<const Export> propsys_exports();
-std::span<const Export> item_moniker_exports();
-std::span<const Class> item_moniker_classes();
 std::span<const Export> dmo_exports();
 std::span<const Export> dxva2_exports();
 std::span<const Export> dsound_exports();

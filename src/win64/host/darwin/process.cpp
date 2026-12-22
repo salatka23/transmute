@@ -28,8 +28,12 @@
 namespace transmute::win64 {
 namespace {
 
-constexpr int status_fd = 3, image_fd = 4, environment_fd = 5, identifiers_fd = 6, start_fd = 7;
-struct LaunchInfo { std::uint32_t guest_id, parent_id, units, suspended; };
+constexpr int status_fd = 3, image_fd = 4, environment_fd = 5, identifiers_fd = 6, link_fd = 7;
+struct LaunchInfo {
+    std::uint32_t guest_id, parent_id, units, suspended;
+    std::array<std::uint32_t,9> startup;
+    std::uint32_t title_units, desktop_units;
+};
 std::atomic<std::uint32_t> current_id{1}, parent_id{0};
 constexpr std::uint32_t status_magic = 0x32584554; // TEX2
 constexpr std::uint32_t primary_magic = 0x31544554; // TET1
@@ -113,7 +117,7 @@ std::size_t available(int fd) {
 
 Fd duplicate(int fd) {
     // Keep every source above all spawn redirection targets.
-    Fd copy(fcntl(fd, F_DUPFD_CLOEXEC, start_fd + 1));
+    Fd copy(fcntl(fd, F_DUPFD_CLOEXEC, link_fd + 1));
     if (copy.value < 0) fail("duplicate descriptor");
     return copy;
 }
@@ -180,6 +184,46 @@ void begin_launch_tree(std::uint32_t id) {
     if (!runner_child()) current_id = id ? id : 4*(256+arc4random_uniform(16128));
 }
 
+Link::~Link() { ::close(fd_); }
+void Link::close() noexcept { shutdown(fd_,SHUT_RDWR); }
+
+bool Link::send(std::span<const std::uint8_t> data) {
+    const auto size = static_cast<std::uint32_t>(data.size());
+    return write_exact(fd_,&size,sizeof size) && write_exact(fd_,data.data(),data.size());
+}
+
+Link::Bytes Link::receive() {
+    std::uint32_t size{};
+    const auto fill = [&](void* to, std::size_t bytes) {
+        auto* out = static_cast<std::uint8_t*>(to);
+        while (bytes) {
+            const auto count = read_retry(fd_,out,bytes);
+            if (count <= 0) return false;
+            out += count;
+            bytes -= static_cast<std::size_t>(count);
+        }
+        return true;
+    };
+    if (!fill(&size,sizeof size)) return {};
+    Bytes data(size);
+    if (!fill(data.data(),data.size())) return {};
+    return data;
+}
+
+Link::Bytes Link::request(std::span<const std::uint8_t> data) {
+    std::lock_guard lock(exchange_);
+    return send(data) ? receive() : Bytes{};
+}
+
+namespace {
+std::shared_ptr<Link> own_link;
+bool own_suspended{};
+std::optional<StartupFields> own_startup;
+}
+const std::optional<StartupFields>& inherited_startup() { return own_startup; }
+std::shared_ptr<Link> parent_link() { return own_link; }
+bool launched_suspended() { return own_suspended; }
+
 std::optional<std::u16string> inherited_environment() {
     if (!runner_child()) return std::nullopt;
     Fd input(environment_fd);
@@ -189,20 +233,19 @@ std::optional<std::u16string> inherited_environment() {
     LaunchInfo info{};
     read_exact(input.value, &info, sizeof(info));
     if (info.guest_id <= 2 || info.guest_id >= UINT32_MAX-1 || !info.parent_id || info.parent_id >= info.guest_id ||
-        info.units < 2 || info.units > Environment::max_block_units)
+        info.units < 2 || info.units > Environment::max_block_units ||
+        info.title_units > 32767 || info.desktop_units > 32767)
         throw FileError(13, "invalid guest launch information");
     std::u16string block(info.units, 0);
     read_exact(input.value, block.data(), block.size() * sizeof(char16_t));
-    if (info.suspended) {
-        // Wait before loading the PE or calling any TLS or DLL entry. Read
-        // the entire environment first so a full launch pipe cannot block
-        // the parent's resume operation. EOF abandons an unstarted guest.
-        Fd start(start_fd);
-        if (fstat(start.value,&status) || !S_ISFIFO(status.st_mode))
-            throw FileError(6,"missing child startup descriptor");
-        char signal{};
-        if (read_retry(start.value,&signal,1)!=1 || signal!=1) _exit(125);
-    }
+    auto& startup = own_startup.emplace(StartupFields{info.startup,std::u16string(info.title_units,0),
+                                                      std::u16string(info.desktop_units,0)});
+    for (auto* text : {&startup.title,&startup.desktop})
+        read_exact(input.value,text->data(),text->size()*sizeof(char16_t));
+    if (fstat(link_fd,&status) || !S_ISSOCK(status.st_mode) || fcntl(link_fd,F_SETFD,FD_CLOEXEC) < 0)
+        throw FileError(6,"missing child link");
+    own_link = std::make_shared<Link>(link_fd);
+    own_suspended = info.suspended;
     current_id = info.guest_id;
     parent_id = info.parent_id;
     return block;
@@ -466,8 +509,8 @@ std::pair<std::size_t, std::size_t> Pipe::peek(void* data, std::size_t size) {
 
 std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> arguments,
                                     const std::array<Redirect, 3>& redirects,
-                                    std::u16string environment, std::uint32_t guest_id, int identifiers,
-                                    bool suspended) {
+                                    std::u16string environment, StartupFields startup,
+                                    std::uint32_t guest_id, int identifiers, bool suspended) {
     std::uint32_t length{};
     _NSGetExecutablePath(nullptr, &length);
     std::vector<char> host(length);
@@ -477,13 +520,16 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     if (fcntl(executable.value, F_GETPATH, path.data())) fail("child image path");
 
     // Spawn only this executable. No shell, PATH search, arbitrary dylib
-    // environment or unrelated open descriptors are inherited.
+    // environment or unrelated open descriptors are inherited. The time zone
+    // chosen for a run holds for its whole process tree.
     std::vector<char*> argv{host.data()};
     for (auto& arg : arguments) argv.push_back(arg.data());
     argv.push_back(path.data());
     argv.push_back(nullptr);
     char marker[] = "TRANSMUTE_WIN64_CHILD=1";
-    char* env[]{marker, nullptr};
+    const char* zone = std::getenv("TRANSMUTE_TIME_ZONE");
+    std::string fixed_zone = std::string("TRANSMUTE_TIME_ZONE=")+(zone ? zone : "");
+    char* env[]{marker, zone ? fixed_zone.data() : nullptr, nullptr};
     auto status = private_pipe();
     auto report = duplicate(status[1].value);
     auto channel = private_pipe();
@@ -504,27 +550,32 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     launch.redirect(executable.value, image_fd);
     launch.redirect(input.value, environment_fd);
     launch.redirect(ids.value, identifiers_fd);
-    std::optional<std::array<Fd,2>> gate;
-    std::optional<Fd> start;
-    if (suspended) {
-        gate.emplace(private_pipe());
-        start.emplace(duplicate((*gate)[0].value));
-        launch.redirect(start->value,start_fd);
-    }
+    int ends[2];
+    if (socketpair(AF_UNIX,SOCK_STREAM,0,ends)) fail("child link");
+    Fd near(ends[0]), far(ends[1]);
+    const int quiet = 1;
+    for (const int end : ends)
+        if (fcntl(end,F_SETFD,FD_CLOEXEC) < 0 || setsockopt(end,SOL_SOCKET,SO_NOSIGPIPE,&quiet,sizeof quiet))
+            fail("configure child link");
+    auto link = duplicate(far.value);
+    launch.redirect(link.value,link_fd);
 
     struct Pending {
         std::shared_ptr<Child> child;
         Fd status, channel;
         std::u16string environment;
+        StartupFields startup;
         bool suspended;
         pid_t pid{};
     };
     auto child = std::make_shared<Child>();
     auto pending = std::make_unique<Pending>(Pending{
-        child, std::move(status[0]), std::move(channel[1]), std::move(environment), suspended});
+        child, std::move(status[0]), std::move(channel[1]), std::move(environment),
+        std::move(startup), suspended});
     if (auto err = posix_spawn(&pending->pid, host.data(), &launch.actions, &launch.attributes, argv.data(), env))
         fail("spawn native runner", err);
-    if (gate) child->start_fd_=(*gate)[1].release();
+    child->link_ = std::make_shared<Link>(near.release());
+    child->started_ = !suspended;
     child->id_ = guest_id;
     child->host_pid_ = static_cast<std::uint32_t>(pending->pid);
 
@@ -538,9 +589,12 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
             Fd channel(std::move(job->channel));
             auto block = std::move(job->environment);
             const LaunchInfo info{job->child->id_, guest_process_id(),
-                                  static_cast<std::uint32_t>(block.size()), job->suspended};
-            if (write_exact(channel.value, &info, sizeof(info)))
-                write_exact(channel.value, block.data(), block.size() * sizeof(char16_t));
+                                  static_cast<std::uint32_t>(block.size()), job->suspended, job->startup.values,
+                                  static_cast<std::uint32_t>(job->startup.title.size()),
+                                  static_cast<std::uint32_t>(job->startup.desktop.size())};
+            bool sent = write_exact(channel.value, &info, sizeof(info));
+            for (const auto* text : {&block,&job->startup.title,&job->startup.desktop})
+                sent = sent && write_exact(channel.value,text->data(),text->size()*sizeof(char16_t));
         }
         // A primary thread can exit long before its process. Publish
         // that status immediately so the parent can release a surviving
@@ -588,7 +642,8 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
         }
         if (waited == job->pid && WIFSIGNALED(state) && job->child->termination_)
             exit_code = *job->child->termination_;
-        if (job->child->start_fd_>=0) close(std::exchange(job->child->start_fd_,-1));
+        job->child->link_->close();
+        job->child->started_ = true;
         job->child->report_ = report;
         job->child->code_ = exit_code;
         if (!job->child->primary_code_) job->child->primary_code_ = exit_code;
@@ -602,17 +657,25 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     return child;
 }
 
-Child::~Child() {
-    if (start_fd_>=0) close(start_fd_);
+Child::~Child() = default;
+
+bool Child::started() {
+    std::lock_guard lock(mutex_);
+    return started_;
+}
+
+void Child::start_with(std::function<Link::Bytes()> order) {
+    std::lock_guard lock(mutex_);
+    order_ = std::move(order);
 }
 
 unsigned Child::resume_primary() {
     std::lock_guard lock(mutex_);
     if (primary_code_ || termination_) throw FileError(31,"child thread has exited");
-    if (start_fd_<0) return 0;
-    Fd start(std::exchange(start_fd_,-1));
-    const char ready=1;
-    if (!write_exact(start.value,&ready,1)) throw FileError(31,"failed to resume child");
+    if (std::exchange(started_,true)) return 0;
+    // The child sends no answer: its runtime may still be starting up.
+    const auto order = order_ ? std::exchange(order_,{})() : Link::Bytes{start_child};
+    if (!link_->send(order)) throw FileError(31,"failed to resume child");
     return 1;
 }
 
@@ -620,7 +683,7 @@ void Child::cancel_start() {
     // All guest threads in the launch owner are done. No remaining caller
     // can release this startup gate. Let the child exit without a PE entry.
     std::lock_guard lock(mutex_);
-    if (start_fd_>=0) close(std::exchange(start_fd_,-1));
+    if (!started_) link_->close();
 }
 
 void Child::notify_exit(std::function<void()> wake) {

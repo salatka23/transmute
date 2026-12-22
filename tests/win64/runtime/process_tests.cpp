@@ -264,7 +264,7 @@ void named_pipes(Process& p) {
     check(!p("WriteFile",{server,data,3,count,0x13ff0}) && p.last == 998,"bad overlap");
     check(p("CloseHandle",{client}) && p("CloseHandle",{server}) &&
           p("CreateFileW",{startup,0xc0000000,0,0,3,0,0}) == invalid && p.last == 2,"named pipe lifetime");
-    m.write(startup,104u);
+    m.write(startup,std::array<unsigned,26>{104}); // the pipe name was here
 }
 
 void pipe_completions(Process& p) {
@@ -503,7 +503,7 @@ void failures(Process& p, const fs::path& prefix) {
     p.string(command, u"missing.exe");
     check(!create() && p.last == 2, "missing child");
     p.string(command, uR"(..\host.exe)");
-    check(!create() && p.last == 5, "escaping child");
+    check(!create() && p.last == 2, "parent of the root directory");
     std::ofstream(prefix / "broken.exe") << "not a PE";
     p.string(command, u"broken.exe");
     check(!create() && p.last == 193, "non-PE child");

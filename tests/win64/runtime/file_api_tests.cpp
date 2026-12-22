@@ -80,7 +80,7 @@ void handle_metadata(const fs::path& prefix) {
     for (auto [kind,bytes] : fixed) {
         m.write(result,UINT64_MAX);
         m.write(result+bytes,UINT64_MAX);
-        check(!p(get,{h,kind,result,bytes-1}) && p.last==122 && m.read<Va>(result)==UINT64_MAX,
+        check(!p(get,{h,kind,result,bytes-1}) && p.last==24 && m.read<Va>(result)==UINT64_MAX,
               "short fixed structure wrote a partial field");
         check(p(get,{h,kind,result,bytes}) && m.read<Va>(result+bytes)==UINT64_MAX,
               "information record overrun");
@@ -103,7 +103,7 @@ void handle_metadata(const fs::path& prefix) {
     check(!p(get,{h,23,result,4}) && p.last==267, "directory-only information");
     check(!p(get,{h,99,result,512}) && p.last==87, "unknown information class");
     check(!p(set,{h,1,data,24}) && p.last==87, "write to read-only information class");
-    check(!p(set,{h,6,data,7}) && p.last==122, "short EOF");
+    check(!p(set,{h,6,data,7}) && p.last==24, "short EOF");
     check(!p(set,{h,0,0x13ff0,40}) && p.last==998, "unreadable basic information");
     m.write(data,UINT64_MAX);
     check(!p(set,{h,5,data,8}) && p.last==87 && !p(set,{h,6,data,8}) && p.last==87,
@@ -170,7 +170,7 @@ void handle_lifetime(const fs::path& scratch) {
     const auto f=p("CreateFileW",{path,rw|remove_access,7,0,2,0,0});
     check(f!=invalid,"create lifetime source");
     m.write(data,std::array<Va,3>{});
-    check(!p(set,{f,3,data,19}) && p.last==122, "short rename header");
+    check(!p(set,{f,3,data,19}) && p.last==24, "short rename header");
     check(!p(set,{f,3,data,24}) && p.last==87, "empty rename");
     m.write(data+16,3u);
     check(!p(set,{f,3,data,24}) && p.last==87, "odd rename byte count");
@@ -189,7 +189,9 @@ void handle_lifetime(const fs::path& scratch) {
     check(!rename(u"outside",123,0) && p.last==6, "invalid root directory handle");
     check(!rename(u"outside",f,0) && p.last==267, "non-directory rename root");
     check(!rename(u"outside",0,0x80000000u) && p.last==50,"unknown rename flags");
-    check(!rename(u"../outside",0,0),"rename parent escape");
+    // There is nothing above the root directory of a drive.
+    check(rename(u"../outside",0,0) && fs::exists(prefix/"outside") && !fs::exists(scratch/"outside"),"rename above the root");
+    check(rename(u"source",0,0) && fs::exists(prefix/"source"),"rename back");
     check(!rename(u"C:\\.transmute\\registry-v1",0,1),"rename into prefix metadata");
     const auto sentinel=scratch/"outside";
     std::ofstream(sentinel)<<"untouched";
@@ -198,7 +200,7 @@ void handle_lifetime(const fs::path& scratch) {
     check(fs::exists(prefix/"source") && fs::is_symlink(prefix/"link"),"failed rename had side effects");
     check(rename(u"SOURCE",0,0) && fs::exists(prefix/"SOURCE"),"case-only handle rename");
     m.write(data,1u);
-    check(!p(set,{f,21,data,3}) && p.last==122 && !p(set,{f,4,data,0}) && p.last==122,
+    check(!p(set,{f,21,data,3}) && p.last==24 && !p(set,{f,4,data,0}) && p.last==24,
           "short disposition inputs");
     m.write(data,0x80000001u);
     check(!p(set,{f,21,data,4}) && p.last==87,"unknown disposition flags");
@@ -258,7 +260,7 @@ void regular_files(Process& p, const fs::path& prefix) {
           "conflicting final path volume flags");
     p.string(data, "first second");
     check(p("WriteFile", {h, data, 12, count, 0}) && m.read<unsigned>(count) == 12, "write");
-    check(p("WriteFile", {h, 0x13fff, 2, count, 0}) == 0 && p.last == 998 && !m.read<unsigned>(count),
+    check(p("WriteFile", {h, 0x13fff, 2, count, 0}) == 0 && p.last == 1784 && !m.read<unsigned>(count),
           "bad source must fail before writing");
     check(p("GetFileSize", {h, count}) == 12 && !m.read<unsigned>(count), "file size/high part");
     check(p("GetFileSizeEx", {h, count}) && m.read<Va>(count) == 12, "file size ex");
@@ -565,9 +567,12 @@ void byte_locks(Process& p, const fs::path& prefix, char* executable) {
 
     m.write(overlap, std::array<Va,4>{});
     check(!p("LockFileEx", {b,1,0,1,0,0x13fe1}) && p.last == 998 &&
-          !p("LockFile", {b,0,0,0,0}) && p.last == 87 &&
-          !p("LockFile", {b,0xfffffff0,0x7fffffff,24,0}) && p.last == 87,
-          "unsafe overlap / unrepresentable ranges");
+          !p("LockFile", {b,0xfffffff0,0xffffffff,24,0}) && p.last == 307,
+          "unsafe overlap / ranges past the last offset");
+    check(p("LockFile", {b,0,0,0,0}) && p("UnlockFile", {b,0,0,0,0}) &&
+          p("LockFile", {b,0xfffffff0,0x7fffffff,24,0}) && p("UnlockFile", {b,0xfffffff0,0x7fffffff,24,0}) &&
+          p("LockFile", {b,100,0,0xffffffff,0xfffffff}) && p("UnlockFile", {b,100,0,0xffffffff,0xfffffff}),
+          "locks of no bytes and beyond signed offsets");
     // Installing the shared [0,8) piece by piece must roll back [0,2)
     // when the same owner already has [2,6) and [6,8) is locked by a.
     check(p("LockFile", {a,6,0,2,0}) && !p("LockFileEx", {b,1,0,8,0,overlap}) && p.last == 33 &&
@@ -734,7 +739,7 @@ void time_and_paths(Process& p) {
           m.read<std::uint16_t>(result+4) == 1 && m.read<std::uint16_t>(result+6) == 1 &&
           m.read<Va>(result+8) == 0, "SYSTEMTIME layout");
     check(p("SystemTimeToFileTime", {result, count}) && m.read<Va>(count) == jan_2024, "time reverse");
-    check(p("GetTimeZoneInformation",{path})==0 && Call(m,{}).wide(path+4)==u"UTC", "virtual time zone");
+    check(p("GetTimeZoneInformation",{path})==0 && Call(m,{}).wide(path+4)==u"Coordinated Universal Time", "virtual time zone");
     check(p("SystemTimeToTzSpecificLocalTime",{0,result,overlap}) &&
           m.read<std::array<unsigned,4>>(overlap)==m.read<std::array<unsigned,4>>(result),"UTC local");
     m.write<std::int32_t>(path,60);
@@ -742,6 +747,34 @@ void time_and_paths(Process& p) {
           m.read<std::uint16_t>(overlap)==2023 && m.read<std::uint16_t>(overlap+8)==23,"zone year crossing");
     check(p("TzSpecificLocalTimeToSystemTime",{path,overlap,overlap}) &&
           m.read<std::array<unsigned,4>>(overlap)==m.read<std::array<unsigned,4>>(result),"reverse fixed zone");
+    {
+        // UTC-5 with daylight time from the second Sunday of March to the
+        // first of November, both at 02:00 wall time.
+        using Fields = std::array<std::uint16_t,8>;
+        const auto zone = path, time = overlap;
+        m.write(zone, std::array<std::byte,172>{});
+        m.write<std::int32_t>(zone, 300);
+        m.write(zone+68, Fields{0,11,0,1,2,0,0,0});
+        m.write(zone+152, Fields{0,3,0,2,2,0,0,0});
+        m.write<std::int32_t>(zone+168, -60);
+        const auto hour = [&](const char* op, Fields fields) {
+            m.write(time, fields);
+            check(p(op, {zone, time, time}), "daylight conversion");
+            return m.read<Fields>(time)[4];
+        };
+        check(hour("TzSpecificLocalTimeToSystemTime", {2024,3,0,10,1,59,59,0}) == 6 &&
+              hour("TzSpecificLocalTimeToSystemTime", {2024,3,0,10,3,0,0,0}) == 7 &&
+              hour("TzSpecificLocalTimeToSystemTime", {2024,11,0,3,1,59,0,0}) == 5 &&
+              hour("TzSpecificLocalTimeToSystemTime", {2024,11,0,3,2,0,0,0}) == 7, "daylight local to UTC");
+        check(hour("SystemTimeToTzSpecificLocalTime", {2024,3,0,10,6,59,59,0}) == 1 &&
+              hour("SystemTimeToTzSpecificLocalTime", {2024,3,0,10,7,0,0,0}) == 3 &&
+              hour("SystemTimeToTzSpecificLocalTime", {2024,11,0,3,5,59,0,0}) == 1 &&
+              hour("SystemTimeToTzSpecificLocalTime", {2024,11,0,3,6,0,0,0}) == 1 &&
+              hour("SystemTimeToTzSpecificLocalTime", {2025,1,0,1,3,0,0,0}) == 22, "daylight UTC to local");
+        m.write(zone+68, Fields{});
+        m.write(time, Fields{2024,3,0,10,1,0,0,0});
+        check(!p("TzSpecificLocalTimeToSystemTime", {zone, time, time}) && p.last == 87, "incomplete daylight rule");
+    }
     check(p("FileTimeToDosDateTime", {data, result, result+2}) && m.read<unsigned>(result) == 0x5821,
           "DOS date 2024-01-01");
     check(p("DosDateTimeToFileTime", {0x5821, 0, result}) && m.read<Va>(result) == jan_2024, "DOS reverse");
@@ -784,12 +817,15 @@ void time_and_paths(Process& p) {
     p.string(path, u"child");
     check(p("RemoveDirectoryW", {path}), "remove directory");
     p.string(path, u"..\\outside");
-    check(!p("CreateDirectoryW", {path, 0}) && p.last == 5, "escape");
+    check(p("CreateDirectoryW", {path, 0}), "above the root directory");
+    p.string(path, u"C:\\outside");
+    check(p("RemoveDirectoryW", {path}), "it is the root directory");
 }
 
 } // namespace
 
 int main(int argc, char** argv) try {
+    setenv("TRANSMUTE_TIME_ZONE","UTC",1);
     if (argc == 3 && std::string_view(argv[1]) == "--crashed-writer") {
         crashed_writer(argv[2]);
         return 2;

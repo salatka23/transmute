@@ -62,6 +62,22 @@ static int same(const u16* a, const u16* b) {
 
 static void copy(u16* to, const u16* from) { while ((*to++ = *from++)) {} }
 
+static u32 word(const u8* p) { return (u32)p[0] << 8 | p[1]; }
+// The glyph for a character in the format 4 subtable, which comes first.
+static u32 mapped(const u8* cmap, u32 ch) {
+    const u8* t = cmap + (word(cmap + 8) << 16 | word(cmap + 10));
+    if (word(t) != 4) return 0;
+    const u32 twice = word(t + 6);
+    for (u32 i = 0; i < twice; i += 2) {
+        if (word(t + 14 + i) < ch) continue;
+        const u8 *start = t + 16 + twice + i, *delta = start + twice, *offset = delta + twice;
+        if (word(start) > ch) return 0;
+        if (!word(offset)) return (ch + word(delta)) & 0xffff;
+        return word(offset + word(offset) + 2 * (ch - word(start)));
+    }
+    return 0;
+}
+
 int entry(void) {
     handle factory = 0, interop = 0, font = 0, other = 0, family = 0, names = 0, face = 0, collection = 0;
     if (DWriteCreateFactory(0, &factory_id, &factory) || !factory) return 1;
@@ -110,8 +126,13 @@ int entry(void) {
     u32 bytes = 1;
     void* context = (void*)1;
     exists = 1;
-    if (SLOT(table, face, 12)(face, 0x70616d63, &data, &bytes, &context, &exists) || exists || data || bytes)
-        return 18; // 'cmap' payloads stay on the host
+    if (SLOT(table, face, 12)(face, 0x66796c67, &data, &bytes, &context, &exists) || exists || data || bytes)
+        return 18; // 'glyf' stays on the host
+    // 'cmap' and 'hmtx' describe the face in agreement with its methods.
+    if (SLOT(table, face, 12)(face, 0x70616d63, &data, &bytes, &context, &exists) || !exists || !data) return 18;
+    if (mapped(data, 'A') != glyphs[0] || mapped(data, 'B') != glyphs[1] || mapped(data, 0xe123)) return 18;
+    if (SLOT(table, face, 12)(face, 0x78746d68, &data, &bytes, &context, &exists) || !exists || bytes < 4u * glyphs[0] + 4) return 18;
+    if (word((const u8*)data + 4 * glyphs[0]) != gm[0].advance) return 18;
 
     // The system collection finds the family by name.
     if (SLOT(out2, factory, 3)(factory, &collection, 0) || !collection) return 19;

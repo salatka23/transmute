@@ -49,3 +49,16 @@ EXPORTS
     GdipGetImageEncoders
     GdipSaveImageToFile
     GdipLoadImageFromFile
+    GdipCreateHatchBrush
+    GdipCreateTexture
+    GdipSetPageUnit
+    GdipSetPageScale
+    GdipSetPenDashStyle
+    GdipSetInterpolationMode
+    GdipSetCompositingMode
+    GdipDrawImageRectRectI
+    GdipGetDC
+    GdipReleaseDC
+    GdipSaveGraphics
+    GdipRestoreGraphics
+    GdipTranslateWorldTransform

@@ -202,7 +202,7 @@ int entry(void) {
     if (WindowFromDC(dc) != child || !ReleaseDC(child, dc)) return 37;
     window_info info = {sizeof(info)};
     if (!GetWindowInfo(main, &info) || info.window.left != 10 || info.window.top != 20 ||
-        info.style != 0x10cf0000 || info.ex_style != 0x80000) return 38;
+        info.style != 0x14cf0000 || info.ex_style != 0x80100) return 38; // with WS_CLIPSIBLINGS, WS_EX_WINDOWEDGE
     u16 real[16];
     if (RealGetWindowClassW(child, real, 16) != 6 || !same(real, "Button")) {
         if (!same(real, "BUTTON")) return 39;

@@ -5,6 +5,7 @@
 #include "win64/runtime/console.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/environment.hpp"
+#include "win64/runtime/mailslots.hpp"
 #include "win64/runtime/named_pipes.hpp"
 #include "win64/runtime/jobs.hpp"
 #include "win64/runtime/object_names.hpp"
@@ -92,7 +93,7 @@ struct DebugEvent {
     std::uint32_t code{}, pid{}, tid{};
     std::array<std::byte,160> info{};
     darwin::Child* release{};          // start gate to open on continue
-    std::vector<Va> handles;           // closed on continue (EXIT_PROCESS)
+    std::vector<Va> handles{};         // closed on continue (EXIT_PROCESS)
 };
 
 struct DebugState {
@@ -129,6 +130,7 @@ struct Object {
     std::shared_ptr<JobHandle> job{};
     std::shared_ptr<Console> console{};
     Console::Device device{Console::Device::none};
+    Console::ScreenPtr screen{}; // of an output handle
 };
 
 void check_buffer(Memory& memory, Va address, Va length, unsigned access = Write) {
@@ -293,11 +295,12 @@ struct ProcessApi::Impl {
     Mode mode;
     Va limit;
     Environment* environment;
-    bool wait_children{}, host_network{}, instant_audio{};
+    bool wait_children{}, host_network{}, trace_children{}, instant_audio{};
     std::function<std::string()> network_group;
     std::vector<std::string> d3d_routes;
     std::vector<ChildPtr> supervised;
     NamedPipes named;
+    Mailslots mailslots;
     std::shared_ptr<Console> console;
     bool console_subsystem{};
     Cancellation stop;
@@ -320,6 +323,7 @@ struct ProcessApi::Impl {
     std::array<std::optional<Dword>,3> standard{inherit,inherit,inherit};
     std::array<Va,3> assigned{0x100,0x101,0x102};
     Va parameters{};
+    std::array<Va,2> narrow_startup{}; // title and desktop, for GetStartupInfoA
 
     Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env, bool wait_children,
          CompletionPorts* ports)
@@ -399,6 +403,7 @@ struct ProcessApi::Impl {
                     item.flags = inherit;
                     item.console = session;
                     item.device = i ? Console::Device::output : Console::Device::input;
+                    if (i) item.screen = session->active_screen();
                     tokens[i] = add(std::move(item));
                 }
                 set_standard(call.memory,tokens);
@@ -426,6 +431,15 @@ struct ProcessApi::Impl {
         }
         auto session = console;
         if (!session) throw FileError(6,"guest has no console");
+        if (name == "CreateConsoleScreenBuffer") {
+            Object item{};
+            item.console = session;
+            item.device = Console::Device::output;
+            item.screen = session->create_screen(call);
+            item.flags = inheritance(call.memory,call.arg(2));
+            item.access = Dword(call.arg(0));
+            return add(std::move(item));
+        }
         lock.unlock();
         return session->settings(name,call);
     }
@@ -439,6 +453,7 @@ struct ProcessApi::Impl {
         Object item{};
         item.console = console;
         item.device = device;
+        if (device == Console::Device::output) item.screen = console->active_screen();
         item.flags = inheritance(call.memory,call.arg(3));
         item.access = Dword(call.arg(1));
         return add(std::move(item));
@@ -822,6 +837,31 @@ struct ProcessApi::Impl {
         return 1;
     }
 
+    // The part of a STARTUPINFO that its reader in the child can use. The CRT's
+    // private data (lpReserved2) names handles of this process and stays here.
+    darwin::StartupFields startup_fields(Memory& m, Va startup, bool wide, const std::u16string& image) {
+        darwin::StartupFields fields;
+        const auto text = [&](Va address) {
+            Call call(m,std::span<const Va>{});
+            auto value = wide ? call.wide(address) : utf16(call.narrow(address));
+            if (value.size() > 32766) throw FileError(87,"STARTUPINFO text too long");
+            return value;
+        };
+        m.read(startup+32,fields.values.data(),32);
+        fields.values[8] = m.read<std::uint16_t>(startup+64);
+        const auto title = m.read<Va>(startup+24), desktop = m.read<Va>(startup+16);
+        fields.title = title ? text(title) : image;
+        // Without a name the child uses its parent's desktop.
+        fields.desktop = desktop ? text(desktop) : parameters ? unicode_string(m,parameters+0xc0) : u"";
+        return fields;
+    }
+
+    static std::u16string unicode_string(Memory& m, Va descriptor) {
+        std::u16string text(m.read<std::uint16_t>(descriptor)/2,0);
+        if (!text.empty()) m.read(m.read<Va>(descriptor+8),text.data(),2*text.size());
+        return text;
+    }
+
     Va launch(Call& call, bool wide) {
         auto& m = call.memory;
         auto arg = [&](unsigned i) { return call.arg(i); };
@@ -830,9 +870,11 @@ struct ProcessApi::Impl {
             return wide ? call.wide(arg(i)) : utf16(call.narrow(arg(i)));
         };
         auto application = text(0), command = text(1);
-        if (application.empty()) {
+        if (arg(0) && application.empty()) throw FileError(3, "empty application name");
+        const bool searched = application.empty();
+        if (searched) {
             auto args = split_command_line(command);
-            if (args.empty() || args.front().empty()) throw FileError(87, "empty child command");
+            if (args.empty() || args.front().find_first_not_of(u' ') == std::u16string::npos) throw FileError(87, "empty child command");
             application = std::move(args.front());
             auto last = application.substr(application.find_last_of(u"\\/") + 1);
             if (last.find(u'.') == last.npos) application += u".exe";
@@ -853,12 +895,22 @@ struct ProcessApi::Impl {
         auto process_flags = inheritance(m, arg(2)), thread_flags = inheritance(m, arg(3));
         const auto startup = arg(8), info = arg(9);
         check_buffer(m, info, 24);
+        m.write(info,std::array<Va,3>{});
         // Windows reads the whole STARTUPINFO whatever cb says; only a null pointer fails.
         if (!startup) throw FileError(87, "invalid STARTUPINFO");
         auto cwd = arg(7) ? files.absolute(text(7)) : files.current_directory();
-        if (!(files.info(cwd).attributes & 0x10)) throw FileError(267, "invalid child working directory");
+        bool directory{};
+        try { directory = files.info(cwd).attributes & 0x10; } catch (const FileError&) {}
+        if (!directory) throw FileError(267, "invalid child working directory");
 
-        auto image = files.open(application, 0x80000000u, 1, 3);
+        const auto image = [&] {
+            try { return files.open(application, 0x80000000u, 1, 3); }
+            catch (const FileError& e) {
+                // A command line that names no possible file names no file.
+                if (searched && e.code == 123) throw FileError(2, "invalid program name");
+                throw;
+            }
+        }();
         check_image(*image);
         const auto creation = Dword(arg(5));
         const auto job_list = inherited_jobs(creation, (creation & 0x80000u) && m.read<Dword>(startup) >= 112
@@ -880,6 +932,7 @@ struct ProcessApi::Impl {
             mode == Mode::Jit ? "jit" : "interp", "--limit", std::to_string(limit),
             "--command-line", utf8(command), "--cwd", utf8(cwd)};
         if (wait_children) arguments.push_back("--wait-children");
+        if (trace_children) arguments.push_back("--trace-children");
         if (host_network) {
             arguments.push_back("--network");
             arguments.push_back("host");
@@ -896,7 +949,8 @@ struct ProcessApi::Impl {
             arguments.push_back(route);
         }
         const auto [id,channel] = identifiers.process(files);
-        auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),id,channel,
+        auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),
+                                          startup_fields(m,startup,wide,image_path),id,channel,
                                           suspended || debugged);
         if (!(children.size() & 31)) std::erase_if(children,[](const auto& entry) { return entry.second.process.expired(); });
         Va process{}, thread{};
@@ -1018,11 +1072,19 @@ struct ProcessApi::Impl {
             return 1;
         }
         if (name == "GetStartupInfoA" || name == "GetStartupInfoW") {
-            std::array<Dword, 26> startup{};
-            startup[0] = 104;
-            startup[15] = 0x100;
-            for (Dword i = 0; i < 3; ++i) startup[20 + i * 2] = 0x100 + i;
-            call.memory.write(handle, startup);
+            auto& m = call.memory;
+            const bool wide = name.ends_with('W');
+            if (!parameters) throw FileError(6,"no process parameters");
+            std::array<Va,13> startup{104};
+            const auto text = [&](Va descriptor, Va narrow) {
+                return wide ? m.read<Va>(descriptor+8) : narrow;
+            };
+            startup[2] = text(parameters+0xc0,narrow_startup[1]);
+            startup[3] = text(parameters+0xb0,narrow_startup[0]);
+            m.read(parameters+0x88,&startup[4],32);
+            startup[8] = m.read<std::uint16_t>(parameters+0xa8);
+            m.read(parameters+0x20,&startup[10],24);
+            m.write(handle,startup);
             return 0;
         }
         auto information = [&](Dword& flags) -> std::optional<Va> {
@@ -1092,7 +1154,7 @@ struct ProcessApi::Impl {
             if (name == "WaitForSingleObjectEx" && call.arg(2)) return std::nullopt;
             const auto snapshot = object;
             lock.unlock();
-            return snapshot.console->invoke(name,call,snapshot.device,snapshot.access,stop);
+            return snapshot.console->invoke(name,call,snapshot.device,snapshot.access,stop,snapshot.screen);
         }
         if (object.stream >= 0) return stream(unsigned(object.stream));
         if (name == "GetFileType") {
@@ -1167,6 +1229,7 @@ std::vector<ProcessApi::ChildInfo> ProcessApi::active_children() const {
 }
 
 std::uint32_t ProcessApi::allocate_thread_id() { return impl_->identifiers.thread(); }
+bool ProcessApi::cancel_wait(unsigned thread) { return impl_->named.cancel_wait(thread); }
 
 std::optional<Va> ProcessApi::query_process(Call& call) {
     constexpr Va invalid_handle = 0xc0000008, access_denied = 0xc0000022, bad_class = 0xc0000003,
@@ -1235,11 +1298,16 @@ std::optional<Va> ProcessApi::query_process(Call& call) {
     } catch (const MemoryFault&) { return access_violation; }
     return Va{0};
 }
-void ProcessApi::bind_parameters(Va parameters) { impl_->parameters = parameters; }
+void ProcessApi::bind_parameters(Va parameters, std::array<Va,2> narrow) {
+    impl_->parameters = parameters;
+    impl_->narrow_startup = narrow;
+}
 void ProcessApi::set_console_subsystem(bool console) {
     std::lock_guard lock(impl_->mutex);
     impl_->console_subsystem = console;
 }
+void ProcessApi::trace_children() { impl_->trace_children = true; }
+
 void ProcessApi::inherit_network(bool host, std::function<std::string()> group) {
     impl_->host_network = host;
     impl_->network_group = std::move(group);
@@ -1261,6 +1329,15 @@ std::optional<unsigned> ProcessApi::standard_stream(Va handle) const {
     const auto it = impl_->handles.find(handle);
     if (it == impl_->handles.end() || it->second.stream < 0) return std::nullopt;
     return unsigned(it->second.stream);
+}
+
+std::optional<ProcessApi::Remote> ProcessApi::remote(Va handle) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto it = impl_->handles.find(handle);
+    if (it == impl_->handles.end()) return std::nullopt;
+    const auto& object = it->second;
+    if (object.pipe || object.job || object.console || object.stream >= 0) return std::nullopt;
+    return Remote{object.child,object.thread,object.access};
 }
 
 void ProcessApi::bind_names(ObjectNames& names) { impl_->names = &names; }
@@ -1288,6 +1365,7 @@ std::optional<std::u16string> ProcessApi::pipe_name(Va handle) {
 void ProcessApi::request_stop() {
     impl_->stop.request_stop();
     impl_->named.request_stop();
+    impl_->mailslots.request_stop();
     // A debugger's exit ends its debuggees unless DebugSetProcessKillOnExit(FALSE).
     auto& state = *impl_->debug;
     std::vector<ChildPtr> victims;
@@ -1343,7 +1421,8 @@ ChildReport ProcessApi::finish_children() {
 }
 
 bool ProcessApi::supports(std::string_view name) {
-    return std::ranges::find(names, name) != std::end(names) || NamedPipes::supports(name) || Console::supports(name);
+    return std::ranges::find(names, name) != std::end(names) || NamedPipes::supports(name) || Mailslots::supports(name) ||
+           Console::supports(name);
 }
 
 std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
@@ -1353,6 +1432,7 @@ std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
     const bool console = Console::supports(name);
     if (!console && !name.starts_with("CreateProcess") && !name.starts_with("GetStartupInfo") && name != "CreatePipe") {
         if (auto result = impl_->named.dispatch(name,call)) return result;
+        if (auto result = impl_->mailslots.dispatch(name,call)) return result;
     }
     if (!console && name != "CreateFileW" && name != "CreateFileA" &&
         std::ranges::find(names,name) == std::end(names)) return std::nullopt;
@@ -1377,7 +1457,7 @@ std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
     } catch (const std::bad_alloc&) {
         call.error(8);
     }
-    if (name == "GetStdHandle" || name == "CreateFileA" || name == "CreateFileW") return UINT64_MAX;
+    if (name == "GetStdHandle" || name == "CreateFileA" || name == "CreateFileW" || name == "CreateConsoleScreenBuffer") return UINT64_MAX;
     return name=="ResumeThread" || name.starts_with("WaitForSingleObject") ? UINT32_MAX : 0;
 }
 

@@ -2,7 +2,8 @@
 // win.ini forms. Behaviour follows the Microsoft Learn descriptions of
 // GetPrivateProfileString, GetPrivateProfileSection(Names), GetPrivateProfileInt,
 // WritePrivateProfileString and WritePrivateProfileSection. Files live in the
-// guest namespace; a name without a path refers to the Windows directory.
+// guest namespace; a bare name refers to the Windows directory and a relative
+// path to the current one.
 #include "win64/runtime/runtime.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/gui/message_acp.hpp"
@@ -24,7 +25,7 @@ constexpr Name profile_names[]{
     "GetProfileIntW","GetProfileIntA","WriteProfileStringW","WriteProfileStringA","GetProfileSectionW",
     "GetProfileSectionA","WriteProfileSectionW","WriteProfileSectionA"};
 
-bool blank(char16_t c) { return c == u' ' || c == u'\t' || c == u'\r'; }
+bool blank(char16_t c) { return c == u' ' || c == u'\t' || c == u'\r' || !c; }
 
 Text trim(std::u16string_view text) {
     std::size_t a = 0, b = text.size();
@@ -42,35 +43,42 @@ Text fold(std::u16string_view text) {
 // One parsed line. Comments and unrecognized lines are kept verbatim so a
 // rewrite preserves them.
 struct Line {
-    enum Kind { Other, Section, Entry } kind{Other};
+    enum Kind { Other, Section, Entry, Bare } kind{Other}; // Bare: text without a '='
     Text raw, name, value;
+    std::optional<std::string> bytes{}; // as read from an ANSI file
 };
 
 struct Document {
     std::vector<Line> lines;
-    bool utf16{}; // a byte-order-marked UTF-16LE file stays UTF-16LE
+    bool utf16{}, utf8{}; // a file with a byte order mark keeps its form
 
     static Document parse(const std::string& bytes) {
         Document d;
         Text text;
+        std::string_view view(bytes);
         if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xff &&
             static_cast<unsigned char>(bytes[1]) == 0xfe) {
             d.utf16 = true;
             text.resize((bytes.size() - 2) / 2);
             std::memcpy(text.data(), bytes.data() + 2, text.size() * 2);
         } else {
-            std::string_view view(bytes);
-            if (view.starts_with("\xef\xbb\xbf")) view.remove_prefix(3);
-            text = acp::decode(view);
+            d.utf8 = view.starts_with("\xef\xbb\xbf");
+            if (d.utf8) view.remove_prefix(3);
         }
+        const auto size = d.utf16 ? text.size() : view.size();
         std::size_t at = 0;
-        while (at <= text.size()) {
-            auto end = text.find(u'\n', at);
-            if (end == Text::npos) end = text.size();
-            Text raw = text.substr(at, end - at);
-            if (!raw.empty() && raw.back() == u'\r') raw.pop_back();
-            if (!(end == text.size() && raw.empty())) {
-                Line line{Line::Other, raw, {}, {}};
+        while (at <= size) {
+            // A carriage return ends a line, too, with or without a newline.
+            auto end = d.utf16 ? text.find_first_of(u"\r\n", at) : view.find_first_of("\r\n", at);
+            if (end == Text::npos) end = size;
+            const bool pair = end + 1 < size && (d.utf16 ? text[end] == u'\r' && text[end+1] == u'\n'
+                                                         : view[end] == '\r' && view[end+1] == '\n');
+            // Lines that are not changed are written back byte for byte.
+            std::optional<std::string> original;
+            if (!d.utf16) original = view.substr(at, end - at);
+            Text raw = d.utf16 ? text.substr(at, end - at) : acp::decode(*original);
+            if (!(end == size && raw.empty())) {
+                Line line{Line::Other, raw, {}, {}, std::move(original)};
                 const auto body = trim(raw);
                 if (body.starts_with(u'[')) {
                     const auto close = body.find(u']');
@@ -78,22 +86,26 @@ struct Document {
                     line.name = trim(std::u16string_view(body).substr(1, close == Text::npos ? Text::npos : close - 1));
                 } else if (!body.empty() && body[0] != u';') {
                     const auto equals = body.find(u'=');
-                    line.kind = Line::Entry;
+                    line.kind = equals == Text::npos ? Line::Bare : Line::Entry;
                     line.name = trim(std::u16string_view(body).substr(0, equals));
                     if (equals != Text::npos) line.value = trim(std::u16string_view(body).substr(equals + 1));
                     else line.value.clear();
                 }
                 d.lines.push_back(std::move(line));
             }
-            at = end + 1;
+            at = end + (pair ? 2 : 1);
         }
         return d;
     }
 
     std::string serialize() const {
+        if (!utf16) {
+            std::string bytes(utf8 ? "\xef\xbb\xbf" : "");
+            for (const auto& line : lines) bytes += (line.bytes ? *line.bytes : acp::encode(line.raw)) + "\r\n";
+            return bytes;
+        }
         Text text;
         for (const auto& line : lines) { text += line.raw; text += u"\r\n"; }
-        if (!utf16) return acp::encode(text);
         std::string bytes("\xff\xfe");
         bytes.append(reinterpret_cast<const char*>(text.data()), text.size() * 2);
         return bytes;
@@ -158,11 +170,13 @@ std::optional<Va> Runtime::profile_api(std::string_view name, Call& c) {
     else {
         auto file = input(c.arg(file_index));
         if (!file || file->empty()) {
-            if (is_write) { c.error(2); return 0; }
+            if (is_write) { c.error(file ? 5 : 2); return 0; }
+            if (is_int && !c.arg(0)) return 0;
+            if (is_section) { c.error(c.arg(0) && c.arg(1) ? 2 : 87); return 0; }
             file = u"win.ini";
         }
-        const bool absolute = file->size() >= 2 && ((*file)[1] == u':' || file->starts_with(u"\\\\"));
-        path = absolute ? *file : u"C:\\Windows\\" + *file;
+        const bool located = file->find_first_of(u"\\/:") != Text::npos;
+        path = located ? *file : u"C:\\Windows\\" + *file;
     }
 
     std::lock_guard guard(profile_lock());
@@ -174,30 +188,42 @@ std::optional<Va> Runtime::profile_api(std::string_view name, Call& c) {
             return Document::parse(bytes);
         } catch (const FileError&) { return std::nullopt; }
     };
-    auto store = [&](const Document& d) -> bool {
+    // Change the file through one handle, so that nobody else can write
+    // between reading and writing, and a file that cannot be read stays.
+    auto change = [&](auto edit) -> Va {
         try {
-            const auto bytes = d.serialize();
             std::shared_ptr<File> file;
-            try { file = files_.open(path, 0x40000000u, 0, 2, 0x80); }
+            try { file = files_.open(path, 0xc0000000u, 3, 4, 0x80); }
             catch (const FileError& e) {
                 // The Windows directory always exists for a guest program.
                 if (e.code != 3 || !path.starts_with(u"C:\\Windows\\")) throw;
                 files_.make_directory(u"C:\\Windows");
-                file = files_.open(path, 0x40000000u, 0, 2, 0x80);
+                file = files_.open(path, 0xc0000000u, 3, 4, 0x80);
             }
-            file->write_at(bytes.data(), bytes.size(), 0);
-            return true;
-        } catch (const FileError& e) { c.error(e.code); return false; }
+            std::string before(file->size(), '\0');
+            if (!before.empty()) before.resize(file->read_at(before.data(), before.size(), 0));
+            auto document = Document::parse(before);
+            if (!edit(document)) return 1;
+            const auto after = document.serialize();
+            file->set_size(static_cast<std::int64_t>(after.size()));
+            file->write_at(after.data(), after.size(), 0);
+            return 1;
+        } catch (const FileError& e) { c.error(e.code); return 0; }
     };
     // Copy a sequence of strings into the caller's buffer as an
     // ANSI or UTF-16 multi-string. Returns the documented count.
     auto copy_list = [&](const std::vector<Text>& items, Va buffer, unsigned size) -> Va {
         if (!buffer || size == 0) return 0;
+        if (items.empty()) {
+            const char16_t zero{};
+            c.memory.write(buffer, &zero, wide ? 2 : 1);
+            return 0;
+        }
         Text joined;
         for (const auto& item : items) { joined += item; joined.push_back(u'\0'); }
         auto emit = [&](auto units) -> Va {
             using Unit = typename decltype(units)::value_type;
-            if (units.size() + 1 <= size) { // every string plus the final NUL
+            if (units.size() + 1 < size) { // every string plus the final NUL
                 units.push_back(Unit{});
                 c.memory.write(buffer, units.data(), units.size() * sizeof(Unit));
                 return units.size() - 1;
@@ -241,7 +267,7 @@ std::optional<Va> Runtime::profile_api(std::string_view name, Call& c) {
         if (!at) return fallback;
         const auto value = unquote(d->lines[*at].value);
         // A leading decimal (or 0x-prefixed hexadecimal) number; a
-        // negative value is reported as zero.
+        // sign and digits beyond 32 bits wrap around.
         std::size_t i = 0;
         bool negative = false;
         if (i < value.size() && (value[i] == u'-' || value[i] == u'+')) negative = value[i++] == u'-';
@@ -256,10 +282,10 @@ std::optional<Va> Runtime::profile_api(std::string_view name, Call& c) {
             else if (base == 16 && (ch | 32) >= u'a' && (ch | 32) <= u'f') digit = (ch | 32) - u'a' + 10;
             else break;
             digits = true;
-            number = std::min<std::uint64_t>(number * base + digit, 0xffffffffull);
+            number = std::uint32_t(number * base + digit);
         }
         if (!digits) return 0;
-        return negative ? 0 : static_cast<std::uint32_t>(number);
+        return static_cast<std::uint32_t>(negative ? 0 - number : number);
     }
 
     if (is_names) {
@@ -271,21 +297,23 @@ std::optional<Va> Runtime::profile_api(std::string_view name, Call& c) {
 
     if (is_section && !is_write) {
         const auto app = input(c.arg(0));
+        if (!app || !c.arg(1)) { c.error(87); return 0; }
         const auto d = load();
         std::vector<Text> entries;
-        if (app && d) {
-            if (const auto range = d->section(*app))
-                for (auto i = range->first + 1; i < range->second; ++i)
-                    if (d->lines[i].kind == Line::Entry)
-                        entries.push_back(d->lines[i].name + u"=" + d->lines[i].value);
-        }
+        const auto range = d ? d->section(*app) : std::nullopt;
+        if (range)
+            for (auto i = range->first + 1; i < range->second; ++i) {
+                const auto& line = d->lines[i];
+                if (line.kind == Line::Entry) entries.push_back(line.name + u"=" + line.value);
+                if (line.kind == Line::Bare) entries.push_back(line.name);
+            }
+        c.error(range ? 0 : 2);
         return copy_list(entries, c.arg(1), static_cast<std::uint32_t>(c.arg(2)));
     }
 
     if (is_section) { // WritePrivateProfileSection / WriteProfileSection
         const auto app = input(c.arg(0));
         if (!app) { c.error(87); return 0; }
-        auto d = load().value_or(Document{});
         std::vector<Line> body;
         if (const auto list = c.arg(1)) {
             // A multi-string of "key=value" lines replaces the section.
@@ -301,30 +329,33 @@ std::optional<Va> Runtime::profile_api(std::string_view name, Call& c) {
                 body.push_back(std::move(line));
             }
         }
-        if (auto range = d.section(*app)) {
-            d.lines.erase(d.lines.begin() + range->first + 1, d.lines.begin() + range->second);
-            if (!c.arg(1)) d.lines.erase(d.lines.begin() + range->first);
-            else d.lines.insert(d.lines.begin() + range->first + 1, body.begin(), body.end());
-        } else if (c.arg(1)) {
-            d.lines.push_back({Line::Section, u"[" + *app + u"]", *app, {}});
-            d.lines.insert(d.lines.end(), body.begin(), body.end());
-        }
-        return store(d) ? 1 : 0;
+        return change([&](Document& d) {
+            if (auto range = d.section(*app)) {
+                d.lines.erase(d.lines.begin() + range->first + 1, d.lines.begin() + range->second);
+                if (!c.arg(1)) d.lines.erase(d.lines.begin() + range->first);
+                else d.lines.insert(d.lines.begin() + range->first + 1, body.begin(), body.end());
+            } else if (c.arg(1)) {
+                d.lines.push_back({Line::Section, u"[" + *app + u"]", *app, {}});
+                d.lines.insert(d.lines.end(), body.begin(), body.end());
+            } else return false;
+            return true;
+        });
     }
 
     if (is_write) { // WritePrivateProfileString / WriteProfileString
         const auto app = input(c.arg(0)), key = input(c.arg(1)), value = input(c.arg(2));
         if (!app && !key && !value) return 0; // flushes the (absent) cache
-        if (!app) { c.error(87); return 0; }
-        auto d = load().value_or(Document{});
+        if (!app) { c.error(2); return 0; }
+        return change([&](Document& d) {
         auto range = d.section(*app);
         if (!key) { // delete the section
             if (range) d.lines.erase(d.lines.begin() + range->first, d.lines.begin() + range->second);
-            return store(d) ? 1 : 0;
+            return range.has_value();
         }
         if (!value) { // delete the key
-            if (range) if (auto at = d.entry(*range, *key)) d.lines.erase(d.lines.begin() + *at);
-            return store(d) ? 1 : 0;
+            const auto at = range ? d.entry(*range, *key) : std::nullopt;
+            if (at) d.lines.erase(d.lines.begin() + *at);
+            return at.has_value();
         }
         Line line{Line::Entry, *key + u"=" + *value, *key, *value};
         if (!range) {
@@ -341,7 +372,8 @@ std::optional<Va> Runtime::profile_api(std::string_view name, Call& c) {
             while (insert > range->first + 1 && trim(d.lines[insert - 1].raw).empty()) --insert;
             d.lines.insert(d.lines.begin() + insert, std::move(line));
         }
-        return store(d) ? 1 : 0;
+        return true;
+        });
     }
 
     // GetPrivateProfileString / GetProfileString

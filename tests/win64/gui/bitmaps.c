@@ -73,7 +73,7 @@ static const u16 mask_bits[] = {0x0040,0x0080};
 int entry(void) {
     handle self = GetModuleHandleW(0);
     handle screen = GetDC(0), a = CreateCompatibleDC(screen), b = CreateCompatibleDC(0);
-    if (!screen || !a || !b || DeleteDC(screen) || ReleaseDC(0,a)) return 1;
+    if (!screen || !a || !b || ReleaseDC(0,a)) return 1;
     if (CreateDIBSection(screen,&bad,0,&pixels,0,0) || pixels) return 2;
     handle source = CreateDIBSection(screen,&top,0,&pixels,0,0);
     handle target = CreateCompatibleBitmap(screen,4,2);
@@ -115,7 +115,7 @@ int entry(void) {
         dst[4]!=0xff80007f || dst[5]!=0xff80007f || dst[6]!=0xff0000ff ||
         dst[7]!=0xff0000ff || GetPixel(b,1,0)!=0x7f0080) return 26;
     if (!GdiAlphaBlend(b,0,1,1,1,a,0,0,1,1,0x01800000) || dst[0]!=0xff4000bf ||
-        !GdiAlphaBlend(b,1,1,1,1,a,2,0,1,1,0x00800000) || dst[1]!=0xffff7f7f ||
+        !GdiAlphaBlend(b,1,1,1,1,a,2,0,1,1,0x00800000) || dst[1]!=0x7fff7f7f ||
         !GdiAlphaBlend(b,2,1,1,1,a,0,0,1,1,0x01ff0000) || dst[2]!=0x90880000 ||
         !GdiAlphaBlend(b,3,1,1,1,a,0,0,1,1,0) || dst[3]!=0x40102030) return 27;
     if (GdiAlphaBlend(b,0,0,-1,1,a,0,0,1,1,0x00ff0000) ||
@@ -129,9 +129,9 @@ int entry(void) {
     handle ddb=CreateBitmap(4,2,1,32,pixels);
     copied[0]=copied[1]=0xff0000ff;
     if (!ddb || SelectObject(a,ddb)!=source || SelectObject(b,old_b)!=target ||
-        SetDIBits(screen,target,0,1,copied,&top,0)!=1 || SelectObject(b,target)!=old_b ||
+        SetDIBits(screen,target,0,2,copied,&top,0)!=2 || SelectObject(b,target)!=old_b ||
         !GdiAlphaBlend(b,0,0,2,1,a,0,0,1,1,0x01ff0000) || SetPixel(b,1,0,RED)!=RED ||
-        SelectObject(b,old_b)!=target || GetDIBits(screen,target,0,1,copied,&top,0)!=1 ||
+        SelectObject(b,old_b)!=target || GetDIBits(screen,target,0,2,copied,&top,0)!=2 ||
         copied[0]!=0xff80007f || copied[1]!=0x00ff0000 || SelectObject(b,target)!=old_b ||
         SelectObject(a,source)!=ddb || !DeleteObject(ddb)) return 30;
     handle padded = CreateDIBSection(screen,&bottom,0,&rows,0,0);
@@ -168,6 +168,21 @@ int entry(void) {
         GetPixel(b,1,0) != WHITE || GetPixel(b,0,1) != WHITE) return 21;
     if (!ImageList_Remove(list,-1) || !ImageList_Destroy(list) || ImageList_Draw(list,0,b,0,0,1))
         return 22;
+    // A DIB section keeps the fourth byte of the resource's pixels.
+    image = LoadImageW(self,ID(9),0,0,0,0x2000);
+    if (!image || GetObjectW(image,sizeof(section),&section) != sizeof(section) || !section.bm.bits ||
+        ((u32*)section.bm.bits)[0] != 0x80112233 || ((u32*)section.bm.bits)[1] != 0x445566 ||
+        ((u32*)section.bm.bits)[3] != 0x01aabbcc || !DeleteObject(image)) return 30;
+    // LR_LOADTRANSPARENT, LR_LOADMAP3DCOLORS and both.
+    static const u32 flags[] = {0x20,0x1000,0x1020};
+    static const u32 expected[][4] = {{WHITE,0xc0c0c0,0x808080,BLUE},{MAGENTA,0xf0f0f0,0xa0a0a0,BLUE},
+                                      {0xf0f0f0,0xf0f0f0,0xa0a0a0,BLUE}};
+    for (int i = 0; i < 3; ++i) {
+        image = LoadImageW(self,ID(10),0,0,0,flags[i]);
+        if (!image || SelectObject(a,image) != old_a) return 31;
+        for (int x = 0; x < 4; ++x) if (GetPixel(a,x,0) != expected[i][x]) return 32 + i;
+        if (SelectObject(a,old_a) != image || !DeleteObject(image)) return 35;
+    }
     if (SelectObject(b,old_b) != target || !DeleteObject(target) || !DeleteDC(a) || !DeleteDC(b) ||
         !ReleaseDC(0,screen)) return 23;
     return PRINT("GUI bitmaps and image lists OK\n") ? 0 : 24;

@@ -205,7 +205,14 @@ std::optional<std::pair<Bytes,Account>> account_named(Text name) {
     }
     const auto wanted = lower(name);
     auto matches = [&](const Account& a) {
-        return lower(a.name) == wanted && (domain.empty() || lower(a.domain) == domain);
+        if (!domain.empty() && lower(a.domain) != domain) return false;
+        auto known_as = lower(a.name);
+        if (known_as == wanted) return true;
+        // Service accounts are also written without the space, as in
+        // "NT AUTHORITY\\LocalService".
+        if (!known_as.ends_with(u" service")) return false;
+        std::erase(known_as,u' ');
+        return known_as == wanted;
     };
     std::vector<Bytes> candidates{user_sid(),none_sid(),machine_sid()};
     for (const auto& k : known) candidates.push_back(make_sid(k));
@@ -812,8 +819,8 @@ std::optional<Va> Runtime::security_api(std::string_view name, Call& c) {
                     else if (auto found = account_named(who)) sid = found->first;
                     else return 1332;
                 } else return 87;
-                if (mode == 4 || mode == 2) // REVOKE_ACCESS, SET_ACCESS
-                    std::erase_if(aces,[&](const Ace& a) { return a.type <= 1 && a.sid == sid; });
+                if (mode == 4 || mode == 2) // REVOKE_ACCESS leaves what is denied, SET_ACCESS nothing
+                    std::erase_if(aces,[&](const Ace& a) { return a.type <= (mode == 2 ? 1 : 0) && a.sid == sid; });
                 if (mode == 1 || mode == 2) { // GRANT_ACCESS, SET_ACCESS
                     auto same = std::ranges::find_if(aces,[&](const Ace& a) {
                         return a.type == 0 && a.flags == flags && a.sid == sid; });
@@ -822,9 +829,12 @@ std::optional<Va> Runtime::security_api(std::string_view name, Call& c) {
                 } else if (mode == 3) denies.push_back(make_ace(1,flags,access,sid)); // DENY_ACCESS
                 else if (mode != 4 && mode != 0) return 87;
             }
+            // What the list denied at its start stays before the new grants.
+            const auto rest = std::ranges::find_if(aces,[](const Ace& a) { return a.type != 1; });
             std::vector<Ace> result = denies;
-            result.insert(result.end(),aces.begin(),aces.end());
+            result.insert(result.end(),aces.begin(),rest);
             result.insert(result.end(),grants.begin(),grants.end());
+            result.insert(result.end(),rest,aces.end());
             const auto acl = build_acl(result);
             m.write<Va>(c.arg(3),local(acl.data(),acl.size()));
             return 0;

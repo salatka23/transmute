@@ -93,13 +93,13 @@ constexpr Name service_names[]{
     "QueryServiceStatus","QueryServiceStatusEx","QueryServiceConfigW","QueryServiceConfigA",
     "ChangeServiceConfigW","ChangeServiceConfig2W","StartServiceCtrlDispatcherW","StartServiceCtrlDispatcherA",
     "RegisterServiceCtrlHandlerW","RegisterServiceCtrlHandlerA","RegisterServiceCtrlHandlerExW",
-    "RegisterServiceCtrlHandlerExA","SetServiceStatus","EnumServicesStatusW","EnumServicesStatusExW",
+    "RegisterServiceCtrlHandlerExA","SetServiceStatus",
     "RegisterEventSourceW","RegisterEventSourceA","DeregisterEventSource","ReportEventW","ReportEventA"};
 constexpr Name shell_names[]{"Shell_NotifyIconW","Shell_NotifyIconA","SHChangeNotify","SHAddToRecentDocs",
     "SHCreateDirectoryExW"};
 // Loading a registry hive needs SE_RESTORE_NAME, which a standard user lacks.
 constexpr Name hive_names[]{"RegLoadKeyW","RegUnLoadKeyW"};
-constexpr Name user_names[]{"MessageBeep","FlashWindow","FlashWindowEx","RegisterHotKey","UnregisterHotKey"};
+constexpr Name user_names[]{"MessageBeep","RegisterHotKey","UnregisterHotKey"};
 constexpr Name sspi_names[]{"InitSecurityInterfaceA","InitSecurityInterfaceW"};
 constexpr Name nt_names[]{"RtlGetCurrentPeb","RtlGetNtVersionNumbers","NtWaitForSingleObject"};
 
@@ -511,8 +511,6 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
     if (name == "SetHandleCount") return c.arg(0); // obsolete; reports the request
     // There is no audio output device. The calls complete without sound.
     if (name == "Beep" || name == "MessageBeep") return 1;
-    // No window is ever highlighted on the host; report "was not active".
-    if (name == "FlashWindow" || name == "FlashWindowEx") return 0;
     if (name == "SetThreadExecutionState") {
         // Idle-timer hints do not reach the host power manager. Keep the
         // documented continuous state and return the previous flags.
@@ -576,20 +574,34 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
     if (listed(service_names,name)) {
         auto& next = crt_data_["compat.service_handle"];
         auto valid = [&](Va handle) { return crt_data_.contains("compat.service." + std::to_string(handle)); };
-        auto issue = [&] {
+        auto issue = [&](Va access) {
             if (!next) next = 0x7fe00000;
             next += 16;
-            crt_data_["compat.service." + std::to_string(next)] = 1;
+            crt_data_["compat.service." + std::to_string(next)] = access;
             return next;
         };
-        if (name.starts_with("OpenSCManager") || name.starts_with("RegisterEventSource")) {
+        const bool manager = name.starts_with("OpenSCManager");
+        if (manager || name.starts_with("RegisterEventSource")) {
             // Remote machines are unreachable; the local database exists.
             if (c.arg(0)) {
                 const bool w = name.ends_with('W');
                 const auto first = w ? memory_.read<char16_t>(c.arg(0)) : memory_.read<char>(c.arg(0));
                 if (first) { c.error(1722); return 0; } // RPC_S_SERVER_UNAVAILABLE
             }
-            return issue();
+            if (!manager) return issue(1);
+            if (c.arg(1)) {
+                const auto database = fold_case(name.ends_with('W') ? c.wide(c.arg(1)) : utf16(c.narrow(c.arg(1))));
+                if (database == u"servicesfailed") { c.error(1065); return 0; } // ERROR_DATABASE_DOES_NOT_EXIST
+                if (database != u"servicesactive") { c.error(123); return 0; }
+            }
+            // Interactive users may connect, enumerate and query the lock
+            // status; creating services, locking and boot configuration
+            // (and so GENERIC_WRITE and GENERIC_ALL) are for administrators.
+            auto access = static_cast<std::uint32_t>(c.arg(2));
+            if (access & 0x500d002a) { c.error(5); return 0; }
+            if (access & 0x82000000) access |= 0x20014; // GENERIC_READ, MAXIMUM_ALLOWED
+            c.error(0);
+            return issue((access & 0xffff) | 1); // every caller may connect
         }
         if (name == "CloseServiceHandle" || name == "DeregisterEventSource") {
             if (!crt_data_.erase("compat.service." + std::to_string(c.arg(0)))) { c.error(6); return 0; }
@@ -603,15 +615,11 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
         if (name.starts_with("RegisterServiceCtrlHandler")) { c.error(1063); return 0; }
         if (name == "SetServiceStatus") { c.error(6); return 0; }
         if (!valid(c.arg(0))) { c.error(6); return 0; }
-        if (name.starts_with("OpenService")) { c.error(1060); return 0; } // does not exist
-        if (name.starts_with("CreateService")) { c.error(5); return 0; } // not elevated
-        if (name.starts_with("EnumServicesStatus")) {
-            // An empty database: zero bytes needed and zero entries.
-            const bool ex = name.ends_with("ExW");
-            const auto needed = c.arg(ex ? 5 : 4), returned = c.arg(ex ? 6 : 5);
-            if (needed) memory_.write<std::uint32_t>(needed, 0);
-            if (returned) memory_.write<std::uint32_t>(returned, 0);
-            return 1;
+        const bool create = name.starts_with("CreateService");
+        if (create || name.starts_with("OpenService")) {
+            if (!c.arg(1) || (create && !c.arg(7))) { c.error(487); return 0; }
+            c.error(create ? 5 : 1060); // not elevated; does not exist
+            return 0;
         }
         // Every other call names a service handle, which can never be open.
         c.error(6);
@@ -717,6 +725,7 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
         }
         if (variable.empty() || variable.find(u'=') != variable.npos) return name.ends_with("_s") ? 22 : ~Va{};
         // An empty value removes the variable, matching the CRT contract.
+        if (value.empty() && !env_.get(variable)) return 0;
         const auto key = vm_.allocate(2*(variable.size()+1));
         const auto data = value.empty() ? Va{} : vm_.allocate(2*(value.size()+1));
         if (!key || (!value.empty() && !data)) return name.ends_with("_s") ? 12 : ~Va{};
@@ -780,7 +789,7 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
     }
     if (name == "___lc_codepage_func") return 0;
     if (name == "rand_s") {
-        if (!c.arg(0)) return 22;
+        if (!c.arg(0)) { memory_.write<unsigned>(stdio("_errno",{}),22); return 22; }
         memory_.write<std::uint32_t>(c.arg(0),arc4random());
         return 0;
     }
@@ -868,14 +877,20 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
         const bool wide = name.starts_with("_wcs"), lower = name.find("lwr") != name.npos;
         const bool secure = name.ends_with("_s");
         const auto p = c.arg(0);
-        if (!p) return secure ? 22 : 0;
+        const auto invalid = [&] { memory_.write<unsigned>(stdio("_errno",{}),22); return Va{22}; };
+        if (!p) return secure ? invalid() : 0;
         const auto unit = wide ? 2u : 1u;
         const Va limit = secure ? c.arg(1) : ~Va{};
-        for (Va i = 0;; ++i) {
-            if (i >= limit) {
-                if (limit) memory_.write<std::uint8_t>(p,0);
-                return 22;
+        if (secure) {
+            Va length = 0;
+            while (length < limit && (wide ? memory_.read<std::uint16_t>(p+2*length) : memory_.read<std::uint8_t>(p+length))) ++length;
+            if (length == limit) {
+                if (wide) memory_.write<std::uint16_t>(p,0);
+                else memory_.write<std::uint8_t>(p,0);
+                return invalid();
             }
+        }
+        for (Va i = 0;; ++i) {
             const auto at = p + i*unit;
             const unsigned ch = wide ? memory_.read<std::uint16_t>(at) : memory_.read<std::uint8_t>(at);
             if (!ch) break;
@@ -1082,7 +1097,7 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
     if (name == "GetActiveProcessorCount" || name == "GetMaximumProcessorCount") {
         const auto group = static_cast<std::uint16_t>(c.arg(0));
         if (group != 0 && group != 0xffff) return 0;
-        return std::max(1u,std::thread::hardware_concurrency());
+        return 8; // as GetSystemInfo reports
     }
     if (name == "GetActiveProcessorGroupCount" || name == "GetMaximumProcessorGroupCount") return 1;
     if (name == "RaiseFailFastException") {

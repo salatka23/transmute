@@ -112,16 +112,29 @@ add_test(NAME win64_corpus_winsock
 set_tests_properties(win64_corpus_winsock PROPERTIES TIMEOUT 20)
 
 win64_import_library(fx_native "${corpus_local}")
-foreach(name messages native os_version random completion providers duplicate page_targets stdio topology hot_paths)
+foreach(name messages native os_version random completion providers certificates duplicate page_targets stdio topology hot_paths placeholders child_control shlwapi base_apps ole_objects media_timers file_rules http_local late_services sync_rules)
     win64_fixture("fx_${name}" SOURCE "${corpus_local}/${name}.c" ENTRY main
         HEADERS "${corpus_local}/compat.h" "${corpus_local}/exceptions.h"
         LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib" "${guest_dir}/fx_native.lib")
+    set(installed)
+    if(name MATCHES "^(child_control|base_apps)$") # they use their own file
+        set(installed --installed)
+    endif()
     add_test(NAME "win64_corpus_${name}"
         COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
-            "${guest_dir}/fx_${name}.exe" "${corpus_local}/${name}.txt" "${CMAKE_CURRENT_BINARY_DIR}")
+            "${guest_dir}/fx_${name}.exe" "${corpus_local}/${name}.txt" "${CMAKE_CURRENT_BINARY_DIR}"
+            ${installed})
     set_tests_properties("win64_corpus_${name}" PROPERTIES TIMEOUT 20)
 endforeach()
+add_dependencies(win64_fixture_fx_late_services win64_fixture_fxcorpus_dll)
 set_tests_properties(win64_corpus_hot_paths PROPERTIES TIMEOUT 120)
+
+win64_fixture(fx_time_zones SOURCE "${corpus_local}/time_zones.c" ENTRY main HEADERS "${corpus_local}/compat.h"
+    LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib" "${guest_dir}/fx_native.lib")
+add_test(NAME win64_corpus_time_zones
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/time_zones.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_time_zones.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_time_zones PROPERTIES TIMEOUT 120)
 
 set(WIN64_NODE "${PROJECT_SOURCE_DIR}/artifacts/win64/node/node.exe" CACHE FILEPATH
     "Optional Windows x64 Node v24.24.0 executable from scripts/win64/fetch-node.sh")
@@ -283,8 +296,10 @@ set_tests_properties(win64_corpus_console PROPERTIES TIMEOUT 20)
 win64_test(console_tests runtime/console_tests.cpp win64_runtime)
 
 win64_import_library(fx_crt_time "${corpus_local}")
+# Text conversions follow the Universal CRT; older runtimes print less.
+win64_import_library(fx_crt_text "${corpus_local}")
 win64_fixture(fx_crt_time SOURCE "${corpus_local}/crt_time.c" ENTRY main
-    LIBS "${kernel_lib}" "${guest_dir}/fx_crt_time.lib")
+    LIBS "${kernel_lib}" "${guest_dir}/fx_crt_time.lib" "${guest_dir}/fx_crt_text.lib")
 add_test(NAME win64_corpus_crt_time
     COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/crt_time.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/fx_crt_time.exe" "${CMAKE_CURRENT_BINARY_DIR}")

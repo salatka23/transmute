@@ -40,13 +40,14 @@ struct Sleeper {
 struct UserLock {
     bool critical{};
     Identity owner;
-    Word depth{}, waiting_writers{};
-    std::vector<std::pair<Identity,Word>> readers;
+    // A slim lock has no owner: any thread may release it, as programs that
+    // hand a lock from one thread to another expect.
+    Word depth{}, waiting_writers{}, readers{};
     std::deque<Sleeper*> queue;
     std::atomic<bool> busy{}; // a hint for spinning
     Va debug{}; // the record a critical section was made with
 
-    bool idle() const { return !depth && readers.empty(); }
+    bool idle() const { return !depth && !readers; }
     bool ready(Identity who, bool shared) const {
         if (shared) return !depth && !waiting_writers;
         return (critical && depth && owner == who) || idle();
@@ -91,7 +92,7 @@ void spin(const UserLock& user) {
 void collect(UserLock& user, Wakes& wakes) {
     if (user.queue.empty() || user.depth) return;
     if (user.waiting_writers) {
-        if (!user.readers.empty()) return;
+        if (user.readers) return;
         const auto writer = std::ranges::find_if(user.queue,[](const Sleeper* item) { return !item->shared; });
         if (writer == user.queue.end()) return; // it is already on its way
         (*writer)->signalled = true;
@@ -137,8 +138,12 @@ struct UserSync::Impl {
     // LockCount, RecursionCount and OwningThread. No host identities or
     // pointers are stored in the guest CRITICAL_SECTION. Writing before the
     // state changes leaves the lock alone when the guest page faults.
-    void publish(Call& call, Va key, const UserLock& user, Word depth) {
-        if (!user.critical) return;
+    // A slim lock holds 1 while it is owned, 16*n+1 for n readers, 0 when free.
+    void publish(Call& call, Va key, const UserLock& user, Word depth, Word readers = 0) {
+        if (!user.critical) {
+            call.memory.write(key,depth ? Va{1} : readers ? Va{readers} << 4 | 1 : Va{0});
+            return;
+        }
         const Va id = !depth ? 0 : call.has_thread() ? call.thread_id() : blocking.thread_id();
         call.memory.write(key + 8,std::array<Va,2>{(Va{depth} << 32) | Word(depth - 1),id});
     }
@@ -152,7 +157,11 @@ struct UserSync::Impl {
             it = shard.locks.end();
         }
         if (it == shard.locks.end()) {
-            if (critical || call.memory.read<Va>(key)) return nullptr;
+            if (critical) return nullptr;
+            // The memory is the state of a lock that was not seen before. A
+            // program may have copied or written it.
+            const auto word = call.memory.read<Va>(key);
+            if (word && ((word & 15) != 1 || word >> 36)) return nullptr;
             if (shard.locks.size() >= shard.purge_at) { // slim locks have no end of life
                 std::erase_if(shard.locks,[](const auto& item) {
                     const auto& user = *item.second;
@@ -161,15 +170,17 @@ struct UserSync::Impl {
                 shard.purge_at = std::max(purge_size,2*shard.locks.size());
             }
             it = shard.locks.emplace(key,std::make_shared<UserLock>()).first; // static SRWLOCK_INIT
+            it->second->depth = word == 1;
+            it->second->readers = Word(word >> 4);
+            it->second->busy = word != 0;
         }
         return &it->second;
     }
 
     void take(Call& call, Va key, UserLock& user, Identity who, bool shared) {
         if (shared) {
-            const auto it = std::ranges::find(user.readers,who,&std::pair<Identity,Word>::first);
-            if (it != user.readers.end()) ++it->second;
-            else user.readers.emplace_back(who,1);
+            publish(call,key,user,0,user.readers + 1);
+            ++user.readers;
         } else {
             publish(call,key,user,user.depth + 1);
             user.owner = who;
@@ -182,11 +193,13 @@ struct UserSync::Impl {
     Word release(Call& call, Va key, UserLock& user, bool shared, Wakes& wakes) {
         const auto who = std::this_thread::get_id();
         if (shared) {
-            const auto it = std::ranges::find(user.readers,who,&std::pair<Identity,Word>::first);
-            if (it == user.readers.end()) return not_owner;
-            if (!--it->second) user.readers.erase(it);
+            if (!user.readers) return not_owner;
+            publish(call,key,user,0,user.readers - 1);
+            --user.readers;
         } else {
-            if (!user.depth || user.owner != who) return not_owner;
+            if (!user.depth && !user.critical && !user.readers && call.memory.read<Va>(key) == 1)
+                user.depth = 1; // the program wrote the word itself
+            if (!user.depth || (user.critical && user.owner != who)) return not_owner;
             publish(call,key,user,user.depth - 1);
             if (!--user.depth) user.owner = {};
         }
@@ -204,6 +217,12 @@ struct UserSync::Impl {
         const auto found = find_lock(shard,call,key,critical);
         if (!found) return {0,invalid_parameter};
         if ((*found)->ready(who,shared)) {
+            take(call,key,**found,who,shared);
+            return {1};
+        }
+        if (!critical && (*found)->queue.empty() && !(*found)->waiting_writers && !call.memory.read<Va>(key)) {
+            // Its memory was cleared, or reused for a new lock, while held.
+            (*found)->depth = (*found)->readers = 0;
             take(call,key,**found,who,shared);
             return {1};
         }
@@ -390,8 +409,9 @@ struct UserSync::Impl {
         const auto key = call.arg(0);
         auto user = std::make_shared<UserLock>();
         user->critical = critical;
+        // Without a debug record current Windows says so with -1.
         if (debug) user->debug = debug_record(call,key);
-        if (critical) call.memory.write(key,std::array<Va,5>{user->debug,0xffffffff,0,0,spin_count});
+        if (critical) call.memory.write(key,std::array<Va,5>{user->debug ? user->debug : ~Va{},0xffffffff,0,0,spin_count});
         else call.memory.write(key,Va{0});
         auto& shard = locks[shard_of(key)];
         ShardLock guard(shard.mutex);
@@ -411,6 +431,7 @@ struct UserSync::Impl {
             debug_free.push_back(it->second->debug);
         }
         shard.locks.erase(it);
+        call.memory.write(key,std::array<Va,5>{});
         return {0};
     }
 

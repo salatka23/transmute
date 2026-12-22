@@ -70,7 +70,7 @@ for engine in ("jit", "interp"):
         if mode == "embed":
             prepare_stdlib(archive, drive)
         environment = {"HOME": str(work / "home"), "CFFIXED_USER_HOME": str(work / "home"),
-                       "TMPDIR": str(work / "tmp"), "LC_ALL": "C"}
+                       "TMPDIR": str(work / "tmp"), "LC_ALL": "C", "TRANSMUTE_TIME_ZONE": "UTC"}
         then = time.perf_counter()
         run = subprocess.run([runner.resolve(), "--engine", engine, "--prefix", drive, "--stats",
                               "--arg", str(int(mode == "embed")), "--limit", "500000000", drive / "embed.exe"],

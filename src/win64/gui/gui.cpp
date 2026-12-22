@@ -18,28 +18,34 @@
 #include "win64/gui/updown.hpp"
 #include "win64/gui/rebar.hpp"
 #include "win64/gui/combo.hpp"
-#include "win64/gui/buttons.hpp"
+#include "win64/gui/control.hpp"
+#include "win64/gui/button_face.hpp"
 #include "win64/gui/classes.hpp"
 #include "win64/gui/tooltips.hpp"
 #include "win64/gui/events.hpp"
 #include "win64/gui/input_method.hpp"
 #include "win64/gui/theme.hpp"
-#include "win64/gui/text.hpp"
+#include "win64/gui/font_resources.hpp"
+#include "win64/gui/gdi_text.hpp"
 #include "win64/gui/dialogs.hpp"
 #include "win64/gui/message_box.hpp"
+#include "win64/gui/property_sheet.hpp"
 #include "win64/gui/file_dialog.hpp"
 #include "win64/gui/regions.hpp"
 #include "win64/gui/spooler.hpp"
 #include "win64/gui/characters.hpp"
+#include "win64/gui/scratch.hpp"
 #include "win64/gui/stations.hpp"
 #include "win64/gui/accessibility.hpp"
 #include "win64/gui/dde.hpp"
 #include "win64/gui/metafiles.hpp"
 #include "win64/gui/glyphs.hpp"
+#include "win64/gui/dib.hpp"
 #include "win64/gui/gdi_paths.hpp"
 #include "win64/gui/gdi_extras.hpp"
 #include "win64/gui/gdi_text_info.hpp"
-#include "win64/gui/richedit.hpp"
+#include "win64/gui/richedit_com.hpp"
+#include "win64/gui/user_services.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -50,6 +56,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <thread>
 #include <set>
 #include <stdexcept>
@@ -74,13 +81,14 @@ enum : Word {
     position_changing = 70, position_changed = 71,
     nc_create = 129, nc_destroy = 130, nc_calc_size = 131, command = 0x111
 };
-constexpr Word visible = 0x10000000, child_style = 0x40000000;
+constexpr Word visible = 0x10000000, child_style = 0x40000000, popup_style = 0x80000000;
+constexpr bool is_child(Word style) { return (style & (child_style | popup_style)) == child_style; }
 constexpr Word minimized = 0x20000000, maximized = 0x01000000, disabled = 0x08000000;
 constexpr Word invalid_color = 0xffffffff;
-constexpr Va scratch = 0x60000000000;
 
 // Win64 structures live only in Memory. No HWND, HDC or pointer passed to
 // a window procedure can be interpreted as a native AppKit object.
+struct MdiCreate { Va klass, title, owner; int x, y, width, height; Word style, pad; Va param; }; // MDICREATESTRUCT
 struct CreateInfo {
     Va param{}, instance{}, menu{}, parent{};
     int height{}, width{}, y{}, x{};
@@ -149,6 +157,21 @@ bool valid_size(int x, int y, int width, int height) {
            x <= std::numeric_limits<int>::max() - width && y <= std::numeric_limits<int>::max() - height;
 }
 
+// Windows accepts any position and size, and keeps what fits.
+Rect placed(int x, int y, int width, int height) {
+    constexpr int far = 1 << 24;
+    x = std::clamp(x, -far, far);
+    y = std::clamp(y, -far, far);
+    return {x, y, x + std::clamp(width, 0, 65535), y + std::clamp(height, 0, 65535)};
+}
+
+// The bitmap behind a window. A larger window has pixels for its first
+// part only.
+Point backing(int width, int height) {
+    width = std::clamp(width, 1, 8192);
+    return {width, std::clamp(height, 1, std::min(8192, 16 * 1024 * 1024 / width))};
+}
+
 std::u16string folded(std::u16string text) {
     for (auto& ch : text) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
     return text;
@@ -179,44 +202,6 @@ Va narrow_text(Call& c, Va target, int count, std::u16string_view text) {
     return bytes.size();
 }
 
-// Large temporary guest buffers, such as whole metafiles handed to callbacks.
-struct Staging {
-    Memory& memory;
-    Va address = 0x62100000000, length;
-    explicit Staging(Memory& m, Va bytes)
-        : memory(m), length((std::max<Va>(bytes, 1) + page_size - 1) & ~(page_size - 1)) {
-        while (address <= 0x62200000000 - length) {
-            const auto part = memory.region(address);
-            if (!part.allocation_base && part.end - address >= length) {
-                memory.map(address, length, Read | Write);
-                return;
-            }
-            address = part.end;
-        }
-        throw std::runtime_error("metafile staging exhausted");
-    }
-    ~Staging() { memory.unmap(address, length); }
-};
-
-struct Scratch {
-    Memory& memory;
-    Va address = scratch, length;
-    explicit Scratch(Memory& m, Va bytes = page_size)
-        : memory(m), length((bytes + page_size - 1) & ~(page_size - 1)) {
-        // Nested callbacks can have multiple live structures and strings.
-        while (address <= scratch + 0x100000 - length) {
-            const auto part = memory.region(address);
-            if (!part.allocation_base && part.end - address >= length) {
-                memory.map(address, length, Read | Write);
-                return;
-            }
-            address = part.end;
-        }
-        throw std::runtime_error("GUI callback nesting limit");
-    }
-    ~Scratch() { memory.unmap(address, length); }
-};
-
 struct Subclass {
     Va proc, key, data, order;
 };
@@ -228,36 +213,47 @@ struct Window {
     explicit Window(Word pid=0,Word tid=0) : process_id(pid),thread_id(tid) {}
 
     window_classes::Ref registration;
-    Va hwnd{}, proc{}, instance{}, menu{}, parent{}, user{}, system_menu{};
+    std::uint64_t serial{}; // counts created windows
+    Va hwnd{}, proc{}, instance{}, menu{}, user{}, system_menu{};
+    // `parent` is set for a window inside another one, whatever its style;
+    // a top-level window has the desktop as parent (0) and may have an owner.
+    Va parent{}, owner{};
+    Va above() const { return parent ? parent : owner; } // gets its notifications
     Va dpi_context{};
     Word atom{}, style{}, extended{};
     std::u16string title, name;
     acp::Stream characters;
     std::map<std::pair<Word, std::u16string>, Va> properties;
     std::vector<Subclass> subclasses;
-    // GWLP_WNDPROC returns a token which a later CallWindowProc or
-    // SetWindowLongPtr can restore through either the A or W API.
-    std::map<Va,bool> procedure_ansi;
+    // The encodings of the window procedure and of DWLP_DLGPROC.
+    bool ansi{}, dialog_ansi{};
     std::set<Word> allowed_messages;
     Rect deferred_paint{};
     std::vector<std::uint8_t> extra;
-    Rect area{}, screen{};
+    // The client area in its own coordinates and in those of the parent's
+    // client area (a top-level window: the screen), and the whole window
+    // with its frame. The surface holds only the client area; the frame
+    // takes space and receives messages, but is not drawn.
+    Rect area{}, screen{}, outer{};
+    Rect normal{};               // `outer` while minimized or maximized
+    bool restore_maximized{};    // a minimized window that was maximized
     // SetWindowRgn: the system-owned window region in window coordinates.
     std::optional<std::vector<offscreen::Rect>> shape;
     std::unique_ptr<offscreen::Surface> surface;
     std::optional<dialogs::State> dialog;
     std::optional<dialogs::Task> task;
+    std::shared_ptr<sheets::Sheet> sheet;
     Va control_font{};
     buttons::State button;
+    buttons::Face face;
     std::optional<Edit> edit;
     std::optional<StatusBar> status;
     theme::State theme;
     std::array<events::Scroll, 2> scroll;
-    std::optional<controls::Tabs> tabs;
     std::optional<controls::Tooltips> tips;
-    std::optional<controls::Toolbar> toolbar;
     std::unique_ptr<lists::View> list;
     std::unique_ptr<controls::ListBox> list_box;
+    Va combo_owner{};            // the combo box that a ComboLBox belongs to
     std::unique_ptr<controls::Tree> tree;
     std::optional<controls::Progress> progress;
     std::optional<controls::UpDown> updown;
@@ -265,12 +261,16 @@ struct Window {
     std::unique_ptr<controls::Rebar> rebar;
     std::shared_ptr<controls::Combo> combo;
     std::unique_ptr<richedit::Control> rich;
+    std::unique_ptr<controls::Control> custom; // the classes of controls.cpp
+    std::unique_ptr<Staging> kept;             // guest copy of data it returned
     // The built-in class whose procedure runs this window: its own class,
     // or the one that a guest superclass passes its messages on to.
     Word control{};
     Region dirty;
     bool erase{}, destroying{}, internal_paint{}, frame_dirty{};
     bool hidden_by_owner{};      // ShowOwnedPopups(owner, FALSE) hid it
+    bool frozen{};               // a control after WM_SETREDRAW(FALSE)
+    bool orphan{};               // the thread of its parent or owner has ended
     // Created with (or moved under) HWND_MESSAGE: never enumerated, shown,
     // hit-tested or broadcast to; it exists to receive messages.
     bool message_only{};
@@ -278,10 +278,19 @@ struct Window {
     struct Find { Va record{}, owner{}; bool replace{}, ansi{}; };
     std::optional<Find> find;
     // MDIClient: CLIENTCREATESTRUCT values and the active child.
-    struct Mdi { Va window_menu{}, frame_menu{}, active{}; Word first_child{}; };
+    struct Mdi {
+        Va window_menu{}, frame_menu{}, active{};
+        Word first_child{}, bars{};
+        Va augmented{};       // the frame menu that shows the maximized child's buttons
+        bool measuring{};     // a request to recompute the scroll ranges is queued
+    };
     std::optional<Mdi> mdi;
     std::optional<Word> touch;   // RegisterTouchWindow flags
+    std::array<Va, 3> icons{};   // WM_SETICON: small, big, small2
+    std::optional<Point> icon_at; // where the minimized window is or was
+    std::unique_ptr<user_services::Extra> more;
     Word affinity{};             // SetWindowDisplayAffinity
+    Va own_dc{};                 // CS_OWNDC: keeps its state between uses
 
     void invalidate(Rect rect, bool clear) {
         rect = intersection(area, rect);
@@ -298,10 +307,11 @@ using gdi::Pen;
 struct DcState {
     Region clip;
     Region system{};
-    std::optional<Region> application{};
+    std::optional<Region> application{}, meta{};
 
     Color ink{}, background{0xffffff};
     int stretch{1};
+    int colour_management{1}; // ICM_OFF
     Word align{};
     gdi::DrawingState drawing{};
     Va bitmap{};
@@ -325,6 +335,7 @@ struct Dc : DcState {
 
     unsigned select(std::optional<Region> selection) {
         auto result = suppressed ? Region{} : selection ? regions::combine(system, *selection, 1) : system;
+        if (meta) result = regions::combine(result, *meta, 1);
         application = std::move(selection);
         clip = std::move(result);
         return regions::kind(clip);
@@ -347,11 +358,14 @@ struct Gui::Impl {
     Menus menus;
     InputMethod input;
     gdi::Bitmaps bitmaps;
-    Va focus{}, capture{};
     window_classes::Registry class_table;
     handles::Sequence<Hwnd> windows{table};
-    std::vector<Va> order;
-    Va active_window{}, update_lock{};
+    std::vector<Va> order;       // from front to back
+    std::uint64_t created{};
+    Va update_lock{};
+    // GetForegroundWindow, and the thread that receives keyboard input.
+    Va foreground{};
+    Word foreground_thread{};
     handles::Map<std::vector<WindowPos>> deferred{table};
     std::map<std::u16string, Word> registered;
     std::atomic<Word> common_controls{};
@@ -371,7 +385,7 @@ struct Gui::Impl {
     std::set<Va> display_dcs;  // CreateDC/CreateIC screen DCs, freed by DeleteDC
     handles::Map<Pen> pens{table};
     // ExtCreatePen's full description, for GetObject's EXTLOGPEN.
-    struct ExtPen { Word style, width, brush_style, color; Va hatch; std::vector<Word> dashes; };
+    struct ExtPen { Word style, width, brush_style, color; Va hatch; std::vector<Word> dashes; std::optional<gdi::Pattern> tile; };
     std::map<Va, ExtPen> ext_pens;
     // Metafile DCs record into a raster; closing one yields EMF or WMF bytes.
     struct Recording {
@@ -386,9 +400,10 @@ struct Gui::Impl {
     handles::Map<Metafile> metafile_objects{table};
     struct EnumMapping { double x{}, y{}, scale_x{1}, scale_y{1}; };
     std::vector<EnumMapping> enum_mappings;
-    std::map<Va, Va> property_pages; // HPROPSHEETPAGE (the guest copy) -> mapped bytes
+    struct PropertyPage { Va bytes; bool ansi; };
+    std::map<Va, PropertyPage> property_pages; // by HPROPSHEETPAGE, the guest copy
     handles::Map<gdi::Font> fonts{table};
-    gdi::paths::Paths paths;
+    richedit::Services rich_services;
     struct Chain {
         Va hwnd, before;
     };
@@ -401,7 +416,7 @@ struct Gui::Impl {
     // processes. Thread hooks live in the hooked thread's queue below.
     // A chain is kept in installation order: `serial` says which hook is
     // older, because a handle value does not once handles are reused.
-    struct Hook { Va id, proc, serial; };
+    struct Hook { Va id, proc, serial; int type; };
     struct Hooks {
         std::vector<Hook> items;
         bool empty() const { return items.empty(); }
@@ -486,7 +501,8 @@ struct Gui::Impl {
     // (SendNotifyMessage, SendMessageCallback). The receiver delivers it
     // while it retrieves or waits for messages, or itself sends one.
     struct Transfer {
-        enum Kind { send, notify, callback };
+        // `activation`: the receiver changes its own active window to `hwnd`.
+        enum Kind { send, notify, callback, activation };
         Va hwnd{};
         Word id{};
         Va w{}, l{};
@@ -500,6 +516,7 @@ struct Gui::Impl {
     using TransferRef = std::shared_ptr<Transfer>;
 
     // Every guest thread gets its queue on first use of USER or GDI.
+    struct InputState { Va active{}, focus{}, capture{}; };
     struct ThreadQueue {
         Word id{};
         std::deque<Posted> posted;
@@ -512,7 +529,8 @@ struct Gui::Impl {
         // classes reported by the last GetQueueStatus.
         Word fresh{}, reported_levels{};
         Word message_time{};
-        Word attached{};                    // AttachThreadInput partner
+        // Active, focus and capture windows, shared by attached threads.
+        std::shared_ptr<InputState> input = std::make_shared<InputState>();
         // Thread hooks. WH_GETMESSAGE, CALLWNDPROC and CALLWNDPROCRET run
         // in this thread. Kinds that no offscreen event triggers (keyboard,
         // mouse, message filter, idle, debug, shell) are kept so that
@@ -523,8 +541,10 @@ struct Gui::Impl {
         std::array<Hooks*, 5> chains() { return {&before_send, &after_send, &get_message, &dormant, &cbt}; }
         std::condition_variable changed;
         bool main{};                        // the host main thread
+        bool orphans{};                     // has windows for reap()
     };
     std::map<Word, std::unique_ptr<ThreadQueue>> queues;
+    std::set<std::pair<Word, Word>> attachments; // AttachThreadInput
     std::function<std::size_t()> thread_count;
     // Short slices let a blocked thread notice process teardown.
     static constexpr auto wait_slice = std::chrono::milliseconds(100);
@@ -542,6 +562,12 @@ struct Gui::Impl {
         if (offscreen::main_thread()) q.main = true;
         return q;
     }
+    InputState& input_of(Word thread) { return *queue_of(thread).input; }
+    InputState& input_of(const Hwnd& win) { return input_of(win->thread_id); }
+    InputState& input_of(Call& c) { return input_of(c.thread_id()); }
+    bool focused(const Hwnd& win) { return input_of(win).focus == win->hwnd; }
+    bool captured(const Hwnd& win) { return input_of(win).capture == win->hwnd; }
+
     ThreadQueue* existing_queue(Word thread) {
         auto it = queues.find(thread);
         return it == queues.end() ? nullptr : it->second.get();
@@ -616,13 +642,22 @@ struct Gui::Impl {
     explicit Impl(ResourceApi* api)
         : resources(api), menus(api, table), bitmaps(api, table,
                                     [this](Va id) { return selected(id); }) {
-        for (auto index : {10, 11, 12, 13, 14, 16, 17}) {
+        struct StockFont { unsigned index; int height, width, weight; unsigned charset, pitch; std::u16string_view family; };
+        constexpr StockFont stock_fonts[]{
+            {10, 12, 8, 400, 255, 0x31, u"Terminal"},     // OEM_FIXED_FONT
+            {11, 12, 9, 400, 0, 0x31, u"Courier"},        // ANSI_FIXED_FONT
+            {12, 12, 9, 400, 0, 0x22, u"MS Sans Serif"},  // ANSI_VAR_FONT
+            {13, 16, 7, 700, 0, 0x22, u"System"},         // SYSTEM_FONT
+            {14, 16, 7, 700, 0, 0x22, u"System"},         // DEVICE_DEFAULT_FONT
+            {16, 15, 8, 400, 0, 0x31, u"Fixedsys"},       // SYSTEM_FIXED_FONT
+            {17, -11, 0, 400, 0, 0x22, u"MS Shell Dlg"}}; // DEFAULT_GUI_FONT
+        for (const auto& entry : stock_fonts) {
             gdi::Font font;
-            if (index == 10 || index == 11 || index == 16) {
-                font.attr.pitch = 0x31;
-                gdi::set_family<char16_t>(font, u"Monospace");
-            }
-            fonts.emplace(gdi::stock + index, font);
+            font.attr = {entry.height, entry.width, 0, 0, entry.weight};
+            font.attr.charset = std::uint8_t(entry.charset);
+            font.attr.pitch = std::uint8_t(entry.pitch);
+            gdi::set_family<char16_t>(font, entry.family);
+            fonts.emplace(gdi::stock + entry.index, font);
         }
         constexpr Color shades[]{0xffffff, 0xc0c0c0, 0x808080, 0x404040, 0, 0};
         for (unsigned i = 0; i < std::size(shades); ++i) brushes.emplace(gdi::stock + i, shades[i]);
@@ -634,6 +669,22 @@ struct Gui::Impl {
         pens.emplace(gdi::stock + 19, Pen{0, 1, 0, 0});
     }
 
+    // A COLORREF as RGB: palette and DIB colour-table indices are looked up
+    // for the device context they are used on.
+    Color resolve(const DcState& dc, Color color) {
+        if (!(color >> 24)) return color;
+        if ((color & 0xffff0000) == 0x10ff0000) { // DIBINDEX
+            const auto table = bitmaps.color_table(dc.bitmap);
+            return table.empty() ? 0 : table[(color & 0xffff) < table.size() ? color & 0xffff : 0];
+        }
+        if (color >> 24 & 1) { // PALETTEINDEX
+            const auto& entries = palettes.at(dc.palette);
+            const auto index = color & 0xffff;
+            return (index < entries.size() ? entries[index] : entries.empty() ? 0 : entries[0]) & 0xffffff;
+        }
+        return color & 0xffffff; // PALETTERGB
+    }
+
     offscreen::Surface& surface(const Dc& dc) {
         return dc.bitmap ? *bitmaps.surface(dc.bitmap) : *dc.window->surface;
     }
@@ -642,12 +693,20 @@ struct Gui::Impl {
         auto it = dcs.find(handle);
         if (it == dcs.end()) return {};
         auto& dc = it->second;
-        const auto color = dc.brush == gdi::stock + 18 ? dc.drawing.brush_color : brushes.at(dc.brush);
-        gdi::Target result{&surface(dc), dc.clip, dc.bitmap, color, dc.ink, dc.background,
-                           dc.drawing.mapping, dc.brush == gdi::stock + 5};
+        const auto color = resolve(dc, dc.brush == gdi::stock + 18 ? dc.drawing.brush_color : brushes.at(dc.brush));
+        auto& canvas = surface(dc);
+        auto& mapping = dc.drawing.mapping;
+        if (mapping.mirrored()) {
+            const bool whole = !dc.bitmap && (mapping.origin.x || mapping.origin.y);
+            mapping.width = whole ? dc.window->outer.right - dc.window->outer.left : canvas.area().right;
+        }
+        gdi::Target result{&canvas, dc.clip, dc.bitmap, color, resolve(dc, dc.ink), resolve(dc, dc.background),
+                           dc.drawing.mapping, palettes.at(dc.palette), dc.stretch, dc.brush == gdi::stock + 5};
         if (auto p = patterns.find(dc.brush); p != patterns.end()) result.pattern = &p->second.tile;
-        result.origin = dc.brush_origin;
+        result.origin = {dc.brush_origin.x + mapping.origin.x, dc.brush_origin.y + mapping.origin.y};
         result.transparent = dc.drawing.mode == 1;
+        result.raw_ink = dc.ink;
+        result.raw_background = dc.background;
         return result;
     }
 
@@ -663,67 +722,41 @@ struct Gui::Impl {
         }
     }
 
-    static gdi::Pattern hatch(int style, Color color) {
-        gdi::Pattern p{8, 8, std::vector<Color>(64), true};
+    static gdi::Pattern hatch(int style) {
+        gdi::Pattern p{8, 8, std::vector<Color>(64), gdi::Pattern::hatch};
         for (int y = 0; y < 8; ++y)
             for (int x = 0; x < 8; ++x) {
-                const bool across = y == 0, down = x == 0, fall = x == y, rise = x + y == 7;
-                const bool on = style == 0 ? across : style == 1 ? down : style == 2 ? fall :
-                                style == 3 ? rise : style == 4 ? across || down : fall || rise;
-                p.pixels[y * 8 + x] = on ? color : gdi::Pattern::background;
+                const bool across = y == 3, down = x == 4, fall = x == y, rise = x + y == 7;
+                p.pixels[std::size_t(y * 8 + x)] = style == 0 ? across : style == 1 ? down : style == 2 ? fall :
+                                                   style == 3 ? rise : style == 4 ? across || down : fall || rise;
             }
         return p;
     }
 
-    // A packed DIB (header, colour table, bits) as used by DIB pattern
-    // brushes. Colours come from the DIB itself.
-    static std::optional<gdi::Pattern> packed_dib(Memory& memory, Va address) {
-        struct Header { Word size; int width, height; std::uint16_t planes, depth; Word compression, length; int xres, yres; Word used, important; };
-        const auto h = memory.read<Header>(address);
-        const int height = h.height < 0 ? -h.height : h.height;
-        const int depth = h.depth;
-        if (h.size < 40 || h.width <= 0 || !height || std::int64_t(h.width) * height > (1 << 22)) return std::nullopt;
-        if (depth != 1 && depth != 4 && depth != 8 && depth != 16 && depth != 24 && depth != 32) return std::nullopt;
-        if (h.compression != 0 && !(h.compression == 3 && (depth == 16 || depth == 32))) return std::nullopt;
-        Word masks[3]{depth == 16 ? 0x7c00u : 0xff0000u, depth == 16 ? 0x3e0u : 0xff00u, depth == 16 ? 0x1fu : 0xffu};
-        Va at = address + h.size;
-        if (h.compression == 3) {
-            memory.read(h.size == 40 ? at : address + 40, masks, sizeof(masks));
-            if (h.size == 40) at += 12;
-        }
-        std::vector<Color> table;
-        if (depth <= 8) {
-            table.resize(h.used && h.used < (1u << depth) ? h.used : 1u << depth);
-            memory.read(at, table.data(), table.size() * 4);
-            for (auto& v : table) v = ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff); // RGBQUAD to COLORREF
-            at += table.size() * 4;
-        }
-        auto channel = [](Word v, Word mask) -> Word {
-            if (!mask) return 0;
-            const int shift = std::countr_zero(mask);
-            const Word top = mask >> shift;
-            return ((v & mask) >> shift) * 255 / top;
-        };
-        gdi::Pattern p{h.width, height, std::vector<Color>(std::size_t(h.width) * height), false};
-        const int stride = (h.width * depth + 31) / 32 * 4;
-        std::vector<std::uint8_t> row(stride);
-        for (int i = 0; i < height; ++i) {
-            memory.read(at + Va(i) * stride, row.data(), row.size());
-            const int y = h.height < 0 ? i : height - 1 - i;
-            for (int x = 0; x < h.width; ++x) {
-                Color v{};
-                if (depth <= 8) {
-                    const int bit = x * depth;
-                    const Word index = (row[bit / 8] >> (8 - depth - bit % 8)) & ((1u << depth) - 1);
-                    v = index < table.size() ? table[index] : 0;
-                } else if (depth == 24) v = Color(row[x*3+2]) | Color(row[x*3+1]) << 8 | Color(row[x*3]) << 16;
-                else {
-                    Word raw = 0;
-                    std::memcpy(&raw, &row[x * (depth / 8)], depth / 8);
-                    v = channel(raw, masks[0]) | channel(raw, masks[1]) << 8 | channel(raw, masks[2]) << 16;
-                }
-                p.pixels[std::size_t(y) * h.width + x] = v;
-            }
+    // Pens and pattern brushes share these tiles: hatches, bitmaps and
+    // packed DIBs, whose palette indices are looked up when drawn.
+    std::optional<gdi::Pattern> brush_tile(Memory& memory, Word style, Color color, Va data) {
+        if (style == 2) return data <= 5 ? std::optional(hatch(int(data))) : std::nullopt;
+        if (style == 3) return bitmaps.pattern(data);
+        if (!data || color > 2) return std::nullopt;
+        std::vector<Color> indices(256);
+        std::iota(indices.begin(), indices.end(), 0u);
+        const auto h = gdi::dib::read_header(memory, data);
+        auto layout = gdi::dib::parse(memory, data, {.usage = color, .palette = indices, .indices = true});
+        if (!layout || std::int64_t(layout->width) * layout->height > (1 << 22)) return std::nullopt;
+        gdi::Pattern p{layout->width, layout->height, {}, color == 1 && layout->depth <= 8 ? gdi::Pattern::palette : gdi::Pattern::colours};
+        if (color == 2 && layout->depth == 1) p.kind = gdi::Pattern::monochrome;
+        p.pixels.resize(std::size_t(p.width) * std::size_t(p.height));
+        // The bits follow the colour table without alignment.
+        const Va bits = gdi::dib::table_address(h, data) + (layout->depth > 8 ? 0 : color == 2 ? 0 :
+            Va(gdi::dib::table_entries(h)) * (color == 1 ? 2 : h.size == 12 ? 3 : 4));
+        std::vector<std::uint8_t> row(std::size_t(layout->stride()));
+        for (int y = 0; y < p.height; ++y) {
+            const int at = layout->top_down ? y : p.height - 1 - y;
+            memory.read(bits + Va(at) * row.size(), row.data(), row.size());
+            const std::span<Color> out{&p.pixels[std::size_t(y) * std::size_t(p.width)], std::size_t(p.width)};
+            gdi::dib::decode(*layout, row.data(), out);
+            if (p.kind == gdi::Pattern::monochrome) for (auto& v : out) v = v != 0;
         }
         return p;
     }
@@ -739,14 +772,79 @@ struct Gui::Impl {
         return false;
     }
 
+    gdi::Stroke stroke(const DcState& dc) {
+        gdi::Stroke out{pens.at(dc.pen)};
+        if (dc.pen == gdi::stock + 19) out.pen.color = dc.drawing.pen_color;
+        out.pen.color = resolve(dc, out.pen.color);
+        if (auto ext = ext_pens.find(dc.pen); ext != ext_pens.end()) {
+            const auto& p = ext->second;
+            out.geometric = p.style & 0x10000;
+            out.cap = p.style & 0xf00;
+            out.join = p.style & 0xf000;
+            out.dashes = p.dashes;
+            if (p.tile) out.pattern = &*p.tile;
+        }
+        return out;
+    }
+
+    Va get_object(std::string_view name, Call& c) {
+        auto object = [&](const auto& data) -> Va {
+            if (!c.arg(2)) return sizeof(data);
+            if (int(c.arg(1)) < int(sizeof(data))) return 0;
+            c.memory.write(c.arg(2), data);
+            return sizeof(data);
+        };
+        auto id = c.arg(0);
+        if (!id) return 0; // no error
+        if (auto font = fonts.find(id); font != fonts.end())
+            return name.ends_with('W') ? object(font->second) : object(gdi::ansi(font->second));
+        if (auto ext = ext_pens.find(id); ext != ext_pens.end()) {
+            // EXTLOGPEN: style, width, brush style, colour, hatch, count, entries
+            const auto& p = ext->second;
+            const Word size = Word(28 + 4 * p.dashes.size());
+            if (!c.arg(2)) return size;
+            if (Word(c.arg(1)) < size) return 0;
+            std::vector<std::uint8_t> bytes(size, 0);
+            const Word head[]{p.style, p.width, p.brush_style, p.color};
+            std::memcpy(bytes.data(), head, sizeof(head));
+            std::memcpy(bytes.data() + 16, &p.hatch, 8);
+            const Word count = Word(p.dashes.size());
+            std::memcpy(bytes.data() + 24, &count, 4);
+            if (count) std::memcpy(bytes.data() + 28, p.dashes.data(), 4 * count);
+            c.memory.write(c.arg(2), bytes.data(), bytes.size());
+            return size;
+        }
+        if (auto pen = pens.find(id); pen != pens.end()) {
+            // The null pen also answers as an EXTLOGPEN of that exact size.
+            if (pen->second.style == 5 && c.arg(2) && int(c.arg(1)) == 32) return object(std::array<Word, 8>{5});
+            return object(pen->second);
+        }
+        if (auto palette = palettes.find(id); palette != palettes.end())
+            return object(std::uint16_t(palette->second.size())); // the entry count
+        if (bitmaps.contains(id)) return bitmaps.get_object(c);
+        if (auto brush = brushes.find(id); brush != brushes.end()) {
+            struct Brush { Word style, color; Va hatch; };
+            if (auto p = patterns.find(id); p != patterns.end()) {
+                const Word color = p->second.style == 2 ? brush->second : 0;
+                return object(Brush{p->second.style, color, p->second.data});
+            }
+            return object(Brush{id == gdi::stock + 5 ? 1u : 0u, brush->second, 0});
+        }
+        return fail(c, 6);
+    }
+
     Va drawing_state(std::string_view name, Call& c) {
         auto found = dcs.find(c.arg(0));
         if (found == dcs.end()) return fail(c, 6, name.ends_with("Color") ? invalid_color : 0);
         auto& dc = found->second;
         if (gdi::DrawingState::shape(name)) {
-            auto pen = pens.at(dc.pen);
-            if (dc.pen == gdi::stock + 19) pen.color = dc.drawing.pen_color;
-            auto area = bitmaps.shape(name, c, target(found->first), dc.drawing, pen);
+            if (dc.drawing.path && dc.drawing.path->open) {
+                target(found->first); // the mapping knows the device width
+                try { gdi::figures::record(name, c, dc.drawing, *dc.drawing.path); }
+                catch (const gdi::figures::Invalid& e) { return fail(c, e.error); }
+                return 1;
+            }
+            auto area = bitmaps.shape(name, c, target(found->first), dc.drawing, stroke(dc));
             if (!area) return 0;
             attempted(dc, *area);
             return 1;
@@ -778,67 +876,43 @@ struct Gui::Impl {
         }
         if (name == "SelectObject") {
             auto id = c.arg(1);
-            if (auto shape = shapes.find(id); shape != shapes.end()) return dc.select(shape->second);
+            if (auto shape = shapes.find(id); shape != shapes.end()) return dc.select(on_surface(found->first, shape->second));
             if (fonts.contains(id)) return std::exchange(dc.font, id);
             if (pens.contains(id)) return std::exchange(dc.pen, id);
             if (brushes.contains(id)) return std::exchange(dc.brush, id);
+            if (!id) return 0; // no error
             if (auto* bitmap = bitmaps.surface(id)) {
-                if (!dc.initial_bitmap || selected(id, &dc)) return fail(c, 87);
-                auto area = regions::rectangle(bitmap->area());
-                dc.clip = dc.application ? regions::combine(area, *dc.application, 1) : area;
-                dc.system = std::move(area);
+                // The display is a 32-bit device: other device-dependent
+                // depths than its own and monochrome cannot be selected.
+                const int depth = bitmaps.depth(id);
+                if (!dc.initial_bitmap || (id != bitmaps.create_default() && selected(id, &dc)) ||
+                    (!bitmaps.section(id) && depth != 1 && depth != 32)) return 0;
+                dc.system = regions::rectangle(bitmap->area());
+                dc.select(dc.application);
                 return std::exchange(dc.bitmap, id);
             }
             return fail(c, 6);
         }
-        if (name != "GetTextMetricsW" && name != "GetTextMetricsA") return dc.drawing.change(name, c);
-        auto& font = fonts.at(dc.font);
-        if (name == "GetTextMetricsW") c.memory.write(c.arg(1), gdi::metric<char16_t>(font));
-        else c.memory.write(c.arg(1), gdi::metric<unsigned char>(font));
-        return 1;
+        return dc.drawing.change(name, c);
     }
 
-    Va measure(std::string_view name, Call& c, const Dc& dc) {
-        bool extended = name.starts_with("GetTextExtentExPoint");
-        bool wide = name.ends_with('W');
-        auto length = Word(c.arg(2));
-        if (length > (1u << 20)) return fail(c, 87);
-        std::u16string text;
-        std::string bytes;
-        if (wide) {
-            text.resize(length);
-            c.memory.read(c.arg(1), text.data(), length * 2);
-        } else {
-            bytes.resize(length);
-            c.memory.read(c.arg(1), bytes.data(), length);
-            text = utf16(bytes);
+    // Text functions of a device context: drawing, metrics and attributes.
+    gdi::TextTarget text_target(Dc& dc) {
+        return {fonts.at(dc.font), dc.drawing, dc.align, dc.drawing.mode == 2, {}, &bitmaps};
+    }
+
+    Va text_query(std::string_view name, Call& c) {
+        auto it = dcs.find(c.arg(0));
+        if (it == dcs.end()) {
+            if (name == "GetTextCharsetInfo" || name == "GetTextCharset") return fail(c, 6, 1); // DEFAULT_CHARSET
+            const bool error = name.starts_with("GetGlyphOutline") || name == "GetFontData" ||
+                               name == "GetFontLanguageInfo" || name.starts_with("GetGlyphIndices");
+            if (name.starts_with("GetGlyphOutline")) return 0xffffffff;
+            return fail(c, 6, error ? 0xffffffff : 0);
         }
-        auto style = gdi::style(fonts.at(dc.font));
-        std::vector<int> widths;
-        if (extended && (c.arg(4) || c.arg(5))) widths.resize(text.size());
-        auto extent = surface(dc).measure(text, style, widths);
-        if (extended) {
-            if (!wide && !widths.empty()) {
-                // A APIs count bytes. All bytes of a UTF-8 scalar refer to
-                // the same completed glyph advance, including non-BMP text.
-                std::vector<int> expanded;
-                for (std::size_t i = 0, n = 0; i < bytes.size();) {
-                    auto ch = static_cast<unsigned char>(bytes[i]);
-                    unsigned count = ch < 0x80 ? 1 : ch < 0xe0 ? 2 : ch < 0xf0 ? 3 : 4;
-                    n += count == 4 ? 2 : 1;
-                    expanded.insert(expanded.end(), count, widths.at(n - 1));
-                    i += count;
-                }
-                widths = std::move(expanded);
-            }
-            if (c.arg(4)) {
-                auto fit = std::find_if(widths.begin(), widths.end(), [&](int x) { return x > int(c.arg(3)); });
-                c.memory.write(c.arg(4), int(fit - widths.begin()));
-            }
-            if (c.arg(5)) c.memory.write(c.arg(5), widths.data(), widths.size() * sizeof(int));
-        }
-        c.memory.write(c.arg(extended ? 6 : 3), extent);
-        return 1;
+        target(it->first); // the mapping knows the device width
+        auto text = text_target(it->second);
+        return gdi::query_text(name, c, text);
     }
 
     Va user_handle() { return table.issue(handles::Kind::user); }
@@ -849,63 +923,78 @@ struct Gui::Impl {
         return found == windows.end() ? nullptr : found->second;
     }
 
+    // The windows inside another one, from front to back. A dialog's tab
+    // order is this order, and a new child window is put at the back.
+    std::vector<Hwnd> children_of(Va parent) {
+        std::vector<Hwnd> result;
+        for (auto id : order)
+            if (auto w = window(id); w && w->parent == parent) result.push_back(std::move(w));
+        return result;
+    }
+    // Every window, the oldest first. Handles do not tell: they are reused.
+    std::vector<Hwnd> by_age() {
+        std::vector<Hwnd> result;
+        for (const auto& [id, w] : windows) result.push_back(w);
+        std::ranges::sort(result, {}, [](const Hwnd& w) { return w->serial; });
+        return result;
+    }
+
     bool shown(Hwnd win) {
         while (win) {
             if (!(win->style & visible)) return false;
-            if (!(win->style & child_style)) break;
             win = window(win->parent);
         }
         return true;
     }
 
-    Rect screen_rect(Hwnd win) {
-        Rect r = win->screen;
-        while (win->style & child_style) {
-            win = window(win->parent);
-            if (!win) break;
+    // The client area on the screen.
+    Rect screen_rect(const Hwnd& win) { return on_screen(win, win->screen); }
+    // The window with its frame on the screen.
+    Rect window_rect(const Hwnd& win) { return on_screen(win, win->outer); }
+    Rect on_screen(Hwnd win, Rect r) {
+        while ((win = window(win->parent)))
             r = shifted(r, win->screen.left, win->screen.top);
-        }
         return r;
     }
 
     bool enabled(Hwnd win) {
         while (win) {
             if (win->style & disabled) return false;
-            if (!(win->style & child_style)) break;
             win = window(win->parent);
         }
         return true;
     }
 
+    // What GetParent returns, except for the desktop: it follows the style.
+    static Va logical_parent(const Hwnd& win) {
+        return win->style & popup_style ? win->owner : win->style & child_style ? win->parent : 0;
+    }
+
     Va root(Hwnd win, bool owners = false) {
-        while (win->parent && (owners || (win->style & child_style))) {
-            auto next = window(win->parent);
+        for (unsigned depth = 0; depth < 1024; ++depth) { // owners and parents can form a loop
+            const auto next = window(owners ? logical_parent(win) : win->parent);
+            if (!next && owners && is_child(win->style) && !win->parent) return desktop::window;
             if (!next) break;
             win = next;
         }
         return win->hwnd;
     }
 
-    static Va container(const Hwnd& win) {
-        return win->style & child_style ? win->parent : 0;
-    }
-
     Va relative(const Hwnd& win, Word which) {
-        if (which == 4) return win->style & child_style ? 0 : win->parent; // GW_OWNER
+        if (which == 4) return win->owner; // GW_OWNER
         if (which == 6) {
             for (auto id : order) {
                 auto popup = window(id);
-                if (popup->parent == win->hwnd && !(popup->style & child_style) &&
-                    enabled(popup)) return id;
+                if (popup->owner == win->hwnd && !win->parent && (popup->style & visible) && !(popup->style & disabled)) return id;
             }
-            return win->hwnd;
+            return 0;
         }
-        auto parent = which == 5 ? win->hwnd : container(win);
+        auto parent = which == 5 ? win->hwnd : win->parent;
         Va previous{};
         bool after{};
         for (auto id : order) {
             auto w = window(id);
-            if (container(w) != parent || (!parent && w->message_only != win->message_only)) continue;
+            if (w->parent != parent || (!parent && w->message_only != win->message_only)) continue;
             if (which == 0 || which == 5 || (which == 2 && after)) return id;
             if (id == win->hwnd) {
                 if (which == 3) return previous;
@@ -930,15 +1019,15 @@ struct Gui::Impl {
         for (auto id : order) {
             auto w = window(id);
             if (thread || !parent) {
-                if (!container(w) && !w->message_only && (!thread || w->thread_id==Word(parent))) ids.push_back(id);
+                if (!w->parent && !w->message_only && (!thread || w->thread_id==Word(parent))) ids.push_back(id);
             } else {
-                while (w && container(w)) {
-                    if (container(w) == parent) { ids.push_back(id); break; }
+                while (w && w->parent) {
+                    if (w->parent == parent) { ids.push_back(id); break; }
                     w = window(w->parent);
                 }
             }
         }
-        if (thread && ids.empty()) return 0;
+        if (ids.empty() && parent && !thread) return 0;
         for (auto id : ids)
             if (window(id) && !Word(c.callback(proc, std::array<Va, 2>{id, data}))) return 0;
         return 1;
@@ -959,20 +1048,42 @@ struct Gui::Impl {
             x = int(Word(x) + Word(origin.left));
             y = int(Word(y) + Word(origin.top));
         }
-        auto result = hit_test(x, y, parent, flags, child);
-        return !result && child ? desktop::window : result;
+        if (!child) return under(c, x, y, 0);
+        const auto result = hit_test(x, y, parent, flags, true);
+        return result ? result : desktop::window;
+    }
+
+    // The window that takes the mouse at a point on the screen. One that
+    // answers HTTRANSPARENT passes it to what is behind it in its thread.
+    Va under(Call& c, int x, int y, Va parent) {
+        const auto win = window(parent);
+        if (!win || screen_rect(win).contains(x, y)) // else on its frame
+            for (auto id : std::vector<Va>(order.begin(), order.end())) {
+                const auto w = window(id);
+                if (!w || w->destroying || w->parent != parent || w->message_only || !shown(w) || !enabled(w) || !covers(w, x, y)) continue;
+                if (const auto found = under(c, x, y, id)) return found;
+            }
+        return win && !transparent(c, win, x, y) ? parent : 0;
+    }
+    bool transparent(Call& c, const Hwnd& win, int x, int y) {
+        return !win->destroying && win->thread_id == c.thread_id() &&
+               int(send(c, win, 0x84, 0, Word(x & 0xffff) | (Word(y) << 16))) == -1; // WM_NCHITTEST
+    }
+    bool covers(const Hwnd& w, int x, int y) {
+        const auto bounds = window_rect(w);
+        return bounds.contains(x, y) && (!w->shape || std::ranges::any_of(*w->shape, [&](Rect r) {
+            return r.contains(x - bounds.left, y - bounds.top); }));
     }
 
     Va hit_test(int x, int y, Va parent = 0, Word flags = 3, bool child = false) {
         for (;;) {
             Va match{};
+            if (auto w = window(parent); w && !child && !screen_rect(w).contains(x, y)) return parent; // on its frame
             for (auto id : order) {
                 auto w = window(id);
-                if (container(w) != parent || w->message_only || ((flags & 1) && !shown(w)) ||
+                if (w->parent != parent || w->message_only || ((flags & 1) && !shown(w)) ||
                     ((flags & 2) && !enabled(w)) || ((flags & 4) && (w->extended & 0x20))) continue;
-                const auto bounds = screen_rect(w);
-                if (bounds.contains(x, y) && (!w->shape || std::ranges::any_of(*w->shape, [&](Rect r) {
-                        return r.contains(x - bounds.left, y - bounds.top); }))) { match = id; break; }
+                if (covers(w, x, y)) { match = id; break; }
             }
             if (!match) return parent;
             if (child) return match;
@@ -980,34 +1091,164 @@ struct Gui::Impl {
         }
     }
 
-    Va reparent(Call& c, const Hwnd& win) {
-        auto replacement = window(c.arg(1));
-        if (c.arg(1) && (!replacement || replacement->destroying)) return fail(c, 1400);
+    Va reparent(Call& c, const Hwnd& win, Va where) {
+        const bool message_only = where == Va(-3); // HWND_MESSAGE
+        const Va target = message_only || where == desktop::window ? 0 : where;
+        auto replacement = window(target);
+        if (target && (!replacement || replacement->destroying)) return fail(c, 1400);
+        if (win->orphan || (replacement && replacement->orphan)) return fail(c, 87);
         for (auto w = replacement; w; w = window(w->parent))
             if (w == win) return fail(c, 87);
-        auto old = win->parent;
-        if (old == c.arg(1)) return old;
-        if (win->style & child_style)
+        const auto old = win->parent;
+        if (old != target) {
             win->surface->reparent(replacement ? replacement->surface.get() : nullptr,
                                    win->screen.left, win->screen.top);
-        win->parent = c.arg(1);
+            win->parent = target;
+        }
+        if (message_only) win->message_only = true;
+        else if (target || where == desktop::window || !where) win->message_only = false;
         if (update_lock) for (auto& [id, dc] : dcs) refresh_lock(dc);
-        return old;
+        return old ? old : desktop::window;
     }
 
-    Va activate(Call& c, const Hwnd& win) {
-        if (!enabled(win) || win->destroying) return 0;
-        auto top = root(win);
-        std::erase(order, win->hwnd);
-        order.insert(order.begin(), win->hwnd);
-        auto old = std::exchange(active_window, top);
-        if (old != top) {
-            if (auto prior = window(old)) input_send(c, prior, 6, 0, top);
-            if (auto current = window(top); current && active_window == top)
-                input_send(c, current, 6, 1, old);
+    // The top-level window that activating or focusing `win` activates.
+    // Zero if it is hidden behind a disabled or minimized ancestor.
+    Va activation_root(Hwnd win) {
+        for (;;) {
+            if (win->destroying || (win->style & (disabled | minimized))) return 0;
+            if (!is_child(win->style)) return win->hwnd;
+            auto next = window(win->parent);
+            if (!next) return 0;
+            win = next;
         }
-        return 1;
     }
+
+    // Move a window to the front, with the popups it owns above it.
+    void raise(const Hwnd& win) {
+        std::vector<Va> owned;
+        if (!win->parent)
+            for (auto id : order)
+                if (auto popup = window(id); popup->owner == win->hwnd) owned.push_back(id);
+        std::erase(order, win->hwnd);
+        // Ordinary top-level windows stay behind the topmost ones.
+        auto at = order.begin();
+        if (!win->parent && !(win->extended & 8))
+            while (at != order.end() && [&] { auto w = window(*at); return w->parent || (w->extended & 8); }()) ++at;
+        if (at == order.end()) at = order.begin();
+        order.insert(at, win->hwnd);
+        for (auto it = owned.rbegin(); it != owned.rend(); ++it) raise(window(*it));
+    }
+
+    // WM_ACTIVATEAPP tells every top-level window of a thread that the
+    // activation came to it or left it.
+    void activate_thread(Call& c, Word thread, bool on, Word other) {
+        for (const auto& w : broadcast_targets())
+            if (w->thread_id == thread && !w->destroying) input_send(c, w, 0x1c, on, other);
+    }
+
+    // Change the active window of one input queue. `how` is WA_ACTIVE 1 or
+    // WA_CLICKACTIVE 2. The caller belongs to the queue.
+    bool set_active(Call& c, Word thread, Va top, Word how = 1) {
+        const auto state = queue_of(thread).input;
+        const Va old = state->active;
+        if (old == top) return true;
+        auto iconic = [](const Hwnd& w) { return w->style & minimized ? 0x10000u : 0u; };
+        const auto before = window(old);
+        const auto after = window(top);
+        if (before && !before->destroying) {
+            input_send(c, before, 0x86, 0, top); // WM_NCACTIVATE
+            if (state->active == old && !before->destroying) input_send(c, before, 6, iconic(before), top); // WM_ACTIVATE
+            if (state->active != old) return state->active == top; // the program activated another window
+        }
+        state->active = top;
+        if (foreground_thread == thread || !foreground || (after && foreground_thread == after->thread_id)) {
+            foreground = top;
+            if (after) foreground_thread = after->thread_id;
+        }
+        const Word from = before ? before->thread_id : 0, to = after ? after->thread_id : 0;
+        if (after && order.front() != top) {
+            position(c, after, {top, 0, 0, 0, 0, 0, 0x13}); // NOSIZE | NOMOVE | NOACTIVATE
+            if (after->destroying || state->active != top) return state->active == top;
+        }
+        if (from != to) {
+            if (before) activate_thread(c, from, false, to);
+            if (after && state->active == top) activate_thread(c, to, true, from);
+        }
+        if (after && !after->destroying && state->active == top) {
+            input_send(c, after, 0x86, 1, old);
+            if (state->active == top && !after->destroying)
+                input_send(c, after, 6, how | iconic(after), old); // DefWindowProc sets the focus
+            if (foreground == top && !after->destroying) shell_notify(c, 4, after); // HSHELL_WINDOWACTIVATED
+        }
+        // The focus stays inside the active window.
+        if (state->active == top) {
+            const auto now = window(state->focus);
+            if (now ? !after || root(now) != top : after && !iconic(after)) focus_to(c, state, after && !iconic(after) ? top : 0);
+        }
+        return state->active == top;
+    }
+
+    // SetForegroundWindow. Another input queue changes its own windows when
+    // it next looks at its messages.
+    bool set_foreground(Call& c, const Hwnd& win, Word how = 1) {
+        const Va top = activation_root(win) ? activation_root(win) : win->style & minimized ? win->hwnd : 0;
+        const auto target = window(top);
+        if (!target || target->message_only) return false;
+        const auto old_state = queue_of(foreground_thread).input, state = queue_of(target->thread_id).input;
+        const Word left = foreground_thread;
+        const bool leaves = old_state != state && old_state->active;
+        foreground = top;
+        foreground_thread = target->thread_id;
+        if (leaves) {
+            if (old_state == input_of_shared(c)) set_active(c, left, 0);
+            else request_activation(left, 0);
+        }
+        if (!window(top)) return false;
+        if (state == input_of_shared(c)) return set_active(c, target->thread_id, top, how);
+        request_activation(target->thread_id, top);
+        return true;
+    }
+    std::shared_ptr<InputState> input_of_shared(Call& c) { return queue_of(c.thread_id()).input; }
+
+    void request_activation(Word thread, Va top) {
+        auto t = std::make_shared<Transfer>();
+        t->kind = Transfer::activation;
+        t->hwnd = top;
+        auto& target = queue_of(thread);
+        target.incoming.push_back(t);
+        wake(target);
+    }
+
+    // Perform what set_foreground requested, unless it changed again.
+    void settle_activation(Call& c, Va top) {
+        const Word thread = c.thread_id();
+        if (top ? foreground == top && window(top) != nullptr
+                : queue_of(foreground_thread).input != input_of_shared(c))
+            set_active(c, thread, top);
+    }
+
+    // The active window was hidden, minimized or destroyed: activate its
+    // owner or the next window that can be.
+    void yield_activation(Call& c, const Hwnd& win) {
+        const auto state = queue_of(win->thread_id).input;
+        if (state->active != win->hwnd) return;
+        const bool front = foreground == win->hwnd;
+        auto usable = [&](const Hwnd& w) {
+            return w && w != win && !w->destroying && !w->message_only && (w->style & visible) &&
+                   !w->parent && !(w->style & (child_style | disabled | minimized)) && !(w->extended & 0x08000000) &&
+                   (front || queue_of(w->thread_id).input == state);
+        };
+        auto next = window(win->owner);
+        if (!usable(next)) {
+            next.reset();
+            for (auto id : order)
+                if (auto w = window(id); usable(w) && !(w->extended & 0x80)) { next = w; break; } // no tool windows
+        }
+        if (next && front) set_foreground(c, next);
+        else set_active(c, win->thread_id, next ? next->hwnd : 0);
+    }
+
+    Va activate(Call& c, const Hwnd& win) { return set_foreground(c, win); }
 
     Va enable(Call& c, const Hwnd& win) {
         bool was_disabled = win->style & disabled;
@@ -1017,8 +1258,7 @@ struct Gui::Impl {
             send(c, win, 0x1f); // WM_CANCELMODE precedes WM_ENABLE.
             if (win->destroying) return was_disabled;
             win->style |= disabled;
-            if (focus == win->hwnd) set_focus(c, 0);
-            if (capture == win->hwnd) set_capture(c, 0);
+            if (focused(win)) set_focus(c, 0);
         } else win->style &= ~disabled;
         if (!win->destroying) send(c, win, 0x0a, enable);
         return was_disabled;
@@ -1037,7 +1277,7 @@ struct Gui::Impl {
             auto w = window(c.arg(1));
             auto& batch = it->second;
             auto first = batch.empty() ? w : window(batch.front().hwnd);
-            if (!w || !first || container(w) != container(first) || batch.size() >= 65535) {
+            if (!w || !first || w->parent != first->parent || batch.size() >= 65535) {
                 deferred.erase(it);
                 return fail(c, 87);
             }
@@ -1057,30 +1297,216 @@ struct Gui::Impl {
     Va placement(Call& c, const Hwnd& win, bool set) {
         struct Placement { Word length, flags, show; Point min, max; Rect normal; };
         static_assert(sizeof(Placement) == 44);
-        if (!c.arg(1) || c.memory.read<Word>(c.arg(1)) != sizeof(Placement)) return fail(c, 87);
+        if (!c.arg(1) || (set && c.memory.read<Word>(c.arg(1)) != sizeof(Placement))) return fail(c, 87);
+        const Word state = win->style & (minimized | maximized);
         if (!set) {
-            Word state = win->style & minimized ? 2 : win->style & maximized ? 3 : 1;
-            c.memory.write(c.arg(1), Placement{sizeof(Placement), 0, state, {-1,-1}, {-1,-1}, win->screen});
+            const Word shown_as = state & minimized ? 2 : state ? 3 : 1;
+            if (state & minimized) win->icon_at = Point{win->outer.left, win->outer.top};
+            // A maximized window that covers the work area has no position of its own.
+            Point most{-1, -1};
+            const auto room = desktop::work_area(screen_bounds());
+            const auto& r = win->outer;
+            if (state == maximized && !win->parent &&
+                (r.left > room.left || r.top > room.top || r.right < room.right || r.bottom < room.bottom)) most = {r.left, r.top};
+            c.memory.write(c.arg(1), Placement{sizeof(Placement), (state & minimized) && win->restore_maximized ? 2u : 0, shown_as,
+                                               win->icon_at.value_or(Point{-1, -1}), most, state ? win->normal : win->outer});
             return 1;
         }
         const auto p = c.memory.read<Placement>(c.arg(1));
         auto r = p.normal;
-        if (r.empty() || std::int64_t(r.right) - r.left > 8192 || std::int64_t(r.bottom) - r.top > 8192)
-            return fail(c, 87);
-        if (!position(c, win, {win->hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14}))
+        if (r.right < r.left || r.bottom < r.top) return fail(c, 87);
+        if (p.flags & 1) win->icon_at = p.min; // WPF_SETMINPOSITION
+        if (state) win->normal = r;
+        else if (!position(c, win, {win->hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14}))
             return 0;
-        if (!win->destroying) display(c, win, p.show);
+        if (win->destroying) return 1;
+        display(c, win, p.show);
+        if ((win->style & minimized) && (p.flags & 2)) win->restore_maximized = true; // WPF_RESTORETOMAXIMIZED
         return 1;
     }
 
     void display(Call& c, const Hwnd& win, Word command) {
-        if (command == 2 || command == 6 || command == 7 || command == 11)
-            win->style = (win->style & ~maximized) | minimized;
-        else if (command == 3) win->style = (win->style & ~minimized) | maximized;
-        else if (command == 1 || command == 4 || command == 9) win->style &= ~(minimized | maximized);
+        const Word old = win->style & (minimized | maximized);
+        if (command == 2 || command == 6 || command == 7 || command == 11) set_state(c, win, minimized);
+        else if (command == 3) set_state(c, win, maximized);
+        else if (command == 9 && old == minimized && win->restore_maximized) set_state(c, win, maximized);
+        else if (command == 1 || command == 4 || command == 9) set_state(c, win, 0);
+        if (win->destroying) return;
+        const auto state = queue_of(win->thread_id).input;
+        const bool was_minimized = old & minimized;
         show(c, win, command != 0);
+        if (win->destroying) return;
+        const bool now_minimized = win->style & minimized;
+        if (!command || command == 6 || command == 7) yield_activation(c, win); // hidden, or minimized and passed on
+        if (win->destroying) return;
+        if (!command && state->focus == win->hwnd && win->parent) set_focus(c, win->parent);
+        if (now_minimized && window(state->focus) && root(window(state->focus)) == win->hwnd) focus_to(c, state, 0);
+        else if (was_minimized && !now_minimized && state->active == win->hwnd) send(c, win, 6, 1);
+        if (win->destroying) return;
         if (command == 1 || command == 2 || command == 3 || command == 5 || command == 9 || command == 10)
             show_activates(c, win);
+    }
+
+    // The frame without caption, menu and scroll bars.
+    static Rect border(const Hwnd& win) {
+        return desktop::frame(win->style & 0xc00000 ? (win->style & ~0xc00000u) | (win->style & 0x400000 ? 0x400000 : 0x800000)
+                                                    : win->style, win->extended, false);
+    }
+
+    // The sizes WM_GETMINMAXINFO lets a window change: the maximized
+    // rectangle and the limits of the window while the user sizes it.
+    struct Limits { Point reserved, size, position, least, most; };
+    static_assert(sizeof(Limits) == 40);
+    Limits limits(Call& c, const Hwnd& win) {
+        const auto monitor = screen_bounds();
+        const auto edge = border(win);
+        Limits l{};
+        auto room = monitor;
+        if (auto parent = window(win->parent)) room = parent->area;
+        l.size = {room.right - room.left + 2 * edge.left, room.bottom - room.top + 2 * edge.top};
+        l.position = {-edge.left, -edge.top};
+        if (win->style & 0xc00000) l.least = {int(desktop::system_metric(34, monitor)), int(desktop::system_metric(35, monitor))};
+        else l.least = {2 * edge.left, 2 * edge.top};
+        l.most = {int(desktop::system_metric(59, monitor)), int(desktop::system_metric(60, monitor))};
+        Scratch page(c.memory);
+        c.memory.write(page.address, l);
+        send(c, win, 0x24, 0, page.address);
+        return c.memory.read<Limits>(page.address);
+    }
+    static bool sizable(Word style) { return (style & 0x40000) || !(style & (child_style | 0x80000000u)); }
+    static void clamp_size(const Limits& l, int& width, int& height) {
+        width = std::max(std::min(width, l.most.x), l.least.x);
+        height = std::max(std::min(height, l.most.y), l.least.y);
+    }
+
+    // Where a window goes in a new state.
+    Rect state_rect(Call& c, const Hwnd& win, Word state) {
+        if (state & minimized) {
+            const int width = int(desktop::system_metric(57, screen_bounds()));
+            const int height = int(desktop::system_metric(58, screen_bounds()));
+            const auto parent = window(win->parent);
+            if (!parent && !win->owner) return {-32000, -32000, -32000 + width, -32000 + height};
+            // Children and owned windows line up from the bottom left.
+            const auto room = parent ? parent->area : desktop::work_area(screen_bounds());
+            const int columns = std::max(1, (room.right - room.left) / width);
+            for (int slot = 0;; ++slot) {
+                const int left = room.left + slot % columns * width, bottom = room.bottom - slot / columns * height;
+                const Rect r{left, bottom - height, left + width, bottom};
+                if (slot < 1024 && std::ranges::any_of(windows, [&](const auto& item) {
+                        const auto& w = item.second;
+                        return w != win && w->parent == win->parent && (w->style & minimized) &&
+                               w->outer.left == r.left && w->outer.top == r.top; })) continue;
+                return r;
+            }
+        }
+        if (state & maximized) {
+            auto l = limits(c, win);
+            // An ordinary window with a maximize box leaves the taskbar
+            // free, unless it chose its size itself.
+            const auto monitor = screen_bounds();
+            const auto edge = border(win);
+            const bool ordinary = (win->style & 0xc00000) == 0xc00000;
+            if (!win->parent && (win->style & 0x10000) && ordinary && l.size.x == monitor.right + 2 * edge.left &&
+                l.size.y == monitor.bottom + 2 * edge.top) {
+                const auto room = desktop::work_area(monitor);
+                l.size = {room.right - room.left + 2 * edge.left, room.bottom - room.top + 2 * edge.top};
+            }
+            const Rect r{l.position.x, l.position.y, l.position.x + std::max(0, l.size.x),
+                         l.position.y + std::max(0, l.size.y)};
+            return placed(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        }
+        return win->normal;
+    }
+
+    void set_state(Call& c, const Hwnd& win, Word state) {
+        const Word old = win->style & (minimized | maximized);
+        if (old == state) return;
+        if (!old) win->normal = win->outer;
+        win->restore_maximized = state == minimized && old == maximized;
+        win->style = (win->style & ~(minimized | maximized)) | state;
+        const auto r = state_rect(c, win, state);
+        if (win->destroying) return;
+        if (state & minimized) win->icon_at = Point{r.left, r.top};
+        // SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_STATECHANGED
+        position(c, win, {win->hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x8034});
+    }
+
+    // The part of a window that DefWindowProc keeps out of the client area.
+    Rect nonclient(const Hwnd& win, const Rect* outer = nullptr) {
+        if (win->message_only || win == desktop_dc) return {};
+        Word style = win->style, extended = win->extended;
+        const bool builtin = win->control && win->control != 0x8002; // a dialog is an ordinary window
+        if (builtin) {
+            // Built-in controls draw their own border and scroll bars inside
+            // the client area. Only a caption or sizing border adds a frame.
+            // Buttons and static controls have the usual ones.
+            if (win->control != 0x80 && win->control != 0x82) {
+                if ((style & 0xc00000) != 0xc00000 && !(style & 0x40000)) return {};
+                extended &= ~0x20200u;
+            }
+        }
+        auto edge = desktop::frame(style, extended, !is_child(style) && menus.contains(win->menu));
+        if (!builtin) {
+            const int bar = int(desktop::system_metric(2, screen_bounds()));
+            // A bar needs room: the vertical one its width, the horizontal one a pixel more.
+            if (outer) {
+                if (outer->right - outer->left - edge.left - edge.right < bar) style &= ~0x200000u;
+                if (outer->bottom - outer->top - edge.top - edge.bottom <= bar) style &= ~0x100000u;
+            }
+            if (style & 0x200000) (extended & 0x4000 ? edge.left : edge.right) += bar; // WS_VSCROLL
+            if (style & 0x100000) edge.bottom += bar;                                  // WS_HSCROLL
+        }
+        return edge;
+    }
+
+    // Ask the window for its client rectangle with WM_NCCALCSIZE. `pos` is
+    // absent while the window is being created.
+    Rect client_rect(Call& c, const Hwnd& win, Rect outer, const WindowPos* pos = nullptr) {
+        if (win->style & minimized) return {outer.left, outer.top, outer.left, outer.top};
+        Scratch page(c.memory);
+        c.memory.write(page.address, outer);
+        if (pos) {
+            c.memory.write(page.address + 16, win->outer);
+            c.memory.write(page.address + 32, win->screen);
+            c.memory.write(page.address + 48, page.address + 64);
+            c.memory.write(page.address + 64, *pos);
+        }
+        send(c, win, nc_calc_size, pos != nullptr, page.address);
+        auto r = c.memory.read<Rect>(page.address);
+        r.right = std::max(r.left, r.right);
+        r.bottom = std::max(r.top, r.bottom);
+        const auto width = std::int64_t(r.right) - r.left, height = std::int64_t(r.bottom) - r.top;
+        return placed(r.left, r.top, int(std::min<std::int64_t>(width, 65535)), int(std::min<std::int64_t>(height, 65535)));
+    }
+
+    // The part of the client area that has pixels.
+    static Rect canvas(const Hwnd& win) {
+        return win->surface ? intersection(win->area, win->surface->area()) : win->area;
+    }
+
+    // Place the client area. Returns true if its size changed.
+    bool set_client(const Hwnd& win, Rect client) {
+        const int width = client.right - client.left, height = client.bottom - client.top;
+        const bool resized = width != win->area.right || height != win->area.bottom;
+        win->screen = client;
+        win->area = {0, 0, width, height};
+        const auto pixels = backing(width, height);
+        win->surface->reframe(client.left, client.top, pixels.x, pixels.y);
+        return resized;
+    }
+
+    // Recompute the frame after a change of the menu or scroll bars.
+    void frame_changed(Call& c, const Hwnd& win) {
+        if (!win->destroying) position(c, win, {win->hwnd, 0, 0, 0, 0, 0, 0x37});
+    }
+
+    // WM_SIZE and WM_MOVE carry the client size and position.
+    void send_size(Call& c, const Hwnd& win) {
+        const Word how = win->style & minimized ? 1 : win->style & maximized ? 2 : 0;
+        send(c, win, size, how, (Word(win->area.right) & 0xffff) | (Word(win->area.bottom) << 16));
+    }
+    void send_move(Call& c, const Hwnd& win) {
+        send(c, win, move, 0, (Word(win->screen.left) & 0xffff) | (Word(win->screen.top) << 16));
     }
 
     // Showing a top-level window with an activating command (and creating
@@ -1088,7 +1514,7 @@ struct Gui::Impl {
     // documented for ShowWindow. WS_EX_NOACTIVATE windows never activate.
     void show_activates(Call& c, const Hwnd& win) {
         if (!window(win->hwnd) || win->destroying || (win->style & child_style) || win->message_only ||
-            (win->extended & 0x08000000) || !enabled(win) || active_window == win->hwnd)
+            (win->extended & 0x08000000) || !enabled(win) || foreground == win->hwnd)
             return;
         activate(c, win);
     }
@@ -1108,7 +1534,7 @@ struct Gui::Impl {
         auto eligible = !after;
         for (auto id : order) {
             auto win = window(id);
-            if ((win->style & child_style ? win->parent : 0) != parent) continue;
+            if (win->parent != parent) continue;
             if (!parent && win->message_only != message_only) continue;
             if (!eligible) { eligible = id == after; continue; }
             if (klass && (klass <= 0xffff ? win->atom != klass : folded(win->name) != name)) continue;
@@ -1152,60 +1578,96 @@ struct Gui::Impl {
         return packed ? (dy << 16) | (dx & 0xffff) : 1;
     }
 
+    // A child left this part of its parent, which has to be painted.
+    void expose(Call& c, const Hwnd& child, Rect part) {
+        if (const auto parent = window(child->parent); parent && !parent->destroying && shown(parent))
+            redraw(c, parent, regions::rectangle(part), 5);
+    }
+
     void show(Call& c, const Hwnd& win, bool show) {
         if (show == bool(win->style & visible)) return;
-        if (logs_dialogs() && !(win->style & child_style))
+        if (logs_dialogs() && !is_child(win->style))
             std::fprintf(stderr, "window %s: %#llx %s \"%s\"%s\n", show ? "shown" : "hidden",
                          static_cast<unsigned long long>(win->hwnd), utf8(win->name).c_str(),
                          utf8(win->title).c_str(), enabled(win) ? "" : " (disabled)");
         if (show) { win->style |= visible; win->invalidate(win->area, true); }
-        else win->style &= ~visible;
+        else {
+            win->style &= ~visible;
+            expose(c, win, win->outer);
+        }
         send(c, win, wm_show_window, show);
     }
 
     Va position(Call& c, const Hwnd& win, WindowPos p) {
         Scratch page(c.memory);
-        if (!(p.flags & 0x400)) {
+        if (!(p.flags & 0x400) && (win->parent || !win->message_only)) {
             c.memory.write(page.address, p);
             send(c, win, position_changing, 0, page.address);
             if (win->destroying) return 0;
             p = c.memory.read<WindowPos>(page.address);
             p.hwnd = win->hwnd;
         }
-        if (p.flags & 1) { p.width = win->area.right; p.height = win->area.bottom; }
-        if (p.flags & 2) { p.x = win->screen.left; p.y = win->screen.top; }
-        if (update_lock == win->hwnd && (p.x != win->screen.left || p.y != win->screen.top))
-            return fail(c, 87);
-        if (!valid_size(p.x, p.y, p.width, p.height)) return fail(c, 87);
+        const auto before = win->outer;
+        // A minimized window keeps its size.
+        if ((win->style & minimized) && !(p.flags & 0x8000)) p.flags |= 1;
+        if (p.flags & 1) { p.width = before.right - before.left; p.height = before.bottom - before.top; }
+        if (p.flags & 2) { p.x = before.left; p.y = before.top; }
+        if (win->message_only && !win->parent) { // moves without a message
+            win->outer = placed(p.x, p.y, p.width, p.height);
+            set_client(win, win->outer);
+            return 1;
+        }
+        const bool moved = p.x != before.left || p.y != before.top;
+        const bool sized = p.width != before.right - before.left || p.height != before.bottom - before.top;
+        if (update_lock == win->hwnd && moved) return fail(c, 87);
+        {
+            const auto r = placed(p.x, p.y, p.width, p.height);
+            p.x = r.left, p.y = r.top, p.width = r.right - r.left, p.height = r.bottom - r.top;
+        }
+        if (!moved) p.flags |= 2;  // SWP_NOMOVE
+        if (!sized) p.flags |= 1;  // SWP_NOSIZE
         if (!(p.flags & 4) && p.after != win->hwnd) {
             if (p.after > 1 && p.after != Va(-1) && p.after != Va(-2) && !window(p.after))
                 return fail(c, 1400);
-            std::erase(order, win->hwnd);
-            auto at = p.after == 1 ? order.end() : order.begin();
-            if (p.after > 1 && p.after < Va(-2)) at = std::next(std::ranges::find(order, p.after));
-            order.insert(at, win->hwnd);
-            if (p.after == Va(-1)) win->extended |= 8; // WS_EX_TOPMOST
-            else if (p.after == Va(-2)) win->extended &= ~8u;
+            if (!win->parent && p.after >= Va(-2)) { // HWND_TOPMOST and HWND_NOTOPMOST include the owned windows
+                for (const auto& [id, w] : windows) {
+                    auto owner = w;
+                    for (int depth = 0; owner && owner != win && depth < 64; ++depth) owner = window(owner->owner);
+                    if (owner != win) continue;
+                    if (p.after == Va(-1)) w->extended |= 8; // WS_EX_TOPMOST
+                    else w->extended &= ~8u;
+                }
+            }
+            if (!p.after || p.after >= Va(-2)) raise(win);
+            else {
+                std::erase(order, win->hwnd);
+                order.insert(p.after == 1 ? order.end() : std::next(std::ranges::find(order, p.after)), win->hwnd);
+            }
         }
-        const bool resized = p.width != win->area.right || p.height != win->area.bottom;
-        win->screen = {p.x, p.y, p.x + p.width, p.y + p.height};
-        win->area = {0, 0, p.width, p.height};
-        win->surface->reframe(p.x, p.y, std::max(1, p.width), std::max(1, p.height));
-        if (resized) {
+        const Rect outer{p.x, p.y, p.x + p.width, p.y + p.height};
+        if (win->orphan) return fail(c, 87);
+        const auto old = win->screen;
+        Rect client = shifted(old, p.x - before.left, p.y - before.top);
+        if (sized || (p.flags & 0x20)) { // SWP_FRAMECHANGED
+            client = client_rect(c, win, outer, &p);
+            if (win->destroying) return 0;
+        }
+        win->outer = outer;
+        if (win->parent && (moved || sized) && (win->style & visible) && !(p.flags & 8)) expose(c, win, before);
+        if (set_client(win, client)) {
             win->dirty.clear();
             if (!(p.flags & 8)) win->invalidate(win->area, true);
             for (auto& [id, dc] : dcs)
-                if (dc.window == win && !dc.painting) {
-                    dc.system = regions::rectangle(win->area);
-                    if (win->shape) dc.system = regions::combine(dc.system, *win->shape, 1);
-                    dc.select(dc.application);
-                }
-        }
+                if (dc.window == win && !dc.painting) limit(dc, regions::rectangle(canvas(win)));
+        } else p.flags |= 0x800; // SWP_NOCLIENTSIZE
+        if (client.left == old.left && client.top == old.top) p.flags |= 0x1000; // SWP_NOCLIENTMOVE
         if (p.flags & 0xc0) show(c, win, p.flags & 0x40);
         if (!win->destroying) {
             c.memory.write(page.address, p);
             send(c, win, position_changed, 0, page.address);
         }
+        if (!(p.flags & 0x90) && !win->destroying && !is_child(win->style) && !win->parent && // SWP_NOACTIVATE, SWP_HIDEWINDOW
+            (foreground != win->hwnd || input_of(win).active != win->hwnd)) set_foreground(c, win);
         return 1;
     }
 
@@ -1228,15 +1690,15 @@ struct Gui::Impl {
         Va sys=win->system_menu;
         if (*id>=0xf000) sys=window_menu(c,win);
         bool system=menus.action(sys,*id).has_value();
-        auto menu=system ? sys : (win->style&child_style) ? 0 : win->menu;
+        auto menu=system ? sys : is_child(win->style) ? 0 : win->menu;
         auto action=menus.action(menu,*id);
-        if (!enabled(win) || win->destroying || (action && (capture || (!system && (win->style&minimized)))))
+        if (!enabled(win) || win->destroying || (action && (input_of(win).capture || (!system && (win->style&minimized)))))
             return 1;
         if (action) {
             // Callbacks may remove or disable a command, replace the menu,
             // or destroy the window. Never reuse an iterator after sending.
             auto current=[&]() -> std::optional<Menus::Action> {
-                if (win->destroying || !enabled(win) || capture ||
+                if (win->destroying || !enabled(win) || input_of(win).capture ||
                     menu!=(system ? win->system_menu : win->menu)) return {};
                 return menus.action(menu,*id);
             };
@@ -1267,8 +1729,8 @@ struct Gui::Impl {
     }
 
     Hwnd control(const Hwnd& win, Word id) {
-        for (const auto& [key, child] : windows)
-            if (child->parent == win->hwnd && (child->style & child_style) && Word(child->menu) == id)
+        for (const auto& child : children_of(win->hwnd))
+            if (Word(child->menu) == id)
                 return child;
         return {};
     }
@@ -1279,9 +1741,8 @@ struct Gui::Impl {
             // of group boundaries, tab order and gaps in the ID sequence.
             const int first=int(c.arg(1)), last=int(c.arg(2)), selected=int(c.arg(3));
             std::vector<Hwnd> items;
-            for (const auto& [id,child] : windows) {
-                if (child->parent==win->hwnd && (child->style & child_style) &&
-                    child->control==0x80 && buttons::is_radio(child->style) &&
+            for (const auto& child : children_of(win->hwnd)) {
+                if (child->control==0x80 && buttons::is_radio(child->style) &&
                     int(child->menu)>=first && int(child->menu)<=last) items.push_back(child);
             }
             if (items.empty()) return fail(c,1421);
@@ -1322,13 +1783,10 @@ struct Gui::Impl {
     // and a dialog procedure may destroy or add controls at any time.
     Va next_control(const Hwnd& win, Va start, bool previous, bool group) {
         auto item = window(start);
-        if (start && (!item || !(item->style & child_style) || item->parent != win->hwnd)) return 0;
+        if (start && (!item || item->parent != win->hwnd)) return 0;
         std::vector<Hwnd> items;
         if (group && item) items = control_group(item);
-        else {
-            for (const auto& [id, child] : windows)
-                if (child->parent == win->hwnd && (child->style & child_style)) items.push_back(child);
-        }
+        else items = children_of(win->hwnd);
         auto count=items.size();
         auto i=item ? std::size_t(std::ranges::find(items,item)-items.begin()) :
                       previous || !count ? 0 : count-1;
@@ -1342,25 +1800,24 @@ struct Gui::Impl {
     }
 
     bool dialog_member(const Hwnd& win,Hwnd target) {
-        while (target && target!=win && (target->style&child_style)) target=window(target->parent);
+        while (target && target!=win) target=window(target->parent);
         return target==win;
     }
 
     void dialog_focus(Call& c,const Hwnd& win,const Hwnd& next) {
         if (!next || next==win || next->destroying || !enabled(next) || !dialog_member(win,next)) return;
         set_focus(c,next->hwnd);
-        if (next->destroying || win->destroying || focus!=next->hwnd) return;
+        if (next->destroying || win->destroying || !focused(next)) return;
         auto code=send(c,next,0x87); // DLGC_HASSETSEL
-        if (!next->destroying && focus==next->hwnd && (code&8)) send(c,next,0xb1,0,Va(-1));
+        if (!next->destroying && focused(next) && (code&8)) send(c,next,0xb1,0,Va(-1));
     }
 
     bool dialog_access_key(Call& c,const Hwnd& win,char16_t key) {
         if (key<32 || acp::high(key) || acp::low(key)) return false;
         auto requested=fold_case(std::u16string_view(&key,1));
         std::vector<Hwnd> matches;
-        for (const auto& [id,item] : windows) {
-            if (item->parent!=win->hwnd || !(item->style&child_style) || !(item->style&visible) ||
-                item->destroying || !enabled(item)) continue;
+        for (const auto& item : children_of(win->hwnd)) {
+            if (!(item->style&visible) || item->destroying || !enabled(item)) continue;
             if (item->control!=0x80 && (item->control!=0x82 || (item->style&0x80))) continue;
             const auto& text=item->title;
             for (std::size_t k=0;k+1<text.size();++k) {
@@ -1377,7 +1834,7 @@ struct Gui::Impl {
         // Repeated access keys cycle focus. A unique button invokes its
         // normal click chain, while a static label names the next tab stop.
         for (std::size_t i=1;i<matches.size();++i)
-            if (matches[i-1]->hwnd==focus) chosen=matches[i];
+            if (focused(matches[i-1])) chosen=matches[i];
         if (chosen->control==0x82 || buttons::kind(chosen->style)==buttons::group)
             dialog_focus(c,win,window(next_control(win,chosen->hwnd,false,false)));
         else {
@@ -1435,52 +1892,165 @@ struct Gui::Impl {
         return 1;
     }
 
+    // Waits for the next message of a modal loop. False when none can come:
+    // no user, script, timer or other thread is there to end the dialog.
+    bool await_input(Call& c) {
+        if (c.stopping()) return false;
+        auto& q = self(c);
+        auto wake = next_due(q.id);
+        if (!endpoint && commands.empty() && wake == Steady::time_point::max() && q.incoming.empty() && !others_alive())
+            return false;
+        if (script_idle(q)) return true;
+        if (!commands.empty()) wake = std::min(wake, Steady::now() + std::chrono::milliseconds(16));
+        block(c, q, wake);
+        return true;
+    }
+
     void modal_pump(Call& c, const Hwnd& win) {
         // The guest may finish a modal dialog in WM_INITDIALOG or by posting
         // its own requests. Never synthesize a user's answer or open host UI.
+        // The user can work with the dialog, whatever the program was doing
+        // when it opened it.
+        struct Working {
+            unsigned depth = std::exchange(constructing, 0);
+            ~Working() { constructing = depth; }
+        } working;
         Scratch page(c.memory);
+        const auto owner = window(win->above());
         while (!win->dialog->result && !win->destroying) {
+            // The owner hears when the dialog has nothing to do: WM_ENTERIDLE(MSGF_DIALOGBOX).
+            if (owner && !(win->style & 0x100) && !owner->destroying && // DS_NOIDLEMSG
+                !next(c, true, false, false, page.address, 0, 0, 0, 0)) {
+                send(c, owner, 0x121, 0, win->hwnd);
+                if (win->dialog->result || win->destroying) break;
+            }
             // PeekMessage(PM_REMOVE) in this thread, as the guest would.
             if (!retrieve(c, true, false, page.address, 0, 0, 0, 1)) {
-                c.error(1459); // ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
-                break;
+                if (win->dialog->result || win->destroying) break;
+                if (!await_input(c)) {
+                    c.error(1459); // ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
+                    break;
+                }
+                continue;
             }
             auto msg = c.memory.read<Message>(page.address);
             if (msg.id == quit) { post(c, 0, quit, msg.w, 0); break; }
-            if (dialog_key(c,win,page.address)) continue;
+            if (const auto sheet = win->sheet) {
+                ControlHost host(*this, c, win);
+                if (sheet->pretranslate(host, page.address)) {
+                    if (sheet->result) win->dialog->result = sheet->result;
+                    continue;
+                }
+            } else if (dialog_key(c,win,page.address)) continue;
             if (msg.id == 0x113 && msg.l)
-                c.callback(msg.l, std::array<Va, 4>{msg.hwnd, msg.id, msg.w, msg.time});
+                timer_callback(c, msg);
             else if (auto receiver = window(msg.hwnd)) deliver(c, receiver, msg.id, msg.w, msg.l);
         }
     }
 
-    Hwnd make_task(Call& c, dialogs::Task task) {
-        auto make = [&](Va klass, Va parent, Va id, Word style, int y, const std::u16string& text) {
-            auto bytes = (text.size() + 1) * 2;
+    // DispatchMessage calls a TimerProc itself. An exception in it does not
+    // reach the program, unless that turned the suppression off.
+    void timer_callback(Call& c, const Message& m) {
+        const std::array<Va, 4> args{m.hwnd, m.id, m.w, m.time};
+        if (stations::suppresses_timer_exceptions()) c.callback_guarded(m.l, args);
+        else c.callback(m.l, args);
+    }
+
+    // A message box, task dialog or name prompt. `field` is the first text
+    // of its edit control, if it is to have one.
+    Hwnd make_task(Call& c, dialogs::Task task, const std::u16string* field = nullptr) {
+        auto make = [&](Va klass, Va parent, Va id, Word style, const std::u16string& text) {
+            const auto bytes = (text.size() + 1) * 2;
             Scratch title(c.memory, bytes);
             c.memory.write(title.address, text.c_str(), bytes);
-            int height = klass == 0x8002 ? 360 : 22;
-            return create_window(c, CreateInfo{0, 0, id, parent, height, 320, 8, y, style, 0,
-                                               title.address, klass, 0});
+            return window(create_window(c, CreateInfo{0, 0, id, parent, 22, 320, 8, 8, style, 0, title.address, klass, 0}));
         };
-        auto win = window(make(0x8002, task.parent, 0, 0x80c00000, 8, task.title));
+        auto win = make(0x8002, task.parent, 0, 0x80c80000, task.title); // WS_POPUP | WS_CAPTION | WS_SYSMENU
         if (!win) return {};
         win->dialog->modal = true;
         auto& t = win->task.emplace(std::move(task));
-        int y = 8;
+        const auto font = nested("GetStockObject", c, {17}); // DEFAULT_GUI_FONT
+        // From top to bottom, with the push buttons in a row at the end.
+        std::vector<std::pair<Hwnd, controls::Extent>> column, row;
         auto add = [&](Va klass, Va id, Word style, const std::u16string& text) {
-            auto hwnd = make(klass, win->hwnd, id, style | child_style | visible, y, text);
-            y += 24;
-            return window(hwnd);
+            const bool push = klass == 0x80 && (style & 15) < 2;
+            auto item = make(klass, win->hwnd, id, style | child_style | visible, text);
+            if (!item) return item;
+            send(c, item, 0x30, font); // WM_SETFONT
+            auto size = text_size(c, item, text, 480);
+            if (klass == 0x81) size = {300, 24};
+            else if (push) size = {std::max(88, size.width + 24), 26};
+            else if (klass == 0x80) size = {size.width + 24, std::max(18, size.height)};
+            (push ? row : column).emplace_back(item, size);
+            return item;
         };
-        if (!t.instruction.empty()) add(0x82, 0xffff, 0, t.instruction);
-        if (!t.content.empty()) add(0x82, 0xffff, 0, t.content);
+        constexpr Word group = 0x20000, stop = 0x10000, plain = 0x80; // SS_NOPREFIX
+        Hwnd icon;
+        if (t.icon) {
+            icon = make(0x82, win->hwnd, 0x14, child_style | visible | 3, {}); // SS_ICON
+            if (icon) send(c, icon, 0x170, nested("LoadIconW", c, {0, t.icon})); // STM_SETICON
+        }
+        if (!t.instruction.empty()) add(0x82, 0xffff, plain, t.instruction);
+        if (!t.content.empty()) add(0x82, 0xffff, plain, t.content);
+        if (field) add(0x81, 0x480, stop | 0x800080, *field); // WS_BORDER | ES_AUTOHSCROLL
         for (const auto& radio : t.radios)
-            if (auto item = add(0x80, radio.id, 9, radio.label)) item->button.check = radio.id == t.radio;
+            if (auto item = add(0x80, radio.id, 9 | (&radio == &t.radios.front() ? group | stop : 0), radio.label))
+                item->button.check = radio.id == t.radio;
         if (!t.verification.empty())
-            if (auto check = add(0x80, 0xfffe, 3, t.verification)) check->button.check = t.checked;
-        for (const auto& button : t.buttons) add(0x80, button.id, 0, button.label);
+            if (auto check = add(0x80, 0xfffe, 3 | group | stop, t.verification)) check->button.check = t.checked;
+        for (std::size_t i = 0; i < t.buttons.size(); ++i) {
+            const auto& button = t.buttons[i];
+            const bool first = t.preferred ? button.id == t.preferred : !i;
+            if (add(0x80, button.id, Word(first) | stop | (i ? 0 : group), button.label) && first)
+                win->dialog->default_id = button.id;
+        }
+        if (win->destroying) return win;
+
+        constexpr int margin = 12, gap = 8;
+        const int left = margin + (icon ? 32 + margin : 0);
+        int width = 0, height = margin, buttons = 0;
+        for (auto& [item, size] : column) width = std::max(width, left + size.width);
+        for (auto& [item, size] : row) buttons += size.width + (buttons ? gap : 0);
+        width = std::max(width, margin + buttons) + margin;
+        auto put = [&](const Hwnd& item, int x, int y, controls::Extent size) {
+            if (!item->destroying) position(c, item, {item->hwnd, 0, x, y, size.width, size.height, 0x14}); // NOZORDER | NOACTIVATE
+        };
+        if (icon) put(icon, margin, margin, {32, 32});
+        for (auto& [item, size] : column) {
+            put(item, left, height, size);
+            height += size.height + gap;
+        }
+        if (icon) height = std::max(height, margin + 32 + gap);
+        height += gap;
+        for (int x = width - margin - buttons; auto& [item, size] : row) {
+            put(item, x, height, size);
+            x += size.width + gap;
+        }
+        height += 26 + margin;
+        if (win->destroying) return win;
+        width += win->outer.right - win->outer.left - win->area.right;
+        height += win->outer.bottom - win->outer.top - win->area.bottom;
+        const auto area = desktop::work_area(screen_bounds());
+        position(c, win, {win->hwnd, 0, area.left + std::max(0, (area.right - area.left - width) / 2),
+                          area.top + std::max(0, (area.bottom - area.top - height) / 2), width, height, 0x14});
         return win;
+    }
+
+    // The size of a text in the font of a control, wrapped at `widest`.
+    controls::Extent text_size(Call& c, const Hwnd& win, const std::u16string& text, int widest) {
+        if (text.empty()) return {};
+        const auto bytes = 2 * (text.size() + 1);
+        Scratch page(c.memory, bytes + sizeof(Rect));
+        const auto words = page.address + sizeof(Rect);
+        c.memory.write(page.address, Rect{0, 0, widest, 0});
+        c.memory.write(words, text.c_str(), bytes);
+        const auto dc = nested("GetDC", c, {win->hwnd});
+        const auto old = nested("SelectObject", c, {dc, win->control_font});
+        nested("DrawTextW", c, {dc, words, Va(-1), page.address, 0xc10}); // DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX
+        if (old) nested("SelectObject", c, {dc, old});
+        nested("ReleaseDC", c, {win->hwnd, dc});
+        const auto r = c.memory.read<Rect>(page.address);
+        return {r.right + 2, r.bottom};
     }
 
     Va message_box(std::string_view name, Call& c) {
@@ -1521,15 +2091,25 @@ struct Gui::Impl {
         return send(c,browser->edit,0x0c,0,page.address); // WM_SETTEXT
     }
 
+    // `class=#32770 command N` for a button that the dialog offers.
+    static bool answers(const GuiCommand& event, const dialogs::Task& task, bool closes = false) {
+        const auto button = closes && event.message == close ? 2u : Word(event.wparam);
+        return event.target == GuiCommand::Target::Class && event.class_name == u"#32770" &&
+               (event.message == command || (closes && event.message == close)) &&
+               std::ranges::find(task.buttons, button, &dialogs::Task::Choice::id) != task.buttons.end();
+    }
+
     // Only the explicit standard-dialog command following the complete
     // edit can commit it. An unrelated or incomplete script stays queued.
     Va scripted_choice(Call& c, dialogs::Task task, std::u16string* field = nullptr,
                        const FolderHooks* folder = nullptr) {
         auto owner = window(task.parent);
         if (task.parent && (!owner || owner->destroying)) return fail(c, 1400);
-        if (selecting || staged || commands.empty()) return fail(c, 1459);
+        // Without a script the user answers, or the time of the box runs out.
+        const bool live = commands.empty() && (endpoint || task.timeout);
+        if (!live && (selecting || staged || commands.empty())) return fail(c, 1459);
         std::u16string text;
-        if (field) {
+        if (field && !live) {
             for (const auto& event : commands) {
                 if (event.target != GuiCommand::Target::Class || event.class_name != u"edit" ||
                     event.message != 0x102) break;
@@ -1537,28 +2117,20 @@ struct Gui::Impl {
                 text.push_back(char16_t(event.wparam));
             }
         }
-        if (text.size()==commands.size()) return fail(c,1459);
-        const auto& choice = commands[text.size()];
+        if (!live && text.size()==commands.size()) return fail(c,1459);
+        const auto choice = live ? GuiCommand{} : commands[text.size()];
         const auto selected = field && choice.message==close ? 2u : Word(choice.wparam);
-        if (choice.target != GuiCommand::Target::Class || choice.class_name != u"#32770" ||
-            (choice.message != command && !(field && choice.message==close)) ||
-            std::ranges::find(task.buttons, selected, &dialogs::Task::Choice::id) == task.buttons.end())
-            return fail(c, 1459);
-        Constructing pending(selecting);
-        const auto old_focus=focus;
-        auto win = make_task(c, std::move(task));
+        if (!live && !answers(choice, task, field != nullptr)) return fail(c, 1459);
+        std::optional<Constructing> pending;
+        if (!live) pending.emplace(selecting);
+        const auto old_focus=input_of(c).focus;
+        const auto timeout = task.timeout;
+        auto win = make_task(c, std::move(task), field);
         if (!win) return fail(c, 8);
-        Hwnd edit;
-        if (field) {
-            const auto bytes=2*(field->size()+1);
-            Scratch title(c.memory,bytes);
-            c.memory.write(title.address,field->c_str(),bytes);
-            edit=window(create_window(c,CreateInfo{0,0,0x480,win->hwnd,22,300,64,8,
-                               child_style | visible | 0x10080,0,title.address,0x81,0}));
-            if (!edit || !edit->edit) {
-                if (!win->destroying) remove(c,win);
-                return fail(c,8);
-            }
+        const auto edit = field ? control(win, 0x480) : Hwnd{};
+        if (field && (!edit || !edit->edit)) {
+            if (!win->destroying) remove(c,win);
+            return fail(c,8);
         }
         BrowseReceiver receiver{win->hwnd,edit,folder};
         struct Reset {
@@ -1574,7 +2146,10 @@ struct Gui::Impl {
             owner->style |= disabled;
             send(c, owner, 0x0a, 0);
         }
-        if (!win->destroying) show(c, win, true);
+        if (!win->destroying) {
+            show(c, win, true);
+            show_activates(c, win);
+        }
         if (edit && !edit->destroying) {
             set_focus(c,edit->hwnd);
             // Treat a run of UTF-16 input as one replacement. This avoids
@@ -1589,19 +2164,23 @@ struct Gui::Impl {
         }
         if (folder && edit && !win->destroying && !edit->destroying && selected==1)
             folder->notify(win->hwnd,true,edit->edit->state.text);
-        auto button = control(win, selected);
-        if (button && !win->destroying && !button->destroying && enabled(button) && shown(button) &&
+        auto button = control(win, live ? win->dialog->default_id : selected);
+        if (live && !win->destroying) {
+            if (!edit) dialog_focus(c, win, button);
+            if (timeout) nested("SetTimer", c, {win->hwnd, dialogs::Task::timer, timeout, 0});
+            if (!win->dialog->result && !win->destroying) modal_pump(c, win);
+        } else if (button && !win->destroying && !button->destroying && enabled(button) && shown(button) &&
             (!edit || !edit->destroying)) {
             for (std::size_t i=0;i<=text.size();++i) commands.pop_front();
             send(c, button, 0xf5); // BM_CLICK sends BN_CLICKED to the dialog.
         }
         const auto result = win->dialog->result;
         if (edit && result==1) *field=edit->edit->state.text;
-        if (!win->destroying) remove(c, win);
         if (disable && !owner->destroying) {
             owner->style &= ~disabled;
             send(c, owner, 0x0a, 1);
         }
+        if (!win->destroying) remove(c, win);
         if (window(old_focus)) set_focus(c,old_focus);
         return result ? *result : fail(c, 1459);
     }
@@ -1663,16 +2242,30 @@ struct Gui::Impl {
             task = dialogs::Task::parse(c, resources, page.address);
         } catch (const dialogs::Invalid& e) { return 0x80070000u | (e.code & 0xffff); }
         catch (const MemoryFault&) { return dialogs::Task::invalid; }
-        if (!task.callback) return dialogs::Task::interactive;
+        // Like a message box: a user answers, or the next line of the script.
+        // A program with a callback can end the dialog itself.
+        if (!task.callback && !endpoint && (commands.empty() || !answers(commands.front(), task)))
+            return dialogs::Task::interactive;
         if (task.parent && !window(task.parent)) return dialogs::Task::invalid;
         auto win = make_task(c, std::move(task));
         if (!win) return dialogs::Task::invalid;
         auto& t = *win->task;
+        auto owner = window(t.parent);
+        if (owner && (owner->destroying || (owner->style & disabled))) owner.reset();
+        const auto old_focus = input_of(c).focus;
         t.notify(c, win->hwnd, 7); // TDN_DIALOG_CONSTRUCTED
         if (!win->destroying) t.notify(c, win->hwnd, 0); // TDN_CREATED
+        if (!win->destroying && !win->dialog->result) {
+            if (owner) nested("EnableWindow", c, {owner->hwnd, 0});
+            show(c, win, true);
+            show_activates(c, win);
+            if (!win->destroying) dialog_focus(c, win, control(win, win->dialog->default_id));
+        } else owner.reset();
         if (!win->destroying && !win->dialog->result) modal_pump(c, win);
         auto result = win->dialog->result;
+        if (owner && !owner->destroying) nested("EnableWindow", c, {owner->hwnd, 1});
         if (!win->destroying) remove(c, win);
+        if (window(old_focus)) set_focus(c, old_focus);
         t.notify(c, win->hwnd, 5); // TDN_DESTROYED, HWND no longer valid.
         if (!result) return dialogs::Task::interactive;
         if (c.arg(1)) c.memory.write(c.arg(1), Word(*result));
@@ -1699,12 +2292,24 @@ struct Gui::Impl {
         catch (const MemoryFault&) { return fail(c, 13, failure); }
         auto& frame = parsed.frame;
         auto units = parsed.units;
+        // The owner of a modal dialog is never a child window.
+        if (modal)
+            for (auto w = window(owner); w && is_child(w->style) && w->parent; w = window(w->parent)) owner = w->parent;
         auto info = [&](const dialogs::Control& item, Va parent, Va menu, Word style) {
             return CreateInfo{item.data, module, menu, parent, units.y(item.height), units.x(item.width),
                               units.y(item.y), units.x(item.x), style, 0, item.title, item.klass, item.extended};
         };
         auto menu = parsed.menu ? menus.load(c, module, parsed.menu) : 0;
-        auto win = window(create_window(c, info(frame, owner, menu, frame.style & ~visible)));
+        Word dialog_style = (frame.style | 4) & ~visible; // DS_3DLOOK
+        if (!(dialog_style & child_style) || (dialog_style & 0x400)) frame.extended |= 0x10000; // WS_EX_CONTROLPARENT
+        // DS_CONTROL: a page of another dialog, without caption and menu.
+        if (dialog_style & 0x400) dialog_style &= ~0xc80000u;
+        // The template gives the client area; the frame goes around it.
+        auto outline = info(frame, owner, menu, dialog_style);
+        const auto edge = desktop::frame(outline.style, outline.extended, menu != 0);
+        outline.width += edge.left + edge.right;
+        outline.height += edge.top + edge.bottom;
+        auto win = window(create_window(c, outline));
         if (!win) {
             if (menu) menus.destroy(menu);
             return failure;
@@ -1740,31 +2345,41 @@ struct Gui::Impl {
             }
             if (win->destroying) return failure;
         }
-        if (proc) win->procedure_ansi.try_emplace(proc,ansi);
+        win->dialog_ansi = ansi;
         std::memcpy(win->extra.data() + 8, &proc, sizeof(proc)); // DWLP_DLGPROC
-        const auto first=next_control(win,0,false,false);
+        const auto initial = first_control(win);
+        const auto first = initial ? initial->hwnd : 0;
+        // A modal dialog disables its owner. EndDialog enables it, even if
+        // it was disabled before.
         auto parent = window(owner);
-        const auto old_focus = focus;
-        bool disable = modal && parent && !(parent->style & disabled);
-        if (disable) {
+        const auto old_focus = input_of(c).focus;
+        const bool disable = modal && parent;
+        if (disable && !(parent->style & disabled)) {
             parent->style |= disabled;
             send(c, parent, 0x0a, 0);
         }
         if (!win->destroying && send(c, win, 0x110, first, c.arg(4)) && first &&
-            !state.result && !win->destroying) set_focus(c, first);
-        if (!state.result && !win->destroying && ((frame.style & visible) || modal))
+            !state.result && !win->destroying && ((frame.style & visible) || modal || !(frame.style & 0x400))) // DS_CONTROL
+            dialog_focus(c, win, window(first));
+        if (!state.result && !win->destroying && ((frame.style & visible) || modal)) {
             show(c, win, true);
+            show_activates(c, win);
+        }
         if (!modal) return win->destroying ? 0 : win->hwnd;
 
         modal_pump(c, win);
-        const auto result = state.result.value_or(failure);
+        const auto result = state.result.value_or(c.error() == 1459 ? failure : 1);
         if (!win->destroying) remove(c, win);
-        if (disable && !parent->destroying) {
-            parent->style &= ~disabled;
-            send(c, parent, 0x0a, 1);
-        }
         if (window(old_focus)) set_focus(c, old_focus);
         return result;
+    }
+
+    // The control that gets the focus of a new dialog: the first tab stop,
+    // or without one the first control.
+    Hwnd first_control(const Hwnd& win) {
+        if (auto stop=window(next_control(win,0,false,false))) return stop;
+        for (auto& child : children_of(win->hwnd)) return child;
+        return {};
     }
 
     Va dialog_default(Call& c,const Hwnd& win,Word id,Va first,Va second,bool ansi) {
@@ -1783,8 +2398,27 @@ struct Gui::Impl {
             return 1;
         }
         if (id==0x28) { // WM_NEXTDLGCTL
-            Va target=(second&0xffff) ? first : next_control(win,focus,first!=0,false);
+            Va target=(second&0xffff) ? first : next_control(win,input_of(c).focus,first!=0,false);
             dialog_focus(c,win,window(target));
+            return 0;
+        }
+        if (id==close) { // as if Cancel was pressed, unless that is disabled
+            const auto cancel=control(win,2);
+            if (!cancel || enabled(cancel)) post(c,win->hwnd,command,2,cancel ? cancel->hwnd : 0);
+            return 0;
+        }
+        if (id==6) { // WM_ACTIVATE: the focus returns to the control that had it
+            const auto now=window(input_of(win).focus);
+            if (!(first&0xffff)) state.saved_focus=now && dialog_member(win,now) ? now->hwnd : 0;
+            else if (!(first>>16&0xffff))
+                if (auto saved=window(std::exchange(state.saved_focus,Va{})); saved && dialog_member(win,saved) && enabled(saved))
+                    set_focus(c,saved->hwnd);
+            return 0;
+        }
+        if (id==7) { // WM_SETFOCUS: a dialog passes the focus to a control
+            auto target=window(std::exchange(state.saved_focus,Va{}));
+            if (!target || !dialog_member(win,target)) target=first_control(win);
+            dialog_focus(c,win,target);
             return 0;
         }
         return default_proc(c,win,id,first,second,ansi);
@@ -1796,11 +2430,20 @@ struct Gui::Impl {
             auto value = win->task->message(c, win->hwnd, *win->dialog, id, first, second);
             if (value) return *value;
         }
+        if (const auto sheet = win->sheet) {
+            ControlHost host(*this, c, win);
+            const auto value = sheet->message(host, id, first, second);
+            if (sheet->result && win->dialog) win->dialog->result = sheet->result;
+            if (id == 0x82) { // WM_NCDESTROY
+                for (auto page : sheet->release()) nested("DestroyPropertySheetPage", c, {page});
+                win->sheet.reset();
+            }
+            if (value) return *value;
+        }
         Va proc{};
         std::memcpy(&proc, win->extra.data() + 8, sizeof(proc));
         if (!proc) return dialog_default(c,win,id,first,second,ansi);
-        const auto encoding=win->procedure_ansi.find(proc);
-        const bool receiver_ansi=encoding!=win->procedure_ansi.end() && encoding->second;
+        const bool receiver_ansi=win->dialog_ansi;
         auto invoke=[&](Word message,Va w,Va l) {
             std::fill_n(win->extra.data(), sizeof(Va), 0);
             auto handled=c.callback(proc,std::array<Va,4>{win->hwnd,message,w,l});
@@ -1824,8 +2467,7 @@ struct Gui::Impl {
     std::vector<Hwnd> control_group(const Hwnd& win) {
         std::vector<Hwnd> group;
         bool included{};
-        for (const auto& [id,item] : windows) {
-            if (!(item->style & child_style) || item->parent != win->parent) continue;
+        for (const auto& item : children_of(win->parent)) {
             if (item->style & 0x20000) { // WS_GROUP
                 if (included) break;
                 group.clear();
@@ -1854,51 +2496,93 @@ struct Gui::Impl {
         if (!win->destroying) notify(c,win,0); // BN_CLICKED observes the new state.
     }
 
+    // The menu part of a split button.
+    void drop_down(Call& c, const Hwnd& win) {
+        Rect record=win->area; // NMBCDROPDOWN
+        send(c,win,0x1606,1); // BCM_SETDROPDOWNSTATE
+        if (!win->destroying) ControlHost(*this,c,win).notify(-1248,&record,sizeof record); // BCN_DROPDOWN
+        if (!win->destroying) send(c,win,0x1606);
+    }
+
     std::optional<Va> button_message(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         auto& state = win->button;
+        // The button hears about its own state through its whole subclass chain.
         auto pushed = [&](bool value) {
-            if (std::exchange(state.pushed,value)!=value) win->invalidate(win->area,false);
+            if (state.pushed!=value) send(c,win,0xf3,value);
+        };
+        // Ends the click under way. Without one, nothing here belongs to the button.
+        auto finish = [&] {
+            if (!std::exchange(state.tracking,false)) return;
+            pushed(false);
+            if (!win->destroying && captured(win)) set_capture(c,0);
         };
         auto inside = [&] { return win->area.contains(std::int16_t(second),std::int16_t(second>>16)); };
         switch (id) {
+        case 0x203: // WM_LBUTTONDBLCLK: a second press, except where the program wants to know
+            if (enabled(win) && ((win->style & 0x4000) || buttons::is_radio(win->style) || buttons::kind(win->style)==11)) {
+                notify(c,win,5); // BN_DBLCLK
+                return 0;
+            }
+            [[fallthrough]];
         case 0x201: // WM_LBUTTONDOWN
             if (enabled(win) && buttons::kind(win->style)!=buttons::group) {
-                set_focus(c,win->hwnd);
-                if (!win->destroying && enabled(win)) {
-                    set_capture(c,win->hwnd);
-                    if (capture==win->hwnd) pushed(true);
+                if (buttons::Face::is_split(win->style)) {
+                    ControlHost host(*this,c,win);
+                    if (std::int16_t(second) >= win->area.right-win->face.split_width(host)) {
+                        drop_down(c,win);
+                        return 0;
+                    }
                 }
+                state.tracking=true;
+                set_capture(c,win->hwnd);
+                if (!win->destroying) set_focus(c,win->hwnd);
+                if (win->destroying || !enabled(win)) return 0;
+                if (state.tracking) pushed(true);
             }
             return 0;
         case 0x200:
-            if (capture==win->hwnd) pushed(inside());
+            if (state.tracking && captured(win)) pushed(inside());
             return 0;
         case 0x202:
-            if (capture==win->hwnd) {
+            if (state.tracking && !state.keyboard) {
                 const bool click=state.pushed && inside();
-                set_capture(c,0);
-                if (click) button_action(c,win);
+                finish();
+                if (click && !win->destroying) button_action(c,win);
             }
             return 0;
         case 0x1f: case 0x215: case kill_focus: // cancel, capture lost, focus lost
             state.keyboard=false;
-            pushed(false);
-            if (id!=0x215 && capture==win->hwnd) set_capture(c,0);
-            if (id==kill_focus && (win->style & 0x4000)) notify(c,win,7);
+            if (id==0x215) {
+                if (std::exchange(state.tracking,false)) pushed(false);
+                return 0;
+            }
+            finish();
+            if (id==kill_focus && !win->destroying) {
+                if (win->style & 0x4000) notify(c,win,7);
+                if (!win->destroying) win->invalidate(win->area,false);
+            }
             return 0;
         case gain_focus:
+            win->invalidate(win->area,false);
             if (win->style & 0x4000) notify(c,win,6); // BS_NOTIFY
+            // Reaching an unchecked radio button other than with the mouse chooses it.
+            if (!win->destroying && buttons::is_radio(win->style) && !state.check && !state.tracking) notify(c,win,0);
             return 0;
         case 0x100:
-            if (first==32 && enabled(win) && focus==win->hwnd) {
-                state.keyboard=true;
-                pushed(true);
+            if (first==40 && enabled(win) && buttons::Face::is_split(win->style)) { // VK_DOWN
+                drop_down(c,win);
+                return 0;
+            }
+            if (first==32 && enabled(win) && focused(win)) {
+                state.keyboard=state.tracking=true;
+                set_capture(c,win->hwnd);
+                if (!win->destroying) pushed(true);
             }
             return 0;
         case 0x101:
             if (first==32 && std::exchange(state.keyboard,false)) {
-                pushed(false);
-                if (focus==win->hwnd) button_action(c,win);
+                finish();
+                if (!win->destroying && focused(win)) button_action(c,win);
             }
             return 0;
         case 0xf0: return state.check;
@@ -1906,8 +2590,10 @@ struct Gui::Impl {
             if (const auto old=state.check; state.set_check(win->style,Word(first)), old!=state.check)
                 win->invalidate(win->area,false);
             return 0;
-        case 0xf2: return state.bits(focus==win->hwnd);
-        case 0xf3: pushed(Word(first)!=0); return 0;
+        case 0xf2: return state.bits(focused(win));
+        case 0xf3: // BM_SETSTATE
+            if (const bool value=Word(first)!=0; std::exchange(state.pushed,value)!=value) win->invalidate(win->area,false);
+            return 0;
         case 0xf4: // BM_SETSTYLE changes the button type only.
             win->style=(win->style & ~15u) | buttons::kind(Word(first));
             state.check=std::min(state.check,buttons::maximum(win->style));
@@ -1919,9 +2605,243 @@ struct Gui::Impl {
                 if (!win->destroying) send(c,win,0x202);
             }
             return 0;
+        case 0x84: // WM_NCHITTEST: what a group box surrounds is not its own
+            if (buttons::kind(win->style)==buttons::group) return Va(-1);
+            return {};
         case 0x87: return buttons::dialog_code(win->style);
         default: return {};
         }
+    }
+
+    // Ask the parent of a control for its colours with WM_CTLCOLOR*.
+    controls::Host::Colors control_colors(Call& c, const Hwnd& win, Word message) {
+        const Color ground = desktop::color(message == 0x133 || message == 0x134 ? 5 : message == 0x137 ? 0 : 15);
+        controls::Host::Colors result{desktop::color(8), ground, ground};
+        auto parent = window(win->above());
+        if (!parent || parent->destroying) return result;
+        const auto dc = acquire(c, win, false);
+        const auto brush = send(c, parent, message, dc, win->hwnd);
+        const auto it = dcs.find(dc);
+        if (it == dcs.end()) return result;
+        if (brush) {
+            result.ink = it->second.ink;
+            result.paper = it->second.background;
+            if (brush == gdi::stock + 18) result.ground = it->second.drawing.brush_color;
+            else if (brush <= desktop::color_count) result.ground = desktop::color(unsigned(brush - 1));
+            else if (brush >= desktop::brush_base && brush < desktop::brush_base + desktop::color_count)
+                result.ground = desktop::color(unsigned(brush - desktop::brush_base));
+            else if (auto color = brushes.find(brush); color != brushes.end() && brush != gdi::stock + 5)
+                result.ground = color->second;
+        }
+        dcs.erase(it);
+        return result;
+    }
+
+    // The window side of the classes in controls.cpp.
+    struct ControlHost final : controls::Host {
+        Impl& g;
+        const Hwnd win;
+        ControlHost(Impl& gui, Call& call, const Hwnd& window) : Host(call, window->hwnd), g(gui), win(window) {}
+
+        bool gone() const override { return win->destroying; }
+        Va id() const override { return is_child(win->style) ? win->menu : 0; }
+        Word style() const override { return win->style; }
+        Rect area() const override { return win->area; }
+        bool enabled() override { return g.enabled(win); }
+        bool focused() override {
+            for (auto w = g.window(g.input_of(win).focus); w; w = g.window(w->parent)) if (w == win) return true;
+            return false;
+        }
+        Va instance() const override { return win->instance; }
+        offscreen::Surface& canvas() override { return *win->surface; }
+        offscreen::Style font() override {
+            return g.fonts.contains(win->control_font) ? gdi::style(g.fonts.at(win->control_font)) : offscreen::Style{};
+        }
+        Va font_handle() override { return win->control_font; }
+        int line_height() override { return g.line_height(win); }
+        bool held(Word key) override { return g.keyboard.keys[key & 0xff] & 128; }
+        Colors colors(Word message) override { return g.control_colors(c, win, message); }
+
+        Va notify(int code, void* record, std::size_t bytes) override {
+            auto parent = g.window(win->above());
+            if (!parent || parent->destroying) return 0;
+            struct Header { Va hwnd, id; int code; Word pad; } header{win->hwnd, win->menu, code, 0};
+            Scratch page(c.memory, sizeof header + bytes);
+            c.memory.write(page.address, header);
+            if (bytes) c.memory.write(page.address + sizeof header, record, bytes);
+            const auto result = g.send(c, parent, 0x4e, win->menu, page.address);
+            if (bytes) c.memory.read(page.address + sizeof header, record, bytes);
+            return result;
+        }
+        void command(Word code) override { g.notify(c, win, code); }
+        bool has_parent() override { return bool(g.window(win->above())); }
+        Va parent(Word message, Va w, Va l) override {
+            auto target = g.window(win->above());
+            return target && !target->destroying ? g.send(c, target, message, w, l) : 0;
+        }
+        Va send(Va to, Word message, Va w, Va l) override {
+            auto target = g.window(to);
+            return target && !target->destroying ? g.send(c, target, message, w, l) : 0;
+        }
+        Va create(std::u16string_view klass, Word style, Word extended, Rect at, Va id, std::u16string_view title,
+                  Va param, bool on_desktop) override {
+            g.common_controls |= 0xffff; // comctl32 is in use
+            Constructing building(g.constructing);
+            const std::u16string name(klass), text(title);
+            Scratch page(c.memory, 2 * (name.size() + text.size() + 2));
+            c.memory.write(page.address, name.c_str(), 2 * (name.size() + 1));
+            const auto label = page.address + 2 * (name.size() + 1);
+            c.memory.write(label, text.c_str(), 2 * (text.size() + 1));
+            return g.create_window(c, CreateInfo{param, win->instance, id, on_desktop ? desktop::window : win->hwnd, at.bottom - at.top, at.right - at.left,
+                                                 at.top, at.left, style, 0, label, page.address, extended});
+        }
+        void place(Va child, Rect at) override {
+            auto target = g.window(child);
+            if (!target || target->destroying) return;
+            if (auto parent = g.window(target->parent)) {
+                const auto base = g.screen_rect(parent);
+                at = shifted(at, -base.left, -base.top);
+            }
+            g.position(c, target, {child, 0, at.left, at.top, at.right - at.left, at.bottom - at.top, 0x14}); // NOZORDER | NOACTIVATE
+        }
+        void popup(Va window, Rect at) override {
+            if (auto target = g.window(window)) // HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW
+                g.position(c, target, {window, Va(-1), at.left, at.top, at.right - at.left, at.bottom - at.top, 0x50});
+        }
+        Rect screen() const override { return g.screen_bounds(); }
+        void resize(int width, int height) override {
+            const auto& outer = win->outer;
+            g.position(c, win, {win->hwnd, 0, 0, 0, outer.right - outer.left - win->area.right + width,
+                                outer.bottom - outer.top - win->area.bottom + height, 0x16});
+        }
+        void adopt(Va child) override {
+            if (auto target = g.window(child); target && target->parent != win->hwnd) g.reparent(c, target, win->hwnd);
+        }
+        void show(Va window, bool visible) override {
+            if (auto target = g.window(window)) g.display(c, target, visible ? 8 : 0); // SW_SHOWNA, SW_HIDE
+        }
+        void destroy(Va window) override {
+            if (auto target = g.window(window)) g.remove(c, target);
+        }
+        Rect on_screen(Va window) override {
+            auto target = g.window(window);
+            return target ? g.screen_rect(target) : Rect{};
+        }
+        std::u16string text(Va window) override {
+            auto target = g.window(window);
+            if (!target) return {};
+            if (target == win) return win->title;
+            const auto length = std::min<Va>(g.send(c, target, text_length), 1 << 16);
+            Scratch page(c.memory, 2 * (length + 1));
+            const auto n = std::min(g.send(c, target, get_text, length + 1, page.address), length);
+            std::u16string result(n, 0);
+            if (n) c.memory.read(page.address, result.data(), 2 * n);
+            return result;
+        }
+        void set_text(Va window, std::u16string_view text) override {
+            auto target = g.window(window);
+            if (!target) return;
+            const std::u16string copy(text);
+            Scratch page(c.memory, 2 * (copy.size() + 1));
+            c.memory.write(page.address, copy.c_str(), 2 * (copy.size() + 1));
+            g.send(c, target, 0x0c, 0, page.address);
+        }
+        void invalidate() override { if (!win->destroying) win->invalidate(win->area, false); }
+        void update() override { if (!win->destroying) g.update(c, win, true); }
+        void focus(Va window) override { g.set_focus(c, window); }
+        void capture(bool on, Va window) override {
+            const auto target = window ? g.window(window) : win;
+            if (!target) return;
+            if (on) g.set_capture(c, target->hwnd);
+            else if (g.captured(target)) g.set_capture(c, 0);
+        }
+        void timer(Va id, Word interval) override {
+            g.timers.kill(win->hwnd, id, win->thread_id);
+            if (interval) g.timers.set(win->hwnd, id, interval, 0, win->thread_id);
+        }
+        void cursor(Word id) override {
+            const auto shape = g.toolbar_image(c, "LoadCursorW", {0, id});
+            g.toolbar_image(c, "SetCursor", {shape});
+        }
+        Va open_dc(const Rect* part) override {
+            const auto id = g.acquire(c, win, false);
+            auto& dc = g.dcs.at(id);
+            if (part) dc.select(regions::rectangle(*part));
+            if (g.fonts.contains(win->control_font)) dc.font = win->control_font;
+            return id;
+        }
+        void close_dc(Va dc) override { g.dcs.erase(dc); }
+        Va service(std::string_view name, std::initializer_list<Va> args) override {
+            if (name != "LoadStringW") return g.nested(name, c, args);
+            if (!g.resources) return 0;
+            Call query(c.memory, {args.begin(), args.size()});
+            return g.resources->dispatch(name, query).value_or(0);
+        }
+        Va standard_images(Word set) override { return g.bitmaps.toolbar_images(set); }
+        std::vector<std::uint8_t> resource(Va module, Va name, std::u16string_view type, bool wide) override {
+            if (!g.resources) { c.error(1814); return {}; }
+            const std::u16string kind(type);
+            Scratch page(c.memory, 512);
+            c.memory.write(page.address, kind.c_str(), 2 * (kind.size() + 1));
+            if (!wide && name > 0xffff) { // the two names of one call share an encoding
+                const auto text = acp::decode(c.narrow(name, 127));
+                c.memory.write(page.address + 256, text.c_str(), 2 * (text.size() + 1));
+                name = page.address + 256;
+            }
+            auto api = [&](std::string_view operation, std::initializer_list<Va> args) {
+                Call request(c.memory, {args.begin(), args.size()});
+                const auto value = g.resources->dispatch(operation, request).value();
+                if (!value) c.error(request.error() ? request.error() : 1814);
+                return value;
+            };
+            const auto token = api("FindResourceW", {module, name, page.address});
+            if (!token) return {};
+            const auto size = api("SizeofResource", {module, token}), loaded = api("LoadResource", {module, token});
+            const auto data = loaded ? api("LockResource", {loaded}) : 0;
+            if (!data || !size || size > 64u << 20) return {};
+            std::vector<std::uint8_t> bytes(size);
+            c.memory.read(data, bytes.data(), size);
+            return bytes;
+        }
+        std::vector<std::uint8_t> file(std::u16string_view path) override {
+            if (!g.files) return {};
+            try {
+                const auto source = g.files->open(path, 0x80000000, 1, 3); // GENERIC_READ, share read, OPEN_EXISTING
+                std::vector<std::uint8_t> bytes(std::min<std::uint64_t>(source->size(), 64u << 20));
+                bytes.resize(source->read_at(bytes.data(), bytes.size(), 0));
+                return bytes;
+            } catch (const FileError& e) { c.error(e.code); return {}; }
+        }
+        Va keep(const void* data, std::size_t bytes) override {
+            win->kept.reset();
+            win->kept = std::make_unique<Staging>(c.memory, bytes);
+            if (data) c.memory.write(win->kept->address, data, bytes);
+            return win->kept->address;
+        }
+    };
+
+    // What a control may take from its child windows (Control::child_input).
+    static bool control_input(Word id) {
+        return id == 0x21 || id == 0x87 || (id >= 0x100 && id <= 0x106) || (id >= 0x200 && id <= 0x20e);
+    }
+    int line_height(const Hwnd& win) {
+        const auto font = fonts.find(win->control_font);
+        const auto m = offscreen::metrics(font == fonts.end() ? offscreen::Style{} : gdi::style(font->second));
+        return m.ascent + m.descent;
+    }
+
+    std::optional<Va> custom_control(Call& c, const Hwnd& win, Word id, Va first, Va second) {
+        ControlHost host(*this, c, win);
+        const auto control = win->custom.get();
+        if (id == paint) {
+            win->dirty.clear();
+            win->erase = false;
+            control->draw(host);
+            ++stats.paints;
+            return 0;
+        }
+        if (id >= 0x200 && id <= 0x20d && !enabled(win)) return 0;
+        return control->message(host, id, first, second);
     }
 
     void layout_combo(Call& c,const Hwnd& outer) {
@@ -1931,7 +2851,7 @@ struct Gui::Impl {
         auto fit=[&](const Hwnd& child,int x,int y,int width,int height) {
             if (!child || child->destroying) return;
             Rect area{x,y,x+width,y+height};
-            if (area!=child->screen) position(c,child,{child->hwnd,0,x,y,width,height,0x14});
+            if (area!=child->outer) position(c,child,{child->hwnd,0,x,y,width,height,0x14});
         };
         auto area=outer->area;
         if (inner!=outer) fit(inner,0,0,area.right,area.bottom);
@@ -2016,7 +2936,7 @@ struct Gui::Impl {
                 return page->address;
             },
             [&](Va address)->Va {
-                if (auto parent=window(outer->parent); parent && !parent->destroying)
+                if (auto parent=window(outer->above()); parent && !parent->destroying)
                     return send(c,parent,0x4e,outer->menu,address);
                 return 0;
             },
@@ -2047,61 +2967,74 @@ struct Gui::Impl {
         return result;
     }
 
-    Va create_toolbar(Call& c) {
-        using Button = controls::Toolbar::Button;
-        auto parent = window(c.arg(0));
-        if (!parent || parent->destroying) return fail(c,1400);
-        const int images = int(c.arg(3)), count = int(c.arg(7));
-        const int width = int(c.arg(8)), height = int(c.arg(9));
-        const int dx = int(c.arg(10)), dy = int(c.arg(11));
-        if (Word(c.arg(12)) != sizeof(Button) || images < 0 || images > 65535 ||
-            count < 0 || count > 65535 || (count && !c.arg(6)) ||
-            !valid_size(0,0,width,height) || !valid_size(0,0,dx,dy)) return fail(c,87);
-        std::vector<Button> buttons(count);
-        if (count) c.memory.read(c.arg(6),buttons.data(),count*sizeof(Button));
-        offscreen::Size picture{dx ? dx : 16,dy ? dy : 16};
-        Va list = 0;
-        if (c.arg(4)==Va(-1)) {
-            list=bitmaps.toolbar_images(Word(c.arg(5)));
-            if (!list) return fail(c,1814);
-            picture=*bitmaps.item_size(list,0);
-        } else if (images) {
-            auto instance = c.arg(4), source = c.arg(5);
-            // LoadBitmap creates a private copy. A direct HBITMAP is borrowed
-            // and stays owned by the caller after splitting the strip.
-            auto bitmap = instance ? toolbar_image(c,"LoadBitmapW",{instance,source}) : source;
-            if (!bitmap) return 0;
-            auto canvas = bitmaps.surface(bitmap);
-            bool valid = canvas && canvas->area().right == images*picture.width &&
-                         canvas->area().bottom == picture.height;
-            if (valid) {
-                list = toolbar_image(c,"ImageList_Create",{Va(picture.width),Va(picture.height),32,Va(images),1});
-                if (list && toolbar_image(c,"ImageList_Add",{list,bitmap,0}) == Va(-1)) {
-                    toolbar_image(c,"ImageList_Destroy",{list});
-                    list = 0;
-                }
+    // ImageList_LoadImage(module, name, width, grow, mask colour, type, flags):
+    // an image list from a bitmap that holds the pictures side by side.
+    Va load_image_list(Call& c, bool ansi) {
+        const int width = int(c.arg(2));
+        auto name = c.arg(1);
+        std::optional<Scratch> wide;
+        if (ansi && name > 0xffff) {
+            const auto text = acp::decode(c.narrow(name));
+            wide.emplace(c.memory, 2 * (text.size() + 1));
+            c.memory.write(wide->address, text.c_str(), 2 * (text.size() + 1));
+            name = wide->address;
+        }
+        const auto bitmap = nested("LoadImageW", c, {c.arg(0), name, c.arg(5), 0, 0, c.arg(6)});
+        if (!bitmap) return 0;
+        Scratch page(c.memory, 32); // BITMAP
+        Va list{};
+        if (nested("GetObjectW", c, {bitmap, 32, page.address})) {
+            const int total = c.memory.read<int>(page.address + 4), height = c.memory.read<int>(page.address + 8);
+            const int each = width > 0 ? width : height;
+            const Word mask = Word(c.arg(4));
+            const bool masked = mask != 0xffffffff; // CLR_NONE
+            list = nested("ImageList_Create", c, {Va(each), Va(height), masked ? 0x21u : 0x20u, Va(total / each), Va(std::max(int(c.arg(3)), 0))});
+            if (list && nested(masked ? "ImageList_AddMasked" : "ImageList_Add", c, {list, bitmap, masked ? mask : 0}) == Va(-1)) {
+                nested("ImageList_Destroy", c, {list});
+                list = 0;
             }
-            if (instance) bitmaps.destroy(bitmap);
-            if (!valid) return fail(c,87);
-            if (!list) return 0;
         }
-        const offscreen::Size size{width ? width : std::min(picture.width+8,8192),
-                                    height ? height : std::min(picture.height+6,8192)};
+        nested("DeleteObject", c, {bitmap});
+        return list;
+    }
+
+    // CreateToolbarEx. The button size stands for the size of the pictures
+    // when it is given; a negative side means the default.
+    Va create_toolbar(Call& c) {
+        const auto parent = window(c.arg(0));
+        if (!parent || parent->destroying) return fail(c, 1400);
+        const int images = int(c.arg(3)), count = int(c.arg(7));
+        int width = int(c.arg(8)), height = int(c.arg(9));
+        const int dx = int(c.arg(10)), dy = int(c.arg(11));
+        if (Word(c.arg(12)) != 32 || images < 0 || images > 65535 || count < 0 || count > 65535 || (count && !c.arg(6)) ||
+            std::max({width, height, dx, dy}) > 8192) return fail(c, 87);
+        if (!width) {
+            width = dx;
+            height = dx ? dy : 0;
+        } else {
+            if (width < 0) width = dx;
+            if (height <= 0) height = dy;
+        }
+        if (width <= 0) width = 16;
+        if (height <= 0) height = 16;
         common_controls |= 4;
-        auto hwnd = create_window(c,CreateInfo{0,parent->instance,Word(c.arg(2)),parent->hwnd,
-            size.height,parent->area.right,0,0,Word(c.arg(1))|child_style,0,0,0x91,0});
+        const auto hwnd = create_window(c, CreateInfo{0, parent->instance, Word(c.arg(2)), parent->hwnd, 0, 0, 0, 0,
+                                                      Word(c.arg(1)) | child_style, 0, 0, 0x91, 0});
         auto win = window(hwnd);
-        if (!win) {
-            if (list) toolbar_image(c,"ImageList_Destroy",{list});
-            return 0;
+        if (!win) return 0;
+        auto ask = [&](Word id, Va first, Va second) { return win->destroying ? 0 : send(c, win, id, first, second); };
+        ask(0x41e, 32, 0); // TB_BUTTONSTRUCTSIZE
+        ask(0x420, 0, Va(Word(width) | Word(height) << 16)); // TB_SETBITMAPSIZE
+        if (images || c.arg(4) == Va(-1)) {
+            Scratch bitmap(c.memory, 16);
+            c.memory.write(bitmap.address, std::array<Va, 2>{c.arg(4), Word(c.arg(4)) == ~Word{} || c.arg(4) ? Word(c.arg(5)) : c.arg(5)});
+            if (ask(0x413, images, bitmap.address) == Va(-1)) { // TB_ADDBITMAP
+                if (!win->destroying) remove(c, win);
+                return fail(c, 1814);
+            }
         }
-        auto& bar = *win->toolbar;
-        bar.owned_list = bar.list = list;
-        bar.size = size;
-        bar.image_size = picture;
-        bar.buttons = std::move(buttons);
-        win->invalidate(win->area,true);
-        return hwnd;
+        if (count) ask(0x444, count, c.arg(6)); // TB_ADDBUTTONSW
+        return win->destroying ? 0 : hwnd;
     }
 
     void reflow(Call& c,const Hwnd& win) {
@@ -2123,9 +3056,7 @@ struct Gui::Impl {
                 auto child = window(item.child);
                 if (!child || child->destroying) continue;
                 if (child->parent != win->hwnd) {
-                    std::array<Va,2> args{child->hwnd,win->hwnd};
-                    Call request(c.memory,args);
-                    reparent(request,child);
+                    reparent(c,child,win->hwnd);
                     if (child->parent != win->hwnd) continue;
                 }
                 show(c,child,item.show);
@@ -2138,7 +3069,7 @@ struct Gui::Impl {
                     area = c.memory.read<ChildSize>(page.address).child;
                 }
                 if (child->destroying || child->parent!=win->hwnd || win->destroying || bar.changed ||
-                    area==child->screen || area.empty()) continue;
+                    area==child->outer || area.empty()) continue;
                 auto dx=std::int64_t(area.right)-area.left,dy=std::int64_t(area.bottom)-area.top;
                 if (dx<=8192 && dy<=8192)
                     position(c,child,{child->hwnd,0,area.left,area.top,int(dx),int(dy),0x14});
@@ -2169,7 +3100,7 @@ struct Gui::Impl {
         if (id==size) bar.changed=true;
         auto result=bar.message(c,id,first,second,[&](Va hwnd) {
             auto child=window(hwnd);
-            if (!child || child->destroying || !(child->style&child_style)) return false;
+            if (!child || child->destroying) return false;
             for (auto w=win; w; w=window(w->parent)) if (w==child) return false;
             return true;
         });
@@ -2179,17 +3110,31 @@ struct Gui::Impl {
 
     std::optional<Va> list_box_control(Call& c,const Hwnd& win,Word id,Va first,Va second) {
         auto& box=*win->list_box;
+        // The list of a combo box reports to it, and its owner messages name
+        // the combo box and go to the parent of that.
+        const auto combo=window(win->combo_owner);
+        if (combo && combo->custom && !combo->destroying && control_input(id)) {
+            ControlHost host(*this,c,combo);
+            if (auto result=combo->custom->child_input(host,win->hwnd,id,first,second)) return result;
+            if (win->destroying) return 0;
+        }
         if (id==0x201 || id==0x203) {
             if (!enabled(win)) return 0;
-            set_focus(c,win->hwnd);
+            if (!combo) set_focus(c,win->hwnd);
+            else notify(c,combo,win,4); // LBN_SETFOCUS
             if (win->destroying) return 0;
         }
         unsigned mods=(keyboard.keys[16]&128 ? 4u : 0u) | (keyboard.keys[17]&128 ? 8u : 0u);
-        controls::ListBox::Host host{c,win->hwnd,Word(win->menu),win->destroying,win->area,
-            focus==win->hwnd,mods,[&](Word code){ notify(c,win,code); },
+        const auto& face=combo ? combo : win;
+        controls::ListBox::Host host{c,face->hwnd,Word(face->menu),win->destroying,win->area,
+            focused(win),mods,[&](Word code){
+                if (combo) notify(c,combo,win,code);
+                else notify(c,win,code);
+            },
             [&](Word msg,void* record,std::size_t length) -> Va {
-                auto parent=window(win->parent);
-                if (!parent || parent->destroying) return 0;
+                auto parent=window(face->above());
+                if (!parent || (parent->destroying && msg!=0x2d)) return 0;
+                *static_cast<Word*>(record)=combo ? 3 : 2; // ODT_COMBOBOX, ODT_LISTBOX
                 Scratch page(c.memory,length);
                 Va dc{};
                 if (msg==0x2b) {
@@ -2198,7 +3143,7 @@ struct Gui::Impl {
                     dcs.at(dc).select(regions::rectangle(draw.area));
                 }
                 c.memory.write(page.address,record,length);
-                auto result=send(c,parent,msg,Word(win->menu),page.address);
+                auto result=send(c,parent,msg,Word(face->menu),page.address);
                 if (dc) dcs.erase(dc);
                 if (msg==0x2c) c.memory.read(page.address,record,length);
                 return result;
@@ -2208,13 +3153,16 @@ struct Gui::Impl {
                       offscreen::Style{};
             win->dirty.clear();
             win->erase=false;
-            box.draw(host,*win->surface,font);
+            const auto colors=control_colors(c,win,0x134); // WM_CTLCOLORLISTBOX
+            if (win->destroying) return 0;
+            box.draw(host,*win->surface,font,colors.ink,colors.paper,colors.ground);
             ++stats.paints;
             return 0;
         }
+        if (id==0x30 && !box.owner_draw()) box.height=line_height(win);
         std::optional<Va> result;
         if ((id==0x100 || id==0x102) && (box.style&0x400)) { // LBS_WANTKEYBOARDINPUT
-            if (auto parent=window(win->parent)) {
+            if (auto parent=window(win->above())) {
                 auto generation=box.revision;
                 auto key=std::uint16_t(first) | (Word(box.caret)<<16);
                 auto target=int(send(c,parent,id==0x100 ? 0x2e : 0x2f,key,win->hwnd));
@@ -2232,7 +3180,7 @@ struct Gui::Impl {
 
     Va label_notice(Call& c,const Hwnd& win,const Label& label,int index,
                     int code,const std::u16string* text) {
-        auto parent=window(win->parent);
+        auto parent=window(win->above());
         if (!parent || parent->destroying || win->destroying) return 0;
         bool wide=win->list->unicode;
         const auto capacity=text ? (wide ? text->size() : utf8(*text).size())+1 : 0;
@@ -2254,7 +3202,7 @@ struct Gui::Impl {
         auto& view=*win->list;
         if (view.label==active) view.label.reset();
         auto editor=window(active->hwnd);
-        if (editor && focus==active->hwnd && !win->destroying) set_focus(c,win->hwnd);
+        if (editor && focused(editor) && !win->destroying) set_focus(c,win->hwnd);
         if (editor && !editor->destroying) remove(c,editor);
         if (!win->destroying) win->invalidate(win->area,false);
     }
@@ -2285,7 +3233,7 @@ struct Gui::Impl {
         auto& view=*win->list;
         if (index==-1) { finish_label(c,win,true); return 0; }
         if (view.label || !(win->style&0x200) || !view.valid(index) ||
-            focus!=win->hwnd || win->destroying) return 0;
+            !focused(win) || win->destroying) return 0;
         lists::View::Cell cell;
         auto generation=view.revision;
         if (!view.cell(host,index,0,1,cell,32768) || view.revision!=generation ||
@@ -2329,7 +3277,7 @@ struct Gui::Impl {
                     return page->address;
                 },
                 [&](Va record) -> Va {
-                    if (auto parent = window(win->parent); parent && !parent->destroying)
+                    if (auto parent = window(win->above()); parent && !parent->destroying)
                         return send(c,parent,0x4e,win->menu,record);
                     return 0;
                 },*win->surface,bitmaps,win->area,style};
@@ -2390,7 +3338,7 @@ struct Gui::Impl {
             if (id == paint) view.draw(host);
             else result = view.message(host,id,first,second);
             if (view.label && view.editing(*view.label)<0) finish_label(c,win,true);
-            if ((id==0x202 || id==0x205 || id==0x1f) && capture==win->hwnd) set_capture(c,0);
+            if ((id==0x202 || id==0x205 || id==0x1f) && captured(win)) set_capture(c,0);
             if (view.dirty) {
                 view.top = std::min(view.top, std::max(0,view.count()-1));
                 win->invalidate(win->area,false);
@@ -2415,40 +3363,90 @@ struct Gui::Impl {
         return result;
     }
 
+    // WM_MOUSEWHEEL and WM_VSCROLL for the lists that scroll by rows.
+    void scroll_rows(Call& c, const Hwnd& win, Word id, Va first) {
+        int top{}, rows{}, height{};
+        if (win->list_box) {
+            top = int(send(c, win, 0x18e));                    // LB_GETTOPINDEX
+            rows = int(send(c, win, 0x18b));                   // LB_GETCOUNT
+            height = int(send(c, win, 0x1a1, Va(top)));        // LB_GETITEMHEIGHT
+        } else if (win->tree) {
+            win->tree->layout();
+            top = win->tree->top;
+            rows = int(win->tree->visible.size());
+            height = win->tree->height;
+        } else {
+            top = win->list->top;
+            rows = win->list->count();
+        }
+        if (win->destroying) return;
+        const int page = std::max(1, win->list ? int(send(c, win, 0x1028)) : height > 0 ? win->area.bottom / height : 1); // LVM_GETCOUNTPERPAGE
+        int next = top;
+        if (id == 0x20a) next -= int(std::int16_t(first >> 16)) * 3 / 120;
+        else switch (first & 0xffff) {
+        case 0: --next; break;
+        case 1: ++next; break;
+        case 2: next -= page; break;
+        case 3: next += page; break;
+        case 4: case 5: next = int((first >> 16) & 0xffff); break; // SB_THUMBPOSITION, SB_THUMBTRACK
+        case 6: next = 0; break;
+        case 7: next = rows; break;
+        default: break;
+        }
+        next = std::clamp(next, 0, std::max(0, rows - page));
+        if (next == top || win->destroying) return;
+        if (win->list_box) { send(c, win, 0x197, Va(next)); return; } // LB_SETTOPINDEX
+        (win->list ? win->list->top : win->tree->top) = next;
+        win->invalidate(win->area, false);
+    }
+
     Va system_control(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         if (win->dialog) return dialog_proc(c, win, id, first, second);
         if (win->mdi) return mdi_message(c, win, id, first, second);
         if (win->rich) return rich_message(c, win, id, first, second);
+        if (id == 0x30) win->control_font = first; // WM_SETFONT
+        if (id == 0xb) { // WM_SETREDRAW
+            const bool changed = std::exchange(win->frozen, !Word(first)) != win->frozen;
+            if (!changed) return 0;
+            for (auto& [key, dc] : dcs) refresh_lock(dc);
+            win->deferred_paint = {};
+            if (!win->frozen) win->invalidate(win->area, true);
+            return 0;
+        }
+        if ((id == 0x20a || id == 0x115) && (win->list || win->tree || win->list_box)) {
+            scroll_rows(c, win, id, first);
+            return 0;
+        }
+        if (id == 0x18d && win->list_box) return list_directory(c, win, Word(first), second); // LB_DIR
+        if (win->custom) {
+            if (auto result = custom_control(c, win, id, first, second)) return *result;
+            if (win->destroying && id != destroy && id != nc_destroy) return 0;
+        }
         if (id == 0x30) {
-            win->control_font = first;
             if (second) win->invalidate(win->area, true);
             return 0;
         }
         if (id == 0x31) return win->control_font;
         if (win->edit) return edit_message(c, win, id, first, second);
         if (win->control==0x80) {
-            if (auto result=button_message(c,win,id,first,second)) return *result;
-        }
-        if ((win->control==0x80 || win->control==0x82) && id == paint) {
-            auto& canvas = *win->surface;
-            auto style = fonts.contains(win->control_font) ? gdi::style(fonts.at(win->control_font)) :
-                         offscreen::Style{};
-            canvas.fill(win->area, 0xf0f0f0);
-            auto text = win->title;
-            if (win->control==0x80) {
-                win->button.draw(canvas,win->area,win->style,enabled(win));
-                if (auto mark = text.find(u'&'); mark != text.npos) text.erase(mark, 1);
+            ControlHost host(*this, c, win);
+            if (id == paint || id == 0x318) { // WM_PRINTCLIENT
+                if (id == paint) {
+                    win->dirty.clear();
+                    win->erase = false;
+                    ++stats.paints;
+                }
+                const auto dc = id == paint ? host.open_dc(nullptr) : first;
+                win->face.paint(host, win->button, dc, id == paint);
+                if (id == paint) {
+                    host.close_dc(dc);
+                    if (!win->destroying) win->surface->present();
+                }
+                return 0;
             }
-            auto span = canvas.measure(text, style);
-            int x = win->control==0x80 ? (win->area.right - span.width) / 2 : 1;
-            if (win->control==0x80 && buttons::maximum(win->style) && !(win->style & 0x1000)) x=19;
-            int y = win->control==0x80 ? (win->area.bottom - span.height) / 2 : 1;
-            canvas.text(std::array{win->area}, x, y, text, 0, 0xffffff, false, style);
-            canvas.present();
-            win->dirty.clear();
-            win->erase = false;
-            ++stats.paints;
-            return 0;
+            if (auto result = win->face.message(host, id, first, second)) return *result;
+            if (win->destroying && id != nc_destroy) return 0;
+            if (auto result=button_message(c,win,id,first,second)) return *result;
         }
         if (win->tips) {
             if (id == paint) {
@@ -2510,21 +3508,6 @@ struct Gui::Impl {
         if (win->list || win->tree || win->header) {
             if (auto result = list_control(c,win,id,first,second)) return *result;
         }
-        if (win->tabs || win->toolbar) {
-            if (id == paint) {
-                if (win->tabs) win->tabs->draw(*win->surface, win->area, bitmaps);
-                else win->toolbar->draw(*win->surface, win->area, bitmaps);
-                win->dirty.clear();
-                win->erase = false;
-                ++stats.paints;
-                return 0;
-            }
-            auto result = win->tabs ? win->tabs->message(c, id, first, second)
-                                    : win->toolbar->message(c, id, first, second);
-            if (std::exchange(win->tabs ? win->tabs->dirty : win->toolbar->dirty, false))
-                win->invalidate(win->area, false);
-            if (result) return *result;
-        }
         if (win->status) {
             if (id == paint) {
                 win->status->draw(*win->surface, win->area);
@@ -2552,44 +3535,60 @@ struct Gui::Impl {
         return 0;
     }
 
-    // GetFocus, GetCapture and GetActiveWindow report a window only to
-    // the threads of its input queue.
-    Va visible_input(Call& c, Va hwnd) {
-        auto win = window(hwnd);
-        return win && shares_input(c, win) ? hwnd : 0;
-    }
-
     Va set_capture(Call& c, Va hwnd) {
         auto next = window(hwnd);
         if (hwnd && (!next || next->destroying)) return fail(c, 1400);
-        auto old = std::exchange(capture, hwnd);
+        auto old = std::exchange(input_of(c).capture, hwnd);
         if (old != hwnd)
             if (auto prior = window(old)) input_send(c, prior, 0x215, 0, hwnd); // WM_CAPTURECHANGED
         return old;
     }
 
+    // SetFocus: activates the top-level window first, and moves the focus
+    // only within the caller's input queue.
     Va set_focus(Call& c, Va hwnd) {
         const auto next = window(hwnd);
         if (hwnd && (!next || next->destroying)) return fail(c, 1400);
-        if (next && (next->style & 0x08000000)) return fail(c, 87);
-        const auto old = std::exchange(focus, hwnd);
+        const auto state = queue_of(c.thread_id()).input;
+        const Va before = state->focus; // activation below may move it
+        if (next) {
+            if (queue_of(next->thread_id).input != state) return fail(c, 5);
+            const auto top = activation_root(next);
+            if (!top) return fail(c, 87);
+            if (state->focus == hwnd) return hwnd;
+            if (!next->message_only && state->active != top) {
+                if (!foreground) foreground_thread = window(top)->thread_id;
+                if (!set_active(c, next->thread_id, top) || next->destroying) return 0;
+            }
+        }
+        focus_to(c, state, hwnd);
+        return before;
+    }
+
+    Va focus_to(Call& c, const std::shared_ptr<InputState>& state, Va hwnd) {
+        const auto old = std::exchange(state->focus, hwnd);
         if (old == hwnd) return old;
         if (auto prior = window(old)) input_send(c, prior, kill_focus, hwnd);
         // WM_KILLFOCUS may synchronously destroy or redirect focus.
-        if (next && !next->destroying && focus == hwnd) send(c, next, gain_focus, old);
+        if (auto next = window(hwnd); next && !next->destroying && state->focus == hwnd) input_send(c, next, gain_focus, old);
         return old;
     }
 
     void notify(Call& c, const Hwnd& win, Word code) {
-        auto parent = window(win->parent);
+        auto parent = window(win->above());
         if (parent) send(c, parent, command, (code << 16) | (win->menu & 0xffff), win->hwnd);
+    }
+
+    // WM_COMMAND of a combo box's list to the combo box.
+    void notify(Call& c, const Hwnd& combo, const Hwnd& list, Word code) {
+        if (!combo->destroying) send(c, combo, command, (code << 16) | (list->menu & 0xffff), list->hwnd);
     }
 
     void render_edit(const Hwnd& win) {
         const auto& edit = *win->edit;
         auto& surface = *win->surface;
-        const auto focused = focus == win->hwnd;
-        const auto highlight = focused || (win->style & 0x100); // ES_NOHIDESEL
+        const auto has_focus = focused(win);
+        const auto highlight = has_focus || (win->style & 0x100); // ES_NOHIDESEL
         const auto text = std::u16string_view(edit.state.text);
         const int height = std::max(1, surface.measure(u"M").height);
         const std::array clip{win->area};
@@ -2607,7 +3606,7 @@ struct Gui::Impl {
             if (highlight && start < end)
                 surface.fill({x_at(start), y, x_at(end), y + height}, 0xffc080);
             surface.text(clip, 2, y, line, 0, 0xffffff, false);
-            if (focused && edit.start() == edit.end() && edit.start() >= offset &&
+            if (has_focus && edit.start() == edit.end() && edit.start() >= offset &&
                 edit.start() <= offset + line.size()) {
                 const auto x = x_at(edit.start());
                 surface.fill({x, y, x + 1, y + height}, 0);
@@ -2630,46 +3629,80 @@ struct Gui::Impl {
     }
 
     // RichEdit controls keep their own model; USER32 supplies the window
-    // services through a Host for the duration of one message.
-    Va rich_message(Call& c, const Hwnd& win, Word id, Va first, Va second) {
+    // services through a Host for the duration of one message or COM call.
+    void rich_visit(Call& c, const Hwnd& win, const richedit::Control::Visitor& visit) {
         std::vector<std::unique_ptr<Scratch>> pages;
-        auto parent = window(win->parent);
-        richedit::Host host{c, win->hwnd, win->menu, win->style, *win->surface, win->area, focus == win->hwnd, {}, {}, {}, {}, {}, {}, {}};
+        auto parent = window(win->above());
+        richedit::Host host{c, win->hwnd, win->menu, win->style, *win->surface, win->area, focused(win), {}, {}, {}, {}, {}, {}, {}};
         if (parent) host.parent = [&, parent](std::uint32_t message, Va w, Va l) -> Va {
             return parent->destroying ? 0 : send(c, parent, message, w, l);
         };
         host.scratch = [&](Va bytes) { return pages.emplace_back(std::make_unique<Scratch>(c.memory, bytes))->address; };
-        host.font = [this](Va handle) -> const gdi::Font* {
-            auto found = fonts.find(handle);
-            return found == fonts.end() ? nullptr : &found->second;
-        };
-        host.focus = [&] { if (focus != win->hwnd) set_focus(c, win->hwnd); };
+        host.font = [this](Va handle) { return rich_font(handle); };
+        host.focus = [&] { if (!focused(win)) set_focus(c, win->hwnd); };
         host.capture = [&](bool on) { set_capture(c, on ? win->hwnd : 0); };
         host.pressed = [this](int vk) { return (keyboard.keys[vk & 0xff] & 128) != 0; };
         host.scrollbar = [&](int bar, int low, int high, unsigned page, int position) {
             auto& scroll = win->scroll[bar & 1];
+            scroll.used = true;
             scroll.low = low;
             scroll.high = high;
             scroll.page = page;
             scroll.position = position;
             scroll.normalize();
         };
-        if (id == paint) {
+        host.services = &rich_services;
+        host.parent_hwnd = win->above();
+        host.client_edge = win->extended & 0x200;
+        visit(host);
+        if (!win->destroying && win->rich->dirty()) win->invalidate(win->area, false);
+    }
+
+    const gdi::Font* rich_font(Va handle) const {
+        auto found = fonts.find(handle);
+        return found == fonts.end() ? nullptr : &found->second;
+    }
+
+    Va rich_message(Call& c, const Hwnd& win, Word id, Va first, Va second) {
+        std::optional<Va> result;
+        rich_visit(c, win, [&](richedit::Host& host) {
+            if (id != paint) { result = win->rich->message(host, id, first, second); return; }
             win->rich->paint(host);
             win->dirty.clear();
             win->erase = false;
             ++stats.paints;
-            return 0;
-        }
-        const auto result = win->rich->message(host, id, first, second);
-        if (!win->destroying && win->rich->dirty()) win->invalidate(win->area, false);
-        if (result) return *result;
-        return default_proc(c, win, id, first, second);
+            result = 0;
+        });
+        return result ? *result : default_proc(c, win, id, first, second);
+    }
+
+    // The control's COM objects outlive messages and find the window again.
+    void bind_rich(const Hwnd& win) {
+        win->rich->bind([this, hwnd = win->hwnd](Call& c, const richedit::Control::Visitor& visit) {
+            auto target = window(hwnd);
+            if (target && !target->destroying && target->rich) rich_visit(c, target, visit);
+        });
+    }
+
+    void bind_richedit(richedit::Hooks hooks) {
+        hooks.font = [this](Va handle) { return rich_font(handle); };
+        hooks.pressed = [this](int vk) { return (keyboard.keys[vk & 0xff] & 128) != 0; };
+        hooks.draw = [this](Va dc, const auto& visit) {
+            const auto device = target(dc);
+            Point origin{};
+            if (!device.surface || !device.mapping.device(origin)) return false;
+            visit(*device.surface, device.clip, origin.x, origin.y);
+            return true;
+        };
+        rich_services.bind(std::move(hooks));
+        bitmaps.bind([this](Call& c, std::string_view name, std::initializer_list<Va> args) {
+            return rich_services.system(c, name, args);
+        });
     }
 
     Va edit_message(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         auto& edit = *win->edit;
-        auto parent=window(win->parent);
+        auto parent=window(win->above());
         if (parent && parent->list && parent->list->label && parent->list->label->hwnd==win->hwnd &&
             !win->destroying && !parent->destroying) {
             if (id==0x1f || ((id==0x100 || id==0x102) && (first==13 || first==27))) {
@@ -2682,6 +3715,11 @@ struct Gui::Impl {
                     finish_label(c,parent,false);
                 return 0;
             }
+        }
+        if (parent && parent->custom && !parent->destroying && control_input(id)) {
+            ControlHost host(*this, c, parent);
+            if (const auto result = parent->custom->child_input(host, win->hwnd, id, first, second)) return *result;
+            if (win->destroying) return 0;
         }
         switch (id) {
         case nc_create: return 1;
@@ -2789,7 +3827,9 @@ struct Gui::Impl {
     // different encoding. Untranslated sends retain their exact pointers,
     // buffer lengths and return values, including application messages.
     template<class Invoke>
-    Va bridge(Call& c,const Hwnd& win,Word id,Va first,Va second,bool from_ansi,Invoke invoke) {
+    Va bridge(Call& c,const Hwnd& target,Word id,Va first,Va second,bool from_ansi,Invoke invoke) {
+        // CallWindowProc accepts any window handle, even none; those convert as a plain window.
+        const Hwnd win=target ? target : std::make_shared<Window>();
         if (acp::character(id)) {
             Va result{};
             if (from_ansi) {
@@ -2807,11 +3847,32 @@ struct Gui::Impl {
             }
             return result;
         }
+        if (id==0x220 && second) { // WM_MDICREATE: the class and title of MDICREATESTRUCT
+            auto request=c.memory.read<MdiCreate>(second);
+            std::optional<Scratch> copies[2];
+            Va* const strings[]{&request.klass,&request.title};
+            for (int i=0;i<2;++i) {
+                if (*strings[i]<=0xffff) continue;
+                if (from_ansi) {
+                    const auto text=acp::decode(c.narrow(*strings[i],1<<16));
+                    copies[i].emplace(c.memory,2*(text.size()+1));
+                    c.memory.write(copies[i]->address,text.c_str(),2*(text.size()+1));
+                } else {
+                    const auto bytes=acp::encode(c.wide(*strings[i],1<<16));
+                    copies[i].emplace(c.memory,bytes.size()+1);
+                    c.memory.write(copies[i]->address,bytes.c_str(),bytes.size()+1);
+                }
+                *strings[i]=copies[i]->address;
+            }
+            Scratch copy(c.memory,sizeof(request));
+            c.memory.write(copy.address,request);
+            return invoke(id,first,copy.address);
+        }
         bool labels=win->list_box && win->list_box->strings();
         // A combo box stores strings unless it is owner-drawn without
         // CBS_HASSTRINGS. Its item text messages mirror the list box ones.
-        const bool combo_labels=win->combo && win->combo->outer==win->hwnd &&
-            (!(win->combo->style&0x30) || (win->combo->style&0x200));
+        const bool combo_labels=(win->custom && win->custom->strings()) ||
+            (win->combo && win->combo->outer==win->hwnd && (!(win->combo->style&0x30) || (win->combo->style&0x200)));
         const bool list_text=labels && (id==0x189 || id==0x18a); // LB_GETTEXT, LB_GETTEXTLEN
         const bool combo_text=combo_labels && (id==0x148 || id==0x149); // CB_GETLBTEXT(LEN)
         if (list_text || combo_text) {
@@ -2897,8 +3958,7 @@ struct Gui::Impl {
         active = {};
         if (const auto* system=class_table.procedures.find(win->proc))
             return control_message(c,win,system->atom,id,first,second,ansi);
-        auto encoding=win->procedure_ansi.find(win->proc);
-        const bool native_ansi=encoding!=win->procedure_ansi.end() && encoding->second;
+        const bool native_ansi=win->ansi;
         auto invoke=[&](Word message,Va w,Va l) {
             return c.callback(win->proc,std::array<Va,4>{win->hwnd,message,w,l});
         };
@@ -2912,7 +3972,7 @@ struct Gui::Impl {
         if (!next) return 0;
         // A hook can unhook itself, install a new hook or send a nested
         // message. Continue by installation order without retaining pointers.
-        const auto [id, proc, serial] = *next;
+        const auto proc = next->proc, serial = next->serial;
         struct Restore {
             HookFrame& active;
             HookFrame saved;
@@ -2934,12 +3994,15 @@ struct Gui::Impl {
                     }
             return fail(c, 1404);
         }
-        const auto type = int(std::int32_t(c.arg(0)));
-        if (!Word(c.arg(3))) return fail(c, 5); // No global hooks.
+        return set_hook(c, int(std::int32_t(c.arg(0))), c.arg(1), Word(c.arg(3)));
+    }
+
+    Va set_hook(Call& c, int type, Va proc, Word thread) {
+        if (!thread) return fail(c, 5); // No global hooks.
         // A thread hook may watch any thread of this process that has a
         // message queue. Its procedure runs in the hooked thread.
         self(c);
-        auto* target = existing_queue(Word(c.arg(3)));
+        auto* target = existing_queue(thread);
         if (!target) return fail(c, 1444);
         // WH_MSGFILTER, KEYBOARD, GETMESSAGE, CALLWNDPROC, CBT, MOUSE, DEBUG,
         // SHELL, FOREGROUNDIDLE, CALLWNDPROCRET. Journal and low-level
@@ -2947,18 +4010,110 @@ struct Gui::Impl {
         constexpr int thread_hooks[]{-1, 2, 3, 4, 5, 7, 9, 10, 11, 12};
         if (std::find(std::begin(thread_hooks), std::end(thread_hooks), type) == std::end(thread_hooks))
             return fail(c, 1426);
-        if (!c.arg(1)) return fail(c, 1427);
+        if (!proc) return fail(c, 1427);
         auto& q = *target;
         auto& chain = type == 4 ? q.before_send : type == 12 ? q.after_send : type == 3 ? q.get_message :
                       type == 5 ? q.cbt : q.dormant;
         if (chain.size() >= 256) return fail(c, 8);
         const auto id = user_handle();
-        chain.items.push_back({id, c.arg(1), ++hook_serial});
+        chain.items.push_back({id, proc, ++hook_serial, type});
         return id;
     }
 
+    // UnhookWindowsHook names a hook of the calling thread by its procedure.
+    Va unhook(Call& c, int type, Va proc) {
+        for (auto* chain : self(c).chains())
+            for (auto it = chain->items.begin(); it != chain->items.end(); ++it)
+                if (it->type == type && it->proc == proc) {
+                    table.release(it->id);
+                    chain->items.erase(it);
+                    return 1;
+                }
+        return fail(c, 1404);
+    }
+
+    // CallMsgFilter: WH_MSGFILTER procedures, newest first, until one
+    // handles the message.
+    Va filter_message(Call& c, Va message, Word code) {
+        std::vector<Hook> chain;
+        for (const auto& hook : self(c).dormant.items) if (hook.type == -1) chain.push_back(hook);
+        if (chain.empty()) return 0;
+        const auto hook = chain.back();
+        return c.callback(hook.proc, std::array<Va, 3>{code, 0, message});
+    }
+
+    // Run another library's service as the guest would, on this thread.
+    std::function<Va(std::string_view, std::string_view)> register_service;
+    std::map<std::string, Va, std::less<>> system_services;
+    Va system(Call& c, std::string_view library, std::string_view name, std::initializer_list<Va> args) {
+        auto it = system_services.find(name);
+        if (it == system_services.end()) {
+            if (!register_service) return fail(c, 127);
+            it = system_services.emplace(name, register_service(library, name)).first;
+        }
+        return c.callback(it->second, std::span<const Va>(args.begin(), args.size()));
+    }
+
+    user_services::State user_state;
+    user_services::Extra& extra(const Hwnd& win) {
+        if (!win->more) win->more = std::make_unique<user_services::Extra>();
+        return *win->more;
+    }
+
+    // The icon of a window: ICON_SMALL 0, ICON_BIG 1 or ICON_SMALL2 2, its
+    // own or that of its class.
+    Va window_icon(const Hwnd& win, Word kind) {
+        const auto& own = win->icons;
+        const auto [large, small] = class_table.icons(win->registration);
+        if (kind == 1) return own[1] ? own[1] : large ? large : small;
+        return own[0] ? own[0] : small ? small : own[1] ? own[1] : large;
+    }
+
+    // Programs with a registered shell window hear of top-level windows.
+    void shell_notify(Call& c, Word code, const Hwnd& win) {
+        if (user_state.shell_hooks.empty() || win->parent || win->owner || win->message_only) return;
+        const auto it = registered.find(u"shellhook");
+        if (it == registered.end()) return;
+        for (auto id : std::vector<Va>(user_state.shell_hooks.begin(), user_state.shell_hooks.end()))
+            if (window(id)) post(c, id, it->second, code, win->hwnd);
+            else user_state.shell_hooks.erase(id);
+    }
+
+    // LB_DIR: add the matching files, "[directories]" and "[-drives-]" to a
+    // list box. Returns the last index, or LB_ERR for an empty list.
+    Va list_directory(Call& c, const Hwnd& win, Word flags, Va pattern) {
+        const auto hwnd = win->hwnd;
+        Scratch page(c.memory);
+        auto add = [&](std::u16string text) {
+            const auto target = window(hwnd);
+            if (!target) return;
+            Scratch copy(c.memory);
+            c.memory.write(copy.address, text.c_str(), 2 * text.size() + 2);
+            send(c, target, 0x180, 0, copy.address);
+        };
+        constexpr Word directory = 0x10, drives = 0x4000, exclusive = 0x8000;
+        const auto find = system(c, "kernel32.dll", "FindFirstFileW", {pattern, page.address});
+        if (find != Va(-1)) {
+            do { // WIN32_FIND_DATAW: attributes first, the name at 44
+                const auto kind = c.memory.read<Word>(page.address);
+                const auto name = c.wide(page.address + 44, 260);
+                if (kind & directory) {
+                    if ((flags & directory) && name != u".") add(u'[' + name + u']');
+                } else if (flags & exclusive ? kind & flags & 0x27 : !(kind & ~flags & 6)) add(name);
+            } while (Word(system(c, "kernel32.dll", "FindNextFileW", {find, page.address})));
+            system(c, "kernel32.dll", "FindClose", {find});
+        }
+        if (flags & drives) {
+            const auto mask = Word(system(c, "kernel32.dll", "GetLogicalDrives", {}));
+            for (int i = 0; i < 26; ++i)
+                if (mask & 1u << i) add(std::u16string(u"[-") + char16_t(u'a' + i) + u"-]");
+        }
+        const auto target = window(hwnd);
+        return target ? Word(send(c, target, 0x18b)) - 1 : Word(-1);
+    }
+
     Va deliver(Call& c, const Hwnd& win, Word id, Va first, Va second,bool ansi=false) {
-        desktop::Awareness::Scope dpi_scope(awareness, win->dpi_context);
+        desktop::Awareness::Scope dpi_scope(awareness, c.thread_id(), win->dpi_context);
         ++stats.messages;
         if (id == paint && std::exchange(win->frame_dirty, false)) {
             send(c, win, 0x85, 1);
@@ -3073,15 +4228,15 @@ struct Gui::Impl {
         std::vector<Hwnd> owned;
         for (auto id : order)
             if (auto w = window(id); w && w->thread_id == thread && !w->destroying &&
-                !(w->parent && owned_by(w->parent, thread) && (w->style & child_style)))
+                !(w->parent && owned_by(w->parent, thread)))
                 owned.push_back(w);
         for (const auto& w : owned) {
             if (!window(w->hwnd)) continue;
             // A visible child of another thread's window leaves a hole for
             // its parent to repaint.
-            if (auto parent = window(w->parent); parent && (w->style & child_style) &&
+            if (auto parent = window(w->parent); parent &&
                 parent->thread_id != thread && shown(w)) {
-                parent->invalidate(w->screen, true);
+                parent->invalidate(w->outer, true);
                 if (auto* q = existing_queue(parent->thread_id)) wake(*q);
             }
             if (c) remove(*c, w, true);
@@ -3101,8 +4256,38 @@ struct Gui::Impl {
         }
         for (auto& t : q->receiving) complete(t, 0);
         // Others' hooks into this thread and its attachment end with it.
-        for (auto& [id, other] : queues)
-            if (other->attached == thread) other->attached = 0;
+        std::erase_if(attachments, [&](const auto& pair) { return pair.first == thread || pair.second == thread; });
+        if (foreground_thread == thread && !window(foreground)) foreground = 0;
+    }
+
+    // Its parent or owner is gone, or that window's thread is. The window
+    // lives on, hidden and unusable as a parent, until its own thread next
+    // looks for messages.
+    void abandon(const Hwnd& win) {
+        win->orphan = true;
+        win->style &= ~visible;
+        if (win->surface) win->surface->reparent(nullptr, win->screen.left, win->screen.top);
+        if (auto* q = existing_queue(win->thread_id)) {
+            q->orphans = true;
+            wake(*q);
+        }
+    }
+    void reap(Call& c) {
+        auto& q = self(c);
+        if (!std::exchange(q.orphans, false)) return;
+        std::vector<Hwnd> lost;
+        for (const auto& [id, win] : windows)
+            if (win->orphan && win->thread_id == c.thread_id()) lost.push_back(win);
+        for (const auto& win : lost)
+            if (window(win->hwnd)) remove(c, win);
+    }
+
+    // The window is no longer active, focused or capturing, silently.
+    void release_input(const Hwnd& win) {
+        auto& state = input_of(win);
+        for (Va* slot : {&state.active, &state.focus, &state.capture})
+            if (*slot == win->hwnd) *slot = 0;
+        if (foreground == win->hwnd) foreground = 0;
     }
 
     // Destroy a window without running guest code: its thread is gone.
@@ -3111,17 +4296,17 @@ struct Gui::Impl {
         win->destroying = true;
         std::vector<Hwnd> children;
         for (const auto& [id, child] : windows)
-            if (child->parent == win->hwnd) children.push_back(child);
-        for (const auto& child : children) forget(child);
+            if (child->parent == win->hwnd || child->owner == win->hwnd) children.push_back(child);
+        for (const auto& child : children)
+            if (child->thread_id == win->thread_id) forget(child);
+            else abandon(child);
         if (update_lock == win->hwnd) update_lock = 0;
-        if (focus == win->hwnd) focus = 0;
-        if (capture == win->hwnd) capture = 0;
-        if (active_window == win->hwnd) active_window = 0;
+        release_input(win);
         timers.remove(win->hwnd);
         input.remove(win->hwnd);
         if (tracking.hwnd == win->hwnd) tracking = {};
         if (caret.owner == win->hwnd) caret = {};
-        if (!(win->style & child_style) && win->menu) menus.destroy(win->menu);
+        if (!is_child(win->style) && win->menu) menus.destroy(win->menu);
         if (win->system_menu) menus.destroy(win->system_menu);
         erase_if(dcs, [&](const auto& e) { return e.second.window == win; });
         std::lock_guard lock(queue_mutex);
@@ -3139,40 +4324,54 @@ struct Gui::Impl {
         if (win->destroying) return;
         win->destroying = true;
         if (update_lock == win->hwnd) lock_updates(c, 0);
-        if (focus == win->hwnd) {
-            if (nonclient_only) focus = 0;
-            else set_focus(c, 0);
+        if (nonclient_only) release_input(win);
+        if (captured(win)) set_capture(c, 0);
+        // The activation goes to the owner or another window before
+        // WM_DESTROY, and the focus of a child to its parent.
+        yield_activation(c, win);
+        if (focused(win)) {
+            const auto parent = window(win->above());
+            focus_to(c, queue_of(win->thread_id).input,
+                     parent && !parent->destroying && activation_root(parent) == input_of(win).active ? parent->hwnd : 0);
         }
-        if (capture == win->hwnd) {
-            if (nonclient_only) capture = 0;
-            else set_capture(c, 0);
+        if (!nonclient_only) {
+            shell_notify(c, 2, win); // HSHELL_WINDOWDESTROYED
+            send(c, win, destroy);
         }
-        if (!nonclient_only) send(c, win, destroy);
+        if (auto client = window(win->parent); client && client->mdi && !client->destroying && (win->extended & 0x40))
+            // The children are numbered without gaps.
+            for (auto id : mdi_children(client))
+                if (auto other = window(id); other != win && other->menu > win->menu) --other->menu;
         if (auto client = window(win->parent); client && client->mdi && client->mdi->active == win->hwnd) {
+            if (!client->destroying) mdi_buttons(c, client, {});
             client->mdi->active = 0;
             for (auto id : order)
                 if (auto other = window(id); other && other != win && other->parent == client->hwnd &&
                     (other->extended & 0x40) && !other->destroying) {
                     mdi_activate(c, client, id);
+                    if ((win->style & maximized) && !other->destroying) mdi_maximize(c, client, other, true);
                     break;
                 }
         }
+        if (auto client = window(win->parent); client && client->mdi && !client->destroying && (win->extended & 0x40))
+            mdi_windows(c, client);
         std::vector<Hwnd> children;
         for (const auto& [id, child] : windows)
-            if (child->parent == win->hwnd) children.push_back(child);
-        for (const auto& child : children) remove(c, child, nonclient_only);
+            if (child->parent == win->hwnd || (child->owner == win->hwnd && !child->parent && !win->parent)) children.push_back(child);
+        if (win->parent && std::exchange(win->style, win->style & ~visible) & visible) expose(c, win, win->outer);
+        for (const auto& child : children)
+            if (child->thread_id != c.thread_id()) abandon(child); // its own thread destroys it later
+            else remove(c, child, nonclient_only);
         send(c, win, nc_destroy);
         if (win->combo && win->combo->inner==win->hwnd) win->combo->inner=0;
         if (win->edit) {
-            auto parent=window(win->parent);
+            auto parent=window(win->above());
             if (parent && parent->combo && parent->combo->edit==win->hwnd)
                 parent->combo->edit=0;
             if (parent && parent->list && parent->list->label && parent->list->label->hwnd==win->hwnd)
                 parent->list->label.reset();
         }
         if (win->list) win->list->dispose(c,bitmaps);
-        if (win->toolbar && win->toolbar->owned_list)
-            toolbar_image(c,"ImageList_Destroy",{win->toolbar->owned_list});
         if (win->header) win->header->hwnd = 0;
         timers.remove(win->hwnd);
         input.remove(win->hwnd);
@@ -3180,8 +4379,8 @@ struct Gui::Impl {
         if (caret.owner == win->hwnd) caret = {};
         if (win->dialog && win->dialog->own_font && !selected(win->dialog->own_font))
             fonts.erase(win->dialog->own_font);
-        if (active_window == win->hwnd) active_window = 0;
-        if (!(win->style & child_style) && win->menu) menus.destroy(win->menu);
+        release_input(win);
+        if (!is_child(win->style) && win->menu) menus.destroy(win->menu);
         if (win->system_menu) menus.destroy(win->system_menu);
         erase_if(dcs, [&](const auto& e) { return e.second.window == win; });
         std::lock_guard lock(queue_mutex);
@@ -3193,9 +4392,16 @@ struct Gui::Impl {
     }
 
     Va create_window(Call& c, bool wide) {
+        if (c.arg(0) & 0x40) { // WS_EX_MDICHILD
+            const auto client = window(c.arg(8));
+            if (!client || !client->mdi) return fail(c, 87);
+            return mdi_create(c, client, {c.arg(1), c.arg(2), c.arg(10) ? c.arg(10) : c.image_base(), int(c.arg(4)), int(c.arg(5)),
+                                          int(c.arg(6)), int(c.arg(7)), Word(c.arg(3)), 0, c.arg(11)}, Word(c.arg(0)), wide);
+        }
         auto coordinate = [](int v, int fallback) { return v == std::numeric_limits<int>::min() ? fallback : v; };
-        CreateInfo info{c.arg(11), c.arg(10), c.arg(9), c.arg(8), coordinate(int(c.arg(7)), 480),
-                        coordinate(int(c.arg(6)), 640), coordinate(int(c.arg(5)), 0),
+        const bool overlapped = !(Word(c.arg(3)) & (child_style | popup_style)); // CW_USEDEFAULT is 0 for others
+        CreateInfo info{c.arg(11), c.arg(10), c.arg(9), c.arg(8), coordinate(int(c.arg(7)), overlapped ? 480 : 0),
+                        coordinate(int(c.arg(6)), overlapped ? 640 : 0), coordinate(int(c.arg(5)), 0),
                         coordinate(int(c.arg(4)), 0), Word(c.arg(3)), 0, c.arg(2), c.arg(1), Word(c.arg(0))};
         return create_window(c, info, wide);
     }
@@ -3204,14 +4410,16 @@ struct Gui::Impl {
     // of that class, or at its first message for a window whose own class
     // passes messages on to the built-in procedure (superclassing).
     void attach_control(Call& c, const Hwnd& win, Word atom, Va param, int width) {
-        auto parent = window(win->parent);
+        auto parent = window(win->above());
         win->control = atom;
-        if (richedit::atom(atom)) win->rich = std::make_unique<richedit::Control>(atom, win->style, win->title);
+        if (atom == 0x80 && buttons::kind(win->style) == buttons::user) win->style &= ~15u; // BS_USERBUTTON is a push button now
+        if (richedit::atom(atom)) {
+            win->rich = std::make_unique<richedit::Control>(atom, win->style, win->title);
+            bind_rich(win);
+        }
         switch (atom) {
         case 0x8002: if (!win->dialog) win->dialog.emplace(); break;
         case 0x90: win->status.emplace().parts[0].text = win->title; break;
-        case 0x91: win->toolbar.emplace().style = win->style; break;
-        case 0x92: win->tabs.emplace(); break;
         case 0x93: win->tips.emplace(); break;
         case 0x94: win->list = std::make_unique<lists::View>(win->style); break;
         case 0x95:
@@ -3221,7 +4429,7 @@ struct Gui::Impl {
             break;
         case 0x96:
             win->rebar = std::make_unique<controls::Rebar>();
-            win->rebar->target = win->parent;
+            win->rebar->target = win->above();
             break;
         case 0x98: win->tree = std::make_unique<controls::Tree>(win->style); break;
         case 0x99: win->progress.emplace(); break;
@@ -3231,12 +4439,16 @@ struct Gui::Impl {
                 mdi.window_menu = c.memory.read<Va>(param);
                 mdi.first_child = c.memory.read<Word>(param + 8);
             }
+            mdi.bars = win->style & 0x300000;
             break;
         }
         case 0x9b: win->updown.emplace(); break;
         case 0x85: case 0x97:
             if (atom == 0x85 && parent && parent->combo && parent->combo->enhanced && !parent->combo->inner) {
                 win->combo = parent->combo;
+            } else if (atom == 0x85) {
+                win->custom = controls::make_control(atom, win->style);
+                break;
             } else {
                 win->combo = std::make_shared<controls::Combo>();
                 win->combo->outer = win->hwnd;
@@ -3247,7 +4459,18 @@ struct Gui::Impl {
             }
             if (atom == 0x85) win->combo->inner = win->hwnd;
             break;
-        case 0x83: win->list_box = std::make_unique<controls::ListBox>(win->style); break;
+        case controls::static_atom: case controls::tabs_atom: case controls::toolbar_atom:
+        case controls::trackbar_atom: case controls::link_atom: case controls::hotkey_atom: case controls::animate_atom:
+        case controls::address_atom: case controls::pager_atom: case controls::month_atom: case controls::date_atom:
+            win->custom = controls::make_control(atom, win->style);
+            break;
+        case 0x83: case controls::combo_list_atom:
+            win->list_box = std::make_unique<controls::ListBox>(win->style);
+            win->list_box->height = line_height(win);
+            if (atom == controls::combo_list_atom)
+                if (auto combo = window(param); combo && combo->custom && combo->control == controls::combo_atom)
+                    win->combo_owner = combo->hwnd;
+            break;
         case 0x81: {
             auto& edit = win->edit.emplace();
             edit.multiline = win->style & 4;
@@ -3262,6 +4485,7 @@ struct Gui::Impl {
     // A closed combo box is as tall as its field; the height it is created
     // with is the dropped-down one.
     static int control_height(const Hwnd& win, int height) {
+        if (win->custom) return win->custom->height(height);
         return win->combo && (win->style & 3) != 1 ? std::min(height, win->combo->field_height) : height;
     }
 
@@ -3279,7 +4503,7 @@ struct Gui::Impl {
 
     // One message for the procedure of a built-in class, from any caller.
     Va control_message(Call& c, const Hwnd& win, Word atom, Word id, Va first, Va second, bool ansi) {
-        if (!win->control && !win->destroying && id != nc_destroy &&
+        if (!win->control && !win->destroying && id != nc_destroy && id != 0x24 && // WM_GETMINMAXINFO comes first
             (atom != 0x8002 || win->extra.size() >= 30)) {
             Va param{};
             if ((id == nc_create || id == create) && second) param = c.memory.read<Va>(second);
@@ -3287,7 +4511,9 @@ struct Gui::Impl {
             if (const int height = control_height(win, win->area.bottom); height != win->area.bottom) {
                 win->area.bottom = height;
                 win->screen.bottom = win->screen.top + height;
-                win->surface->reframe(win->screen.left, win->screen.top, std::max(1, win->area.right), std::max(1, height));
+                win->outer.bottom = win->outer.top + height;
+                const auto pixels = backing(win->area.right, height);
+                win->surface->reframe(win->screen.left, win->screen.top, pixels.x, pixels.y);
             }
         }
         // The procedure of a class that never set this window up.
@@ -3299,14 +4525,28 @@ struct Gui::Impl {
         });
     }
 
-    Va create_window(Call& c, CreateInfo info, bool wide = true) {
+    // WS_EX_WINDOWEDGE follows from the other styles.
+    static Word window_edge(Word extended, Word style) {
+        const bool raised = (extended & 1) || (!(extended & 0x20000) && (style & 0x440000));
+        return raised ? extended | 0x100 : extended & ~0x100u;
+    }
+
+    Va create_window(Call& c, CreateInfo info, bool wide = true, const MdiCreate* mdi = nullptr) {
         Constructing building(constructing);
         window_classes::Binding bound;
         std::u16string title;
+        std::optional<Word> ordinal;
         try {
             bound=class_table.bind(c,info.klass,info.instance,wide,common_controls);
-            if (info.title>0xffff) title=window_classes::text(c,info.title,wide,32767);
-        } catch (const window_classes::Invalid& e) { return fail(c,e.code); }
+            if (info.title>0xffff && wide && c.memory.read<char16_t>(info.title)==0xffff)
+                ordinal=c.memory.read<char16_t>(info.title+2); // a resource of a dialog template
+            else if (info.title>0xffff) title=window_classes::text(c,info.title,wide,32767);
+        } catch (const window_classes::Invalid& e) {
+            if (e.code==1407 && logs_dialogs())
+                std::fprintf(stderr,"window class not registered: %s\n",info.klass<=0xffff ?
+                    std::to_string(info.klass).c_str() : utf8(window_classes::text(c,info.klass,wide,256)).c_str());
+            return fail(c,e.code);
+        }
         catch (const MemoryFault&) { return fail(c,998); }
         catch (const FileError& e) { return fail(c,e.code); }
         // CREATESTRUCT strings follow the encoding of the registered class
@@ -3326,52 +4566,88 @@ struct Gui::Impl {
             address=copy->address;
         };
         convert(info.klass,bound.entry->name,class_copy);
-        convert(info.title,title,title_copy);
-        const bool child = info.style & child_style;
-        if (!child && info.parent == desktop::window) info.parent = 0;
+        if (!ordinal) convert(info.title,title,title_copy);
+        else if (!bound.entry->unicode) {
+            title_copy.emplace(c.memory,4);
+            c.memory.write(title_copy->address,std::array<std::uint8_t,4>{0xff,std::uint8_t(*ordinal),std::uint8_t(*ordinal>>8),0});
+            info.title=title_copy->address;
+        }
+        std::optional<Scratch> request;
+        if (mdi) {
+            auto copy = *mdi;
+            copy.klass = info.klass;
+            copy.title = info.title;
+            request.emplace(c.memory, sizeof(copy));
+            c.memory.write(request->address, copy);
+            info.param = request->address;
+        }
+        const bool child = is_child(info.style);
+        const bool on_desktop = info.parent == desktop::window; // also for a child: a drop-down list
+        if (on_desktop) info.parent = 0;
         // HWND_MESSAGE: a message-only window, available to every thread.
         const bool message_only = !child && info.parent == Va(-3);
         if (message_only) info.parent = 0;
         auto parent = window(info.parent);
-        if ((info.parent || child) && (!parent || parent->destroying)) return fail(c, 1400);
-        if (!valid_size(info.x, info.y, info.width, info.height)) return fail(c, 87);
+        if (child && !info.parent && !on_desktop) return fail(c, 1406); // ERROR_TLW_WITH_WSCHILD
+        if (info.parent && (!parent || parent->destroying)) return fail(c, 1400);
+        if (parent && parent->orphan) return fail(c, 87);
         if (!child && info.menu && !menus.contains(info.menu)) return fail(c, 1401);
         if (!child && !info.menu && bound.data.menu) info.menu = menus.load(c, info.instance, bound.data.menu);
         auto win = std::make_shared<Window>(c.process_id(),c.thread_id());
-        if (!awareness.process) awareness.process = Va(-1);
-        win->dpi_context = awareness.current();
+        if (!awareness.process) awareness.process = desktop::Awareness::unaware;
+        win->dpi_context = awareness.current(c.thread_id());
         win->registration = bound.entry;
+        win->serial = ++created;
         handles::Pending hwnd(table, handles::Kind::user);
         win->hwnd = hwnd.get();
         win->proc = bound.data.proc;
-        win->procedure_ansi.emplace(win->proc,!bound.entry->unicode);
+        win->ansi = !bound.entry->unicode;
+        if (bound.entry->system && !wide && (bound.entry->atom < 0x90 || bound.entry->atom == 0x8002)) {
+            win->ansi = true;
+            win->proc = class_table.procedures.encoded(win->proc, true);
+        }
         win->atom = bound.entry->atom;
         win->name = bound.entry->name;
         win->extra.resize(bound.data.window_extra);
-        win->style = info.style;
-        win->extended = info.extended;
+        // A window that is neither a child nor a popup has a caption, and
+        // every top-level window clips its siblings.
+        const Word kind = info.style & (child_style | 0x80000000u);
+        // They are added after the CBT hook, and CREATESTRUCT never shows them.
+        const Word full_style = info.style | (kind ? 0 : 0xc00000u) | (kind == child_style ? 0 : 0x04000000u);
+        const Word full_extended = window_edge(info.extended, full_style) | (kind ? 0 : 0x100u) |
+            (bound.entry->system ? controls::control_edges(bound.entry->atom, info.style) : 0);
+        info.extended = window_edge(info.extended, info.style);
+        const bool show = info.style & visible; // once it is complete
+        win->style = full_style & ~visible;
+        win->extended = full_extended;
         win->instance = info.instance;
         win->menu = info.menu;
-        win->parent = info.parent;
+        if (child) win->parent = info.parent;
+        else if (parent) { // the owner is not a child itself
+            win->owner = parent->hwnd;
+            for (auto w = parent; w && is_child(w->style) && w->parent; w = window(w->parent)) win->owner = w->parent;
+        }
         win->message_only = message_only;
+        if (!win->parent)
+            if (const auto owner = window(win->owner)) win->extended |= owner->extended & 8; // WS_EX_TOPMOST
         win->title=std::move(title);
         if (bound.entry->system) {
             attach_control(c, win, bound.entry->atom, info.param, info.width);
             info.height = control_height(win, info.height);
         }
-        win->area = {0, 0, info.width, info.height};
-        win->screen = {info.x, info.y, info.x + info.width, info.y + info.height};
+        win->outer = win->screen = placed(info.x, info.y, info.width, info.height);
+        win->area = {0, 0, win->outer.right - win->outer.left, win->outer.bottom - win->outer.top};
         // Only the host main thread creates (hidden) AppKit views. Windows
         // of other threads and message-only windows are CoreGraphics only.
-        win->surface = std::make_unique<offscreen::Surface>(std::max(1, info.width), std::max(1, info.height),
-            child ? parent->surface.get() : nullptr, info.x, info.y, message_only);
+        const auto pixels = backing(win->area.right, win->area.bottom);
+        win->surface = std::make_unique<offscreen::Surface>(pixels.x, pixels.y,
+            child && parent ? parent->surface.get() : nullptr, info.x, info.y, message_only);
         Scratch page(c.memory);
         c.memory.write(page.address, info);
         {
             std::lock_guard lock(queue_mutex);
             windows.emplace(win->hwnd, win);
             hwnd.take();
-            order.insert(order.begin(), win->hwnd);
             if (win->surface->appkit()) have_app = true;
         }
         ++stats.windows;
@@ -3381,34 +4657,64 @@ struct Gui::Impl {
             Scratch record(c.memory, 16);
             c.memory.write(record.address, page.address);
             c.memory.write(record.address + 8, Va{0});
+            win->style = info.style & ~visible;
+            win->extended = info.extended & ~0x80000u; // WS_EX_LAYERED comes later too
             if (next_hook(c, {&cbt, std::numeric_limits<Va>::max()}, 3, win->hwnd, record.address)) {
                 remove(c, win, true);
                 return 0;
             }
             if (win->destroying) return 0;
+            win->style = full_style & ~visible;
+            win->extended = full_extended;
+            // The hook may move and size the window.
+            const auto changed = c.memory.read<CreateInfo>(page.address);
+            info.x = changed.x, info.y = changed.y, info.width = changed.width, info.height = changed.height;
+            win->outer = win->screen = placed(info.x, info.y, info.width, info.height);
+            win->area = {0, 0, win->outer.right - win->outer.left, win->outer.bottom - win->outer.top};
         }
+        order.insert(child && !(win->style & maximized) ? order.end() : order.begin(), win->hwnd);
+        const Word state = child ? 0 : win->style & (minimized | maximized);
+        if (sizable(win->style)) {
+            // CREATESTRUCT keeps the size the program asked for.
+            win->outer = {};
+            int width = info.width, height = info.height;
+            const auto l = limits(c, win);
+            if (win->destroying) return 0;
+            clamp_size(l, width, height);
+            win->outer = placed(info.x, info.y, width, height);
+        }
+        if (state) {
+            win->normal = win->outer;
+            win->outer = state_rect(c, win, state);
+            if (win->destroying) return 0;
+        }
+        set_client(win, win->outer);
+        c.memory.write(page.address, info);
         if (!send(c, win, nc_create, 0, page.address)) {
             remove(c, win, true);
             return 0;
         }
         if (win->destroying) return 0;
-        const auto rect = page.address + sizeof(info);
-        c.memory.write(rect, win->screen);
-        send(c, win, nc_calc_size, 0, rect);
+        const auto client = client_rect(c, win, win->outer);
         if (win->destroying) return 0;
+        set_client(win, client);
         if (Word(send(c, win, create, 0, page.address)) == Word(-1)) {
             remove(c, win);
             return 0;
         }
-        if (!win->destroying) send(c, win, size, 0, Word(win->area.right) | (Word(win->area.bottom) << 16));
-        if (!win->destroying) send(c, win, move, 0, (Word(info.x) & 0xffff) | (Word(info.y) << 16));
-        if (!win->destroying && (win->style & visible)) {
+        if (!win->destroying) send_size(c, win);
+        if (!win->destroying) send_move(c, win);
+        if (!win->destroying && show && !(win->style & visible)) {
+            win->style |= visible;
             win->invalidate(win->area, true);
             send(c, win, wm_show_window, 1);
             show_activates(c, win);
         }
-        if (!win->destroying && (win->extended & 0x40) && parent && parent->mdi) // WS_EX_MDICHILD
-            mdi_activate(c, parent, win->hwnd);
+        if (!win->destroying) shell_notify(c, 1, win); // HSHELL_WINDOWCREATED
+        if (!win->destroying && (win->extended & 0x40) && parent && parent->mdi) { // WS_EX_MDICHILD
+            if (show && !(win->style & disabled)) mdi_activate(c, parent, win->hwnd);
+            else mdi_windows(c, parent);
+        }
         return win->destroying ? 0 : win->hwnd;
     }
 
@@ -3491,6 +4797,10 @@ struct Gui::Impl {
             auto t = q.incoming.front();
             q.incoming.pop_front();
             if (t->abandoned || t->replied) continue; // the sender gave up
+            if (t->kind == Transfer::activation) {
+                settle_activation(c, t->hwnd);
+                return true;
+            }
             q.receiving.push_back(t);
             struct Pop {
                 std::vector<TransferRef>& stack;
@@ -3577,7 +4887,7 @@ struct Gui::Impl {
     std::vector<Hwnd> broadcast_targets() {
         std::vector<Hwnd> result;
         for (auto id : order)
-            if (auto w = window(id); w && !w->destroying && !w->message_only && !container(w)) result.push_back(w);
+            if (auto w = window(id); w && !w->destroying && !w->message_only && !w->parent) result.push_back(w);
         return result;
     }
 
@@ -3701,26 +5011,29 @@ struct Gui::Impl {
         }
         if (item.target == GuiCommand::Target::Title) {
             for (const auto& [id, win] : windows)
-                if (!(win->style & child_style) && win->title == item.class_name && script_eligible(item, win)) return id;
+                if (!is_child(win->style) && win->title == item.class_name && script_eligible(item, win)) return id;
             return 0;
         }
         if (item.target == GuiCommand::Target::Focus)
+        {
+            const Va focus = input_of(foreground_thread).focus;
             return script_eligible(item, window(focus)) ? focus : 0;
+        }
         if (item.target == GuiCommand::Target::Class) {
             for (auto id : order) if (script_eligible(item, window(id))) return id;
             return 0;
         }
         // Windows are visited in creation order. Prefer the oldest visible
         // unowned top-level window over any transient popup.
-        for (const auto& [id, win] : windows) {
-            if (win->parent || (win->style & child_style) || win->message_only) continue;
-            if (script_eligible(item, win)) return id;
+        const auto all = by_age();
+        for (const auto& win : all) {
+            if (win->parent || win->owner || win->message_only) continue;
+            if (script_eligible(item, win)) return win->hwnd;
             // A window disabled by a modal dialog it owns: input goes to
             // the newest enabled popup it owns, as a click on it would.
             if (!win->destroying && shown(win) && !enabled(win))
-                for (auto it = windows.rbegin(); it != windows.rend(); ++it)
-                    if (it->second->parent == id && !(it->second->style & child_style) &&
-                        script_eligible(item, it->second)) return it->first;
+                for (auto it = all.rbegin(); it != all.rend(); ++it)
+                    if ((*it)->owner == win->hwnd && script_eligible(item, *it)) return (*it)->hwnd;
         }
         return 0;
     }
@@ -3753,10 +5066,44 @@ struct Gui::Impl {
     // A window of the calling thread, or of a thread whose input it is
     // attached to (AttachThreadInput), in either direction.
     bool shares_input(Call& c, const Hwnd& win) {
-        if (!c.has_thread() || win->thread_id == c.thread_id()) return true;
-        const auto* mine = existing_queue(c.thread_id());
-        const auto* theirs = existing_queue(win->thread_id);
-        return (mine && mine->attached == win->thread_id) || (theirs && theirs->attached == c.thread_id());
+        return !c.has_thread() || win->thread_id == c.thread_id() ||
+               queue_of(win->thread_id).input == queue_of(c.thread_id()).input;
+    }
+
+    // AttachThreadInput. Attached threads share one input state. The
+    // foreground thread's windows stay active in it.
+    Va attach_input(Call& c, Word from, Word to, bool attach) {
+        auto* source = existing_queue(from);
+        auto* target = existing_queue(to);
+        if (!source || !target || from == to) return fail(c, 87);
+        if (attach) {
+            attachments.insert({from, to});
+            const auto old = source->input, shared = target->input;
+            if (old == shared) return 1;
+            auto keep = *shared, other = *old;
+            if (queue_of(foreground_thread).input == old || !keep.active) std::swap(keep, other);
+            *shared = keep;
+            for (auto& [id, q] : queues) if (q->input == old) q->input = shared;
+            return 1;
+        }
+        if (!attachments.erase({from, to})) return fail(c, 87);
+        // Threads that no pair links to `from` any more keep the old state.
+        std::set<Word> reached{from};
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (const auto& [a, b] : attachments) {
+                if (reached.contains(a) && reached.insert(b).second) grew = true;
+                if (reached.contains(b) && reached.insert(a).second) grew = true;
+            }
+        }
+        if (reached.contains(to)) return 1;
+        const auto shared = source->input;
+        auto own = std::make_shared<InputState>();
+        for (auto member : {&InputState::active, &InputState::focus, &InputState::capture})
+            if (auto win = window((*shared).*member); win && reached.contains(win->thread_id))
+                std::swap((*shared).*member, (*own).*member);
+        for (auto id : reached) if (auto* q = existing_queue(id)) q->input = own;
+        return 1;
     }
 
     bool owned_by(Va hwnd, Word thread) {
@@ -3862,7 +5209,7 @@ struct Gui::Impl {
     std::function<void(const InputEvent&)> observe_input;
     void observed(InputEvent event) {
         if (!observe_input) return;
-        event.foreground = active_window;
+        event.foreground = foreground;
         observe_input(event);
     }
     void observed_key(Word vk, bool up) {
@@ -3876,8 +5223,8 @@ struct Gui::Impl {
         if (!(flags & 4))
             observed({.kind = InputEvent::Kind::Key, .key = flags & 8 ? events::Keyboard::map(scan, 1) : vk & 255,
                       .scan = scan & 255, .extended = bool(flags & 1), .up = bool(flags & 2)});
-        auto win = window(focus);
-        if (!win || win->destroying) win = window(active_window);
+        auto win = window(input_of(foreground_thread).focus);
+        if (!win || win->destroying) win = window(foreground);
         if (!win || win->destroying) return;
         const bool up = flags & 2;                     // KEYEVENTF_KEYUP
         if (flags & 4) {                               // KEYEVENTF_UNICODE
@@ -3894,6 +5241,12 @@ struct Gui::Impl {
         if (up || (keyboard.keys[vk] & 128)) bits |= 1u << 30;
         if (up) bits |= 1u << 31;
         enqueue(win->hwnd, ((bits & (1u << 29)) ? 0x104 : 0x100) + unsigned(up), vk, bits);
+    }
+
+    // The window that receives mouse input at the pointer.
+    Va pointer_target() {
+        const Va held = input_of(foreground_thread).capture;
+        return held ? held : hit_test(pointer.x, pointer.y);
     }
 
     void inject_mouse(int dx, int dy, Word data, Word flags) {
@@ -3915,7 +5268,7 @@ struct Gui::Impl {
         };
         observed({.kind = InputEvent::Kind::Mouse, .dx = dx, .dy = dy, .wheel = flags & 0x800 ? int(data) : 0,
                   .pressed = mask(2), .released = mask(4)});
-        auto win = window(capture ? capture : hit_test(pointer.x, pointer.y));
+        auto win = window(pointer_target());
         if (!win || win->destroying) return;
         const Word modifiers = (keyboard.keys[0x10] & 128 ? 4u : 0u) | (keyboard.keys[0x11] & 128 ? 8u : 0u);
         struct Button { Word down, up, mask, message; };
@@ -3923,11 +5276,11 @@ struct Gui::Impl {
         for (const auto& b : buttons) {
             if (flags & b.down) {
                 mouse_buttons |= b.mask;
-                enqueue(win->hwnd, b.message, mouse_buttons | modifiers, packed(local_pointer(screen_rect(win))));
+                enqueue_mouse(win, b.message, mouse_buttons | modifiers);
             }
             if (flags & b.up) {
                 mouse_buttons &= ~b.mask;
-                enqueue(win->hwnd, b.message + 1, mouse_buttons | modifiers, packed(local_pointer(screen_rect(win))));
+                enqueue_mouse(win, b.message + 1, mouse_buttons | modifiers);
             }
         }
         if (flags & 0x800) enqueue(win->hwnd, 0x20a, mouse_buttons | modifiers | (data << 16), packed(pointer));
@@ -3969,17 +5322,7 @@ struct Gui::Impl {
             return name == "InSendMessage" ? state != 0 : state;
         }
         if (name == "AttachThreadInput") {
-            // Every thread shares one offscreen input state (focus, capture,
-            // active window and key state), so attaching only records the
-            // pairing. Both threads must have message queues.
-            const Word from = Word(c.arg(0)), to = Word(c.arg(1));
-            auto* source = existing_queue(from);
-            auto* target = existing_queue(to);
-            if (!source || !target || from == to) return fail(c, 87);
-            if (c.arg(2)) source->attached = to;
-            else if (source->attached != to) return fail(c, 87);
-            else source->attached = 0;
-            return 1;
+            return attach_input(c, Word(c.arg(0)), Word(c.arg(1)), Word(c.arg(2)) != 0);
         }
         if (name == "keybd_event") {
             inject_key(Word(c.arg(0)) & 0xff, Word(c.arg(1)) & 0xff, Word(c.arg(2)));
@@ -4022,8 +5365,8 @@ struct Gui::Impl {
         std::fprintf(stderr, "script: message %#x to %#llx %s \"%s\" %dx%d\n", item.message,
                      static_cast<unsigned long long>(hwnd), utf8(win->name).c_str(), utf8(win->title).c_str(),
                      win->area.right, win->area.bottom);
-        for (const auto& [id, child] : windows)
-            if (child->parent == hwnd && (child->style & child_style) && shown(child))
+        for (const auto& child : children_of(hwnd))
+            if (shown(child))
                 std::fprintf(stderr, "script:   %s id %u \"%s\"\n", utf8(child->name).c_str(), Word(child->menu),
                              utf8(child->edit ? child->edit->state.text : child->title).c_str());
     }
@@ -4080,11 +5423,11 @@ struct Gui::Impl {
     Hwnd presented_root() {
         auto eligible = [](const Hwnd& win) {
             return win && !win->destroying && !win->area.empty() && !win->message_only &&
-                   (win->style & (visible|child_style|minimized|disabled)) == visible;
+                   !win->parent && (win->style & (visible|minimized|disabled)) == visible;
         };
-        if (auto active = window(active_window); eligible(active)) return active;
-        for (const auto& [id, win] : windows)
-            if (!win->parent && eligible(win)) return win;
+        if (auto active = window(foreground); eligible(active)) return active;
+        for (const auto& win : by_age())
+            if (!win->owner && eligible(win)) return win;
         // A modal dialog may disable its owner.
         for (auto id : order) if (auto win = window(id); eligible(win)) return win;
         return {};
@@ -4107,7 +5450,7 @@ struct Gui::Impl {
         std::map<Va, std::vector<Hwnd>> children;
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
             const auto win = window(*it);
-            if (win && !win->destroying && (win->style & (visible|child_style)) == (visible|child_style))
+            if (win && !win->destroying && win->parent && (win->style & visible))
                 children[win->parent].push_back(win);
         }
         std::vector<Layer> layers;
@@ -4158,6 +5501,47 @@ struct Gui::Impl {
         return {int(Word(pointer.x) - Word(bounds.left)), int(Word(pointer.y) - Word(bounds.top))};
     }
 
+    // The WM_NCHITTEST code for a screen position.
+    Word hit_code(const Hwnd& win, Point at) {
+        const auto whole = window_rect(win), client = screen_rect(win);
+        if (!whole.contains(at.x, at.y)) return 0;                  // HTNOWHERE
+        if (client.contains(at.x, at.y)) return 1;                  // HTCLIENT
+        const auto edge = border(win);
+        const bool left = at.x < whole.left + edge.left, right = at.x >= whole.right - edge.right;
+        const bool top = at.y < whole.top + edge.top, bottom = at.y >= whole.bottom - edge.bottom;
+        if (left || right || top || bottom) {
+            if (!(win->style & 0x40000) || (win->style & maximized)) return 18; // HTBORDER
+            if (top) return left ? 13 : right ? 14 : 12;            // HTTOPLEFT, HTTOPRIGHT, HTTOP
+            if (bottom) return left ? 16 : right ? 17 : 15;         // HTBOTTOMLEFT, HTBOTTOMRIGHT, HTBOTTOM
+            return left ? 10 : 11;                                  // HTLEFT, HTRIGHT
+        }
+        const bool tool = win->extended & 0x80; // a small caption with only a close button
+        const int caption = int(desktop::system_metric(tool ? 51 : 4, screen_bounds()));
+        if ((win->style & 0xc00000) == 0xc00000 && at.y < whole.top + edge.top + caption) {
+            if (!(win->style & 0x80000)) return 2;                  // HTCAPTION
+            const int button = int(desktop::system_metric(tool ? 52 : 30, screen_bounds()));
+            const int from_right = (whole.right - edge.right - 1 - at.x) / button;
+            if (!tool && at.x < whole.left + edge.left + caption) return 3; // HTSYSMENU
+            if (!from_right) return 20;                             // HTCLOSE
+            if (tool) return 2;
+            if (from_right == 1 && (win->style & 0x30000)) return 9; // HTMAXBUTTON
+            if (from_right == 2 && (win->style & 0x30000)) return 8; // HTMINBUTTON
+            return 2;
+        }
+        if (at.y < client.top) return 5;                            // HTMENU
+        if (at.y >= client.bottom && at.x >= client.right) return 4; // HTGROWBOX
+        return at.y >= client.bottom ? 6 : 7;                       // HTHSCROLL, HTVSCROLL
+    }
+
+    // A mouse message for the window under the pointer. Outside the client
+    // area it takes the WM_NC* form with a hit-test code and screen position.
+    void enqueue_mouse(const Hwnd& win, Word id, Word keys) {
+        const auto client = screen_rect(win);
+        if (captured(win) || client.contains(pointer.x, pointer.y))
+            enqueue(win->hwnd, id, keys, packed(local_pointer(client)));
+        else enqueue(win->hwnd, id - 0x160, hit_code(win, pointer), packed(pointer));
+    }
+
     Rect pointer_bounds() { return pointer_limit ? *pointer_limit : screen_bounds(); }
 
     bool update_pointer(Point desired) {
@@ -4182,10 +5566,10 @@ struct Gui::Impl {
 
     void move_pointer(Point desired) {
         if (!update_pointer(desired)) return;
-        auto win = window(capture ? capture : hit_test(pointer.x, pointer.y));
+        auto win = window(pointer_target());
         if (!win || win->destroying) return;
         const Word modifiers = (keyboard.keys[0x10] & 128 ? 4u : 0u) | (keyboard.keys[0x11] & 128 ? 8u : 0u);
-        enqueue(win->hwnd, 0x200, mouse_buttons | modifiers, packed(local_pointer(screen_rect(win))));
+        enqueue_mouse(win, 0x200, mouse_buttons | modifiers);
     }
 
     Va cursor_request(std::string_view name, Call& c) {
@@ -4225,7 +5609,7 @@ struct Gui::Impl {
         if (!top || top->destroying || !shown(top) || !enabled(top)) return;
         if (input.kind == Kind::Close) return enqueue(top->hwnd, close, 0, 0);
         if (input.kind == Kind::KeyDown || input.kind == Kind::KeyUp || input.kind == Kind::Character) {
-            auto win = window(focus);
+            auto win = window(input_of(foreground_thread).focus);
             if (!win || win->destroying || !shown(win) || !enabled(win) || root(win) != top->hwnd) win = top;
             if (input.kind == Kind::Character) return enqueue(win->hwnd, 0x102, input.code & 0xffff, 1);
             if (!input.code || input.code > 255) return;
@@ -4245,14 +5629,17 @@ struct Gui::Impl {
         observed({.kind = InputEvent::Kind::Mouse, .dx = pointer.x - before.x, .dy = pointer.y - before.y,
                   .wheel = input.kind == Kind::Wheel ? int(input.delta) : 0, .pressed = input.kind == Kind::Down ? button : 0,
                   .released = input.kind == Kind::Up ? button : 0});
-        auto win = window(capture);
+        auto win = window(input_of(top).capture);
         if (!win || root(win) != top->hwnd) {
             win.reset();
             const auto pt = local_pointer(top->screen);
             for (auto it = composition.rbegin(); it != composition.rend(); ++it) {
                 if (!it->clip.contains(pt.x, pt.y)) continue;
                 auto candidate = window(it->hwnd);
-                if (candidate && enabled(candidate) && shown(candidate)) { win = candidate; break; }
+                if (candidate && enabled(candidate) && shown(candidate) && !transparent(c, candidate, pointer.x, pointer.y)) {
+                    win = candidate;
+                    break;
+                }
             }
         }
         if (!win || win->destroying) return;
@@ -4269,7 +5656,8 @@ struct Gui::Impl {
             id = 0x201 + input.code*3;
             if (input.kind == Kind::Down) {
                 mouse_buttons |= mask;
-                set_focus(c, win->hwnd);
+                if (queue_of(top->thread_id).input != input_of_shared(c)) set_foreground(c, top, 2);
+                else set_focus(c, win->hwnd);
                 if (win->destroying) return;
             } else {
                 mouse_buttons &= ~mask;
@@ -4338,6 +5726,7 @@ struct Gui::Impl {
             // Messages sent by other threads, and SendMessageCallback
             // results, are delivered here before any posted message.
             if (receive_sent(c, q) || deliver_reply(c, q)) continue;
+            if (q.orphans) { reap(c); continue; }
             {
                 bool remove=!peek || (flags&1);
                 auto& queue = q.posted;
@@ -4517,6 +5906,7 @@ struct Gui::Impl {
                     Region system{target};
                     if (dc.desktop_constraint) system = regions::combine(system, *dc.desktop_constraint, 1);
                     auto visible = dc.application ? regions::combine(system, *dc.application, 1) : system;
+                    if (dc.meta) visible = regions::combine(visible, *dc.meta, 1);
                     clips.push_back({&dc, std::move(system), std::move(visible)});
                 }
             } catch (const regions::Limit&) { return fail(c, 8, Display::failed); }
@@ -4603,7 +5993,7 @@ struct Gui::Impl {
             // top-level window for NULL or the desktop.
             Va parent = c.arg(0) == desktop::window ? 0 : c.arg(0);
             if (parent && !window(parent)) return failed(1400);
-            for (auto id : order) if (container(window(id)) == parent) return done(id);
+            for (auto id : order) if (window(id)->parent == parent) return done(id);
             return done(0);
         }
         if (name == "WindowFromDC") {
@@ -4695,7 +6085,7 @@ struct Gui::Impl {
             }
             // WM_SYSCOLORCHANGE reaches every top-level window, which repaints.
             std::vector<Va> tops;
-            for (auto id : order) if (!container(window(id))) tops.push_back(id);
+            for (auto id : order) if (!window(id)->parent) tops.push_back(id);
             for (auto id : tops)
                 if (auto w = window(id)) {
                     send(c, w, 0x15);
@@ -4710,15 +6100,15 @@ struct Gui::Impl {
             if (thread && thread != c.thread_id() && !existing_queue(thread)) return failed(87);
             struct { Word size, flags; Va active, focus, capture, menu, move, caret; Rect area; } info{};
             info.size = 72;
-            info.active = active_window;
-            info.focus = focus;
-            info.capture = capture;
+            const auto& state = input_of(thread ? thread : foreground_thread);
+            info.active = state.active;
+            info.focus = state.focus;
+            info.capture = state.capture;
             if (caret.owner && window(caret.owner)) {
                 info.caret = caret.owner;
                 info.area = {caret.x, caret.y, caret.x + caret.width, caret.y + caret.height};
                 if (!caret.hidden) info.flags |= 1; // GUI_CARETBLINKING
             }
-            if (capture) info.flags |= 0; // no menu or move-size loop is running
             c.memory.write(c.arg(1), info);
             return done(1);
         }
@@ -4763,15 +6153,19 @@ struct Gui::Impl {
         if (name == "IsHungAppWindow") return done(0);
         if (!win) return failed(1400);
         if (name == "GetWindowInfo") {
-            // WINDOWINFO; windows here have no non-client border.
+            // WINDOWINFO
             if (!c.arg(1)) return failed(87);
             struct { Word size; Rect window, client; Word style, extended, status, border_x, border_y;
                      std::uint16_t type, version; } info{};
             info.size = 60;
-            info.window = info.client = screen_rect(win);
+            info.window = window_rect(win);
+            info.client = screen_rect(win);
+            const auto edge = border(win);
+            info.border_x = Word(edge.left);
+            info.border_y = Word(edge.top);
             info.style = win->style;
             info.extended = win->extended;
-            info.status = root(win) == active_window ? 1 : 0; // WS_ACTIVECAPTION
+            info.status = win->hwnd == input_of(win).active ? 1 : 0; // WS_ACTIVECAPTION
             info.type = std::uint16_t(win->atom);
             info.version = 0x0400;
             c.memory.write(c.arg(1), &info, 60);
@@ -4787,7 +6181,7 @@ struct Gui::Impl {
             std::vector<Va> owned;
             for (auto id : order) {
                 auto w = window(id);
-                if (w->parent == win->hwnd && !(w->style & child_style)) owned.push_back(id);
+                if (w->owner == win->hwnd) owned.push_back(id);
             }
             for (auto id : owned) {
                 auto w = window(id);
@@ -4804,7 +6198,7 @@ struct Gui::Impl {
         }
         if (name == "GetLayeredWindowAttributes") {
             // Only after SetLayeredWindowAttributes on a layered window.
-            if (!(win->extended & 0x80000) || !win->theme.layer_flags) return failed(87);
+            if (!(win->extended & 0x80000) || !win->theme.layered) return failed(87);
             if (c.arg(1)) c.memory.write(c.arg(1), win->theme.color_key);
             if (c.arg(2)) c.memory.write<std::uint8_t>(c.arg(2), std::uint8_t(win->theme.alpha));
             if (c.arg(3)) c.memory.write(c.arg(3), win->theme.layer_flags);
@@ -4878,367 +6272,65 @@ struct Gui::Impl {
         return done(Word(last));
     }
 
-    // OUTLINETEXTMETRIC for TEXTMETRICW or TEXTMETRICA. String members
-    // are offsets from the start of the structure to the strings after it.
-    template<class Char>
-    std::vector<std::uint8_t> outline_metrics(const gdi::Font& font) {
-        const auto style = gdi::style(font);
-        const auto facts = offscreen::font_facts(style);
-        const auto tm = gdi::metric<Char>(font);
-        std::vector<std::uint8_t> out(232);
-        auto put = [&](std::size_t at, auto value) { std::memcpy(out.data() + at, &value, sizeof(value)); };
-        const std::size_t base = 4 + sizeof(tm);
-        std::memcpy(out.data() + 4, &tm, sizeof(tm));
-        std::copy(facts.panose.begin(), facts.panose.end(), out.begin() + base + 1);
-        auto round = [](double v) { return int(std::lround(v)); };
-        const double radians = facts.slant * 3.14159265358979323846 / 180;
-        std::int32_t fields[31]{
-            std::int32_t(facts.selection), std::int32_t(facts.embedding),
-            facts.slant ? 1000 : 1, facts.slant ? round(-1000 * std::tan(radians)) : 0, round(facts.slant * 10),
-            std::int32_t(facts.units), round(facts.ascent), -round(facts.descent), round(facts.leading),
-            round(facts.cap_height), round(facts.x_height),
-            round(facts.box_left), round(facts.box_top), round(facts.box_right), round(facts.box_bottom),
-            round(facts.ascent), -round(facts.descent), round(facts.leading), std::int32_t(facts.lowest_ppem),
-            round(facts.sub_x), round(facts.sub_y), round(facts.sub_dx), -round(facts.sub_dy),
-            round(facts.super_x), round(facts.super_y), round(facts.super_dx), round(facts.super_dy),
-            std::max(1, round(facts.strikeout_size)), round(facts.strikeout_position),
-            std::max(1, round(facts.underline_thickness)), round(facts.underline_position)};
-        std::memcpy(out.data() + base + 12, fields, sizeof(fields));
-        std::u16string family(gdi::family(font));
-        if (family.empty()) family = facts.family;
-        const auto full = facts.style.empty() || facts.style == u"Regular" ? family : family + u" " + facts.style;
-        const std::u16string strings[]{family, full, facts.style, full};
-        for (int i = 0; i < 4; ++i) {
-            put(200 + 8 * i, std::uint64_t(out.size()));
-            if constexpr (sizeof(Char) == 2) {
-                for (auto ch : strings[i]) { out.push_back(std::uint8_t(ch)); out.push_back(std::uint8_t(ch >> 8)); }
-                out.push_back(0);
-                out.push_back(0);
-            } else {
-                for (auto ch : acp::encode(strings[i])) out.push_back(std::uint8_t(ch));
-                out.push_back(0);
-            }
-        }
-        put(0, std::uint32_t(out.size()));
-        return out;
-    }
-
-    // Character widths, ABC spacing, glyph outlines, outline metrics and
-    // placement for the font selected into a DC.
-    bool glyph_request(std::string_view name, Call& c, Va& result) {
-        constexpr std::string_view entries[]{
-            "GetCharWidthW", "GetCharWidthA", "GetCharWidth32W", "GetCharWidth32A", "GetCharWidthFloatW",
-            "GetCharWidthFloatA", "GetCharABCWidthsW", "GetCharABCWidthsA", "GetCharABCWidthsFloatW",
-            "GetCharABCWidthsFloatA", "GetCharABCWidthsI", "GetCharWidthI", "GetGlyphOutlineW", "GetGlyphOutlineA",
-            "GetOutlineTextMetricsW", "GetOutlineTextMetricsA", "GetFontData", "GetCharacterPlacementW",
-            "GetWorldTransform", "SetWorldTransform", "ModifyWorldTransform"};
-        if (std::ranges::find(entries, name) == std::end(entries)) return false;
-        constexpr Va gdi_error = 0xffffffff;
-        auto done = [&](Va value) { result = value; return true; };
-        auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
-        auto it = dcs.find(c.arg(0));
-        const bool error_value = name.starts_with("GetGlyphOutline") || name == "GetFontData";
-        if (it == dcs.end()) return failed(6, error_value ? gdi_error : 0);
-        auto& dc = it->second;
-        if (name == "GetWorldTransform") {
-            // GM_COMPATIBLE DCs always use the identity transform.
-            if (!c.arg(1)) return failed(87);
-            const float identity[6]{1, 0, 0, 1, 0, 0};
-            c.memory.write(c.arg(1), identity);
-            return done(1);
-        }
-        if (name == "SetWorldTransform") return failed(87); // requires GM_ADVANCED, which is unavailable
-        if (name == "ModifyWorldTransform") return Word(c.arg(2)) == 1 ? done(1) : failed(87); // MWT_IDENTITY
-        const auto& font = fonts.at(dc.font);
-        const auto style = gdi::style(font);
-        auto boxes = [&](std::vector<char32_t> codes, bool indices) { return offscreen::glyph_boxes(style, codes, indices); };
-        auto round = [](double v) { return int(std::lround(v)); };
-        if (name.starts_with("GetCharWidth") || name.starts_with("GetCharABCWidths")) {
-            std::vector<char32_t> codes;
-            Va output;
-            const bool indices = name.ends_with('I');
-            if (indices) {
-                // (dc, first glyph, count, glyph array or NULL, output)
-                const Word first = Word(c.arg(1)), count = Word(c.arg(2));
-                if (count > 65536 || !c.arg(4)) return failed(87);
-                for (Word i = 0; i < count; ++i)
-                    codes.push_back(c.arg(3) ? c.memory.read<std::uint16_t>(c.arg(3) + 2 * i) : first + i);
-                output = c.arg(4);
-            } else {
-                const Word first = Word(c.arg(1)), last = Word(c.arg(2));
-                const bool ansi = name.ends_with('A');
-                if (last < first || last - first >= 65536 || !c.arg(3)) return failed(87);
-                // ANSI code units are UTF-8 bytes, so no ANSI character
-                // value exceeds 0xff. Lone high bytes have no character and
-                // measure as the default character.
-                if (ansi && last > 0xff) return failed(87);
-                for (Word ch = first; ch <= last; ++ch) codes.push_back(ansi && ch >= 0x80 ? U'?' : char32_t(ch));
-                output = c.arg(3);
-            }
-            const auto measured = boxes(codes, indices);
-            for (std::size_t i = 0; i < measured.size(); ++i) {
-                const auto& g = measured[i];
-                const bool empty = g.width <= 0 || g.height <= 0;
-                const double a = empty ? 0 : g.left, b = empty ? g.advance : g.width, cc = g.advance - a - b;
-                if (name.starts_with("GetCharWidthFloat")) c.memory.write(output + 4 * i, float(g.advance));
-                else if (name.starts_with("GetCharWidth")) c.memory.write(output + 4 * i, round(g.advance));
-                else if (name.starts_with("GetCharABCWidthsFloat")) {
-                    const float abc[3]{float(a), float(b), float(cc)};
-                    c.memory.write(output + 12 * i, abc);
-                } else {
-                    const int ia = int(std::floor(a)), ib = std::max(empty ? 0 : 1, int(std::ceil(a + b)) - ia);
-                    const std::int32_t abc[3]{ia, ib, round(g.advance) - ia - ib};
-                    c.memory.write(output + 12 * i, abc);
-                }
-            }
-            return done(1);
-        }
-        if (name.starts_with("GetOutlineTextMetrics")) {
-            auto data = name.ends_with('W') ? outline_metrics<char16_t>(font) : outline_metrics<unsigned char>(font);
-            if (!c.arg(2)) return done(data.size());
-            const Word capacity = Word(c.arg(1));
-            if (capacity < 232) return failed(87);
-            // A short buffer receives the structure and the strings that fit.
-            c.memory.write(c.arg(2), data.data(), std::min<std::size_t>(capacity, data.size()));
-            return done(std::min<std::size_t>(capacity, data.size()));
-        }
-        // Host font tables and files are never copied into the guest, so
-        // no face is available as raw TrueType data.
-        if (name == "GetFontData") return failed(50, gdi_error);
-        if (name == "GetCharacterPlacementW") {
-            const Word count = Word(c.arg(2));
-            const int max_extent = int(c.arg(3));
-            const Va results = c.arg(4);
-            const Word flags = Word(c.arg(5));
-            if (count > 65536 || (count && !c.arg(1))) return failed(87);
-            std::u16string text(count, u'\0');
-            if (count) c.memory.read(c.arg(1), text.data(), count * 2);
-            std::vector<int> offsets(text.size());
-            auto extent = surface(dc).measure(text, style, offsets);
-            const auto metrics = gdi::metric<char16_t>(font);
-            std::size_t fit = text.size();
-            if (flags & 0x100000) // GCP_MAXEXTENT
-                fit = std::size_t(std::find_if(offsets.begin(), offsets.end(), [&](int x) { return x > max_extent; }) - offsets.begin());
-            const int width = fit ? offsets[fit - 1] : 0;
-            if (results) {
-                struct Results { Word size, pad; Va out, order, dx, caret, kind, glyphs; Word count; int fit; } r{};
-                c.memory.read(results, &r, sizeof(r));
-                const std::size_t n = std::min<std::size_t>(fit, r.count);
-                std::vector<char32_t> codes(text.begin(), text.begin() + std::ptrdiff_t(n));
-                const auto glyphs = boxes(codes, false);
-                for (std::size_t i = 0; i < n; ++i) {
-                    const int start = i ? offsets[i - 1] : 0;
-                    if (r.out) c.memory.write<char16_t>(r.out + 2 * i, text[i]);
-                    if (r.order) c.memory.write<Word>(r.order + 4 * i, Word(i));
-                    if (r.dx) c.memory.write<int>(r.dx + 4 * i, offsets[i] - start);
-                    if (r.caret) c.memory.write<int>(r.caret + 4 * i, start);
-                    if (r.kind) c.memory.write<std::uint8_t>(r.kind + i, 1); // GCPCLASS_LATIN
-                    if (r.glyphs) c.memory.write<char16_t>(r.glyphs + 2 * i, char16_t(glyphs[i].glyph));
-                }
-                r.count = Word(n);
-                r.fit = int(fit);
-                c.memory.write(results + 56, r.count);
-                c.memory.write(results + 60, r.fit);
-            }
-            (void)extent;
-            return done(Word(width & 0xffff) | Word(metrics.height & 0xffff) << 16);
-        }
-        // GetGlyphOutline(dc, character, format, GLYPHMETRICS*, size, buffer, MAT2*)
-        const Word format = Word(c.arg(2)), kind = format & ~0x180u;
-        if (!c.arg(3) || !c.arg(6) || kind > 6) return failed(87, gdi_error);
-        std::int32_t fixed[4];
-        c.memory.read(c.arg(6), fixed, sizeof(fixed));
-        const std::array<double, 4> m{fixed[0] / 65536.0, fixed[1] / 65536.0, fixed[2] / 65536.0, fixed[3] / 65536.0};
-        char32_t code = char32_t(c.arg(1));
-        if (name.ends_with('A') && !(format & 0x80) && code >= 0x80) code = U'?';
-        const auto glyph = boxes({code}, format & 0x80).front();
-        auto map = [&](double x, double y) { return std::pair{m[0] * x + m[2] * y, m[1] * x + m[3] * y}; };
-        double min_x = 0, max_x = 0, min_y = 0, max_y = 0;
-        const bool empty = glyph.width <= 0 || glyph.height <= 0;
-        if (!empty) {
-            min_x = min_y = 1e300;
-            max_x = max_y = -1e300;
-            for (double x : {glyph.left, glyph.left + glyph.width})
-                for (double y : {glyph.bottom, glyph.bottom + glyph.height}) {
-                    auto [tx, ty] = map(x, y);
-                    min_x = std::min(min_x, tx); max_x = std::max(max_x, tx);
-                    min_y = std::min(min_y, ty); max_y = std::max(max_y, ty);
-                }
-        }
-        const int left = int(std::floor(min_x)), right = int(std::ceil(max_x));
-        const int bottom = int(std::floor(min_y)), top = int(std::ceil(max_y));
-        const int width = empty ? 0 : std::max(1, right - left), height = empty ? 0 : std::max(1, top - bottom);
-        auto [step_x, step_y] = map(glyph.advance, 0);
-        struct { Word box_x, box_y; int origin_x, origin_y; std::int16_t step_x, step_y; } metrics{
-            Word(std::max(1, width)), Word(std::max(1, height)), left, empty ? 0 : top,
-            std::int16_t(std::lround(step_x)), std::int16_t(std::lround(step_y))};
-        c.memory.write(c.arg(3), metrics);
-        if (kind == 0) return done(1); // GGO_METRICS
-        const Word capacity = Word(c.arg(4));
-        const Va buffer = c.arg(5);
-        std::vector<std::uint8_t> data;
-        if (kind == 1 || kind >= 4) {
-            // GGO_BITMAP: 1 bpp; GGO_GRAY2/4/8: 5, 17 or 65 levels. Rows are
-            // DWORD aligned, top row first.
-            if (!empty) {
-                const auto coverage = offscreen::glyph_coverage(style, glyph.glyph, left, top, width, height, m);
-                const std::size_t row = kind == 1 ? std::size_t((width + 31) / 32 * 4) : std::size_t((width + 3) & ~3);
-                data.assign(row * std::size_t(height), 0);
-                const unsigned levels = kind == 4 ? 4 : kind == 5 ? 16 : 64;
-                for (int y = 0; y < height; ++y)
-                    for (int x = 0; x < width; ++x) {
-                        const unsigned v = coverage[std::size_t(y) * std::size_t(width) + std::size_t(x)];
-                        if (kind == 1) { if (v >= 128) data[std::size_t(y) * row + std::size_t(x / 8)] |= std::uint8_t(0x80 >> (x % 8)); }
-                        else data[std::size_t(y) * row + std::size_t(x)] = std::uint8_t((v * levels + 127) / 255);
-                    }
-            }
-        } else {
-            // GGO_NATIVE (quadratic) or GGO_BEZIER (cubic) outlines:
-            // TTPOLYGONHEADER per contour followed by TTPOLYCURVE records.
-            const bool cubic = kind == 3;
-            auto put32 = [&](std::int32_t v) { for (int i = 0; i < 4; ++i) data.push_back(std::uint8_t(Word(v) >> (8 * i))); };
-            auto point = [&](double x, double y) {
-                auto [tx, ty] = map(x, y);
-                put32(std::int32_t(std::lround(tx * 65536)));
-                put32(std::int32_t(std::lround(ty * 65536)));
-            };
-            std::size_t header = SIZE_MAX, record = SIZE_MAX;
-            int record_type = 0;
-            double cx = 0, cy = 0;
-            auto finish_contour = [&] {
-                if (header == SIZE_MAX) return;
-                const Word length = Word(data.size() - header);
-                std::memcpy(data.data() + header, &length, 4);
-                header = SIZE_MAX;
-                record = SIZE_MAX;
-            };
-            auto begin_record = [&](int type, bool merge) {
-                if (merge && record != SIZE_MAX && record_type == type) return;
-                record = data.size();
-                record_type = type;
-                data.push_back(std::uint8_t(type)); data.push_back(0);
-                data.push_back(0); data.push_back(0);
-            };
-            auto add_points = [&](unsigned n) {
-                std::uint16_t total;
-                std::memcpy(&total, data.data() + record + 2, 2);
-                total = std::uint16_t(total + n);
-                std::memcpy(data.data() + record + 2, &total, 2);
-            };
-            for (const auto& e : offscreen::glyph_path(style, glyph.glyph)) {
-                if (e.kind == 0) {
-                    finish_contour();
-                    header = data.size();
-                    put32(0);
-                    put32(24); // TT_POLYGON_TYPE
-                    point(e.x[0], e.y[0]);
-                } else if (e.kind == 4) {
-                    finish_contour();
-                    continue;
-                } else if (header == SIZE_MAX) continue;
-                if (e.kind == 1) {
-                    begin_record(1, true); // TT_PRIM_LINE
-                    point(e.x[0], e.y[0]);
-                    add_points(1);
-                } else if (e.kind == 2 && !cubic) {
-                    begin_record(2, false); // TT_PRIM_QSPLINE: control, end
-                    point(e.x[0], e.y[0]);
-                    point(e.x[1], e.y[1]);
-                    add_points(2);
-                } else if (e.kind == 2) {
-                    begin_record(3, true); // exact quadratic-to-cubic elevation
-                    point(cx + 2.0 / 3 * (e.x[0] - cx), cy + 2.0 / 3 * (e.y[0] - cy));
-                    point(e.x[1] + 2.0 / 3 * (e.x[0] - e.x[1]), e.y[1] + 2.0 / 3 * (e.y[0] - e.y[1]));
-                    point(e.x[1], e.y[1]);
-                    add_points(3);
-                } else if (cubic) {
-                    begin_record(3, true); // TT_PRIM_CSPLINE
-                    for (int i = 0; i < 3; ++i) point(e.x[i], e.y[i]);
-                    add_points(3);
-                } else {
-                    // A cubic segment as the closest single quadratic.
-                    begin_record(2, false);
-                    point((3 * (e.x[0] + e.x[1]) - cx - e.x[2]) / 4, (3 * (e.y[0] + e.y[1]) - cy - e.y[2]) / 4);
-                    point(e.x[2], e.y[2]);
-                    add_points(2);
-                }
-                const int last = e.kind == 1 ? 0 : e.kind == 2 ? 1 : 2;
-                cx = e.x[last];
-                cy = e.y[last];
-                if (e.kind == 0) { cx = e.x[0]; cy = e.y[0]; }
-            }
-            finish_contour();
-        }
-        if (!buffer || !capacity) return done(data.size());
-        if (capacity < data.size()) return failed(122, gdi_error);
-        if (!data.empty()) c.memory.write(buffer, data.data(), data.size());
-        return done(data.empty() ? 1 : data.size());
-    }
-
     // A thread-less nested call into this dispatcher; its error code, if
     // any, becomes the caller's.
     // Paths and font queries live in gdi_paths.hpp and gdi_text_info.hpp.
     // Their nested GDI calls get arrays staged in guest scratch memory.
     bool extension_request(std::string_view name, Call& c, Va& result) {
         if (richedit::supports(name)) { result = richedit::dispatch(name, c).value_or(0); return true; }
-        if (name == "DeleteDC") paths.forget(c.arg(0));
+        if (richedit::Services::supports(name)) { result = rich_services.dispatch(name, c); return true; }
         if (gdi::extras::supports(name)) {
             result = gdi::extras::dispatch(name, c, [&](std::string_view other) { return invoke(other, c); },
                                            [this](Va dc) { return dcs.contains(dc); });
             return true;
         }
-        auto call = [this](std::string_view op, Call& c, std::vector<Va> args, std::vector<gdi::paths::Buffer> data) {
-            Va total = 0;
-            for (const auto& b : data) total += (b.bytes.size() + 15) & ~Va{15};
-            std::optional<Staging> staging;
-            if (total) staging.emplace(c.memory, total);
-            Va at = staging ? staging->address : 0;
-            for (const auto& b : data) {
-                if (!b.bytes.empty()) c.memory.write(at, b.bytes.data(), b.bytes.size());
-                args.at(b.index) = at;
-                at += (b.bytes.size() + 15) & ~Va{15};
-            }
-            Call inner(c.memory, args);
-            const auto value = invoke(op, inner);
-            if (inner.error()) c.error(inner.error());
-            return value;
-        };
-        if (paths.intercepts(name, c)) {
+        if (gdi::paths::supports(name)) {
             gdi::paths::Host host{
                 [this](Va dc) -> gdi::DrawingState* {
                     auto it = dcs.find(dc);
+                    if (it != dcs.end()) target(dc); // the mapping knows the device width
                     return it == dcs.end() ? nullptr : &it->second.drawing;
                 },
-                call,
-                [this](Va dc) {
-                    auto it = dcs.find(dc);
-                    auto pen = it == dcs.end() ? pens.end() : pens.find(it->second.pen);
-                    return pen == pens.end() ? 1 : pen->second.width;
+                [this](std::string_view op, Call& c, const gdi::Path& path) -> Va {
+                    auto& dc = dcs.at(c.arg(0));
+                    const auto area = bitmaps.shape(op, c, target(c.arg(0)), dc.drawing, stroke(dc), &path);
+                    if (area) attempted(dc, *area);
+                    return area.has_value();
+                },
+                [this](Va dc) { return stroke(dcs.at(dc)); },
+                [this](Region shape) {
+                    const auto id = gdi_handle();
+                    shapes.emplace(id, std::move(shape));
+                    return id;
+                },
+                [this](Call&, Va dc, Region shape, unsigned mode) -> Va {
+                    auto& state = dcs.at(dc);
+                    return state.select(mode == 5 ? std::move(shape)
+                        : regions::combine(state.application ? *state.application : state.system, shape, mode));
                 }};
-            result = paths.dispatch(name, c, host);
+            result = gdi::paths::dispatch(name, c, host);
             return true;
         }
         if (gdi::text_info::supports(name)) {
             gdi::text_info::Host host{
-                [this](Va dc) -> const gdi::Font* {
-                    auto it = dcs.find(dc);
-                    if (it == dcs.end()) return nullptr;
-                    auto font = fonts.find(it->second.font);
-                    return font == fonts.end() ? nullptr : &font->second;
-                },
-                [call](std::string_view op, Call& c, std::vector<Va> args) { return call(op, c, std::move(args), {}); }};
+                [this](Va dc) { return dcs.contains(dc); },
+                [this](std::string_view op, Call& c, std::vector<Va> args) {
+                    Call inner(c.memory, args);
+                    const auto value = invoke(op, inner);
+                    if (inner.error()) c.error(inner.error());
+                    return value;
+                }};
             result = gdi::text_info::dispatch(name, c, host);
             return true;
         }
         return false;
     }
 
+    // Runs one of these services from another, for the same guest thread.
     Va nested(std::string_view name, Call& c, std::initializer_list<Va> values) {
-        std::vector<Va> args(values);
-        Call inner(c.memory, args);
-        const auto result = invoke(name, inner);
-        if (inner.error()) c.error(inner.error());
-        return result;
+        const std::vector<Va> args(values);
+        Call inner(c, args);
+        return invoke(name, inner);
     }
 
     // Font enumeration, charset tables, font resources and the USER32 text
@@ -5246,13 +6338,15 @@ struct Gui::Impl {
     bool text_request(std::string_view name, Call& c, Va& result) {
         constexpr std::string_view entries[]{
             "EnumFontFamiliesW", "EnumFontFamiliesA", "EnumFontFamiliesExA", "TranslateCharsetInfo",
-            "AddFontResourceExW", "AddFontResourceExA", "AddFontResourceW", "AddFontResourceA",
-            "RemoveFontResourceExW", "RemoveFontResourceExA", "RemoveFontResourceW", "RemoveFontResourceA",
-            "AddFontMemResourceEx", "RemoveFontMemResourceEx", "DrawTextA", "DrawTextExA", "TabbedTextOutW",
+            "TabbedTextOutW",
             "TabbedTextOutA", "GetTabbedTextExtentW", "GetTabbedTextExtentA", "GrayStringW", "GrayStringA",
             "DrawStateW", "DrawStateA", "DrawIcon", "InvertRect"};
-        if (std::ranges::find(entries, name) == std::end(entries)) return false;
         auto done = [&](Va value) { result = value; return true; };
+        if (gdi::font_resource(name))
+            return done(gdi::font_resources(name, c, [this](Call& call, std::string_view service, std::initializer_list<Va> args) {
+                return rich_services.system(call, service, args);
+            }));
+        if (std::ranges::find(entries, name) == std::end(entries)) return false;
         auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
         if (name == "TranslateCharsetInfo") {
             // Charset, ANSI code page and fsCsb bit of each Windows charset.
@@ -5279,51 +6373,21 @@ struct Gui::Impl {
             c.memory.write(output, info);
             return done(1);
         }
-        // Fonts come only from the host system; guest font files and
-        // memory images are never loaded. Each documented failure is 0.
-        if (name.starts_with("AddFontMem") || name.starts_with("RemoveFontMem")) return done(0);
-        if (name.starts_with("AddFont") || name.starts_with("RemoveFont")) {
-            // A file name is required, and the Ex forms take only FR_PRIVATE
-            // and FR_NOT_ENUM; any font file is then reported as not found.
-            const bool extended = name.find("Ex") != std::string_view::npos;
-            if (!c.arg(0) || (extended && (Word(c.arg(1)) & ~0x30u))) return failed(87);
-            return failed(2);
-        }
         if (name == "EnumFontFamiliesW" || name == "EnumFontFamiliesA" || name == "EnumFontFamiliesExA") {
             if (!dcs.contains(c.arg(0))) return failed(6);
             if (!c.arg(2)) return failed(87);
-            const bool ansi = name.ends_with('A');
-            gdi::Font query{};
-            query.attr.charset = 1; // DEFAULT_CHARSET
-            std::fill(std::begin(query.family), std::end(query.family), u'\0');
-            if (name == "EnumFontFamiliesExA") {
-                if (!c.arg(1) || Word(c.arg(4))) return failed(87);
-                auto narrow = c.memory.read<gdi::AnsiFont>(c.arg(1));
-                query.attr = narrow.attr;
-                gdi::set_family<char16_t>(query, utf16(gdi::family(narrow)));
-            } else if (c.arg(1)) {
-                auto family = ansi ? utf16(c.narrow(c.arg(1), 64)) : c.wide(c.arg(1), 64);
-                gdi::set_family<char16_t>(query, family);
-            }
+            const bool ansi = name.ends_with('A'), ex = name == "EnumFontFamiliesExA";
+            std::optional<std::u16string> family;
+            unsigned charset = 1; // DEFAULT_CHARSET
+            if (ex) {
+                if (c.arg(1)) {
+                    const auto query = c.memory.read<gdi::AnsiFont>(c.arg(1));
+                    charset = query.attr.charset;
+                    if (query.family[0]) family = acp::decode(gdi::family(query));
+                }
+            } else if (c.arg(1)) family = ansi ? acp::decode(c.narrow(c.arg(1), 64)) : c.wide(c.arg(1), 64);
             Scratch page(c.memory);
-            return done(gdi::enumerate_fonts(c, page.address, query, c.arg(2), c.arg(3), ansi));
-        }
-        if (name == "DrawTextA" || name == "DrawTextExA") {
-            // (dc, text, byte count or -1, rect, format[, params])
-            const int count = int(c.arg(2));
-            if (!c.arg(1) || count < -1) return failed(87);
-            std::string bytes;
-            if (count == -1) bytes = c.narrow(c.arg(1), 65536);
-            else {
-                bytes.resize(std::size_t(count));
-                if (count) c.memory.read(c.arg(1), bytes.data(), bytes.size());
-            }
-            const auto text = utf16(bytes);
-            Scratch page(c.memory, (text.size() + 1) * 2);
-            c.memory.write(page.address, text.c_str(), (text.size() + 1) * 2);
-            if (name == "DrawTextA")
-                return done(nested("DrawTextW", c, {c.arg(0), page.address, Va(text.size()), c.arg(3), c.arg(4)}));
-            return done(nested("DrawTextExW", c, {c.arg(0), page.address, Va(text.size()), c.arg(3), c.arg(4), c.arg(5)}));
+            return done(gdi::enumerate_fonts(c, page.address, family, charset, !ex && family, c.arg(2), c.arg(3), ansi));
         }
         if (name == "InvertRect") {
             if (!c.arg(1)) return failed(87);
@@ -5337,38 +6401,41 @@ struct Gui::Impl {
             return done(nested("DrawIconEx", c, {c.arg(0), c.arg(1), c.arg(2), c.arg(3), 0, 0, 0, 0, 0xb})); // DI_NORMAL|DI_DEFAULTSIZE
         auto it = dcs.find(c.arg(0));
         if (it == dcs.end()) return failed(6);
-        const auto style = gdi::style(fonts.at(it->second.font));
-        const int line_height = gdi::metric<char16_t>(fonts.at(it->second.font)).height;
+        target(it->first); // the mapping knows the device width
+        const auto frame = gdi::frame(fonts.at(it->second.font), it->second.drawing.mapping);
+        const auto metrics = gdi::metrics(fonts.at(it->second.font), frame);
+        const int line_height = metrics.height;
         auto read_text = [&](Va address, int count, bool ansi) {
             if (!address) return std::u16string{};
             if (ansi) {
-                if (count < 0) return utf16(c.narrow(address, 65536));
+                if (count < 0) return acp::decode(c.narrow(address, 65536));
                 std::string bytes(std::size_t(count), '\0');
                 c.memory.read(address, bytes.data(), bytes.size());
-                return utf16(bytes);
+                return acp::decode(bytes);
             }
             if (count < 0) return c.wide(address, 65536);
             std::u16string text(std::size_t(count), u'\0');
             c.memory.read(address, text.data(), text.size() * 2);
             return text;
         };
-        auto width_of = [&](std::u16string_view text) { return text.empty() ? 0 : surface(it->second).measure(text, style).width; };
+        auto width_of = [&](std::u16string_view text) { return frame.across(offscreen::fonts::layout(text, frame.style).width); };
         if (name.starts_with("TabbedTextOut") || name.starts_with("GetTabbedTextExtent")) {
             const bool draw = name.starts_with("TabbedTextOut"), ansi = name.ends_with('A');
             const unsigned base = draw ? 3 : 1;
             const int count = int(c.arg(base + 1));
             if (count < 0) return failed(87);
+            if (!count) return done(0);
             const auto text = read_text(c.arg(base), count, ansi);
             const int stops = int(c.arg(base + 2));
             const Va positions = c.arg(base + 3);
             const int origin = draw ? int(c.arg(7)) : 0, x = draw ? int(c.arg(1)) : 0, y = draw ? int(c.arg(2)) : 0;
             // No stops: every eight average characters; one: that interval.
             std::vector<int> table;
-            int interval = 8 * gdi::metric<char16_t>(fonts.at(it->second.font)).average;
-            if (stops == 1 && positions) interval = std::abs(c.memory.read<int>(positions));
+            int interval = 8 * metrics.average;
+            if (stops == 1 && positions) interval = c.memory.read<int>(positions);
             else if (stops > 1 && positions)
-                for (int i = 0; i < stops; ++i) table.push_back(std::abs(c.memory.read<int>(positions + 4 * Va(i))));
-            if (interval <= 0) interval = 1;
+                for (int i = 0; i < stops; ++i) table.push_back(c.memory.read<int>(positions + 4 * Va(i)));
+            if (!interval) interval = 1;
             int pen = 0;
             std::size_t start = 0;
             for (std::size_t i = 0; i <= text.size(); ++i) {
@@ -5382,13 +6449,21 @@ struct Gui::Impl {
                 }
                 pen += width_of(piece);
                 if (i < text.size()) {
-                    // Stops are measured from the tab origin.
+                    // Stops are measured from the tab origin. Text ends at
+                    // a negative stop and begins at a positive one.
+                    const auto following = std::u16string_view(text).substr(i + 1);
+                    const int width = width_of(following.substr(0, following.find(u'\t')));
                     const int at = x + pen - origin;
-                    int next = 0;
+                    int next = at + width_of(u" ");
                     if (!table.empty()) {
-                        auto stop = std::find_if(table.begin(), table.end(), [&](int t) { return t > at; });
-                        next = stop != table.end() ? *stop : at + width_of(u" ");
-                    } else next = (at / interval + 1) * interval;
+                        for (int stop : table) {
+                            const int start = stop < 0 ? -stop - width : stop;
+                            if (start > at) { next = start; break; }
+                        }
+                    } else {
+                        const int size = std::abs(interval), taken = interval < 0 ? width : 0;
+                        next = ((at + taken) / size + 1) * size - taken;
+                    }
                     pen = next + origin - x;
                 }
                 start = i + 1;
@@ -5494,29 +6569,150 @@ struct Gui::Impl {
         auto& mdi = *client->mdi;
         auto next = window(target);
         if (!next || next->parent != client->hwnd || mdi.active == target) return;
-        const auto previous = std::exchange(mdi.active, target);
-        std::erase(order, target);
-        order.insert(order.begin(), target);
-        if (auto old = window(previous); old && !old->destroying) {
-            send(c, old, 0x86, 0);                 // WM_NCACTIVATE
+        const auto previous = mdi.active;
+        const auto old = window(previous);
+        // A maximized child passes that state on to the next one.
+        const bool zoomed = old && old != next && (old->style & maximized) && !(next->style & maximized);
+        if (old && !old->destroying) { // still the active child while it hears about it
+            send(c, old, 0x86, 0);     // WM_NCACTIVATE
             send(c, old, 0x222, previous, target);
         }
-        if (auto now = window(target); now && !now->destroying) {
-            send(c, now, 0x86, 1);
-            send(c, now, 0x222, previous, target);
-            if (window(target) && root(now) == active_window) set_focus(c, target);
+        if (next->destroying || client->destroying) return;
+        mdi.active = target;
+        std::erase(order, target);
+        order.insert(order.begin(), target);
+        if (zoomed) {
+            mdi_maximize(c, client, next, true);
+            if (!old->destroying && (old->style & maximized)) mdi_maximize(c, client, old, false);
+        }
+        if (next->destroying || client->destroying) return;
+        mdi_buttons(c, client, {});
+        if (next->style & maximized) mdi_buttons(c, client, next);
+        mdi_windows(c, client);
+        if (!next->destroying) send(c, next, 0x86, 1);
+        if (!next->destroying) send(c, next, 0x222, previous, target);
+        if (!next->destroying && root(next) == input_of(next).active) set_focus(c, target);
+    }
+
+    // The frame's menu bar holds the maximized child's system menu and its
+    // minimize, restore and close buttons.
+    void mdi_buttons(Call& c, const Hwnd& client, const Hwnd& child) {
+        auto& mdi = *client->mdi;
+        auto frame = window(client->parent);
+        const Va wanted = child && frame && menus.contains(frame->menu) ? frame->menu : 0;
+        if (mdi.augmented == wanted) return;
+        constexpr Word commands[]{0xf020, 0xf120, 0xf060}; // SC_MINIMIZE, SC_RESTORE, SC_CLOSE
+        if (const Va old = std::exchange(mdi.augmented, wanted); menus.contains(old)) {
+            nested("RemoveMenu", c, {old, 0, 0x400}); // the child still owns its system menu
+            for (Va i = nested("GetMenuItemCount", c, {old}); i--;)
+                if (std::ranges::find(commands, Word(nested("GetMenuItemID", c, {old, i}))) != std::end(commands))
+                    nested("DeleteMenu", c, {old, i, 0x400});
+        }
+        if (wanted) {
+            // MF_BYPOSITION | MF_BITMAP | MF_POPUP, then MF_BITMAP | MF_RIGHTJUSTIFY, with the HBMMENU images.
+            nested("InsertMenuW", c, {wanted, 0, 0x414, window_menu(c, child), 1});
+            nested("AppendMenuW", c, {wanted, 0x4004, commands[0], 3});
+            nested("AppendMenuW", c, {wanted, 0x4004, commands[1], 2});
+            nested("AppendMenuW", c, {wanted, 0x4004, commands[2], 5});
+        }
+        if (frame && !frame->destroying) nested("DrawMenuBar", c, {frame->hwnd});
+    }
+
+    // The window menu ends with a separator and the first nine children.
+    void mdi_windows(Call& c, const Hwnd& client) {
+        auto& mdi = *client->mdi;
+        const Va menu = mdi.window_menu;
+        if (!menus.contains(menu)) return;
+        for (Va i = nested("GetMenuItemCount", c, {menu}); i--;) {
+            const Word id = Word(nested("GetMenuItemID", c, {menu, i}));
+            if (id == Word(-1) || id < mdi.first_child || id >= mdi.first_child + 9) continue;
+            nested("DeleteMenu", c, {menu, i, 0x400});
+            if (id == mdi.first_child && i) nested("DeleteMenu", c, {menu, i - 1, 0x400});
+        }
+        auto ids = mdi_children(client);
+        std::ranges::sort(ids, {}, [&](Va id) { return window(id)->menu; });
+        for (std::size_t i = 0; i < std::min<std::size_t>(ids.size(), 9); ++i) {
+            if (!i) nested("AppendMenuW", c, {menu, 0x800, 0, 0});
+            const auto text = u"&" + std::u16string(1, char16_t(u'1' + i)) + u" " + window(ids[i])->title;
+            Scratch page(c.memory, (text.size() + 1) * 2);
+            c.memory.write(page.address, text.c_str(), (text.size() + 1) * 2);
+            nested("AppendMenuW", c, {menu, ids[i] == mdi.active ? 8u : 0u, Va(mdi.first_child + i), page.address});
         }
     }
 
-    void mdi_maximize(Call& c, const Hwnd& client, const Hwnd& child, bool maximize) {
-        if (maximize) {
-            child->style |= maximized;
-            position(c, child, {child->hwnd, 0, client->area.left, client->area.top, client->area.right - client->area.left,
-                                client->area.bottom - client->area.top, 0x14}); // SWP_NOZORDER|SWP_NOACTIVATE
-        } else if (child->style & maximized) {
-            child->style &= ~maximized;
-            send(c, child, size, 0, Word(child->area.right) | (Word(child->area.bottom) << 16));
+    // Children beyond the edges give the client area scroll ranges.
+    void mdi_ranges(Call& c, const Hwnd& client) {
+        auto& mdi = *client->mdi;
+        if (!mdi.bars) return; // created without WS_HSCROLL and WS_VSCROLL; either one enables both
+        Rect all = client->area;
+        bool zoomed{};
+        for (auto id : mdi_children(client)) {
+            const auto w = window(id);
+            if (!(w->style & visible)) continue;
+            zoomed |= bool(w->style & maximized);
+            const Rect r{w->outer.left, w->outer.top, w->outer.right, w->outer.bottom};
+            all = {std::min(all.left, r.left), std::min(all.top, r.top), std::max(all.right, r.right), std::max(all.bottom, r.bottom)};
         }
+        Scratch page(c.memory, 28);
+        for (Word bar = 0; bar < 2; ++bar) {
+            events::Scroll::Info info{28, 7, bar ? all.top : all.left, (bar ? all.bottom : all.right) - 1,
+                              Word(bar ? client->area.bottom : client->area.right), 0, 0};
+            if (zoomed) info.low = info.high = 0;
+            c.memory.write(page.address, info);
+            nested("SetScrollInfo", c, {client->hwnd, bar, page.address, 1});
+        }
+    }
+
+    void mdi_scroll(Call& c, const Hwnd& client, Word bar, Word code) {
+        Scratch page(c.memory, 28);
+        c.memory.write(page.address, events::Scroll::Info{28, 0x17, 0, 0, 0, 0, 0});
+        if (!nested("GetScrollInfo", c, {client->hwnd, bar, page.address})) return;
+        const auto info = c.memory.read<events::Scroll::Info>(page.address);
+        const int line = desktop::frame(0xcf0000, 0, false).top, last = std::max(info.low, info.high - int(info.page) + 1);
+        int to = info.pos;
+        switch (code & 0xffff) {
+        case 0: to -= line; break;
+        case 1: to += line; break;
+        case 2: to -= std::max(1, int(info.page) - line); break;
+        case 3: to += std::max(1, int(info.page) - line); break;
+        case 4: to = info.track; break; // SB_THUMBPOSITION
+        case 6: to = info.low; break;
+        case 7: to = last; break;
+        default: return;
+        }
+        const int by = info.pos - std::clamp(to, info.low, last);
+        // SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE
+        if (by) nested("ScrollWindowEx", c, {client->hwnd, Va(std::int64_t(bar ? 0 : by)), Va(std::int64_t(bar ? by : 0)), 0, 0, 0, 0, 7});
+        mdi_ranges(c, client);
+    }
+
+    void mdi_maximize(Call& c, const Hwnd& client, const Hwnd& child, bool maximize) {
+        if (!maximize) return set_state(c, child, 0);
+        // The client area fills the MDI client; the frame is outside it.
+        if (!(child->style & (minimized | maximized))) child->normal = child->outer;
+        child->style = (child->style & ~minimized) | maximized;
+        const auto edge = nonclient(child);
+        position(c, child, {child->hwnd, 0, -edge.left, -edge.top, client->area.right + edge.left + edge.right,
+                            client->area.bottom + edge.top + edge.bottom, 0x8034});
+    }
+
+    // WM_MDICREATE, and CreateWindowEx with WS_EX_MDICHILD. The new window
+    // gets the request as its creation parameter.
+    Va mdi_create(Call& c, const Hwnd& client, const MdiCreate& request, Word extended, bool wide) {
+        const auto count = int(mdi_children(client).size());
+        auto pick = [&](int value, int fallback) { return Word(value) == 0x80000000u ? fallback : value; };
+        const int width = client->area.right * 3 / 4, height = client->area.bottom * 3 / 4;
+        if ((client->style & 1) && (request.style & popup_style)) return fail(c, 87);
+        // Without MDIS_ALLCHILDSTYLES every child is visible, captioned and sizable.
+        const Word style = client->style & 1 ? request.style | child_style | 0x04000000u :
+                           (request.style & ~popup_style) | child_style | visible | 0x04cf0000u;
+        CreateInfo info{0, request.owner, Va(client->mdi->first_child + Word(count)), client->hwnd,
+                        pick(request.height, height), pick(request.width, width), pick(request.y, 24 * (count % 8)),
+                        pick(request.x, 24 * (count % 8)), style, 0, request.title, request.klass, extended | 0x40};
+        const auto hwnd = create_window(c, info, wide, &request);
+        if (auto w = window(hwnd)) w->normal = w->outer;
+        if (auto w = window(hwnd); w && (request.style & maximized)) mdi_maximize(c, client, w, true);
+        return hwnd;
     }
 
     // The MDIClient window procedure.
@@ -5529,19 +6725,7 @@ struct Gui::Impl {
         switch (id) {
         case 0x220: { // WM_MDICREATE(0, MDICREATESTRUCT*)
             if (!second) return 0;
-            struct Create { Va klass, title, owner; int x, y, cx, cy; Word style, pad; Va param; };
-            const auto request = c.memory.read<Create>(second);
-            const auto count = int(mdi_children(client).size());
-            auto pick = [&](int value, int fallback) { return Word(value) == 0x80000000u ? fallback : value; };
-            const int width = client->area.right * 3 / 4, height = client->area.bottom * 3 / 4;
-            CreateInfo info{second, request.owner, Va(mdi.first_child + Word(count)), client->hwnd,
-                            pick(request.cy, height), pick(request.cx, width), pick(request.y, 24 * (count % 8)),
-                            pick(request.x, 24 * (count % 8)),
-                            // MDI children are visible, clipped, captioned, sizable children.
-                            request.style | child_style | visible | 0x04cf0000u, 0, request.title, request.klass, 0x40};
-            const auto hwnd = create_window(c, info);
-            if (auto w = window(hwnd); w && (request.style & maximized)) mdi_maximize(c, client, w, true);
-            return hwnd;
+            return mdi_create(c, client, c.memory.read<MdiCreate>(second), 0, true);
         }
         case 0x221: // WM_MDIDESTROY
             if (auto w = child(first)) remove(c, w);
@@ -5558,8 +6742,9 @@ struct Gui::Impl {
             const Va from = first ? first : mdi.active;
             auto at = std::ranges::find(ids, from);
             if (at == ids.end()) return 0;
-            // Next moves the current child to the bottom; previous raises the last.
-            const Va target = second ? ids.back() : ids[(std::size_t(at - ids.begin()) + 1) % ids.size()];
+            // Next moves the given child to the bottom; previous raises the one before it.
+            const auto index = std::size_t(at - ids.begin());
+            const Va target = ids[(index + (second ? ids.size() - 1 : 1)) % ids.size()];
             if (!second) {
                 std::erase(order, from);
                 order.push_back(from);
@@ -5602,14 +6787,28 @@ struct Gui::Impl {
         }
         case 0x230: { // WM_MDISETMENU(frame menu, window menu)
             const auto previous = mdi.frame_menu;
+            const auto active = window(mdi.active);
             if (first) {
+                mdi_buttons(c, client, {});
                 mdi.frame_menu = first;
-                if (auto frame = window(client->parent)) frame->menu = first;
+                if (auto frame = window(client->parent)) {
+                    frame->menu = first;
+                    frame_changed(c, frame);
+                }
             }
             if (second) mdi.window_menu = second;
+            if (first && active && (active->style & maximized)) mdi_buttons(c, client, active);
+            mdi_windows(c, client);
             return previous;
         }
-        case 0x234: return mdi.frame_menu; // WM_MDIREFRESHMENU
+        case 0x234: mdi_windows(c, client); return mdi.frame_menu; // WM_MDIREFRESHMENU
+        case 0x3f: // sent by a child that moved: recompute the scroll ranges
+            mdi.measuring = false;
+            mdi_ranges(c, client);
+            return 0;
+        case 0x114: case 0x115: // WM_HSCROLL, WM_VSCROLL
+            mdi_scroll(c, client, id - 0x114, Word(first));
+            return 0;
         case 0x05: // WM_SIZE: a maximized child follows the client area
             if (auto w = window(mdi.active); w && (w->style & maximized)) mdi_maximize(c, client, w, true);
             return 0;
@@ -5638,10 +6837,14 @@ struct Gui::Impl {
             return done(send(c, win, 0x164, 0, c.arg(1)) ? 1 : fail(c, 87)); // CB_GETCOMBOBOXINFO
         }
         if (name == "GetMenuBarInfo" || name == "GetMenuItemRect") {
-            // Menu bars are not drawn on the offscreen frame, so the bar and
-            // each item have empty rectangles at the window origin.
+            // Menu bars take space above the client area but are not drawn.
+            // The items have no layout, so each has an empty rectangle.
             const auto origin = screen_rect(win);
-            const Rect empty{origin.left, origin.top, origin.left, origin.top};
+            const int height = int(desktop::system_metric(15, screen_bounds()));
+            const bool present = !(win->style & (child_style | minimized)) && menus.contains(win->menu);
+            const Rect empty{origin.left, origin.top - (present ? height : 0), origin.left,
+                             origin.top - (present ? height : 0)};
+            const Rect whole = present ? Rect{origin.left, origin.top - height, origin.right, origin.top - 1} : empty;
             if (name == "GetMenuItemRect") {
                 const Va menu = c.arg(1) ? c.arg(1) : win->menu;
                 if (!menus.contains(menu) || !c.arg(3) || (menu != win->menu && menu != win->system_menu)) return failed(87);
@@ -5655,12 +6858,12 @@ struct Gui::Impl {
             const auto item = std::int32_t(Word(c.arg(2)));
             if (!c.arg(3) || c.memory.read<Word>(c.arg(3)) != sizeof(Bar)) return failed(87);
             Va menu{};
-            if (object == -3) menu = win->style & child_style ? 0 : win->menu;       // OBJID_MENU
+            if (object == -3) menu = is_child(win->style) ? 0 : win->menu;       // OBJID_MENU
             else if (object == -1) menu = win->system_menu;                         // OBJID_SYSMENU
             else return failed(1401); // OBJID_CLIENT names a popup menu window; none is open
             if (!menus.contains(menu)) return failed(1401);
             if (item < 0 || item > std::int32_t(Word(nested("GetMenuItemCount", c, {menu})))) return failed(87);
-            c.memory.write(c.arg(3), Bar{sizeof(Bar), empty, 0, menu, 0, 0, 0});
+            c.memory.write(c.arg(3), Bar{sizeof(Bar), object == -3 && !item ? whole : empty, 0, menu, 0, 0, 0});
             return done(1);
         }
         if (name == "AnimateWindow") {
@@ -5692,12 +6895,14 @@ struct Gui::Impl {
             for (int i = 0; i < 9; ++i) args[i] = c.arg(i);
         }
         const Word flags = Word(args[8]);
-        if (!(win->extended & 0x80000) || (flags & ~7u) || (win->theme.layer_flags && !(flags & 4))) return failed(87);
-        auto bounds = screen_rect(win);
+        const bool indirect = name == "UpdateLayeredWindowIndirect"; // knows ULW_EX_NORESIZE
+        if (!(win->extended & 0x80000) || (flags & (indirect ? ~15u : ~7u)) || win->theme.layered) return failed(87);
+        auto bounds = window_rect(win);
         int x = bounds.left, y = bounds.top, width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
         if (args[2]) { x = c.memory.read<int>(args[2]); y = c.memory.read<int>(args[2] + 4); }
         if (args[3]) { width = c.memory.read<int>(args[3]); height = c.memory.read<int>(args[3] + 4); }
         if (width <= 0 || height <= 0) return failed(87);
+        if ((flags & 8) && (width != bounds.right - bounds.left || height != bounds.bottom - bounds.top)) return failed(1462);
         if (args[2] || args[3]) {
             position(c, win, WindowPos{win->hwnd, 0, x, y, width, height, 0x14}); // NOZORDER | NOACTIVATE
             if (!window(win->hwnd)) return failed(1400);
@@ -5720,73 +6925,6 @@ struct Gui::Impl {
             if (!copied) return failed(87);
         }
         return done(1);
-    }
-
-    // Elliptic arcs and Bezier curves, flattened to the polyline and
-    // polygon rasterizer so they share its pen, brush, clip and ROP2.
-    bool curve_request(std::string_view name, Call& c, Va& result) {
-        constexpr std::string_view names[]{"Arc", "ArcTo", "Chord", "Pie", "PolyBezier", "PolyBezierTo"};
-        if (std::ranges::find(names, name) == std::end(names)) return false;
-        auto done = [&](Va value) { result = value; return true; };
-        auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
-        auto found = dcs.find(c.arg(0));
-        if (found == dcs.end()) return failed(6);
-        const auto& state = found->second.drawing;
-        std::vector<gdi::Point> points;
-        std::string_view shape = "Polyline";
-        if (name.starts_with("PolyBezier")) {
-            const bool to = name.ends_with("To");
-            const Word count = Word(c.arg(2));
-            if (!c.arg(1) || !count || count % 3 != (to ? 0u : 1u) || count > gdi::DrawingState::max_points) return failed(87);
-            std::vector<gdi::Point> input(count);
-            c.memory.read(c.arg(1), input.data(), sizeof(gdi::Point) * count);
-            gdi::Point last = to ? state.current : input.front();
-            if (!to) points.push_back(last);
-            for (std::size_t i = to ? 0 : 1; i + 2 < input.size(); i += 3) {
-                const gdi::Point p1 = input[i], p2 = input[i + 1], p3 = input[i + 2];
-                const double length = std::hypot(p1.x - last.x, p1.y - last.y) + std::hypot(p2.x - p1.x, p2.y - p1.y) +
-                                      std::hypot(p3.x - p2.x, p3.y - p2.y);
-                const int steps = std::clamp(int(length / 4), 2, 256);
-                for (int k = 1; k <= steps; ++k) {
-                    const double t = double(k) / steps, u = 1 - t;
-                    const double x = u*u*u*last.x + 3*u*u*t*p1.x + 3*u*t*t*p2.x + t*t*t*p3.x;
-                    const double y = u*u*u*last.y + 3*u*u*t*p1.y + 3*u*t*t*p2.y + t*t*t*p3.y;
-                    points.push_back({int(std::lround(x)), int(std::lround(y))});
-                }
-                last = p3;
-            }
-            if (to) shape = "PolylineTo";
-        } else {
-            // (dc, left, top, right, bottom, start x, start y, end x, end y)
-            const double left = int(c.arg(1)), top = int(c.arg(2)), right = int(c.arg(3)), bottom = int(c.arg(4));
-            const double rx = (std::abs(right - left) - 1) / 2., ry = (std::abs(bottom - top) - 1) / 2.;
-            if (rx < 0 || ry < 0) return done(1);
-            const double cx = std::min(left, right) + rx, cy = std::min(top, bottom) + ry;
-            auto angle = [&](int x, int y) {
-                return std::atan2(-(y - cy) / std::max(ry, .5), (x - cx) / std::max(rx, .5));
-            };
-            const double from = angle(int(c.arg(5)), int(c.arg(6)));
-            double to = angle(int(c.arg(7)), int(c.arg(8)));
-            const double turn = 2 * std::acos(-1.);
-            if (state.arc_direction == 1) { if (to <= from) to += turn; } // counterclockwise on screen
-            else if (to >= from) to -= turn;
-            const int steps = std::clamp(int(std::abs(to - from) * std::max(rx, ry) / 2), 4, 2048);
-            for (int k = 0; k <= steps; ++k) {
-                const double t = from + (to - from) * k / steps;
-                points.push_back({int(std::lround(cx + rx * std::cos(t))), int(std::lround(cy - ry * std::sin(t)))});
-            }
-            if (name == "Pie") points.push_back({int(std::lround(cx)), int(std::lround(cy))});
-            if (name == "Pie" || name == "Chord") shape = "Polygon";
-            if (name == "ArcTo") shape = "PolylineTo";
-        }
-        if (points.empty()) return done(1);
-        Scratch page(c.memory, points.size() * sizeof(gdi::Point));
-        c.memory.write(page.address, points.data(), points.size() * sizeof(gdi::Point));
-        std::vector<Va> args{c.arg(0), page.address, Va(points.size())};
-        Call inner(c.memory, args);
-        const auto drawn = drawing_state(shape, inner);
-        if (inner.error()) c.error(inner.error());
-        return done(drawn);
     }
 
     static bool metafile_name(std::string_view name) {
@@ -6153,15 +7291,37 @@ struct Gui::Impl {
             if (flags & use_ref_parent)
                 if (const auto parent = c.memory.read<Va>(page + 64))
                     c.memory.write<Word>(parent, c.memory.read<Word>(parent) - 1);
-            c.memory.unmap(page, it->second);
+            c.memory.unmap(page, it->second.bytes);
             property_pages.erase(page);
             return done(1);
         }
         if (!c.arg(0)) return failed(87);
         const Word size = c.memory.read<Word>(c.arg(0));
         if (size < 72 || size > 65536) return failed(87); // PROPSHEETPAGE_V1 is the smallest
-        const Va length = (Va(size) + page_size - 1) & ~(page_size - 1);
-        Va page = 0x62200000000;
+        const bool ansi = name.ends_with('A');
+        // The strings that the page uses later are copied too.
+        const Word wanted = c.memory.read<Word>(c.arg(0) + 4);
+        std::vector<std::pair<Va, std::string>> strings;
+        Va total = (Va(size) + 7) & ~Va(7);
+        auto keep = [&](Va offset, bool used) {
+            const auto text = used ? c.memory.read<Va>(c.arg(0) + offset) : 0;
+            if (text <= 0xffff) return;
+            std::string bytes;
+            if (ansi) bytes = c.narrow(text) + '\0';
+            else {
+                const auto wide = c.wide(text);
+                bytes.assign(reinterpret_cast<const char*>(wide.c_str()), 2 * (wide.size() + 1));
+            }
+            total += (bytes.size() + 7) & ~std::size_t(7);
+            strings.emplace_back(offset, std::move(bytes));
+        };
+        keep(16, !(wanted & 1));            // pszTemplate without PSP_DLGINDIRECT
+        keep(24, (wanted & 4) != 0);        // pszIcon with PSP_USEICONID
+        keep(32, (wanted & 8) != 0);        // pszTitle with PSP_USETITLE
+        keep(72, size >= 80 && (wanted & 0x1000)); // PSP_USEHEADERTITLE
+        keep(80, size >= 88 && (wanted & 0x2000)); // PSP_USEHEADERSUBTITLE
+        const Va length = (total + page_size - 1) & ~(page_size - 1);
+        Va page = 0x62200010000; // programs test handles as 32-bit values
         while (page <= 0x62300000000 - length) {
             const auto part = c.memory.region(page);
             if (!part.allocation_base && part.end - page >= length) break;
@@ -6172,7 +7332,13 @@ struct Gui::Impl {
         std::vector<std::uint8_t> copy(size);
         c.memory.read(c.arg(0), copy.data(), size);
         c.memory.write(page, copy.data(), size);
-        property_pages[page] = length;
+        auto at = page + ((Va(size) + 7) & ~Va(7));
+        for (const auto& [offset, bytes] : strings) {
+            c.memory.write(at, bytes.data(), bytes.size());
+            c.memory.write(page + offset, at);
+            at += (bytes.size() + 7) & ~std::size_t(7);
+        }
+        property_pages[page] = {length, ansi};
         const Word flags = c.memory.read<Word>(page + 4);
         if (flags & use_ref_parent)
             if (const auto parent = c.memory.read<Va>(page + 64))
@@ -6181,6 +7347,111 @@ struct Gui::Impl {
             if (const auto callback = c.memory.read<Va>(page + 56))
                 c.callback(callback, std::array<Va, 3>{0, 0, page}); // PSPCB_ADDREF
         return done(page);
+    }
+
+    // PropertySheet(PROPSHEETHEADER).
+    Va property_sheet(Call& c, bool ansi) {
+        using sheets::Sheet;
+        const auto header = c.arg(0);
+        if (!header || c.memory.read<Word>(header) < 72) return fail(c, 87, Va(-1)); // PROPSHEETHEADER_V1_SIZE
+        auto pointer = [&](Va offset) { return c.memory.read<Va>(header + offset); };
+        const Word flags = c.memory.read<Word>(header + 4), count = c.memory.read<Word>(header + 40);
+        const Va module = pointer(16);
+        // The owner of a sheet is never a child window.
+        auto owner = window(pointer(8));
+        while (owner && is_child(owner->style) && owner->parent) owner = window(owner->parent);
+        sheets::Site site;
+        const auto load_string = [this, &memory = c.memory](Va instance, Va id) {
+            Scratch page(memory);
+            const std::array<Va, 4> args{instance, id, page.address, 0};
+            Call query(memory, args);
+            const auto n = resources ? resources->dispatch("LoadStringW", query).value() : 0;
+            std::u16string text(n, 0);
+            if (n) memory.read(memory.read<Va>(page.address), text.data(), 2 * n);
+            return text;
+        };
+        site.string = load_string;
+        site.dialog = [this, &memory = c.memory](Va instance, Va name, bool narrow) {
+            Call query(memory, std::span<const Va>{});
+            return dialogs::resource(query, resources, instance, name, narrow);
+        };
+        site.known = [this](Va page) {
+            const auto it = property_pages.find(page);
+            return it == property_pages.end() ? std::nullopt : std::optional(it->second.ansi);
+        };
+        // The sheet belongs to the window, and these functions to the sheet.
+        const auto self = std::make_shared<std::weak_ptr<Window>>();
+        site.first = [this](Va dialog) {
+            const auto page = window(dialog);
+            return page ? next_control(page, 0, false, false) : 0;
+        };
+        site.settle = [this, self, base = owner ? std::optional(owner->outer) : std::nullopt](Call& c, controls::Extent client) {
+            const auto dialog = self->lock();
+            if (!dialog) return;
+            const int width = dialog->outer.right - dialog->outer.left - dialog->area.right + client.width;
+            const int height = dialog->outer.bottom - dialog->outer.top - dialog->area.bottom + client.height;
+            // Beside the owner, or a little into the screen.
+            const auto area = desktop::work_area(screen_bounds());
+            const int x = base ? base->left : area.left + 26, y = base ? base->top : area.top + 26;
+            position(c, dialog, {dialog->hwnd, 0, std::max(area.left, std::min(x, area.right - width)),
+                                 std::max(area.top, std::min(y, area.bottom - height)), width, height, 0x14}); // NOZORDER | NOACTIVATE
+        };
+        site.keys = [this, self](Call& c, Va message) {
+            const auto dialog = self->lock();
+            return dialog && !dialog->destroying && dialog_key(c, dialog, message);
+        };
+        auto sheet = std::make_shared<Sheet>(std::move(site), flags, ansi);
+        const Va callback = flags & Sheet::use_callback ? pointer(64) : 0;
+        const bool modal = !(flags & Sheet::modeless);
+
+        Hwnd win;
+        bool enable_owner{};
+        {
+            Constructing building(constructing);
+            Scratch layout(c.memory, Sheet::template_bytes);
+            sheet->frame(c.memory, layout.address);
+            if (callback) c.callback(callback, std::array<Va, 3>{0, 2, layout.address}); // PSCB_PRECREATE
+            win = window(nested("CreateDialogIndirectParamW", c, {module, layout.address, owner ? owner->hwnd : pointer(8), 0, 0}));
+            if (!win) return Va(-1);
+            win->sheet = sheet;
+            *self = win;
+            ControlHost host(*this, c, win);
+            Va icon = flags & Sheet::use_icon ? pointer(24) : 0;
+            if (flags & Sheet::use_icon_id) icon = host.service(ansi ? "LoadIconA" : "LoadIconW", {module, pointer(24)});
+            sheet->build(host, win->dialog->units, icon);
+            const auto title = pointer(32);
+            sheet->caption(host, !title ? std::u16string{} : title <= 0xffff ? load_string(module, title) :
+                                 ansi ? acp::decode(c.narrow(title)) : c.wide(title), flags & Sheet::proptitle);
+            if (modal && owner && !win->destroying && !(owner->style & disabled)) {
+                enable_owner = true;
+                nested("EnableWindow", c, {owner->hwnd, 0});
+            }
+            if (callback && !win->destroying) c.callback(callback, std::array<Va, 3>{win->hwnd, 1, 0}); // PSCB_INITIALIZED
+            Va entry = pointer(56);
+            for (Word i = 0; i < count && !win->destroying; ++i) {
+                sheet->add(host, flags & Sheet::pages_inline ? entry : c.memory.read<Va>(entry), i);
+                entry += flags & Sheet::pages_inline ? c.memory.read<Word>(entry) : 8;
+            }
+            int first = int(c.memory.read<Word>(header + 48));
+            if (flags & Sheet::start_by_name) {
+                const auto name = pointer(48);
+                first = name <= 0xffff ? sheet->find(host, Word(name)) : 0;
+            }
+            if (!win->destroying) sheet->start(host, first);
+            if (!win->destroying && (!modal || !sheet->empty())) {
+                const auto focus = input_of(c).focus;
+                show(c, win, true);
+                show_activates(c, win);
+                if (!win->destroying && window(focus) && dialog_member(win, window(focus))) set_focus(c, focus);
+            }
+        }
+        if (!modal) return win->destroying ? 0 : win->hwnd;
+        if (!sheet->empty()) modal_pump(c, win);
+        const auto answer = sheet->result.value_or(win->dialog->result.value_or(0));
+        // The owner is enabled first: it is to become the active window.
+        if (enable_owner && !owner->destroying) nested("EnableWindow", c, {owner->hwnd, 1});
+        if (!win->destroying) remove(c, win);
+        return answer;
     }
 
     bool mdi_request(std::string_view name, Call& c, Va& result) {
@@ -6222,6 +7493,11 @@ struct Gui::Impl {
                 if (id == 0x07) { set_focus(c, client->hwnd); return done(0); } // WM_SETFOCUS
                 if (id == 0x111) { // WM_COMMAND: window-menu items activate children
                     const Word command = Word(first & 0xffff);
+                    if (auto active = window(client->mdi->active); active && client->mdi->augmented &&
+                        command >= 0xf000 && command <= 0xf190) { // from the maximized child's buttons or system menu
+                        send(c, active, 0x112, command, second);
+                        return done(0);
+                    }
                     for (auto child_id : mdi_children(client))
                         if (auto child = window(child_id); child && Word(child->menu) == command) {
                             mdi_activate(c, client, child_id);
@@ -6237,6 +7513,28 @@ struct Gui::Impl {
             case 0x22: // WM_CHILDACTIVATE
                 mdi_activate(c, client, win->hwnd);
                 return done(0);
+            case 0x24: { // WM_GETMINMAXINFO: the client area fills the MDI client
+                default_proc(c, win, id, first, second, ansi);
+                auto l = c.memory.read<Limits>(second);
+                const auto edge = desktop::frame(win->style, win->extended, false);
+                l.size = {client->area.right + edge.left + edge.right, client->area.bottom + edge.top + edge.bottom};
+                l.position = {-edge.left, -edge.top};
+                c.memory.write(second, l);
+                return done(0);
+            }
+            case 0x03: case 0x05: // WM_MOVE, WM_SIZE
+                if (!(win->extended & 0x40)) break; // not created through WM_MDICREATE or WS_EX_MDICHILD
+                if (id == 5 && client->mdi->active == win->hwnd) {
+                    if (first == 2) mdi_buttons(c, client, win);
+                    else if (!(win->style & maximized)) mdi_buttons(c, client, {});
+                }
+                if (!std::exchange(client->mdi->measuring, true))
+                    nested("PostMessageW", c, {client->hwnd, 0x3f, 0, 0});
+                break;
+            case 0x0c: // WM_SETTEXT
+                result = default_proc(c, win, id, first, second, ansi);
+                if (!client->destroying) mdi_windows(c, client);
+                return true;
             case 0x07: // WM_SETFOCUS
                 if (client->mdi->active != win->hwnd) mdi_activate(c, client, win->hwnd);
                 break;
@@ -6271,6 +7569,13 @@ struct Gui::Impl {
         Region uncovered = bounds.empty() ? Region{} : Region{bounds};
         if (!destination.empty()) subtract(uncovered, destination);
         return uncovered;
+    }
+
+    void show_bars(Call& c, const Hwnd& win, Word mask, bool visible_bars) {
+        const Word style = visible_bars ? win->style | mask : win->style & ~mask;
+        if (style == win->style) return;
+        win->style = style;
+        frame_changed(c, win);
     }
 
     Va scroll_request(std::string_view name, Call& c) {
@@ -6338,11 +7643,11 @@ struct Gui::Impl {
         if (flags & 1) { // SW_SCROLLCHILDREN
             std::vector<Va> ids;
             for (auto id : order)
-                if (auto w = window(id); w && w->parent == win->hwnd && (w->style & child_style) &&
-                    (!c.arg(3) || !intersection(w->screen, area).empty())) ids.push_back(id);
+                if (auto w = window(id); w && w->parent == win->hwnd &&
+                    (!c.arg(3) || !intersection(w->outer, area).empty())) ids.push_back(id);
             for (auto id : ids)
                 if (auto w = window(id))
-                    position(c, w, {w->hwnd, 0, w->screen.left + dx, w->screen.top + dy, 0, 0, 0x15}); // NOSIZE|NOZORDER|NOACTIVATE
+                    position(c, w, {w->hwnd, 0, w->outer.left + dx, w->outer.top + dy, 0, 0, 0x15}); // NOSIZE|NOZORDER|NOACTIVATE
         }
         if (flags & 2) for (auto r : uncovered) win->invalidate(r, flags & 4); // SW_INVALIDATE, SW_ERASE
         if (extended) {
@@ -6608,7 +7913,7 @@ struct Gui::Impl {
                 }
             }
             bool installed = false;
-            offscreen::font_families(parts[0], 1, [&](const offscreen::Family&) { installed = true; return false; });
+            installed = !offscreen::fonts::faces(parts[0]).empty() || !offscreen::fonts::substitute(parts[0]).empty();
             if (!valid || !installed || size < low || size > high) continue; // the dialog stays open
             font.attr.height = -((size * 96 + 36) / 72);
             font.attr.width = 0;
@@ -6672,6 +7977,11 @@ struct Gui::Impl {
             const auto bytes = (text.size() + 1) * 2;
             Scratch title(c.memory, bytes);
             c.memory.write(title.address, text.c_str(), bytes);
+            if (klass == 0x8002) {
+                const auto edge = desktop::frame(style, 0, false);
+                w += edge.left + edge.right;
+                h += edge.top + edge.bottom;
+            }
             return window(create_window(c, CreateInfo{0, 0, id, parent, h, w, y, x, style, 0, title.address, klass, 0}));
         };
         auto win = make(0x8002, owner, 0, 0x80c80000, 120, 120, 360, replace ? 160 : 130, replace ? u"Replace" : u"Find");
@@ -6783,6 +8093,50 @@ struct Gui::Impl {
         return extended ? 0x80004005 : 0; // E_FAIL
     }
 
+    // Region objects of a program count from the right edge of a device
+    // with LAYOUT_RTL, and from the corner of the window in a window DC.
+    // Clip regions are kept in the coordinates of the surface.
+    Region flipped(Va dc, Region shape) {
+        const auto& mapping = dcs.at(dc).drawing.mapping;
+        if (!mapping.mirrored()) return shape;
+        target(dc); // the mapping knows the device width
+        for (auto& r : shape) r = {mapping.width - r.right, r.top, mapping.width - r.left, r.bottom};
+        return regions::combine(shape, {}, 2);
+    }
+    Region on_surface(Va dc, Region shape) {
+        shape = flipped(dc, std::move(shape));
+        const auto origin = dcs.at(dc).drawing.mapping.origin;
+        for (auto& r : shape) r = shifted(r, origin.x, origin.y);
+        return shape;
+    }
+    Region off_surface(Va dc, Region shape) {
+        const auto origin = dcs.at(dc).drawing.mapping.origin;
+        for (auto& r : shape) r = shifted(r, -origin.x, -origin.y);
+        return flipped(dc, std::move(shape));
+    }
+
+    // A region in logical coordinates, on the device.
+    static std::optional<Region> region_on_device(const Region& shape, const gdi::Mapping& mapping) {
+        Region out;
+        if (mapping.upright()) {
+            for (auto r : shape) {
+                if (!mapping.rectangle(r)) return std::nullopt;
+                if (r.left > r.right) std::swap(r.left, r.right);
+                if (r.top > r.bottom) std::swap(r.top, r.bottom);
+                if (!r.empty()) out.push_back(r);
+            }
+            return mapping.plain() ? out : regions::combine(out, {}, 2);
+        }
+        std::vector<std::pair<double, double>> points;
+        std::vector<int> counts;
+        const auto m = mapping.matrix();
+        for (auto r : shape) {
+            points.insert(points.end(), {m(r.left, r.top), m(r.right, r.top), m(r.right, r.bottom), m(r.left, r.bottom)});
+            counts.push_back(4);
+        }
+        return counts.empty() ? out : regions::polygon(points, counts, true);
+    }
+
     Va region_operation(std::string_view name, Call& c) {
         auto rect = [&](unsigned i) {
             return Rect{int(c.arg(i)), int(c.arg(i+1)), int(c.arg(i+2)), int(c.arg(i+3))};
@@ -6790,7 +8144,10 @@ struct Gui::Impl {
         auto box = [&](const Region& shape, const gdi::Mapping* mapping = nullptr) {
             if (!c.arg(1)) return 0u;
             auto r = bounds(shape);
-            if (mapping && !shape.empty() && !mapping->rectangle(r, true)) return 0u;
+            if (mapping && !shape.empty()) {
+                if (!mapping->rectangle(r, true)) return 0u;
+                if (mapping->mirrored() && r.left > r.right) std::swap(r.left, r.right);
+            }
             c.memory.write(c.arg(1), r);
             return regions::kind(shape);
         };
@@ -6798,6 +8155,8 @@ struct Gui::Impl {
             if (!c.arg(1)) return false;
             auto test = c.memory.read<Rect>(c.arg(1));
             if (mapping && !mapping->rectangle(test)) return false;
+            if (test.left > test.right) std::swap(test.left, test.right);
+            if (test.top > test.bottom) std::swap(test.top, test.bottom);
             return std::ranges::any_of(shape, [&](Rect r) { return !intersection(r, test).empty(); });
         };
         if (name.starts_with("CreateRectRgn")) {
@@ -6842,9 +8201,14 @@ struct Gui::Impl {
             c.memory.read(c.arg(0), raw.data(), raw.size() * sizeof(Point));
             std::vector<std::pair<double, double>> points;
             points.reserve(raw.size());
-            for (auto p : raw) points.emplace_back(p.x, p.y);
+            // A vertex beyond the coordinates of a region leaves it empty.
+            bool within = true;
+            for (auto p : raw) {
+                within &= gdi::Mapping::valid(p);
+                points.emplace_back(p.x, p.y);
+            }
             auto id = gdi_handle();
-            shapes.emplace(id, regions::polygon(points, counts, mode == 2));
+            shapes.emplace(id, within ? regions::polygon(points, counts, mode == 2) : Region{});
             return id;
         }
         if (name == "SetRectRgn") {
@@ -6875,13 +8239,14 @@ struct Gui::Impl {
             if (Word(c.arg(1)) < needed) return fail(c, 234); // ERROR_MORE_DATA
             c.memory.write(c.arg(2), RegionHeader{32, 1, Word(shape.size()), Word(shape.size() * sizeof(Rect)), bounds(shape)});
             if (!shape.empty()) c.memory.write(c.arg(2) + sizeof(RegionHeader), shape.data(), shape.size() * sizeof(Rect));
-            return Word(c.arg(1));
+            return needed;
         }
         if (name == "ExtCreateRegion") {
             if (!c.arg(2)) return fail(c, 87);
             const auto header = c.memory.read<RegionHeader>(c.arg(2));
-            if (header.size != sizeof(RegionHeader) || header.type != 1 || header.count > (1u << 20) ||
-                Word(c.arg(1)) < sizeof(RegionHeader) + std::uint64_t(header.count) * sizeof(Rect)) return fail(c, 87);
+            if (Word(c.arg(1)) < sizeof(RegionHeader)) return fail(c, 87);
+            if (header.size != sizeof(RegionHeader) || header.count > (1u << 20) ||
+                Word(c.arg(1)) < sizeof(RegionHeader) + std::uint64_t(header.count) * sizeof(Rect)) return 0; // no error
             Region input(header.count);
             if (header.count) c.memory.read(c.arg(2) + sizeof(RegionHeader), input.data(), input.size() * sizeof(Rect));
             std::erase_if(input, [](Rect r) { return r.empty(); });
@@ -6902,7 +8267,9 @@ struct Gui::Impl {
                     if (!regions::valid(q)) return fail(c, 87);
                     if (!q.empty()) mapped.push_back(q);
                 }
-                for (auto r : mapped) shape = regions::combine(shape, regions::rectangle(r), 2);
+                if (regions::banded(mapped) && mapped.size() <= regions::max_rects)
+                    shape = regions::combine(mapped, {}, 2); // joins equal bands
+                else for (auto r : mapped) shape = regions::combine(shape, regions::rectangle(r), 2);
             } else {
                 std::vector<std::pair<double, double>> points;
                 std::vector<int> counts;
@@ -6947,19 +8314,18 @@ struct Gui::Impl {
             return fail(c, 6, name == "GetClipRgn" || name == "PtVisible" || name == "GetRandomRgn" ? Va(-1) : 0);
         auto& dc = it->second;
         const auto& mapping = dc.drawing.mapping;
+        if (mapping.mirrored()) target(it->first); // the mapping knows the device width
         if (name == "FillRgn" || name == "PaintRgn" || name == "FrameRgn" || name == "InvertRgn") {
             auto source = shapes.find(c.arg(1));
             if (source == shapes.end()) return fail(c, 6);
-            Region area;
-            for (auto r : source->second) {
-                if (!mapping.rectangle(r)) return fail(c, 87);
-                area.push_back(r);
-            }
+            auto on_device = region_on_device(source->second, mapping);
+            if (!on_device) return fail(c, 87);
+            auto area = std::move(*on_device);
             if (name == "FrameRgn") {
                 // The frame is the region minus the region shrunk by the
                 // brush width and height on every side.
-                const int w = int(c.arg(3)), h = int(c.arg(4));
-                if (w < 0 || h < 0) return fail(c, 87);
+                if (int(c.arg(3)) < 0 || int(c.arg(4)) < 0) return fail(c, 87);
+                const int w = int(std::lround(int(c.arg(3)) * mapping.scale_x())), h = int(std::lround(int(c.arg(4)) * mapping.scale_y()));
                 auto inner = area;
                 for (auto [dx, dy] : {std::pair{w, 0}, {-w, 0}, {0, h}, {0, -h}}) {
                     Region moved;
@@ -6999,10 +8365,20 @@ struct Gui::Impl {
             return mapping.device(p) && dc.contains(p.x, p.y);
         }
         if (name == "GetRandomRgn") {
-            // Only SYSRGN (4) is defined. For a window DC it is reported in
-            // screen coordinates; a memory DC keeps its own coordinates.
+            // 1: the clip region, 2: the meta region, 3: both, in device
+            // coordinates. 4, SYSRGN: for a window DC in screen
+            // coordinates; a memory DC keeps its own coordinates.
+            const auto kind = Word(c.arg(2));
             auto shape = shapes.find(c.arg(1));
-            if (shape == shapes.end() || Word(c.arg(2)) != 4) return fail(c, 87, Va(-1));
+            if (kind >= 1 && kind <= 3) {
+                const auto& one = kind == 2 ? dc.meta : dc.application ? dc.application : kind == 3 ? dc.meta : dc.application;
+                if (!one) return 0;
+                if (shape == shapes.end()) return Va(-1);
+                shape->second = kind == 3 && dc.meta && dc.application ? regions::combine(*dc.application, *dc.meta, 1) : *one;
+                for (auto& r : shape->second) r = shifted(r, -mapping.origin.x, -mapping.origin.y);
+                return 1;
+            }
+            if (shape == shapes.end() || kind != 4) return fail(c, 87, Va(-1));
             auto result = dc.system;
             if (dc.window && !dc.initial_bitmap && windows.contains(dc.window->hwnd)) {
                 const auto origin = screen_rect(dc.window);
@@ -7011,20 +8387,35 @@ struct Gui::Impl {
             shape->second = std::move(result);
             return shape->second.empty() ? 0 : 1;
         }
+        if (name == "SetMetaRgn") {
+            // The clip region joins the meta region and is removed.
+            if (dc.application) dc.meta = dc.meta ? regions::combine(*dc.meta, *dc.application, 1) : *dc.application;
+            return dc.select({});
+        }
+        if (name == "GetMetaRgn") {
+            auto shape = shapes.find(c.arg(1));
+            if (shape == shapes.end() || !dc.meta) return 0;
+            shape->second = off_surface(it->first, *dc.meta);
+            return 1;
+        }
         if (name == "OffsetClipRgn") {
             if (!dc.application) return regions::kind(dc.clip);
             auto moved = *dc.application;
+            // A distance in logical units, without the origins.
+            const auto m = mapping.matrix();
+            const double x = int(c.arg(1)), y = int(c.arg(2));
+            const int dx = int(std::lround(m.m11 * x + m.m21 * y)), dy = int(std::lround(m.m12 * x + m.m22 * y));
             for (auto& r : moved) {
-                r = shifted(r, int(c.arg(1)), int(c.arg(2)));
+                r = shifted(r, dx, dy);
                 if (!regions::valid(r)) return fail(c, 87);
             }
             return dc.select(std::move(moved));
         }
         if (name == "GetClipRgn") {
+            if (!dc.application) return 0;
             auto shape = shapes.find(c.arg(1));
             if (shape == shapes.end()) return fail(c, 6, Va(-1));
-            if (!dc.application) return 0;
-            shape->second = *dc.application;
+            shape->second = off_surface(it->first, *dc.application);
             return 1;
         }
         if (name == "SelectClipRgn" || name == "ExtSelectClipRgn") {
@@ -7033,23 +8424,22 @@ struct Gui::Impl {
             if (!c.arg(1) && mode == 5) return dc.select({});
             auto source = shapes.find(c.arg(1));
             if (source == shapes.end()) return fail(c, 6);
-            if (mode == 5) return dc.select(source->second);
-            return dc.select(regions::combine(dc.application ? *dc.application : dc.system,
-                                              source->second, mode));
+            auto shape = on_surface(it->first, source->second);
+            if (mode == 5) return dc.select(std::move(shape));
+            return dc.select(regions::combine(dc.application ? *dc.application : dc.system, shape, mode));
         }
-        auto r = rect(1);
-        if (!mapping.rectangle(r)) return fail(c, 87);
-        auto part = regions::rectangle(r);
+        auto on_device = region_on_device({rect(1)}, mapping);
+        if (!on_device) return fail(c, 87);
+        auto part = std::move(*on_device);
         if (!dc.application && name == "IntersectClipRect") return dc.select(std::move(part));
         return dc.select(regions::combine(dc.application ? *dc.application : dc.system, part,
                                           name == "IntersectClipRect" ? 1 : 4));
     }
 
     bool locked(Hwnd win) {
-        if (!update_lock) return false;
         while (win) {
-            if (win->hwnd == update_lock) return true;
-            win = window(container(win));
+            if (win->frozen || (update_lock && win->hwnd == update_lock)) return true;
+            win = window(win->parent);
         }
         return false;
     }
@@ -7108,17 +8498,21 @@ struct Gui::Impl {
         // Retain the full constraint for a desktop DC even when starting
         // in a smaller mode. Intersect it again on a later mode switch.
         const bool constrained = win == desktop_dc && (flags & 0xc8);
-        auto area = regions::rectangle(constrained ? desktop::screen : win->area);
+        auto area = regions::rectangle(constrained ? desktop::screen : canvas(win));
         if (flags & 8) { // DCX_CLIPCHILDREN
             for (const auto& [id, child] : windows) {
-                if (container(child) == win->hwnd && (child->style & visible))
-                    area = regions::combine(area, regions::rectangle(child->screen), 4);
+                if (child->parent == win->hwnd && (child->style & visible))
+                    area = regions::combine(area, regions::rectangle(child->outer), 4);
             }
         }
         if (flags & 0xc0) {
             auto at = shapes.find(c.arg(1));
             if (at == shapes.end()) return fail(c, 6);
-            area = regions::combine(area, at->second, flags & 0x80 ? 1 : 4);
+            auto clip = at->second; // in screen coordinates
+            const auto origin = constrained ? Rect{} : screen_rect(win);
+            for (auto& r : clip)
+                r = {r.left - origin.left, r.top - origin.top, r.right - origin.left, r.bottom - origin.top};
+            area = regions::combine(area, clip, flags & 0x80 ? 1 : 4);
         }
         const auto id = gdi_handle();
         auto visible_area = constrained ? regions::combine(area, regions::rectangle(win->area), 1) : std::move(area);
@@ -7167,7 +8561,7 @@ struct Gui::Impl {
         if (win->destroying || (flags & 0x40) || (!(flags & 0x80) && (win->style & 0x02000000))) return;
         std::vector<Hwnd> children;
         for (const auto& [id, child] : windows)
-            if (container(child) == win->hwnd && (child->style & visible)) children.push_back(child);
+            if (child->parent == win->hwnd && (child->style & visible)) children.push_back(child);
         for (const auto& child : children) {
             if (child->destroying || child->parent != win->hwnd) continue;
             auto portion = regions::combine(area, regions::rectangle(child->screen), 1);
@@ -7205,9 +8599,34 @@ struct Gui::Impl {
         return 1;
     }
 
-    Va acquire(Call& c, const Hwnd& win, bool painting) {
-        const auto id = gdi_handle();
-        auto& dc = dcs.emplace(id, Dc{win, painting ? win->dirty : regions::rectangle(win->area), painting}).first->second;
+    // The visible part of a window, or what is left of it to paint.
+    static void limit(Dc& dc, Region area) {
+        dc.system = std::move(area);
+        if (dc.window->shape) dc.system = regions::combine(dc.system, *dc.window->shape, 1);
+        dc.select(dc.application);
+    }
+
+    // A window DC has its origin at the corner of the window.
+    void from_corner(const Hwnd& win, Va id) {
+        if (auto it = dcs.find(id); it != dcs.end())
+            it->second.drawing.mapping.origin = {win->outer.left - win->screen.left, win->outer.top - win->screen.top};
+    }
+
+    // `client` tells GetDC and BeginPaint, which a window of a CS_OWNDC
+    // class answers with its one device context, from GetWindowDC.
+    Va acquire(Call& c, const Hwnd& win, bool painting, bool client = false) {
+        const bool own = client && win->registration && win->registration->data.style & 0x20;
+        if (own && win->own_dc && !painting) return win->own_dc;
+        const auto id = own && win->own_dc ? win->own_dc : gdi_handle();
+        auto area = regions::rectangle(canvas(win));
+        if (painting) area = regions::combine(win->dirty, area, 1);
+        const auto [at, made] = dcs.try_emplace(id, win, area, painting);
+        auto& dc = at->second;
+        if (!made) {
+            dc.painting = true;
+            limit(dc, std::move(area));
+        }
+        if (own) win->own_dc = id;
         refresh_lock(dc);
         if (painting) {
             Paint ps{id, 0, bounds(win->dirty)};
@@ -7222,10 +8641,15 @@ struct Gui::Impl {
     Va release(Call& c, const Hwnd& win, bool painting) {
         const auto id = painting ? c.memory.read<Va>(c.arg(1)) : c.arg(1);
         auto it = dcs.find(id);
-        if (it == dcs.end() || it->second.window != win || it->second.painting != painting) return 0;
+        const bool own = id == win->own_dc;
+        if (it == dcs.end() || it->second.window != win || (it->second.painting != painting && !(own && !painting))) return 0;
         win->surface->present();
         if (painting) ++stats.paints;
-        dcs.erase(it);
+        if (!own) dcs.erase(it);
+        else if (painting) {
+            it->second.painting = false;
+            limit(it->second, regions::rectangle(canvas(win)));
+        }
         return 1;
     }
 
@@ -7240,10 +8664,12 @@ struct Gui::Impl {
             value = desktop::color(unsigned(brush - desktop::brush_base));
         else if (auto color = brushes.find(brush); color != brushes.end()) value = color->second;
         else return false;
+        value = resolve(it->second, value);
         attempted(it->second, area);
         if (auto p = patterns.find(brush); p != patterns.end()) {
             auto paint = target(id);
             paint.pattern = &p->second.tile;
+            paint.brush = value;
             for (auto r : it->second.clip) {
                 auto part = intersection(r, area);
                 if (part.empty()) continue;
@@ -7321,60 +8747,47 @@ struct Gui::Impl {
         return 1;
     }
 
-    // Device-context attributes that have no drawing side effect. Only the
-    // MM_TEXT mapping is implemented: its extents are fixed at (1,1) and the
-    // documented Set/Scale calls leave them unchanged. Other mapping modes
-    // and right-to-left layout fail instead of silently drawing unscaled.
+    // Device-context attributes that have no drawing side effect.
     static bool dc_attribute(std::string_view name) {
         constexpr std::string_view entries[]{
-            "GetTextColor", "GetBkColor", "GetBkMode", "GetStretchBltMode", "SetMapMode", "GetMapMode",
-            "SetWindowExtEx", "GetWindowExtEx", "SetViewportExtEx", "GetViewportExtEx",
-            "ScaleWindowExtEx", "ScaleViewportExtEx", "GetCurrentObject", "GetTextFaceW", "GetTextFaceA",
-            "GetLayout", "SetLayout", "GetGraphicsMode", "SetGraphicsMode", "GetTextCharacterExtra",
-            "SetTextCharacterExtra", "GetDCOrgEx", "GetNearestColor"};
-        return std::ranges::find(entries, name) != std::end(entries);
+            "GetTextColor", "GetBkColor", "GetBkMode", "GetStretchBltMode", "GetCurrentObject",
+            "GetDCOrgEx", "GetNearestColor"};
+        return gdi::Mapping::supports(name) || std::ranges::find(entries, name) != std::end(entries);
     }
 
     Va dc_attributes(std::string_view name, Call& c) {
         auto found = dcs.find(c.arg(0));
-        if (found == dcs.end())
-            return fail(c, 6, name == "GetTextColor" || name == "GetBkColor" || name == "SetLayout"
-                                  ? invalid_color : 0);
+        if (found == dcs.end()) {
+            if (name == "GetCurrentObject" && !c.arg(0)) return 0; // no error
+            return fail(c, 6, name == "GetTextColor" || name == "GetBkColor" || name == "SetLayout" ||
+                              name == "GetLayout" || name == "GetNearestColor" ? invalid_color : 0);
+        }
         auto& dc = found->second;
+        if (gdi::Mapping::supports(name)) {
+            const auto bounds = screen_bounds();
+            auto caps = [&](int index) { return int(desktop::device_caps(index, bounds)); };
+            if (dc.drawing.mapping.mirrored()) target(found->first);
+            return dc.drawing.mapping.change(name, c, {caps(4), caps(6), caps(8), caps(10)});
+        }
         if (name == "GetTextColor") return dc.ink;
         if (name == "GetBkColor") return dc.background;
-        // Every surface is 32-bit true color: the nearest color is exact.
-        if (name == "GetNearestColor") return c.arg(1) & 0xffffff;
+        if (name == "GetNearestColor") return bitmaps.representable(dc.bitmap, resolve(dc, Color(c.arg(1))));
         if (name == "GetDCOrgEx") {
             // The device origin in screen coordinates, matching GetRandomRgn.
             if (!c.arg(1)) return fail(c, 87);
             gdi::Point origin{};
             if (dc.window && !dc.initial_bitmap && windows.contains(dc.window->hwnd)) {
                 const auto r = screen_rect(dc.window);
-                origin = {r.left, r.top};
+                origin = {r.left + dc.drawing.mapping.origin.x, r.top + dc.drawing.mapping.origin.y};
             }
             c.memory.write(c.arg(1), origin);
             return 1;
         }
         if (name == "GetBkMode") return dc.drawing.mode;
         if (name == "GetStretchBltMode") return dc.stretch;
-        if (name == "GetMapMode" || name == "GetGraphicsMode") return 1; // MM_TEXT, GM_COMPATIBLE
-        if (name == "SetMapMode" || name == "SetGraphicsMode")
-            return Word(c.arg(1)) == 1 ? 1 : fail(c, 87);
-        if (name == "GetLayout") return 0;
-        if (name == "SetLayout") return Word(c.arg(1)) == 0 ? 0 : fail(c, 87, invalid_color);
-        if (name == "GetTextCharacterExtra") return 0;
-        if (name == "SetTextCharacterExtra") return int(c.arg(1)) == 0 ? 0 : fail(c, 87, 0x80000000u);
-        if (name.ends_with("ExtEx")) {
-            const bool get = name.starts_with("Get");
-            const auto output = c.arg(get ? 1 : name.starts_with("Scale") ? 5 : 3);
-            if (get && !output) return fail(c, 87);
-            if (output) c.memory.write(output, gdi::Point{1, 1});
-            return 1;
-        }
         if (name == "GetCurrentObject") {
             switch (Word(c.arg(1))) {
-            case 1: return dc.pen;
+            case 1: case 11: return dc.pen; // OBJ_PEN, OBJ_EXTPEN
             case 2: return dc.brush;
             case 5: return dc.palette; // OBJ_PAL
             case 6: return dc.font;
@@ -7382,30 +8795,13 @@ struct Gui::Impl {
             default: return fail(c, 87);
             }
         }
-        // GetTextFace(dc, count, buffer) copies the selected face name.
-        const auto family = gdi::family(fonts.at(dc.font));
-        const int count = int(c.arg(1));
-        const auto buffer = c.arg(2);
-        if (name == "GetTextFaceW") {
-            if (!buffer) return family.size() + 1;
-            if (count <= 0) return fail(c, 87);
-            const auto n = std::min<std::size_t>(family.size(), std::size_t(count) - 1);
-            std::u16string text(family.substr(0, n));
-            c.memory.write(buffer, text.c_str(), (n + 1) * 2);
-            return n + 1;
-        }
-        auto narrow = acp::encode(std::u16string(family));
-        if (!buffer) return narrow.size() + 1;
-        if (count <= 0) return fail(c, 87);
-        const auto n = std::min<std::size_t>(narrow.size(), std::size_t(count) - 1);
-        narrow.resize(n);
-        c.memory.write(buffer, narrow.c_str(), n + 1);
-        return n + 1;
+        return fail(c, 87);
     }
 
     Va draw(std::string_view name, Call& c) {
         auto it = dcs.find(c.arg(0));
         if (it == dcs.end()) {
+            if (name.starts_with("DrawText")) return 0;
             const bool color = name == "GetPixel" || name == "SetPixel" ||
                                name == "SetTextColor" || name == "SetBkColor";
             return fail(c, 6, color ? invalid_color : 0);
@@ -7438,6 +8834,16 @@ struct Gui::Impl {
             auto r = c.memory.read<Rect>(c.arg(1));
             if (!dc.drawing.mapping.rectangle(r)) return fail(c,87);
             const auto brush = c.arg(2);
+            if (!dc.drawing.mapping.upright() && name == "FillRect" && brushes.contains(brush)) {
+                const auto box = c.memory.read<Rect>(c.arg(1));
+                const auto before = std::exchange(dc.brush, brush);
+                const auto drawn = nested("PatBlt", c, {it->first, Va(Word(box.left)), Va(Word(box.top)),
+                    Va(Word(box.right - box.left)), Va(Word(box.bottom - box.top)), 0xf00021});
+                dc.brush = before;
+                return drawn;
+            }
+            if (r.left > r.right) std::swap(r.left, r.right);
+            if (r.top > r.bottom) std::swap(r.top, r.bottom);
             if (name == "FillRect") return fill(it->first,r,brush);
             if (r.empty()) return 0;
             // Partition before clipping. Clipping the input first would
@@ -7459,31 +8865,147 @@ struct Gui::Impl {
             if (!dc.contains(x, y)) return invalid_color;
             const Rect pixel{x, y, x + 1, y + 1};
             if (name == "SetPixel") {
-                surface.fill(pixel, Color(c.arg(3)));
+                surface.fill(pixel, resolve(dc, Color(c.arg(3))));
                 bitmaps.publish(dc.bitmap, pixel);
             } else bitmaps.prepare(dc.bitmap, pixel);
             return surface.pixel(x, y);
         }
-        if (name == "SetTextColor") return std::exchange(dc.ink, Color(c.arg(1)) & 0xffffff);
-        if (name == "SetBkColor") return std::exchange(dc.background, Color(c.arg(1)) & 0xffffff);
+        if (name == "SetTextColor") return std::exchange(dc.ink, Color(c.arg(1)));
+        if (name == "SetBkColor") return std::exchange(dc.background, Color(c.arg(1)));
         if (name == "SetBkMode") {
             auto mode = int(c.arg(1));
             return mode == 1 || mode == 2 ? std::exchange(dc.drawing.mode, mode) : 0;
         }
-        if (name.starts_with("GetTextExtent")) return measure(name, c, dc);
         if (dc.suppressed && !(name.starts_with("DrawText") && (c.arg(4) & 0x400)))
             attempted(dc, dc.window->area);
-        auto& current = dc.drawing.current;
-        gdi::Text text{target(it->first), bitmaps, gdi::style(fonts.at(dc.font)),
-                       dc.drawing.mode == 2, dc.align, current.x, current.y};
-        if (name.starts_with("DrawText")) return text.formatted(c, name == "DrawTextExW");
-        return text.output(c, name.ends_with('W'), name.starts_with("Ext"));
+        auto text = text_target(dc);
+        text.dst = target(it->first);
+        const bool wide = name.ends_with('W');
+        if (name.starts_with("DrawText")) return gdi::draw_text(c, text, wide, name.starts_with("DrawTextEx"));
+        return gdi::text_out(c, text, wide, name.starts_with("Ext"));
     }
 
     Va default_proc(Call& c, const Hwnd& win, Word id, Va first, Va second, bool ansi=false) {
         switch (id) {
         case nc_create: return 1;
         case close: remove(c, win); return 0;
+        case 0xb: // WM_SETREDRAW: a window that must not redraw counts as hidden
+            win->style = Word(first) ? win->style | visible : win->style & ~visible;
+            return 0;
+        case 0x11: case 0x13: return 1; // WM_QUERYENDSESSION, WM_QUERYOPEN
+        case 0x1f: // WM_CANCELMODE
+            if (captured(win)) set_capture(c, 0);
+            return 0;
+        case 0x21: { // WM_MOUSEACTIVATE: a child asks its parent first
+            if (is_child(win->style))
+                if (const auto parent = window(win->parent))
+                    if (const auto answer = send(c, parent, id, first, second)) return answer;
+            return (second & 0xffff) == 2 && (second >> 16 & 0xffff) == 0x201 ? 3 : 1; // MA_NOACTIVATE on a caption
+        }
+        case 0x20: { // WM_SETCURSOR
+            if (is_child(win->style))
+                if (const auto parent = window(win->parent))
+                    if (const auto answer = Word(send(c, parent, id, first, second))) return answer;
+            const Word where = second & 0xffff;
+            const auto shape = where == 1 ? class_table.cursor(win->registration) :
+                               nested("LoadCursorW", c, {0, 32512});
+            if (where == 1 ? shape != 0 : first == win->hwnd) nested("SetCursor", c, {shape});
+            return 0;
+        }
+        case 0x53: case 0x319: // WM_HELP, WM_APPCOMMAND go up to the parent
+            if (const auto parent = window(win->above())) return send(c, parent, id, first, second);
+            return id == 0x53;
+        case 0x20a: case 0x20e: // WM_MOUSEWHEEL, WM_MOUSEHWHEEL
+            if (const auto parent = window(win->parent)) return send(c, parent, id, first, second);
+            return 0;
+        case 0x55: // WM_NOTIFYFORMAT(NF_QUERY)
+            return second == 3 ? win->ansi ? 1 : 2 : 0;
+        case 0x7b: // WM_CONTEXTMENU
+            if (is_child(win->style))
+                if (const auto parent = window(win->parent)) send(c, parent, id, first, second);
+            return 0;
+        case 0x205: { // WM_RBUTTONUP
+            const auto origin = screen_rect(win);
+            const Point at{std::int16_t(second & 0xffff) + origin.left, std::int16_t(second >> 16 & 0xffff) + origin.top};
+            send(c, win, 0x7b, win->hwnd, packed(at));
+            return 0;
+        }
+        case 0xa5: // WM_NCRBUTTONUP on the caption opens the system menu; elsewhere it asks for a menu
+            if (first != 2 && first != 3) send(c, win, 0x7b, win->hwnd, second);
+            return 0;
+        case 0x20c: { // WM_XBUTTONUP becomes the browser commands
+            const Word button = first >> 16 & 0xffff;
+            if (button == 1 || button == 2) send(c, win, 0x319, win->hwnd, button << 16 | 0x8000);
+            return 0;
+        }
+        case 0x101: // WM_KEYUP: Shift+F10 and the menu key
+            if (first == 0x5d) send(c, win, 0x7b, win->hwnd, Va(-1));
+            return 0;
+        case 0x104: // WM_SYSKEYDOWN
+            if (first == 0x73 && (second & 0x20000000)) { // Alt+F4 closes the top-level window
+                const auto top = window(root(win));
+                if (top && !(top->registration && class_table.style(top->registration) & 0x200)) // CS_NOCLOSE
+                    post(c, top->hwnd, 0x112, 0xf060, 0);
+            } else if (first == 0x79 && (keyboard.keys[0x10] & 128)) send(c, win, 0x7b, win->hwnd, Va(-1));
+            return 0;
+        case 0x317: { // WM_PRINT(dc, PRF_*)
+            if ((second & 1) && !shown(win)) return 0;
+            if (second & 8) send(c, win, erase_background, first);
+            if ((second & 4) && !win->destroying) send(c, win, 0x318, first, second);
+            if (!(second & 0x10) || win->destroying) return 0;
+            for (const auto& child : children_of(win->hwnd)) {
+                if (!window(child->hwnd) || !(child->style & visible)) continue;
+                Scratch before(c.memory);
+                nested("OffsetWindowOrgEx", c, {first, Va(Word(-child->screen.left)), Va(Word(-child->screen.top)), before.address});
+                send(c, child, 0x317, first, second);
+                nested("SetWindowOrgEx", c, {first, c.memory.read<Word>(before.address), c.memory.read<Word>(before.address + 4), 0});
+            }
+            return 0;
+        }
+        case nc_calc_size: {
+            // The first rectangle is the new window; make it the client area.
+            if (!second) return 0;
+            auto r = c.memory.read<Rect>(second);
+            const auto edge = nonclient(win, &r);
+            if (win->style & minimized) r = {r.left, r.top, r.left, r.top};
+            else r = {r.left + edge.left, r.top + edge.top, r.right - edge.right, r.bottom - edge.bottom};
+            r.right = std::max(r.left, r.right);
+            r.bottom = std::max(r.top, r.bottom);
+            c.memory.write(second, r);
+            return 0;
+        }
+        case position_changing: {
+            auto p = c.memory.read<WindowPos>(second);
+            if ((p.flags & 1) || !sizable(win->style) || (win->style & minimized)) return 0;
+            clamp_size(limits(c, win), p.width, p.height);
+            c.memory.write(second, p);
+            return 0;
+        }
+        case 6: // WM_ACTIVATE: an active window that is not minimized takes the focus
+            if ((first & 0xffff) && !(first >> 16 & 0xffff)) set_focus(c, win->hwnd);
+            return 0;
+        case 0x86: return 1; // WM_NCACTIVATE
+        case 0x84: { // WM_NCHITTEST
+            const Point at{std::int16_t(second & 0xffff), std::int16_t((second >> 16) & 0xffff)};
+            return hit_code(win, at);
+        }
+        case 0xa2: { // WM_NCLBUTTONUP on a caption button
+            const Word action = first == 20 ? 0xf060 : first == 8 ? 0xf020 :
+                                first == 9 ? (win->style & maximized ? 0xf120 : 0xf030) : 0;
+            if (action) send(c, win, 0x112, action, second);
+            return 0;
+        }
+        case 0x112: { // WM_SYSCOMMAND
+            if (win->style & disabled) return 0;
+            switch (Word(first) & 0xfff0) {
+            case 0xf060: send(c, win, close); break;       // SC_CLOSE
+            case 0xf020: display(c, win, 6); break;        // SC_MINIMIZE
+            case 0xf030: display(c, win, 3); break;        // SC_MAXIMIZE
+            case 0xf120: display(c, win, 9); break;        // SC_RESTORE
+            default: break;
+            }
+            return 0;
+        }
         case paint: {
             auto background=class_table.background(win->registration);
             if (win->erase && brushes.contains(background)) {
@@ -7503,14 +9025,29 @@ struct Gui::Impl {
             return 0;
         }
         case position_changed: {
-            auto p = c.memory.read<WindowPos>(second);
-            if (!(p.flags & 1)) send(c, win, size, 0, (Word(p.width) & 0xffff) | (Word(p.height) << 16));
-            if (!(p.flags & 2) && !win->destroying)
-                send(c, win, move, 0, (Word(p.x) & 0xffff) | (Word(p.y) << 16));
+            const auto p = c.memory.read<WindowPos>(second);
+            if (!(p.flags & 0x1000)) send_move(c, win);
+            if (!(p.flags & 0x800) && !win->destroying) send_size(c, win);
             return 0;
         }
         case 0x2e: case 0x2f: return Va(-1); // WM_VKEYTOITEM, WM_CHARTOITEM
+        case 0x19: // WM_CTLCOLOR of 16-bit Windows
+        case 0x132: case 0x133: case 0x134: case 0x135: case 0x136: case 0x137: case 0x138: { // WM_CTLCOLOR*
+            const Word index = id == 0x133 || id == 0x134 ? 5 : id == 0x137 ? 0 : 15; // COLOR_WINDOW, COLOR_BTNFACE
+            if (auto dc = dcs.find(first); dc != dcs.end()) {
+                dc->second.ink = desktop::color(8);
+                dc->second.background = desktop::color(index);
+            }
+            return desktop::brush_base + index;
+        }
         case erase_background: return fill(first,win->area,class_table.background(win->registration));
+        case 0x7f: return first < 3 ? win->icons[first == 2 ? 0 : first] : 0; // WM_GETICON
+        case 0x80: { // WM_SETICON
+            if (first > 1) return 0;
+            const auto old = std::exchange(win->icons[first], second);
+            if (!is_child(win->style)) frame_changed(c, win);
+            return old;
+        }
         case set_text:
             win->title = !second ? std::u16string{} : ansi ? acp::decode(c.narrow(second)) : c.wide(second);
             return 1;
@@ -7528,31 +9065,73 @@ struct Gui::Impl {
         auto bytes = name.ends_with("PtrW") || name.ends_with("PtrA") ? sizeof(Va) : sizeof(Word);
         Va old{}, value = write ? c.arg(2) : 0;
         if (bytes == sizeof(Word)) value = Word(value);
+        // Pointers and handles need the LongPtr functions.
+        if (bytes == sizeof(Word) && (index == -4 || index == -6 || index == -8)) return fail(c, 1413);
         auto field = [&](auto& target) {
             old = target;
             if (write) target = value;
         };
         switch (index) {
         case -21: field(win->user); break;
-        case -20: field(win->extended); break;
-        case -16: field(win->style); break;
+        case -20: case -16: {
+            auto& target = index == -16 ? win->style : win->extended;
+            old = target;
+            if (!write) break;
+            // WM_STYLECHANGING may correct the new styles.
+            Scratch page(c.memory);
+            const std::array<Word, 2> change{target, Word(value)};
+            c.memory.write(page.address, change);
+            send(c, win, 0x7c, Va(std::int64_t(index)), page.address);
+            if (win->destroying) return Word(old);
+            target = c.memory.read<Word>(page.address + 4);
+            if (index == -16) {
+                if ((win->style & (child_style | 0x80000000u)) != child_style) win->style |= 0x04000000; // WS_CLIPSIBLINGS
+            }
+            win->extended = window_edge(win->extended, win->style);
+            if (!(win->extended & 0x80000)) { // the attributes go with WS_EX_LAYERED
+                win->theme.layered = false;
+                win->theme.color_key = win->theme.layer_flags = 0;
+                win->theme.alpha = 0;
+            }
+            c.memory.write(page.address, change[0]);
+            c.memory.write(page.address + 4, target);
+            send(c, win, 0x7d, Va(std::int64_t(index)), page.address);
+            break;
+        }
         case -12: field(win->menu); break;
         case -8:
-            if (write) return fail(c, 87);
-            old = win->parent;
+            old = win->above();
+            if (!write) break;
+            if (win->parent) return reparent(c, win, value);
+            if (value == desktop::window) value = 0;
+            if (const auto next = window(value)) {
+                for (auto w = next; w; w = window(w->owner))
+                    if (w == win) return fail(c, 87);
+            } else if (value) return fail(c, 1400);
+            win->owner = value;
             break;
         case -6: field(win->instance); break;
         case -4:
             if (write && !value) return fail(c, 87);
-            if (write) win->procedure_ansi.try_emplace(value,name.ends_with('A'));
-            field(win->proc);
-            old = class_table.procedures.encoded(old,name.ends_with('A'));
+            old = class_table.procedures.shown(win->proc, win->ansi, name.ends_with('A'));
+            if (write) {
+                const auto target = class_table.procedures.resolve(value, name.ends_with('A'));
+                const auto* system = class_table.procedures.find(target.proc);
+                win->proc = target.proc;
+                win->ansi = system ? system->ansi : target.ansi;
+            }
             break;
         default:
             if (index < 0 || std::size_t(index) + bytes > win->extra.size()) return fail(c, 1413);
             std::memcpy(&old, win->extra.data() + index, bytes);
-            if (write && win->dialog && index==8 && bytes==sizeof(Va) && value)
-                win->procedure_ansi.try_emplace(value,name.ends_with('A'));
+            if (win->dialog && index == 8 && bytes == sizeof(Va)) { // DWLP_DLGPROC
+                old = class_table.procedures.shown(old, win->dialog_ansi, name.ends_with('A'));
+                if (write) {
+                    const auto target = class_table.procedures.resolve(value, name.ends_with('A'));
+                    value = target.proc;
+                    win->dialog_ansi = target.ansi;
+                }
+            }
             if (write) std::memcpy(win->extra.data() + index, &value, bytes);
         }
         return bytes == sizeof(Va) ? old : Word(old);
@@ -7650,9 +9229,14 @@ struct Gui::Impl {
             if (!Word(c.arg(0)) || !target) return fail(c, 1444);
             return post_to(c,*target,0,Word(c.arg(1)),c.arg(2),c.arg(3),name.ends_with('A'));
         }
+        if (name == "IsWindowUnicode") {
+            const auto win = window(c.arg(0));
+            // RichEdit20A and RichEdit 1.0 are ANSI window classes.
+            return win ? !win->ansi && !(win->rich && (win->atom == 0x9d || win->atom == 0x9f)) : fail(c, 1400);
+        }
         if (window_classes::Registry::supports(name)) {
             window_classes::Ref entry;
-            if (name.find("ClassLong")!=name.npos || name.ends_with("ClassWord") || name=="IsWindowUnicode") {
+            if (name.find("ClassLong")!=name.npos || name.ends_with("ClassWord")) {
                 std::lock_guard lock(queue_mutex);
                 if (auto win=window(c.arg(0))) entry=win->registration;
             }
@@ -7689,7 +9273,7 @@ struct Gui::Impl {
             if (flags & 1) // IACE_CHILDREN
                 for (std::size_t i = 0; i < targets.size(); ++i)
                     for (const auto& [id, other] : windows)
-                        if (other->parent == targets[i] && (other->style & child_style)) targets.push_back(id);
+                        if (other->parent == targets[i]) targets.push_back(id);
             bool ok = true;
             for (auto id : targets) ok = input.associate_ex(id, c.arg(1), flags, allocate) && ok;
             return ok;
@@ -7708,12 +9292,16 @@ struct Gui::Impl {
             return accessibility::dispatch(name, c, host).value();
         }
         if (name.starts_with("Imm")) {
-            return input.dispatch(name,c,focus,[&](Va hwnd, Word id, Word flags) {
+            return input.dispatch(name,c,input_of(c).focus,[&](Va hwnd, Word id, Word flags) {
                 if (auto win=window(hwnd)) send(c,win,id,0,flags);
             });
         }
         if (name == "SetWindowsHookExW" || name == "SetWindowsHookExA" || name == "CallNextHookEx" ||
             name == "UnhookWindowsHookEx") return hooks(name, c);
+        if (user_services::supports(name)) {
+            try { return user_services::Services<Impl>{*this, c, name}.run(); }
+            catch (const MemoryFault&) { return fail(c, 998); }
+        }
         if (desktop::supports(name)) {
             try { return desktop::dispatch(name, c, screen_bounds()).value(); }
             catch (const MemoryFault&) { return fail(c, 998); }
@@ -7753,7 +9341,7 @@ struct Gui::Impl {
             name == "ExtCreateRegion" || name == "FillRgn" || name == "PaintRgn" || name == "FrameRgn" || name == "InvertRgn" ||
             name == "GetRgnBox" || name == "PtInRegion" || name == "RectInRegion" ||
             name == "GetClipRgn" || name == "SelectClipRgn" || name == "ExtSelectClipRgn" ||
-            name == "GetRandomRgn" || name == "OffsetClipRgn" ||
+            name == "GetRandomRgn" || name == "OffsetClipRgn" || name == "SetMetaRgn" || name == "GetMetaRgn" ||
             name == "GetClipBox" || name == "PtVisible" || name == "RectVisible" ||
             name == "IntersectClipRect" || name == "ExcludeClipRect") {
             try { return region_operation(name, c); }
@@ -7761,6 +9349,7 @@ struct Gui::Impl {
         }
         if (name == "CreateCompatibleDC") {
             if (c.arg(0) && !dcs.contains(c.arg(0))) return fail(c, 6);
+            if (auto rec = recordings.find(c.arg(0)); rec != recordings.end() && !rec->second.enhanced) return 0;
             const auto id = gdi_handle();
             Dc dc{nullptr, Region{{0, 0, 1, 1}}, false};
             dc.initial_bitmap = dc.bitmap = bitmaps.create_default();
@@ -7772,7 +9361,7 @@ struct Gui::Impl {
             const bool wide = name.ends_with('W');
             auto text = [&](unsigned i) -> std::u16string {
                 if (!c.arg(i)) return {};
-                auto value = wide ? c.wide(c.arg(i), 260) : utf16(c.narrow(c.arg(i), 260));
+                auto value = wide ? c.wide(c.arg(i), 260) : acp::decode(c.narrow(c.arg(i), 260));
                 for (auto& ch : value) if (ch >= u'a' && ch <= u'z') ch -= 32;
                 return value;
             };
@@ -7780,12 +9369,24 @@ struct Gui::Impl {
             // The display adapter may also be named as the driver, as
             // MONITORINFOEX.szDevice is passed by monitor enumerators.
             const bool display = driver == u"DISPLAY" || (driver.empty() && device == u"\\\\.\\DISPLAY1") ||
-                                 (driver == u"\\\\.\\DISPLAY1" && (device.empty() || device == driver));
+                                 driver == u"\\\\.\\DISPLAY1"; // whatever the device
             if (!display) return fail(c, driver.empty() && device.empty() ? 87 : 1801); // ERROR_INVALID_PRINTER_NAME
             const auto id = acquire(c, desktop(), false);
             display_dcs.insert(id);
             return id;
         }
+        if (name == "SetICMMode") {
+            // The mode is remembered only: colours are always sRGB.
+            auto dc = dcs.find(c.arg(0));
+            if (dc == dcs.end()) return fail(c, 6);
+            const auto mode = int(c.arg(1));
+            if (mode < 1 || mode > 4) return fail(c, 87);
+            if (mode == 3) return Va(dc->second.colour_management); // ICM_QUERY
+            dc->second.colour_management = mode == 4 ? 1 : mode;    // ICM_DONE_OUTSIDEDC
+            return 1;
+        }
+        // No profile is installed that could be reported.
+        if (name.starts_with("EnumICMProfiles")) return Va(-1);
         if (name == "GetICMProfileW" || name == "GetICMProfileA") {
             // (dc, size, filename): no color profile is installed for the
             // offscreen display, so there is no file to name.
@@ -7805,12 +9406,16 @@ struct Gui::Impl {
         }
         if (name == "DeleteDC") {
             auto it = dcs.find(c.arg(0));
-            if (it == dcs.end() || !it->second.initial_bitmap) return fail(c, 6);
-            bitmaps.destroy(it->second.initial_bitmap, true);
+            if (it == dcs.end()) return fail(c, 6);
+            if (const auto& win = it->second.window) {
+                win->surface->present();
+                if (win->own_dc == c.arg(0)) return 1; // stays with its window
+            }
             dcs.erase(it);
             return 1;
         }
         if (name == "CreateToolbarEx") return create_toolbar(c);
+        if (name.starts_with("ImageList_LoadImage")) return load_image_list(c, name.ends_with('A'));
         if (name == "CreateStatusWindowW" || name == "CreateStatusWindowA") {
             auto parent = window(c.arg(2));
             if (!parent || parent->destroying) return fail(c,1400);
@@ -7861,8 +9466,23 @@ struct Gui::Impl {
         if (name == "CreateWindowExW" || name == "CreateWindowExA") return create_window(c,name.ends_with('W'));
         if (name.starts_with("MessageBox")) return message_box(name, c);
         if (name == "TaskDialogIndirect") return task_dialog(c);
-        if (name == "TaskDialog") return dialogs::Task::interactive;
+        if (name == "TaskDialog") {
+            // The arguments as a TASKDIALOGCONFIG.
+            Scratch page(c.memory, 160);
+            std::array<std::byte, 160> none{};
+            c.memory.write(page.address, none);
+            c.memory.write(page.address, Word(160));
+            c.memory.write(page.address + 4, c.arg(0));
+            c.memory.write(page.address + 12, c.arg(1));
+            c.memory.write(page.address + 24, Word(c.arg(5)));
+            c.memory.write(page.address + 28, c.arg(2));
+            c.memory.write(page.address + 36, c.arg(6));
+            c.memory.write(page.address + 44, c.arg(3));
+            c.memory.write(page.address + 52, c.arg(4));
+            return nested("TaskDialogIndirect", c, {page.address, c.arg(7), 0, 0});
+        }
         if (name.starts_with("CreateDialog") || name.starts_with("DialogBox")) return dialog_box(name, c);
+        if (name == "PropertySheetW" || name == "PropertySheetA") return property_sheet(c, name.ends_with('A'));
         if (name == "GetDialogBaseUnits") {
             dialogs::Units units;
             return Word(units.width) | (Word(units.height) << 16);
@@ -7913,7 +9533,7 @@ struct Gui::Impl {
         if (name=="DispatchMessageW" || name=="DispatchMessageA") {
             auto m = c.memory.read<Message>(c.arg(0));
             if (m.id == 0x113 && m.l) {
-                c.callback(m.l, std::array<Va, 4>{m.hwnd, m.id, m.w, m.time});
+                timer_callback(c, m);
                 return 0;
             }
             auto win = window(m.hwnd);
@@ -7922,15 +9542,14 @@ struct Gui::Impl {
         if (name == "CallWindowProcW" || name == "CallWindowProcA") {
             ++stats.messages;
             auto win=window(c.arg(1));
-            const auto proc=c.arg(0);
             const bool ansi=name.ends_with('A');
-            if (const auto* system=class_table.procedures.find(proc))
-                return win ? control_message(c,win,system->atom,Word(c.arg(2)),c.arg(3),c.arg(4),ansi)
-                           : fail(c,1400);
-            bool native_ansi=ansi;
-            if (win) {
-                auto known=win->procedure_ansi.find(proc);
-                if (known!=win->procedure_ansi.end()) native_ansi=known->second;
+            const auto [proc,native_ansi]=class_table.procedures.resolve(c.arg(0),ansi);
+            if (const auto* system=class_table.procedures.find(proc)) {
+                if (!win) return fail(c,1400);
+                // The two versions of a USER control differ in their strings
+                // only. Common controls have one that takes either.
+                const bool narrow=proc==c.arg(0) && (system->atom<0x90 || system->atom==0x8002) ? system->ansi : ansi;
+                return control_message(c,win,system->atom,Word(c.arg(2)),c.arg(3),c.arg(4),narrow);
             }
             auto invoke=[&](Word message,Va w,Va l) {
                 return c.callback(proc,std::array<Va,4>{c.arg(1),message,w,l});
@@ -7942,8 +9561,16 @@ struct Gui::Impl {
         if (Va result; extension_request(name, c, result)) return result;
         if (name == "EnumFontFamiliesExW") {
             if (!dcs.contains(c.arg(0))) return fail(c, 6);
+            if (!c.arg(2)) return fail(c, 87);
+            std::optional<std::u16string> family;
+            unsigned charset = 1; // DEFAULT_CHARSET
+            if (c.arg(1)) {
+                const auto query = c.memory.read<gdi::Font>(c.arg(1));
+                charset = query.attr.charset;
+                if (query.family[0]) family = gdi::family(query);
+            }
             Scratch page(c.memory);
-            return gdi::enumerate_fonts(c, page.address);
+            return gdi::enumerate_fonts(c, page.address, family, charset, false, c.arg(2), c.arg(3), false);
         }
         if (Va result; text_request(name, c, result)) return result;
         if (name.starts_with("CreateFont")) {
@@ -7954,44 +9581,48 @@ struct Gui::Impl {
         }
         if (name == "GetStockObject") {
             auto id = gdi::stock + Word(c.arg(0));
+            if (Word(c.arg(0)) == 20) return bitmaps.create_default(); // the unnamed one every memory DC starts with
             return fonts.contains(id) || pens.contains(id) || brushes.contains(id) || palettes.contains(id) ? id : 0;
         }
-        if (Va result; curve_request(name, c, result)) return result;
         if (Va result; metafile_request(name, c, result)) return result;
         if (gdi::DrawingState::supports(name) || name == "SetTextAlign" || name == "GetTextAlign" ||
-            name == "SetStretchBltMode" || name == "SelectObject" || name == "SaveDC" || name == "RestoreDC" ||
-            name == "GetTextMetricsW" || name == "GetTextMetricsA") return drawing_state(name, c);
+            name == "SetStretchBltMode" || name == "SelectObject" || name == "SaveDC" || name == "RestoreDC") return drawing_state(name, c);
         if (name == "CreateSolidBrush") {
             auto brush = gdi_handle();
-            brushes.emplace(brush, Word(c.arg(0)) & 0xffffff);
+            brushes.emplace(brush, Word(c.arg(0)));
             return brush;
         }
         if (name == "CreateHatchBrush" || name == "CreatePatternBrush" || name == "CreateDIBPatternBrushPt" ||
-            name == "CreateBrushIndirect") {
-            // LOGBRUSH styles: BS_SOLID 0, BS_NULL 1, BS_HATCHED 2, BS_PATTERN 3, BS_DIBPATTERNPT 6.
-            Word style = 0, color = 0;
-            Va data = 0;
-            if (name == "CreateHatchBrush") { style = 2; data = c.arg(0); color = Word(c.arg(1)) & 0xffffff; }
-            else if (name == "CreatePatternBrush") { style = 3; data = c.arg(0); }
-            else if (name == "CreateDIBPatternBrushPt") { style = 6; data = c.arg(0); color = Word(c.arg(1)); }
-            else {
-                if (!c.arg(0)) return fail(c, 87);
-                struct LogBrush { Word style, color; Va hatch; };
-                const auto lb = c.memory.read<LogBrush>(c.arg(0));
-                style = lb.style; color = lb.color & 0xffffff; data = lb.hatch;
-                if (style == 6) color = lb.color & 0xffff; // DIB_RGB_COLORS or DIB_PAL_COLORS
-                if (style == 0) { auto brush = gdi_handle(); brushes.emplace(brush, color); return brush; }
-                if (style == 1) return gdi::stock + 5; // NULL_BRUSH
+            name == "CreateDIBPatternBrush" || name == "CreateBrushIndirect") {
+            // BS_SOLID 0, BS_NULL 1, BS_HATCHED 2, BS_PATTERN 3, BS_DIBPATTERN 5 (a global
+            // handle), BS_DIBPATTERNPT 6, BS_PATTERN8X8 7
+            struct LogBrush { Word style, color; Va hatch; } lb{};
+            if (name == "CreateHatchBrush") lb = {2, Word(c.arg(1)), Word(c.arg(0))};
+            else if (name == "CreatePatternBrush") lb = {3, 0, c.arg(0)};
+            else if (name == "CreateDIBPatternBrushPt") lb = {6, Word(c.arg(1)), c.arg(0)};
+            else if (name == "CreateDIBPatternBrush") lb = {5, Word(c.arg(1)), c.arg(0)};
+            else if (!c.arg(0)) return fail(c, 87);
+            else lb = c.memory.read<LogBrush>(c.arg(0));
+            if (lb.style == 2 && lb.hatch > 5) {
+                if (lb.hatch >= 12) return 0; // no error
+                lb.style = 0;  // HS_SOLIDCLR and the other device hatches are solid
             }
+            if (lb.style == 1) return gdi::stock + 5; // NULL_BRUSH
+            if (lb.style == 7) lb.style = 3;
             std::optional<gdi::Pattern> tile;
-            if (style == 2) { if (data <= 5) tile = hatch(int(data), color); }
-            else if (style == 3) tile = bitmaps.pattern(data);
-            else if (style == 6 && data && color == 0) tile = packed_dib(c.memory, data); // DIB_PAL_COLORS needs a palette
-            if (!tile) return fail(c, 87);
-            auto brush = gdi_handle();
-            const Color sample = style == 2 ? color : tile->pixels[0] & 0xffffff;
-            brushes.emplace(brush, sample);
-            patterns.emplace(brush, Patterned{std::move(*tile), style, data});
+            if (lb.style == 5) {
+                const auto address = lb.hatch ? rich_services.system(c, "GlobalLock", {lb.hatch}) : 0;
+                if (address) {
+                    tile = brush_tile(c.memory, 6, lb.color & 0xffff, address);
+                    rich_services.system(c, "GlobalUnlock", {lb.hatch});
+                }
+                lb.hatch = address;
+            } else if (lb.style == 2 || lb.style == 3 || lb.style == 6)
+                tile = brush_tile(c.memory, lb.style, lb.style == 6 ? lb.color & 0xffff : lb.color, lb.hatch);
+            if (lb.style && !tile) return fail(c, 87);
+            const auto brush = gdi_handle();
+            brushes.emplace(brush, lb.style == 0 || lb.style == 2 ? lb.color : tile->pixels[0]);
+            if (tile) patterns.emplace(brush, Patterned{std::move(*tile), lb.style == 6 ? 5 : lb.style, lb.hatch});
             return brush;
         }
         if (name == "SetBrushOrgEx" || name == "GetBrushOrgEx") {
@@ -8004,11 +9635,12 @@ struct Gui::Impl {
             if (name == "SetBrushOrgEx") origin = {int(c.arg(1)), int(c.arg(2))};
             return 1;
         }
-        if (name == "UnrealizeObject") return brushes.contains(c.arg(0)) || palettes.contains(c.arg(0)) ? 1 : fail(c, 6);
+        if (name == "UnrealizeObject") return !c.arg(0) ? 0 : brushes.contains(c.arg(0)) || palettes.contains(c.arg(0)) ? 1 : fail(c, 6);
         if (Va result; palette_request(name, c, result)) return result;
-        if (Va result; glyph_request(name, c, result)) return result;
+        if (gdi::text_query(name)) return text_query(name, c);
         if (name == "GetObjectType") {
             const auto id = c.arg(0);
+            if (!id) return fail(c, 6);
             if (auto rec = recordings.find(id); rec != recordings.end()) return rec->second.enhanced ? 12 : 4; // metafile DCs
             if (auto dc = dcs.find(id); dc != dcs.end()) return dc->second.initial_bitmap ? 10 : 3; // OBJ_MEMDC, OBJ_DC
             if (ext_pens.contains(id)) return 11; // OBJ_EXTPEN
@@ -8017,36 +9649,58 @@ struct Gui::Impl {
             if (brushes.contains(id)) return 2;
             if (palettes.contains(id)) return 5;
             if (fonts.contains(id)) return 6;
-            if (bitmaps.surface(id)) return 7;
+            if (bitmaps.contains(id)) return 7;
             if (shapes.contains(id)) return 8;
             return fail(c, 6);
         }
-        if (name == "CreatePenIndirect") {
+        if (name == "CreatePenIndirect" || name == "CreatePen") {
             // LOGPEN { style, POINT width, colour }
-            if (!c.arg(0)) return fail(c, 87);
-            return nested("CreatePen", c, {Va(c.memory.read<Word>(c.arg(0))), Va(c.memory.read<Word>(c.arg(0) + 4)),
-                                          Va(c.memory.read<Word>(c.arg(0) + 12))});
+            const bool indirect = name == "CreatePenIndirect";
+            if (indirect && !c.arg(0)) return fail(c, 87);
+            auto pen = indirect ? c.memory.read<Pen>(c.arg(0)) : Pen{Word(c.arg(0)), int(c.arg(1)), 0, Word(c.arg(2))};
+            if (pen.style == 5) return gdi::stock + 8; // NULL_PEN
+            if (pen.style > 6) pen.style = 0;
+            pen.width = pen.width == std::numeric_limits<int>::min() ? 0 : std::abs(pen.width);
+            pen.reserved = 0;
+            const auto id = gdi_handle();
+            pens.emplace(id, pen);
+            return id;
         }
         if (name == "ExtCreatePen") {
             // (style, width, LOGBRUSH, dash count, dashes)
-            const Word style = Word(c.arg(0)), width = Word(c.arg(1)), count = Word(c.arg(3));
-            const Word type = style & 0xf0000, kind = style & 0xf;
-            if ((type != 0 && type != 0x10000) || !c.arg(2) || kind > 8 || int(width) < 0) return fail(c, 87);
-            const Word brush_style = c.memory.read<Word>(c.arg(2)), color = c.memory.read<Word>(c.arg(2) + 4) & 0xffffff;
-            const Va hatch = c.memory.read<Va>(c.arg(2) + 8);
+            const Word style = Word(c.arg(0)), count = Word(c.arg(3));
+            const Word type = style & 0xf0000, kind = style & 0xf, cap = style & 0xf00, join = style & 0xf000;
+            const int width = int(c.arg(1)) == std::numeric_limits<int>::min() ? 0 : std::abs(int(c.arg(1)));
             const bool cosmetic = type == 0;
-            if (cosmetic && (width != 1 || (brush_style != 0 && brush_style != 1))) return fail(c, 87);
-            if (kind == 8 && !cosmetic) return fail(c, 87); // PS_ALTERNATE is cosmetic only
-            if (kind == 7 ? (!count || count > 16 || !c.arg(4)) : count != 0) return fail(c, 87);
-            if (brush_style > 9) return fail(c, 87);
+            if (int(count) < 0) return 0; // no error
+            if ((type != 0 && type != 0x10000) || !c.arg(2) || kind > 8 || cap > 0x200 || join > 0x2000 ||
+                (kind == 7 ? !count || count > 16 || !c.arg(4) : count != 0)) return fail(c, 87);
+            if (kind == 5) return gdi::stock + 8; // NULL_PEN
+            auto brush_style = c.memory.read<Word>(c.arg(2));
+            auto color = c.memory.read<Word>(c.arg(2) + 4);
+            const Va hatch = c.memory.read<Va>(c.arg(2) + 8);
+            // PS_INSIDEFRAME is geometric only and PS_ALTERNATE cosmetic only.
+            if (cosmetic ? int(c.arg(1)) != 1 || brush_style || kind == 6 : kind == 8) return fail(c, 87);
+            if (brush_style == 1) return gdi::stock + 8;
             std::vector<Word> dashes(count);
-            for (Word i = 0; i < count; ++i) dashes[i] = c.memory.read<Word>(c.arg(4) + 4 * i);
-            // The rasterizer knows the stock dash patterns: user styles draw
-            // dashed, alternate pixels dotted, and a null brush draws nothing.
-            const Word drawn = brush_style == 1 ? 5 : kind == 7 ? 1 : kind == 8 ? 2 : kind;
-            auto id = gdi_handle();
-            pens.emplace(id, Pen{drawn, int(width), 0, color});
-            ext_pens.emplace(id, ExtPen{style, width, brush_style, color, hatch, std::move(dashes)});
+            if (count) c.memory.read(c.arg(4), dashes.data(), count * 4);
+            if (count && (std::ranges::any_of(dashes, [](Word n) { return int(n) < 0; }) ||
+                          std::ranges::all_of(dashes, [](Word n) { return !n; }))) return fail(c, 87);
+            std::optional<gdi::Pattern> tile;
+            if (brush_style == 2 || brush_style == 3) tile = brush_tile(c.memory, brush_style, color, hatch);
+            else if (brush_style == 6) tile = brush_tile(c.memory, 6, color & 0xffff, hatch);
+            else if (brush_style == 5) {
+                if (const auto address = hatch ? rich_services.system(c, "GlobalLock", {hatch}) : 0) {
+                    tile = brush_tile(c.memory, 6, color & 0xffff, address);
+                    rich_services.system(c, "GlobalUnlock", {hatch});
+                }
+                brush_style = 6;
+            }
+            if (brush_style && !tile) return fail(c, 87);
+            if (brush_style > 2) color = 0;
+            const auto id = gdi_handle();
+            pens.emplace(id, Pen{kind, width, 0, color});
+            ext_pens.emplace(id, ExtPen{style, Word(width), brush_style, color, hatch, std::move(dashes), std::move(tile)});
             return id;
         }
         if (name == "GetDeviceGammaRamp" || name == "SetDeviceGammaRamp") {
@@ -8064,63 +9718,19 @@ struct Gui::Impl {
                 if (std::abs(int(ramp[std::size_t(i)]) - (i % 256) * 257) > 256) return fail(c, 50);
             return 1;
         }
-        if (name == "CreatePen") {
-            auto style = Word(c.arg(0)), width = Word(c.arg(1));
-            if (style > 6 || int(width) < 0) return fail(c, 87);
-            // Dashed cosmetic styles are solid above one logical unit.
-            if (width > 1 && style >= 1 && style <= 4) style = 0;
-            auto id = gdi_handle();
-            pens.emplace(id, Pen{style, int(width), 0, Word(c.arg(2)) & 0xffffff});
-            return id;
-        }
         if (name == "GetObjectW" || name == "GetObjectA") {
-            auto object = [&](const auto& data) -> Va {
-                if (!c.arg(2)) return sizeof(data);
-                if (int(c.arg(1)) < int(sizeof(data))) return 0;
-                c.memory.write(c.arg(2), data);
-                return sizeof(data);
-            };
-            auto id = c.arg(0);
-            if (auto font = fonts.find(id); font != fonts.end())
-                return name.ends_with('W') ? object(font->second) : object(gdi::ansi(font->second));
-            if (auto ext = ext_pens.find(id); ext != ext_pens.end()) {
-                // EXTLOGPEN: style, width, brush style, colour, hatch, count, entries
-                const auto& p = ext->second;
-                const Word size = Word(std::max<std::size_t>(32, 28 + 4 * p.dashes.size()));
-                if (!c.arg(2)) return size;
-                if (Word(c.arg(1)) < size) return 0;
-                std::vector<std::uint8_t> bytes(size, 0);
-                const Word head[]{p.style, p.width, p.brush_style, p.color};
-                std::memcpy(bytes.data(), head, sizeof(head));
-                std::memcpy(bytes.data() + 16, &p.hatch, 8);
-                const Word count = Word(p.dashes.size());
-                std::memcpy(bytes.data() + 24, &count, 4);
-                if (count) std::memcpy(bytes.data() + 28, p.dashes.data(), 4 * count);
-                c.memory.write(c.arg(2), bytes.data(), bytes.size());
-                return size;
-            }
-            if (auto pen = pens.find(id); pen != pens.end()) return object(pen->second);
-            if (auto palette = palettes.find(id); palette != palettes.end())
-                return object(std::uint16_t(palette->second.size())); // the entry count
-            if (bitmaps.surface(id)) return bitmaps.get_object(c);
-            if (auto brush = brushes.find(id); brush != brushes.end()) {
-                struct Brush { Word style, color; Va hatch; };
-                if (auto p = patterns.find(id); p != patterns.end()) {
-                    const Word color = p->second.style == 2 ? brush->second : p->second.style == 6 ? 0 : 0;
-                    return object(Brush{p->second.style, color, p->second.data});
-                }
-                return object(Brush{id == gdi::stock + 5 ? 1u : 0u, brush->second, 0});
-            }
-            return fail(c, 6);
+            try { return get_object(name, c); }
+            catch (const MemoryFault&) { return fail(c, 998); }
         }
         if (name == "DeleteObject") {
             auto id = c.arg(0);
+            if (!id) return 0; // no error
             if (gdi::is_stock(id)) return brushes.contains(id) || pens.contains(id) || fonts.contains(id) || palettes.contains(id);
             if (selected(id)) return 0;
             if (palettes.erase(id)) return 1;
             if (brushes.erase(id)) { patterns.erase(id); return 1; }
             ext_pens.erase(id);
-            return shapes.erase(id) || pens.erase(id) || fonts.erase(id) || bitmaps.destroy(id);
+            return shapes.erase(id) || pens.erase(id) || fonts.erase(id) || bitmaps.destroy(id, &c);
         }
         if (dc_attribute(name)) return dc_attributes(name, c);
         if (name == "DrawEdge" || name == "DrawFrameControl") {
@@ -8144,13 +9754,23 @@ struct Gui::Impl {
         }
         if (name == "FillRect" || name == "FrameRect" || name == "DrawFocusRect" || name == "GetPixel" || name == "SetPixel" ||
             name == "SetTextColor" || name == "SetBkMode" || name == "SetBkColor" ||
-            name.starts_with("GetTextExtent") || name.starts_with("DrawText") ||
+            name.starts_with("DrawText") ||
             name.starts_with("TextOut") || name.starts_with("ExtTextOut")) return draw(name, c);
-        if (name == "GetDeviceCaps")
-            return dcs.contains(c.arg(0)) ? desktop::device_caps(int(c.arg(1)), screen_bounds()) : 0;
-        if (name == "GetDC" || name == "GetWindowDC" || name == "GetDCEx" || name == "ReleaseDC") {
+        if (name == "GetDeviceCaps") {
+            if (!dcs.contains(c.arg(0))) return fail(c, 6);
+            // A Windows metafile stands for no device at all.
+            if (auto rec = recordings.find(c.arg(0)); rec != recordings.end() && !rec->second.enhanced) return c.arg(1) == 2 ? 5 : 0;
+            return desktop::device_caps(int(c.arg(1)), screen_bounds());
+        }
+        if (name == "ReleaseDC") {
+            // The window is not looked at: programs pass NULL or another one.
+            auto it = dcs.find(c.arg(1));
+            if (it == dcs.end() || !it->second.window || display_dcs.contains(c.arg(1))) return 0;
+            const auto win = it->second.window;
+            return release(c, win, false);
+        }
+        if (name == "GetDC" || name == "GetWindowDC" || name == "GetDCEx") {
             if (!c.arg(0) || c.arg(0) == desktop::window) {
-                if (name == "ReleaseDC") return desktop_dc && release(c, desktop_dc, false);
                 if (name == "GetDCEx") return extended_dc(c, desktop());
                 return acquire(c, desktop(), false);
             }
@@ -8190,19 +9810,20 @@ struct Gui::Impl {
             c.memory.write(page.address, request);
             return send(c, client, 0x220, 0, page.address);
         }
-        if (name == "GetForegroundWindow") return active_window;
-        if (name == "GetActiveWindow") return visible_input(c, active_window);
+        if (name == "GetForegroundWindow") return foreground;
+        if (name == "GetActiveWindow") return input_of(c).active;
         if (name.ends_with("DeferWindowPos")) return defer(name, c);
         if (name == "TrackMouseEvent" || name == "_TrackMouseEvent") return track(c);
         if (name == "SetCapture") return set_capture(c, c.arg(0));
-        if (name == "GetCapture") return visible_input(c, capture);
+        if (name == "GetCapture") return input_of(c).capture;
         if (name == "ReleaseCapture") { set_capture(c, 0); return 1; }
-        if (name == "SetFocus") {
-            // Focus moves only within the caller's (attached) input queue.
-            if (auto target = window(c.arg(0)); target && !shares_input(c, target)) return 0;
-            return set_focus(c, c.arg(0));
+        if (name == "SetFocus") return c.arg(0) == desktop::window ? fail(c, 5) : set_focus(c, c.arg(0));
+        if (name == "SetActiveWindow" && !c.arg(0)) {
+            const Va old = input_of(c).active;
+            set_active(c, c.thread_id(), 0);
+            return old;
         }
-        if (name == "GetFocus") return visible_input(c, focus);
+        if (name == "GetFocus") return input_of(c).focus;
         // The desktop token identifies the guest coordinate space. Keep it
         // out of the application's HWND map, focus order and presentation.
         if (c.arg(0) == desktop::window) {
@@ -8212,13 +9833,13 @@ struct Gui::Impl {
             if (name == "GetWindow") { // GW_CHILD: the topmost top-level window
                 if (Word(c.arg(1)) == 5)
                     for (auto id : order)
-                        if (auto w = window(id); !container(w) && !w->message_only) return id;
+                        if (auto w = window(id); !w->parent && !w->message_only) return id;
                 return 0;
             }
             if (name.starts_with("GetWindowLong"))
                 return int(c.arg(1)) == -16 ? 0x96000000 : 0; // WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
             if (name == "GetDpiForWindow") return desktop::dpi;
-            if (name == "GetWindowDpiAwarenessContext") return Va(-2);
+            if (name == "GetWindowDpiAwarenessContext") return desktop::Awareness::system;
             if (name == "MonitorFromWindow") return desktop::monitor;
             if (name == "GetClassNameA") return narrow_text(c, c.arg(1), int(c.arg(2)), u"#32769");
             if (name == "GetClassNameW") return copy_text(c, c.arg(1), int(c.arg(2)), u"#32769");
@@ -8261,7 +9882,7 @@ struct Gui::Impl {
                 if (!c.arg(2)) return theme::invalid_arg;
                 if (attribute == 9) { // DWMWA_EXTENDED_FRAME_BOUNDS: the window has no shadow
                     if (bytes != 16) return theme::invalid_arg;
-                    c.memory.write(c.arg(2), screen_rect(win));
+                    c.memory.write(c.arg(2), window_rect(win));
                     return 0;
                 }
                 if (attribute == 1 || attribute == 14) { // NCRENDERING_ENABLED, CLOAKED
@@ -8284,7 +9905,7 @@ struct Gui::Impl {
             }
             if (name == "DrawThemeParentBackground") {
                 if (!dcs.contains(c.arg(1))) return theme::invalid_handle;
-                if (auto parent = window(win->parent)) {
+                if (auto parent = window(win->above())) {
                     send(c, parent, erase_background, c.arg(1));
                     if (!parent->destroying) send(c, parent, 0x318, c.arg(1), 4); // WM_PRINTCLIENT
                 }
@@ -8297,22 +9918,25 @@ struct Gui::Impl {
         if (name == "GetWindow") return relative(win, Word(c.arg(1)));
         if (name == "GetAncestor") {
             if (Word(c.arg(1)) == 1) // GA_PARENT: the desktop for a top-level window
-                return win->style & child_style ? win->parent : win->message_only ? 0 : desktop::window;
+                return win->parent ? win->parent : win->message_only ? 0 : desktop::window;
             if (Word(c.arg(1)) == 2 || Word(c.arg(1)) == 3) return root(win, Word(c.arg(1)) == 3);
             return fail(c, 87);
         }
         if (name == "GetLastActivePopup") {
-            auto current = window(active_window);
-            return current && current->parent == win->hwnd ? current->hwnd : win->hwnd;
+            const auto current = window(input_of(win).active);
+            for (auto w = current; w; w = window(w->owner))
+                if (w == win) return current->hwnd;
+            return win->hwnd;
         }
-        if (name == "SetParent") return reparent(c, win);
+        if (name == "SetParent") return reparent(c, win, c.arg(1));
         if (name == "EnableWindow") return enable(c, win);
-        if (name == "IsWindowEnabled") return enabled(win);
+        if (name == "IsWindowEnabled") return !(win->style & disabled); // whatever its parent is
         if (name == "SetForegroundWindow" || name == "BringWindowToTop") return activate(c, win);
         if (name == "SetActiveWindow") {
             if (!shares_input(c, win)) return 0;
-            const auto old = active_window; // the previously active top-level window
-            return activate(c, win) ? old : 0;
+            const auto old = input_of(c).active;
+            const auto top = activation_root(win);
+            return top && set_active(c, win->thread_id, top) ? old : 0;
         }
         if (name == "GetWindowPlacement" || name == "SetWindowPlacement")
             return placement(c, win, name == "SetWindowPlacement");
@@ -8320,10 +9944,13 @@ struct Gui::Impl {
         if (name == "IsZoomed") return bool(win->style & maximized);
         if (name == "SetLayeredWindowAttributes") {
             const Word flags = Word(c.arg(3));
-            if (!(win->extended & 0x80000) || !flags || flags & ~3u) return fail(c, 87);
+            if (!(win->extended & 0x80000) || flags & ~3u) return fail(c, 87);
+            const bool first = !std::exchange(win->theme.layered, true);
             win->theme.layer_flags = flags;
             if (flags & 1) win->theme.color_key = Word(c.arg(1));
             if (flags & 2) win->theme.alpha = Word(c.arg(2)) & 255;
+            // Only now does the system show the window, so all of it is painted.
+            if (first && shown(win)) redraw(c, win, regions::rectangle(win->area), 0x85);
             return 1;
         }
         if (name=="GetClassNameA") return narrow_text(c,c.arg(1),int(c.arg(2)),win->name);
@@ -8336,8 +9963,7 @@ struct Gui::Impl {
             auto bar = Word(c.arg(1));
             if (bar > 3 || bar == 2) return fail(c, 87);
             Word mask = bar == 0 ? 0x100000 : bar == 1 ? 0x200000 : 0x300000;
-            if (c.arg(2)) win->style |= mask;
-            else win->style &= ~mask;
+            show_bars(c, win, mask, Word(c.arg(2)) != 0);
             return 1;
         }
         if (name.starts_with("SetScroll") || name.starts_with("GetScroll")) {
@@ -8362,7 +9988,26 @@ struct Gui::Impl {
                 if (name == "SetScrollInfo") return send(c, win, 0xe9, c.arg(3), c.arg(2));
             }
             if (bar >= win->scroll.size()) return fail(c, 87);
-            return win->scroll[bar].message(name, c);
+            if (name == "GetScrollInfo" && !win->scroll[bar].used && !(win->style & 0x300000)) return fail(c, 1447);
+            if (name == "GetScrollRange" && !win->scroll[bar].used && !(win->style & 0x300000) && c.arg(2) && c.arg(3)) {
+                c.memory.write(c.arg(2), 0);
+                c.memory.write(c.arg(3), 0);
+                return 1;
+            }
+            if (name.starts_with("Set")) win->scroll[bar].used = true;
+            const auto result = win->scroll[bar].message(name, c);
+            // A new range or page shows the bar if there is something to
+            // scroll and hides it otherwise, unless SIF_DISABLENOSCROLL
+            // keeps it. The built-in controls decide for themselves.
+            Word mask = 0;
+            if (name == "SetScrollRange") mask = 1;
+            else if (name == "SetScrollInfo" && c.arg(2)) mask = c.memory.read<Word>(c.arg(2) + 4);
+            if ((mask & 3) && (!win->control || win->dialog)) {
+                const auto& scroll = win->scroll[bar];
+                const bool needed = std::int64_t(scroll.high) - scroll.low >= std::max<std::int64_t>(scroll.page, 1);
+                if (needed || !(mask & 8)) show_bars(c, win, bar ? 0x200000 : 0x100000, needed);
+            }
+            return result;
         }
         if (name == "SetWindowSubclass" || name == "RemoveWindowSubclass" ||
             name == "GetWindowSubclass" || name == "DefSubclassProc") return subclass(name, c, win);
@@ -8384,11 +10029,11 @@ struct Gui::Impl {
             if (name == "RemovePropW") win->properties.erase(at);
             return data;
         }
-        if (name == "GetMenu") return win->style & child_style ? 0 : win->menu;
+        if (name == "GetMenu") return win->menu; // the control ID of a child
         if (name == "SetMenu") {
-            if ((win->style & child_style) || (c.arg(1) && !menus.contains(c.arg(1)))) return fail(c, 1401);
+            if (is_child(win->style) || (c.arg(1) && !menus.contains(c.arg(1)))) return fail(c, 1401);
             win->menu = c.arg(1);
-            win->invalidate(win->area, true);
+            frame_changed(c, win);
             return 1;
         }
         if (name == "DrawMenuBar") {
@@ -8404,7 +10049,7 @@ struct Gui::Impl {
         if (name == "TranslateAcceleratorW" || name == "TranslateAcceleratorA")
             return translate_accelerator(c,win);
         if (name == "IsChild") {
-            for (auto node = window(c.arg(1)); node && (node->style & child_style); node = window(node->parent))
+            for (auto node = window(c.arg(1)); node && is_child(node->style); node = window(node->parent))
                 if (node->parent == win->hwnd) return 1;
             return 0;
         }
@@ -8433,15 +10078,23 @@ struct Gui::Impl {
         if (name.starts_with("SendMessageTimeout") || name.starts_with("SendNotifyMessage") ||
             name.starts_with("SendMessageCallback")) return send_variant(name, c, win);
         if (name == "GetClassNameW") return copy_text(c, c.arg(1), int(c.arg(2)), win->name);
-        if (name == "GetParent") return win->parent;
+        if (name == "GetParent") {
+            const auto parent = logical_parent(win);
+            return !parent && is_child(win->style) ? desktop::window : parent;
+        }
         if (name == "GetListBoxInfo") return win->list_box ? send(c,win,0x1b2) : fail(c,1400);
         if (name == "GetDlgCtrlID") return Word(win->menu);
         if (name.starts_with("GetDlgItem") || name.starts_with("SetDlgItem") ||
             name.starts_with("SendDlgItemMessage") || name == "CheckDlgButton" ||
             name == "IsDlgButtonChecked" || name == "CheckRadioButton") return dialog_item(name, c, win);
         if (name == "EndDialog") {
-            if (!win->dialog || !win->dialog->modal || win->destroying) return fail(c, 87);
+            if (!win->dialog || win->destroying) return fail(c, 87);
             win->dialog->result = c.arg(1);
+            if (const auto owner = window(win->above());
+                owner && !owner->destroying && (owner->style & disabled)) {
+                owner->style &= ~disabled;
+                send(c, owner, 0x0a, 1);
+            }
             return 1;
         }
         if (name == "MapDialogRect") {
@@ -8456,20 +10109,50 @@ struct Gui::Impl {
         if (name == "IsDialogMessageW" || name == "IsDialogMessageA") return dialog_key(c,win,c.arg(1),name.ends_with('A'));
         if (name == "SetWindowTextW" || name=="SetWindowTextA")
             return send(c,win,set_text,0,c.arg(1),name.ends_with('A'));
-        if (name == "GetWindowTextW" || name=="GetWindowTextA")
+        if (name == "GetWindowTextW" || name=="GetWindowTextA") {
+            // The buffer starts out empty. A bad one gives no text.
+            if (int(c.arg(2)) <= 0) return 0;
+            try {
+                if (name.ends_with('A')) c.memory.write(c.arg(1), std::uint8_t{});
+                else c.memory.write(c.arg(1), char16_t{});
+            } catch (const MemoryFault&) { return fail(c, 998); }
             return send(c,win,get_text,Word(c.arg(2)),c.arg(1),name.ends_with('A'));
+        }
         // The stored caption, without sending WM_GETTEXT to the window.
         if (name == "InternalGetWindowText") return copy_text(c,c.arg(1),int(c.arg(2)),win->title);
         if (name == "GetWindowTextLengthW" || name=="GetWindowTextLengthA")
             return send(c,win,text_length,0,0,name.ends_with('A'));
+        if (name == "GetWindowWord" || name == "SetWindowWord") {
+            // Only the user data and the extra bytes of the window.
+            const auto index = int(c.arg(1));
+            const bool write = name[0] == 'S';
+            std::uint16_t old{}, value = std::uint16_t(c.arg(2));
+            if (index == -21) {
+                old = std::uint16_t(win->user);
+                if (write) win->user = (Word(win->user) & 0xffff0000u) | value;
+            } else {
+                if (index < 0 || std::size_t(index) + 2 > win->extra.size()) return fail(c, 1413);
+                std::memcpy(&old, win->extra.data() + index, 2);
+                if (write) std::memcpy(win->extra.data() + index, &value, 2);
+            }
+            return old;
+        }
         if (name.starts_with("GetWindowLong") || name.starts_with("SetWindowLong"))
             return window_data(name, c, win);
-        if (name == "SetWindowPos")
-            return position(c, win, {win->hwnd, c.arg(1), int(c.arg(2)), int(c.arg(3)),
-                                     int(c.arg(4)), int(c.arg(5)), Word(c.arg(6))});
-        if (name == "MoveWindow")
-            return position(c, win, {win->hwnd, 0, int(c.arg(1)), int(c.arg(2)),
-                                     int(c.arg(3)), int(c.arg(4)), c.arg(5) ? 0x14u : 0x1cu});
+        if (name == "SetWindowPos" || name == "MoveWindow") {
+            const bool move = name == "MoveWindow";
+            const unsigned at = move ? 1 : 2;
+            const Word flags = move ? c.arg(5) ? 0x14u : 0x1cu : Word(c.arg(6));
+            const Va after = move ? 0 : c.arg(1);
+            // The icon of a minimized top-level window is out of sight and stays there.
+            const bool parked = (win->style & minimized) && !win->parent && win->outer.left == -32000 && win->outer.top == -32000;
+            // Behind a window that is no sibling: accepted without effect.
+            if (const auto other = window(after); other && !(flags & 4) && other != win &&
+                (other->parent != win->parent || other->message_only != win->message_only)) return 1;
+            return position(c, win, {win->hwnd, after, std::clamp(int(c.arg(at)), -32768, 32767),
+                                     std::clamp(int(c.arg(at + 1)), -32768, 32767), std::clamp(int(c.arg(at + 2)), 0, 32767),
+                                     std::clamp(int(c.arg(at + 3)), 0, 32767), flags | (parked ? 3u : 0u)});
+        }
         if (name == "ShowWindow") {
             const bool was = win->style & visible;
             display(c, win, Word(c.arg(1)));
@@ -8480,7 +10163,7 @@ struct Gui::Impl {
             return 1;
         }
         if (name == "GetClientRect" || name == "GetWindowRect") {
-            c.memory.write(c.arg(1), name == "GetClientRect" ? win->area : screen_rect(win));
+            c.memory.write(c.arg(1), name == "GetClientRect" ? win->area : window_rect(win));
             return 1;
         }
         if (name == "SetWindowRgn") {
@@ -8494,11 +10177,7 @@ struct Gui::Impl {
             }
             win->shape = std::move(shape);
             for (auto& [id, dc] : dcs)
-                if (dc.window == win && !dc.painting) {
-                    dc.system = regions::rectangle(win->area);
-                    if (win->shape) dc.system = regions::combine(dc.system, *win->shape, 1);
-                    dc.select(dc.application);
-                }
+                if (dc.window == win && !dc.painting) limit(dc, regions::rectangle(canvas(win)));
             if (c.arg(2)) win->invalidate(win->area, true);
             return 1;
         }
@@ -8514,23 +10193,26 @@ struct Gui::Impl {
             dest->second = *win->shape;
             return regions::kind(dest->second);
         }
-        if (name == "GetWindowDC" || name == "GetDC" || name == "BeginPaint")
-            return acquire(c, win, name == "BeginPaint");
-        if (name == "ReleaseDC" || name == "EndPaint") return release(c, win, name == "EndPaint");
-        if (name == "UpdateWindow") {
-            update(c, win, true);
+        if (name == "GetWindowDC" || name == "GetDC" || name == "BeginPaint") {
+            const auto id = acquire(c, win, name == "BeginPaint", name != "GetWindowDC");
+            if (name == "GetWindowDC") from_corner(win, id);
+            return id;
+        }
+        if (name == "EndPaint") return release(c, win, true);
+        if (name == "UpdateWindow") { // like RedrawWindow, it includes the children
+            redraw(c, win, regions::rectangle(win->area), 0x100);
             return 1;
         }
-        if (name == "GetDCEx") return extended_dc(c, win);
+        if (name == "GetDCEx") {
+            const auto id = extended_dc(c, win);
+            if (id && (c.arg(2) & 1)) from_corner(win, id); // DCX_WINDOW
+            return id;
+        }
         if (name == "RedrawWindow" || name == "InvalidateRgn" || name == "ValidateRgn" ||
             name == "GetUpdateRect" || name == "GetUpdateRgn") return damage(name, c, win);
         if (name == "InvalidateRect" || name == "ValidateRect") {
             const auto rect = c.arg(1) ? c.memory.read<Rect>(c.arg(1)) : win->area;
-            if (name == "InvalidateRect") win->invalidate(rect, Word(c.arg(2)) != 0);
-            else {
-                subtract(win->dirty, rect);
-                if (win->dirty.empty()) win->erase = false;
-            }
+            redraw(c, win, regions::rectangle(rect), name == "ValidateRect" ? 8 : Word(c.arg(2)) ? 5 : 1);
             return 1;
         }
         throw std::logic_error("missing GUI service " + std::string(name));
@@ -8573,25 +10255,36 @@ shell_images::Handles Gui::shell_icon(shell_images::Glyph glyph,unsigned flags) 
     return impl_->bitmaps.shell_icon(glyph,flags);
 }
 
+Va Gui::shell_list(int side) {
+    Impl::Guard guard(impl_->user);
+    return impl_->bitmaps.shell_list(side);
+}
+void Gui::bind_shell_lists(std::function<Va(int side)> allocate) { impl_->bitmaps.bind_shell_lists(std::move(allocate)); }
+Va Gui::shell_glyph(shell_images::Glyph glyph,int width,int height) {
+    Impl::Guard guard(impl_->user);
+    return impl_->bitmaps.shell_glyph(glyph,width,height);
+}
+
 bool Gui::supports(std::string_view name) {
+    if (user_services::supports(name)) return true;
     if (name.find(window_classes::Procedures::suffix) != name.npos) return true;
     if (Impl::dc_attribute(name) || name == "DrawEdge" || name == "DrawFrameControl") return true;
     constexpr std::string_view entries[]{
         "GetMenu", "SetMenu", "GetSystemMenu", "DrawMenuBar", "TrackPopupMenu", "TrackPopupMenuEx", "EndMenu",
         "GetMenuCheckMarkDimensions",
         "TranslateAcceleratorW", "TranslateAcceleratorA", "SetKeyboardState",
-        "CreateStatusWindowW", "CreateStatusWindowA", "CreateToolbarEx", "CreateUpDownControl",
+        "CreateStatusWindowW", "CreateStatusWindowA", "CreateToolbarEx", "ImageList_LoadImageA", "ImageList_LoadImageW", "CreateUpDownControl",
         "InitCommonControls", "InitCommonControlsEx", "RegisterWindowMessageW", "FindWindowW", "FindWindowExW",
         "SetWindowPos", "MoveWindow", "ClientToScreen", "ScreenToClient", "MapWindowPoints", "IsChild",
         "GetWindowThreadProcessId", "GetDpiForWindow", "MonitorFromWindow", "EnumDisplayMonitors", "GetDeviceCaps",
         "GetWindowDpiAwarenessContext", "GetDesktopWindow", "SetCursorPos", "ClipCursor", "GetClipCursor",
         "GetCursorInfo", "GetPhysicalCursorPos", "SetPhysicalCursorPos",
         "CreateWindowExW", "CreateWindowExA", "DefWindowProcA", "CallWindowProcA",
-        "DestroyWindow", "ShowWindow", "OpenIcon", "IsWindow", "IsWindowVisible", "GetParent", "GetClassNameW",
+        "DestroyWindow", "ShowWindow", "OpenIcon", "IsWindow", "IsWindowUnicode", "IsWindowVisible", "GetParent", "GetClassNameW",
         "GetListBoxInfo",
         "GetOpenFileNameW", "GetOpenFileNameA", "GetSaveFileNameW", "GetSaveFileNameA", "CommDlgExtendedError",
         "TaskDialogIndirect", "TaskDialog", "MessageBoxW", "MessageBoxA", "MessageBoxExW",
-        "MessageBoxExA", "MessageBoxIndirectW", "MessageBoxIndirectA",
+        "MessageBoxExA", "MessageBoxIndirectW", "MessageBoxIndirectA", "MessageBoxTimeoutW", "MessageBoxTimeoutA",
         "GetDlgCtrlID", "GetDlgItem", "SetFocus", "GetFocus", "CreateDialogParamW",
         "CreateDialogIndirectParamW", "DialogBoxParamW", "DialogBoxIndirectParamW", "EndDialog",
         "CreateDialogParamA", "CreateDialogIndirectParamA", "DialogBoxParamA", "DialogBoxIndirectParamA",
@@ -8613,7 +10306,7 @@ bool Gui::supports(std::string_view name) {
         "DeleteMetaFile", "GetMetaFileBitsEx", "SetMetaFileBitsEx", "CopyMetaFileW", "CopyMetaFileA",
         "PlayMetaFile", "GetMetaFileW", "GetMetaFileA",
         "GetDeviceGammaRamp", "SetDeviceGammaRamp",
-        "CreatePropertySheetPageW", "CreatePropertySheetPageA", "DestroyPropertySheetPage",
+        "CreatePropertySheetPageW", "CreatePropertySheetPageA", "DestroyPropertySheetPage", "PropertySheetW", "PropertySheetA",
         "GetComboBoxInfo", "GetMenuBarInfo", "GetMenuItemRect", "AnimateWindow", "UpdateLayeredWindow",
         "UpdateLayeredWindowIndirect", "LoadCursorFromFileW", "LoadCursorFromFileA",
         "SetScrollInfo", "GetScrollInfo", "SetScrollRange", "GetScrollRange", "GetScrollPos",
@@ -8631,12 +10324,12 @@ bool Gui::supports(std::string_view name) {
         "GetWindowLongPtrW", "SetWindowLongPtrW", "GetWindowLongW", "SetWindowLongW",
         "GetWindowTextW", "InternalGetWindowText", "SetWindowTextW", "GetWindowTextLengthW", "GetClientRect", "GetWindowRect",
         "RegisterWindowMessageA", "FindWindowA", "FindWindowExA",
-        "GetWindowLongPtrA", "SetWindowLongPtrA", "GetWindowLongA", "SetWindowLongA",
+        "GetWindowLongPtrA", "SetWindowLongPtrA", "GetWindowLongA", "SetWindowLongA", "GetWindowWord", "SetWindowWord",
         "SetWindowTextA", "GetWindowTextLengthA", "SendMessageA", "SendMessageTimeoutA",
         "PostMessageA", "GetMessageA", "PeekMessageA", "DispatchMessageA",
         "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW", "WaitMessage",
         "DispatchMessageW", "TranslateMessage", "DefWindowProcW", "CallWindowProcW",
-        "CreateDCW", "CreateDCA", "CreateICW", "CreateICA", "GetICMProfileW", "GetICMProfileA",
+        "CreateDCW", "CreateDCA", "CreateICW", "CreateICA", "GetICMProfileW", "GetICMProfileA", "SetICMMode", "EnumICMProfilesW", "EnumICMProfilesA",
         "CreatePalette", "CreateHalftonePalette",
         "GetPaletteEntries", "SetPaletteEntries", "AnimatePalette", "ResizePalette", "GetNearestPaletteIndex",
         "SelectPalette", "RealizePalette", "GetSystemPaletteEntries", "GetSystemPaletteUse", "SetSystemPaletteUse",
@@ -8659,11 +10352,11 @@ bool Gui::supports(std::string_view name) {
         "GetCharWidthFloatA", "GetCharABCWidthsW", "GetCharABCWidthsA", "GetCharABCWidthsFloatW",
         "GetCharABCWidthsFloatA", "GetCharABCWidthsI", "GetCharWidthI", "GetGlyphOutlineW", "GetGlyphOutlineA",
         "GetOutlineTextMetricsW", "GetOutlineTextMetricsA", "GetFontData", "GetCharacterPlacementW",
-        "GetWorldTransform", "SetWorldTransform", "ModifyWorldTransform",
+        "PlgBlt", "GetTransform", "SetVirtualResolution",
         "EnumFontFamiliesW", "EnumFontFamiliesA", "EnumFontFamiliesExA", "TranslateCharsetInfo",
         "AddFontResourceExW", "AddFontResourceExA", "AddFontResourceW", "AddFontResourceA",
         "RemoveFontResourceExW", "RemoveFontResourceExA", "RemoveFontResourceW", "RemoveFontResourceA",
-        "AddFontMemResourceEx", "RemoveFontMemResourceEx", "DrawTextA", "DrawTextExA", "TabbedTextOutW",
+        "AddFontMemResourceEx", "RemoveFontMemResourceEx", "TabbedTextOutW",
         "TabbedTextOutA", "GetTabbedTextExtentW", "GetTabbedTextExtentA", "GrayStringW", "GrayStringA",
         "DrawStateW", "DrawStateA", "DrawIcon", "InvertRect",
         "ChooseColorW", "ChooseColorA", "ChooseFontW", "ChooseFontA", "FindTextW", "FindTextA",
@@ -8687,24 +10380,23 @@ bool Gui::supports(std::string_view name) {
         "EnumFontFamiliesExW", "CreateFontW", "CreateFontA", "CreateFontIndirectW", "CreateFontIndirectA", "GetStockObject",
         "SetTextAlign", "GetTextAlign",
         "CreateCompatibleDC", "DeleteDC", "SetStretchBltMode",
-        "SelectObject", "SaveDC", "RestoreDC", "GetTextMetricsA", "GetTextMetricsW",
-        "GetTextExtentPointW", "GetTextExtentPointA", "GetTextExtentPoint32A", "GetTextExtentExPointW",
-        "GetTextExtentExPointA", "CreatePen", "GetObjectW", "GetObjectA", "CreateSolidBrush", "DeleteObject", "FillRect", "FrameRect", "GetPixel", "SetPixel", "SetTextColor",
-        "CreateHatchBrush", "CreatePatternBrush", "CreateDIBPatternBrushPt", "CreateBrushIndirect",
+        "SelectObject", "SaveDC", "RestoreDC", 
+        "CreatePen", "GetObjectW", "GetObjectA", "CreateSolidBrush", "DeleteObject", "FillRect", "FrameRect", "GetPixel", "SetPixel", "SetTextColor",
+        "CreateHatchBrush", "CreatePatternBrush", "CreateDIBPatternBrushPt", "CreateDIBPatternBrush", "CreateBrushIndirect", "SetMetaRgn", "GetMetaRgn",
         "SetBrushOrgEx", "GetBrushOrgEx", "UnrealizeObject", "GetObjectType", "DrawFocusRect",
-        "SetBkMode", "SetBkColor", "GetTextExtentPoint32W", "TextOutW", "TextOutA",
-        "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW"
+        "SetBkMode", "SetBkColor", "TextOutW", "TextOutA",
+        "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW", "DrawTextA", "DrawTextExA"
     };
     return std::ranges::find(entries, name) != std::end(entries) || spooler::supports(name) || characters::supports(name) || stations::supports(name) || accessibility::supports(name) || dde::supports(name) || desktop::supports(name) ||
            desktop::Display::supports(name) || desktop::Awareness::supports(name) ||
            window_classes::Registry::supports(name) || gdi::DrawingState::supports(name) ||
            Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name) ||
-           gdi::paths::Paths::supports(name) || gdi::text_info::supports(name) || richedit::supports(name) ||
+           gdi::text_query(name) || gdi::paths::supports(name) || gdi::text_info::supports(name) || richedit::supports(name) || richedit::Services::supports(name) ||
            gdi::extras::supports(name);
 }
 
-std::optional<Va> Gui::dispatch(std::string_view name, Call& c) {
-    if (!supports(name)) return std::nullopt;
+std::optional<Va> Gui::dispatch(std::string_view name, Call& c, bool known) {
+    if (!known && !supports(name)) return std::nullopt;
     Impl::Guard guard(impl_->user);
     try {
         if (name.find(window_classes::Procedures::suffix) != name.npos) return impl_->direct(name, c);
@@ -8728,6 +10420,7 @@ Va Gui::wait_for_input(Call& c, unsigned count, unsigned mask, unsigned flags, u
 
 void Gui::bind_procedures(const std::function<Va(std::string_view, std::string_view)>& allocate) {
     Impl::Guard guard(impl_->user);
+    impl_->register_service = allocate;
     impl_->class_table.procedures.bind([&](std::u16string_view klass, std::string_view encoding) {
         std::string_view library = "user32.dll";
         for (const auto& item : window_classes::standard_classes)
@@ -8812,8 +10505,21 @@ void Gui::show_window(bool enabled, std::shared_ptr<presentation::Endpoint> endp
     impl_->endpoint = enabled ? std::move(endpoint) : nullptr;
 }
 
-void Gui::library_loaded(std::string_view library) {
+void Gui::bind_richedit(richedit::Hooks hooks) {
     Impl::Guard guard(impl_->user);
+    impl_->bind_richedit(std::move(hooks));
+}
+
+void Gui::library_loaded(std::string_view library, Va base) {
+    Impl::Guard guard(impl_->user);
+    if (library == "user32.dll") impl_->class_table.user_module = base;
+    if (library == "comctl32.dll") {
+        // Version 6 registers every class; InitCommonControlsEx is optional.
+        impl_->class_table.common_module = base;
+        impl_->common_controls |= 0xffff;
+    }
+    // On Windows these import comctl32.
+    if (library == "shell32.dll" || library == "comdlg32.dll") impl_->common_controls |= 0xffff;
     impl_->common_controls |= richedit::library_classes(library);
 }
 

@@ -40,6 +40,7 @@ std::optional<Va> InitOnce::dispatch(std::string_view name, Call& c, Va thread) 
         const auto context = c.arg(2);
         if ((context & 3) || (flags == failed && context) ||
             (flags != 0 && flags != failed && flags != asynchronous)) return fail();
+        if (!state && flags == failed) return fail(31); // nothing was begun
         if (state != (flags == asynchronous ? async_pending : sync_pending)) return fail();
         publish(flags == failed ? 0 : context | complete);
         return 1;
@@ -74,18 +75,20 @@ std::optional<Va> InitOnce::dispatch(std::string_view name, Call& c, Va thread) 
         changed_.wait(lock);
     }
 
+    // The callback gets the caller's own context pointer, and sees what is
+    // stored there. Without one it still gets somewhere to write.
     // Never hold the process monitor across guest code. Other objects can
     // finish, including an independently initialized object in this callback.
     lock.unlock();
     Va slot = 0, context = 0;
     bool ok = false;
     try {
-        slot = vm_.allocate(sizeof(Va),true);
-        if (slot) {
-            ok = static_cast<unsigned>(c.callback(c.arg(1),std::array<Va,3>{once,c.arg(2),slot})) != 0;
-            context = memory.read<Va>(slot);
-            vm_.release(slot);
+        if (!output) slot = vm_.allocate(sizeof(Va),true);
+        if (const auto target = output ? output : slot) {
+            ok = static_cast<unsigned>(c.callback(c.arg(1),std::array<Va,3>{once,c.arg(2),target})) != 0;
+            context = memory.read<Va>(target);
         }
+        if (slot) vm_.release(slot);
     } catch (...) {
         if (slot) vm_.release(slot);
         lock.lock();
@@ -95,12 +98,11 @@ std::optional<Va> InitOnce::dispatch(std::string_view name, Call& c, Va thread) 
     lock.lock();
     if (!ok || (context & 3)) {
         publish(0);
-        if (!slot) return fail(8);
+        if (!output && !slot) return fail(8);
         if (ok) return fail();
         return 0; // callback's last error belongs to the guest
     }
     publish(context | complete);
-    if (output) memory.write(output,context);
     return 1;
 }
 

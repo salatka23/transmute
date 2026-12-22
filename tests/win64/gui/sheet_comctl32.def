@@ -1,0 +1,4 @@
+LIBRARY COMCTL32.dll
+EXPORTS
+    InitCommonControlsEx
+    PropertySheetW

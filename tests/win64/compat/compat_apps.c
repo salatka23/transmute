@@ -221,7 +221,11 @@ int entry(void) {
     fn section = get("gdi32", "CreateDIBSection"), remove = get("gdi32", "DeleteObject");
     handle dib = (handle)section(0, header, 0, &bits, (u64)0, (u64)0);
     if (!dib || !bits || !remove(dib)) return 40;
+    // Masks may overlap, as on Windows, but not be absent.
     header[10] = 0xff;
+    dib = (handle)section(0, header, 0, &bits, (u64)0, (u64)0);
+    if (!dib || !remove(dib)) return 41;
+    header[10] = header[11] = header[12] = 0;
     if (section(0, header, 0, &bits, (u64)0, (u64)0)) return 41;
 
     // Failures as documented: nothing to cancel, no symlink privilege,

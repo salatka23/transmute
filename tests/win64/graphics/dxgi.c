@@ -129,7 +129,7 @@ int entry(void) {
         if (((u8*)&basic)[i]!=((u8*)&card)[i]) return 7;
     if (ENUM(adapter,7,0,output) || ENUM(adapter,7,1,other)!=NOT_FOUND || other ||
         !same(output,6,&adapter_id,adapter) || !same(output,0,&output_id,output)) return 8;
-    hwnd=CreateWindowExW(0,W("STATIC"),W("Adapter"),0,0,0,12,8,0,0,GetModuleHandleW(0),0);
+    hwnd=CreateWindowExW(0,W("STATIC"),W("Adapter"),0x80000000,0,0,12,8,0,0,GetModuleHandleW(0),0);
     if (!hwnd || IsWindowVisible(hwnd) || !(dc=GetDC(hwnd)) || !display_modes()) return 9;
     handle associated;
     if (ASSOC((handle)1,0)!=INVALID_CALL || !ASSOC(hwnd,8) ||

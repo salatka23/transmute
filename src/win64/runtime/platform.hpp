@@ -32,6 +32,12 @@ public:
         std::lock_guard lock(mutex_);
         return tokens_.contains(handle);
     }
+    // SetTokenInformation(TokenDefaultDacl): an ACL that GetTokenInformation
+    // then returns for this token.
+    void token_dacl(Va handle, std::vector<std::uint8_t> acl) {
+        std::lock_guard lock(mutex_);
+        default_dacls_[handle] = std::move(acl);
+    }
     // Handlers registered with SetConsoleCtrlHandler, most recent first, or
     // nothing when a Ctrl+C is ignored.
     std::optional<std::vector<Va>> console_handlers(unsigned event);
@@ -44,6 +50,7 @@ private:
     std::mutex mutex_;
     std::map<Va,unsigned> thread_modes_;
     std::map<Va,unsigned> tokens_;
+    std::map<Va,std::vector<std::uint8_t>> default_dacls_; // by token
     std::set<unsigned> impersonating_; // thread ids after ImpersonateSelf
     Va next_token_ = 0x60000;
     std::vector<Va> console_handlers_;

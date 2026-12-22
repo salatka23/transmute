@@ -33,8 +33,9 @@ StreamOutput format_common_stream(Call&, std::string_view name, bool text_mode);
 // count destination code units. Indirect arguments are a guest Win64 va_list.
 Va format_user(Call& call, bool wide, bool indirect);
 // The same conversions rendered to text, with arguments from slot first on
-// (SHLWAPI wnsprintf and wvnsprintf).
-std::u16string format_user_text(Call& call, Va format, unsigned first, bool wide, bool indirect);
+// (SHLWAPI wnsprintf and wvnsprintf), at most `limit` characters of it. The
+// narrow form gives one unit for each byte.
+std::u16string format_user_text(Call& call, Va format, unsigned first, bool wide, bool indirect, std::size_t limit);
 
 // Render one indexed FormatMessage insertion without exposing a host va_list.
 std::u16string format_insert(Call&, std::u16string_view spec, Va value, bool wide);

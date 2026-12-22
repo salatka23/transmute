@@ -81,10 +81,14 @@ public:
     bool keyed_event(const std::shared_ptr<void>& event, Va key, bool release, unsigned milliseconds);
     // NtAlertThreadByThreadId: a one-shot flag of the thread.
     bool alert(unsigned thread);
+    bool known_thread(unsigned thread); // running, or ended with a handle open
     bool wait_alert(unsigned milliseconds);
     // An APC with three arguments; false when the thread has ended.
     bool queue_apc(Va thread, Va callback, std::span<const Va> arguments);
     bool apc_pending() const;
+    // Call `wake` whenever an APC is queued to this thread, for a wait outside
+    // the monitor. It runs under the monitor lock. Empty ends the wait.
+    void interrupt_with(std::function<void()> wake);
     // Run the calling thread's queued APCs; false when there were none.
     bool test_alert(Call& call);
     unsigned thread_id();

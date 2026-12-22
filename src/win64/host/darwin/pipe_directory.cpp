@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
@@ -27,7 +29,13 @@ namespace {
 using Word = std::uint32_t;
 constexpr Word request_magic = 0x31515054, reply_magic = 0x31525054;
 constexpr std::size_t name_limit = 256;
-constexpr char prefix[] = "pipe-";
+constexpr char prefix[] = "pipe-"; // then the process and a random part, in hex
+
+// Whether the process that a socket's name gives has ended.
+bool orphan(const std::string& name) {
+    const auto process = static_cast<pid_t>(std::strtoul(name.c_str()+sizeof prefix-1,nullptr,16));
+    return process <= 0 || (kill(process,0) && errno == ESRCH);
+}
 
 struct RequestHeader { Word magic, kind, access, process, units; };
 struct ReplyHeader { Word magic, error, direction, instances, inbound, outbound, timeout, process, message; };
@@ -116,8 +124,16 @@ void PipeDirectory::serve() {
     if (pipe(wake_)) throw FileError(4,"create pipe directory wakeup");
     for (int fd : wake_) fcntl(fd,F_SETFD,FD_CLOEXEC);
     char name[32];
-    std::snprintf(name,sizeof name,"%s%08x%08x",prefix,arc4random(),arc4random());
-    listener_ = socket_at(where,name,true);
+    std::snprintf(name,sizeof name,"%s%x-%08x%08x",prefix,static_cast<unsigned>(getpid()),arc4random(),arc4random());
+    // Others see the name only once the socket listens: until then it refuses
+    // connections, as the socket of a process that has ended does.
+    const auto unready = std::string("new-") + name;
+    listener_ = socket_at(where,unready,true);
+    if (listener_ >= 0 && renameat(where,unready.c_str(),where,name)) {
+        unlinkat(where,unready.c_str(),0);
+        close(listener_);
+        listener_ = -1;
+    }
     if (listener_ < 0) {
         for (int& fd : wake_) { close(fd); fd = -1; }
         throw FileError(31,"publish named pipes");
@@ -209,12 +225,18 @@ PipeDirectory::Offer PipeDirectory::ask(const Request& request) {
         std::erase(names,name_);
     }
     for (const auto& name : names) {
-        const Fd connection(socket_at(where,name,false));
-        if (connection.value < 0) {
-            // The process that listened here has ended without cleaning up.
-            if (errno == ECONNREFUSED) unlinkat(where,name.c_str(),0);
-            continue;
+        int opened = socket_at(where,name,false);
+        // A live process refuses only while its queue is full.
+        for (int i = 0; opened < 0 && errno == ECONNREFUSED && i < 200; ++i) {
+            if (orphan(name)) {
+                unlinkat(where,name.c_str(),0); // it ended without cleaning up
+                break;
+            }
+            usleep(5000);
+            opened = socket_at(where,name,false);
         }
+        const Fd connection(opened);
+        if (connection.value < 0) continue;
         if (!same_user(connection.value)) continue;
         const RequestHeader header{request_magic,request.kind,request.access,request.process,Word(request.name.size())};
         if (!transmit(connection.value,&header,sizeof header) ||

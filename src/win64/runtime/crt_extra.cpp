@@ -25,9 +25,7 @@ constexpr Va weof = 0xffff;
 constexpr Va crt_eof = 0xffffffffu; // (int)-1 as a Win64 return value
 constexpr Va intptr_failure = ~Va{}; // (intptr_t)-1 from _spawn*/_cwait
 
-constexpr Name conversions[]{"mbrtowc","wcrtomb","mbrlen","btowc","wctob","mbsinit","__strncnt",
-                             "_mbschr","_mbsspn","_mbsnbicmp_l","_mbsnbicmp","_ismbblead","_ismbbtrail",
-                             "_ismbblead_l","_ismbbtrail_l"};
+constexpr Name conversions[]{"mbrtowc","wcrtomb","mbrlen","btowc","wctob","mbsinit","__strncnt"};
 constexpr Name wide_streams[]{"fgetwc","fputwc","fputws","ungetwc","getwc","putwc","fgetws","_putws",
                               "fwprintf","fwprintf_s","getwchar","_fgetwchar","_fputwchar"};
 constexpr Name console[]{"_getch","_getche","_getwch","_getwche","_kbhit","_putch","_putwch","_ungetch",
@@ -39,7 +37,8 @@ constexpr Name strings[]{"strtok","wcsncat","_wcsrev","_strrev","strcoll","wcsco
                          "wcstoimax","wcstoumax","_byteswap_ulong","_byteswap_ushort","_byteswap_uint64",
                          "_lfind","_lsearch","_stricoll","_wcsicoll","_strcoll_l","_wcscoll_l",
                          "abs","labs","llabs","_abs64","_strcmpi","wcstok","_splitpath","_wsplitpath",
-                         "_splitpath_s","_wsplitpath_s","_makepath_s","_wmakepath_s"};
+                         "_splitpath_s","_wsplitpath_s","_makepath_s","_wmakepath_s",
+                         "_makepath","_wmakepath"};
 constexpr Name environment_names[]{"getenv_s","_wgetenv_s","_get_narrow_winmain_command_line",
                              "_get_wide_winmain_command_line","_dupenv_s","_wdupenv_s"};
 constexpr Name file_names[]{"_getdrive","_getdcwd","_wgetdcwd","_findfirst64","_findnext64","_wfindfirst64",
@@ -270,37 +269,6 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             while (n < c.arg(1) && m.read<char>(c.arg(0)+n)) ++n;
             return n;
         }
-        // The ANSI code page is UTF-8, which the CRT's MBCS tables treat
-        // as single-byte: no byte is a DBCS lead or trail byte.
-        if (name.starts_with("_ismbblead") || name.starts_with("_ismbbtrail")) return 0;
-        if (name == "_mbschr") {
-            const auto ch = static_cast<unsigned>(c.arg(1));
-            if (ch > 0xff) return 0;
-            for (Va p = c.arg(0);; ++p) {
-                const auto v = m.read<std::uint8_t>(p);
-                if (v == ch) return p;
-                if (!v) return 0;
-            }
-        }
-        if (name == "_mbsspn") {
-            const auto set = c.narrow(c.arg(1));
-            Va n = 0;
-            while (true) {
-                const auto v = m.read<char>(c.arg(0)+n);
-                if (!v || set.find(v) == set.npos) return n;
-                ++n;
-            }
-        }
-        if (name == "_mbsnbicmp_l" || name == "_mbsnbicmp") {
-            for (Va i = 0; i < c.arg(2); ++i) {
-                int a = m.read<std::uint8_t>(c.arg(0)+i), b = m.read<std::uint8_t>(c.arg(1)+i);
-                if (a >= 'A' && a <= 'Z') a += 32;
-                if (b >= 'A' && b <= 'Z') b += 32;
-                if (a != b) return static_cast<Va>(static_cast<std::int64_t>(a < b ? -1 : 1));
-                if (!a) break;
-            }
-            return 0;
-        }
         if (name == "btowc") {
             const auto ch = static_cast<std::int32_t>(c.arg(0));
             if (ch == -1 || ch < 0 || ch > 0xff) return weof;
@@ -402,14 +370,16 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
         const Va standard_out = crt_data("_iob")+48, standard_in = crt_data("_iob");
         auto text_mode = [&](Va file) { return streams_.text_mode(file).value_or(true); };
         auto put = [&](char16_t wc, Va file) -> bool {
+            const auto unicode = streams_.unicode_mode(file);
             if (!text_mode(file)) {
+                if (unicode && wc == u'\n' && (failed(stdio("fputc",{'\r',file})) || failed(stdio("fputc",{0,file})))) return false;
                 return !failed(stdio("fputc",{Va(wc & 0xff),file})) && !failed(stdio("fputc",{Va(wc >> 8),file}));
             }
             std::string bytes;
             {
                 std::lock_guard lock(extra_.mutex);
                 auto& state = extra_.wide[file];
-                if (!utf8_ctype) {
+                if (!utf8_ctype && !unicode) {
                     if (wc > 0xff) { set_errno(e_ilseq); return false; }
                     bytes.push_back(char(wc));
                 } else if (state.high) {
@@ -435,6 +405,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
                     if (it->second.low) return std::exchange(it->second.low,0);
                 }
             }
+            if (streams_.unicode_mode(file)) return stdio("transmute.fgetwc",{file}) & 0xffff;
             auto byte = [&]() -> int { return static_cast<int>(stdio("fgetc",{file})); };
             const int first = byte();
             if (first < 0) return weof;
@@ -476,7 +447,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             const auto wc = static_cast<std::uint16_t>(c.arg(0));
             const auto file = c.arg(1);
             if (wc == weof || !file) return weof;
-            if (text_mode(file) && wc <= (utf8_ctype ? 0x7f : 0xff)) {
+            if (text_mode(file) && !streams_.unicode_mode(file) && wc <= (utf8_ctype ? 0x7f : 0xff)) {
                 if (!failed(stdio("ungetc",{wc,file}))) return wc;
             }
             std::lock_guard lock(extra_.mutex);
@@ -624,7 +595,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             auto delimiter = [&](char ch) { return delimiters.find(ch) != delimiters.npos; };
             char ch;
             while ((ch = m.read<char>(s)) && delimiter(ch)) ++s;
-            if (!ch) { m.write<Va>(context,0); return 0; }
+            if (!ch) { m.write<Va>(context,s); return 0; }
             Va end = s;
             while ((ch = m.read<char>(end)) && !delimiter(ch)) ++end;
             if (ch) { m.write<char>(end,0); m.write<Va>(context,end+1); }
@@ -669,13 +640,16 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
         if (name == "strxfrm" || name == "wcsxfrm") {
             const bool wide = name == "wcsxfrm";
             const auto dst = c.arg(0), count = c.arg(2);
+            if ((!dst && count) || !c.arg(1)) { set_errno(e_inval); return 0x7fffffff; }
             if (wide) {
                 const auto text = c.wide(c.arg(1),1u<<24);
-                if (dst && text.size() < count) m.write(dst,text.c_str(),(text.size()+1)*2);
+                if (text.size() < count) m.write(dst,text.c_str(),(text.size()+1)*2);
+                else if (count) { m.write<char16_t>(dst,0); set_errno(e_range); }
                 return text.size();
             }
             const auto text = c.narrow(c.arg(1),1u<<24);
-            if (dst && text.size() < count) m.write(dst,text.c_str(),text.size()+1);
+            if (text.size() < count) m.write(dst,text.c_str(),text.size()+1);
+            else if (count) { m.write<char>(dst,0); set_errno(e_range); }
             return text.size();
         }
         auto forward = [&](Name target) -> std::optional<Va> {
@@ -758,7 +732,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             auto delimiter = [&](char16_t ch) { return delimiters.find(ch) != delimiters.npos; };
             char16_t ch;
             while ((ch = m.read<char16_t>(s)) && delimiter(ch)) s += 2;
-            if (!ch) { m.write<Va>(context,0); return 0; }
+            if (!ch) { m.write<Va>(context,s); return 0; }
             Va end = s;
             while ((ch = m.read<char16_t>(end)) && !delimiter(ch)) end += 2;
             if (ch) { m.write<char16_t>(end,0); m.write<Va>(context,end+2); }
@@ -788,11 +762,13 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
                 return 0;
             };
             auto make = [&]<class Text>(auto read) -> Va {
-                // _makepath_s(path, size, drive, dir, fname, ext)
-                const auto dst = c.arg(0), size = c.arg(1);
+                // _makepath_s(path, size, drive, dir, fname, ext); no size in _makepath
+                const unsigned drive = secure ? 2 : 1;
+                const auto dst = c.arg(0), size = secure ? c.arg(1) : ~Va{};
                 if (!dst || !size) { set_errno(e_inval); return e_inval; }
-                const auto text = make_path<Text>(read(c.arg(2)),read(c.arg(3)),read(c.arg(4)),read(c.arg(5)));
-                if (text.size() >= size) {
+                const auto text = make_path<Text>(read(c.arg(drive)),read(c.arg(drive+1)),read(c.arg(drive+2)),read(c.arg(drive+3)));
+                if (text.size() >= size) { // what fits stays there, behind an empty string
+                    m.write(dst,text.data(),(size-1)*sizeof(text[0]));
                     m.write(dst,typename Text::value_type{});
                     set_errno(e_range);
                     return e_range;
@@ -869,12 +845,13 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
         }
         // getenv_s(size_t* required, T* buffer, size_t count, const T* name)
         const auto required = c.arg(0), buffer = c.arg(1), count = c.arg(2), variable = c.arg(3);
-        if (!required || !variable || (!buffer && count)) { set_errno(e_inval); return e_inval; }
+        if (!required || (!buffer && count)) { set_errno(e_inval); return e_inval; }
         m.write<Va>(required,0);
         if (buffer && count) {
             if (wide) m.write<char16_t>(buffer,0);
             else m.write<char>(buffer,0);
         }
+        if (!variable) return 0;
         const auto value = env_.get(wide ? c.wide(variable) : utf16(c.narrow(variable)));
         if (!value) return 0;
         if (wide) {
@@ -937,7 +914,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
                 if (first) {
                     std::vector<FileInfo> entries;
                     try {
-                        entries = files_.find(wide ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0))));
+                        entries = files_.find(wide ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0))),true);
                     } catch (const FileError& e) {
                         set_errno(file_errno(e.code));
                         return ~Va{};
@@ -1164,6 +1141,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             if (failed(fd)) return secure ? Va(m.read<unsigned>(stdio("_errno",{}))) : 0;
             const auto file = stdio("_fdopen",{fd,temp_narrow("w+b")});
             if (!file) { stdio("_close",{fd}); return secure ? e_mfile : 0; }
+            streams_.mark_temporary(file);
             if (secure) { m.write<Va>(c.arg(0),file); return 0; }
             return file;
         }
@@ -1221,6 +1199,17 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             if (exists_file(path)) return path;
             return std::nullopt;
         };
+        // Without an interpreter in the prefix, a command that only names a
+        // program and its arguments still runs, as cmd.exe would run it.
+        auto plain_command = [&](const std::u16string& command) {
+            bool quoted = false;
+            for (const auto ch : command) {
+                if (ch == u'"') quoted = !quoted;
+                else if (ch == u'%' || ch == u'\n' || (!quoted && std::u16string_view(u"<>|&^()").find(ch) != std::u16string_view::npos))
+                    return false;
+            }
+            return command.find_first_not_of(u" \t") != command.npos;
+        };
         // CreateProcessW with optional standard handles and environment.
         auto spawn = [&](const std::u16string& application, const std::u16string& command,
                          Va environment, std::array<Va,3>* handles, Va& thread) -> Va {
@@ -1230,7 +1219,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
                 m.write<std::uint32_t>(startup+60,0x100);
                 for (unsigned i = 0; i < 3; ++i) m.write<Va>(startup+80+8*i,(*handles)[i]);
             }
-            const auto app = temp_wide(application), line = temp_wide(command);
+            const auto app = application.empty() ? 0 : temp_wide(application), line = temp_wide(command);
             const Va flags = environment ? 0x400 : 0;
             if (!process("CreateProcessW",{app,line,0,0,1,flags,environment,0,startup,info})) return 0;
             thread = m.read<Va>(info+8);
@@ -1242,11 +1231,11 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
                 if (!shell) set_errno(e_noent);
                 return shell ? 1 : 0;
             }
-            if (!shell) { set_errno(e_noent); return crt_eof; }
             const auto command = name == "_wsystem" ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0)));
+            if (!shell && !plain_command(command)) { set_errno(e_noent); return crt_eof; }
             stdio("fflush",{0});
             Va thread{};
-            const auto child = spawn(*shell,u"cmd.exe /c " + command,0,nullptr,thread);
+            const auto child = shell ? spawn(*shell,u"cmd.exe /c " + command,0,nullptr,thread) : spawn(u"",command,0,nullptr,thread);
             if (!child) { set_errno(e_noent); return crt_eof; }
             process("CloseHandle",{thread});
             const auto code = wait(child);
@@ -1260,7 +1249,8 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             const bool reading = !mode.empty() && mode[0] == 'r';
             if (mode.empty() || (mode[0] != 'r' && mode[0] != 'w')) { set_errno(e_inval); return 0; }
             const auto shell = interpreter();
-            if (!shell) { set_errno(e_noent); return 0; }
+            const auto command = wide ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0)));
+            if (!shell && !plain_command(command)) { set_errno(e_noent); return 0; }
             const auto ends = temp(nullptr,16), attributes = temp(nullptr,24);
             m.write<std::uint32_t>(attributes,24);
             m.write<std::uint32_t>(attributes+16,1);
@@ -1270,9 +1260,8 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
                                      process("GetStdHandle",{Va(std::uint32_t(-11))}),
                                      process("GetStdHandle",{Va(std::uint32_t(-12))})};
             handles[reading ? 1 : 0] = reading ? write_end : read_end;
-            const auto command = wide ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0)));
             Va thread{};
-            const auto child = spawn(*shell,u"cmd.exe /c " + command,0,&handles,thread);
+            const auto child = shell ? spawn(*shell,u"cmd.exe /c " + command,0,&handles,thread) : spawn(u"",command,0,&handles,thread);
             process("CloseHandle",{reading ? write_end : read_end});
             if (!child) { process("CloseHandle",{reading ? read_end : write_end}); set_errno(e_noent); return 0; }
             process("CloseHandle",{thread});
@@ -1289,7 +1278,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             {
                 std::lock_guard lock(extra_.mutex);
                 auto it = extra_.pipes.find(c.arg(0));
-                if (it == extra_.pipes.end()) { set_errno(e_inval); return crt_eof; }
+                if (it == extra_.pipes.end()) { set_errno(9); return crt_eof; } // EBADF
                 child = it->second;
                 extra_.pipes.erase(it);
             }

@@ -1,6 +1,7 @@
 #include "win64/runtime/text.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/runtime/collation.hpp"
 #include "win64/runtime/files.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -8,6 +9,12 @@
 #include <array>
 #include <cstring>
 #include <string>
+
+// The macOS SDK ships only some headers of its ICU library.
+extern "C" {
+std::int32_t u_toupper(std::int32_t);
+std::int32_t u_tolower(std::int32_t);
+}
 
 namespace transmute::win64 {
 namespace {
@@ -129,7 +136,7 @@ Va code_page_info(Call& c, std::string_view name) {
         const char16_t replacement = cp == 65001 ? u'\ufffd' : u'?';
         std::memcpy(info.data()+18,&replacement,2);
         std::memcpy(info.data()+20,&cp,4);
-        std::string_view label = cp == 65001 ? "Unicode (UTF-8)" :
+        std::string_view label = cp == 65001 ? "65001 (UTF-8)" :
             cp == 1252 ? "Western European (Windows)" : cp == 437 ? "OEM United States" : "US-ASCII";
         const bool wide = name.ends_with('W');
         size = wide ? 544 : 284;
@@ -322,14 +329,10 @@ char16_t Text::change_case(char16_t ch, bool upper) {
         if (!upper && ch >= u'A' && ch <= u'Z') return ch + 32;
         return ch;
     }
-    auto s = CFStringCreateMutable(nullptr,0);
-    const UniChar value = ch;
-    CFStringAppendCharacters(s,&value,1);
-    if (upper) CFStringUppercase(s,nullptr);
-    else CFStringLowercase(s,nullptr);
-    if (CFStringGetLength(s) == 1) ch = CFStringGetCharacterAtIndex(s,0);
-    CFRelease(s);
-    return ch;
+    // The letters of Turkish keep their case without its rules.
+    if (ch == 0x130 || ch == 0x131) return ch;
+    const auto other = upper ? u_toupper(ch) : u_tolower(ch);
+    return other > 0 && other < 0x10000 ? static_cast<char16_t>(other) : ch;
 }
 
 bool Text::supports(std::string_view name) {
@@ -358,8 +361,8 @@ std::optional<Va> Text::dispatch(std::string_view name, Call& c) {
             constexpr std::size_t unlimited=std::size_t{1}<<28;
             auto read=[&](Va address) { return wide ? c.wide(address,unlimited) : utf16(c.narrow(address,unlimited)); };
             auto a=read(dst), b=read(src);
-            if (name.starts_with("lstrcmpi")) { a=fold_case(a); b=fold_case(b); }
-            return static_cast<unsigned>((a>b)-(a<b));
+            const auto order=collation::compare(a,b,name.starts_with("lstrcmpi") ? collation::ignore_case : 0,"en-US");
+            return static_cast<unsigned>((order>0)-(order<0));
         }
         if (!src || !dst) return 0;
         const int n=name.starts_with("lstrcpyn") ? static_cast<int>(c.arg(2)) : int(max_length);
@@ -400,7 +403,11 @@ std::optional<Va> Text::dispatch(std::string_view name, Call& c) {
         constexpr std::uint32_t starts=0x00100000, ends=0x00200000, from_start=0x00400000, from_end=0x00800000;
         const auto flags=static_cast<std::uint32_t>(c.arg(0));
         const auto source_count=static_cast<int>(c.arg(2)), value_count=static_cast<int>(c.arg(4));
-        if ((flags!=starts && flags!=ends && flags!=from_start && flags!=from_end) || !c.arg(1) || !c.arg(3) ||
+        if (c.arg(1) && c.arg(3) && flags!=starts && flags!=ends && flags!=from_start && flags!=from_end) {
+            c.error(1004);
+            return UINT32_MAX;
+        }
+        if (!c.arg(1) || !c.arg(3) ||
             source_count < -1 || value_count < -1) { c.error(87); return UINT32_MAX; }
         auto read=[&](Va at,int n) { return n < 0 ? c.wide(at) : input<char16_t>(c,at,n); };
         auto source=read(c.arg(1),source_count), value=read(c.arg(3),value_count);

@@ -46,12 +46,16 @@ EXPECTED = {
     "accelerators": b"GUI accelerator tables OK\n",
     "rebar": b"GUI rebars and toolbars OK\n",
     "buttons": b"GUI dialog buttons and integers OK\n",
+    "faces": b"GUI faces OK\n",
     "controls": b"GUI common controls OK\n",
     "subclass": b"GUI subclass chains OK\n",
     "icons": b"GUI icons and guest cursors OK\n",
     "bitmaps": b"GUI bitmaps and image lists OK\n",
     "geometry": b"Direct2D geometry and DrawText OK\n",
     "d2d": b"Direct2D DC draw and text OK\n",
+    "canvas": b"Direct2D canvas OK\n",
+    "owndc": b"window device contexts OK\n",
+    "uniscribe": b"Uniscribe OK\n",
     "dwrite": b"DirectWrite layout and hit tests OK\n",
     "ime": b"GUI input composition and cancellation OK\n",
     "regions": b"GUI clipping and redraw OK\n",
@@ -121,7 +125,7 @@ def run(runner, image, scratch, signing_wrapper=None):
             if signing_wrapper:
                 cmd = ["sh", signing_wrapper, runner, scratch, *cmd[1:]]
             env = os.environ.copy()
-            if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "taskdlg", "tips", "hooks", "geometry", "d2d", "dwrite", "ime", "regions", "menus", "dialogs", "bitmaps", "icons", "buttons", "classes", "message_acp", "listbox", "tree", "progress", "dialog_acp", "window_owner", "listview", "listedit", "combo", "accelerators", "rebar", "controls", "subclass", "events", "related", "text", "clipboard", "com"):
+            if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "taskdlg", "tips", "hooks", "geometry", "d2d", "canvas", "owndc", "uniscribe", "dwrite", "ime", "regions", "menus", "dialogs", "bitmaps", "icons", "buttons", "classes", "message_acp", "listbox", "tree", "progress", "dialog_acp", "window_owner", "listview", "listedit", "combo", "accelerators", "rebar", "controls", "subclass", "events", "related", "text", "clipboard", "com", "faces"):
                 home = Path(root) / ".home"
                 home.mkdir()
                 env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))
@@ -148,6 +152,8 @@ def run(runner, image, scratch, signing_wrapper=None):
                 assert s["windows"] == s["callbacks"] == 0, s
             if image.stem in ("d2d", "geometry"):
                 assert s["windows"] == 0 and s["live_d2d_objects"] == s["live_dwrite_objects"] == 0, s
+            if image.stem == "canvas":
+                assert s["windows"] == 1 and s["live_d2d_objects"] == 0, s
             if image.stem == "dwrite":
                 assert s["windows"] == 0 and s["live_dwrite_objects"] == 0 and s["services"] >= 40, s
             if image.stem == "ime":
@@ -179,10 +185,10 @@ def run(runner, image, scratch, signing_wrapper=None):
             if image.stem == "accelerators":
                 assert s["windows"] == 1 and s["callbacks"] >= 28 and s["messages"] >= 28, s
             if image.stem == "combo":
-                assert s["windows"] == 7 and s["callbacks"] >= 20, s
+                assert s["windows"] == 8 and s["callbacks"] >= 20, s
                 assert s["messages"] >= 140 and s["paints"] >= 2, s
             if image.stem == "rebar":
-                assert s["windows"] == 8 and s["callbacks"] >= 25, s
+                assert s["windows"] == 10 and s["callbacks"] >= 25, s
                 assert s["messages"] >= 165 and s["paints"] >= 1, s
             if image.stem == "listview":
                 assert s["windows"] == 5 and s["callbacks"] >= 25, s

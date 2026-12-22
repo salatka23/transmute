@@ -506,9 +506,11 @@ void PeReader::exceptions() {
         if (!start && !end && !prior_end) continue;
         // GNU ld also emits zero-length entries for empty functions, either
         // directly after the previous function or, after section padding,
-        // further on (VLC's libvlccore.dll). They never match a PC, so the
-        // lookup's binary search passes over them wherever they sit.
-        if (start == end && start >= prior_end) continue;
+        // further on (VLC's libvlccore.dll), or behind the function that
+        // starts at the same place (LAVFilters' avcodec-lav-61.dll). They
+        // never match a PC, so the lookup's binary search passes over them
+        // wherever they sit.
+        if (start == end && (start >= prior_end || start == prior_start)) continue;
         // lld lists a function again when identical functions were folded
         // (blender.exe). Either entry describes the same code.
         if (i && start == prior_start && end == prior_end) continue;

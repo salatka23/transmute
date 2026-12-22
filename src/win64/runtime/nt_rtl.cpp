@@ -59,8 +59,6 @@ constexpr Forward forwards[]{
     {"RtlSetHeapInformation",K,"HeapSetInformation",Result::Status},
     {"RtlQueryHeapInformation",K,"HeapQueryInformation",Result::Status},
     {"RtlSetSearchPathMode",K,"SetSearchPathMode",Result::Status},
-    {"RtlInitBarrier",K,"InitializeSynchronizationBarrier",Result::Status},
-    {"RtlDeleteBarrier",K,"DeleteSynchronizationBarrier",Result::Zero},
     {"RtlCreateSecurityDescriptor",A,"InitializeSecurityDescriptor",Result::Status},
     {"RtlValidSecurityDescriptor",A,"IsValidSecurityDescriptor",Result::Same},
     {"RtlLengthSecurityDescriptor",A,"GetSecurityDescriptorLength",Result::Same},
@@ -522,26 +520,40 @@ std::span<const CoreOps::Entry> CoreOps::nt_rtl() {
             return Dword(invoke(x,B,"WaitOnAddress",{x.arg(0),x.arg(1),size,wait})) ? 0 : timed_out;
         });
     };
-    // SYNCHRONIZATION_BARRIER keeps its state in the caller's 32 bytes:
-    // threads per phase, threads still missing, phase number.
-    static constexpr Handler barrier_create = [](Context& x) -> Va { // (barrier, threads, spins)
-        const auto threads = x.arg32(1);
-        if (!x.arg(0) || std::int32_t(threads) <= 0 || std::int32_t(x.arg32(2)) < -1) return x.fail(87);
-        const std::array<Dword,8> state{threads,threads,0,0,0,0,0,0};
+    // SYNCHRONIZATION_BARRIER (32 bytes) keeps its state in the caller's
+    // memory: threads per phase, threads still missing, phase number and
+    // waiting threads that a deletion waits for.
+    static constexpr auto barrier_fill = [](Context& x) {
+        const std::array<Dword,8> state{x.arg32(1),x.arg32(1),0,0,0,0,0,0};
         x.m.write(x.arg(0),state.data(),sizeof state);
+    };
+    static constexpr Handler barrier_create = [](Context& x) -> Va { // (barrier, threads, spins)
+        if (!x.arg(0) || std::int32_t(x.arg32(1)) <= 0 || std::int32_t(x.arg32(2)) < -1) return x.fail(87);
+        barrier_fill(x);
         return 1;
     };
-    static constexpr Handler barrier_enter = [](Context& x) -> Va {
+    static constexpr Handler nt_barrier_create = [](Context& x) -> Va {
+        return native(x,[&]() -> Va {
+            if (!x.arg(0)) return nt::invalid_parameter;
+            barrier_fill(x);
+            return 0;
+        });
+    };
+    static constexpr Handler barrier_enter = [](Context& x) -> Va { // (barrier, flags)
         const auto at = x.arg(0);
+        if (!at) return 0;
+        // The Win32 function opts out of safe deletion, the native one in.
+        const bool counted = x.name.starts_with("Rtl") ? x.arg32(1) & 0x10000 : !(x.arg32(1) & 4);
         Dword phase{};
         bool last{};
         {
             std::lock_guard lock(x.r.core_mutex_);
             phase = x.m.read<Dword>(at+8);
             const auto missing = x.m.read<Dword>(at+4)-1;
-            x.m.write(at+4,missing ? missing : x.m.read<Dword>(at));
-            if (!missing) x.m.write(at+8,phase+1);
             last = !missing;
+            x.m.write(at+4,missing ? missing : x.m.read<Dword>(at));
+            if (last) x.m.write(at+8,phase+1);
+            else if (counted) x.m.write(at+12,x.m.read<Dword>(at+12)+1);
         }
         if (last) {
             invoke(x,B,"WakeByAddressAll",{at+8});
@@ -551,9 +563,25 @@ std::span<const CoreOps::Entry> CoreOps::nt_rtl() {
         x.m.write(expected.address,phase);
         while (x.m.read<Dword>(at+8) == phase)
             if (!Dword(invoke(x,B,"WaitOnAddress",{at+8,expected.address,4,none}))) break;
+        if (counted) {
+            {
+                std::lock_guard lock(x.r.core_mutex_);
+                x.m.write(at+12,x.m.read<Dword>(at+12)-1);
+            }
+            invoke(x,B,"WakeByAddressAll",{at+12});
+        }
         return 0;
     };
-    static constexpr Handler barrier_delete = [](Context&) -> Va { return 1; };
+    static constexpr Handler barrier_delete = [](Context& x) -> Va {
+        const auto at = x.arg(0);
+        if (!at) return 1;
+        const auto expected = scratch(x,4);
+        while (const auto waiting = x.m.read<Dword>(at+12)) {
+            x.m.write(expected.address,waiting);
+            if (!Dword(invoke(x,B,"WaitOnAddress",{at+12,expected.address,4,none}))) break;
+        }
+        return 1;
+    };
 
     // RTL_RESOURCE (0x60 bytes): a reader-writer lock whose owner may take
     // it again. ActiveCount is at 68 (-n: held exclusively n times) and the
@@ -1218,7 +1246,7 @@ std::span<const CoreOps::Entry> CoreOps::nt_rtl() {
         {T,"RtlQueryPerformanceFrequency",forward},{T,"RtlQueryUnbiasedInterruptTime",forward},
         {T,"RtlGetProductInfo",forward},{T,"RtlLockHeap",forward},{T,"RtlUnlockHeap",forward},{T,"RtlCompactHeap",forward},
         {T,"RtlGetProcessHeaps",forward},{T,"RtlSetHeapInformation",forward},{T,"RtlQueryHeapInformation",forward},
-        {T,"RtlSetSearchPathMode",forward},{T,"RtlInitBarrier",forward},{T,"RtlDeleteBarrier",forward},
+        {T,"RtlSetSearchPathMode",forward},{T,"RtlInitBarrier",nt_barrier_create},{T,"RtlDeleteBarrier",barrier_delete},
         {T,"RtlCreateSecurityDescriptor",forward},{T,"RtlValidSecurityDescriptor",forward},
         {T,"RtlLengthSecurityDescriptor",forward},{T,"RtlAbsoluteToSelfRelativeSD",forward},
         {T,"RtlSelfRelativeToAbsoluteSD",forward},{T,"RtlGetControlSecurityDescriptor",forward},

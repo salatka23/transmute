@@ -66,13 +66,26 @@ inline unsigned kind(const Region& shape) {
 }
 
 struct Limit {};
+constexpr std::size_t max_rects = 65536;
+
+// Whether the rectangles are what combine makes: bands from top to bottom,
+// each with parts of one height that do not touch, from left to right.
+inline bool banded(const Region& shape) {
+    for (std::size_t i = 0; i < shape.size(); ++i) {
+        const auto r = shape[i];
+        if (r.empty()) return false;
+        if (!i) continue;
+        const auto before = shape[i - 1];
+        if (r.top == before.top ? r.bottom != before.bottom || r.left <= before.right : r.top < before.bottom) return false;
+    }
+    return true;
+}
 
 // Sweep horizontal bands between all vertical endpoints. At each x, toggle
 // membership in the left and/or right operand. Input rectangles within a
 // shape never overlap. Coalesce identical bands so adjacent tiles form a
 // single rectangle, including after aliasing CombineRgn(dst, dst, ...).
 inline Region combine(const Region& a, const Region& b, unsigned mode) {
-    constexpr std::size_t max_rects = 8192;
     if (a.size() > max_rects || b.size() > max_rects) throw Limit{};
     if (mode == 5) return a;
     if (mode == 1 && (a.empty() || b.empty())) return {};
@@ -86,7 +99,10 @@ inline Region combine(const Region& a, const Region& b, unsigned mode) {
     }
     std::ranges::sort(ys);
     ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
-    if (ys.size() * (a.size() + b.size()) > (8u << 20)) throw Limit{};
+    // Bands in order need one pass, other shapes a look at every rectangle.
+    const bool ordered[2]{banded(a), banded(b)};
+    std::size_t next_band[2]{};
+    if (ys.size() * ((ordered[0] ? 0 : a.size()) + (ordered[1] ? 0 : b.size())) > (8u << 20)) throw Limit{};
     // Masks index the four cases neither, left, right, and both.
     constexpr unsigned masks[]{0, 8, 14, 6, 2};
     const auto mask = masks[mode];
@@ -98,6 +114,15 @@ inline Region combine(const Region& a, const Region& b, unsigned mode) {
         events.clear();
         row.clear();
         auto add = [&](const Region& shape, unsigned bit) {
+            auto& at = next_band[bit - 1];
+            if (ordered[bit - 1]) {
+                while (at < shape.size() && shape[at].bottom <= top) ++at;
+                for (auto i = at; i < shape.size() && shape[i].top <= top; ++i) {
+                    events.emplace_back(shape[i].left, bit);
+                    events.emplace_back(shape[i].right, bit);
+                }
+                return;
+            }
             for (auto r : shape) if (r.top <= top && top < r.bottom && !r.empty()) {
                 events.emplace_back(r.left, bit);
                 events.emplace_back(r.right, bit);
@@ -153,7 +178,7 @@ inline Region normalized(const Region& rows) {
         if (extend) {
             for (std::size_t j = previous; j < result.size(); ++j) result[j].bottom = top + 1;
         } else {
-            if (result.size() + row.size() > 8192) throw Limit{};
+            if (result.size() + row.size() > max_rects) throw Limit{};
             previous = result.size();
             result.insert(result.end(), row.begin(), row.end());
         }

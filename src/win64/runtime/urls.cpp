@@ -474,55 +474,47 @@ String format_time(const SystemTime& t) {
     return out;
 }
 
-Word decimal(View digits) {
-    unsigned number = 0;
-    for (auto c : digits) {
-        if (!digit(c)) fail(invalid);
-        number = number * 10 + c - '0';
-    }
-    return Word(number);
-}
-
+// Dates come in the three forms of RFC 9110 and in many almost like them. So
+// any run of letters or digits counts and any other character separates: a
+// weekday by name or number, then day, month, year and the time, or month,
+// day, the time and the year. What follows does not matter.
 SystemTime parse_time(View text) {
-    SystemTime t{};
-    View day_name, month, clock;
-    const auto comma = text.find(',');
-    if (comma == text.npos) {
-        // ANSI C asctime, with a space-padded day of the month.
-        if (text.size() != 24 || text[3] != ' ' || text[7] != ' ' || text[10] != ' ' || text[19] != ' ')
-            fail(invalid);
-        day_name = text.substr(0, 3);
-        month = text.substr(4, 3);
-        t[3] = decimal(text[8] == ' ' ? text.substr(9, 1) : text.substr(8, 2));
-        clock = text.substr(11, 8);
-        t[0] = decimal(text.substr(20, 4));
-    } else {
-        day_name = text.substr(0, comma);
-        text.remove_prefix(comma + 1);
-        if (!text.starts_with(u' ') || !text.ends_with(u" GMT")) fail(invalid);
-        text.remove_prefix(1);
-        if (text.size() == 24 && day_name.size() == 3 && text[2] == ' ' && text[6] == ' ' && text[11] == ' ') {
-            // RFC 1123
-            t[0] = decimal(text.substr(7, 4));
-            clock = text.substr(12, 8);
-        } else if (text.size() == 22 && day_name.size() > 3 && text[2] == '-' && text[6] == '-' && text[9] == ' ') {
-            // RFC 850, using a fixed century window so the result is repeatable.
-            const auto year = decimal(text.substr(7, 2));
-            t[0] = Word(year + (year < 70 ? 2000 : 1900));
-            clock = text.substr(10, 8);
-        } else fail(invalid);
-        t[3] = decimal(text.substr(0, 2));
-        month = text.substr(3, 3);
+    std::vector<View> words;
+    const auto letter = [](char16_t c) { return (c | 32) >= 'a' && (c | 32) <= 'z'; };
+    for (std::size_t i = 0; i < text.size();) {
+        auto end = i;
+        while (end < text.size() && (digit(text[i]) ? digit(text[end]) : letter(text[end]))) ++end;
+        if (end > i) words.push_back(text.substr(i, end - i));
+        i = std::max(end, i + 1);
     }
-    if (clock[2] != ':' || clock[5] != ':') fail(invalid);
-    t[4] = decimal(clock.substr(0, 2));
-    t[5] = decimal(clock.substr(3, 2));
-    t[6] = decimal(clock.substr(6, 2));
-    for (unsigned i = 0; i < std::size(months); ++i)
-        if (equals(months[i], month)) t[1] = Word(i + 1);
-    t[2] = weekday(t);
-    const auto full = weekdays[t[2]];
-    if (!equals(day_name, day_name.size() == 3 ? full.substr(0, 3) : full)) fail(invalid);
+    if (words.size() < 7) fail(invalid);
+    const auto number = [](View word) {
+        unsigned value = 0;
+        for (auto c : word) {
+            if (!digit(c) || value > 9999) fail(invalid);
+            value = value * 10 + c - '0';
+        }
+        return Word(value);
+    };
+    const auto named = [](View word, const auto& names) {
+        for (unsigned i = 0; i < std::size(names); ++i)
+            if (word.size() >= 3 && equals(names[i].substr(0, 3), word.substr(0, 3))) return Word(i);
+        fail(invalid);
+    };
+    const auto month = [&](View word) { return digit(word[0]) ? number(word) : Word(named(word, months) + 1); };
+    SystemTime t{};
+    t[2] = digit(words[0][0]) ? number(words[0]) : named(words[0], weekdays);
+    const bool year_last = !digit(words[1][0]);
+    t[1] = month(words[year_last ? 1 : 2]);
+    t[3] = number(words[year_last ? 2 : 1]);
+    const auto written = words[year_last ? 6 : 3];
+    t[0] = number(written);
+    if (written.size() <= 2) t[0] += t[0] < 80 ? 2000 : 1900;
+    for (unsigned i = 0; i < 3; ++i) t[4 + i] = number(words[(year_last ? 3 : 4) + i]);
+    if (!t[0] || t[0] > 30828 || !t[1] || t[1] > 12 || t[2] > 6 || !t[3] || t[3] > 31 ||
+        t[4] > 23 || t[5] > 59 || t[6] > 59) fail(invalid);
+    using namespace std::chrono;
+    if (!(year{t[0]}/std::chrono::month{t[1]}/day{t[3]}).ok()) fail(invalid); // no 31 February
     return t;
 }
 

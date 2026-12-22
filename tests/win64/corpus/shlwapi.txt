@@ -1,0 +1,29 @@
+on path: no yes yes
+file spec 1 0, same root 1 0 0
+long name 0 1 1
+server 1 0, share 1 0
+icon [C:\a b\x.dll] -12
+icon [C:\a, b\x.dll] 3
+icon [x.ico] 0
+icon [x.ico] 0
+characters 3 1 4 8 0
+suffix .tar.gz no
+url C:\a b/c
+url c:\a%20b
+url \\host\share\x
+url d:\x
+span 4 4 2
+compare -1 0 0
+append abcd, mnemonic Save & Quit Q
+convert 6 0 11
+set 0 0
+open 0 yes, 0 user, 0 machine, 0 default, machine
+close 0
+copy 0 machine
+path C:\Windows\notepad.exe from %SystemRoot%\notepad.exe
+thread 1 1 1 2 41
+reference 1 0 yes 2
+released 0 no
+search 0 1 2, 80004002 0, 0 1
+shared shared 1
+system 1 0 1

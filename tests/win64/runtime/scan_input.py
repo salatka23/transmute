@@ -51,12 +51,13 @@ def reference(crt):
         row(label, -1, error=error)
 
     nums = b" \t-128 +32767 -2147483648 -9223372036854775808 18446744073709551615"
-    row("signed limits and LLP64", 5, integer(-128, 1), integer(32767, 2), -(1 << 31),
+    # msvcrt.dll has no hh size: the second h undoes the first.
+    row("signed limits and LLP64", 5, integer(-128, 4 if crt == "msvcrt" else 1), integer(32767, 2), -(1 << 31),
         integer(-(1 << 63), 8), integer((1 << 64)-1, 8), len(nums))
     row("va_list integer bases", 8, -15, 63, 31, 15, 10, 255, -1, integer(0xabcd, 8))
     row("pointer and integer modifiers", 7, integer(0x1ffffffff, 8), b"x", 0xffffffff,
         integer(-77, 8), integer(88, 8), integer(-99, 8), integer(65535, 8))
-    row("width, count and percent", 4, -12, integer(5, 1), 34, 7, integer(10, 2), b"8", integer(13, 8))
+    row("width, count and percent", 4, -12, integer(5, 4 if crt == "msvcrt" else 1), 34, 7, integer(10, 2), b"8", integer(13, 8))
     row("floating precisions", 6, struct.pack("<f", 1.25), struct.pack("<d", -250.0),
         struct.pack("<f", .5), struct.pack("<d", 6.0), struct.pack("<d", -0.0), 30, b"!")
     # Slightly above a binary32 midpoint. Rounding via binary64 would lose the final bit.
@@ -79,16 +80,16 @@ def reference(crt):
     row("short final field", 1, 9)
     row("secure suppression and sizes", 3, b"ABC\0", b"de", 89, 13)
     row("secure va_list", 4, b"a", b"bc\0", b"d\0", 89)
-    row("short string buffer", 0, error=34)
-    row("short character buffer", 1, 1, error=34)
-    row("short scanset buffer", 0, error=34)
+    row("short string buffer", 0, b"\0bc", error=34) # only the first element is cleared
+    row("short character buffer", 1, 1, b"\0B", error=34)
+    row("short scanset buffer", 0, b"\x00234", error=34)
     fail("zero character capacity")
     row("UTF-8 to UTF-16", 4, wide("猫\0"), wide("ç"), wide("é"), b"?", len("猫 ç é?".encode()))
     row("wide scanset and opposite size", 4, wide("雪Ω\0"), 42, b"!", b"hi\0", 11)
     row("wide secure units", 4, wide("🌍\0"), 42, wide("β"), b"!", 8)
     row("wide va_list", 3, "猫\0".encode(), wide("abc\0"), integer(99, 2))
     row("wide secure va_list", 3, wide("星"), b"+", "é\0".encode())
-    row("wide capacity", 0, error=34)
+    row("wide capacity", 0, wide("\0犬"), error=34)
     row("wide default locale", 2, wide("ab\0"), wide("c"))
     fail("invalid multibyte input", 42)
 
@@ -107,8 +108,9 @@ def reference(crt):
     row("bounded last wide units", 1, wide("96"), 2)
     fail("wide cross-page terminator", 14)
     for label in ("zero input count", "null source", "null format", "null output",
-                  "incomplete percent", "unclosed scanset", "excessive width", "non-null locale"):
+                  "incomplete percent", "unclosed scanset", "excessive width"):
         fail(label)
+    row("explicit locale", 1, 1) # reads like the C locale
 
     row("buffered bases", 2, -10, 43, 12, position=12)
     row("file mismatch", 0, position=12)
@@ -135,12 +137,12 @@ def reference(crt):
     if crt == "ucrtbase":
         row("common bounded", 2, 42, 12, 5)
         row("common secure", 3, 7, b"Word\0", b"!", 7)
-        row("common secure short", 0, error=34)
+        row("common secure short", 0, b"\0bc", error=34)
         row("common embedded NUL", 1, 1)
         row("common ISO wide strings", 2, "π\0".encode(), wide("🐱\0"), 4)
         row("common Windows wide strings", 2, wide("雪\0"), b"xy\0", 4)
         fail("unknown common options")
-        fail("unsupported common locale")
+        fail("common explicit locale, null va_list", 14)
         row("common no argument used", 0)
         fail("null common stream")
         row("common narrow file", 4, -10, 43, b"!", b"abc\0", 17, position=18)

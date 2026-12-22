@@ -1,5 +1,6 @@
 #pragma once
 #include "win64/memory.hpp"
+#include "win64/runtime/wait_source.hpp"
 
 #include <functional>
 #include <map>
@@ -49,6 +50,9 @@ public:
     // Tells whether the calling thread has queued APCs, which end an
     // alertable wait with WAIT_IO_COMPLETION. The caller then runs them.
     void bind_alerts(std::function<bool()> pending) { alerts_ = std::move(pending); }
+    // A wait on the port itself ends when a packet stays queued because no
+    // thread waits for one, and when the port closes.
+    WaitSource wait_source(Va handle, std::function<void()> wake);
     void request_stop();
 };
 

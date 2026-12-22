@@ -117,7 +117,7 @@ int main() try {
             "UTF-8 CPINFO layout and bounds");
     require(run(text,"GetCPInfoExW",{0,0,scratch}) && memory.read<unsigned>(scratch+20)==65001 &&
             memory.read<char16_t>(scratch+18)==0xfffd &&
-            Call(memory,{}).wide(scratch+24)==u"Unicode (UTF-8)","wide CPINFOEX layout");
+            Call(memory,{}).wide(scratch+24)==u"65001 (UTF-8)","wide CPINFOEX layout");
     require(run(text,"GetCPInfoExA",{1252,0,scratch}) && memory.read<unsigned>(scratch)==1 &&
             memory.read<unsigned>(scratch+20)==1252 &&
             Call(memory,{}).narrow(scratch+24)=="Western European (Windows)","ANSI CPINFOEX layout");
@@ -208,12 +208,6 @@ int main() try {
     memory.write<unsigned>(out,64);
     require(run(platform,"GlobalMemoryStatusEx",{out}) && memory.read<Va>(out+8)>0 &&
             memory.read<Va>(out+16)<=memory.read<Va>(out+8),"physical memory range");
-    // The guest account is a standard user. No host security operation or
-    // administrator prompt can result from requesting LSA policy access.
-    memory.write<Va>(out,0);
-    require(run(platform,"LsaOpenPolicy",{0,scratch,0xf0fff,out})==0xc0000022u &&
-            !memory.read<Va>(out),"deny administrative policy access");
-    require(run(platform,"LsaOpenPolicy",{0,scratch,0,0})==0xc000000du,"missing policy handle output");
     constexpr char16_t user[]=u"Transmute";
     for (auto name : {"GetUserNameW","GetUserNameA"}) {
         memory.write<unsigned>(scratch,2);

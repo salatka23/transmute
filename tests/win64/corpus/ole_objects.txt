@@ -1,0 +1,14 @@
+font: 12.0000 points, bold 1, italic 1
+class: Standard Font
+picture: type 1, 106x53 himetric, handle 1
+0000ff 00ff00 ff0000 ffffff 
+  C:\Books\Prices.xls!Sheet1
+  C:\Books\Prices.xls!Sheet1
+  C:\Books
+  ..\2026\Costs.xls
+running: 2
+parsed 43
+  clsid:00020906-0000-0000-C000-000000000046:
+told: saved 2, closed 1
+verb 0: &Edit, 2
+read 9: lve bytes

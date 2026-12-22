@@ -57,7 +57,7 @@ bool Runtime::is_crt_data(std::string_view name) {
     constexpr std::string_view exports[]{
         "_iob","_fmode","_commode","__initenv","__winitenv","_environ","_wenviron",
         "__argc","__argv","__wargv","_acmdln","_wcmdln","_pgmptr","_wpgmptr","_HUGE","__pioinfo","_sys_nerr","_sys_errlist",
-        "__mb_cur_max"
+        "__mb_cur_max","_mbctype"
     };
     return std::ranges::find(exports,name) != std::end(exports);
 }
@@ -71,7 +71,7 @@ Va Runtime::crt_data(std::string_view name) {
     std::lock_guard lock(crt_mutex_);
     auto& data = crt_data_[std::string(name)];
     if (!data) {
-        data = vm_.allocate(name == "_iob" ? 48*20 : 8,true);
+        data = vm_.allocate(name == "_iob" ? 48*20 : name == "_mbctype" ? 257 : 8,true);
         if (!data) throw std::runtime_error("CRT data allocation failed");
         // The IAT entry names a writable pointer variable. Its initial
         // value is the guest address of the complete command line.
@@ -81,6 +81,11 @@ Va Runtime::crt_data(std::string_view name) {
         if (name == "_wpgmptr") memory_.write(data,process_strings+0x30000);
         if (name == "_HUGE") memory_.write(data,std::numeric_limits<double>::infinity());
         if (name == "__mb_cur_max") memory_.write<unsigned>(data,1);
+        if (name == "_mbctype") // letters only until _setmbcp selects a double-byte code page
+            for (unsigned i = 0; i < 26; ++i) {
+                memory_.write<char>(data+1+'A'+i,0x10);
+                memory_.write<char>(data+1+'a'+i,0x20);
+            }
         if (name == "_iob") {
             for (unsigned i=0; i<3; ++i) {
                 memory_.write<unsigned>(data+48*i+24,i == 0 ? 1 : 2);
@@ -150,16 +155,21 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         }
         return name == "memcmp" ? 0 : dst;
     }
-    if (owner=="ucrtbase.dll" && name.ends_with("_s"))
+    if ((owner=="ucrtbase.dll" || c.legacy_crt) && name.ends_with("_s"))
         if (auto value=crt::checked_strings(name,c,streams_,t.cpu.gs_base)) return value;
     if (name == "strlen" || name == "lstrlenA") return c.narrow(c.arg(0),1<<24).size();
     if (name == "wcslen" || name == "lstrlenW") return c.wide(c.arg(0),1<<23).size();
+    if (name.ends_with("icmp") && (!c.arg(0) || !c.arg(1) || (name == "_strnicmp" && c.arg(2) >> 31))) {
+        memory_.write<unsigned>(*streams_.dispatch("_errno",c,t.cpu.gs_base),22); // EINVAL
+        crt_extra_api("_invalid_parameter_noinfo",c,t,owner);
+        return 0x7fffffff; // _NLSCMPERROR
+    }
     if (!name.empty() && (name.front()=='_' || name.front()=='m' || name.front()=='s' || name.front()=='w'))
         if (auto value=crt::strings(name,c,vm_)) return value;
     if (!name.empty() && (name.front()=='_' || name.front()=='a' || name.front()=='s' || name.front()=='w'))
         if (auto value=crt::numbers(name,c,streams_,t.cpu.gs_base)) return value;
     if (!name.empty() && (name.front()=='_' || name.front()=='i' || name.front()=='t' || name.front()=='w'))
-        if (auto value=crt::ctype(name,c)) return value;
+        if (auto value=crt::ctype(name,c,!crt_locale_.unicode_ctype(t.cpu.gs_base))) return value;
     if (name == "_Thrd_id") return memory_.read<unsigned>(t.cpu.gs_base+0x48);
     if (name == "_Thrd_hardware_concurrency") return 8; // Same virtual CPUs as GetSystemInfo.
     if (name == "_Thrd_yield") { std::this_thread::yield(); return 0; }

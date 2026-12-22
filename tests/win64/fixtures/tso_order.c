@@ -5,14 +5,18 @@
 #include "api.h"
 
 #define ROUNDS 400000u
+#define LOOKS 1000u
 #define CELLS 16u
 static __declspec(align(64)) volatile u64 data[CELLS];
 static __declspec(align(64)) volatile u64 flag;
+static __declspec(align(64)) volatile u64 looks;
 static volatile u32 done;
 
+// At least ROUNDS, and more until the consumer has looked often enough: on a
+// busy machine it may not run at all during the first ones.
 static u32 producer(void* unused) {
     (void)unused;
-    for (u64 i = 1; i <= ROUNDS; ++i) {
+    for (u64 i = 1; i <= ROUNDS || looks < LOOKS; ++i) {
         for (u32 k = 0; k < CELLS; ++k) data[k] = i;
         flag = i;
     }
@@ -23,15 +27,15 @@ static u32 producer(void* unused) {
 unsigned entry(void) {
     handle t = CreateThread(0, 0, producer, 0, 0, 0);
     if (!t) return 1;
-    u64 stale = 0, seen = 0;
+    u64 stale = 0;
     while (!done) {
         const u64 f = flag;
         for (u32 k = 0; k < CELLS; ++k)
             if (data[k] < f) ++stale;
-        if (f) ++seen;
+        if (f) ++looks;
     }
     if (WaitForSingleObject(t, 0xffffffff)) return 2;
     if (stale) return 3;
-    if (flag != ROUNDS || !seen) return 4;
+    if (flag < ROUNDS || looks < LOOKS) return 4;
     return PRINT("TSO message passing between guest threads OK\n") ? 0 : 5;
 }

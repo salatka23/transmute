@@ -26,6 +26,7 @@ inline thread_local Callout* active_callout{};
 class Call {
     GuestThread* thread_{};
     std::span<const Va> arguments_;
+    bool own_arguments_{};                    // arguments_ replace the thread's
     unsigned last_error_{}, native_status_{};
 
     template<class T>
@@ -41,8 +42,18 @@ class Call {
 
 public:
     Memory& memory;
+    // The caller imports this service from msvcrt.dll or msvcr120.dll, whose
+    // number formats and error rules predate the Universal C Runtime.
+    bool legacy_crt{};
+    // Only msvcrt.dll also keeps the loose format grammar of the 1990s: no hh
+    // size, %n enabled, and unknown conversions that print themselves.
+    bool msvcrt{};
     explicit Call(GuestThread& thread) : thread_(&thread), memory(thread.memory) {}
     Call(Memory& m, std::span<const Va> args) : arguments_(args), memory(m) {}
+    // Another service on behalf of the same guest thread, with its own
+    // arguments. Errors and callbacks belong to that thread.
+    Call(const Call& caller, std::span<const Va> args)
+        : thread_(caller.thread_), arguments_(args), own_arguments_(true), memory(caller.memory) {}
 
     // A guest thread issued this call (not a native nested request).
     bool has_thread() const { return thread_ != nullptr; }
@@ -54,15 +65,19 @@ public:
         return thread_ ? memory.read<unsigned>(thread_->cpu.gs_base + 0x48) : 1;
     }
 
+    Va image_base() const { // PEB.ImageBaseAddress
+        return thread_ ? memory.read<Va>(memory.read<Va>(thread_->cpu.gs_base + 0x60) + 0x10) : 0;
+    }
+
     Va arg(unsigned index) const {
-        if (thread_) return thread_->argument(index);
+        if (thread_ && !own_arguments_) return thread_->argument(index);
         if (index >= arguments_.size()) throw std::out_of_range("missing service argument");
         return arguments_[index];
     }
 
     template<class T> T fp(unsigned index) const {
         static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>);
-        if (thread_ && index < 4) {
+        if (thread_ && !own_arguments_ && index < 4) {
             T value;
             std::memcpy(&value, thread_->cpu.xmm[index], sizeof(T));
             return value;
@@ -72,6 +87,9 @@ public:
         std::memcpy(&value, &bits, sizeof(T));
         return value;
     }
+
+    // The calling thread's TEB, or 0 without a guest thread.
+    Va teb() const { return thread_ ? thread_->cpu.gs_base : 0; }
 
     // Win64 scalar FP results use XMM0, independent of the integer return
     // slot filled by GuestThread::complete. Copy bits to preserve NaN payloads.
@@ -106,6 +124,12 @@ public:
         if (!thread_) throw std::runtime_error("callback outside guest execution");
         Outside outside;
         return thread_->call(target, args);
+    }
+    // An exception the callback does not handle ends it with the result zero.
+    Va callback_guarded(Va target, std::span<const Va> args) {
+        if (!thread_) throw std::runtime_error("callback outside guest execution");
+        Outside outside;
+        return thread_->call_guarded(target, args);
     }
     Va callback_fp(Va target, std::span<const Va> args, const CallbackFp& layout) {
         if (!thread_) throw std::runtime_error("callback outside guest execution");

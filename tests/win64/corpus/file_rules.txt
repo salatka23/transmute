@@ -1,0 +1,30 @@
+*: . .. one.txt plain sub two.txt.bak
+*.*: . .. one.txt plain sub two.txt.bak
+*.: . .. plain sub
+*.txt: one.txt
+*.t?t: one.txt
+?????: . .. plain sub
+????????: . .. plain sub
+one.txt: one.txt
+sub\*: . ..
+sub\x: error 2
+one.txt\*: error 267
+none\*: error 3
+shared
+x -> C:\rules\x (10, x)
+..\..\x -> C:\x (4, x)
+\x\.\y.  -> C:\x\y (6, y)
+C:x -> C:\rules\x (10, x)
+c:/a//b/../c -> c:\a\c (6, c)
+\\server\share\a\..\..\.. -> \\server\share (14, -)
+\\.\C:\a\..\b -> \\.\C:\b (8, b)
+\\?\C:\a\.\b -> \\?\C:\a\b (10, b)
+nul -> \\.\nul (7, -)
+sub\con.txt -> \\.\con (7, -)
+... -> C:\rules\ (9, -)
+a... -> C:\rules\a (10, a)
+slot: longest 6, next 5, 2 messages, timeout 20
+cancelled 995
+ne xy requests
+2024-02-29, 2/29/2024, 3:04:05 p, 1'234'567.9, yyyy-MM-dd
+done

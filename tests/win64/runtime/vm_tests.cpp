@@ -154,7 +154,7 @@ void discard_and_reset() {
           m.rights(first) == (Read | Execute), "MEM_RESET cross-page invalidation and rights");
     check(h("VirtualFree", {first, page_size, decommit}) &&
           h("DiscardVirtualMemory", {base, 8192}) == 487 && m.read<Word>(base) == 1 &&
-          !h("VirtualAlloc", {first, page_size, reset, rw}) && h.error == 487, "reset decommitted range");
+          h("VirtualAlloc", {first, page_size, reset, rw}) == first, "reset decommitted range");
     check(h("VirtualFree", {base, 0, release}), "free discarded reservation");
 }
 

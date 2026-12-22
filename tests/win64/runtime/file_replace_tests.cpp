@@ -58,7 +58,7 @@ void failures(const fs::path& scratch) {
     error(5,[&]{files.replace(u"link",u"next",u"backup",0);});
     error(5,[&]{files.replace(u"current",u"next",u"directory",0);});
     error(5,[&]{files.replace(u"current",u"directory",u"backup",0);});
-    error(5,[&]{files.replace(u"current",u"next",u"..\\other",0);});
+    if (files.absolute(u"..\\other")!=u"C:\\other") throw std::runtime_error("left the drive");
     error(5,[&]{files.replace(u"current",u"next",u".transmute\\registry",0);});
     error(87,[&]{files.replace(u"current",u"next",u"NEXT",0);});
     error(87,[&]{files.replace(u"current",u"CURRENT",u"backup",0);});

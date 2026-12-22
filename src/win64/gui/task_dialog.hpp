@@ -16,11 +16,16 @@ struct Task {
     };
     Va parent{}, callback{}, cookie{};
     Word flags{}, radio{};
+    Word preferred{};              // the default button; 0 for the first one
+    Word timeout{};                // milliseconds; 0 for none
+    Va icon{};                     // the number of a system icon
     bool checked{};
     std::u16string title, instruction, content, verification;
     std::vector<Choice> buttons, radios;
     static constexpr Word invalid = 0x80070057u;
     static constexpr Word interactive = 0x800705b3u;
+    static constexpr Va timer = 1;
+    static constexpr Word timed_out = 32000; // MB_TIMEDOUT
 
     static Task parse(Call& c, ResourceApi* resources, Va scratch) {
         const auto address = c.arg(0);
@@ -63,6 +68,12 @@ struct Task {
         if (!t.radio && !t.radios.empty() && !(t.flags & 0x4000)) t.radio = t.radios.front().id;
         t.verification = string(pointer(92));
         t.checked = t.flags & 0x100;
+        t.preferred = word(72);
+        if (const auto stock = pointer(36); !(t.flags & 2)) { // not TDF_USE_HICON_MAIN
+            if (stock == 0xffff) t.icon = 32515;      // TD_WARNING_ICON
+            else if (stock == 0xfffe) t.icon = 32513; // TD_ERROR_ICON
+            else if (stock == 0xfffd) t.icon = 32516; // TD_INFORMATION_ICON
+        }
         t.callback = pointer(140);
         t.cookie = pointer(148);
         const auto common = word(24);
@@ -81,8 +92,16 @@ struct Task {
     }
 
     std::optional<Va> message(Call& c, Va hwnd, State& state, Word id, Va first, Va second) {
+        if (id == 0x113 && first == timer && timeout && !state.result) {
+            state.result = timed_out;
+            return 0;
+        }
         if (id == 0x111) { // WM_COMMAND from a child control
+            if ((first >> 16) & 0xffff) return 0;
             first &= 0xffff;
+            if (first == 0xfffe) return message(c, hwnd, state, 0x471, !checked, 0);
+            // A box with one button closes with it, whatever the user presses.
+            if (first == 2 && buttons.size() == 1) first = buttons.front().id;
             id = std::ranges::find(radios, first, &Choice::id) == radios.end() ? 0x466 : 0x46e;
         }
         if (id == 0x471) { // TDM_CLICK_VERIFICATION

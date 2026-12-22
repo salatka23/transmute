@@ -33,6 +33,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -81,7 +82,8 @@ class Prefix:
         self.lock = threading.Lock()
 
     def env(self):
-        return dict(os.environ, HOME=str(self.home), CFFIXED_USER_HOME=str(self.home))
+        # Results must not depend on where the machine is; a zone given by the caller holds.
+        return {"TRANSMUTE_TIME_ZONE": "UTC", **os.environ, "HOME": str(self.home), "CFFIXED_USER_HOME": str(self.home)}
 
     def clone(self):
         with self.lock:
@@ -104,15 +106,27 @@ def run_guest(args, prefix_dir, prefix, image, arguments, timeout):
                "--cwd", "C:\\winetest", "--env", "WINETEST_DEBUG=1", "--env", "WINETEST_COLOR=0",
                Path(prefix_dir) / "winetest" / image, *arguments]
     start = time.monotonic()
+    # A session of its own, so that processes the unit leaves behind can be stopped with it.
+    run = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=prefix.env(), start_new_session=True)
+    timed_out = False
     try:
-        run = subprocess.run(command, capture_output=True, env=prefix.env(), timeout=timeout,
-                             stdin=subprocess.DEVNULL)
-        return run.returncode, run.stdout.decode(errors="replace"), run.stderr.decode(errors="replace"), \
-            time.monotonic() - start, False
-    except subprocess.TimeoutExpired as expired:
-        out = (expired.stdout or b"").decode(errors="replace")
-        err = (expired.stderr or b"").decode(errors="replace")
-        return None, out, err, time.monotonic() - start, True
+        out, err = run.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    finally:
+        stop_group(run.pid)
+    if timed_out:
+        out, err = run.communicate()
+    return None if timed_out else run.returncode, out.decode(errors="replace"), err.decode(errors="replace"), \
+        time.monotonic() - start, timed_out
+
+
+def stop_group(leader):
+    try:
+        os.killpg(leader, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):  # nothing left, or only zombies
+        pass
 
 
 def list_units(args, prefix, image):

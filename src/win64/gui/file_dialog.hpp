@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/abi/call.hpp"
+#include "win64/gui/message_acp.hpp"
 #include "win64/runtime/files.hpp"
 
 #include <algorithm>
@@ -100,7 +101,7 @@ struct Request {
                 Word unit=wide ? c.memory.read<Short>(base+2*pos) : c.memory.read<std::uint8_t>(base+pos);
                 ++pos;
                 if (!unit) {
-                    if (!wide) return utf16(bytes);
+                    if (!wide) return acp::decode(bytes);
                     (void)utf8(text); // Validate paired UTF-16 surrogates.
                     return text;
                 }

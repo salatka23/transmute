@@ -12,10 +12,13 @@ typedef int (*ReadError)(int*);
 typedef int (*WriteError)(int);
 #define CHECK(test) do { if (!(test)) return __LINE__; } while (0)
 static Int parse;
+static WideInt limit;
 static Errno local_errno;
 static u32 run(void* arg) {
     CHECK(local_errno()!=arg && *local_errno()==0);
-    CHECK(parse("-98765432109")==(-2147483647-1) && *local_errno()==34);
+    // msvcrt.dll keeps the low 32 bits and reports nothing.
+    CHECK(parse("-98765432109")==18815699 && *local_errno()==0);
+    CHECK(limit(W("-98765432109"))==(-2147483647-1) && *local_errno()==34);
     return 17;
 }
 
@@ -24,7 +27,7 @@ int entry(void) {
     handle numeric=LoadLibraryW(W("api-ms-win-crt-convert-l1-1-0.dll"));
     CHECK(legacy && modern && numeric==modern);
     parse=(Int)GetProcAddress(legacy,"atoi");
-    WideInt wparse=(WideInt)GetProcAddress(numeric,"_wtoi");
+    WideInt wparse=limit=(WideInt)GetProcAddress(numeric,"_wtoi");
     LongLong ll=(LongLong)GetProcAddress(legacy,"_atoi64");
     LongBase l=(LongBase)GetProcAddress(numeric,"strtol");
     ULongBase ul=(ULongBase)GetProcAddress(legacy,"strtoul");
@@ -38,7 +41,8 @@ int entry(void) {
     CHECK(!set(71) && *error==71 && !get(&saved) && saved==71);
     CHECK(wparse(W("\t +521.0"))==521 && parse(" -2147483648")==(-2147483647-1));
     CHECK(parse("+0x123")==0 && ll("9223372036854775807")==9223372036854775807LL && *error==71);
-    CHECK(parse("2147483648")==2147483647 && *error==34);
+    CHECK(parse("2147483648")==(-2147483647-1) && *error==71);
+    CHECK(wparse(W("2147483648"))==2147483647 && *error==34);
     const char* text="   -0XaBcDz";
     char* end=0;
     *error=88;
@@ -48,7 +52,8 @@ int entry(void) {
     text=" + ";
     CHECK(l(text,&end,10)==0 && end==text && *error==88);
     text="0xg";
-    CHECK(ul(text,&end,16)==0 && end==text+1);
+    CHECK(l(text,&end,16)==0 && end==text+1);
+    CHECK(ul(text,&end,16)==0 && end==text); // the older parser takes the bare prefix, then finds no digits
     text="Zz!";
     CHECK(l(text,&end,36)==1295 && end==text+2);
     CHECK(!l(text,&end,37) && end==text && *error==22);
@@ -57,7 +62,7 @@ int entry(void) {
     *error=19;
     CHECK(ul("-4294967295",0,10)==1 && *error==19);
     text="-429496729600001?";
-    CHECK(ul(text,&end,10)==0xffffffff && *end=='?' && *error==34);
+    CHECK(ul(text,&end,10)==1 && *end=='?' && *error==34); // the limit is negated, too
     CHECK(!set(0) && i64("-0x8000000000000000",0,0)==(-9223372036854775807LL-1) && !*error);
     CHECK(i64("9223372036854775809!",&end,10)==9223372036854775807LL && *end=='!' && *error==34);
     u16* wend=0;
@@ -74,9 +79,10 @@ int entry(void) {
     page[4095]='!';
     CHECK(l(page+4094,&end,0)==0 && end==page+4095);
     CHECK(VirtualFree(page,0,MEM_RELEASE));
-    CHECK(get(0)==22 && *error==22);
+    *error=9;
+    CHECK(get(0)==22 && *error==9); // the variable to read stays as it is
     handle worker=CreateThread(0,0,run,error,0,0);
     CHECK(worker && !WaitForSingleObject(worker,5000));
-    CHECK(GetExitCodeThread(worker,&old) && old==17 && CloseHandle(worker) && *error==22);
+    CHECK(GetExitCodeThread(worker,&old) && old==17 && CloseHandle(worker) && *error==9);
     return PRINT("CRT integer ranges, bases and errno OK\n") ? 0 : 99;
 }

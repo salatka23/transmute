@@ -5,6 +5,7 @@
 #include <functional>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace transmute::win64 {
 
@@ -26,8 +27,14 @@ public:
     Va error_table(Memory& memory, bool count);
     void thread_exit(Va teb);
     void flush_all();
+    // Every open FILE*, or only those that tmpfile created.
+    std::vector<Va> open_files(bool temporary);
+    void mark_temporary(Va file);
     // Text (true) or binary (false) translation of an open FILE*, if known.
     std::optional<bool> text_mode(Va file);
+    // A stream that carries Unicode text, set up by _setmode(_O_U16TEXT) or
+    // fopen's ccs flag: 1 stores UTF-16 and 2 UTF-8. Zero is any other stream.
+    unsigned unicode_mode(Va file);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call, Va teb);
 private:

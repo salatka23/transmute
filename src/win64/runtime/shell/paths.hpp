@@ -146,12 +146,10 @@ inline int hex(char ch) {
     return -1;
 }
 
-// Parse only file: URLs. A non-local authority produces a UNC string, never
-// a network lookup. Decode percent octets just once using the guest UTF-8 ACP.
-inline std::optional<String> from_url(View url) {
-    if (url.size()<=5 || fold_case(url.substr(0,5))!=u"file:") return std::nullopt;
-    url.remove_prefix(5);
-    auto bytes=utf8(url.substr(0,url.find_first_of(u"?#")));
+// Decode percent octets just once using the guest UTF-8 ACP. A NUL ends the
+// attempt.
+inline std::optional<String> unescaped(View text) {
+    auto bytes=utf8(text);
     std::size_t out=0;
     for (std::size_t i=0;i<bytes.size();++i) {
         auto ch=bytes[i];
@@ -163,29 +161,44 @@ inline std::optional<String> from_url(View url) {
                 i+=2;
             }
         }
-        bytes[out++]=ch=='/' ? '\\' : ch;
+        bytes[out++]=ch;
     }
     bytes.resize(out);
-    auto path=utf16(bytes);
-    if (path.empty()) return std::nullopt;
-    auto slashes=std::min(path.size(),path.find_first_not_of(u'\\'));
-    path.erase(0,slashes);
+    return utf16(bytes);
+}
+
+// Parse only file: URLs. A non-local authority produces a UNC string, never
+// a network lookup. The form follows from the number of literal slashes and
+// from a drive behind them. Escaped slashes and drives are ordinary text, and
+// an escaped slash stays a slash. The shapes that DOS paths were pasted into,
+// "file://c:/..." and "file:////server/...", are not unescaped.
+inline std::optional<String> from_url(View url) {
+    if (url.size()<=5 || fold_case(url.substr(0,5))!=u"file:") return std::nullopt;
+    url.remove_prefix(5);
+    String body(url.substr(0,url.find_first_of(u"?#")));
+    if (body.empty()) return std::nullopt;
+    for (auto& ch : body) if (ch==u'/') ch=u'\\';
+    auto is_drive=[](View text) { return text.size()>=2 && letter(text[0]) && (text[1]==u':' || text[1]==u'|'); };
+    const auto slashes=std::min(body.size(),body.find_first_not_of(u'\\'));
+    body.erase(0,slashes);
+    if (body.empty() && slashes==2) return std::nullopt;
+    auto on_drive=[&] { return body[1]=u':', body; };
+    if (slashes==2 && is_drive(body)) return on_drive();
+    if (slashes==4) return is_drive(body) ? on_drive() : u"\\\\"+body;
+    if (slashes<4 && is_drive(body)) return unescaped(on_drive());
     if (slashes==2) {
-        const auto slash=path.find(u'\\');
-        if (fold_case(View(path).substr(0,slash))==u"localhost") {
-            if (slash==path.npos) return std::nullopt;
-            path.erase(0,slash+1);
-            slashes=1;
+        const auto end=body.find(u'\\');
+        const bool local=fold_case(View(body).substr(0,end))==u"localhost";
+        if (end==body.npos) return local ? std::nullopt : unescaped(u"\\\\"+body);
+        const bool drive=is_drive(View(body).substr(end+1)) ;
+        if (local) {
+            body.erase(0,drive ? end+1 : end);
+            return unescaped(drive ? on_drive() : body);
         }
+        if (drive) body.erase(end,1);
+        return unescaped(u"\\\\"+body);
     }
-    if (path.size()>=2 && letter(path[0]) && path[1]==u'|') path[1]=u':';
-    if (!drive(path) && slashes) {
-        if (slashes==2 || slashes>=4) {
-            if (path.empty()) return std::nullopt;
-            path.insert(0,u"\\\\");
-        } else path.insert(0,u"\\");
-    }
-    return path;
+    return unescaped(String(slashes ? slashes>4 ? 2 : 1 : 0,u'\\')+body);
 }
 
 } // namespace transmute::win64::shell_paths

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <utility>
 
 namespace transmute::win64 {
@@ -28,6 +29,36 @@ std::optional<SehModule> Runtime::module_for(Va pc, GuestThread* thread) {
     return SehModule{callback->base,size,{0,12},entry};
 }
 
+// For TRANSMUTE_LOG_EXCEPTIONS: every raised exception with its place, and the
+// words on the stack that point into images, most of which are return
+// addresses of the callers.
+void Runtime::log_exception(GuestThread& t, const SehException& record) {
+    const auto place = [&](Va address) -> std::string {
+        std::shared_lock lock(addresses_mutex_);
+        const auto after = images_.upper_bound(address);
+        if (after == images_.begin()) return {};
+        const auto& image = std::prev(after)->second;
+        if (address - image.base >= image.size) return {};
+        char text[64];
+        std::snprintf(text,sizeof text,"%llx+%llx",static_cast<unsigned long long>(image.base),
+                      static_cast<unsigned long long>(address - image.base));
+        return text;
+    };
+    std::string line;
+    for (unsigned i = 0, found = 0; i < 400 && found < 24; ++i) {
+        const auto at = t.cpu.gpr[Rsp] + 8 * i;
+        if (!(memory_.rights(at) & Read)) break;
+        if (const auto text = place(memory_.read<Va>(at)); !text.empty()) { line += ' ' + text; ++found; }
+    }
+    const bool access = record.code == 0xc0000005u && record.arguments.size() >= 2;
+    std::fprintf(stderr,"exception %08x at %llx (%s) thread %u depth %u%s%llx\n  stack:%s\n",record.code,
+        static_cast<unsigned long long>(record.address),place(record.address).c_str(),
+        memory_.read<unsigned>(t.cpu.gs_base + 0x48),t.exception_depth,
+        access ? (record.arguments[0] == 1 ? " writing " : record.arguments[0] ? " executing " : " reading ") : " info ",
+        static_cast<unsigned long long>(access ? record.arguments[1] : record.arguments.empty() ? 0 : record.arguments[0]),
+        line.c_str());
+}
+
 bool Runtime::raise(GuestThread& t, const SehException& record) {
     if (t.exception_depth >= 12) throw std::runtime_error("nested exception limit");
     const auto origin = t.cpu;
@@ -45,6 +76,8 @@ bool Runtime::raise(GuestThread& t, const SehException& record) {
     if (options_.trace && record.code == 0xc0000005u && record.arguments.size() >= 2)
         std::fprintf(stderr,"    access %llu to 0x%llx\n",static_cast<unsigned long long>(record.arguments[0]),
                      static_cast<unsigned long long>(record.arguments[1]));
+    static const bool logged = std::getenv("TRANSMUTE_LOG_EXCEPTIONS") != nullptr;
+    if (logged) log_exception(t,record);
     const auto scratch = t.cpu.gs_base + 0x4000 + page_size * t.exception_depth++;
     const auto pointers = scratch + 0x570;
     auto prepare = [&] {
@@ -116,7 +149,7 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
             std::shared_lock lock(addresses_mutex_);
             auto service = services_.find(va);
             return service != services_.end() && !service->second.unavailable &&
-                   service->second.name == "__C_specific_handler";
+                   service->second.name.starts_with("__C_specific_handler");
         },
         [this,&t](Va va, std::span<const Va> args) {
             const auto result = t.call(va,args);
@@ -135,7 +168,18 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
             }
             return result;
         },
-        [&t](Cpu& frame) { return t.unwind_bridge(frame); }
+        [&t](Cpu& frame) { return t.unwind_bridge(frame); },
+        [this](Va va) {
+            std::shared_lock lock(addresses_mutex_);
+            const auto service = services_.find(va);
+            return service != services_.end() && service->second.name == "__C_specific_handler_noexcept";
+        },
+        [this,&t] {
+            Call c(memory_,{});
+            signals_.dispatch("terminate",c,t,streams_);
+            if (t.exited) throw GuestTransfer(t.cpu);
+        },
+        [&t](const Cpu& frame) { return t.guarded_bridge(frame); }
     };
 }
 

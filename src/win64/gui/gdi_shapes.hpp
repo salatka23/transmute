@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/gui/bitmaps.hpp"
+#include "win64/gui/gdi_figures.hpp"
 #include "win64/gui/regions.hpp"
 
 #include <algorithm>
@@ -9,6 +10,8 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace transmute::win64::gdi::shapes {
@@ -26,95 +29,85 @@ public:
     Rect bounds{};
     std::optional<Point> end;
 
-    Mask(std::string_view name, Call& c, const Target& dst, const DrawingState& state, Pen pen)
-        : style_(pen.style), width_(pen.style == 5 ? 0 : std::max(1, pen.width)),
-          opaque_(state.mode == 2), fill_(!dst.hollow) {
-        if (width_ > (1 << 26)) throw Invalid{};
-        if (name == "Ellipse" || name == "RoundRect" || name == "Rectangle") {
+    // Fills with the brush and strokes with the pen. `path` supplies the
+    // figures of StrokePath, FillPath and StrokeAndFillPath.
+    Mask(std::string_view name, Call& c, const Target& dst, DrawingState& state, const Stroke& stroke,
+         const Path* path = nullptr)
+        : stroke_(stroke), style_(stroke.pen.style), opaque_(state.mode == 2), fill_(!dst.hollow) {
+        const auto& mapping = dst.mapping;
+        // A line is at least one pixel wide. Only pens of the exact width
+        // of one pixel keep the cosmetic dash styles.
+        const double scale = stroke.pen.width > 1 || stroke.geometric ? mapping.scale_x() : 1;
+        const double width = std::max(1.0, std::floor(std::max(1, stroke.pen.width) * scale + 0.5));
+        if (width > (1 << 26)) throw Invalid{};
+        width_ = style_ == 5 ? 0 : int(width);
+        miter_ = state.miter;
+        if (width_ > 1 && !stroke.geometric && style_ >= 1 && style_ <= 4) style_ = 0;
+        const bool boxed = !path && (name == "Ellipse" || name == "RoundRect" || name == "Rectangle");
+        // Dashes start where the figure starts, so a dashed rectangle is
+        // drawn as one.
+        if (boxed && mapping.straight() && !(dashed() && ((stroke.geometric && width_ > 1) || name == "Rectangle"))) {
             Rect box{int(c.arg(1)), int(c.arg(2)), int(c.arg(3)), int(c.arg(4))};
-            if (!dst.mapping.rectangle(box)) throw Invalid{534};
+            if (!mapping.rectangle(box)) throw Invalid{534};
             if (box.left > box.right) std::swap(box.left, box.right);
             if (box.top > box.bottom) std::swap(box.top, box.bottom);
+            if (mapping.graphics == 2) { ++box.right; ++box.bottom; } // the edges are inside
             if (box.empty() || (!width_ && !fill_)) return;
             int dx{}, dy{};
             if (name == "Ellipse") {
                 dx = box.right - box.left;
                 dy = box.bottom - box.top;
             } else if (name == "RoundRect") {
-                auto diameter = [](int arg, int side) {
-                    return int(std::min<std::int64_t>(std::abs(std::int64_t(arg)), side));
+                auto diameter = [](int arg, double scaled, int side) {
+                    return int(std::min(std::round(std::abs(double(arg)) * scaled), double(side)));
                 };
-                dx = diameter(int(c.arg(5)), box.right - box.left);
-                dy = diameter(int(c.arg(6)), box.bottom - box.top);
+                dx = diameter(int(c.arg(5)), mapping.scale_x(), box.right - box.left);
+                dy = diameter(int(c.arg(6)), mapping.scale_y(), box.bottom - box.top);
             } else if (!width_) {
-                // Rectangle with PS_NULL loses one pixel in each dimension.
+                // The null pen excludes the right and bottom pen edge.
                 --box.right;
                 --box.bottom;
             }
-            if (!box.empty()) frame(dst, box, dx, dy);
+            frame(dst, box, dx, dy);
             return;
         }
-
-        if (name == "PolyPolygon" || name == "PolyPolyline") {
-            // (dc, points, counts, contours): each contour is separate for
-            // the pen and all of them share one fill under the fill mode.
-            const auto contours = std::uint32_t(c.arg(3));
-            if (!c.arg(1) || !c.arg(2) || !contours || contours > DrawingState::max_points) throw Invalid{};
-            std::vector<std::uint32_t> counts(contours);
-            c.memory.read(c.arg(2), counts.data(), sizeof(std::uint32_t) * contours);
-            std::uint64_t total = 0;
-            for (auto n : counts) {
-                if (n < 2) throw Invalid{};
-                total += n;
+        Path figures;
+        const auto before = state.current;
+        if (!path) {
+            // Keep the new current position logical, and commit it only after
+            // the clip and the destination pages have been checked.
+            figures.pen = figures::device(mapping, state.current);
+            try { figures::record(name, c, state, figures); }
+            catch (const figures::Invalid& e) { state.current = before; throw Invalid{e.error}; }
+            catch (...) { state.current = before; throw; }
+            end = std::exchange(state.current, before);
+            path = &figures;
+        }
+        const bool filled = name == "Polygon" || name == "PolyPolygon" || name == "Chord" || name == "Pie" || boxed ||
+                            name == "FillPath" || name == "StrokeAndFillPath";
+        if (name == "FillPath") width_ = 0;
+        std::vector<Contour> contours;
+        for (const auto& figure : figures::flatten(*path)) {
+            Contour part{{}, figure.closed};
+            for (const auto& p : figure.points) {
+                Point q;
+                if (!Mapping::round({p.x, p.y}, q) || !Mapping::valid(q)) throw Invalid{534};
+                // A curve can round to the same pixel twice.
+                if (part.points.empty() || part.points.back().x != q.x || part.points.back().y != q.y) part.points.push_back(q);
             }
-            if (total > DrawingState::max_points) throw Invalid{};
-            std::vector<Point> all(total);
-            c.memory.read(c.arg(1), all.data(), sizeof(Point) * total);
-            for (auto& p : all) if (!dst.mapping.device(p)) throw Invalid{534};
-            const bool filled = name == "PolyPolygon";
-            if (!width_ && !(filled && fill_)) return;
-            if (!allocate(dst, extent_of(all))) return;
+            contours.push_back(std::move(part));
+        }
+        if (contours.empty() || (!width_ && !(filled && fill_))) return;
+        std::vector<Point> all;
+        for (const auto& part : contours) all.insert(all.end(), part.points.begin(), part.points.end());
+        if (!allocate(dst, extent_of(all))) return;
+        if (filled && fill_) {
             std::vector<std::span<const Point>> parts;
-            std::size_t at = 0;
-            for (auto n : counts) {
-                parts.emplace_back(all.data() + at, n);
-                at += n;
-            }
-            if (filled && fill_) polygon(parts, state.fill_mode == 2);
-            if (!width_) return;
-            for (auto part : parts) {
-                for (std::size_t i = 1; i < part.size(); ++i) line(part[i-1], part[i]);
-                if (filled) line(part.back(), part.front());
-            }
-            return;
-        }
-
-        const bool closed = name == "Polygon";
-        const bool from_current = name == "LineTo" || name == "PolylineTo";
-        std::vector<Point> points;
-        if (name == "LineTo") {
-            points = {state.current, {int(c.arg(1)), int(c.arg(2))}};
-        } else {
-            const auto count = std::uint32_t(c.arg(2));
-            if (!c.arg(1) || count < (from_current ? 1u : 2u) || count > DrawingState::max_points)
-                throw Invalid{};
-            points.resize(count + from_current);
-            if (from_current) points.front() = state.current;
-            c.memory.read(c.arg(1), points.data() + from_current, sizeof(Point) * count);
-        }
-        // Keep the new current position logical, and commit only after the
-        // full input, clip and destination pages have been checked.
-        if (from_current) end = points.back();
-        for (auto& p : points) if (!dst.mapping.device(p)) throw Invalid{534};
-        if (!width_ && !(closed && fill_)) return;
-        if (!allocate(dst, extent_of(points))) return;
-        if (closed && fill_ && points.size() > 2) {
-            const std::span<const Point> whole(points);
-            polygon(std::span(&whole, 1), state.fill_mode == 2);
+            for (const auto& part : contours) if (part.points.size() > 2) parts.emplace_back(part.points);
+            polygon(parts, state.fill_mode == 2);
         }
         if (!width_) return;
-        for (std::size_t i = 1; i < points.size(); ++i) line(points[i-1], points[i]);
-        if (closed) line(points.back(), points.front());
+        for (const auto& part : contours) outline(part);
     }
 
     // The DC clip consists of disjoint rectangles. Visit only drawn runs
@@ -138,9 +131,13 @@ public:
     }
 
 private:
+    struct Contour { std::vector<Point> points; bool closed{}; };
+
+    const Stroke& stroke_;
     unsigned style_;
-    int width_;
+    int width_{};
     bool opaque_, fill_;
+    double miter_{10};
     Rect area_{};
     std::vector<Pixel> pixels_;
     std::uint64_t phase_{};
@@ -177,14 +174,16 @@ private:
     }
 
     Pixel ink(std::uint64_t distance) const {
-        // Cosmetic style units are device dependent. Use three pixels per
-        // dot or gap and three units per dash, continuous through joins.
+        // Cosmetic style units are three pixels long, continuous through
+        // joins: a dash is 18 pixels alone and 9 in the mixed styles.
         const auto unit = distance / 3;
         bool on = true;
-        switch (style_) {
-        case 1: on = unit % 4 < 3; break;
+        if (style_ == 8) on = distance % 2 == 0; // PS_ALTERNATE
+        else if (style_ == 7) on = user_dash(unit);
+        else switch (style_) {
+        case 1: on = unit % 8 < 6; break;
         case 2: on = unit % 2 == 0; break;
-        case 3: on = unit % 6 < 3 || unit % 6 == 4; break;
+        case 3: on = unit % 8 < 3 || unit % 8 == 5; break;
         case 4: on = unit % 8 < 3 || unit % 8 == 4 || unit % 8 == 6; break;
         }
         return on ? stroke : opaque_ ? background : skip;
@@ -199,7 +198,6 @@ private:
     void line(Point a, Point b) {
         const int dx = std::abs(b.x-a.x), dy = std::abs(b.y-a.y);
         if (!dx && !dy) return;
-        if (width_ > 1) return wide(a, b);
         // Compute the first visible major-axis step in constant time. Each
         // sample is measured from the original start, preserving both the
         // error term and the dash phase when the clip cuts through a line.
@@ -223,23 +221,164 @@ private:
         phase_ += length; // The end point belongs to the next segment.
     }
 
-    void wide(Point a, Point b) {
-        auto r = regions::intersection(footprint(a,b), area_);
-        if (r.empty()) return;
-        charge(std::uint64_t(r.right-r.left) * (r.bottom-r.top));
-        const double dx = b.x-a.x, dy = b.y-a.y, length2 = dx*dx + dy*dy;
-        const double radius = width_ * .5, center = width_ % 2 ? 0 : .5;
-        for (int y = r.top; y < r.bottom; ++y) {
-            for (int x = r.left; x < r.right; ++x) {
-                const double u = x + center - a.x, v = y + center - a.y;
-                const double t = std::clamp((u*dx + v*dy)/length2, 0., 1.);
-                const double ex = u - t*dx, ey = v - t*dy;
-                if (ex*ex + ey*ey <= radius*radius) pixels_[offset(x, y)] = stroke;
-            }
+    bool dashed() const { return (style_ >= 1 && style_ <= 4) || style_ == 7; }
+
+    bool user_dash(std::uint64_t unit) const {
+        std::uint64_t period = 0;
+        for (auto n : stroke_.dashes) period += n;
+        if (stroke_.dashes.size() % 2) period *= 2; // dashes and gaps swap
+        if (!period) return true;
+        unit %= period;
+        bool on = true;
+        for (std::size_t i = 0;; ++i, on = !on) {
+            const auto n = stroke_.dashes[i % stroke_.dashes.size()];
+            if (unit < n) return on;
+            unit -= n;
         }
     }
 
+    void outline(const Contour& part) {
+        const auto& p = part.points;
+        if (width_ > 1) return wide(p, part.closed);
+        for (std::size_t i = 1; i < p.size(); ++i) line(p[i-1], p[i]);
+        if (part.closed) line(p.back(), p.front());
+    }
+
+    // Mark the pixels of a rectangle whose centres satisfy a test.
+    template<class Test>
+    void mark(double left, double top, double right, double bottom, Test test) {
+        const double center = width_ % 2 ? 0 : .5;
+        Rect r{int(std::floor(std::max(left, -1e8))), int(std::floor(std::max(top, -1e8))),
+               int(std::ceil(std::min(right, 1e8))) + 1, int(std::ceil(std::min(bottom, 1e8))) + 1};
+        r = regions::intersection(r, area_);
+        if (r.empty()) return;
+        charge(std::uint64_t(r.right-r.left) * std::uint64_t(r.bottom-r.top));
+        for (int y = r.top; y < r.bottom; ++y)
+            for (int x = r.left; x < r.right; ++x)
+                if (test(x + center, y + center)) pixels_[std::size_t(offset(x, y))] = Pixel::stroke;
+    }
+
+    void disc(double cx, double cy) {
+        const double radius = width_ * .5;
+        mark(cx - radius, cy - radius, cx + radius, cy + radius, [&](double x, double y) {
+            return (x-cx)*(x-cx) + (y-cy)*(y-cy) <= radius*radius;
+        });
+    }
+
+    struct Spot { double x, y; };
+
+    // A segment without its ends, lengthened on either side.
+    void bar(Spot a, Spot b, double before, double after) {
+        const double dx = b.x-a.x, dy = b.y-a.y, length = std::hypot(dx, dy), radius = width_ * .5;
+        const double reach = radius + std::max(before, after);
+        mark(std::min(a.x,b.x) - reach, std::min(a.y,b.y) - reach, std::max(a.x,b.x) + reach, std::max(a.y,b.y) + reach,
+             [&](double x, double y) {
+            const double u = x-a.x, v = y-a.y;
+            const double along = (u*dx + v*dy) / length, across = (u*dy - v*dx) / length;
+            return along >= -before && along <= length + after && std::abs(across) <= radius;
+        });
+    }
+
+    void join(Spot a, Spot at, Spot b) {
+        if (!stroke_.join) return disc(at.x, at.y);
+        const double l0 = std::hypot(at.x-a.x, at.y-a.y), l1 = std::hypot(b.x-at.x, b.y-at.y), radius = width_ * .5;
+        const double ux = (at.x-a.x)/l0, uy = (at.y-a.y)/l0, vx = (b.x-at.x)/l1, vy = (b.y-at.y)/l1;
+        const double turn = ux*vy - uy*vx;
+        if (std::abs(turn) < 1e-9) return;
+        const double side = turn > 0 ? -1 : 1; // the outer side of the turn
+        const Spot p{at.x - uy*side*radius, at.y + ux*side*radius}, q{at.x - vy*side*radius, at.y + vx*side*radius};
+        std::vector<Spot> shape{at, p, q};
+        const double half = std::sqrt(std::max(0., (1 - (ux*vx + uy*vy)) / 2)); // cosine of half the angle between the outer edges
+        const double sine = std::sqrt(std::max(0., 1 - half*half));             // sine of half the join angle
+        if (stroke_.join == 0x2000 && sine > 0 && 1 / sine <= miter_) {
+            const double length = radius / sine;
+            const double mx = p.x + q.x - 2*at.x, my = p.y + q.y - 2*at.y, m = std::hypot(mx, my);
+            if (m > 0) shape = {at, p, {at.x + mx/m*length, at.y + my/m*length}, q};
+        }
+        double left = 1e9, top = 1e9, right = -1e9, bottom = -1e9;
+        for (auto s : shape) {
+            left = std::min(left, s.x); right = std::max(right, s.x);
+            top = std::min(top, s.y); bottom = std::max(bottom, s.y);
+        }
+        mark(left, top, right, bottom, [&](double x, double y) {
+            bool negative = false, positive = false;
+            for (std::size_t i = 0; i < shape.size(); ++i) {
+                const auto s = shape[i], t = shape[(i+1) % shape.size()];
+                const double cross = (t.x-s.x)*(y-s.y) - (t.y-s.y)*(x-s.x);
+                negative |= cross < -1e-9;
+                positive |= cross > 1e-9;
+            }
+            return !(negative && positive);
+        });
+    }
+
+    // A connected run of a wide line with its caps and joins.
+    void ribbon(const std::vector<Spot>& p, bool closed) {
+        if (p.size() < 2) return;
+        const double cap = stroke_.cap == 0x100 ? width_ * .5 : 0; // PS_ENDCAP_SQUARE
+        const std::size_t last = p.size() - 1;
+        for (std::size_t i = 0; i < last; ++i)
+            bar(p[i], p[i+1], !closed && i == 0 ? cap : 0, !closed && i + 1 == last ? cap : 0);
+        for (std::size_t i = 1; i < last; ++i) join(p[i-1], p[i], p[i+1]);
+        if (closed) join(p[last-1], p[0], p[1]);
+        else if (!stroke_.cap) {
+            disc(p.front().x, p.front().y);
+            disc(p.back().x, p.back().y);
+        }
+    }
+
+    void wide(const std::vector<Point>& points, bool closed) {
+        std::vector<Spot> p;
+        for (auto q : points) if (p.empty() || p.back().x != q.x || p.back().y != q.y) p.push_back({double(q.x), double(q.y)});
+        if (closed && p.size() > 1 && (p.front().x != p.back().x || p.front().y != p.back().y)) p.push_back(p.front());
+        if (p.size() < 2) return;
+        if (!dashed()) return ribbon(p, closed && p.size() > 2);
+        // Dash lengths are multiples of the pen width. Styles of the
+        // caller are lengths in logical units.
+        std::vector<double> lengths;
+        const double w = width_;
+        switch (style_) {
+        case 1: lengths = {3*w, w}; break;
+        case 2: lengths = {w, w}; break;
+        case 3: lengths = {3*w, w, w, w}; break;
+        case 4: lengths = {3*w, w, w, w, w, w}; break;
+        default: {
+            const double unit = stroke_.pen.width ? double(width_) / stroke_.pen.width : 1;
+            for (auto n : stroke_.dashes) lengths.push_back(n * unit);
+        }
+        }
+        double total = 0;
+        for (double n : lengths) total += n;
+        if (total <= 0) return ribbon(p, closed);
+        std::size_t index = 0;
+        double left = lengths[0];
+        bool on = true;
+        std::vector<Spot> run{p[0]};
+        for (std::size_t i = 1; i < p.size(); ++i) {
+            const auto a = p[i-1], b = p[i];
+            const double length = std::hypot(b.x-a.x, b.y-a.y);
+            double at = 0;
+            charge(std::uint64_t(length / total * double(lengths.size())) + 1);
+            while (length - at > left) {
+                at += left;
+                const Spot cut{a.x + (b.x-a.x) * at / length, a.y + (b.y-a.y) * at / length};
+                run.push_back(cut);
+                if (on) ribbon(run, false);
+                run = {cut};
+                on = !on;
+                index = (index + 1) % lengths.size();
+                left = lengths[index];
+            }
+            left -= length - at;
+            run.push_back(b);
+        }
+        if (on) ribbon(run, false);
+    }
+
     Rect extent_of(std::span<const Point> points) const {
+        // Miter joins and square caps reach further than half the width.
+        const int width_ = this->width_ > 1 && (stroke_.cap || stroke_.join)
+            ? int(std::min(1e7, this->width_ * (stroke_.join == 0x2000 ? miter_ + 1 : 2.))) : this->width_;
         auto extent = footprint(points.front(), points.front());
         for (auto p : points) {
             extent.left = std::min(extent.left, p.x - width_ / 2);
