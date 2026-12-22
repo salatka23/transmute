@@ -162,15 +162,25 @@ const std::pair<const char*, Dword> algorithms[]{
     {"1.3.14.3.2.26", 0x8004}, {"1.3.14.3.2.29", 0x8004}, {"2.16.840.1.101.3.4.2.1", 0x800c},
     {"2.16.840.1.101.3.4.2.2", 0x800d}, {"2.16.840.1.101.3.4.2.3", 0x800e}, {"1.2.840.113549.3.4", 0x6801},
     {"1.2.840.113549.3.7", 0x6603}, {"1.3.14.3.2.7", 0x6601}, {"1.2.840.113549.3.2", 0x6602},
-    {"1.2.840.10040.4.1", 0x2200}, {"1.2.840.10040.4.3", 0x8004}, {"1.2.840.10045.2.1", 0x2203},
+    {"1.2.840.10040.4.1", 0x2200}, {"1.2.840.10040.4.3", 0x8004}, {"1.2.840.10045.2.1", 0xfffffffeu},
     {"1.2.840.10045.4.1", 0x8004}, {"1.2.840.10045.4.3.2", 0x800c}, {"1.2.840.10045.4.3.3", 0x800d},
     {"1.2.840.10045.4.3.4", 0x800e},
+    {"1.2.840.113549.1.1.3", 0x8002}, {"1.2.840.113549.2.4", 0x8002}, {"1.2.840.113549.1.3.1", 0xaa01},
+    {"1.2.840.10046.2.1", 0xaa01}, {"1.2.840.113549.1.9.16.3.5", 0xaa02}, {"1.2.840.113549.1.9.16.3.6", 0x6603},
+    {"1.2.840.113549.1.9.16.3.7", 0x6602},
+    // The OIW's and the older US government names of the same algorithms.
+    {"1.3.14.3.2.2", 0x8002}, {"1.3.14.3.2.3", 0x8003}, {"1.3.14.3.2.4", 0x8002}, {"1.3.14.3.2.12", 0x2200},
+    {"1.3.14.3.2.13", 0x8004}, {"1.3.14.3.2.15", 0x8004}, {"1.3.14.3.2.18", 0x8004}, {"1.3.14.3.2.22", 0xa400},
+    {"1.3.14.3.2.27", 0x8004}, {"1.3.14.7.2.3.1", 0x8001}, {"2.16.840.1.101.2.1.1.19", 0x8004},
+    {"2.16.840.1.101.2.1.1.20", 0x2200},
 };
 // The preferred OID for an ALG_ID (CertAlgIdToOID).
 // CRYPT_OID_INFO entries: hash (1), public key (3), signature (4) and
 // enhanced key usage (7) groups.
 // The CNG names follow the documented CRYPT_OID_INFO fields: the hash or
 // key algorithm, and for signatures the key algorithm as the extra name.
+constexpr const char16_t* ecc_parameters = u"CryptOIDInfoECCParameters";
+constexpr Dword cng_only = 0xffffffff; // CALG_OID_INFO_CNG_ONLY
 struct OidInfo { const char* oid; const char16_t* name; Dword group, algorithm; const char16_t *cng, *cng_extra; };
 const OidInfo oid_infos[]{
     {"1.2.840.113549.2.5", u"md5", 1, 0x8003, u"MD5", u""}, {"1.3.14.3.2.26", u"sha1", 1, 0x8004, u"SHA1", u""},
@@ -179,16 +189,16 @@ const OidInfo oid_infos[]{
     {"2.16.840.1.101.3.4.2.3", u"sha512", 1, 0x800e, u"SHA512", u""},
     {"1.2.840.113549.1.1.1", u"RSA", 3, 0xa400, u"RSA", u""},
     {"1.2.840.10040.4.1", u"DSA", 3, 0x2200, u"DSA", u""},
-    {"1.2.840.10045.2.1", u"ECC", 3, 0xfffffffeu, u"CryptOIDInfoECCParameters", u""},
+    {"1.2.840.10045.2.1", u"ECC", 3, 0xfffffffeu, ecc_parameters, u""},
     {"1.2.840.113549.1.1.4", u"md5RSA", 4, 0x8003, u"MD5", u"RSA"},
     {"1.2.840.113549.1.1.5", u"sha1RSA", 4, 0x8004, u"SHA1", u"RSA"},
     {"1.2.840.113549.1.1.11", u"sha256RSA", 4, 0x800c, u"SHA256", u"RSA"},
     {"1.2.840.113549.1.1.12", u"sha384RSA", 4, 0x800d, u"SHA384", u"RSA"},
     {"1.2.840.113549.1.1.13", u"sha512RSA", 4, 0x800e, u"SHA512", u"RSA"},
-    {"1.2.840.10045.4.1", u"sha1ECDSA", 4, 0x8004, u"SHA1", u"ECDSA"},
-    {"1.2.840.10045.4.3.2", u"sha256ECDSA", 4, 0x800c, u"SHA256", u"ECDSA"},
-    {"1.2.840.10045.4.3.3", u"sha384ECDSA", 4, 0x800d, u"SHA384", u"ECDSA"},
-    {"1.2.840.10045.4.3.4", u"sha512ECDSA", 4, 0x800e, u"SHA512", u"ECDSA"},
+    {"1.2.840.10045.4.1", u"sha1ECDSA", 4, 0x8004, u"SHA1", ecc_parameters},
+    {"1.2.840.10045.4.3.2", u"sha256ECDSA", 4, cng_only, u"SHA256", ecc_parameters},
+    {"1.2.840.10045.4.3.3", u"sha384ECDSA", 4, cng_only, u"SHA384", ecc_parameters},
+    {"1.2.840.10045.4.3.4", u"sha512ECDSA", 4, cng_only, u"SHA512", ecc_parameters},
     {"1.3.6.1.5.5.7.3.1", u"Server Authentication", 7, 0, u"", u""},
     {"1.3.6.1.5.5.7.3.2", u"Client Authentication", 7, 0, u"", u""},
     {"1.3.6.1.5.5.7.3.3", u"Code Signing", 7, 0, u"", u""},
@@ -201,7 +211,8 @@ const std::pair<Dword, const char*> algorithm_oids[]{
     {0x8003, "1.2.840.113549.2.5"}, {0x8004, "1.3.14.3.2.26"}, {0x800c, "2.16.840.1.101.3.4.2.1"},
     {0x800d, "2.16.840.1.101.3.4.2.2"}, {0x800e, "2.16.840.1.101.3.4.2.3"}, {0x6801, "1.2.840.113549.3.4"},
     {0x6603, "1.2.840.113549.3.7"}, {0x6601, "1.3.14.3.2.7"}, {0x6602, "1.2.840.113549.3.2"},
-    {0x2200, "1.2.840.10040.4.1"},
+    {0x2200, "1.2.840.10040.4.1"}, {0x8002, "1.2.840.113549.2.4"}, {0xaa01, "1.2.840.10046.2.1"},
+    {0xaa02, "1.2.840.113549.1.9.16.3.5"},
 };
 
 } // namespace
@@ -2108,6 +2119,11 @@ struct CertStores::Impl {
             if (key_type == 1) match = c.narrow(c.arg(1), 256) == item.oid;
             else if (key_type == 2) match = c.wide(c.arg(1), 256) == item.name;
             else if (key_type == 3) match = m.read<Dword>(c.arg(1)) == item.algorithm;
+            else if (key_type == 4 && item.group == 4) { // the hash, then the key that signs
+                const auto wanted = m.read<std::array<Dword, 2>>(c.arg(1));
+                const std::u16string_view key = item.cng_extra;
+                match = wanted[0] == item.algorithm && wanted[1] == (key == u"RSA" ? 0x2400u : 0x2203u);
+            }
             if (match) { found = &item; break; }
         }
         if (!found) return 0;
@@ -2128,6 +2144,13 @@ struct CertStores::Impl {
             out.wstr(16, text);
             out.u32(24, found->group);
             out.u32(28, found->algorithm);
+            if (found->algorithm == cng_only) {
+                // Which key signs is a parameter, and the algorithm's own
+                // parameters are absent instead of NULL.
+                const std::array<Dword, 2> extra{0xfffffffeu, 4}; // CALG_OID_INFO_PARAMETERS, CRYPT_OID_NO_NULL_ALGORITHM_PARA_FLAG
+                out.u32(32, sizeof extra);
+                out.link(40, out.put(View(reinterpret_cast<const std::uint8_t*>(extra.data()), sizeof extra), 4));
+            }
             out.wstr(48, found->cng);
             out.wstr(56, found->cng_extra);
             address = vm.allocate(out.size(), true);
@@ -2435,6 +2458,7 @@ Va CertStores::Impl::more(Call& c, Text name) {
     if (name == "CryptEnumOIDInfo") {
         // (group, flags, argument, callback(CRYPT_OID_INFO*, argument))
         if (!c.arg(3)) throw Failure{invalid_arg};
+        bool more = true;
         for (const auto& info : oid_infos) {
             if (dword(0) && dword(0) != info.group) continue;
             const auto address = oid_info(c, info);
@@ -2443,9 +2467,9 @@ Va CertStores::Impl::more(Call& c, Text name) {
             Va result;
             try { result = c.callback(c.arg(3), args); } catch (...) { mutex.lock(); throw; }
             mutex.lock();
-            if (!Dword(result)) break;
+            if (!(more = Dword(result) != 0)) break;
         }
-        return 1;
+        return more;
     }
 
     // OID function sets: functions installed by the process are found;
