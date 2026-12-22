@@ -841,6 +841,7 @@ Not done:
 Found in other areas:
 
 - **Double Commander** sometimes ends with 217 on a loaded machine: a null read in its own code while it shuts down, after a close that arrives as soon as its window is shown. It happened in 4 of 28 runs here and in 1 of 28 on `d915e088`, which has none of this work. Alone it passed 6 of 6.
+- **CopyQ** sometimes starts with every child process (`copyq: onItemsLoaded()` and the like) ending with 1, and then does not answer its clients. That happened in 1 of 30 runs here and in 1 of 30 on `d915e088`, side by side on a loaded machine. The null read in the log is its SnoreToast helper, which starts only to report those failures.
 - **OpenTTD with OpenGL** (`-v win32-opengl`) ends with a message box: `wglMakeCurrent` fails with error 8 on its probe window, whose client area is empty, so it never finds `wglCreateContextAttribsARB`. The corpus case `openttd-gl` used to pass `win32:opengl`, which selects the GDI driver, so it had never tested OpenGL.
 - **OpenTTD's console** (any `-d` option) stops at `SetConsoleScreenBufferSize`.
 - **Flameshot** stops at shell32 ordinal 6.
