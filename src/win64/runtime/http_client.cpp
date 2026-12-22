@@ -1,4 +1,5 @@
 #include "win64/runtime/http_client.hpp"
+#include "win64/runtime/cookies.hpp"
 
 #include "win64/abi/call.hpp"
 #include "win64/host/darwin/tls.hpp"
@@ -42,7 +43,7 @@ constexpr Dword not_enough_memory = 8, invalid_parameter = 87, not_supported = 5
 
 constexpr Dword add_if_new = 0x10000000, add = 0x20000000, coalesce_comma = 0x40000000,
     replace = 0x80000000u, coalesce_semicolon = 0x01000000;
-constexpr Dword flag_secure = 0x00800000, flag_no_redirect = 0x00200000,
+constexpr Dword flag_secure = 0x00800000, flag_no_redirect = 0x00200000, flag_no_cookies = 0x00080000,
     flag_ignore_cn = 0x00001000, flag_ignore_date = 0x00002000;
 constexpr Dword security_unknown_ca = 0x100, security_cn = 0x1000, security_date = 0x2000;
 constexpr Dword query_number = 0x20000000, query_systemtime = 0x40000000, query_request = 0x80000000u,
@@ -325,6 +326,7 @@ struct Settings {
     Dword security{};
     bool redirects = true;
     Dword redirect_policy = 1; // WinHTTP: never, disallow HTTPS to HTTP, always
+    bool cookies = true;       // kept and sent without the program's help
 };
 
 enum class Framing { None, Length, Chunked, Close };
@@ -338,6 +340,7 @@ struct Handle {
     std::recursive_mutex mutex;
     // Session
     string agent;
+    std::shared_ptr<CookieJar> jar;
     // Connection (and the request's current target)
     string host, user, password;
     std::uint16_t port{};
@@ -377,6 +380,10 @@ struct Handle {
         if (transport) transport->abort();
     }
 
+    CookieJar* cookies() const {
+        return settings.cookies && !(flags & flag_no_cookies) ? parent->parent->jar.get() : nullptr;
+    }
+    CookieJar::Place place() const { return {host,path,secure}; }
     string url() const {
         return (secure ? "https://" : "http://") + authority(host,port,secure) + path;
     }
@@ -453,6 +460,7 @@ struct HttpSessions::Impl {
     std::map<Va,std::shared_ptr<Handle>> handles;
     Va next{first_handle};
     Settings defaults;
+    std::shared_ptr<CookieJar> cookies = std::make_shared<CookieJar>(); // of every WinINet session
 
     Va insert(std::shared_ptr<Handle> handle) {
         std::lock_guard lock(mutex);
@@ -512,7 +520,15 @@ struct HttpSessions::Impl {
             for (const auto& a : r.accept) accept += (accept.empty() ? "" : ", ") + a;
             head.push_back({"Accept",accept});
         }
-        for (const auto& h : r.headers) head.push_back(h);
+        // WinINet's cookies take the place of the program's; WinHTTP sends both.
+        auto cookies = r.cookies() ? r.cookies()->header(r.place(),true,r.winhttp) : string();
+        for (const auto& h : r.headers) {
+            const bool own = !cookies.empty() && iequal(h.name,"Cookie");
+            if (own && !r.winhttp) continue;
+            head.push_back(h);
+            if (own) { head.back().value += "; "+cookies; cookies.clear(); }
+        }
+        if (!cookies.empty()) head.push_back({"Cookie",cookies});
         const bool body_verb = r.verb == "POST" || r.verb == "PUT" || r.verb == "PATCH";
         if ((r.total || body_verb) && !has_header(r.headers,"Content-Length") &&
             !has_header(r.headers,"Transfer-Encoding"))
@@ -590,6 +606,8 @@ struct HttpSessions::Impl {
                 if (colon == string::npos) continue;
                 r.response.push_back({trim(std::string_view(lines[i]).substr(0,colon)),
                                       trim(std::string_view(lines[i]).substr(colon + 1))});
+                if (auto* jar = r.cookies(); jar && iequal(r.response.back().name,"Set-Cookie"))
+                    (void)jar->set(r.place(),r.response.back().value,true);
             }
             break;
         }
@@ -904,7 +922,10 @@ struct HttpSessions::Impl {
             case 31: s.security = dword(); return 1;
             case 41: h->agent = text(); return 1;
             case 45: if (!buffer || length < 8) fail(invalid_parameter); h->context = m.read<Va>(buffer); return 1;
-            case 63: if (dword() & 2) s.redirects = false; return 1;
+            case 63: // WINHTTP_OPTION_DISABLE_FEATURE
+                if (dword() & 1) s.cookies = false;
+                if (dword() & 2) s.redirects = false;
+                return 1;
             case 79: return 1;
             case 88: s.redirect_policy = std::min<Dword>(dword(),2); return 1;
             }
@@ -1018,11 +1039,63 @@ struct HttpSessions::Impl {
         return r;
     }
 
+    // InternetSetCookie[Ex](url, name, data[, flags, reserved]) and
+    // InternetGetCookie[Ex](url, name, buffer, size*[, flags, reserved]).
+    CookieJar::Place cookie_place(Call& c, bool wide) {
+        const auto text = text_arg(c,c.arg(0),wide);
+        const auto url = parse_url(text);
+        if (!url) fail(text.empty() || text.find(':') != text.npos ? invalid_parameter : e_scheme);
+        return {url->host,url->path,url->secure};
+    }
+    static constexpr Dword http_only = 0x2000; // INTERNET_COOKIE_HTTPONLY
+    Va set_cookie(Name name, Call& c, bool wide) {
+        const bool extended = name.starts_with("InternetSetCookieEx");
+        if (!c.arg(0) || !c.arg(2)) fail(invalid_parameter);
+        const auto place = cookie_place(c,wide);
+        auto text = text_arg(c,c.arg(2),wide);
+        if (c.arg(1)) text = text_arg(c,c.arg(1),wide)+"="+text;
+        const bool http = extended && static_cast<Dword>(c.arg(3)) & http_only;
+        const auto result = cookies->set(place,text,http);
+        if (result == CookieJar::Result::Accepted) return 1; // COOKIE_STATE_ACCEPT too
+        c.error(result == CookieJar::Result::Invalid ? invalid_parameter : 4317); // ERROR_INVALID_OPERATION
+        return extended ? 5 : 0; // COOKIE_STATE_REJECT
+    }
+    Va get_cookie(Name name, Call& c, bool wide) {
+        const bool extended = name.starts_with("InternetGetCookieEx");
+        if (!c.arg(0) || !c.arg(3)) fail(invalid_parameter);
+        const auto text = cookies->header(cookie_place(c,wide),extended && static_cast<Dword>(c.arg(4)) & http_only);
+        if (text.empty()) {
+            c.memory.write<Dword>(c.arg(3),0);
+            fail(259); // ERROR_NO_MORE_ITEMS
+        }
+        const auto value = latin1(text);
+        const auto needed = static_cast<Dword>(value.size()+1), bytes = needed*(wide ? 2 : 1);
+        const auto room = c.memory.read<Dword>(c.arg(3));
+        const bool fits = c.arg(2) && room >= needed;
+        c.memory.write<Dword>(c.arg(3),fits ? needed : bytes);
+        if (!c.arg(2)) return 1;
+        if (!fits) fail(insufficient);
+        if (wide) c.memory.write(c.arg(2),value.c_str(),bytes);
+        else c.memory.write(c.arg(2),text.c_str(),bytes);
+        return 1;
+    }
+
     Va call(Name name, Call& c) {
         const bool winhttp = name.starts_with("WinHttp");
         const bool wide = winhttp || name.ends_with('W');
         auto& m = c.memory;
 
+        if (name.starts_with("InternetSetCookie")) return set_cookie(name,c,wide);
+        if (name.starts_with("InternetGetCookie")) return get_cookie(name,c,wide);
+        // (window, request, error, flags, data**): the question about the error
+        // is not asked, which is what cancelling it amounts to.
+        if (name == "InternetErrorDlg") return static_cast<Dword>(c.arg(2)) ? 1223 : 0;
+        if (name.starts_with("Ftp") || name.starts_with("Gopher") || name.starts_with("InternetFindNextFile")) {
+            // InternetConnect opens HTTP servers only, so no handle is one
+            // of a file server.
+            (void)find(c.arg(0),false);
+            fail(e_handle_type);
+        }
         if (name == "InternetOpenW" || name == "InternetOpenA" || name == "WinHttpOpen") {
             const auto flags = static_cast<Dword>(c.arg(4));
             if (flags & 0x10000000) fail(not_supported); // asynchronous sessions
@@ -1032,6 +1105,7 @@ struct HttpSessions::Impl {
                 h->settings = defaults;
             }
             h->agent = text_arg(c,c.arg(0),wide);
+            h->jar = winhttp ? std::make_shared<CookieJar>() : cookies;
             return insert(std::move(h));
         }
         if (name == "InternetConnectW" || name == "InternetConnectA" || name == "WinHttpConnect") {
@@ -1286,7 +1360,17 @@ bool HttpSessions::supports(std::string_view name) {
         "InternetReadFileExW","InternetQueryDataAvailable","InternetCloseHandle","InternetOpenUrlW",
         "InternetOpenUrlA","InternetSetOptionW","InternetSetOptionA","InternetQueryOptionW",
         "InternetQueryOptionA","InternetGetLastResponseInfoW","InternetGetLastResponseInfoA",
-        "InternetAttemptConnect",
+        "InternetAttemptConnect","InternetErrorDlg",
+        "InternetSetCookieA","InternetSetCookieW","InternetSetCookieExA","InternetSetCookieExW",
+        "InternetGetCookieA","InternetGetCookieW","InternetGetCookieExA","InternetGetCookieExW",
+        "InternetFindNextFileA","InternetFindNextFileW",
+        "FtpCommandA","FtpCommandW","FtpCreateDirectoryA","FtpCreateDirectoryW","FtpDeleteFileA","FtpDeleteFileW",
+        "FtpFindFirstFileA","FtpFindFirstFileW","FtpGetCurrentDirectoryA","FtpGetCurrentDirectoryW",
+        "FtpGetFileA","FtpGetFileW","FtpGetFileSize","FtpOpenFileA","FtpOpenFileW","FtpPutFileA","FtpPutFileW",
+        "FtpRemoveDirectoryA","FtpRemoveDirectoryW","FtpRenameFileA","FtpRenameFileW",
+        "FtpSetCurrentDirectoryA","FtpSetCurrentDirectoryW",
+        "GopherFindFirstFileA","GopherFindFirstFileW","GopherGetAttributeA","GopherGetAttributeW",
+        "GopherOpenFileA","GopherOpenFileW",
         "WinHttpOpen","WinHttpConnect","WinHttpOpenRequest","WinHttpAddRequestHeaders","WinHttpSendRequest",
         "WinHttpReceiveResponse","WinHttpWriteData","WinHttpQueryHeaders","WinHttpReadData",
         "WinHttpQueryDataAvailable","WinHttpCloseHandle","WinHttpSetOption","WinHttpQueryOption",

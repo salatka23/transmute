@@ -27,6 +27,8 @@ IMPORT int InternetQueryDataAvailable(Net,u32*,u32,u64);
 IMPORT Net InternetOpenUrlW(Net,const u16*,const u16*,u32,u32,u64);
 IMPORT int InternetSetOptionW(Net,u32,const void*,u32);
 IMPORT int InternetCloseHandle(Net);
+IMPORT int InternetSetCookieW(const u16*,const u16*,const u16*);
+IMPORT int InternetGetCookieW(const u16*,const u16*,u16*,u32*);
 IMPORT Net WinHttpOpen(const u16*,u32,const u16*,const u16*,u32);
 IMPORT Net WinHttpConnect(Net,const u16*,u16,u32);
 IMPORT Net WinHttpOpenRequest(Net,const u16*,const u16*,const u16*,const u16*,const u16**,u32);
@@ -240,6 +242,62 @@ static u32 winhttp(void) {
     return 0;
 }
 
+// The line of the reply that names the cookies the server saw.
+static int cookies(u32 total, const char* expected) {
+    u32 length = 0;
+    while (expected[length]) ++length;
+    for (u32 i = 0; i + 8 <= total; ++i)
+        if (same(body + i, "Cookie: ", 8))
+            return i + 8 + length < total && same(body + i + 8, expected, length) && body[i + 8 + length] == '\n';
+    return !length;
+}
+
+// Cookies come back to the paths that set them. WinINet keeps one jar for the
+// process, WinHTTP one for each session.
+static u32 jars(void) {
+    Net session = InternetOpenW(W("transmute-fixture"), 1, 0, 0, 0);
+    u32 total;
+    Net r = InternetOpenUrlW(session, url("http", "127.0.0.1", port, "/cookies"), 0, 0, 0, 0);
+    CHECK(r && status(r) == 200);
+    TRY(inet_read(r, &total));
+    CHECK(cookies(total, "first=1; second=two") && InternetCloseHandle(r));
+    CHECK(InternetSetCookieW(url("http", "127.0.0.1", port, "/headers"), W("mine"), W("3; path=/")));
+    u32 size = sizeof wide;
+    CHECK(InternetGetCookieW(url("http", "127.0.0.1", port, "/other"), 0, wide, &size));
+    // A program does not see the cookies marked HttpOnly, only the server does.
+    CHECK(InternetGetCookieW(url("http", "127.0.0.1", port, "/headers"), 0, wide, &size) &&
+          wequal(wide, "first=1; mine=3"));
+    CHECK(InternetCloseHandle(session));
+    session = InternetOpenW(W("transmute-fixture"), 1, 0, 0, 0);
+    r = InternetOpenUrlW(session, url("http", "127.0.0.1", port, "/headers"), 0, 0, 0x00080000, 0); // NO_COOKIES
+    CHECK(r);
+    TRY(inet_read(r, &total));
+    CHECK(cookies(total, "") && InternetCloseHandle(r) && InternetCloseHandle(session));
+    SAY("wininet cookies\n");
+
+    for (u32 i = 0; i < 2; ++i) {
+        session = WinHttpOpen(W("transmute-fixture"), 1, 0, 0, 0);
+        Net connection = WinHttpConnect(session, W("127.0.0.1"), port, 0);
+        static const char* const paths[] = {"/headers", "/cookies", "/headers"};
+        static const char* const seen[] = {"", "second=two; first=1", "second=two; first=1"};
+        for (u32 j = 0; j < 3; ++j) {
+            u16 path[16];
+            u32 n = 0;
+            for (const char* p = paths[j]; *p; ++p) path[n++] = (u8)*p;
+            path[n] = 0;
+            r = WinHttpOpenRequest(connection, W("GET"), path, 0, 0, 0, 0);
+            u32 disable = 1;
+            CHECK(r && (!i || WinHttpSetOption(r, 63, &disable, 4)));
+            CHECK(WinHttpSendRequest(r, 0, 0, 0, 0, 0, 0) && WinHttpReceiveResponse(r, 0));
+            TRY(http_read(r, &total));
+            CHECK(cookies(total, i ? "" : seen[j]) && WinHttpCloseHandle(r));
+        }
+        CHECK(WinHttpCloseHandle(connection) && WinHttpCloseHandle(session));
+    }
+    SAY("winhttp cookies\n");
+    return 0;
+}
+
 // A self-signed loopback certificate: rejected by default, accepted when
 // the caller ignores the unknown authority.
 static u32 https(void) {
@@ -300,6 +358,7 @@ u32 entry(u32 tag, u32 phase, u32 server) {
     case 1: TRY(winhttp()); break;
     case 2: TRY(https()); break;
     case 3: TRY(isolated()); break;
+    case 4: TRY(jars()); break;
     default: return __LINE__;
     }
     return 0;

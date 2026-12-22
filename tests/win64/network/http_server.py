@@ -51,6 +51,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path.startswith("/redirect-abs"):
             host = self.headers.get("Host")
             self.reply(301, b"", [("Location", "http://%s/headers" % host)])
+        elif path == "/cookies":
+            self.reply(302, b"", [("Set-Cookie", "first=1; Path=/"), ("Set-Cookie", "second=two; Path=/headers; HttpOnly"),
+                                  ("Set-Cookie", "elsewhere=x; Path=/other"), ("Set-Cookie", "secret=x; Secure"),
+                                  ("Set-Cookie", "gone=x; Max-Age=0"), ("Location", "/headers")])
         elif path == "/headers":
             text = "".join("%s: %s\n" % (k, v) for k, v in self.headers.items())
             self.reply(200, text.encode())

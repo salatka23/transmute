@@ -14,3 +14,5 @@ EXPORTS
     InternetOpenUrlW
     InternetSetOptionW
     InternetCloseHandle
+    InternetSetCookieW
+    InternetGetCookieW
