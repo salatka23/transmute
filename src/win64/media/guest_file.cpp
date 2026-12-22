@@ -22,15 +22,19 @@ std::uint64_t GuestFile::size(Context& x) const {
     return Dword(x.kernel("GetFileSizeEx", handle_, cell)) ? x.memory.read<std::uint64_t>(cell) : 0;
 }
 
+// Several threads may use the file at once, so that each call says where, and
+// none counts on the position.
+static void place(Context& x, Va overlapped, std::uint64_t at) { x.memory.write(overlapped, std::array<Va, 4>{0, 0, at, 0}); }
+
 std::size_t GuestFile::read_at(Context& x, std::uint64_t at, std::span<Byte> out) const {
     if (out.empty()) return 0;
-    Scratch buffer(x, std::min(out.size(), piece) + 16);
-    const Va count = buffer, data = buffer + 16;
-    if (!Dword(x.kernel("SetFilePointerEx", handle_, at, 0, 0))) return 0;
+    Scratch buffer(x, std::min(out.size(), piece) + 48);
+    const Va count = buffer, overlapped = buffer + 16, data = buffer + 48;
     std::size_t done = 0;
     while (done < out.size()) {
         const auto want = std::min(out.size() - done, piece);
-        if (!Dword(x.kernel("ReadFile", handle_, data, want, count, 0))) break;
+        place(x, overlapped, at + done);
+        if (!Dword(x.kernel("ReadFile", handle_, data, want, count, overlapped))) break;
         const auto got = std::min<std::size_t>(x.memory.read<Dword>(count), want);
         if (!got) break;
         x.memory.read(data, out.data() + done, got);
@@ -41,13 +45,13 @@ std::size_t GuestFile::read_at(Context& x, std::uint64_t at, std::span<Byte> out
 
 bool GuestFile::write_at(Context& x, std::uint64_t at, std::span<const Byte> in) const {
     if (in.empty()) return true;
-    Scratch buffer(x, std::min(in.size(), piece) + 16);
-    const Va count = buffer, data = buffer + 16;
-    if (!Dword(x.kernel("SetFilePointerEx", handle_, at, 0, 0))) return false;
+    Scratch buffer(x, std::min(in.size(), piece) + 48);
+    const Va count = buffer, overlapped = buffer + 16, data = buffer + 48;
     for (std::size_t done = 0; done < in.size();) {
         const auto want = std::min(in.size() - done, piece);
         x.memory.write(data, in.data() + done, want);
-        if (!Dword(x.kernel("WriteFile", handle_, data, want, count, 0)) || x.memory.read<Dword>(count) != want) return false;
+        place(x, overlapped, at + done);
+        if (!Dword(x.kernel("WriteFile", handle_, data, want, count, overlapped)) || x.memory.read<Dword>(count) != want) return false;
         done += want;
     }
     return true;
