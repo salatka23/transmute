@@ -293,7 +293,7 @@ Dword usual_speakers(Dword channels) {
 // ---- IMediaObject ------------------------------------------------------
 
 namespace {
-constexpr Dword dmo_stream = 0x80040201, dmo_type = 0x80040202, dmo_not_set = 0x80040203, dmo_not_accepting = 0x80040204, dmo_no_more = 0x80040206;
+constexpr Dword dmo_stream = 0x80040201, dmo_type = 0x80040205, dmo_not_set = 0x80040203, dmo_not_accepting = 0x80040204, dmo_no_more = 0x80040206;
 constexpr unsigned buffer_set_length = 3, buffer_max = 4, buffer_data = 5; // IMediaBuffer
 
 Dword dmo_error(Dword hr) {

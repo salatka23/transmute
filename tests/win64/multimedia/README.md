@@ -17,6 +17,11 @@ opens it with MCI, seeks to every picture forwards, backwards and at
 random, paints it on a bitmap and plays the film. The script compares the
 pictures with the values it coded.
 
+`mp3.py` makes MP3 frames with one line of the spectrum. `mp3.c` decodes
+them with the decoder that is a DirectX media object, in pieces that do not
+end where frames do, at the full and at half the rate, and plays them with
+MCI. The script checks the number of samples, their pitch and strength.
+
 `input.py` runs `input.c` with an event script. The guest reads the
 scripted keys and its own `mouse_event` calls through DirectInput 8:
 immediate and buffered data, notification, exclusive access and device

@@ -1,5 +1,6 @@
 #include "win64/media/container.hpp"
 #include "win64/media/host_codec.hpp"
+#include "win64/media/mp3_object.hpp"
 #include "win64/media/sound.hpp"
 #include "win64/media/transform.hpp"
 
@@ -176,7 +177,7 @@ struct AacDecoder : ByteTransform {
 
 // ---- MP3 decoder -------------------------------------------------------
 
-struct Mp3Decoder : ByteTransform, MediaObjectView {
+struct Mp3Decoder : ByteTransform, MediaObjectView, Mp3MediaObject {
     std::unique_ptr<SoundDecoder> decoder;
     std::vector<Byte> kept;   // input up to a whole frame
     std::vector<float> sound; // output up to a whole block
@@ -184,8 +185,12 @@ struct Mp3Decoder : ByteTransform, MediaObjectView {
     bool started{};
     static constexpr Dword block = 1152;
     void setup(Context&) {}
+    void closing(Context& x) override {
+        release_buffer();
+        ByteTransform::closing(x);
+    }
     ByteTransform& transform() override { return *this; }
-    std::vector<const Interface*> interfaces() const override { return {&transform_type, &media_object_type, &property_store_type}; }
+    std::vector<const Interface*> interfaces() const override { return {&transform_type, &mp3_object_type, &property_store_type}; }
 
     std::vector<Items> input_types() override {
         auto t = typed(major_audio, audio_mp3);
