@@ -180,11 +180,13 @@ void signal_end(Context& x, const Voice& v) {
 
 void advance(Context& x, const std::shared_ptr<Device>& device) {
     auto& d = *device;
-    while (!d.busy && !d.playing.empty()) {
-        const auto due = std::uint64_t(std::max(0.0, (now_seconds() - d.origin) * d.rate));
-        if (due <= d.done) return;
-        // After a long stop of the whole process sound goes on where it was.
-        if (due - d.done > 4 * std::uint64_t{d.rate}) d.origin += double(due - d.done) / d.rate - 4;
+    if (d.busy || d.playing.empty()) return;
+    // Up to now and no further, or a slow machine would never get out of here.
+    auto due = std::uint64_t(std::max(0.0, (now_seconds() - d.origin) * d.rate));
+    // After a long stop of the whole process sound goes on where it was.
+    if (const auto most = d.done + 4 * std::uint64_t{d.rate}; due > most) d.origin += double(due - most) / d.rate, due = most;
+    const auto origin = d.origin;
+    while (!d.busy && !d.playing.empty() && d.origin == origin && d.done < due) {
         const auto frames = std::uint32_t(std::min<std::uint64_t>(due - d.done, d.rate / 4 + 1));
         d.done += frames;
 
