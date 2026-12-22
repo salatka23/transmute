@@ -77,7 +77,7 @@ D entry(void) {
     CHECK(!clone->v->seek(clone,0,1,&position) && position==2);
     CHECK(!clone->v->write(clone,expected+2,2,&count) && count==2);
     CHECK(!s->v->read(s,bytes,2,0) && equal(bytes,expected+2,2));
-    CHECK(s->v->seek(s,-5,1,0)==INVALID_FUNCTION && s->v->seek(s,0,3,0)==INVALID_FUNCTION);
+    CHECK(s->v->seek(s,-5,1,0)==SEEK_ERROR && s->v->seek(s,0,3,0)==SEEK_ERROR);
     CHECK(!s->v->seek(s,0,1,&position) && position==4);
     CHECK(s->v->write(s,0,1,&count)==STG_INVALID_POINTER);
     CHECK(s->v->read(s,(H)0x42,1,&count)==STG_INVALID_POINTER);
@@ -91,12 +91,15 @@ D entry(void) {
     CHECK(s->v->write(s,pages+4095,8,&count)==STG_INVALID_POINTER && !count);
     CHECK(!s->v->seek(s,0,1,&position) && position==4 && GlobalSize(memory)==6);
     CHECK(VirtualFree(pages,0,0x8000));
-    CHECK(!s->v->seek(s,-1,0,&position) && position==~0ull);
-    CHECK(s->v->seek(s,1,1,0)==INVALID_FUNCTION && FAILED(s->v->write(s,initial,1,0)));
+    // Positions have 32 bits, distances 31 and a sign.
+    CHECK(s->v->seek(s,-1,0,&position)==SEEK_ERROR && position==4);
+    CHECK(!s->v->seek(s,0x7fffffff,0,0) && !s->v->seek(s,0x7fffffff,1,0) && !s->v->seek(s,1,1,&position));
+    CHECK(position==0xffffffffull);
+    CHECK(s->v->seek(s,1,1,0)==SEEK_ERROR && FAILED(s->v->write(s,initial,1,0)));
     CHECK(!s->v->seek(s,4,2,&position) && position==10);
     CHECK(!s->v->write(s,expected+10,2,0) && GlobalSize(memory)==12);
     CHECK(!clone->v->seek(clone,-12,2,0));
-    CHECK(clone->v->read(clone,bytes,18,&count)==1 && count==12 && equal(bytes,expected,12));
+    CHECK(clone->v->read(clone,bytes,18,&count)==0 && count==12 && equal(bytes,expected,12));
     // At EOF the HGLOBAL stream returns S_OK and zero bytes. SHCreateMemStream
     // reports S_FALSE for this same request (tested in shell_stream.c).
     CHECK(!clone->v->read(clone,bytes,1,&count) && !count);
@@ -104,7 +107,7 @@ D entry(void) {
     CHECK(!clone->v->size(clone,5) && GlobalSize(memory)==5);
     CHECK(!s->v->seek(s,0,1,&position) && position==12);
     CHECK(!s->v->seek(s,5,0,0) && !s->v->write(s,expected+5,7,0));
-    CHECK(FAILED(clone->v->size(clone,~0ull)) && GlobalSize(memory)==12);
+    CHECK(!clone->v->size(clone,0xffffffff0000000cull) && GlobalSize(memory)==12);
     CHECK(!s->v->release(s));
 
     // Copy into another native-backed IStream through its guest vtable.
@@ -133,7 +136,7 @@ D entry(void) {
         receiver.consumed=0;
         CHECK(!clone->v->seek(clone,0,0,0));
         D hr=clone->v->copy(clone,&receiver,12,&read,&written);
-        CHECK(hr==(mode==1 ? 0x8003001du : 0x80030070u));
+        CHECK(hr==(mode==1 ? 0u : 0x80030070u));
         CHECK(read==12 && written==11);
     }
     CHECK(!clone->v->size(clone,12) && !clone->v->release(clone));

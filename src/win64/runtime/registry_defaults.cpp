@@ -152,6 +152,20 @@ std::vector<RegistryDefault> registry_defaults() {
         for (const auto* leaf : {u"\\CLSID",u"\\Interface",u"\\TypeLib",u"\\AppID",
                                  u"\\Wow6432Node\\CLSID",u"\\Wow6432Node\\Interface"})
             out.push_back({std::u16string(root)+leaf,{},RegistryDefault::key_only,{}});
+    // The two classes of OLEAUT32 that containers look up by name.
+    constexpr struct { const char *id, *program, *title; } standard[]{
+        {"{0BE35203-8F91-11CE-9DE3-00AA004BB851}","StdFont","Standard Font"},
+        {"{0BE35204-8F91-11CE-9DE3-00AA004BB851}","StdPicture","Standard Picture"}};
+    for (const auto& type : standard) {
+        path = u"hkcr\\"+wide(type.program);
+        string("",type.title);
+        path += u"\\CLSID";
+        string("",type.id);
+        path = u"hkcr\\CLSID\\"+wide(type.id);
+        string("",type.title);
+        path += u"\\ProgID";
+        string("",type.program);
+    }
     out.push_back({u"hklm\\SOFTWARE\\Wow6432Node\\Microsoft",{},RegistryDefault::key_only,{}});
 
     path = u"hkcu\\Environment";

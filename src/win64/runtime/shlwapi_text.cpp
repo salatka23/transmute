@@ -97,7 +97,7 @@ bool unsafe(char16_t ch) {
 
 // Percent-escape. Narrow URLs carry bytes; wide URLs keep characters
 // above 0x7f unless UTF-8 escaping is requested.
-String escape(std::u16string_view url, Dword flags, bool wide) {
+String escape(std::u16string_view url, Dword flags, bool) {
     String out;
     const bool segment = flags & escape_segment_only;
     auto emit = [&](unsigned byte) {

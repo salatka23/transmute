@@ -23,6 +23,7 @@ constexpr Word bad_function=0x80030001, bad_handle=0x80030006, bad_address=0x800
 constexpr Word write_fault=0x8003001d, medium_full=0x80030070, bad_flag=0x800300ff;
 constexpr Word access_denied=0x80030005, lock_violation=0x80030021;
 constexpr Word wrong_state=0x88982f04, not_initialized=0x88982f0c, not_implemented=0x80004001;
+constexpr Word seek_error=0x80030019, owner_gone=no_memory; // the program freed the handle
 constexpr std::string_view prefix="COM.Stream.";
 constexpr Va chunk_size=65536, movable_zeroed=0x42;
 struct StreamError { Word code; };
@@ -39,18 +40,20 @@ struct Stat {
 static_assert(sizeof(Stat)==80 && offsetof(Stat,mode)==48);
 
 // https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-createstreamonhglobal
-// The movable guest handle, including all GlobalLock and GlobalReAlloc
+// The guest handle, including all GlobalLock and GlobalReAlloc
 // bookkeeping, is shared by the stream and clones. No host storage aliases it.
 struct Storage {
     VirtualMemory& vm;
     Memory& memory;
-    Va handle{};
+    mutable Va handle{};
     Va borrowed{},capacity{};
     bool owner{},shell{};
     std::shared_ptr<File> file;
     std::vector<Va> empty_locks; // the starts of locked regions without a byte
     Word mode{};
     bool plain{}; // a file stream of SHCreateStreamOnFile, not one of WIC
+    // The stream of CreateStreamOnHGlobal, whose positions have 32 bits.
+    bool global() const { return !file && !shell && !borrowed; }
     bool can_read() const { return !file || plain || (mode&3)!=1; }
     bool can_write() const { return !file || (mode&3)!=0; }
     Storage(VirtualMemory& vm, Memory& memory) : vm(vm), memory(memory) {}
@@ -59,7 +62,7 @@ struct Storage {
         const std::array args{handle,value,flags};
         Call nested(memory,args);
         const auto result=vm.dispatch(name,nested).value();
-        if (name=="GlobalSize" && nested.error()) throw StreamError{bad_handle};
+        if (name=="GlobalSize" && nested.error()) throw StreamError{owner_gone};
         return result;
     }
 
@@ -79,7 +82,10 @@ struct Storage {
         if (bytes>UINT32_MAX) return bad_function;
         if (bytes==size()) return 0;
         if (borrowed) return medium_full;
-        return call("GlobalReAlloc",bytes,movable_zeroed)==handle ? 0u : medium_full;
+        // A fixed block may have to move, which gives it another handle.
+        const auto moved=call("GlobalReAlloc",bytes,movable_zeroed);
+        if (moved) handle=moved;
+        return moved ? 0u : medium_full;
     }
 
     struct Access {
@@ -87,7 +93,7 @@ struct Storage {
         const Va address;
         explicit Access(const Storage& storage)
             : storage(storage), address(storage.borrowed ? storage.borrowed : storage.call("GlobalLock")) {
-            if (!address || address==storage.handle) throw StreamError{bad_handle};
+            if (!address) throw StreamError{owner_gone};
         }
         ~Access() { if (!storage.borrowed) storage.call("GlobalUnlock"); }
     };
@@ -131,6 +137,7 @@ struct Stream {
         return base<length ? std::min(length-base,limit) : 0;
     }
     Word resize(Va bytes) const {
+        if (!imaging && storage->global()) bytes=Word(bytes);
         if (parent) return bytes==size() ? 0u : medium_full;
         return storage->resize(bytes);
     }
@@ -195,6 +202,15 @@ struct Stream {
         return 0;
     }
     Word seek(Va distance,Word origin,Va out) {
+        if (!imaging && storage->global()) {
+            // Only the low half of the distance counts, with its sign.
+            const auto anchor=origin==1 ? position : origin==2 ? size() : 0;
+            const auto next=std::int64_t(anchor)+std::int32_t(Word(distance));
+            const bool good=origin<=2 && next>=0 && next<=std::int64_t(UINT32_MAX);
+            if (out) storage->memory.write(out,good ? Va(next) : position);
+            if (good) position=Va(next);
+            return good ? 0u : seek_error;
+        }
         if (origin>2) return bad_function;
         // SEEK_SET interprets the 64-bit displacement as unsigned.
         Va next=distance;
@@ -388,10 +404,7 @@ struct Com::NativeStreams {
             storage->handle=vm.dispatch("GlobalAlloc",allocate).value();
             if (!storage->handle) return no_memory;
             storage->owner=true; // undo the allocation on construction failure
-        } else {
-            Storage::Access check(*storage);
-            if (storage->size()>UINT32_MAX) return invalid;
-        }
+        } else if (storage->size()>UINT32_MAX) return invalid;
         const auto result=publish(storage,0,out);
         if (!result) storage->owner=Word(c.arg(1))!=0;
         return result;
@@ -517,7 +530,10 @@ struct Com::NativeStreams {
             written+=accepted;
             if (writes) m.write(writes,written);
             if (result>>31) return result;
-            if (accepted!=count) return write_fault;
+            if (accepted!=count) {
+                if (source->storage->global() && !source->imaging) break; // the counts tell
+                return write_fault;
+            }
         }
         return 0;
     }
@@ -573,11 +589,13 @@ struct Com::NativeStreams {
             if (plain && !count) return 0;
             if (!buffer) return bad_address;
             if (slot==3) {
-                const auto actual=stream->read(buffer,count);
+                Va actual{};
+                try { actual=stream->read(buffer,count); }
+                catch (const StreamError& e) { if (e.code!=owner_gone) throw; }
                 if (counter) memory.write(counter,Word(actual));
-                // The HGLOBAL implementation has a special zero-byte EOF
-                // result. Shell streams and IWICStream follow S_FALSE.
-                if (!actual && !stream->storage->shell && !stream->imaging) return 0;
+                // The HGLOBAL implementation never says that it came short.
+                // Shell streams and IWICStream follow S_FALSE.
+                if (stream->storage->global() && !stream->imaging) return 0;
                 return actual==count ? 0 : 1;
             }
             const auto before=stream->position;

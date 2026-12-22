@@ -433,7 +433,7 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
             {12,"SHCreateMemStream"},{13,"GetAcceptLanguagesW"},{14,"GetAcceptLanguagesA"},{16,"SHCreateThread"},
             {168,"ConnectToConnectionPoint"},{169,"IUnknown_AtomicRelease"},{172,"IUnknown_GetWindow"},{174,"IUnknown_SetSite"},
             {176,"IUnknown_QueryService"},{199,"IUnknown_Set"},{215,"SHAnsiToUnicode"},{217,"SHUnicodeToAnsi"},{219,"QISearch"},
-            {345,"SHAnsiToAnsi"},{346,"SHUnicodeToUnicode"},{353,"SHFormatDateTimeA"},{354,"SHFormatDateTimeW"},{437,"IsOS"}};
+            {345,"SHAnsiToAnsi"},{346,"SHUnicodeToUnicode"},{353,"SHFormatDateTimeA"},{354,"SHFormatDateTimeW"},{437,"IsOS"},{487,"SHLoadIndirectString"}};
         for (const auto& [number,service] : table) if (number == ordinal) name = service;
     }
     // SHELL32 exports the item-ID list helpers by ordinal.
@@ -442,6 +442,8 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
         case 3: name = "SHDefExtractIconA"; break;
         case 6: name = "SHDefExtractIconW"; break;
         case 71: name = "Shell_GetImageLists"; break;
+        case 180: name = "SHGetNewLinkInfoW"; break;
+        case 680: name = "IsUserAnAdmin"; break;
         case 727: name = "SHGetImageList"; break;
         case 16: name = "ILFindLastID"; break;
         case 17: name = "ILRemoveLastID"; break;

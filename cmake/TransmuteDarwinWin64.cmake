@@ -156,6 +156,8 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/crt_apps.cpp src/win64/runtime/crt_complex.cpp src/win64/runtime/platform_apps.cpp
     src/win64/runtime/memory_apps.cpp src/win64/runtime/library_apps.cpp
     src/win64/runtime/resource_update.cpp
+    src/win64/runtime/survey_apps.cpp src/win64/runtime/media_timers.cpp src/win64/runtime/ole_objects.cpp
+    src/win64/runtime/ole_pictures.cpp src/win64/runtime/ole_monikers.cpp src/win64/runtime/ole_apps.cpp
     src/win64/runtime/base_apps.cpp src/win64/runtime/child_control.cpp
     src/win64/runtime/dbghelp.cpp
     src/win64/runtime/service_table.cpp src/win64/runtime/msvcp_memory.cpp src/win64/runtime/kernel_apps.cpp

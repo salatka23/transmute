@@ -976,6 +976,72 @@ struct Interfaces::Impl {
         m.write(at,bytes.data(),bytes.size());
     }
 
+    // A MIB_IPFORWARD_ROW2.
+    static constexpr std::size_t route_row_size = 104;
+    static void route_row(Memory& m, Va at, const Best& route) {
+        std::array<std::uint8_t,route_row_size> r{};
+        auto put = [&](std::size_t offset, auto value) { std::memcpy(r.data() + offset,&value,sizeof(value)); };
+        put(0,route.interface->luid());
+        put(8,route.interface->index);
+        const auto prefix = sockaddr_bytes(route.prefix);
+        std::memcpy(r.data() + 12,prefix.data(),prefix.size());
+        r[40] = static_cast<std::uint8_t>(route.prefix.prefix);
+        const auto hop = sockaddr_bytes(route.next_hop);
+        std::memcpy(r.data() + 44,hop.data(),hop.size());
+        put(76,infinite);
+        put(80,infinite);
+        put(84,Dword{route.interface->type == if_loopback ? 256u : 0u});
+        put(88,Dword{route.prefix.prefix == 0 ? 3u : 2u}); // MIB_IPPROTO_NETMGMT / LOCAL
+        r[92] = route.interface->type == if_loopback;
+        r[93] = 1;
+        r[94] = 0;
+        r[95] = 1;
+        m.write(at,r.data(),r.size());
+    }
+
+    // GetIpForwardTable2(family, table**): the default routes, the networks
+    // of the interfaces and their own addresses.
+    Dword forward_table(Call& c) {
+        const auto family = static_cast<Word>(c.arg(0));
+        if ((c.arg(0) != af_unspec && c.arg(0) != af_inet && c.arg(0) != af_inet6) || !c.arg(1)) return invalid_parameter;
+        const auto list = snapshot();
+        std::vector<Best> rows;
+        for (const auto& route : routes()) {
+            const auto* it = by_index(list,route.index);
+            if (!it || (family && route.family != family)) continue;
+            Best row;
+            row.interface = it;
+            row.prefix.family = row.next_hop.family = route.family;
+            row.next_hop.bytes = route.gateway;
+            if (route.family == af_inet6 && link_local(row.next_hop)) row.next_hop.scope = it->index;
+            rows.push_back(row);
+        }
+        for (const auto& it : list) {
+            if (!it.up()) continue;
+            for (const auto& address : it.addresses) {
+                if (family && address.family != family) continue;
+                Best row;
+                row.interface = &it;
+                row.prefix.family = row.next_hop.family = address.family;
+                row.prefix.bytes = network_of(address);
+                row.prefix.prefix = address.prefix;
+                rows.push_back(row);
+                const auto whole = address.family == af_inet6 ? 128u : 32u;
+                if (address.prefix == whole) continue;
+                row.prefix.bytes = address.bytes;
+                row.prefix.prefix = static_cast<decltype(row.prefix.prefix)>(whole);
+                rows.push_back(row);
+            }
+        }
+        if (rows.empty()) return 1168; // ERROR_NOT_FOUND
+        const auto table = vm.allocate(8 + rows.size() * route_row_size,true);
+        if (!table) return not_enough_memory;
+        c.memory.write<Dword>(table,static_cast<Dword>(rows.size()));
+        for (std::size_t i = 0; i < rows.size(); ++i) route_row(c.memory,table + 8 + i * route_row_size,rows[i]);
+        c.memory.write<Va>(c.arg(1),table);
+        return no_error;
+    }
+
     Dword best_route2(Call& c) {
         auto& m = c.memory;
         const Va luid_ptr = c.arg(0), source_ptr = c.arg(2), destination_ptr = c.arg(3);
@@ -1003,24 +1069,7 @@ struct Interfaces::Impl {
         Dword error{};
         const auto best = best_route(list,*destination,index,source ? &*source : nullptr,error);
         if (!best) return error;
-        std::array<std::uint8_t,104> r{};
-        auto put = [&](std::size_t at, auto value) { std::memcpy(r.data() + at,&value,sizeof(value)); };
-        put(0,best->interface->luid());
-        put(8,best->interface->index);
-        const auto prefix = sockaddr_bytes(best->prefix);
-        std::memcpy(r.data() + 12,prefix.data(),prefix.size());
-        r[40] = static_cast<std::uint8_t>(best->prefix.prefix);
-        const auto hop = sockaddr_bytes(best->next_hop);
-        std::memcpy(r.data() + 44,hop.data(),hop.size());
-        put(76,infinite);
-        put(80,infinite);
-        put(84,Dword{best->interface->type == if_loopback ? 256u : 0u});
-        put(88,Dword{best->prefix.prefix == 0 ? 3u : 2u}); // MIB_IPPROTO_NETMGMT / LOCAL
-        r[92] = best->interface->type == if_loopback;
-        r[93] = 1;
-        r[94] = 0;
-        r[95] = 1;
-        m.write(row,r.data(),r.size());
+        route_row(m,row,*best);
         write_inet(m,best_source,best->source);
         return no_error;
     }
@@ -1132,7 +1181,7 @@ bool Interfaces::supports(std::string_view name) {
         "ConvertInterfaceIndexToLuid","ConvertInterfaceLuidToIndex","ConvertInterfaceLuidToNameW",
         "ConvertInterfaceLuidToNameA","ConvertInterfaceNameToLuidW","ConvertInterfaceNameToLuidA",
         "ConvertInterfaceLuidToAlias","ConvertInterfaceAliasToLuid","ConvertInterfaceLuidToGuid",
-        "ConvertInterfaceGuidToLuid","if_nametoindex","if_indextoname","GetBestRoute2",
+        "ConvertInterfaceGuidToLuid","if_nametoindex","if_indextoname","GetBestRoute2","GetIpForwardTable2",
         "GetBestInterface","GetBestInterfaceEx","GetCurrentThreadCompartmentId",
         "SetCurrentThreadCompartmentId","IsNetworkAlive"
     };
@@ -1157,6 +1206,7 @@ std::optional<Va> Interfaces::dispatch(std::string_view name, Call& c) {
         return 0;
     }
     if (name == "GetBestRoute2") return impl.best_route2(c);
+    if (name == "GetIpForwardTable2") return impl.forward_table(c);
     if (name == "GetBestInterface" || name == "GetBestInterfaceEx") return impl.best_interface(c,name.ends_with("Ex"));
     if (name == "GetCurrentThreadCompartmentId") return 1; // NET_IF_COMPARTMENT_ID_PRIMARY
     if (name == "SetCurrentThreadCompartmentId") return c.arg(0) == 1 ? no_error : invalid_parameter;

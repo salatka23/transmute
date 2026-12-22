@@ -70,6 +70,7 @@ private:
         }
     };
     static std::u16string class_key(const std::array<std::uint8_t,16>& clsid);
+    std::array<std::uint8_t,16> treated_as(std::array<std::uint8_t,16> id) const; // the class CoTreatAsClass put in its place
     Va activate(std::string_view name, Call& call, const Modules& modules, Va thread, std::optional<unsigned> apartment);
     Va registration(std::string_view name, Call& call, Va thread);
     void collect(Call& call, const Modules& modules, unsigned delay_ms);

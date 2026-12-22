@@ -112,7 +112,7 @@ add_test(NAME win64_corpus_winsock
 set_tests_properties(win64_corpus_winsock PROPERTIES TIMEOUT 20)
 
 win64_import_library(fx_native "${corpus_local}")
-foreach(name messages native os_version random completion providers certificates duplicate page_targets stdio topology hot_paths placeholders child_control shlwapi base_apps)
+foreach(name messages native os_version random completion providers certificates duplicate page_targets stdio topology hot_paths placeholders child_control shlwapi base_apps ole_objects media_timers)
     win64_fixture("fx_${name}" SOURCE "${corpus_local}/${name}.c" ENTRY main
         HEADERS "${corpus_local}/compat.h" "${corpus_local}/exceptions.h"
         LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib" "${guest_dir}/fx_native.lib")

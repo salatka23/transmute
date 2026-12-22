@@ -26,7 +26,8 @@ const CoreOps::Entry* CoreOps::find(std::string_view library, std::string_view n
         for (const auto list : {pmr(),kernel(),dns(),accounts(),desktop(),winrt(),pool(),icu(),
                                 nt_objects(),nt_rtl(),nt_registry(),nt_files(),security(),logons(),icons(),
                                 crt(),crt_multibyte(),crt_apps(),complex_math(),
-                                cng(),capi(),crypt_text(),cert_keys(),platform_apps(),dbghelp(),address_space(),child_control(),libraries(),resource_update(),base_apps()})
+                                cng(),capi(),crypt_text(),cert_keys(),platform_apps(),dbghelp(),address_space(),child_control(),libraries(),resource_update(),base_apps(),
+                                survey(),pictures(),monikers(),ole(),ole_objects(),media_timers()})
             for (const auto& entry : list)
                 if (!result.emplace(Key{entry.library,entry.name},&entry).second)
                     twice += " " + std::string(entry.library) + "!" + std::string(entry.name);
@@ -39,6 +40,9 @@ const CoreOps::Entry* CoreOps::find(std::string_view library, std::string_view n
         return result;
     }();
     if (library == "kernelbase.dll") library = "kernel32.dll";
+    // IMAGEHLP forwards its symbol functions, NCRYPT the BCrypt ones.
+    if (library == "imagehlp.dll") library = "dbghelp.dll";
+    if (library == "ncrypt.dll" && name.starts_with("BCrypt")) library = "bcrypt.dll";
     if (const auto found = table.find({library,name}); found != table.end()) return found->second;
     if (library == "ntdll.dll" && name.starts_with("Zw")) {
         std::string alias(name);

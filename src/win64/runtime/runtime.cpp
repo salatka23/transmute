@@ -115,6 +115,25 @@ Runtime::Runtime(Launch options)
     graphics_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
     for (const auto& id : Graphics::classes())
         com_.add_class(id,[this,id](Call&, const Graphics::ClassId& iid, Va out) { return graphics_.create(id,iid,out); });
+    // Classes made of CoreOps services take the two halves of the IID, the
+    // place of the result and, for monikers, the number of the class.
+    const auto native_class = [this](std::uint32_t number, bool standard_class, std::string_view library, std::string_view name) {
+        std::array<std::uint8_t,16> id{};
+        std::memcpy(id.data(),&number,4);
+        if (standard_class) {
+            constexpr std::array<std::uint8_t,12> standard{0x91,0x8f,0xce,0x11,0x9d,0xe3,0,0xaa,0,0x4b,0xb8,0x51}; // StdFont, StdPicture
+            std::copy(standard.begin(),standard.end(),id.begin()+4);
+        } else id[8] = 0xc0, id[15] = 0x46;
+        const auto service = register_service(library,name);
+        com_.add_class(id,[service,number](Call& c, const std::array<std::uint8_t,16>& iid, Va out) {
+            std::array<Va,4> args{0,0,out,number};
+            std::memcpy(args.data(),iid.data(),16);
+            return unsigned(c.callback(service,args));
+        });
+    };
+    native_class(0x0be35203,true,"ole.pictures","new.font");
+    native_class(0x0be35204,true,"ole.pictures","new.picture");
+    for (const std::uint32_t number : {0x303,0x304,0x305,0x306,0x309,0x31a}) native_class(number,false,"ole.monikers","new");
     vulkan_.bind([this](std::string_view name) { return register_service("vulkan-1.dll",name); });
     vulkan_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
                                 std::span<const std::byte> data) {

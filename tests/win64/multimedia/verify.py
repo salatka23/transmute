@@ -18,7 +18,7 @@ ERRORS = (
     97, 97, 97, 97, 97, 97, 97,             # timer arguments and unmatched ends
     2, 10, 8, 11, 11, 11, 11, 11, 11,       # device, flags, callbacks and pointers
     *([32] * 13),                            # unsupported and malformed formats
-    *([11] * 9),                             # ID, position and header parameters
+    11, 1, *([11] * 7),                      # ID, position and header parameters
     34, 34, 4, 34, 34,                      # unprepared, forged and wrong owner
     11, 11, 11, 8, 11,                      # size, pointer, alignment, loops and flags
     33, 33, 33,                             # resubmit, unprepare and close while queued
@@ -48,7 +48,7 @@ def capabilities():
     def caps(encoding, size):
         label = "Transmute Offline PCM".encode(encoding)
         return (struct.pack("<HHI", 0, 1, 0x100) + label.ljust(size, b"\0") +
-                struct.pack("<IHHI", 0xfffff, 2, 0, 0x20))
+                struct.pack("<IHHI", 0xfffff, 2, 0, 0x2c))
 
     ansi = caps("ascii", 32)
     return (ansi + b"\xe7" + caps("utf-16le", 64) + b"\x8c" + ansi[:11] + b"\xa5" +
@@ -57,7 +57,7 @@ def capabilities():
 
 
 def positions(frames, alignment, rate):
-    answers = ((2, frames), (4, frames * alignment), (1, frames * 1000 // rate), (2, frames))
+    answers = ((2, frames), (4, frames * alignment), (4, frames * alignment), (4, frames * alignment))
     return b"".join(struct.pack("<III", kind, value, MARKER) for kind, value in answers)
 
 

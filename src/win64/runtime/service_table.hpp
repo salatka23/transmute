@@ -134,6 +134,12 @@ struct CoreOps {
     static std::span<const Entry> libraries();  // library_apps.cpp
     static std::span<const Entry> resource_update(); // resource_update.cpp
     static std::span<const Entry> base_apps();  // base_apps.cpp
+    static std::span<const Entry> survey();     // survey_apps.cpp
+    static std::span<const Entry> pictures();   // ole_pictures.cpp
+    static std::span<const Entry> monikers();   // ole_monikers.cpp
+    static std::span<const Entry> ole();        // ole_apps.cpp
+    static std::span<const Entry> media_timers(); // media_timers.cpp
+    static std::span<const Entry> ole_objects(); // ole_objects.cpp
     static std::span<const Entry> cng();        // cng.cpp
     static std::span<const Entry> capi();       // capi.cpp
     static std::span<const Entry> crypt_text(); // crypt_text.cpp
