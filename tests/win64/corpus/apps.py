@@ -76,6 +76,11 @@ def add_survey_cases():
         "mpchc": ("survey/mpchc", "mpc-hc64.exe", [], 60, True),
         # Plays a file through its DirectShow filters and leaves at the end.
         "mpchc-play": ("survey/mpchc", "mpc-hc64.exe", ["C:\\Temp\\in.avi", "/play", "/close"], 90, True),
+        # Sound through waveOut and through WASAPI. out123 takes the file for
+        # raw samples, its header included.
+        "out123-wave": ("survey/mpg123/mpg123-1.32.10-x86-64", "out123.exe", ["-q", "-o", "win32", "C:\\Temp\\in.wav"], 30, False),
+        "out123-wasapi": ("survey/mpg123/mpg123-1.32.10-x86-64", "out123.exe", ["-q", "-o", "win32_wasapi", "C:\\Temp\\in.wav"], 30, False),
+        "openmpt": ("survey/openmpt", "OpenMPT.exe", [], 60, True),
         "virtualdub": ("survey/virtualdub", "Veedub64.exe", [], 60, True),
         # Compresses sound and video, then opens the result and decodes it.
         "virtualdub-job": ("survey/virtualdub", "Veedub64.exe", ["/s", "C:\\Temp\\job.vdscript", "/x"], 60, False),
@@ -169,7 +174,17 @@ VirtualDub.SaveWAV("C:\\\\Temp\\\\out.wav");
 VirtualDub.SaveAVI("C:\\\\Temp\\\\out.avi");
 VirtualDub.Close();
 """
+def wave():
+    """A second of two tones, as a WAV file."""
+    n = 44100
+    data = b"".join(struct.pack("<hh", int(9000 * math.sin(i * .06)), int(7000 * math.sin(i * .09))) for i in range(n))
+    return b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, n, 4 * n, 4, 16) + \
+        b"data" + struct.pack("<I", len(data)) + data
+
+
 INPUTS = {
+    "out123-wave": {"Temp/in.wav": wave},
+    "out123-wasapi": {"Temp/in.wav": wave},
     "virtualdub-job": {"Temp/in.avi": avi, "Temp/job.vdscript": VDSCRIPT},
     "mpchc-play": {"Temp/in.avi": avi},
     "vlc-ddraw": {"Temp/bars.y4m": VIDEO},
