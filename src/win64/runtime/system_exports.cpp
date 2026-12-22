@@ -285,7 +285,8 @@ bool Runtime::system_export(Name library, Name name) {
     if (Com::supports(name) || name == "PropVariantClear" || name == "PropVariantCopy" ||
         name == "FreePropVariantArray")
         return library == "ole32.dll";
-    if (Automation::supports(name)) return library == "oleaut32.dll";
+    if (Automation::supports(name))
+        return library == "oleaut32.dll" || (library == "ole32.dll" && name.ends_with("ErrorInfo")); // both have these
     if (DirectWrite::supports(name)) return library == "dwrite.dll";
     if (Uniscribe::supports(name)) return library == "usp10.dll";
     if (Direct2D::supports(name)) return library == "d2d1.dll";

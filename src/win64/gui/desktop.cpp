@@ -14,7 +14,7 @@ using Word = std::uint32_t;
 struct Point { int x, y; };
 
 constexpr std::string_view names[]{
-    "DwmGetColorizationColor", "DwmIsCompositionEnabled", "DwmFlush", "DwmGetCompositionTimingInfo",
+    "DwmGetColorizationColor", "DwmIsCompositionEnabled", "DwmFlush", "DwmEnableMMCSS", "DwmGetCompositionTimingInfo",
     "IsThemeActive", "IsAppThemed",
     "GetSystemMetrics", "GetSystemMetricsForDpi", "GetDpiForSystem", "GetCaretBlinkTime",
     "GetSysColor", "GetSysColorBrush", "SystemParametersInfoW", "SystemParametersInfoA",
@@ -337,6 +337,7 @@ std::optional<Va> dispatch(std::string_view name, Call& c, Rect bounds) {
     }
     // Desktop composition is reported as disabled, so these calls fail
     // with DWM_E_COMPOSITIONDISABLED.
+    if (name == "DwmEnableMMCSS") return 0; // how the compositor is scheduled, of which there is none
     if (name == "DwmFlush" || name == "DwmGetCompositionTimingInfo") return 0x80263001u;
     if (name == "IsThemeActive" || name == "IsAppThemed") return 0;
     // With no theme handle these report the classic system values.

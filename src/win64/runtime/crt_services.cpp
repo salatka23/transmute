@@ -369,6 +369,7 @@ Va file_status(Context& x) { // _stat32, _stat32i64 and their _f and _w forms (n
     return 0;
 }
 Va file_status_legacy(Context& x) { return crt(x,std::string(x.name)+"64i32",{x.arg(0),x.arg(1)}); } // msvcrt's _stat
+Va find_file_legacy(Context& x) { return crt(x,std::string(x.name)+"64i32",{x.arg(0),x.arg(1)}); } // msvcrt's _findfirst
 Va find_file(Context& x) { // _findfirst32, _findnext32 and their i64 and _w forms
     const bool wide = x.name.starts_with("_w"), first = x.name.find("first") != x.name.npos, large = x.name.ends_with("i64");
     const auto space = CoreOps::scratch(x,600);
@@ -683,6 +684,8 @@ std::span<const CoreOps::Entry> CoreOps::crt() {
         {C,"_stat32",file_status}, {C,"_fstat32",file_status}, {C,"_wstat32",file_status},
         {C,"_stat32i64",file_status}, {C,"_fstat32i64",file_status}, {C,"_wstat32i64",file_status},
         {M,"_stat",file_status_legacy}, {M,"_fstat",file_status_legacy}, {M,"_wstat",file_status_legacy},
+        {M,"_findfirst",find_file_legacy}, {M,"_findnext",find_file_legacy},
+        {M,"_wfindfirst",find_file_legacy}, {M,"_wfindnext",find_file_legacy},
         {C,"_findfirst32",find_file}, {C,"_findnext32",find_file}, {C,"_wfindfirst32",find_file}, {C,"_wfindnext32",find_file},
         {C,"_findfirst32i64",find_file}, {C,"_findnext32i64",find_file},
         {C,"_wfindfirst32i64",find_file}, {C,"_wfindnext32i64",find_file},
