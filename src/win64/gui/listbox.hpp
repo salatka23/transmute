@@ -221,8 +221,9 @@ struct ListBox {
         }
         user_select(h,std::clamp(i,0,count-1),h.modifiers,vk==0x20);
     }
-    void draw(Host& h,offscreen::Surface& canvas,offscreen::Style font) {
-        canvas.fill(h.area,0xffffff);
+    void draw(Host& h,offscreen::Surface& canvas,offscreen::Style font,
+              offscreen::Color ink,offscreen::Color paper,offscreen::Color ground) {
+        canvas.fill(h.area,ground);
         auto generation=revision;
         int y=0;
         for (int i=top;i<count && y<h.area.bottom;++i) {
@@ -236,8 +237,8 @@ struct ListBox {
                 if (h.destroying || generation!=revision) return;
             } else {
                 if (on) canvas.fill(r,0xd77800);
-                canvas.text(std::array{r},2,r.top+1,items[i]->text,on ? 0xffffff : 0,
-                            on ? 0xd77800 : 0xffffff,false,font);
+                canvas.text(std::array{r},2,r.top,items[i]->text,on ? 0xffffff : ink,
+                            on ? 0xd77800 : paper,false,font);
             }
         }
         canvas.present();
@@ -248,7 +249,7 @@ struct ListBox {
         int i=int(first),j=int(second);
         switch (id) {
         case 1:
-            if (owner_draw() && !variable()) height=measure(h,-1,0);
+            if (owner_draw() && !variable()) height=measure(h,0,0);
             return 0;
         case 2: reset(h); return 0;
         case 7: case 8:

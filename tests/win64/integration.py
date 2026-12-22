@@ -178,7 +178,7 @@ def run(runner, image, scratch, signing_wrapper=None):
             if image.stem == "accelerators":
                 assert s["windows"] == 1 and s["callbacks"] >= 28 and s["messages"] >= 28, s
             if image.stem == "combo":
-                assert s["windows"] == 7 and s["callbacks"] >= 20, s
+                assert s["windows"] == 8 and s["callbacks"] >= 20, s
                 assert s["messages"] >= 140 and s["paints"] >= 2, s
             if image.stem == "rebar":
                 assert s["windows"] == 8 and s["callbacks"] >= 25, s

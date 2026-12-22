@@ -26,7 +26,7 @@ inline constexpr Word global_class = 0x4000;
 struct Standard { Word atom; View name; Word controls{}, style{}, extra{}; };
 inline constexpr Standard standard_classes[]{
     {0x80,u"Button",0,0x8b}, {0x81,u"Edit",0,0x88,8}, {0x82,u"Static",0,0x88}, {0x83,u"ListBox",0,0x88,8},
-    {0x84,u"ScrollBar",0,0x8b}, {0x85,u"ComboBox",0,0x8b,8}, {0x8002,u"#32770",0,0x808,30},
+    {0x84,u"ScrollBar",0,0x8b}, {0x85,u"ComboBox",0,0x8b,8}, {0x86,u"ComboLBox",0,0x808,8}, {0x8002,u"#32770",0,0x808,30},
     {0x90,u"msctls_statusbar32",4}, {0x91,u"ToolbarWindow32",4},
     {0x92,u"SysTabControl32",8}, {0x93,u"tooltips_class32"},
     {0x94,u"SysListView32",1}, {0x95,u"SysHeader32",1},

@@ -180,7 +180,7 @@ int entry(void) {
 
     // Combo boxes describe their parts.
     combo_info info = {sizeof(info)};
-    if (!GetComboBoxInfo(combo, &info) || info.combo != combo || !info.edit || info.edit == combo || info.list ||
+    if (!GetComboBoxInfo(combo, &info) || info.combo != combo || !info.edit || info.edit == combo || !info.list ||
         info.button.right <= info.button.left || info.item.right <= info.item.left) return 21;
     handle listing = CreateWindowExW(0, combo_class, 0, WS_CHILD | WS_VISIBLE | 3, 0, 30, 120, 200, win, (handle)6, 0, 0);
     combo_info listing_info = {sizeof(listing_info)};

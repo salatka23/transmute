@@ -252,6 +252,7 @@ struct Window {
     std::optional<controls::Toolbar> toolbar;
     std::unique_ptr<lists::View> list;
     std::unique_ptr<controls::ListBox> list_box;
+    Va combo_owner{};            // the combo box that a ComboLBox belongs to
     std::unique_ptr<controls::Tree> tree;
     std::optional<controls::Progress> progress;
     std::optional<controls::UpDown> updown;
@@ -2299,6 +2300,7 @@ struct Gui::Impl {
         ControlHost(Impl& gui, Call& call, const Hwnd& window) : Host(call, window->hwnd), g(gui), win(window) {}
 
         bool gone() const override { return win->destroying; }
+        Va id() const override { return is_child(win->style) ? win->menu : 0; }
         Word style() const override { return win->style; }
         Rect area() const override { return win->area; }
         bool enabled() override { return g.enabled(win); }
@@ -2312,6 +2314,7 @@ struct Gui::Impl {
             return g.fonts.contains(win->control_font) ? gdi::style(g.fonts.at(win->control_font)) : offscreen::Style{};
         }
         Va font_handle() override { return win->control_font; }
+        int line_height() override { return g.line_height(win); }
         bool held(Word key) override { return g.keyboard.keys[key & 0xff] & 128; }
         Colors colors(Word message) override { return g.control_colors(c, win, message); }
 
@@ -2327,6 +2330,7 @@ struct Gui::Impl {
             return result;
         }
         void command(Word code) override { g.notify(c, win, code); }
+        bool has_parent() override { return bool(g.window(win->above())); }
         Va parent(Word message, Va w, Va l) override {
             auto target = g.window(win->above());
             return target && !target->destroying ? g.send(c, target, message, w, l) : 0;
@@ -2335,7 +2339,8 @@ struct Gui::Impl {
             auto target = g.window(to);
             return target && !target->destroying ? g.send(c, target, message, w, l) : 0;
         }
-        Va create(std::u16string_view klass, Word style, Word extended, Rect at, Va id, std::u16string_view title) override {
+        Va create(std::u16string_view klass, Word style, Word extended, Rect at, Va id, std::u16string_view title,
+                  Va param, bool on_desktop) override {
             g.common_controls |= 0xffff; // comctl32 is in use
             Constructing building(g.constructing);
             const std::u16string name(klass), text(title);
@@ -2343,7 +2348,7 @@ struct Gui::Impl {
             c.memory.write(page.address, name.c_str(), 2 * (name.size() + 1));
             const auto label = page.address + 2 * (name.size() + 1);
             c.memory.write(label, text.c_str(), 2 * (text.size() + 1));
-            return g.create_window(c, CreateInfo{0, win->instance, id, win->hwnd, at.bottom - at.top, at.right - at.left,
+            return g.create_window(c, CreateInfo{param, win->instance, id, on_desktop ? desktop::window : win->hwnd, at.bottom - at.top, at.right - at.left,
                                                  at.top, at.left, style, 0, label, page.address, extended});
         }
         void place(Va child, Rect at) override {
@@ -2355,6 +2360,11 @@ struct Gui::Impl {
             }
             g.position(c, target, {child, 0, at.left, at.top, at.right - at.left, at.bottom - at.top, 0x14}); // NOZORDER | NOACTIVATE
         }
+        void popup(Va window, Rect at) override {
+            if (auto target = g.window(window)) // HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW
+                g.position(c, target, {window, Va(-1), at.left, at.top, at.right - at.left, at.bottom - at.top, 0x50});
+        }
+        Rect screen() const override { return g.screen_bounds(); }
         void resize(int width, int height) override {
             const auto& outer = win->outer;
             g.position(c, win, {win->hwnd, 0, 0, 0, outer.right - outer.left - win->area.right + width,
@@ -2395,9 +2405,11 @@ struct Gui::Impl {
         void invalidate() override { if (!win->destroying) win->invalidate(win->area, false); }
         void update() override { if (!win->destroying) g.update(c, win, true); }
         void focus(Va window) override { g.set_focus(c, window); }
-        void capture(bool on) override {
-            if (on) g.set_capture(c, win->hwnd);
-            else if (g.captured(win)) g.set_capture(c, 0);
+        void capture(bool on, Va window) override {
+            const auto target = window ? g.window(window) : win;
+            if (!target) return;
+            if (on) g.set_capture(c, target->hwnd);
+            else if (g.captured(target)) g.set_capture(c, 0);
         }
         void timer(Va id, Word interval) override {
             g.timers.kill(win->hwnd, id, win->thread_id);
@@ -2407,7 +2419,13 @@ struct Gui::Impl {
             const auto shape = g.toolbar_image(c, "LoadCursorW", {0, id});
             g.toolbar_image(c, "SetCursor", {shape});
         }
-        Va open_dc() override { return g.acquire(c, win, false); }
+        Va open_dc(const Rect* part) override {
+            const auto id = g.acquire(c, win, false);
+            auto& dc = g.dcs.at(id);
+            if (part) dc.select(regions::rectangle(*part));
+            if (g.fonts.contains(win->control_font)) dc.font = win->control_font;
+            return id;
+        }
         void close_dc(Va dc) override { g.dcs.erase(dc); }
         std::vector<std::uint8_t> resource(Va module, Va name, std::u16string_view type, bool wide) override {
             if (!g.resources) { c.error(1814); return {}; }
@@ -2450,6 +2468,16 @@ struct Gui::Impl {
             return win->kept->address;
         }
     };
+
+    // What a control may take from its child windows (Control::child_input).
+    static bool control_input(Word id) {
+        return id == 0x21 || id == 0x87 || (id >= 0x100 && id <= 0x106) || (id >= 0x200 && id <= 0x20e);
+    }
+    int line_height(const Hwnd& win) {
+        const auto font = fonts.find(win->control_font);
+        const auto m = offscreen::metrics(font == fonts.end() ? offscreen::Style{} : gdi::style(font->second));
+        return m.ascent + m.descent;
+    }
 
     std::optional<Va> custom_control(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         ControlHost host(*this, c, win);
@@ -2718,17 +2746,31 @@ struct Gui::Impl {
 
     std::optional<Va> list_box_control(Call& c,const Hwnd& win,Word id,Va first,Va second) {
         auto& box=*win->list_box;
+        // The list of a combo box reports to it, and its owner messages name
+        // the combo box and go to the parent of that.
+        const auto combo=window(win->combo_owner);
+        if (combo && combo->custom && !combo->destroying && control_input(id)) {
+            ControlHost host(*this,c,combo);
+            if (auto result=combo->custom->child_input(host,win->hwnd,id,first,second)) return result;
+            if (win->destroying) return 0;
+        }
         if (id==0x201 || id==0x203) {
             if (!enabled(win)) return 0;
-            set_focus(c,win->hwnd);
+            if (!combo) set_focus(c,win->hwnd);
+            else notify(c,combo,win,4); // LBN_SETFOCUS
             if (win->destroying) return 0;
         }
         unsigned mods=(keyboard.keys[16]&128 ? 4u : 0u) | (keyboard.keys[17]&128 ? 8u : 0u);
-        controls::ListBox::Host host{c,win->hwnd,Word(win->menu),win->destroying,win->area,
-            focused(win),mods,[&](Word code){ notify(c,win,code); },
+        const auto& face=combo ? combo : win;
+        controls::ListBox::Host host{c,face->hwnd,Word(face->menu),win->destroying,win->area,
+            focused(win),mods,[&](Word code){
+                if (combo) notify(c,combo,win,code);
+                else notify(c,win,code);
+            },
             [&](Word msg,void* record,std::size_t length) -> Va {
-                auto parent=window(win->above());
-                if (!parent || parent->destroying) return 0;
+                auto parent=window(face->above());
+                if (!parent || (parent->destroying && msg!=0x2d)) return 0;
+                *static_cast<Word*>(record)=combo ? 3 : 2; // ODT_COMBOBOX, ODT_LISTBOX
                 Scratch page(c.memory,length);
                 Va dc{};
                 if (msg==0x2b) {
@@ -2737,7 +2779,7 @@ struct Gui::Impl {
                     dcs.at(dc).select(regions::rectangle(draw.area));
                 }
                 c.memory.write(page.address,record,length);
-                auto result=send(c,parent,msg,Word(win->menu),page.address);
+                auto result=send(c,parent,msg,Word(face->menu),page.address);
                 if (dc) dcs.erase(dc);
                 if (msg==0x2c) c.memory.read(page.address,record,length);
                 return result;
@@ -2747,10 +2789,13 @@ struct Gui::Impl {
                       offscreen::Style{};
             win->dirty.clear();
             win->erase=false;
-            box.draw(host,*win->surface,font);
+            const auto colors=control_colors(c,win,0x134); // WM_CTLCOLORLISTBOX
+            if (win->destroying) return 0;
+            box.draw(host,*win->surface,font,colors.ink,colors.paper,colors.ground);
             ++stats.paints;
             return 0;
         }
+        if (id==0x30 && !box.owner_draw()) box.height=line_height(win);
         std::optional<Va> result;
         if ((id==0x100 || id==0x102) && (box.style&0x400)) { // LBS_WANTKEYBOARDINPUT
             if (auto parent=window(win->above())) {
@@ -2958,12 +3003,12 @@ struct Gui::Impl {
         if (win->dialog) return dialog_proc(c, win, id, first, second);
         if (win->mdi) return mdi_message(c, win, id, first, second);
         if (win->rich) return rich_message(c, win, id, first, second);
+        if (id == 0x30) win->control_font = first; // WM_SETFONT
         if (win->custom) {
             if (auto result = custom_control(c, win, id, first, second)) return *result;
             if (win->destroying && id != destroy && id != nc_destroy) return 0;
         }
         if (id == 0x30) {
-            win->control_font = first;
             if (second) win->invalidate(win->area, true);
             return 0;
         }
@@ -3139,6 +3184,11 @@ struct Gui::Impl {
         if (parent) send(c, parent, command, (code << 16) | (win->menu & 0xffff), win->hwnd);
     }
 
+    // WM_COMMAND of a combo box's list to the combo box.
+    void notify(Call& c, const Hwnd& combo, const Hwnd& list, Word code) {
+        if (!combo->destroying) send(c, combo, command, (code << 16) | (list->menu & 0xffff), list->hwnd);
+    }
+
     void render_edit(const Hwnd& win) {
         const auto& edit = *win->edit;
         auto& surface = *win->surface;
@@ -3237,9 +3287,10 @@ struct Gui::Impl {
                 return 0;
             }
         }
-        if ((id == 0x100 || id == 0x102) && parent && parent->custom && !parent->destroying) {
+        if (parent && parent->custom && !parent->destroying && control_input(id)) {
             ControlHost host(*this, c, parent);
-            if (parent->custom->child_key(host, win->hwnd, id, first) || win->destroying) return 0;
+            if (const auto result = parent->custom->child_input(host, win->hwnd, id, first, second)) return *result;
+            if (win->destroying) return 0;
         }
         switch (id) {
         case nc_create: return 1;
@@ -3368,8 +3419,8 @@ struct Gui::Impl {
         bool labels=win->list_box && win->list_box->strings();
         // A combo box stores strings unless it is owner-drawn without
         // CBS_HASSTRINGS. Its item text messages mirror the list box ones.
-        const bool combo_labels=win->combo && win->combo->outer==win->hwnd &&
-            (!(win->combo->style&0x30) || (win->combo->style&0x200));
+        const bool combo_labels=(win->custom && win->custom->strings()) ||
+            (win->combo && win->combo->outer==win->hwnd && (!(win->combo->style&0x30) || (win->combo->style&0x200)));
         const bool list_text=labels && (id==0x189 || id==0x18a); // LB_GETTEXT, LB_GETTEXTLEN
         const bool combo_text=combo_labels && (id==0x148 || id==0x149); // CB_GETLBTEXT(LEN)
         if (list_text || combo_text) {
@@ -3809,6 +3860,9 @@ struct Gui::Impl {
         case 0x85: case 0x97:
             if (atom == 0x85 && parent && parent->combo && parent->combo->enhanced && !parent->combo->inner) {
                 win->combo = parent->combo;
+            } else if (atom == 0x85) {
+                win->custom = controls::make_control(atom, win->style);
+                break;
             } else {
                 win->combo = std::make_shared<controls::Combo>();
                 win->combo->outer = win->hwnd;
@@ -3821,9 +3875,15 @@ struct Gui::Impl {
             break;
         case controls::trackbar_atom: case controls::link_atom: case controls::hotkey_atom: case controls::animate_atom:
         case controls::address_atom: case controls::pager_atom: case controls::month_atom: case controls::date_atom:
-            win->custom = controls::make_control(atom);
+            win->custom = controls::make_control(atom, win->style);
             break;
-        case 0x83: win->list_box = std::make_unique<controls::ListBox>(win->style); break;
+        case 0x83: case controls::combo_list_atom:
+            win->list_box = std::make_unique<controls::ListBox>(win->style);
+            win->list_box->height = line_height(win);
+            if (atom == controls::combo_list_atom)
+                if (auto combo = window(param); combo && combo->custom && combo->control == controls::combo_atom)
+                    win->combo_owner = combo->hwnd;
+            break;
         case 0x81: {
             auto& edit = win->edit.emplace();
             edit.multiline = win->style & 4;
@@ -3838,6 +3898,7 @@ struct Gui::Impl {
     // A closed combo box is as tall as its field; the height it is created
     // with is the dropped-down one.
     static int control_height(const Hwnd& win, int height) {
+        if (win->custom) return win->custom->height(height);
         return win->combo && (win->style & 3) != 1 ? std::min(height, win->combo->field_height) : height;
     }
 
@@ -8262,6 +8323,7 @@ struct Gui::Impl {
             return 0;
         }
         case 0x2e: case 0x2f: return Va(-1); // WM_VKEYTOITEM, WM_CHARTOITEM
+        case 0x19: // WM_CTLCOLOR of 16-bit Windows
         case 0x132: case 0x133: case 0x134: case 0x135: case 0x136: case 0x137: case 0x138: { // WM_CTLCOLOR*
             const Word index = id == 0x133 || id == 0x134 ? 5 : id == 0x137 ? 0 : 15; // COLOR_WINDOW, COLOR_BTNFACE
             if (auto dc = dcs.find(first); dc != dcs.end()) {

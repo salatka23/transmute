@@ -30,6 +30,7 @@ public:
     const Va hwnd;
 
     virtual bool gone() const = 0;
+    virtual Va id() const = 0;                     // of a child window
     virtual Word style() const = 0;
     virtual Rect area() const = 0;                 // the client area
     virtual bool enabled() = 0;
@@ -38,6 +39,7 @@ public:
     virtual offscreen::Surface& canvas() = 0;
     virtual offscreen::Style font() = 0;
     virtual Va font_handle() = 0;
+    virtual int line_height() = 0;                 // tmHeight of the font
     virtual bool held(Word key) = 0;               // keyboard state of the queue
 
     struct Colors { Color ink, paper, ground; };
@@ -46,12 +48,16 @@ public:
     // WM_NOTIFY. `record` is what follows NMHDR and is read back.
     virtual Va notify(int code, void* record = nullptr, std::size_t bytes = 0) = 0;
     virtual void command(Word code) = 0;           // WM_COMMAND
+    virtual bool has_parent() = 0;                 // a parent or an owner
     virtual Va parent(Word message, Va w, Va l) = 0;
     virtual Va send(Va to, Word message, Va w = 0, Va l = 0) = 0;
 
+    // `param` is for WM_CREATE. A window on the desktop is no child of this one.
     virtual Va create(std::u16string_view klass, Word style, Word extended, Rect at, Va id,
-                      std::u16string_view title = {}) = 0;
+                      std::u16string_view title = {}, Va param = 0, bool on_desktop = false) = 0;
     virtual void place(Va window, Rect at) = 0;    // on the screen, whatever its parent
+    virtual void popup(Va window, Rect at) = 0;    // place and show it above all windows
+    virtual Rect screen() const = 0;
     virtual void resize(int width, int height) = 0; // the client area
     virtual void adopt(Va child) = 0;              // SetParent(child, this window)
     virtual void show(Va window, bool visible) = 0;
@@ -63,12 +69,12 @@ public:
     virtual void invalidate() = 0;
     virtual void update() = 0;                     // paint now
     virtual void focus(Va window) = 0;
-    virtual void capture(bool on) = 0;
+    virtual void capture(bool on, Va window = 0) = 0; // this window by default
     virtual void timer(Va id, Word interval) = 0;  // 0 stops it
     virtual void cursor(Word id) = 0;
 
-    // A DC for the client area, for owner and custom drawing.
-    virtual Va open_dc() = 0;
+    // A DC for the client area, or a part of it, for owner and custom drawing.
+    virtual Va open_dc(const Rect* part = nullptr) = 0;
     virtual void close_dc(Va dc) = 0;
     // The bytes of a resource or file; empty when there is none, with the
     // error set.
@@ -85,16 +91,22 @@ public:
     virtual ~Control() = default;
     virtual std::optional<Va> message(Host& host, Word id, Va w, Va l) = 0;
     virtual void draw(Host& host) = 0;
-    // A key or character on its way to a child window; true consumes it.
-    virtual bool child_key(Host&, Va /*child*/, Word /*id*/, Va /*w*/) { return false; }
+    // Keyboard and mouse input, WM_GETDLGCODE and WM_MOUSEACTIVATE on their
+    // way to a child window. A result keeps the message from it.
+    virtual std::optional<Va> child_input(Host&, Va /*child*/, Word /*id*/, Va /*w*/, Va /*l*/) { return {}; }
+    // The height of the window when the program asks for `requested`.
+    virtual int height(int requested) { return requested; }
+    // Its items are strings, which differ between the A and W messages.
+    virtual bool strings() const { return false; }
 };
 
 // Window class atoms of the controls made by make_control.
 enum : Word {
+    combo_atom = 0x85, combo_list_atom = 0x86,
     trackbar_atom = 0xa0, link_atom, hotkey_atom, animate_atom, address_atom, pager_atom,
     month_atom, date_atom
 };
-std::unique_ptr<Control> make_control(Word atom);
+std::unique_ptr<Control> make_control(Word atom, Word style);
 
 inline int low_word(Va value) { return std::int16_t(value); }
 inline int high_word(Va value) { return std::int16_t(value >> 16); }

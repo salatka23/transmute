@@ -733,6 +733,12 @@ win64_fixture(common_classes SOURCE "${gui_tests}/common_classes.c" SUBSYSTEM wi
 add_test(NAME win64_gui_common_classes COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/common_classes.exe" "${CMAKE_CURRENT_BINARY_DIR}" "common classes OK")
 set_tests_properties(win64_gui_common_classes PROPERTIES TIMEOUT 90)
+win64_import_library(dropdown_user32 "${gui_tests}")
+win64_fixture(dropdown SOURCE "${gui_tests}/dropdown.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/dropdown_user32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_dropdown COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/dropdown.exe" "${CMAKE_CURRENT_BINARY_DIR}" "drop-down lists OK")
+set_tests_properties(win64_gui_dropdown PROPERTIES TIMEOUT 90)
 win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")

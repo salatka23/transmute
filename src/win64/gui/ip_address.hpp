@@ -152,9 +152,9 @@ public:
         default: return {};
         }
     }
-    bool child_key(Host& h, Va child, Word id, Va w) override {
+    std::optional<Va> child_input(Host& h, Va child, Word id, Va w, Va) override {
         const int i = index(child);
-        if (i < 0) return false;
+        if (i < 0 || (id != 0x100 && id != 0x102)) return {};
         Word from{}, to{};
         const auto selection = Word(h.send(child, 0xb0));
         from = selection & 0xffff;
@@ -162,13 +162,13 @@ public:
         const auto length = h.text(child).size();
         if (id == 0x102 && (w == u'.' || w == u' ')) {
             if (length && from == to && i < 3) enter(h, i + 1);
-            return true;
+            return 0;
         }
-        if (id == 0x102 && w == 8 && from == to && !from && i) { enter(h, i - 1, false); h.send(fields_[i - 1], 0xb1, 3, 3); return true; }
-        if (id != 0x100) return false;
-        if (w == 0x27 && to == length && i < 3) { enter(h, i + 1); return true; }
-        if (w == 0x25 && !from && i) { enter(h, i - 1); return true; }
-        return false;
+        if (id == 0x102 && w == 8 && from == to && !from && i) { enter(h, i - 1, false); h.send(fields_[i - 1], 0xb1, 3, 3); return 0; }
+        if (id != 0x100) return {};
+        if (w == 0x27 && to == length && i < 3) { enter(h, i + 1); return 0; }
+        if (w == 0x25 && !from && i) { enter(h, i - 1); return 0; }
+        return {};
     }
     void draw(Host& h) override {
         auto& canvas = h.canvas();
