@@ -1,6 +1,6 @@
 #pragma once
 
-#include "win64/gui/offscreen.hpp"
+#include "win64/gui/fonts.hpp"
 
 #include <array>
 #include <cstdint>
@@ -32,6 +32,7 @@ std::vector<GlyphBox> glyph_boxes(Style style, std::span<const char32_t> codes, 
 struct FontFacts {
     unsigned units{}, weight{400}, selection{}, embedding{}, lowest_ppem{};
     double size{}, ascent{}, descent{}, leading{}, cap_height{}, x_height{}, slant{};
+    double typo_ascent{}, typo_descent{}, typo_leading{};
     double underline_position{}, underline_thickness{}, strikeout_position{}, strikeout_size{};
     double sub_x{}, sub_y{}, sub_dx{}, sub_dy{}, super_x{}, super_y{}, super_dx{}, super_dy{};
     double box_left{}, box_bottom{}, box_right{}, box_top{};
@@ -40,10 +41,6 @@ struct FontFacts {
 };
 FontFacts font_facts(Style style);
 
-struct PathElement {
-    int kind{};               // 0 move, 1 line, 2 quadratic, 3 cubic, 4 close
-    double x[3]{}, y[3]{};    // the control points then the end point
-};
 std::vector<PathElement> glyph_path(Style style, unsigned glyph);
 
 // Coverage (0-255) of a glyph drawn with its origin at (-left, top) in a

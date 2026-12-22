@@ -92,6 +92,7 @@ offscreen::Style style_of(const Key& key, double pixels) {
     s.weight = int(key.weight);
     s.italic = key.style != 0;
     s.mono = key.mono;
+    s.family = offscreen::fonts::intern(key.family);
     return s;
 }
 
@@ -163,7 +164,7 @@ struct Interop::Impl {
     std::array<Va, std::size(tags)> tables{};
     std::vector<FamilyInfo> families;
     bool enumerated{};
-    std::map<std::tuple<Word, bool, bool>, Design> designs;
+    std::map<std::tuple<std::u16string, Word, bool, bool>, Design> designs;
 
     Impl(Memory& m, VirtualMemory& v) : memory(m), vm(v) {}
     ~Impl() {
@@ -226,22 +227,19 @@ struct Interop::Impl {
     const std::vector<FamilyInfo>& system() {
         if (enumerated) return families;
         enumerated = true;
-        offscreen::font_families(u"", 1, [&](const offscreen::Family& face) {
-            auto found = std::ranges::find_if(families, [&](const FamilyInfo& f) { return f.name == face.name; });
-            if (found == families.end()) {
-                families.push_back({face.name, {}});
-                found = families.end() - 1;
+        offscreen::fonts::each_family([&](const std::u16string& name, const std::vector<offscreen::fonts::FacePtr>& faces) {
+            FamilyInfo info{name, {}};
+            for (const auto& face : faces) {
+                Key key;
+                key.family = name;
+                key.face = face->style;
+                key.weight = face->weight;
+                key.style = face->italic ? 2 : 0;
+                key.stretch = face->width;
+                key.mono = face->mono;
+                info.fonts.push_back(std::move(key));
             }
-            Key key;
-            key.family = face.name;
-            key.face = face.style.empty() ? u"Regular" : face.style;
-            key.weight = face.bold ? 700 : 400;
-            key.style = face.italic ? 2 : 0;
-            key.mono = face.mono;
-            const bool duplicate = std::ranges::any_of(found->fonts, [&](const Key& k) {
-                return k.weight == key.weight && k.style == key.style;
-            });
-            if (!duplicate) found->fonts.push_back(std::move(key));
+            families.push_back(std::move(info));
             return true;
         });
         std::erase_if(families, [](const FamilyInfo& f) { return f.fonts.empty(); });
@@ -268,7 +266,7 @@ struct Interop::Impl {
     }
 
     const Design& design(const Key& key) {
-        auto& entry = designs[{key.weight, key.style != 0, key.mono}];
+        auto& entry = designs[{key.family, key.weight, key.style != 0, key.mono}];
         if (entry.metrics.units) return entry;
         const auto probe = offscreen::font_facts(style_of(key, 64));
         const unsigned units = std::clamp(probe.units ? probe.units : 2048u, 16u, 16384u);

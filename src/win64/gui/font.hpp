@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
 
 namespace transmute::win64::gdi {
 
@@ -70,12 +73,16 @@ inline AnsiFont ansi(const Font& f) {
     return a;
 }
 
-inline offscreen::Style style(const Font& f) {
-    auto name = fold_case(family(f));
-    bool mono = (f.attr.pitch & 3) == 1 || (f.attr.pitch & 0xf0) == 0x30 ||
-                name == u"consolas" || name == u"courier new" || name == u"monospace";
-    return {f.attr.height, f.attr.weight, mono, bool(f.attr.italic), bool(f.attr.underline), bool(f.attr.strike)};
-}
+// The face Windows would pick for a LOGFONT, as a family to realize and the
+// name GetTextFace reports.
+struct Choice {
+    unsigned family{};   // fonts::intern; 0 is the host's interface font
+    bool mono{}, bold{}, bitmap{};
+    std::u16string name;
+};
+Choice choose(const Font& f);
+
+offscreen::Style style(const Font& f);
 
 template<class Char>
 struct TextMetric {
@@ -87,26 +94,9 @@ struct TextMetric {
 };
 static_assert(sizeof(TextMetric<char16_t>) == 60 && sizeof(TextMetric<unsigned char>) == 56);
 
+// Metrics on an unscaled device, as window code needs them.
 template<class Char>
-TextMetric<Char> metric(const Font& font) {
-    const auto selected = style(font);
-    auto m = offscreen::metrics(selected);
-    TextMetric<Char> result;
-    result.ascent = m.ascent;
-    result.descent = m.descent;
-    result.height = m.ascent + m.descent;
-    result.internal = std::max(0, result.height - m.em);
-    result.external = m.leading;
-    result.average = m.average;
-    result.maximum = m.maximum;
-    result.weight = font.attr.weight ? font.attr.weight : 400;
-    result.italic = selected.italic;
-    result.underline = selected.underline;
-    result.strike = selected.strike;
-    result.pitch = selected.mono ? 0x36 : 0x27;
-    result.charset = font.attr.charset;
-    return result;
-}
+TextMetric<Char> metric(const Font& font);
 
 struct EnumFont {
     Font logical;
@@ -129,82 +119,9 @@ struct AnsiNewMetric {
 static_assert(sizeof(AnsiEnumFont) == 188 && sizeof(AnsiNewMetric) == 96);
 
 // EnumFontFamiliesEx callbacks receive ENUMLOGFONTEX and NEWTEXTMETRICEX;
-// the ANSI forms carry the same values with narrow strings.
-inline Va enumerate_fonts(Call& c, Va scratch, const Font& query, Va callback, Va context, bool ansi = false) {
-    unsigned result = 1;
-    offscreen::font_families(family(query), query.attr.charset, [&](const offscreen::Family& face) {
-        EnumFont font{};
-        const auto& m = face.metrics;
-        auto& attr = font.logical.attr;
-        attr.height = m.ascent + m.descent;
-        attr.width = m.average;
-        attr.weight = face.bold ? 700 : 400;
-        attr.italic = face.italic;
-        attr.charset = face.charset;
-        attr.pitch = face.mono ? 0x31 : 0x22;
-        set_family<char16_t>(font.logical, face.name);
-        auto copy = [](auto& dest, const auto& text) {
-            std::copy_n(text.begin(), std::min(text.size(), std::size(dest) - 1), std::begin(dest));
-        };
-        copy(font.full, face.full);
-        copy(font.style, face.style);
-        copy(font.script, face.script);
-        NewMetric metrics{};
-        auto& tm = metrics.text;
-        tm.height = attr.height;
-        tm.ascent = m.ascent;
-        tm.descent = m.descent;
-        tm.internal = std::max(0, tm.height - m.em);
-        tm.external = m.leading;
-        tm.average = m.average;
-        tm.maximum = m.maximum;
-        tm.weight = attr.weight;
-        tm.italic = attr.italic;
-        tm.charset = attr.charset;
-        tm.pitch = face.mono ? 0x36 : 0x27;
-        metrics.flags = (face.bold ? 32u : 0u) | (face.italic ? 1u : 0u);
-        if (!metrics.flags) metrics.flags = 64;
-        metrics.em = face.units;
-        metrics.cell = unsigned(tm.height) * face.units / m.em;
-        metrics.average = unsigned(tm.average) * face.units / m.em;
-        std::copy_n(face.unicode, 4, metrics.unicode);
-        metrics.codepages[0] = face.codepages;
-        const auto dest = scratch + 512;
-        if (ansi) {
-            AnsiEnumFont narrow{};
-            narrow.logical = gdi::ansi(font.logical);
-            auto copy = [](auto& out, std::u16string_view text) {
-                auto bytes = utf8(text);
-                std::copy_n(bytes.begin(), std::min(bytes.size(), std::size(out) - 1), std::begin(out));
-            };
-            copy(narrow.full, face.full);
-            copy(narrow.style, face.style);
-            copy(narrow.script, face.script);
-            AnsiNewMetric narrow_metrics{};
-            auto& t = narrow_metrics.text;
-            t.height = tm.height; t.ascent = tm.ascent; t.descent = tm.descent; t.internal = tm.internal;
-            t.external = tm.external; t.average = tm.average; t.maximum = tm.maximum; t.weight = tm.weight;
-            t.first = 32; t.last = 255; t.fallback = '?'; t.space = ' ';
-            t.italic = tm.italic; t.pitch = tm.pitch; t.charset = tm.charset;
-            narrow_metrics.flags = metrics.flags; narrow_metrics.em = metrics.em; narrow_metrics.cell = metrics.cell;
-            narrow_metrics.average = metrics.average;
-            std::copy_n(metrics.unicode, 4, narrow_metrics.unicode);
-            narrow_metrics.codepages[0] = metrics.codepages[0];
-            c.memory.write(scratch, narrow);
-            c.memory.write(dest, narrow_metrics);
-        } else {
-            c.memory.write(scratch, font);
-            c.memory.write(dest, metrics);
-        }
-        result = unsigned(c.callback(callback, std::array<Va, 4>{scratch, dest, 4, context}));
-        return result != 0;
-    });
-    return result;
-}
-
-inline Va enumerate_fonts(Call& c, Va scratch) {
-    if (!c.arg(1) || !c.arg(2) || unsigned(c.arg(4))) { c.error(87); return 0; }
-    return enumerate_fonts(c, scratch, c.memory.read<Font>(c.arg(1)), c.arg(2), c.arg(3));
-}
+// the ANSI forms carry the same values with narrow strings. A null `family`
+// lists every family; the older functions report one character set a face.
+Va enumerate_fonts(Call& c, Va scratch, std::optional<std::u16string_view> family, unsigned charset, bool single,
+                   Va callback, Va context, bool ansi);
 
 } // namespace transmute::win64::gdi

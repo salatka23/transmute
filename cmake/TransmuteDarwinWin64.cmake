@@ -44,7 +44,7 @@ target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_language(OBJCXX)
 add_library(win64_gui src/win64/gui/gui.cpp src/win64/gui/desktop.cpp src/win64/gui/menus.cpp
-    src/win64/gui/bitmaps.cpp src/win64/gui/dib.cpp src/win64/gui/offscreen.mm src/win64/gui/dwrite.mm src/win64/gui/dwrite_interop.mm src/win64/gui/glyphs.mm
+    src/win64/gui/bitmaps.cpp src/win64/gui/dib.cpp src/win64/gui/gdi_text.cpp src/win64/gui/offscreen.mm src/win64/gui/fonts.mm src/win64/gui/dwrite.mm src/win64/gui/dwrite_interop.mm src/win64/gui/glyphs.mm
     src/win64/gui/d2d.cpp src/win64/gui/spooler.cpp
     src/win64/gui/characters.cpp src/win64/gui/stations.cpp
     src/win64/gui/accessibility.cpp src/win64/gui/dde.cpp src/win64/gui/metafiles.cpp

@@ -24,7 +24,8 @@
 #include "win64/gui/events.hpp"
 #include "win64/gui/input_method.hpp"
 #include "win64/gui/theme.hpp"
-#include "win64/gui/text.hpp"
+#include "win64/gui/font_resources.hpp"
+#include "win64/gui/gdi_text.hpp"
 #include "win64/gui/dialogs.hpp"
 #include "win64/gui/message_box.hpp"
 #include "win64/gui/file_dialog.hpp"
@@ -620,13 +621,22 @@ struct Gui::Impl {
     explicit Impl(ResourceApi* api)
         : resources(api), menus(api, table), bitmaps(api, table,
                                     [this](Va id) { return selected(id); }) {
-        for (auto index : {10, 11, 12, 13, 14, 16, 17}) {
+        struct StockFont { unsigned index; int height, width, weight; unsigned charset, pitch; std::u16string_view family; };
+        constexpr StockFont stock_fonts[]{
+            {10, 12, 8, 400, 255, 0x31, u"Terminal"},     // OEM_FIXED_FONT
+            {11, 12, 9, 400, 0, 0x31, u"Courier"},        // ANSI_FIXED_FONT
+            {12, 12, 9, 400, 0, 0x22, u"MS Sans Serif"},  // ANSI_VAR_FONT
+            {13, 16, 7, 700, 0, 0x22, u"System"},         // SYSTEM_FONT
+            {14, 16, 7, 700, 0, 0x22, u"System"},         // DEVICE_DEFAULT_FONT
+            {16, 15, 8, 400, 0, 0x31, u"Fixedsys"},       // SYSTEM_FIXED_FONT
+            {17, -11, 0, 400, 0, 0x22, u"MS Shell Dlg"}}; // DEFAULT_GUI_FONT
+        for (const auto& entry : stock_fonts) {
             gdi::Font font;
-            if (index == 10 || index == 11 || index == 16) {
-                font.attr.pitch = 0x31;
-                gdi::set_family<char16_t>(font, u"Monospace");
-            }
-            fonts.emplace(gdi::stock + index, font);
+            font.attr = {entry.height, entry.width, 0, 0, entry.weight};
+            font.attr.charset = std::uint8_t(entry.charset);
+            font.attr.pitch = std::uint8_t(entry.pitch);
+            gdi::set_family<char16_t>(font, entry.family);
+            fonts.emplace(gdi::stock + entry.index, font);
         }
         constexpr Color shades[]{0xffffff, 0xc0c0c0, 0x808080, 0x404040, 0, 0};
         for (unsigned i = 0; i < std::size(shades); ++i) brushes.emplace(gdi::stock + i, shades[i]);
@@ -858,54 +868,26 @@ struct Gui::Impl {
             }
             return fail(c, 6);
         }
-        if (name != "GetTextMetricsW" && name != "GetTextMetricsA") return dc.drawing.change(name, c);
-        auto& font = fonts.at(dc.font);
-        if (name == "GetTextMetricsW") c.memory.write(c.arg(1), gdi::metric<char16_t>(font));
-        else c.memory.write(c.arg(1), gdi::metric<unsigned char>(font));
-        return 1;
+        return dc.drawing.change(name, c);
     }
 
-    Va measure(std::string_view name, Call& c, const Dc& dc) {
-        bool extended = name.starts_with("GetTextExtentExPoint");
-        bool wide = name.ends_with('W');
-        auto length = Word(c.arg(2));
-        if (length > (1u << 20)) return fail(c, 87);
-        std::u16string text;
-        std::string bytes;
-        if (wide) {
-            text.resize(length);
-            c.memory.read(c.arg(1), text.data(), length * 2);
-        } else {
-            bytes.resize(length);
-            c.memory.read(c.arg(1), bytes.data(), length);
-            text = utf16(bytes);
+    // Text functions of a device context: drawing, metrics and attributes.
+    gdi::TextTarget text_target(Dc& dc) {
+        return {fonts.at(dc.font), dc.drawing, dc.align, dc.drawing.mode == 2, {}, &bitmaps};
+    }
+
+    Va text_query(std::string_view name, Call& c) {
+        auto it = dcs.find(c.arg(0));
+        if (it == dcs.end()) {
+            if (name == "GetTextCharsetInfo" || name == "GetTextCharset") return fail(c, 6, 1); // DEFAULT_CHARSET
+            const bool error = name.starts_with("GetGlyphOutline") || name == "GetFontData" ||
+                               name == "GetFontLanguageInfo" || name.starts_with("GetGlyphIndices");
+            if (name.starts_with("GetGlyphOutline")) return 0xffffffff;
+            return fail(c, 6, error ? 0xffffffff : 0);
         }
-        auto style = gdi::style(fonts.at(dc.font));
-        std::vector<int> widths;
-        if (extended && (c.arg(4) || c.arg(5))) widths.resize(text.size());
-        auto extent = surface(dc).measure(text, style, widths);
-        if (extended) {
-            if (!wide && !widths.empty()) {
-                // A APIs count bytes. All bytes of a UTF-8 scalar refer to
-                // the same completed glyph advance, including non-BMP text.
-                std::vector<int> expanded;
-                for (std::size_t i = 0, n = 0; i < bytes.size();) {
-                    auto ch = static_cast<unsigned char>(bytes[i]);
-                    unsigned count = ch < 0x80 ? 1 : ch < 0xe0 ? 2 : ch < 0xf0 ? 3 : 4;
-                    n += count == 4 ? 2 : 1;
-                    expanded.insert(expanded.end(), count, widths.at(n - 1));
-                    i += count;
-                }
-                widths = std::move(expanded);
-            }
-            if (c.arg(4)) {
-                auto fit = std::find_if(widths.begin(), widths.end(), [&](int x) { return x > int(c.arg(3)); });
-                c.memory.write(c.arg(4), int(fit - widths.begin()));
-            }
-            if (c.arg(5)) c.memory.write(c.arg(5), widths.data(), widths.size() * sizeof(int));
-        }
-        c.memory.write(c.arg(extended ? 6 : 3), extent);
-        return 1;
+        target(it->first); // the mapping knows the device width
+        auto text = text_target(it->second);
+        return gdi::query_text(name, c, text);
     }
 
     Va user_handle() { return table.issue(handles::Kind::user); }
@@ -4897,293 +4879,6 @@ struct Gui::Impl {
         return done(Word(last));
     }
 
-    // OUTLINETEXTMETRIC for TEXTMETRICW or TEXTMETRICA. String members
-    // are offsets from the start of the structure to the strings after it.
-    template<class Char>
-    std::vector<std::uint8_t> outline_metrics(const gdi::Font& font) {
-        const auto style = gdi::style(font);
-        const auto facts = offscreen::font_facts(style);
-        const auto tm = gdi::metric<Char>(font);
-        std::vector<std::uint8_t> out(232);
-        auto put = [&](std::size_t at, auto value) { std::memcpy(out.data() + at, &value, sizeof(value)); };
-        const std::size_t base = 4 + sizeof(tm);
-        std::memcpy(out.data() + 4, &tm, sizeof(tm));
-        std::copy(facts.panose.begin(), facts.panose.end(), out.begin() + base + 1);
-        auto round = [](double v) { return int(std::lround(v)); };
-        const double radians = facts.slant * 3.14159265358979323846 / 180;
-        std::int32_t fields[31]{
-            std::int32_t(facts.selection), std::int32_t(facts.embedding),
-            facts.slant ? 1000 : 1, facts.slant ? round(-1000 * std::tan(radians)) : 0, round(facts.slant * 10),
-            std::int32_t(facts.units), round(facts.ascent), -round(facts.descent), round(facts.leading),
-            round(facts.cap_height), round(facts.x_height),
-            round(facts.box_left), round(facts.box_top), round(facts.box_right), round(facts.box_bottom),
-            round(facts.ascent), -round(facts.descent), round(facts.leading), std::int32_t(facts.lowest_ppem),
-            round(facts.sub_x), round(facts.sub_y), round(facts.sub_dx), -round(facts.sub_dy),
-            round(facts.super_x), round(facts.super_y), round(facts.super_dx), round(facts.super_dy),
-            std::max(1, round(facts.strikeout_size)), round(facts.strikeout_position),
-            std::max(1, round(facts.underline_thickness)), round(facts.underline_position)};
-        std::memcpy(out.data() + base + 12, fields, sizeof(fields));
-        std::u16string family(gdi::family(font));
-        if (family.empty()) family = facts.family;
-        const auto full = facts.style.empty() || facts.style == u"Regular" ? family : family + u" " + facts.style;
-        const std::u16string strings[]{family, full, facts.style, full};
-        for (int i = 0; i < 4; ++i) {
-            put(200 + 8 * i, std::uint64_t(out.size()));
-            if constexpr (sizeof(Char) == 2) {
-                for (auto ch : strings[i]) { out.push_back(std::uint8_t(ch)); out.push_back(std::uint8_t(ch >> 8)); }
-                out.push_back(0);
-                out.push_back(0);
-            } else {
-                for (auto ch : acp::encode(strings[i])) out.push_back(std::uint8_t(ch));
-                out.push_back(0);
-            }
-        }
-        put(0, std::uint32_t(out.size()));
-        return out;
-    }
-
-    // Character widths, ABC spacing, glyph outlines, outline metrics and
-    // placement for the font selected into a DC.
-    bool glyph_request(std::string_view name, Call& c, Va& result) {
-        constexpr std::string_view entries[]{
-            "GetCharWidthW", "GetCharWidthA", "GetCharWidth32W", "GetCharWidth32A", "GetCharWidthFloatW",
-            "GetCharWidthFloatA", "GetCharABCWidthsW", "GetCharABCWidthsA", "GetCharABCWidthsFloatW",
-            "GetCharABCWidthsFloatA", "GetCharABCWidthsI", "GetCharWidthI", "GetGlyphOutlineW", "GetGlyphOutlineA",
-            "GetOutlineTextMetricsW", "GetOutlineTextMetricsA", "GetFontData", "GetCharacterPlacementW"};
-        if (std::ranges::find(entries, name) == std::end(entries)) return false;
-        constexpr Va gdi_error = 0xffffffff;
-        auto done = [&](Va value) { result = value; return true; };
-        auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
-        auto it = dcs.find(c.arg(0));
-        const bool error_value = name.starts_with("GetGlyphOutline") || name == "GetFontData";
-        if (it == dcs.end()) return failed(6, error_value ? gdi_error : 0);
-        auto& dc = it->second;
-        const auto& font = fonts.at(dc.font);
-        const auto style = gdi::style(font);
-        auto boxes = [&](std::vector<char32_t> codes, bool indices) { return offscreen::glyph_boxes(style, codes, indices); };
-        auto round = [](double v) { return int(std::lround(v)); };
-        if (name.starts_with("GetCharWidth") || name.starts_with("GetCharABCWidths")) {
-            std::vector<char32_t> codes;
-            Va output;
-            const bool indices = name.ends_with('I');
-            if (indices) {
-                // (dc, first glyph, count, glyph array or NULL, output)
-                const Word first = Word(c.arg(1)), count = Word(c.arg(2));
-                if (count > 65536 || !c.arg(4)) return failed(87);
-                for (Word i = 0; i < count; ++i)
-                    codes.push_back(c.arg(3) ? c.memory.read<std::uint16_t>(c.arg(3) + 2 * i) : first + i);
-                output = c.arg(4);
-            } else {
-                const Word first = Word(c.arg(1)), last = Word(c.arg(2));
-                const bool ansi = name.ends_with('A');
-                if (last < first || last - first >= 65536 || !c.arg(3)) return failed(87);
-                // ANSI code units are UTF-8 bytes, so no ANSI character
-                // value exceeds 0xff. Lone high bytes have no character and
-                // measure as the default character.
-                if (ansi && last > 0xff) return failed(87);
-                for (Word ch = first; ch <= last; ++ch) codes.push_back(ansi && ch >= 0x80 ? U'?' : char32_t(ch));
-                output = c.arg(3);
-            }
-            const auto measured = boxes(codes, indices);
-            for (std::size_t i = 0; i < measured.size(); ++i) {
-                const auto& g = measured[i];
-                const bool empty = g.width <= 0 || g.height <= 0;
-                const double a = empty ? 0 : g.left, b = empty ? g.advance : g.width, cc = g.advance - a - b;
-                if (name.starts_with("GetCharWidthFloat")) c.memory.write(output + 4 * i, float(g.advance));
-                else if (name.starts_with("GetCharWidth")) c.memory.write(output + 4 * i, round(g.advance));
-                else if (name.starts_with("GetCharABCWidthsFloat")) {
-                    const float abc[3]{float(a), float(b), float(cc)};
-                    c.memory.write(output + 12 * i, abc);
-                } else {
-                    const int ia = int(std::floor(a)), ib = std::max(empty ? 0 : 1, int(std::ceil(a + b)) - ia);
-                    const std::int32_t abc[3]{ia, ib, round(g.advance) - ia - ib};
-                    c.memory.write(output + 12 * i, abc);
-                }
-            }
-            return done(1);
-        }
-        if (name.starts_with("GetOutlineTextMetrics")) {
-            auto data = name.ends_with('W') ? outline_metrics<char16_t>(font) : outline_metrics<unsigned char>(font);
-            if (!c.arg(2)) return done(data.size());
-            const Word capacity = Word(c.arg(1));
-            if (capacity < 232) return failed(87);
-            // A short buffer receives the structure and the strings that fit.
-            c.memory.write(c.arg(2), data.data(), std::min<std::size_t>(capacity, data.size()));
-            return done(std::min<std::size_t>(capacity, data.size()));
-        }
-        // Host font tables and files are never copied into the guest, so
-        // no face is available as raw TrueType data.
-        if (name == "GetFontData") return failed(50, gdi_error);
-        if (name == "GetCharacterPlacementW") {
-            const Word count = Word(c.arg(2));
-            const int max_extent = int(c.arg(3));
-            const Va results = c.arg(4);
-            const Word flags = Word(c.arg(5));
-            if (count > 65536 || (count && !c.arg(1))) return failed(87);
-            std::u16string text(count, u'\0');
-            if (count) c.memory.read(c.arg(1), text.data(), count * 2);
-            std::vector<int> offsets(text.size());
-            auto extent = surface(dc).measure(text, style, offsets);
-            const auto metrics = gdi::metric<char16_t>(font);
-            std::size_t fit = text.size();
-            if (flags & 0x100000) // GCP_MAXEXTENT
-                fit = std::size_t(std::find_if(offsets.begin(), offsets.end(), [&](int x) { return x > max_extent; }) - offsets.begin());
-            const int width = fit ? offsets[fit - 1] : 0;
-            if (results) {
-                struct Results { Word size, pad; Va out, order, dx, caret, kind, glyphs; Word count; int fit; } r{};
-                c.memory.read(results, &r, sizeof(r));
-                const std::size_t n = std::min<std::size_t>(fit, r.count);
-                std::vector<char32_t> codes(text.begin(), text.begin() + std::ptrdiff_t(n));
-                const auto glyphs = boxes(codes, false);
-                for (std::size_t i = 0; i < n; ++i) {
-                    const int start = i ? offsets[i - 1] : 0;
-                    if (r.out) c.memory.write<char16_t>(r.out + 2 * i, text[i]);
-                    if (r.order) c.memory.write<Word>(r.order + 4 * i, Word(i));
-                    if (r.dx) c.memory.write<int>(r.dx + 4 * i, offsets[i] - start);
-                    if (r.caret) c.memory.write<int>(r.caret + 4 * i, start);
-                    if (r.kind) c.memory.write<std::uint8_t>(r.kind + i, 1); // GCPCLASS_LATIN
-                    if (r.glyphs) c.memory.write<char16_t>(r.glyphs + 2 * i, char16_t(glyphs[i].glyph));
-                }
-                r.count = Word(n);
-                r.fit = int(fit);
-                c.memory.write(results + 56, r.count);
-                c.memory.write(results + 60, r.fit);
-            }
-            (void)extent;
-            return done(Word(width & 0xffff) | Word(metrics.height & 0xffff) << 16);
-        }
-        // GetGlyphOutline(dc, character, format, GLYPHMETRICS*, size, buffer, MAT2*)
-        const Word format = Word(c.arg(2)), kind = format & ~0x180u;
-        if (!c.arg(3) || !c.arg(6) || kind > 6) return failed(87, gdi_error);
-        std::int32_t fixed[4];
-        c.memory.read(c.arg(6), fixed, sizeof(fixed));
-        const std::array<double, 4> m{fixed[0] / 65536.0, fixed[1] / 65536.0, fixed[2] / 65536.0, fixed[3] / 65536.0};
-        char32_t code = char32_t(c.arg(1));
-        if (name.ends_with('A') && !(format & 0x80) && code >= 0x80) code = U'?';
-        const auto glyph = boxes({code}, format & 0x80).front();
-        auto map = [&](double x, double y) { return std::pair{m[0] * x + m[2] * y, m[1] * x + m[3] * y}; };
-        double min_x = 0, max_x = 0, min_y = 0, max_y = 0;
-        const bool empty = glyph.width <= 0 || glyph.height <= 0;
-        if (!empty) {
-            min_x = min_y = 1e300;
-            max_x = max_y = -1e300;
-            for (double x : {glyph.left, glyph.left + glyph.width})
-                for (double y : {glyph.bottom, glyph.bottom + glyph.height}) {
-                    auto [tx, ty] = map(x, y);
-                    min_x = std::min(min_x, tx); max_x = std::max(max_x, tx);
-                    min_y = std::min(min_y, ty); max_y = std::max(max_y, ty);
-                }
-        }
-        const int left = int(std::floor(min_x)), right = int(std::ceil(max_x));
-        const int bottom = int(std::floor(min_y)), top = int(std::ceil(max_y));
-        const int width = empty ? 0 : std::max(1, right - left), height = empty ? 0 : std::max(1, top - bottom);
-        auto [step_x, step_y] = map(glyph.advance, 0);
-        struct { Word box_x, box_y; int origin_x, origin_y; std::int16_t step_x, step_y; } metrics{
-            Word(std::max(1, width)), Word(std::max(1, height)), left, empty ? 0 : top,
-            std::int16_t(std::lround(step_x)), std::int16_t(std::lround(step_y))};
-        c.memory.write(c.arg(3), metrics);
-        if (kind == 0) return done(1); // GGO_METRICS
-        const Word capacity = Word(c.arg(4));
-        const Va buffer = c.arg(5);
-        std::vector<std::uint8_t> data;
-        if (kind == 1 || kind >= 4) {
-            // GGO_BITMAP: 1 bpp; GGO_GRAY2/4/8: 5, 17 or 65 levels. Rows are
-            // DWORD aligned, top row first.
-            if (!empty) {
-                const auto coverage = offscreen::glyph_coverage(style, glyph.glyph, left, top, width, height, m);
-                const std::size_t row = kind == 1 ? std::size_t((width + 31) / 32 * 4) : std::size_t((width + 3) & ~3);
-                data.assign(row * std::size_t(height), 0);
-                const unsigned levels = kind == 4 ? 4 : kind == 5 ? 16 : 64;
-                for (int y = 0; y < height; ++y)
-                    for (int x = 0; x < width; ++x) {
-                        const unsigned v = coverage[std::size_t(y) * std::size_t(width) + std::size_t(x)];
-                        if (kind == 1) { if (v >= 128) data[std::size_t(y) * row + std::size_t(x / 8)] |= std::uint8_t(0x80 >> (x % 8)); }
-                        else data[std::size_t(y) * row + std::size_t(x)] = std::uint8_t((v * levels + 127) / 255);
-                    }
-            }
-        } else {
-            // GGO_NATIVE (quadratic) or GGO_BEZIER (cubic) outlines:
-            // TTPOLYGONHEADER per contour followed by TTPOLYCURVE records.
-            const bool cubic = kind == 3;
-            auto put32 = [&](std::int32_t v) { for (int i = 0; i < 4; ++i) data.push_back(std::uint8_t(Word(v) >> (8 * i))); };
-            auto point = [&](double x, double y) {
-                auto [tx, ty] = map(x, y);
-                put32(std::int32_t(std::lround(tx * 65536)));
-                put32(std::int32_t(std::lround(ty * 65536)));
-            };
-            std::size_t header = SIZE_MAX, record = SIZE_MAX;
-            int record_type = 0;
-            double cx = 0, cy = 0;
-            auto finish_contour = [&] {
-                if (header == SIZE_MAX) return;
-                const Word length = Word(data.size() - header);
-                std::memcpy(data.data() + header, &length, 4);
-                header = SIZE_MAX;
-                record = SIZE_MAX;
-            };
-            auto begin_record = [&](int type, bool merge) {
-                if (merge && record != SIZE_MAX && record_type == type) return;
-                record = data.size();
-                record_type = type;
-                data.push_back(std::uint8_t(type)); data.push_back(0);
-                data.push_back(0); data.push_back(0);
-            };
-            auto add_points = [&](unsigned n) {
-                std::uint16_t total;
-                std::memcpy(&total, data.data() + record + 2, 2);
-                total = std::uint16_t(total + n);
-                std::memcpy(data.data() + record + 2, &total, 2);
-            };
-            for (const auto& e : offscreen::glyph_path(style, glyph.glyph)) {
-                if (e.kind == 0) {
-                    finish_contour();
-                    header = data.size();
-                    put32(0);
-                    put32(24); // TT_POLYGON_TYPE
-                    point(e.x[0], e.y[0]);
-                } else if (e.kind == 4) {
-                    finish_contour();
-                    continue;
-                } else if (header == SIZE_MAX) continue;
-                if (e.kind == 1) {
-                    begin_record(1, true); // TT_PRIM_LINE
-                    point(e.x[0], e.y[0]);
-                    add_points(1);
-                } else if (e.kind == 2 && !cubic) {
-                    begin_record(2, false); // TT_PRIM_QSPLINE: control, end
-                    point(e.x[0], e.y[0]);
-                    point(e.x[1], e.y[1]);
-                    add_points(2);
-                } else if (e.kind == 2) {
-                    begin_record(3, true); // exact quadratic-to-cubic elevation
-                    point(cx + 2.0 / 3 * (e.x[0] - cx), cy + 2.0 / 3 * (e.y[0] - cy));
-                    point(e.x[1] + 2.0 / 3 * (e.x[0] - e.x[1]), e.y[1] + 2.0 / 3 * (e.y[0] - e.y[1]));
-                    point(e.x[1], e.y[1]);
-                    add_points(3);
-                } else if (cubic) {
-                    begin_record(3, true); // TT_PRIM_CSPLINE
-                    for (int i = 0; i < 3; ++i) point(e.x[i], e.y[i]);
-                    add_points(3);
-                } else {
-                    // A cubic segment as the closest single quadratic.
-                    begin_record(2, false);
-                    point((3 * (e.x[0] + e.x[1]) - cx - e.x[2]) / 4, (3 * (e.y[0] + e.y[1]) - cy - e.y[2]) / 4);
-                    point(e.x[2], e.y[2]);
-                    add_points(2);
-                }
-                const int last = e.kind == 1 ? 0 : e.kind == 2 ? 1 : 2;
-                cx = e.x[last];
-                cy = e.y[last];
-                if (e.kind == 0) { cx = e.x[0]; cy = e.y[0]; }
-            }
-            finish_contour();
-        }
-        if (!buffer || !capacity) return done(data.size());
-        if (capacity < data.size()) return failed(122, gdi_error);
-        if (!data.empty()) c.memory.write(buffer, data.data(), data.size());
-        return done(data.empty() ? 1 : data.size());
-    }
-
     // A thread-less nested call into this dispatcher; its error code, if
     // any, becomes the caller's.
     // Paths and font queries live in gdi_paths.hpp and gdi_text_info.hpp.
@@ -5225,12 +4920,7 @@ struct Gui::Impl {
         }
         if (gdi::text_info::supports(name)) {
             gdi::text_info::Host host{
-                [this](Va dc) -> const gdi::Font* {
-                    auto it = dcs.find(dc);
-                    if (it == dcs.end()) return nullptr;
-                    auto font = fonts.find(it->second.font);
-                    return font == fonts.end() ? nullptr : &font->second;
-                },
+                [this](Va dc) { return dcs.contains(dc); },
                 [this](std::string_view op, Call& c, std::vector<Va> args) {
                     Call inner(c.memory, args);
                     const auto value = invoke(op, inner);
@@ -5256,13 +4946,15 @@ struct Gui::Impl {
     bool text_request(std::string_view name, Call& c, Va& result) {
         constexpr std::string_view entries[]{
             "EnumFontFamiliesW", "EnumFontFamiliesA", "EnumFontFamiliesExA", "TranslateCharsetInfo",
-            "AddFontResourceExW", "AddFontResourceExA", "AddFontResourceW", "AddFontResourceA",
-            "RemoveFontResourceExW", "RemoveFontResourceExA", "RemoveFontResourceW", "RemoveFontResourceA",
-            "AddFontMemResourceEx", "RemoveFontMemResourceEx", "DrawTextA", "DrawTextExA", "TabbedTextOutW",
+            "TabbedTextOutW",
             "TabbedTextOutA", "GetTabbedTextExtentW", "GetTabbedTextExtentA", "GrayStringW", "GrayStringA",
             "DrawStateW", "DrawStateA", "DrawIcon", "InvertRect"};
-        if (std::ranges::find(entries, name) == std::end(entries)) return false;
         auto done = [&](Va value) { result = value; return true; };
+        if (gdi::font_resource(name))
+            return done(gdi::font_resources(name, c, [this](Call& call, std::string_view service, std::initializer_list<Va> args) {
+                return rich_services.system(call, service, args);
+            }));
+        if (std::ranges::find(entries, name) == std::end(entries)) return false;
         auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
         if (name == "TranslateCharsetInfo") {
             // Charset, ANSI code page and fsCsb bit of each Windows charset.
@@ -5289,51 +4981,21 @@ struct Gui::Impl {
             c.memory.write(output, info);
             return done(1);
         }
-        // Fonts come only from the host system; guest font files and
-        // memory images are never loaded. Each documented failure is 0.
-        if (name.starts_with("AddFontMem") || name.starts_with("RemoveFontMem")) return done(0);
-        if (name.starts_with("AddFont") || name.starts_with("RemoveFont")) {
-            // A file name is required, and the Ex forms take only FR_PRIVATE
-            // and FR_NOT_ENUM; any font file is then reported as not found.
-            const bool extended = name.find("Ex") != std::string_view::npos;
-            if (!c.arg(0) || (extended && (Word(c.arg(1)) & ~0x30u))) return failed(87);
-            return failed(2);
-        }
         if (name == "EnumFontFamiliesW" || name == "EnumFontFamiliesA" || name == "EnumFontFamiliesExA") {
             if (!dcs.contains(c.arg(0))) return failed(6);
             if (!c.arg(2)) return failed(87);
-            const bool ansi = name.ends_with('A');
-            gdi::Font query{};
-            query.attr.charset = 1; // DEFAULT_CHARSET
-            std::fill(std::begin(query.family), std::end(query.family), u'\0');
-            if (name == "EnumFontFamiliesExA") {
-                if (!c.arg(1) || Word(c.arg(4))) return failed(87);
-                auto narrow = c.memory.read<gdi::AnsiFont>(c.arg(1));
-                query.attr = narrow.attr;
-                gdi::set_family<char16_t>(query, utf16(gdi::family(narrow)));
-            } else if (c.arg(1)) {
-                auto family = ansi ? utf16(c.narrow(c.arg(1), 64)) : c.wide(c.arg(1), 64);
-                gdi::set_family<char16_t>(query, family);
-            }
+            const bool ansi = name.ends_with('A'), ex = name == "EnumFontFamiliesExA";
+            std::optional<std::u16string> family;
+            unsigned charset = 1; // DEFAULT_CHARSET
+            if (ex) {
+                if (c.arg(1)) {
+                    const auto query = c.memory.read<gdi::AnsiFont>(c.arg(1));
+                    charset = query.attr.charset;
+                    if (query.family[0]) family = utf16(gdi::family(query));
+                }
+            } else if (c.arg(1)) family = ansi ? utf16(c.narrow(c.arg(1), 64)) : c.wide(c.arg(1), 64);
             Scratch page(c.memory);
-            return done(gdi::enumerate_fonts(c, page.address, query, c.arg(2), c.arg(3), ansi));
-        }
-        if (name == "DrawTextA" || name == "DrawTextExA") {
-            // (dc, text, byte count or -1, rect, format[, params])
-            const int count = int(c.arg(2));
-            if (!c.arg(1) || count < -1) return failed(87);
-            std::string bytes;
-            if (count == -1) bytes = c.narrow(c.arg(1), 65536);
-            else {
-                bytes.resize(std::size_t(count));
-                if (count) c.memory.read(c.arg(1), bytes.data(), bytes.size());
-            }
-            const auto text = utf16(bytes);
-            Scratch page(c.memory, (text.size() + 1) * 2);
-            c.memory.write(page.address, text.c_str(), (text.size() + 1) * 2);
-            if (name == "DrawTextA")
-                return done(nested("DrawTextW", c, {c.arg(0), page.address, Va(text.size()), c.arg(3), c.arg(4)}));
-            return done(nested("DrawTextExW", c, {c.arg(0), page.address, Va(text.size()), c.arg(3), c.arg(4), c.arg(5)}));
+            return done(gdi::enumerate_fonts(c, page.address, family, charset, !ex && family, c.arg(2), c.arg(3), ansi));
         }
         if (name == "InvertRect") {
             if (!c.arg(1)) return failed(87);
@@ -5347,8 +5009,10 @@ struct Gui::Impl {
             return done(nested("DrawIconEx", c, {c.arg(0), c.arg(1), c.arg(2), c.arg(3), 0, 0, 0, 0, 0xb})); // DI_NORMAL|DI_DEFAULTSIZE
         auto it = dcs.find(c.arg(0));
         if (it == dcs.end()) return failed(6);
-        const auto style = gdi::style(fonts.at(it->second.font));
-        const int line_height = gdi::metric<char16_t>(fonts.at(it->second.font)).height;
+        target(it->first); // the mapping knows the device width
+        const auto frame = gdi::frame(fonts.at(it->second.font), it->second.drawing.mapping);
+        const auto metrics = gdi::metrics(fonts.at(it->second.font), frame);
+        const int line_height = metrics.height;
         auto read_text = [&](Va address, int count, bool ansi) {
             if (!address) return std::u16string{};
             if (ansi) {
@@ -5362,23 +5026,24 @@ struct Gui::Impl {
             c.memory.read(address, text.data(), text.size() * 2);
             return text;
         };
-        auto width_of = [&](std::u16string_view text) { return text.empty() ? 0 : surface(it->second).measure(text, style).width; };
+        auto width_of = [&](std::u16string_view text) { return frame.across(offscreen::fonts::layout(text, frame.style).width); };
         if (name.starts_with("TabbedTextOut") || name.starts_with("GetTabbedTextExtent")) {
             const bool draw = name.starts_with("TabbedTextOut"), ansi = name.ends_with('A');
             const unsigned base = draw ? 3 : 1;
             const int count = int(c.arg(base + 1));
             if (count < 0) return failed(87);
+            if (!count) return done(0);
             const auto text = read_text(c.arg(base), count, ansi);
             const int stops = int(c.arg(base + 2));
             const Va positions = c.arg(base + 3);
             const int origin = draw ? int(c.arg(7)) : 0, x = draw ? int(c.arg(1)) : 0, y = draw ? int(c.arg(2)) : 0;
             // No stops: every eight average characters; one: that interval.
             std::vector<int> table;
-            int interval = 8 * gdi::metric<char16_t>(fonts.at(it->second.font)).average;
-            if (stops == 1 && positions) interval = std::abs(c.memory.read<int>(positions));
+            int interval = 8 * metrics.average;
+            if (stops == 1 && positions) interval = c.memory.read<int>(positions);
             else if (stops > 1 && positions)
-                for (int i = 0; i < stops; ++i) table.push_back(std::abs(c.memory.read<int>(positions + 4 * Va(i))));
-            if (interval <= 0) interval = 1;
+                for (int i = 0; i < stops; ++i) table.push_back(c.memory.read<int>(positions + 4 * Va(i)));
+            if (!interval) interval = 1;
             int pen = 0;
             std::size_t start = 0;
             for (std::size_t i = 0; i <= text.size(); ++i) {
@@ -5392,13 +5057,21 @@ struct Gui::Impl {
                 }
                 pen += width_of(piece);
                 if (i < text.size()) {
-                    // Stops are measured from the tab origin.
+                    // Stops are measured from the tab origin. Text ends at
+                    // a negative stop and begins at a positive one.
+                    const auto following = std::u16string_view(text).substr(i + 1);
+                    const int width = width_of(following.substr(0, following.find(u'\t')));
                     const int at = x + pen - origin;
-                    int next = 0;
+                    int next = at + width_of(u" ");
                     if (!table.empty()) {
-                        auto stop = std::find_if(table.begin(), table.end(), [&](int t) { return t > at; });
-                        next = stop != table.end() ? *stop : at + width_of(u" ");
-                    } else next = (at / interval + 1) * interval;
+                        for (int stop : table) {
+                            const int start = stop < 0 ? -stop - width : stop;
+                            if (start > at) { next = start; break; }
+                        }
+                    } else {
+                        const int size = std::abs(interval), taken = interval < 0 ? width : 0;
+                        next = ((at + taken) / size + 1) * size - taken;
+                    }
                     pen = next + origin - x;
                 }
                 start = i + 1;
@@ -6551,7 +6224,7 @@ struct Gui::Impl {
                 }
             }
             bool installed = false;
-            offscreen::font_families(parts[0], 1, [&](const offscreen::Family&) { installed = true; return false; });
+            installed = !offscreen::fonts::faces(parts[0]).empty() || !offscreen::fonts::substitute(parts[0]).empty();
             if (!valid || !installed || size < low || size > high) continue; // the dialog stays open
             font.attr.height = -((size * 96 + 36) / 72);
             font.attr.width = 0;
@@ -7335,8 +7008,8 @@ struct Gui::Impl {
     // Device-context attributes that have no drawing side effect.
     static bool dc_attribute(std::string_view name) {
         constexpr std::string_view entries[]{
-            "GetTextColor", "GetBkColor", "GetBkMode", "GetStretchBltMode", "GetCurrentObject", "GetTextFaceW",
-            "GetTextFaceA", "GetTextCharacterExtra", "SetTextCharacterExtra", "GetDCOrgEx", "GetNearestColor"};
+            "GetTextColor", "GetBkColor", "GetBkMode", "GetStretchBltMode", "GetCurrentObject",
+            "GetDCOrgEx", "GetNearestColor"};
         return gdi::Mapping::supports(name) || std::ranges::find(entries, name) != std::end(entries);
     }
 
@@ -7370,8 +7043,6 @@ struct Gui::Impl {
         }
         if (name == "GetBkMode") return dc.drawing.mode;
         if (name == "GetStretchBltMode") return dc.stretch;
-        if (name == "GetTextCharacterExtra") return 0;
-        if (name == "SetTextCharacterExtra") return int(c.arg(1)) == 0 ? 0 : fail(c, 87, 0x80000000u);
         if (name == "GetCurrentObject") {
             switch (Word(c.arg(1))) {
             case 1: case 11: return dc.pen; // OBJ_PEN, OBJ_EXTPEN
@@ -7382,30 +7053,13 @@ struct Gui::Impl {
             default: return fail(c, 87);
             }
         }
-        // GetTextFace(dc, count, buffer) copies the selected face name.
-        const auto family = gdi::family(fonts.at(dc.font));
-        const int count = int(c.arg(1));
-        const auto buffer = c.arg(2);
-        if (name == "GetTextFaceW") {
-            if (!buffer) return family.size() + 1;
-            if (count <= 0) return fail(c, 87);
-            const auto n = std::min<std::size_t>(family.size(), std::size_t(count) - 1);
-            std::u16string text(family.substr(0, n));
-            c.memory.write(buffer, text.c_str(), (n + 1) * 2);
-            return n + 1;
-        }
-        auto narrow = acp::encode(std::u16string(family));
-        if (!buffer) return narrow.size() + 1;
-        if (count <= 0) return fail(c, 87);
-        const auto n = std::min<std::size_t>(narrow.size(), std::size_t(count) - 1);
-        narrow.resize(n);
-        c.memory.write(buffer, narrow.c_str(), n + 1);
-        return n + 1;
+        return fail(c, 87);
     }
 
     Va draw(std::string_view name, Call& c) {
         auto it = dcs.find(c.arg(0));
         if (it == dcs.end()) {
+            if (name.starts_with("DrawText")) return 0;
             const bool color = name == "GetPixel" || name == "SetPixel" ||
                                name == "SetTextColor" || name == "SetBkColor";
             return fail(c, 6, color ? invalid_color : 0);
@@ -7480,14 +7134,13 @@ struct Gui::Impl {
             auto mode = int(c.arg(1));
             return mode == 1 || mode == 2 ? std::exchange(dc.drawing.mode, mode) : 0;
         }
-        if (name.starts_with("GetTextExtent")) return measure(name, c, dc);
         if (dc.suppressed && !(name.starts_with("DrawText") && (c.arg(4) & 0x400)))
             attempted(dc, dc.window->area);
-        auto& current = dc.drawing.current;
-        gdi::Text text{target(it->first), bitmaps, gdi::style(fonts.at(dc.font)),
-                       dc.drawing.mode == 2, dc.align, current.x, current.y};
-        if (name.starts_with("DrawText")) return text.formatted(c, name == "DrawTextExW");
-        return text.output(c, name.ends_with('W'), name.starts_with("Ext"));
+        auto text = text_target(dc);
+        text.dst = target(it->first);
+        const bool wide = name.ends_with('W');
+        if (name.starts_with("DrawText")) return gdi::draw_text(c, text, wide, name.starts_with("DrawTextEx"));
+        return gdi::text_out(c, text, wide, name.starts_with("Ext"));
     }
 
     Va default_proc(Call& c, const Hwnd& win, Word id, Va first, Va second, bool ansi=false) {
@@ -7965,8 +7618,16 @@ struct Gui::Impl {
         if (Va result; extension_request(name, c, result)) return result;
         if (name == "EnumFontFamiliesExW") {
             if (!dcs.contains(c.arg(0))) return fail(c, 6);
+            if (!c.arg(2)) return fail(c, 87);
+            std::optional<std::u16string> family;
+            unsigned charset = 1; // DEFAULT_CHARSET
+            if (c.arg(1)) {
+                const auto query = c.memory.read<gdi::Font>(c.arg(1));
+                charset = query.attr.charset;
+                if (query.family[0]) family = gdi::family(query);
+            }
             Scratch page(c.memory);
-            return gdi::enumerate_fonts(c, page.address);
+            return gdi::enumerate_fonts(c, page.address, family, charset, false, c.arg(2), c.arg(3), false);
         }
         if (Va result; text_request(name, c, result)) return result;
         if (name.starts_with("CreateFont")) {
@@ -7982,8 +7643,7 @@ struct Gui::Impl {
         }
         if (Va result; metafile_request(name, c, result)) return result;
         if (gdi::DrawingState::supports(name) || name == "SetTextAlign" || name == "GetTextAlign" ||
-            name == "SetStretchBltMode" || name == "SelectObject" || name == "SaveDC" || name == "RestoreDC" ||
-            name == "GetTextMetricsW" || name == "GetTextMetricsA") return drawing_state(name, c);
+            name == "SetStretchBltMode" || name == "SelectObject" || name == "SaveDC" || name == "RestoreDC") return drawing_state(name, c);
         if (name == "CreateSolidBrush") {
             auto brush = gdi_handle();
             brushes.emplace(brush, Word(c.arg(0)));
@@ -8034,7 +7694,7 @@ struct Gui::Impl {
         }
         if (name == "UnrealizeObject") return !c.arg(0) ? 0 : brushes.contains(c.arg(0)) || palettes.contains(c.arg(0)) ? 1 : fail(c, 6);
         if (Va result; palette_request(name, c, result)) return result;
-        if (Va result; glyph_request(name, c, result)) return result;
+        if (gdi::text_query(name)) return text_query(name, c);
         if (name == "GetObjectType") {
             const auto id = c.arg(0);
             if (!id) return fail(c, 6);
@@ -8151,7 +7811,7 @@ struct Gui::Impl {
         }
         if (name == "FillRect" || name == "FrameRect" || name == "DrawFocusRect" || name == "GetPixel" || name == "SetPixel" ||
             name == "SetTextColor" || name == "SetBkMode" || name == "SetBkColor" ||
-            name.starts_with("GetTextExtent") || name.starts_with("DrawText") ||
+            name.starts_with("DrawText") ||
             name.starts_with("TextOut") || name.starts_with("ExtTextOut")) return draw(name, c);
         if (name == "GetDeviceCaps")
             return dcs.contains(c.arg(0)) ? desktop::device_caps(int(c.arg(1)), screen_bounds()) : 0;
@@ -8670,7 +8330,7 @@ bool Gui::supports(std::string_view name) {
         "EnumFontFamiliesW", "EnumFontFamiliesA", "EnumFontFamiliesExA", "TranslateCharsetInfo",
         "AddFontResourceExW", "AddFontResourceExA", "AddFontResourceW", "AddFontResourceA",
         "RemoveFontResourceExW", "RemoveFontResourceExA", "RemoveFontResourceW", "RemoveFontResourceA",
-        "AddFontMemResourceEx", "RemoveFontMemResourceEx", "DrawTextA", "DrawTextExA", "TabbedTextOutW",
+        "AddFontMemResourceEx", "RemoveFontMemResourceEx", "TabbedTextOutW",
         "TabbedTextOutA", "GetTabbedTextExtentW", "GetTabbedTextExtentA", "GrayStringW", "GrayStringA",
         "DrawStateW", "DrawStateA", "DrawIcon", "InvertRect",
         "ChooseColorW", "ChooseColorA", "ChooseFontW", "ChooseFontA", "FindTextW", "FindTextA",
@@ -8694,19 +8354,18 @@ bool Gui::supports(std::string_view name) {
         "EnumFontFamiliesExW", "CreateFontW", "CreateFontA", "CreateFontIndirectW", "CreateFontIndirectA", "GetStockObject",
         "SetTextAlign", "GetTextAlign",
         "CreateCompatibleDC", "DeleteDC", "SetStretchBltMode",
-        "SelectObject", "SaveDC", "RestoreDC", "GetTextMetricsA", "GetTextMetricsW",
-        "GetTextExtentPointW", "GetTextExtentPointA", "GetTextExtentPoint32A", "GetTextExtentExPointW",
-        "GetTextExtentExPointA", "CreatePen", "GetObjectW", "GetObjectA", "CreateSolidBrush", "DeleteObject", "FillRect", "FrameRect", "GetPixel", "SetPixel", "SetTextColor",
+        "SelectObject", "SaveDC", "RestoreDC", 
+        "CreatePen", "GetObjectW", "GetObjectA", "CreateSolidBrush", "DeleteObject", "FillRect", "FrameRect", "GetPixel", "SetPixel", "SetTextColor",
         "CreateHatchBrush", "CreatePatternBrush", "CreateDIBPatternBrushPt", "CreateDIBPatternBrush", "CreateBrushIndirect", "SetMetaRgn", "GetMetaRgn",
         "SetBrushOrgEx", "GetBrushOrgEx", "UnrealizeObject", "GetObjectType", "DrawFocusRect",
-        "SetBkMode", "SetBkColor", "GetTextExtentPoint32W", "TextOutW", "TextOutA",
-        "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW"
+        "SetBkMode", "SetBkColor", "TextOutW", "TextOutA",
+        "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW", "DrawTextA", "DrawTextExA"
     };
     return std::ranges::find(entries, name) != std::end(entries) || spooler::supports(name) || characters::supports(name) || stations::supports(name) || accessibility::supports(name) || dde::supports(name) || desktop::supports(name) ||
            desktop::Display::supports(name) || desktop::Awareness::supports(name) ||
            window_classes::Registry::supports(name) || gdi::DrawingState::supports(name) ||
            Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name) ||
-           gdi::paths::supports(name) || gdi::text_info::supports(name) || richedit::supports(name) || richedit::Services::supports(name) ||
+           gdi::text_query(name) || gdi::paths::supports(name) || gdi::text_info::supports(name) || richedit::supports(name) || richedit::Services::supports(name) ||
            gdi::extras::supports(name);
 }
 

@@ -75,6 +75,7 @@ struct DrawingState {
     int fill_mode{1}, mode{2}, rop2{13}, arc_direction{1}; // AD_COUNTERCLOCKWISE
     std::optional<Path> path{};
     float miter{10};
+    int extra{}, justify{}, breaks{};  // SetTextCharacterExtra, SetTextJustification
     static constexpr unsigned max_points = 1u << 20;
 
     static bool shape(std::string_view name) {

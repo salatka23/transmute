@@ -86,24 +86,18 @@ enum : Word {
 
 constexpr int twips_per_pixel = 15;           // 1440 twips per inch at 96 DPI
 
-inline bool monospace(const CharFormat& f) {
-    std::u16string name;
-    for (auto c : f.face) name.push_back(c >= u'A' && c <= u'Z' ? char16_t(c + 32) : c);
-    return (f.pitch & 3) == 1 || name == u"courier new" || name == u"consolas" || name == u"courier" ||
-           name == u"lucida console" || name == u"fixedsys" || name == u"terminal" || name == u"monospace";
-}
-
 inline offscreen::Style style_of(const CharFormat& f) {
-    offscreen::Style s;
     int px = std::max(1, (f.height + twips_per_pixel / 2) / twips_per_pixel);
     if (f.effects & cfm_subscript) px = std::max(1, px * 2 / 3);
-    s.height = -px;
-    s.weight = (f.effects & cfm_bold) ? std::max<int>(700, f.weight) : (f.weight ? f.weight : 400);
-    s.italic = f.effects & cfm_italic;
-    s.underline = (f.effects & (cfm_underline | cfm_link)) != 0;
-    s.strike = f.effects & cfm_strikeout;
-    s.mono = monospace(f);
-    return s;
+    gdi::Font font;
+    font.attr = {-px, 0, 0, 0, (f.effects & cfm_bold) ? std::max<int>(700, f.weight) : (f.weight ? f.weight : 400)};
+    font.attr.italic = (f.effects & cfm_italic) != 0;
+    font.attr.underline = (f.effects & (cfm_underline | cfm_link)) != 0;
+    font.attr.strike = (f.effects & cfm_strikeout) != 0;
+    font.attr.charset = f.charset;
+    font.attr.pitch = f.pitch;
+    gdi::set_family<char16_t>(font, f.face);
+    return gdi::style(font);
 }
 
 struct Run {

@@ -1467,7 +1467,7 @@ set_tests_properties(win64_msvcp_streams PROPERTIES TIMEOUT 120)
 foreach(library surface_user32 surface_gdi32 gdiplus winspool printing_comdlg32 misc_user32 text_gdi32 text_user32 commdlg_comdlg32 mdi_user32
         imaging_gdi32 imaging_msimg32 imaging_user32 imaging_comctl32 curves_gdi32
         uxframe_user32 uxframe_uxtheme uxframe_dwmapi uxframe_oleacc uxframe_imm32 dde_user32
-        metafile_gdi32 uxframe_comctl32 richedit_user32 gdipaths_gdi32 dwinterop_gdi32 gdicore_gdi32)
+        metafile_gdi32 uxframe_comctl32 richedit_user32 gdipaths_gdi32 dwinterop_gdi32 gdicore_gdi32 gditext_gdi32)
     win64_import_library(${library} "${gui_tests}")
 endforeach()
 set(surface_libs "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
@@ -1516,6 +1516,13 @@ add_test(NAME win64_gui_gdicore COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gdicore.exe" "${CMAKE_CURRENT_BINARY_DIR}"
     "GUI drawing core OK")
 set_tests_properties(win64_gui_gdicore PROPERTIES TIMEOUT 90)
+win64_fixture(gditext SOURCE "${gui_tests}/gditext.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gditext_gdi32.lib"
+    HEADERS "${api_header}" "${guest_source}/testfont.h")
+add_test(NAME win64_gui_gditext COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gditext.exe" "${CMAKE_CURRENT_BINARY_DIR}"
+    "GUI fonts and text layout OK")
+set_tests_properties(win64_gui_gditext PROPERTIES TIMEOUT 90)
 win64_fixture(dwinterop SOURCE "${gui_tests}/dwinterop.c" SUBSYSTEM windows
     LIBS ${surface_libs} "${guest_dir}/dwinterop_gdi32.lib" "${guest_dir}/dwrite.lib" HEADERS "${api_header}")
 add_test(NAME win64_gui_dwinterop COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"

@@ -10,6 +10,7 @@
 #include "win64/gui/theme.hpp"
 #include "win64/gui/gdi_paths.hpp"
 #include "win64/gui/gdi_extras.hpp"
+#include "win64/gui/gdi_text.hpp"
 #include "win64/gui/gdi_text_info.hpp"
 #include "win64/gui/richedit_com.hpp"
 #include "win64/gui/spooler.hpp"
@@ -108,6 +109,7 @@ Name gui_module(Name name) {
     if (spooler::supports(name)) return "winspool.drv";
     if (accessibility::supports(name)) return "oleacc.dll";
     if (contains(gdi,name) || gdi::paths::supports(name) || gdi::text_info::supports(name) ||
+        gdi::text_query(name) ||
         gdi::extras::supports(name))
         return "gdi32.dll";
     if (contains(controls,name) || name.starts_with("ImageList_")) return "comctl32.dll";
