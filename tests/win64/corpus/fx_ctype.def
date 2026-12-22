@@ -39,3 +39,4 @@ EXPORTS
     wctrans
     towctrans
     puts
+    setlocale

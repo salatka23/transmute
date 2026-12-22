@@ -170,7 +170,7 @@ static void failures(void) {
     A(Normal,Legacy|Standard,8,0,"%d",1);
     A(Normal,8,8,0,"old");
     A(Normal,1ULL<<48,8,0,"bad");
-    A(ExplicitLocale,0,8,0,"bad");
+    A(ExplicitLocale,0,8,0,"good");
     A(Normal,0,8,0,"%*d",(-2147483647-1),1);
     A(Normal,0,8,0,"%ls",W("\xd800"));
     U(Normal,0,8,0,W("%hs"),"\xc0\xbf");

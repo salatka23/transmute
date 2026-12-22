@@ -475,7 +475,7 @@ Va execute(Call& c, const ScanEntry& entry, Stream* stream, unsigned& assigned, 
             input.take();
             continue;
         }
-        const Spec spec(fmt,entry.wide && (flags & legacy_wide),c.legacy_crt);
+        const Spec spec(fmt,entry.wide && (flags & legacy_wide),c.msvcrt);
         if (spec.literal) {
             if (input.peek() < 0) return end();
             if (input.peek() != spec.type) break;

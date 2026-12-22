@@ -13,7 +13,7 @@ int main(void) {
     if (snprintf(text,sizeof text,"%ld %lld %#06x %+.2f",-9L,-9223372036854775807LL-1,31,2.5) != 36 ||
         strcmp(text,"-9 -9223372036854775808 0x001f +2.50")) return 21;
     if (snprintf(text,5,"%*.*s",-7,5,"abcdef") != 7 || strcmp(text,"abcd")) return 22;
-    if (snprintf(NULL,0,"%hhd %hu",255,65538) != 4) return 23;
+    if (snprintf(NULL,0,"%hhd %hu",255,65538) != 5) return 23; // msvcrt.dll reads hh as h
     char* page = VirtualAlloc(NULL,8192,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
     DWORD old;
     if (!page || !VirtualProtect(page+4096,4096,PAGE_NOACCESS,&old)) return 24;

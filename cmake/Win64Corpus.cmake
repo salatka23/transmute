@@ -263,8 +263,10 @@ set_tests_properties(win64_corpus_console PROPERTIES TIMEOUT 20)
 win64_test(console_tests runtime/console_tests.cpp win64_runtime)
 
 win64_import_library(fx_crt_time "${corpus_local}")
+# Text conversions follow the Universal CRT; older runtimes print less.
+win64_import_library(fx_crt_text "${corpus_local}")
 win64_fixture(fx_crt_time SOURCE "${corpus_local}/crt_time.c" ENTRY main
-    LIBS "${kernel_lib}" "${guest_dir}/fx_crt_time.lib")
+    LIBS "${kernel_lib}" "${guest_dir}/fx_crt_time.lib" "${guest_dir}/fx_crt_text.lib")
 add_test(NAME win64_corpus_crt_time
     COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/crt_time.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/fx_crt_time.exe" "${CMAKE_CURRENT_BINARY_DIR}")

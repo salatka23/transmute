@@ -539,7 +539,8 @@ void Runtime::dispatch(GuestThread& t) {
     // next time the GUI thread enters the runtime, e.g. in its message loop.
     if (vulkan_.frames_waiting() && pthread_main_np()) vulkan_.flush_frames();
     Call call(t);
-    call.legacy_crt = service.library == "msvcrt.dll" || service.library == "msvcr120.dll";
+    call.msvcrt = service.library == "msvcrt.dll";
+    call.legacy_crt = call.msvcrt || service.library == "msvcr120.dll";
     if (service.library == "vulkan-1.dll") {
         const auto result = vulkan_.dispatch(name,call);
         if (!result) throw std::runtime_error("unimplemented Win64 service vulkan-1.dll!" + name);

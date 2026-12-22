@@ -223,7 +223,7 @@ std::basic_string<Char> format(std::basic_string_view<Char> source, const Tm& t,
 template<class Char>
 Va format_to(Call& c, bool english) {
     const auto dst = c.arg(0), cap = c.arg(1), src = c.arg(2), time = c.arg(3);
-    if (!dst || !src || !cap || (!time && !c.legacy_crt)) throw Error{invalid};
+    if (!dst || !src || !cap || (!time && !c.msvcrt)) throw Error{invalid};
     auto tm = time ? c.memory.read<Tm>(time) : Tm{};
     if (!time) tm.wday = -1; // only a pattern without conversions succeeds
     std::basic_string<Char> pattern;

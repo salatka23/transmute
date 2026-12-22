@@ -39,7 +39,7 @@ def reference():
     cwd = ("C:\\" + DIRECTORY.replace("/", "\\")).encode("utf-16le")
     row("set doserrno", dos=0xfedcba98)
     row("get doserrno", detail=0xfedcba98, dos=0xfedcba98)
-    fail("null doserrno output", 22, result=22)
+    row("null doserrno output", 22) # reported by the result alone
     row("mkdir")
     fail("case-insensitive duplicate directory", 17, 183)
     row("chdir")

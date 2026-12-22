@@ -29,6 +29,7 @@ API W towupper(W);
 API int tolower(int);
 API int toupper(int);
 API int puts(const char*);
+API char* setlocale(int,const char*);
 #define CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
 #define BOTH(kind,yes) do { \
     CHECK(!!is##kind(i)==(yes)); \
@@ -68,6 +69,9 @@ int main(void) {
     CHECK(iswupper(0x03a9) && iswlower(0x03c9) && !iswascii(0x03a9) && iswascii(0x7f));
     CHECK(iswblank('\t') && !iswblank('\n') && iswpunct(0x3002));
     CHECK(!iswalpha(0xd800) && !iswalpha(0xffff) && towupper(0xffff)==0xffff);
+    // The C locale converts only the ASCII letters.
+    CHECK(towlower(0x03a9)==0x03a9 && towupper(0x044f)==0x044f && towctrans(0x042f,wctrans("tolower"))==0x042f);
+    CHECK(setlocale(0,"en-US"));
     CHECK(towlower(0x03a9)==0x03c9 && towupper(0x044f)==0x042f && towupper(0x00df)==0x00df);
     CHECK(wctrans("toupper") && wctrans("tolower") && !wctrans("bad"));
     CHECK(towctrans('q',wctrans("toupper"))=='Q' && towctrans(0x042f,wctrans("tolower"))==0x044f);

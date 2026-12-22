@@ -67,7 +67,7 @@ Va convert(const Conversion& op,Call& c,Va error) {
     if (negative || ch=='+') advance();
     if ((base==0 || base==16) && digit(ch)==0) {
         const auto next=read(p+step);
-        if ((next=='x' || next=='X') && (c.legacy_crt || digit(read(p+2*step))<16)) {
+        if ((next=='x' || next=='X') && (c.msvcrt || digit(read(p+2*step))<16)) {
             base=16;
             p+=2*step;
             ch=read(p);
@@ -91,7 +91,7 @@ Va convert(const Conversion& op,Call& c,Va error) {
         advance();
     }
     if (end) m.write(end,p==start ? first : p);
-    if (overflow && c.legacy_crt && !op.base_argument && op.bits==32) {
+    if (overflow && c.msvcrt && !op.base_argument && op.bits==32) {
         // atoi and atol of msvcrt.dll truncate a 64-bit value.
         p=start;
         value=0;
@@ -99,7 +99,7 @@ Va convert(const Conversion& op,Call& c,Va error) {
     } else if (overflow) {
         m.write(error,range);
         value=limit;
-        if (!op.signed_value && !c.legacy_crt) return mask;
+        if (!op.signed_value && !c.msvcrt) return mask;
     }
     return (negative ? -value : value)&mask;
 }
