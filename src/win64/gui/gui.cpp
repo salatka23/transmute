@@ -285,6 +285,7 @@ struct Window {
     std::optional<Mdi> mdi;
     std::optional<Word> touch;   // RegisterTouchWindow flags
     Word affinity{};             // SetWindowDisplayAffinity
+    Va own_dc{};                 // CS_OWNDC: keeps its state between uses
 
     void invalidate(Rect rect, bool clear) {
         rect = intersection(area, rect);
@@ -1244,11 +1245,7 @@ struct Gui::Impl {
             win->dirty.clear();
             if (!(p.flags & 8)) win->invalidate(win->area, true);
             for (auto& [id, dc] : dcs)
-                if (dc.window == win && !dc.painting) {
-                    dc.system = regions::rectangle(win->area);
-                    if (win->shape) dc.system = regions::combine(dc.system, *win->shape, 1);
-                    dc.select(dc.application);
-                }
+                if (dc.window == win && !dc.painting) limit(dc, regions::rectangle(win->area));
         }
         if (p.flags & 0xc0) show(c, win, p.flags & 0x40);
         if (!win->destroying) {
@@ -6945,9 +6942,26 @@ struct Gui::Impl {
         return 1;
     }
 
-    Va acquire(Call& c, const Hwnd& win, bool painting) {
-        const auto id = gdi_handle();
-        auto& dc = dcs.emplace(id, Dc{win, painting ? win->dirty : regions::rectangle(win->area), painting}).first->second;
+    // The visible part of a window, or what is left of it to paint.
+    static void limit(Dc& dc, Region area) {
+        dc.system = std::move(area);
+        if (dc.window->shape) dc.system = regions::combine(dc.system, *dc.window->shape, 1);
+        dc.select(dc.application);
+    }
+
+    // `client` tells GetDC and BeginPaint, which a window of a CS_OWNDC
+    // class answers with its one device context, from GetWindowDC.
+    Va acquire(Call& c, const Hwnd& win, bool painting, bool client = false) {
+        const bool own = client && win->registration && win->registration->data.style & 0x20;
+        if (own && win->own_dc && !painting) return win->own_dc;
+        const auto id = own && win->own_dc ? win->own_dc : gdi_handle();
+        const auto [at, made] = dcs.try_emplace(id, win, painting ? win->dirty : regions::rectangle(win->area), painting);
+        auto& dc = at->second;
+        if (!made) {
+            dc.painting = true;
+            limit(dc, win->dirty);
+        }
+        if (own) win->own_dc = id;
         refresh_lock(dc);
         if (painting) {
             Paint ps{id, 0, bounds(win->dirty)};
@@ -6962,10 +6976,15 @@ struct Gui::Impl {
     Va release(Call& c, const Hwnd& win, bool painting) {
         const auto id = painting ? c.memory.read<Va>(c.arg(1)) : c.arg(1);
         auto it = dcs.find(id);
-        if (it == dcs.end() || it->second.window != win || it->second.painting != painting) return 0;
+        const bool own = id == win->own_dc;
+        if (it == dcs.end() || it->second.window != win || (it->second.painting != painting && !(own && !painting))) return 0;
         win->surface->present();
         if (painting) ++stats.paints;
-        dcs.erase(it);
+        if (!own) dcs.erase(it);
+        else if (painting) {
+            it->second.painting = false;
+            limit(it->second, regions::rectangle(win->area));
+        }
         return 1;
     }
 
@@ -7487,6 +7506,7 @@ struct Gui::Impl {
         }
         if (name == "CreateCompatibleDC") {
             if (c.arg(0) && !dcs.contains(c.arg(0))) return fail(c, 6);
+            if (auto rec = recordings.find(c.arg(0)); rec != recordings.end() && !rec->second.enhanced) return 0;
             const auto id = gdi_handle();
             Dc dc{nullptr, Region{{0, 0, 1, 1}}, false};
             dc.initial_bitmap = dc.bitmap = bitmaps.create_default();
@@ -7506,7 +7526,7 @@ struct Gui::Impl {
             // The display adapter may also be named as the driver, as
             // MONITORINFOEX.szDevice is passed by monitor enumerators.
             const bool display = driver == u"DISPLAY" || (driver.empty() && device == u"\\\\.\\DISPLAY1") ||
-                                 (driver == u"\\\\.\\DISPLAY1" && (device.empty() || device == driver));
+                                 driver == u"\\\\.\\DISPLAY1"; // whatever the device
             if (!display) return fail(c, driver.empty() && device.empty() ? 87 : 1801); // ERROR_INVALID_PRINTER_NAME
             const auto id = acquire(c, desktop(), false);
             display_dcs.insert(id);
@@ -7543,7 +7563,11 @@ struct Gui::Impl {
         }
         if (name == "DeleteDC") {
             auto it = dcs.find(c.arg(0));
-            if (it == dcs.end() || !it->second.initial_bitmap) return fail(c, 6);
+            if (it == dcs.end()) return fail(c, 6);
+            if (const auto& win = it->second.window) {
+                win->surface->present();
+                if (win->own_dc == c.arg(0)) return 1; // stays with its window
+            }
             dcs.erase(it);
             return 1;
         }
@@ -7874,11 +7898,21 @@ struct Gui::Impl {
             name == "SetTextColor" || name == "SetBkMode" || name == "SetBkColor" ||
             name.starts_with("DrawText") ||
             name.starts_with("TextOut") || name.starts_with("ExtTextOut")) return draw(name, c);
-        if (name == "GetDeviceCaps")
-            return dcs.contains(c.arg(0)) ? desktop::device_caps(int(c.arg(1)), screen_bounds()) : 0;
-        if (name == "GetDC" || name == "GetWindowDC" || name == "GetDCEx" || name == "ReleaseDC") {
+        if (name == "GetDeviceCaps") {
+            if (!dcs.contains(c.arg(0))) return fail(c, 6);
+            // A Windows metafile stands for no device at all.
+            if (auto rec = recordings.find(c.arg(0)); rec != recordings.end() && !rec->second.enhanced) return c.arg(1) == 2 ? 5 : 0;
+            return desktop::device_caps(int(c.arg(1)), screen_bounds());
+        }
+        if (name == "ReleaseDC") {
+            // The window is not looked at: programs pass NULL or another one.
+            auto it = dcs.find(c.arg(1));
+            if (it == dcs.end() || !it->second.window || display_dcs.contains(c.arg(1))) return 0;
+            const auto win = it->second.window;
+            return release(c, win, false);
+        }
+        if (name == "GetDC" || name == "GetWindowDC" || name == "GetDCEx") {
             if (!c.arg(0) || c.arg(0) == desktop::window) {
-                if (name == "ReleaseDC") return desktop_dc && release(c, desktop_dc, false);
                 if (name == "GetDCEx") return extended_dc(c, desktop());
                 return acquire(c, desktop(), false);
             }
@@ -8222,11 +8256,7 @@ struct Gui::Impl {
             }
             win->shape = std::move(shape);
             for (auto& [id, dc] : dcs)
-                if (dc.window == win && !dc.painting) {
-                    dc.system = regions::rectangle(win->area);
-                    if (win->shape) dc.system = regions::combine(dc.system, *win->shape, 1);
-                    dc.select(dc.application);
-                }
+                if (dc.window == win && !dc.painting) limit(dc, regions::rectangle(win->area));
             if (c.arg(2)) win->invalidate(win->area, true);
             return 1;
         }
@@ -8243,8 +8273,8 @@ struct Gui::Impl {
             return regions::kind(dest->second);
         }
         if (name == "GetWindowDC" || name == "GetDC" || name == "BeginPaint")
-            return acquire(c, win, name == "BeginPaint");
-        if (name == "ReleaseDC" || name == "EndPaint") return release(c, win, name == "EndPaint");
+            return acquire(c, win, name == "BeginPaint", name != "GetWindowDC");
+        if (name == "EndPaint") return release(c, win, true);
         if (name == "UpdateWindow") {
             update(c, win, true);
             return 1;

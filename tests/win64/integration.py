@@ -53,6 +53,7 @@ EXPECTED = {
     "geometry": b"Direct2D geometry and DrawText OK\n",
     "d2d": b"Direct2D DC draw and text OK\n",
     "canvas": b"Direct2D canvas OK\n",
+    "owndc": b"window device contexts OK\n",
     "dwrite": b"DirectWrite layout and hit tests OK\n",
     "ime": b"GUI input composition and cancellation OK\n",
     "regions": b"GUI clipping and redraw OK\n",
@@ -122,7 +123,7 @@ def run(runner, image, scratch, signing_wrapper=None):
             if signing_wrapper:
                 cmd = ["sh", signing_wrapper, runner, scratch, *cmd[1:]]
             env = os.environ.copy()
-            if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "taskdlg", "tips", "hooks", "geometry", "d2d", "canvas", "dwrite", "ime", "regions", "menus", "dialogs", "bitmaps", "icons", "buttons", "classes", "message_acp", "listbox", "tree", "progress", "dialog_acp", "window_owner", "listview", "listedit", "combo", "accelerators", "rebar", "controls", "subclass", "events", "related", "text", "clipboard", "com"):
+            if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "taskdlg", "tips", "hooks", "geometry", "d2d", "canvas", "owndc", "dwrite", "ime", "regions", "menus", "dialogs", "bitmaps", "icons", "buttons", "classes", "message_acp", "listbox", "tree", "progress", "dialog_acp", "window_owner", "listview", "listedit", "combo", "accelerators", "rebar", "controls", "subclass", "events", "related", "text", "clipboard", "com"):
                 home = Path(root) / ".home"
                 home.mkdir()
                 env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))

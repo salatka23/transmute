@@ -73,7 +73,7 @@ static const u16 mask_bits[] = {0x0040,0x0080};
 int entry(void) {
     handle self = GetModuleHandleW(0);
     handle screen = GetDC(0), a = CreateCompatibleDC(screen), b = CreateCompatibleDC(0);
-    if (!screen || !a || !b || DeleteDC(screen) || ReleaseDC(0,a)) return 1;
+    if (!screen || !a || !b || ReleaseDC(0,a)) return 1;
     if (CreateDIBSection(screen,&bad,0,&pixels,0,0) || pixels) return 2;
     handle source = CreateDIBSection(screen,&top,0,&pixels,0,0);
     handle target = CreateCompatibleBitmap(screen,4,2);
