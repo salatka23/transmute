@@ -128,6 +128,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (library == "kernel32.dll" && name.starts_with("W") &&
         (name == "WaitOnAddress" || name == "WakeByAddressAll" || name == "WakeByAddressSingle"))
         return false;
+    if (library == "ddrawex.dll") return name == "DllGetClassObject";
     if (CoreOps::find(library,name)) return true;
     if (compat_export(library,name) || profile_export(library,name) || shell_exec_export(library,name) ||
         fiber_export(library,name) || security_export(library,name) || winrt_export(library,name) ||
@@ -283,9 +284,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (DirectWrite::supports(name)) return library == "dwrite.dll";
     if (Direct2D::supports(name)) return library == "d2d1.dll";
     if (GdiPlus::supports(name)) return library == "gdiplus.dll";
-    if (Graphics::direct3d9(name)) return library == "d3d9.dll";
-    if (Graphics::supports(name))
-        return library == (name.starts_with("CreateDXGIFactory") ? "dxgi.dll" : "d3d11.dll");
+    if (Graphics::supports(name)) return library == Graphics::owner(name);
     return kernel;
 }
 

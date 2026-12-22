@@ -444,18 +444,18 @@ Color raster(Byte rop, Color pattern, Color source, Color destination) {
 
 struct Bitmaps::Impl {
     ResourceApi* resources;
-    Handles handle;
+    handles::Table& table;
     Selected selected;
     std::vector<Va> retired;
-    std::map<Va, Bitmap> objects;
+    handles::Map<Bitmap> objects{table};
     // Only the pure image/icon path is shared with shell worker threads.
     // The map and all HIMAGELIST mutations are serialized independently
     // of guest memory. No guest callback runs with this lock held.
     std::mutex image_mutex;
     std::map<int, Va> system_lists; // by icon size
     std::function<Va(int)> allocate_list;
-    std::map<Va, ImageList> lists;
-    std::map<Va, Image> icons;
+    handles::Map<ImageList> lists{table};
+    handles::Map<Image> icons{table};
     std::map<std::tuple<Va, Va, int, int, bool>, Va> shared;
     std::map<Va, std::pair<Word, Word>> hotspots;
     struct Drag {
@@ -468,8 +468,12 @@ struct Bitmaps::Impl {
     Va current_cursor{};
     int cursor_count{};
 
-    Impl(ResourceApi* api, Handles allocate, Selected in_use)
-        : resources(api), handle(std::move(allocate)), selected(std::move(in_use)) {}
+    Impl(ResourceApi* api, handles::Table& handles, Selected in_use)
+        : resources(api), table(handles), selected(std::move(in_use)) {}
+
+    Va bitmap_handle() { return table.issue(handles::Kind::gdi); }
+    Va icon_handle() { return table.issue(handles::Kind::user); }
+    Va list_handle() { return table.issue(handles::Kind::other); } // comctl32 objects, not USER handles
 
     Bitmap& object(Va id) {
         auto it = objects.find(id);
@@ -485,7 +489,7 @@ struct Bitmaps::Impl {
 
     Va create(Header info, const Image* image = nullptr, Memory* memory = nullptr) {
         if (!valid(info.width, magnitude(info.height))) throw Invalid{};
-        const auto id = handle();
+        const auto id = bitmap_handle();
         auto& bm = objects.try_emplace(id, info).first->second;
         try {
             if (memory) bm.map(*memory);
@@ -848,7 +852,7 @@ struct Bitmaps::Impl {
         if (!w) w = image.width;
         if (!h) h = image.height;
         if (w != image.width || h != image.height) image = scale(image, w, h);
-        auto result = handle();
+        auto result = icon_handle();
         icons.emplace(result, std::move(image));
         if (cursor) hotspots[result] = {0, 0};
         if (flags & 0x8000) shared.emplace(key, result);
@@ -969,7 +973,7 @@ struct Bitmaps::Impl {
             if (pixels.empty()) throw Invalid{13};
             Image image(entry.width, entry.height);
             image.colors = std::move(pixels);
-            auto id = handle();
+            auto id = icon_handle();
             icons.emplace(id, std::move(image));
             if (!is_icon) hotspots[id] = {hx, hy};
             return id;
@@ -987,7 +991,7 @@ struct Bitmaps::Impl {
                     if (!info.color) image.at(x, y) = mask.at(x, image.height + y);
                     if (mask.at(x, y)) image.at(x, y) = transparent;
                 }
-            auto id = handle();
+            auto id = icon_handle();
             icons.emplace(id, std::move(image));
             if (!info.icon) hotspots[id] = {info.x, info.y};
             return id;
@@ -997,7 +1001,7 @@ struct Bitmaps::Impl {
         if (it == icons.end()) throw Invalid{1414};
         auto spot = hotspots.find(id);
         if (name == "CopyIcon") {
-            auto result=handle();
+            auto result=icon_handle();
             icons.emplace(result,it->second);
             if (spot!=hotspots.end()) hotspots[result]=spot->second;
             return result;
@@ -1117,7 +1121,7 @@ struct Bitmaps::Impl {
             auto index = Word(c.arg(1));
             if (drag.list || it == lists.end() || index >= it->second.images.size()) throw Invalid{};
             const auto& source = it->second;
-            auto id = handle();
+            auto id = list_handle();
             lists.emplace(id, ImageList{source.width, source.height, source.flags, {source.images[index]}, {}});
             drag.list = id;
             drag.hot_x = int(c.arg(2));
@@ -1171,7 +1175,7 @@ struct Bitmaps::Impl {
     }
 
     Va new_icon(Image image, std::optional<std::pair<Word, Word>> hotspot) {
-        auto id = handle();
+        auto id = icon_handle();
         icons.emplace(id, std::move(image));
         if (hotspot) hotspots[id] = *hotspot;
         return id;
@@ -1685,7 +1689,7 @@ struct Bitmaps::Impl {
         if (name == "ImageList_Create") {
             int w = int(c.arg(0)), h = int(c.arg(1));
             if (!valid(w, h) || int(c.arg(3)) < 0 || int(c.arg(4)) < 0) throw Invalid{};
-            auto id = handle();
+            auto id = list_handle();
             lists.emplace(id, ImageList{w, h, Word(c.arg(2)), {}, {}});
             return id;
         }
@@ -1751,7 +1755,7 @@ struct Bitmaps::Impl {
         const auto& image = list.images[index];
         if (name == "ImageList_GetImageInfo") return image_info(c, list, index);
         if (name == "ImageList_GetIcon") {
-            auto id = handle();
+            auto id = icon_handle();
             icons.emplace(id, image);
             return id;
         }
@@ -1768,8 +1772,8 @@ struct Bitmaps::Impl {
     }
 };
 
-Bitmaps::Bitmaps(ResourceApi* api, Handles handles, Selected selected)
-    : impl_(std::make_unique<Impl>(api, std::move(handles), std::move(selected))) {}
+Bitmaps::Bitmaps(ResourceApi* api, handles::Table& handles, Selected selected)
+    : impl_(std::make_unique<Impl>(api, handles, std::move(selected))) {}
 Bitmaps::~Bitmaps() = default;
 
 Va Bitmaps::shell_list(int side) {
@@ -1781,7 +1785,7 @@ Va Bitmaps::shell_list(int side) {
     for (unsigned i=0;i<shell_images::count;++i)
         list.images.push_back(glyph_image(shell_images::Glyph(i),side));
     // The object lives in guest memory, so create it outside the lock.
-    const auto value=impl_->allocate_list ? impl_->allocate_list(side) : impl_->handle();
+    const auto value=impl_->allocate_list ? impl_->allocate_list(side) : impl_->list_handle();
     if (!value) return 0;
     std::lock_guard lock(impl_->image_mutex);
     const auto [it,added]=impl_->system_lists.emplace(side,value);
@@ -1795,7 +1799,7 @@ Va Bitmaps::shell_glyph(shell_images::Glyph glyph, int width, int height) {
     auto image=glyph_image(glyph,std::max(width,height));
     if (width!=height) image=scale(image,width,height);
     std::lock_guard lock(impl_->image_mutex);
-    const auto id=impl_->handle();
+    const auto id=impl_->icon_handle();
     impl_->icons.emplace(id,std::move(image));
     return id;
 }
@@ -1807,7 +1811,7 @@ shell_images::Handles Bitmaps::shell_icon(shell_images::Glyph glyph, unsigned fl
     if (flags&0x100) {
         auto image=impl_->lists.at(id).images.at(glyph);
         decorate(image,flags);
-        result.icon=impl_->handle();
+        result.icon=impl_->icon_handle();
         impl_->icons.emplace(result.icon,std::move(image));
     }
     return result;
@@ -1833,7 +1837,7 @@ Va Bitmaps::toolbar_images(unsigned resource) {
     ImageList list{side,side,0x21,{},{}};
     for (auto glyph : slots) list.images.push_back(glyph_image(glyph,side));
     std::lock_guard lock(impl_->image_mutex);
-    auto id=impl_->handle();
+    auto id=impl_->list_handle();
     impl_->lists.emplace(id,std::move(list));
     return id;
 }

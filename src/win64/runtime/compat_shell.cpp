@@ -5,6 +5,7 @@
 // association exists. Nothing is handed to the host's Launch Services.
 #include "win64/runtime/runtime.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/library_paths.hpp"
 #include "win64/runtime/registry.hpp"
 #include "win64/gui/message_acp.hpp"
 
@@ -66,7 +67,7 @@ bool Runtime::shell_exec_export(std::string_view library, std::string_view name)
     return library == "shell32.dll" && std::ranges::find(shell_exec_names, name) != std::end(shell_exec_names);
 }
 
-std::optional<Va> Runtime::shell_exec_api(std::string_view name, Call& c) {
+std::optional<Va> Runtime::shell_exec_api(std::string_view name, Call& c, GuestThread& t) {
     if (std::ranges::find(shell_exec_names, name) == std::end(shell_exec_names)) return std::nullopt;
     const bool wide = name.ends_with('W');
     auto input = [&](Va address) -> Text {

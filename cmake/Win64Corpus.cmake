@@ -112,7 +112,7 @@ add_test(NAME win64_corpus_winsock
 set_tests_properties(win64_corpus_winsock PROPERTIES TIMEOUT 20)
 
 win64_import_library(fx_native "${corpus_local}")
-foreach(name messages native os_version random completion providers certificates duplicate page_targets stdio topology)
+foreach(name messages native os_version random completion providers certificates duplicate page_targets stdio topology hot_paths)
     win64_fixture("fx_${name}" SOURCE "${corpus_local}/${name}.c" ENTRY main
         HEADERS "${corpus_local}/compat.h" "${corpus_local}/exceptions.h"
         LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib" "${guest_dir}/fx_native.lib")
@@ -121,6 +121,7 @@ foreach(name messages native os_version random completion providers certificates
             "${guest_dir}/fx_${name}.exe" "${corpus_local}/${name}.txt" "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties("win64_corpus_${name}" PROPERTIES TIMEOUT 20)
 endforeach()
+set_tests_properties(win64_corpus_hot_paths PROPERTIES TIMEOUT 120)
 
 set(WIN64_NODE "${PROJECT_SOURCE_DIR}/artifacts/win64/node/node.exe" CACHE FILEPATH
     "Optional Windows x64 Node v24.24.0 executable from scripts/win64/fetch-node.sh")
@@ -194,6 +195,25 @@ add_test(NAME win64_corpus_wide_streams
 set_tests_properties(win64_corpus_wide_streams PROPERTIES TIMEOUT 30)
 
 win64_test(streams_tests runtime/streams_tests.cpp win64_runtime)
+
+# Not a test: nanoseconds per service call (docs/HANDOFF_MACOS_WIN64.md).
+win64_fixture(bench_services SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/bench/services.c" ENTRY main
+    HEADERS "${corpus_local}/compat.h" LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib")
+
+win64_fixture(fx_stream_files SOURCE "${corpus_local}/stream_files.c" ENTRY main
+    HEADERS "${corpus_local}/compat.h" LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib")
+add_test(NAME win64_corpus_stream_files
+    COMMAND "${Python3_EXECUTABLE}" -B "${corpus_local}/stream_files.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_stream_files.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_stream_files PROPERTIES TIMEOUT 50)
+
+win64_fixture(fx_app_services SOURCE "${corpus_local}/app_services.c" ENTRY main
+    HEADERS "${corpus_local}/compat.h" FLAGS -funwind-tables
+    LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib")
+add_test(NAME win64_corpus_app_services
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_app_services.exe" "${corpus_local}/app_services.txt" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_app_services PROPERTIES TIMEOUT 30)
 
 win64_fixture(fx_stdio_exit SOURCE "${corpus_local}/stdio_exit.c" ENTRY entry
     LIBS "${kernel_lib}" "${guest_dir}/fx_wide_streams.lib")

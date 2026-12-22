@@ -1,0 +1,4 @@
+LIBRARY D3D8.dll
+EXPORTS
+    Direct3DCreate8
+    ValidateVertexShader

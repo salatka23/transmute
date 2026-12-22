@@ -38,6 +38,9 @@ public:
         std::lock_guard lock(mutex_);
         default_dacls_[handle] = std::move(acl);
     }
+    // Handlers registered with SetConsoleCtrlHandler, most recent first, or
+    // nothing when a Ctrl+C is ignored.
+    std::optional<std::vector<Va>> console_handlers(unsigned event);
 private:
     std::atomic<bool> elevated_{};
     VirtualMemory& vm_;

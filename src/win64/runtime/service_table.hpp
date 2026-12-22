@@ -82,6 +82,14 @@ struct CoreOps {
     // Open FILE pointers, or only those from tmpfile.
     static std::vector<Va> open_files(Context& x, bool temporary);
 
+    // State a service file keeps for one runtime, created on first use.
+    template<class T> static T& state(Context& x, const char* key) {
+        std::lock_guard lock(x.r.core_mutex_);
+        auto& slot = x.r.core_state_[key];
+        if (!slot) slot = std::make_shared<T>();
+        return *std::static_pointer_cast<T>(slot);
+    }
+
     // Run what a finished pool callback asked for on its return.
     static void callback_returned(Runtime& runtime, GuestThread& thread, Va instance);
 
@@ -111,6 +119,10 @@ struct CoreOps {
     // A guest IImageList for the system image list of one icon size.
     static Va shell_image_list(Runtime& runtime, int side);
     static std::span<const Entry> icu();        // icu.cpp
+    static std::span<const Entry> crt_apps();   // crt_apps.cpp
+    static std::span<const Entry> complex_math(); // crt_complex.cpp
+    static std::span<const Entry> platform_apps(); // platform_apps.cpp
+    static std::span<const Entry> dbghelp();    // dbghelp.cpp
 };
 
 } // namespace transmute::win64

@@ -572,24 +572,7 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
         }
         return 0;
     }
-    if (name.starts_with("Shell_NotifyIcon")) {
-        // The offscreen notification area keeps icons by (hWnd, uID) like
-        // the hidden windows that own them. NOTIFYICONDATA has the HWND at
-        // offset 8 and the identifier at 16 in both encodings.
-        const auto message = static_cast<std::uint32_t>(c.arg(0));
-        const auto data = c.arg(1);
-        if (!data || message > 4) { c.error(87); return 0; }
-        const auto key = "compat.tray." + std::to_string(memory_.read<Va>(data + 8)) + "." +
-                         std::to_string(memory_.read<std::uint32_t>(data + 16));
-        const bool present = crt_data_.contains(key);
-        if (message == 0) { // NIM_ADD
-            if (present) return 0;
-            crt_data_[key] = 1;
-            return 1;
-        }
-        if (message == 2) return crt_data_.erase(key) ? 1 : 0; // NIM_DELETE
-        return present ? 1 : 0; // NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION
-    }
+    if (name.starts_with("Shell_NotifyIcon")) return gui_.notify_icon(c,name.ends_with('W'));
     if (listed(service_names,name)) {
         auto& next = crt_data_["compat.service_handle"];
         auto valid = [&](Va handle) { return crt_data_.contains("compat.service." + std::to_string(handle)); };

@@ -6,12 +6,6 @@
 namespace transmute::win64 {
 namespace {
 
-Va slot(Va teb, bool fiber, unsigned index) {
-    if (fiber) return teb + 0x15000 + 8ull * index;
-    if (index < 64) return teb + 0x1480 + 8ull * index;
-    return teb + 0x12000 + 8ull * (index-64);
-}
-
 void add(Counters& total, const Counters& c) {
     total.interpreted += c.interpreted;
     total.jit_instructions += c.jit_instructions;
@@ -37,6 +31,12 @@ void add(Counters& total, const Counters& c) {
 
 } // namespace
 
+Va Runtime::tls_slot(Va teb, bool fiber, unsigned index) {
+    if (fiber) return teb + 0x15000 + 8ull * index;
+    if (index < 64) return teb + 0x1480 + 8ull * index;
+    return teb + 0x12000 + 8ull * (index-64);
+}
+
 Counters Runtime::counters() const {
     // All workers have joined before statistics are read.
     auto result = main_.engine.counters();
@@ -54,16 +54,18 @@ std::optional<Va> Runtime::tls_api(std::string_view name, Call& c, GuestThread& 
     if (!fiber && !name.starts_with("Tls")) return std::nullopt;
     const auto op = name.substr(3);
     auto& entries = fiber ? fls_ : tls_;
+    auto& live = fiber ? fls_live_ : tls_live_;
     std::unique_lock lock(tls_mutex_);
     if (op == "Alloc") {
         auto it = std::find(entries.begin(),entries.end(),std::nullopt);
         if (it == entries.end()) { c.error(8); return 0xffffffffu; }
         *it = fiber ? c.arg(0) : 0;
+        live[it-entries.begin()].store(true,std::memory_order_release);
         return it-entries.begin();
     }
     auto index = static_cast<unsigned>(c.arg(0));
     if (index >= entries.size() || !entries[index]) { c.error(87); return 0; }
-    const auto addr = slot(t.cpu.gs_base,fiber,index);
+    const auto addr = tls_slot(t.cpu.gs_base,fiber,index);
     if (op == "GetValue" || op == "GetValue2") {
         if (op == "GetValue" && !fiber) c.error(0);
         return memory_.read<Va>(addr);
@@ -76,11 +78,12 @@ std::optional<Va> Runtime::tls_api(std::string_view name, Call& c, GuestThread& 
         auto destructor = *entries[index];
         std::vector<Va> pending;
         for (auto teb : tebs_) {
-            const auto p = slot(teb,fiber,index);
+            const auto p = tls_slot(teb,fiber,index);
             auto value = memory_.read<Va>(p);
             if (value && destructor) pending.push_back(value);
             memory_.write<Va>(p,0);
         }
+        live[index].store(false,std::memory_order_release);
         entries[index].reset();
         lock.unlock();
         for (auto value : pending) t.call(destructor,std::array<Va,1>{value});
@@ -94,7 +97,7 @@ void Runtime::destroy_fls(GuestThread& t) {
         std::unique_lock lock(tls_mutex_);
         const auto fn = fls_[index].value_or(0);
         if (!fn) continue;
-        const auto p = slot(t.cpu.gs_base,true,index);
+        const auto p = tls_slot(t.cpu.gs_base,true,index);
         const auto value = memory_.read<Va>(p);
         if (!value) continue;
         memory_.write<Va>(p,0);

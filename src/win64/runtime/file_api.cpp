@@ -354,6 +354,7 @@ unsigned view_rights(unsigned flags) {
 struct FileApi::Impl {
     Files& files;
     std::mutex mutex;
+    std::array<OpenFile,3> streams;
     CompletionPorts ports;
     DirectoryChanges changes{files,ports};
     std::atomic<bool> stopping{};
@@ -824,7 +825,11 @@ struct FileApi::Impl {
             close(r.arg(0));
             return 1;
         }
-        auto& object = get<OpenFile>(r.arg(0));
+        return on_file(op, r, get<OpenFile>(r.arg(0)));
+    }
+
+    Va on_file(std::string_view op, Request r, OpenFile& object) {
+        auto& m = r.call.memory;
         auto& file = *object.file;
         if (op == "ReOpenFile") {
             constexpr Dword delete_on_close = 0x04000000;
@@ -1234,6 +1239,36 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
         call.error(8);
     }
     return failure(op);
+}
+
+bool FileApi::stream_service(std::string_view name) {
+    static constexpr std::string_view names[]{
+        "GetFileInformationByHandle","GetFileInformationByHandleEx","GetFileSize","GetFileSizeEx",
+        "SetFilePointer","SetFilePointerEx","SetEndOfFile","GetFileTime","FlushFileBuffers"};
+    return std::ranges::find(names,name) != std::end(names);
+}
+
+Va FileApi::stream(std::string_view name, Call& call, unsigned index) {
+    try {
+        std::lock_guard lock(impl_->mutex);
+        // The input stream is read ahead by a forwarding thread, so its host
+        // position says nothing about what the guest has consumed.
+        if (!index && (name.starts_with("SetFilePointer") || name == "SetEndOfFile"))
+            throw FileError(6,"standard input is not seekable");
+        auto& object = impl_->streams[index];
+        if (!object.file) {
+            object.file = impl_->files.standard_stream(index);
+            object.access = file_access(index ? 0x40000000u : 0x80000000u);
+            object.mode = 0x20;
+        }
+        if (index) std::fflush(index == 1 ? stdout : stderr);
+        return impl_->on_file(name,Request{call,true},object);
+    } catch (const FileError& e) {
+        call.error(e.code);
+    } catch (const MemoryFault&) {
+        call.error(998);
+    }
+    return failure(name);
 }
 
 } // namespace transmute::win64

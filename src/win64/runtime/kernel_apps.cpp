@@ -284,7 +284,9 @@ std::optional<Input> input(Call& c, Va address, std::int32_t length) {
 Va CoreOps::invoke(Context& x, std::string_view library, std::string_view name, std::initializer_list<Va> args) {
     const auto module = x.r.load(x.t,library,true);
     const auto address = x.r.resolve(x.t,module,name,0,true);
-    return x.c.callback(address,std::span(args.begin(),args.size()));
+    const auto result = x.c.callback(address,std::span(args.begin(),args.size()));
+    --x.t.callbacks; // counts calls of guest code; the services inside made theirs
+    return result;
 }
 
 std::span<const CoreOps::Entry> CoreOps::kernel() {

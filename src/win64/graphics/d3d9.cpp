@@ -2,7 +2,8 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/graphics/d3d9_shader.hpp"
-#include "win64/gui/desktop.hpp"
+#include "win64/graphics/vertex_processing.hpp"
+#include "win64/gui/display.hpp"
 #include "win64/runtime/vm.hpp"
 
 #include <algorithm>
@@ -27,6 +28,7 @@ using Name = std::string_view;
 // HRESULTs.
 constexpr Dword ok = 0, false_result = 1, not_implemented = 0x80004001, no_interface = 0x80004002;
 constexpr Dword invalid_call = 0x8876086c, not_available = 0x8876086a, not_found = 0x88760866;
+constexpr Dword device_lost = 0x88760868, device_not_reset = 0x88760869;
 constexpr Dword more_data = 0x88760867, out_of_video_memory = 0x8876017c, was_still_drawing = 0x8876021c;
 constexpr Dword no_autogen = 0x0876086f, invalid_arg = 0x80070057, out_of_memory = 0x8007000e;
 constexpr Dword wrong_texture_format = 0x88760818;
@@ -42,7 +44,7 @@ enum : Dword {
     Unknown = 0, R8G8B8 = 20, A8R8G8B8 = 21, X8R8G8B8 = 22, R5G6B5 = 23, X1R5G5B5 = 24, A1R5G5B5 = 25,
     A4R4G4B4 = 26, R3G3B2 = 27, A8 = 28, X4R4G4B4 = 30, A2B10G10R10 = 31, A8B8G8R8 = 32, X8B8G8R8 = 33,
     G16R16 = 34, A2R10G10B10 = 35, A16B16G16R16 = 36, L8 = 50, A8L8 = 51, A4L4 = 52, V8U8 = 60,
-    Q8W8V8U8 = 63, V16U16 = 64, D16Lockable = 70, D32 = 71, D15S1 = 73, D24S8 = 75, D24X8 = 77,
+    L6V5U5 = 61, X8L8V8U8 = 62, Q8W8V8U8 = 63, V16U16 = 64, D16Lockable = 70, D32 = 71, D15S1 = 73, D24S8 = 75, D24X8 = 77,
     D24X4S4 = 79, D16 = 80, L16 = 81, D32FLockable = 82, D24FS8 = 83, VertexData = 100, Index16 = 101,
     Index32 = 102, R16F = 111, G16R16F = 112, A16B16G16R16F = 113, R32F = 114, G32R32F = 115, A32B32G32R32F = 116
 };
@@ -50,7 +52,7 @@ constexpr Dword DXT1 = fourcc('D','X','T','1'), DXT2 = fourcc('D','X','T','2'), 
 constexpr Dword DXT4 = fourcc('D','X','T','4'), DXT5 = fourcc('D','X','T','5');
 constexpr Dword YUY2 = fourcc('Y','U','Y','2'), UYVY = fourcc('U','Y','V','Y');
 
-enum class Convert : std::uint8_t { None, R5G6B5, X1R5G5B5, A1R5G5B5, A4R4G4B4, X4R4G4B4, R8G8B8, A8, A4L4, R3G3B2 };
+enum class Convert : std::uint8_t { None, R5G6B5, X1R5G5B5, A1R5G5B5, A4R4G4B4, X4R4G4B4, R8G8B8, A8, A4L4, R3G3B2, X8L8V8U8, L6V5U5 };
 enum FormatFlag : std::uint8_t {
     RenderTarget = 1, DepthFormat = 2, StencilFormat = 4, Block = 8, Display = 16, LockableDepth = 32,
     Packed = 64 // 4:2:2 video, two pixels in four bytes; kept in guest memory and sampled as black
@@ -88,6 +90,8 @@ constexpr FormatInfo formats[] = {
     {A4L4, metal::Format::Rg8, Convert::A4L4, 1, rrrg, 0},
     {L16, metal::Format::R16, Convert::None, 2, rrr1, 0},
     {V8U8, metal::Format::Rg8Snorm, Convert::None, 2, rg11, 0},
+    {L6V5U5, metal::Format::Rgba16F, Convert::L6V5U5, 2, rgba, 0},
+    {X8L8V8U8, metal::Format::Rgba16F, Convert::X8L8V8U8, 4, rgba, 0},
     {Q8W8V8U8, metal::Format::Rgba8Snorm, Convert::None, 4, rgba, 0},
     {V16U16, metal::Format::Rg16Snorm, Convert::None, 4, rg11, 0},
     {DXT1, metal::Format::Bc1, Convert::None, 8, rgba, Block},
@@ -155,6 +159,20 @@ void to_storage(const FormatInfo& f, const std::byte* src, std::byte* dst, Dword
     }
     auto* out = reinterpret_cast<std::uint8_t*>(dst);
     const auto* in = reinterpret_cast<const std::uint8_t*>(src);
+    if (f.convert == Convert::X8L8V8U8 || f.convert == Convert::L6V5U5) {
+        // Two signed channels and an unsigned luminance, as half floats.
+        auto part = [](int v, int max) { return _Float16(float(std::max(v, -max)) / float(max)); };
+        auto small = [](unsigned v) { return int(v & 15) - int(v & 16); };
+        for (Dword x = 0; x < width; ++x) {
+            const auto* p = in + std::size_t(x) * f.bytes;
+            const unsigned v = p[0] | unsigned(p[1]) << 8;
+            const auto pixel = f.bytes == 4
+                ? std::array{part(std::int8_t(p[0]), 127), part(std::int8_t(p[1]), 127), part(p[2], 255), _Float16(1)}
+                : std::array{part(small(v), 15), part(small(v >> 5), 15), part(int(v >> 10), 63), _Float16(1)};
+            std::memcpy(out + std::size_t(x) * 8, pixel.data(), 8);
+        }
+        return;
+    }
     for (Dword x = 0; x < width; ++x) {
         std::uint8_t b{}, g{}, r{}, a{255};
         unsigned v{};
@@ -190,6 +208,17 @@ void from_storage(const FormatInfo& f, const std::byte* src, std::byte* dst, Dwo
     }
     const auto* in = reinterpret_cast<const std::uint8_t*>(src);
     auto* out = reinterpret_cast<std::uint8_t*>(dst);
+    if (f.convert == Convert::X8L8V8U8 || f.convert == Convert::L6V5U5) {
+        for (Dword x = 0; x < width; ++x) {
+            std::array<_Float16,4> pixel;
+            std::memcpy(pixel.data(), in + std::size_t(x) * 8, 8);
+            auto part = [&](unsigned i, int max) { return unsigned(std::lround(float(pixel[i]) * float(max))); };
+            const unsigned v = f.bytes == 4 ? (part(0, 127) & 255) | (part(1, 127) & 255) << 8 | part(2, 255) << 16
+                                            : (part(0, 15) & 31) | (part(1, 15) & 31) << 5 | part(2, 63) << 10;
+            std::memcpy(out + std::size_t(x) * f.bytes, &v, f.bytes);
+        }
+        return;
+    }
     for (Dword x = 0; x < width; ++x) {
         if (f.convert == Convert::A4L4) {
             out[x] = std::uint8_t(reduce_bits(in[2 * x], 4) | reduce_bits(in[2 * x + 1], 4) << 4);
@@ -214,20 +243,6 @@ void from_storage(const FormatInfo& f, const std::byte* src, std::byte* dst, Dwo
         else out[x] = std::uint8_t(v);
     }
 }
-
-struct Guid {
-    Dword first;
-    std::uint16_t second, third;
-    std::array<std::uint8_t,8> last;
-    bool operator==(const Guid&) const = default;
-    bool operator<(const Guid& o) const { return std::memcmp(this, &o, sizeof(Guid)) < 0; }
-};
-static_assert(sizeof(Guid) == 16);
-
-enum Kind : unsigned {
-    Direct3D, Device, SwapChain, Surface, Texture, CubeTexture, VolumeTexture, Volume, VertexBuffer,
-    IndexBuffer, DeclarationObject, VertexShader, PixelShader, StateBlock, Query, Validator, KindCount
-};
 
 constexpr Guid unknown_id{0, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
 constexpr Guid d3d9_id{0x81bdcbca, 0x64d4, 0x426d, {0xae, 0x8d, 0xad, 0x01, 0x47, 0xf4, 0x27, 0x5c}};
@@ -396,57 +411,6 @@ struct AdapterIdentifier {
 };
 static_assert(sizeof(AdapterIdentifier) == 1104 && offsetof(AdapterIdentifier, identifier) == 1080);
 
-using Matrix = std::array<float,16>;
-constexpr Matrix identity{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
-
-Matrix multiply(const Matrix& a, const Matrix& b) {
-    Matrix r{};
-    for (int i = 0; i < 4; ++i)
-        for (int j = 0; j < 4; ++j) {
-            float s = 0;
-            for (int k = 0; k < 4; ++k) s += a[i * 4 + k] * b[k * 4 + j];
-            r[i * 4 + j] = s;
-        }
-    return r;
-}
-
-Matrix transpose(const Matrix& m) {
-    Matrix r{};
-    for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) r[i * 4 + j] = m[j * 4 + i];
-    return r;
-}
-
-Matrix inverse(const Matrix& m) {
-    // Gauss-Jordan elimination with partial pivoting.
-    std::array<double,32> a{};
-    for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 4; ++j) a[i * 8 + j] = m[i * 4 + j];
-        a[i * 8 + 4 + i] = 1;
-    }
-    for (int c = 0; c < 4; ++c) {
-        int pivot = c;
-        for (int r = c + 1; r < 4; ++r) if (std::fabs(a[r * 8 + c]) > std::fabs(a[pivot * 8 + c])) pivot = r;
-        if (std::fabs(a[pivot * 8 + c]) < 1e-30) return identity;
-        if (pivot != c) for (int j = 0; j < 8; ++j) std::swap(a[c * 8 + j], a[pivot * 8 + j]);
-        const double d = a[c * 8 + c];
-        for (int j = 0; j < 8; ++j) a[c * 8 + j] /= d;
-        for (int r = 0; r < 4; ++r) {
-            if (r == c) continue;
-            const double f = a[r * 8 + c];
-            for (int j = 0; j < 8; ++j) a[r * 8 + j] -= f * a[c * 8 + j];
-        }
-    }
-    Matrix r{};
-    for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) r[i * 4 + j] = float(a[i * 8 + 4 + j]);
-    return r;
-}
-
-std::array<float,4> transform_row(const std::array<float,4>& v, const Matrix& m) {
-    std::array<float,4> r{};
-    for (int j = 0; j < 4; ++j) r[j] = v[0] * m[j] + v[1] * m[4 + j] + v[2] * m[8 + j] + v[3] * m[12 + j];
-    return r;
-}
-
 std::array<float,4> unpack_color(Dword c) {
     return {float((c >> 16) & 255) / 255.f, float((c >> 8) & 255) / 255.f, float(c & 255) / 255.f, float(c >> 24) / 255.f};
 }
@@ -564,6 +528,7 @@ struct State {
     std::array<std::array<float,4>,224> ps_f{};
     std::array<std::array<std::int32_t,4>,16> vs_i{}, ps_i{};
     std::array<Dword,16> vs_b{}, ps_b{};
+    Dword base_vertex{}; // D3D8 binds it with the index buffer
 };
 
 struct Mask {
@@ -718,9 +683,11 @@ struct DeviceData {
     Va chain{};
     Va auto_depth{};
     std::map<Dword, Va> fvf_declarations;
-    bool in_scene{};
+    bool in_scene{}, lost{}, cursor{}, cursor_shown{};
+    std::map<Dword, std::array<Dword,256>> palettes;
     std::array<Dword,3> clip_status{};
     std::vector<Va> active_queries;
+    std::set<Va> owned; // D3D8 shaders, declarations and blocks: handles, not references
     bool software{};
     Dword frame_latency{3};
     std::array<std::uint16_t,768> gamma{};
@@ -734,6 +701,7 @@ struct BlockData {
 
 struct Object {
     Kind kind{};
+    Api api{};
     Dword references{1}, internal{};
     Va device{};
     Va container{};    // sub-objects forward their reference count here
@@ -753,6 +721,8 @@ struct Object {
     Rect lock_rect{};
     Box lock_box{};
     bool dirty{};
+    bool fresh{};                      // managed, and never drawn: every change counts
+    Rect dirty_rect{};                 // system-memory textures: changes UpdateTexture has not copied
     bool dc{}, lockable{true}, counted{};
     // Swap-chain back buffers, the implicit swap chain and the automatic
     // depth surface: their own count, holding a device reference while it
@@ -921,7 +891,9 @@ struct Runtime::Impl {
     Host host;
     Memory& memory;
     std::map<Va, Object> objects;
-    std::array<Va, KindCount> tables{};
+    std::array<std::array<Va, KindCount>, std::size_t(Api::Count)> tables{};
+    std::array<Front, std::size_t(Api::Count)> fronts;
+    Va scratch{};
     std::unordered_map<std::string, metal::Shader> shaders;
     std::map<std::array<Dword,8>, metal::Sampling> samplers;
     std::map<int, metal::Image> null_textures;
@@ -941,14 +913,17 @@ struct Runtime::Impl {
         return p;
     }
 
-    Va vtable(Kind kind) {
-        if (tables[kind]) return tables[kind];
-        const auto names = methods(kind);
+    Va vtable(Kind kind, Api api) {
+        auto& table = tables[std::size_t(api)][kind];
+        if (table) return table;
+        const auto& front = fronts[std::size_t(api)];
+        const auto names = front.methods ? front.methods(kind) : methods(kind);
+        const std::string prefix(front.methods ? front.prefix : "D3D9.");
         std::vector<Va> entries;
-        for (auto name : names) entries.push_back(host.register_service("D3D9." + std::string(name)));
+        for (auto name : names) entries.push_back(host.register_service(prefix + std::string(name)));
         const auto p = allocate(entries.size() * sizeof(Va));
         memory.write(p, entries.data(), entries.size() * sizeof(Va));
-        return tables[kind] = p;
+        return table = p;
     }
 
     Object& get(Va p, Kind kind = KindCount) {
@@ -962,15 +937,24 @@ struct Runtime::Impl {
         return &it->second;
     }
 
-    Va create(Kind kind, Va device = 0, Va container = 0) {
-        const auto table = vtable(kind);
+    Va create(Kind kind, Va device = 0, Va container = 0, Api api = Api::D3D9) {
+        if (device) api = get(device).api;
+        const auto table = vtable(kind, api);
         const auto p = allocate(sizeof(Va));
         memory.write(p, table);
         auto& o = objects[p];
         o.kind = kind;
+        o.api = api;
         o.device = device;
         o.container = container;
-        if (device && !container) {
+        const bool handle = api == Api::D3D8 && (kind == DeclarationObject || kind == VertexShader ||
+                                                 kind == PixelShader || kind == StateBlock);
+        if (handle && device) {
+            // D3D8 names these by tokens that hold no reference on the device.
+            o.references = 0;
+            o.internal = 1;
+            get(device).data->owned.insert(p);
+        } else if (device && !container) {
             add_ref(device);
             o.counted = true;
         }
@@ -984,7 +968,11 @@ struct Runtime::Impl {
             return o.references;
         }
         if (o.container) return add_ref(o.container);
-        return ++o.references;
+        if (o.references++ == 0 && o.device) {
+            o.counted = true;
+            add_ref(o.device);
+        }
+        return get(p).references;
     }
 
     Dword release(Va p) {
@@ -1003,6 +991,11 @@ struct Runtime::Impl {
         if (!o.references) return 0;
         const auto left = --o.references;
         if (!left && (!o.internal || o.kind == Device)) destroy(p);
+        else if (!left && o.counted) {
+            // Still bound somewhere, but no longer holding the device.
+            o.counted = false;
+            release(o.device);
+        }
         return left;
     }
 
@@ -1035,8 +1028,10 @@ struct Runtime::Impl {
         auto& o = get(p);
         if (o.memory) host.vm.release(o.memory);
         if (o.lock) host.vm.release(o.lock);
+        const auto data = std::move(o.private_data);
         objects.erase(p);
         host.vm.release(p);
+        for (const auto& [id, entry] : data) if (entry.unknown) guest_release(entry.object);
     }
 
     void release_state(State& s, const Mask* mask) {
@@ -1063,6 +1058,7 @@ struct Runtime::Impl {
             d.depth = 0;
             for (auto& [fvf, decl] : d.fvf_declarations) drop(decl);
             d.fvf_declarations.clear();
+            for (auto handle : std::set<Va>(d.owned)) disown(d, handle);
             if (d.chain) destroy_tree(d.chain);
             if (d.auto_depth) destroy_tree(d.auto_depth);
             const auto direct3d = d.direct3d;
@@ -1080,6 +1076,10 @@ struct Runtime::Impl {
         if (counted && device && objects.count(device)) release(device);
     }
 
+    void disown(DeviceData& d, Va handle) {
+        if (d.owned.erase(handle)) drop(handle);
+    }
+
     // Destroys an object owned by a container, regardless of its count.
     void destroy_tree(Va p) {
         auto* o = find(p);
@@ -1095,7 +1095,8 @@ struct Runtime::Impl {
         if (!out) return invalid_call;
         auto& o = get(self);
         const auto id = memory.read<Guid>(iid);
-        if (!accepts(o.kind, o.ex, id)) {
+        const auto& front = fronts[std::size_t(o.api)];
+        if (!(front.accepts ? id == unknown_id || front.accepts(o.kind, id) : accepts(o.kind, o.ex, id))) {
             memory.write(out, Va{});
             return no_interface;
         }
@@ -1108,8 +1109,8 @@ struct Runtime::Impl {
 
     static std::vector<std::pair<Dword,Dword>> mode_sizes() {
         const Dword w = desktop::screen.right, h = desktop::screen.bottom;
-        std::vector<std::pair<Dword,Dword>> sizes{{640,480},{800,600},{1024,768},{1280,720},{1280,800},{1280,1024},
-                                                  {1600,900},{w,h}};
+        std::vector<std::pair<Dword,Dword>> sizes;
+        for (const auto& mode : desktop::Display::modes) sizes.emplace_back(mode.right, mode.bottom);
         std::sort(sizes.begin(), sizes.end());
         sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
         std::erase_if(sizes, [&](auto s) { return s.first > w || s.second > h; });
@@ -1118,13 +1119,13 @@ struct Runtime::Impl {
     static bool display_format(Dword f) { return f == X8R8G8B8 || f == R5G6B5 || f == X1R5G5B5 || f == A2R10G10B10; }
     static Dword mode_count(Dword format) { return display_format(format) ? Dword(mode_sizes().size()) : 0; }
 
-    Va create_direct3d(bool ex) {
-        const auto p = create(Direct3D);
+    Va create_direct3d(bool ex, Api api = Api::D3D9) {
+        const auto p = create(Direct3D, 0, 0, api);
         get(p).ex = ex;
         return p;
     }
 
-    Va direct3d_method(Name op, Va self, Object& o, Call& c) {
+    Va direct3d_method(Name op, Va self, Object& o, Args& c) {
         const auto adapter = Dword(c.arg(1));
         if (op == "GetAdapterCount") return 1;
         if (op == "RegisterSoftwareDevice") return ok;
@@ -1202,10 +1203,10 @@ struct Runtime::Impl {
             return not_available;
         }
         if (op == "CheckDeviceFormat") {
-            if (type != 1) return not_available;
             const auto display = Dword(c.arg(3)), usage = Dword(c.arg(4)), resource = Dword(c.arg(5));
             const auto format = Dword(c.arg(6));
-            if (!display_format(display)) return invalid_call;
+            if (display == Unknown) return invalid_call;
+            if (type != 1 || !display_format(display)) return not_available;
             return check_format(usage, resource, format);
         }
         if (op == "CheckDeviceMultiSampleType") {
@@ -1327,7 +1328,7 @@ struct Runtime::Impl {
 
     // ---- Device creation ----------------------------------------------
 
-    Va create_device(Va self, Object& d3d, Call& c, bool ex) {
+    Va create_device(Va self, Object& d3d, Args& c, bool ex) {
         const auto out = ex ? c.arg(7) : c.arg(6);
         const auto type = Dword(c.arg(2));
         const auto focus = c.arg(3);
@@ -1345,7 +1346,7 @@ struct Runtime::Impl {
                          (unsigned long long)pp.window, pp.windowed, pp.auto_depth, pp.depth_format, pp.flags, pp.interval);
         // Windowed devices may have neither a focus nor a device window.
         if (!pp.window && !focus && !pp.windowed) return invalid_call;
-        const auto device = create(Device);
+        const auto device = create(Device, 0, 0, d3d.api);
         try {
             auto& o = get(device);
             o.ex = d3d.ex;
@@ -1383,12 +1384,13 @@ struct Runtime::Impl {
             width = Dword(desktop::screen.right);
             height = Dword(desktop::screen.bottom);
         }
+        if (pp.interval != 0 && pp.interval != 0x80000000 && (pp.interval > 8 || !std::has_single_bit(pp.interval))) return invalid_call;
         if (pp.windowed) {
             if (!pp.width) pp.width = width ? width : 1;
             if (!pp.height) pp.height = height ? height : 1;
             if (pp.format == Unknown) pp.format = X8R8G8B8;
         } else {
-            if (!pp.width || !pp.height || pp.format == Unknown) return invalid_call;
+            if (pp.format == Unknown || !desktop::Display::valid({0, 0, std::int32_t(pp.width), std::int32_t(pp.height)})) return invalid_call;
         }
         const auto* f = format_info(pp.format);
         if (!f || !(f->flags & RenderTarget) || (f->flags & DepthFormat)) return invalid_call;
@@ -1418,8 +1420,9 @@ struct Runtime::Impl {
         } else d.chain = make_chain(device, device, pp, focus);
         const auto chain = d.chain;
         default_state(d.state, pp.auto_depth);
+        if (get(device).api == Api::D3D8) d.state.render[RsPointSizeMin] = 0;
         if (pp.auto_depth) {
-            d.auto_depth = create_surface(device, device, pp.width, pp.height, pp.depth_format, 2, 0, false);
+            d.auto_depth = create_surface(device, device, pp.width, pp.height, pp.depth_format, 2, 0);
             auto& depth = get(d.auto_depth);
             depth.implicit = true;
             depth.references = 0;
@@ -1451,8 +1454,9 @@ struct Runtime::Impl {
         auto& ch = *get(chain).chain;
         const auto& pp = ch.params;
         for (Dword i = 0; i < std::max<Dword>(1, pp.count); ++i) {
-            const auto b = create_surface(device, chain, pp.width, pp.height, pp.format, 1, 0, false);
+            const auto b = create_surface(device, chain, pp.width, pp.height, pp.format, 1, 0);
             auto& o = get(b);
+            o.lockable = pp.flags & 1; // D3DPRESENTFLAG_LOCKABLE_BACKBUFFER
             o.implicit = true;
             o.references = 0;
             ch.back_buffers.push_back(b);
@@ -1460,8 +1464,7 @@ struct Runtime::Impl {
     }
 
     // A standalone or container-owned 2D surface with its own storage.
-    Va create_surface(Va device, Va container, Dword width, Dword height, Dword format, Dword usage, Dword pool,
-                      bool lockable) {
+    Va create_surface(Va device, Va container, Dword width, Dword height, Dword format, Dword usage, Dword pool) {
         const auto* f = format_info(format);
         if (!f || !width || !height || width > 16384 || height > 16384) throw Error{invalid_call};
         if ((f->flags & Block) && ((width | height) & 3)) throw Error{invalid_call};
@@ -1472,24 +1475,28 @@ struct Runtime::Impl {
         o.pool = pool;
         o.width = width;
         o.height = height;
-        (void)lockable;
         allocate_storage(o, 1, 1);
         return p;
     }
 
     void allocate_storage(Object& o, Dword levels, Dword layers) {
         const auto* f = format_info(o.format);
-        if (o.pool == 2 || o.pool == 3 || (o.kind == VolumeTexture && (f->flags & Block)) || (f->flags & Packed)) {
+        const bool system = o.pool == 2 || o.pool == 3 || (o.kind == VolumeTexture && (f->flags & Block)) || (f->flags & Packed);
+        o.dirty_rect = {0, 0, std::int32_t(o.width), std::int32_t(o.height)};
+        if (system || o.pool == 1) {
             // System memory: contiguous D3D-layout levels in guest memory.
             // Compressed volumes stay here too; they sample as black.
+            // Managed resources add an image that unlocking updates.
             Dword total = 0;
             for (Dword l = 0; l < levels; ++l) {
                 const auto w = std::max<Dword>(1, o.width >> l), h = std::max<Dword>(1, o.height >> l);
                 const auto dd = std::max<Dword>(1, o.depth >> l);
                 total += row_pitch(*f, w) * row_count(*f, h) * std::max<Dword>(1, dd);
             }
+            if (layers > 1) total = (total + 15) & ~15u;
             o.memory = allocate(std::size_t(total) * layers);
-            return;
+            if (system) return;
+            o.fresh = true;
         }
         if (f->flags & Block) {
             // Metal needs whole 4x4 blocks at the top level.
@@ -1503,6 +1510,26 @@ struct Runtime::Impl {
             return;
         }
         o.image = queue().texture(o.width, o.height, f->storage, target, levels, layers);
+    }
+
+    // Depth values of one subresource. Stencil stays as it is.
+    std::vector<float> read_depth(Object& s) {
+        const auto loc = locate(s);
+        const auto plain = queue().texture(s.width, s.height, metal::Format::R32F, false);
+        std::vector<float> values(std::size_t(s.width) * s.height);
+        host.stats.metal_ns += queue().copy_region(plain, {}, loc.owner->image, {loc.level, loc.layer, 0, 0}, s.width, s.height);
+        ++host.stats.metal_commands;
+        queue().read(plain, std::as_writable_bytes(std::span(values)), std::size_t(s.width) * 4);
+        host.stats.readback_bytes += values.size() * 4;
+        return values;
+    }
+
+    void write_depth(Object& s, std::span<const float> values) {
+        const auto loc = locate(s);
+        const auto plain = queue().texture(s.width, s.height, metal::Format::R32F, false);
+        queue().upload(plain, std::as_bytes(values), std::size_t(s.width) * 4);
+        host.stats.metal_ns += queue().copy_region(loc.owner->image, {loc.level, loc.layer, 0, 0}, plain, {}, s.width, s.height);
+        ++host.stats.metal_commands;
     }
 
     // Writes or reads one 2D subresource between guest D3D layout and storage.
@@ -1551,6 +1578,7 @@ struct Runtime::Impl {
     Va system_address(Object& owner, Dword level, Dword layer) {
         Dword offset = 0, layer_size = 0;
         for (Dword l = 0; l < owner.levels; ++l) layer_size += level_bytes(owner, l);
+        layer_size = (layer_size + 15) & ~15u; // cube faces are aligned
         offset = layer * layer_size;
         for (Dword l = 0; l < level; ++l) offset += level_bytes(owner, l);
         return owner.memory + offset;
@@ -1564,7 +1592,14 @@ struct Runtime::Impl {
         std::vector<std::byte> bytes(std::size_t(pitch) * rows);
         auto loc = locate(s);
         if (loc.owner->memory) memory.read(system_address(*loc.owner, loc.level, loc.layer), bytes.data(), bytes.size());
-        else if (!(f->flags & DepthFormat)) {
+        else if (f->flags & LockableDepth) {
+            const auto values = read_depth(s);
+            if (f->bytes == 4) std::memcpy(bytes.data(), values.data(), bytes.size());
+            else for (std::size_t i = 0; i < values.size(); ++i) {
+                const auto v = std::uint16_t(std::lround(std::clamp(values[i], 0.f, 1.f) * 65535));
+                std::memcpy(bytes.data() + i * 2, &v, 2);
+            }
+        } else if (!(f->flags & DepthFormat)) {
             const auto in_pitch = storage_pitch(*f, s.width);
             std::vector<std::byte> in(std::size_t(in_pitch) * rows);
             queue().read(loc.owner->image, in, in_pitch, loc.level, loc.layer);
@@ -1582,7 +1617,18 @@ struct Runtime::Impl {
         auto loc = locate(s);
         if (loc.owner->memory) {
             memory.write(system_address(*loc.owner, loc.level, loc.layer), bytes.data(), std::size_t(pitch) * rows);
-            return;
+            mark_dirty(*loc.owner, loc.level, {0, 0, std::int32_t(s.width), std::int32_t(s.height)});
+        }
+        if (!loc.owner->image) return;
+        if (f->flags & LockableDepth) {
+            std::vector<float> values(std::size_t(s.width) * s.height);
+            if (f->bytes == 4) std::memcpy(values.data(), bytes.data(), values.size() * 4);
+            else for (std::size_t i = 0; i < values.size(); ++i) {
+                std::uint16_t v;
+                std::memcpy(&v, bytes.data() + i * 2, 2);
+                values[i] = float(v) / 65535;
+            }
+            return write_depth(s, values);
         }
         if (f->flags & DepthFormat) return;
         const auto out_pitch = storage_pitch(*f, s.width);
@@ -1592,18 +1638,47 @@ struct Runtime::Impl {
         queue().upload(loc.owner->image, out, out_pitch, loc.level, loc.layer);
     }
 
+    // Extends the region UpdateTexture copies, in top-level coordinates.
+    static void mark_dirty(Object& o, Dword level, Rect r) {
+        auto& d = o.dirty_rect;
+        r = {r.left << level, r.top << level, std::min<std::int32_t>(r.right << level, std::int32_t(o.width)),
+             std::min<std::int32_t>(r.bottom << level, std::int32_t(o.height))};
+        if (d.left >= d.right || d.top >= d.bottom) d = r;
+        else d = {std::min(d.left, r.left), std::min(d.top, r.top), std::max(d.right, r.right), std::max(d.bottom, r.bottom)};
+    }
+
+    // Copies managed system memory to the image: one level, or after a lock
+    // of the top one every level, which programs may write through it.
+    void upload_managed(Object& o, Dword level, Dword layer) {
+        const auto* f = format_info(o.format);
+        const Dword last = level || (o.usage & 0x400) ? level + 1 : o.levels;
+        for (; level < last; ++level) {
+            const auto w = std::max<Dword>(1, o.width >> level);
+            if (o.kind == VolumeTexture) {
+                upload_volume(o, level, system_address(o, level, 0));
+            } else upload_level(o, o.image, level, layer, system_address(o, level, layer), row_pitch(*f, w));
+        }
+    }
+
+    // D3D8 neither checks rectangles nor clears the result for lockable
+    // two-dimensional textures.
+    bool lenient(Object& s) {
+        return s.api == Api::D3D8 && s.pool != 0 && s.container && get(s.container).kind == Texture;
+    }
+
     Va lock_rect(Object& s, Va out, Va area, Dword flags) {
         if (!out) return invalid_call;
-        memory.write(out, LockedRect{});
+        const bool lax = lenient(s);
+        if (!lax) memory.write(out, LockedRect{});
         const auto* f = format_info(s.format);
         if (s.lock_count) return invalid_call;
-        if ((f->flags & DepthFormat) && !(f->flags & LockableDepth)) return invalid_call;
+        if ((f->flags & DepthFormat) && !(f->flags & LockableDepth) && s.pool != 2) return invalid_call;
         if (!s.lockable) return invalid_call;
         Rect r{0, 0, std::int32_t(s.width), std::int32_t(s.height)};
         if (area) {
             r = memory.read<Rect>(area);
             // Compressed and packed YUV locks outside the default pool are not validated.
-            const bool loose = (f->flags & (Block | Packed)) && s.pool != 0;
+            const bool loose = lax || ((f->flags & (Block | Packed)) && s.pool != 0);
             if (!loose && (r.left < 0 || r.top < 0 || r.left >= r.right || r.top >= r.bottom ||
                 r.right > std::int32_t(s.width) || r.bottom > std::int32_t(s.height))) return invalid_call;
             if ((f->flags & Packed) && !loose && ((r.left & 1) || ((r.right & 1) && r.right != std::int32_t(s.width))))
@@ -1637,10 +1712,15 @@ struct Runtime::Impl {
     }
 
     Va unlock_rect(Object& s) {
-        if (!s.lock_count) return invalid_call;
+        if (!s.lock_count) return lenient(s) ? ok : invalid_call;
         s.lock_count = 0;
         auto loc = locate(s);
-        if (!loc.owner->memory && !(s.lock_flags & 0x10)) {
+        if (loc.owner->memory) {
+            // D3DLOCK_NO_DIRTY_UPDATE, D3DLOCK_READONLY
+            if ((s.lock_flags & 0x8010) && !loc.owner->fresh) return ok;
+            mark_dirty(*loc.owner, loc.level, s.lock_rect);
+            if (loc.owner->image) upload_managed(*loc.owner, loc.level, loc.layer);
+        } else if (!(s.lock_flags & 0x10)) {
             const auto* f = format_info(s.format);
             const auto size = std::size_t(row_pitch(*f, s.width)) * row_count(*f, s.height);
             std::vector<std::byte> bytes(size);
@@ -1662,7 +1742,7 @@ struct Runtime::Impl {
         const auto* f = format_info(format);
         if (!f || !width || !height) return invalid_call;
         if (pool > 3 || (pool == 1 && (usage & 0x203))) return invalid_call;
-        if ((usage & 0x203) && pool != 0) return invalid_call;
+        if ((usage & 0x202) == 0x202 || ((usage & 3) && pool != 0) || ((usage & 0x200) && pool != 0 && pool != 2) || (usage & 8)) return invalid_call;
         if ((usage & 1) && !(f->flags & RenderTarget)) return invalid_call;
         if ((usage & 2) && !(f->flags & DepthFormat)) return invalid_call;
         if ((f->flags & DepthFormat) && !(usage & 2) && pool != 3) return invalid_call;
@@ -1679,7 +1759,7 @@ struct Runtime::Impl {
         return ok;
     }
 
-    Va create_texture(Va device, Call& c, Kind kind) {
+    Va create_texture(Va device, Args& c, Kind kind) {
         const bool cube = kind == CubeTexture, volume = kind == VolumeTexture;
         Dword width = Dword(c.arg(1)), height = cube ? width : Dword(c.arg(2));
         Dword depth = volume ? Dword(c.arg(3)) : 1;
@@ -1728,12 +1808,12 @@ struct Runtime::Impl {
         return ok;
     }
 
-    Va create_buffer(Va device, Call& c, Kind kind) {
+    Va create_buffer(Va device, Args& c, Kind kind) {
         const auto size = Dword(c.arg(1)), usage = Dword(c.arg(2)), format = Dword(c.arg(3)), pool = Dword(c.arg(4));
         const auto out = c.arg(5);
         if (!out) return invalid_call;
         memory.write(out, Va{});
-        if (!size || pool > 3 || (usage & ~0x10000ffu & ~0x200u)) return invalid_call;
+        if (!size || pool > 3 || (usage & 3) || (usage & ~0x10000ffu & ~0x200u)) return invalid_call;
         if (kind == IndexBuffer && format != Index16 && format != Index32) return invalid_call;
         if (pool == 3) return invalid_call;
         const auto p = create(kind, device);
@@ -1753,7 +1833,7 @@ struct Runtime::Impl {
         return ok;
     }
 
-    Va buffer_method(Name op, Object& o, Call& c) {
+    Va buffer_method(Name op, Object& o, Args& c) {
         if (op == "Lock") {
             const auto offset = Dword(c.arg(1)), size = Dword(c.arg(2));
             const auto out = c.arg(3);
@@ -1789,7 +1869,7 @@ struct Runtime::Impl {
         o.dirty = false;
     }
 
-    Va resource_method(Name op, Object& o, Call& c) {
+    Va resource_method(Name op, Object& o, Args& c) {
         if (op == "GetDevice") {
             if (!c.arg(1)) return invalid_call;
             add_ref(o.device);
@@ -1877,11 +1957,13 @@ struct Runtime::Impl {
     Va container_of(Object& o, Va iid, Va out) {
         if (!out) return invalid_call;
         Va target = o.container ? o.container : o.device;
-        if (o.container && get(o.container).kind == Device) target = o.device;
+        // A D3D8 back buffer names the device rather than its swap chain.
+        if (o.container && (get(o.container).kind == Device ||
+                            (o.api == Api::D3D8 && get(o.container).kind == SwapChain))) target = o.device;
         return query_interface(target, iid, out);
     }
 
-    Va surface_method(Name op, Va self, Object& o, Call& c) {
+    Va surface_method(Name op, Va self, Object& o, Args& c) {
         if (op == "GetContainer") return container_of(o, c.arg(1), c.arg(2));
         if (op == "SurfaceDesc") {
             if (!c.arg(1)) return invalid_call;
@@ -1925,7 +2007,7 @@ struct Runtime::Impl {
         return get(t.children[face * t.levels + level]);
     }
 
-    Va texture_method(Name op, Va self, Object& o, Call& c) {
+    Va texture_method(Name op, Va self, Object& o, Args& c) {
         const bool cube = o.kind == CubeTexture, volume = o.kind == VolumeTexture;
         const Dword visible_levels = (o.usage & 0x400) ? 1 : o.levels;
         if (op == "SetLOD") {
@@ -1947,7 +2029,16 @@ struct Runtime::Impl {
             if (o.usage & 0x400) generate(o);
             return 0;
         }
-        if (op == "AddDirtyRect" || op == "AddDirtyBox") return ok;
+        if (op == "AddDirtyRect" || op == "AddDirtyBox") {
+            Rect r{0, 0, std::int32_t(o.width), std::int32_t(o.height)};
+            if (const auto area = c.arg(cube ? 2 : 1); area && !volume) {
+                r = memory.read<Rect>(area);
+                if (!fits(r, o)) return invalid_call;
+            }
+            mark_dirty(o, 0, r);
+            if (o.memory && o.image) upload_managed(o, 0, cube ? std::min<Dword>(Dword(c.arg(1)), 5) : 0);
+            return ok;
+        }
         if (op == "GetLevelDesc" || op == "VolumeLevelDesc") {
             const auto level = Dword(c.arg(1));
             if (level >= visible_levels || !c.arg(2)) return invalid_call;
@@ -2006,7 +2097,7 @@ struct Runtime::Impl {
     Va lock_box(Object& v, Va out, Va area, Dword flags) {
         if (!out) return invalid_call;
         memory.write(out, LockedBox{});
-        if (v.lock_count) return invalid_call;
+        if (v.lock_count || !v.lockable) return invalid_call;
         auto& owner = get(v.container);
         const auto* f = format_info(v.format);
         const auto row = row_pitch(*f, v.width), slice = row * row_count(*f, v.height);
@@ -2015,6 +2106,8 @@ struct Runtime::Impl {
             b = memory.read<Box>(area);
             if (b.left >= b.right || b.top >= b.bottom || b.front >= b.back || b.right > v.width ||
                 b.bottom > v.height || b.back > v.depth) return invalid_call;
+            if ((f->flags & Block) && (((b.left | b.top) & 3) || ((b.right & 3) && b.right != v.width) ||
+                                       ((b.bottom & 3) && b.bottom != v.height))) return invalid_call;
         }
         Va base;
         if (owner.memory) base = system_address(owner, v.level, 0);
@@ -2045,21 +2138,27 @@ struct Runtime::Impl {
         if (!v.lock_count) return invalid_call;
         v.lock_count = 0;
         auto& owner = get(v.container);
-        if (owner.memory || (v.lock_flags & 0x10)) return ok;
-        const auto* f = format_info(v.format);
-        const auto row = row_pitch(*f, v.width), slice = row * v.height;
-        const auto out_row = storage_pitch(*f, v.width);
-        std::vector<std::byte> bytes(std::size_t(slice) * v.depth), out(std::size_t(out_row) * v.height * v.depth);
-        memory.read(v.lock, bytes.data(), bytes.size());
-        for (Dword z = 0; z < v.depth; ++z)
-            for (Dword y = 0; y < v.height; ++y)
-                to_storage(*f, bytes.data() + std::size_t(z) * slice + std::size_t(y) * row,
-                           out.data() + (std::size_t(z) * v.height + y) * out_row, v.width);
-        queue().upload_volume(owner.image, v.level, out, out_row, std::size_t(out_row) * v.height);
+        if (v.lock_flags & 0x10) return ok;
+        if (owner.memory) {
+            mark_dirty(owner, 0, {0, 0, std::int32_t(owner.width), std::int32_t(owner.height)});
+            if (owner.image) upload_managed(owner, v.level, 0);
+        } else upload_volume(owner, v.level, v.lock);
         return ok;
     }
 
-    Va volume_method(Name op, Object& o, Call& c) {
+    void upload_volume(Object& o, Dword level, Va source) {
+        const auto* f = format_info(o.format);
+        const auto w = std::max<Dword>(1, o.width >> level), h = std::max<Dword>(1, o.height >> level);
+        const auto d = std::max<Dword>(1, o.depth >> level);
+        const auto row = row_pitch(*f, w), out_row = storage_pitch(*f, w);
+        std::vector<std::byte> bytes(std::size_t(row) * h * d), out(std::size_t(out_row) * h * d);
+        memory.read(source, bytes.data(), bytes.size());
+        for (Dword y = 0; y < h * d; ++y)
+            to_storage(*f, bytes.data() + std::size_t(y) * row, out.data() + std::size_t(y) * out_row, w);
+        queue().upload_volume(o.image, level, out, out_row, std::size_t(out_row) * h);
+    }
+
+    Va volume_method(Name op, Object& o, Args& c) {
         if (op == "GetContainer") return container_of(o, c.arg(1), c.arg(2));
         if (op == "VolumeDesc") {
             if (!c.arg(1)) return invalid_call;
@@ -2113,6 +2212,12 @@ struct Runtime::Impl {
         const auto window = window_override ? window_override : ch.window;
         if (host.present) host.present(window, w, h, true, bytes);
         ch.front = std::move(bytes);
+        // The contents move forward; the surfaces themselves stay in place.
+        for (std::size_t i = 1; i < ch.back_buffers.size(); ++i) {
+            auto &a = get(ch.back_buffers[i - 1]), &b = get(ch.back_buffers[i]);
+            std::swap(a.image, b.image);
+            std::swap(a.views, b.views);
+        }
         ch.front_width = back.width;
         ch.front_height = back.height;
         ++ch.presents;
@@ -2120,14 +2225,14 @@ struct Runtime::Impl {
         return ok;
     }
 
-    Va chain_method(Name op, Va self, Object& o, Call& c) {
+    Va chain_method(Name op, Va self, Object& o, Args& c) {
         auto& ch = *o.chain;
         if (op == "ChainPresent") return present_chain(o, c.arg(3));
         if (op == "GetBackBuffer") {
             const auto index = Dword(c.arg(1));
             const auto out = c.arg(3);
             if (!out) return invalid_call;
-            memory.write(out, Va{});
+            if (o.api != Api::D3D8) memory.write(out, Va{});
             if (index >= ch.back_buffers.size()) return invalid_call;
             add_ref(ch.back_buffers[index]);
             memory.write(out, ch.back_buffers[index]);
@@ -2233,7 +2338,7 @@ struct Runtime::Impl {
         auto it = d.fvf_declarations.find(fvf);
         if (it != d.fvf_declarations.end()) return it->second;
         // The cache holds only an internal reference and none on the device.
-        const auto p = create(DeclarationObject);
+        const auto p = create(DeclarationObject, 0, 0, get(device).api);
         auto& o = get(p);
         o.device = device;
         o.references = 0;
@@ -2262,10 +2367,10 @@ struct Runtime::Impl {
         for (unsigned i = 0; i < 6; ++i) if (m.clip_planes[i]) s.clip_planes[i] = v.clip_planes[i];
         if (m.viewport) s.viewport = v.viewport;
         if (m.scissor) s.scissor = v.scissor;
-        if (m.declaration && v.declaration) { assign(s.declaration, v.declaration); s.fvf = v.fvf; }
+        if (m.declaration && (v.declaration || get(device).api == Api::D3D8)) { assign(s.declaration, v.declaration); s.fvf = v.fvf; }
         if (m.vertex_shader) assign(s.vertex_shader, v.vertex_shader);
         if (m.pixel_shader) assign(s.pixel_shader, v.pixel_shader);
-        if (m.indices) assign(s.indices, v.indices);
+        if (m.indices) { assign(s.indices, v.indices); s.base_vertex = v.base_vertex; }
         for (unsigned i = 0; i < 16; ++i) {
             if (m.streams[i]) {
                 assign(s.streams[i].buffer, v.streams[i].buffer);
@@ -2306,7 +2411,7 @@ struct Runtime::Impl {
         if (m.declaration) { assign(v.declaration, s.declaration); v.fvf = s.fvf; }
         if (m.vertex_shader) assign(v.vertex_shader, s.vertex_shader);
         if (m.pixel_shader) assign(v.pixel_shader, s.pixel_shader);
-        if (m.indices) assign(v.indices, s.indices);
+        if (m.indices) { assign(v.indices, s.indices); v.base_vertex = s.base_vertex; }
         for (unsigned i = 0; i < 16; ++i) {
             if (m.streams[i]) {
                 assign(v.streams[i].buffer, s.streams[i].buffer);
@@ -2352,17 +2457,16 @@ struct Runtime::Impl {
             return ok;
         }
         auto* s = find(surface, Surface);
-        if (!s || !(s->usage & 1)) return invalid_call;
+        if (!s || !(s->usage & 1) || s->device != device) return invalid_call;
         assign(d.targets[index], surface);
         if (!index) {
             d.state.viewport = {0, 0, s->width, s->height, 0.f, 1.f};
             d.state.scissor = {0, 0, std::int32_t(s->width), std::int32_t(s->height)};
         }
-        (void)device;
         return ok;
     }
 
-    Va device_method(Name op, Va self, Object& o, Call& c) {
+    Va device_method(Name op, Va self, Object& o, Args& c) {
         auto& d = *o.data;
         // Hot paths first.
         if (op == "SetRenderState") {
@@ -2440,7 +2544,8 @@ struct Runtime::Impl {
             auto w = writable(d);
             assign(w.state.streams[stream].buffer, buffer);
             w.state.streams[stream].offset = offset;
-            w.state.streams[stream].stride = stride;
+            // Direct3D 8 keeps the stride of a stream it unbinds.
+            if (buffer || o.api != Api::D3D8) w.state.streams[stream].stride = stride;
             if (w.mask) w.mask->streams.set(stream);
             return ok;
         }
@@ -2477,6 +2582,12 @@ struct Runtime::Impl {
             if (w.mask) w.mask->indices = true;
             return ok;
         }
+        if (op == "SetBaseVertex") {
+            writable(d).state.base_vertex = Dword(c.arg(1));
+            return ok;
+        }
+        if (op == "GetBaseVertex") return d.state.base_vertex;
+        if (op == "DeleteHandle") { disown(d, c.arg(1)); return ok; }
         if (op == "GetIndices") return out_object(c.arg(1), d.state.indices);
         if (op == "SetFVF") {
             const auto fvf = Dword(c.arg(1));
@@ -2550,7 +2661,11 @@ struct Runtime::Impl {
             if (state >= 512) return ok;
             auto m = memory.read<Matrix>(c.arg(2));
             auto w = writable(d);
-            if (op == "MultiplyTransform") m = multiply(m, d.state.transforms[state]);
+            if (op == "MultiplyTransform") {
+                // Applied at once, even while a state block is being recorded.
+                d.state.transforms[state] = multiply(m, d.state.transforms[state]);
+                return ok;
+            }
             w.state.transforms[state] = m;
             if (w.mask) w.mask->transforms.set(state);
             return ok;
@@ -2659,7 +2774,7 @@ struct Runtime::Impl {
         }
         if (op == "DrawPrimitive" || op == "DrawIndexedPrimitive" || op == "DrawPrimitiveUP" || op == "DrawIndexedPrimitiveUP")
             return draw(self, d, op, c);
-        if (op == "Clear") return clear(d, c);
+        if (op == "Clear") return clear(self, d, c);
         if (op == "BeginScene") {
             if (d.in_scene) return invalid_call;
             d.in_scene = true;
@@ -2723,6 +2838,7 @@ struct Runtime::Impl {
             op == "CreateDepthStencilSurfaceEx" || op == "CreateOffscreenPlainSurface" || op == "CreateOffscreenPlainSurfaceEx")
             return create_standalone(self, op, c);
         if (op == "UpdateSurface") return update_surface(c.arg(1), c.arg(2), c.arg(3), c.arg(4));
+        if (op == "CopyRects") return copy_rects(c.arg(1), c.arg(2), Dword(c.arg(3)), c.arg(4), c.arg(5));
         if (op == "UpdateTexture") return update_texture(c.arg(1), c.arg(2));
         if (op == "GetRenderTargetData") return render_target_data(c.arg(1), c.arg(2));
         if (op == "GetFrontBufferData") {
@@ -2752,6 +2868,7 @@ struct Runtime::Impl {
             if (!params || !out) return invalid_call;
             memory.write(out, Va{});
             auto pp = memory.read<PresentParameters>(params);
+            if (!pp.windowed || !get(d.chain).chain->params.windowed) return invalid_call;
             if (auto r = validate_params(pp, d.creation.focus); r != ok) return r;
             const auto chain = make_chain(self, 0, pp, d.creation.focus);
             memory.write(params, pp);
@@ -2759,12 +2876,33 @@ struct Runtime::Impl {
             return ok;
         }
         if (op == "Reset" || op == "ResetEx") return reset(self, d, c.arg(1));
-        if (op == "TestCooperativeLevel" || op == "CheckDeviceState" || op == "EvictManagedResources" ||
-            op == "SetDialogBoxMode" || op == "SetCursorProperties" || op == "WaitForVBlank" ||
+        if (op == "TestCooperativeLevel") return d.lost ? device_not_reset : ok;
+        if (op == "SetCursorProperties") {
+            const auto it = objects.find(c.arg(3));
+            if (it == objects.end() || it->second.kind != Surface || it->second.format != A8R8G8B8) return invalid_call;
+            const auto& image = it->second;
+            if (!std::has_single_bit(image.width) || !std::has_single_bit(image.height) ||
+                image.width > Dword(desktop::screen.right) || image.height > Dword(desktop::screen.bottom)) return invalid_call;
+            d.cursor = true;
+            return ok;
+        }
+        if (op == "ShowCursor") {
+            const bool shown = d.cursor_shown;
+            if (d.cursor) d.cursor_shown = Dword(c.arg(1));
+            return shown;
+        }
+        if (op == "EvictManagedResources") {
+            // The next use uploads the system copy, whatever is marked dirty.
+            for (auto& [address, o] : objects)
+                if (o.device == self && o.memory && o.image)
+                    for (Dword layer = 0; layer < (o.kind == CubeTexture ? 6u : 1u); ++layer) upload_managed(o, 0, layer);
+            return ok;
+        }
+        if (op == "CheckDeviceState" ||
+            op == "SetDialogBoxMode" || op == "WaitForVBlank" ||
             op == "SetConvolutionMonoKernel" || op == "SetGPUThreadPriority" || op == "CheckResourceResidency")
             return ok;
         if (op == "SetCursorPosition") return 0;
-        if (op == "ShowCursor") return 0;
         if (op == "GetAvailableTextureMem") return 512u << 20;
         if (op == "GetDirect3D") return out_object(c.arg(1), d.direct3d);
         if (op == "GetDeviceCaps") {
@@ -2821,7 +2959,21 @@ struct Runtime::Impl {
             memory.write(c.arg(1), std::array<Dword,2>{0, 0xffffffff});
             return ok;
         }
-        if (op == "SetPaletteEntries" || op == "GetPaletteEntries") return invalid_call;
+        if (op == "SetPaletteEntries" || op == "GetPaletteEntries") {
+            const auto entries = c.arg(2);
+            if (!entries) return invalid_call;
+            if (op.front() == 'S') {
+                const auto palette = memory.read<std::array<Dword,256>>(entries);
+                // Without D3DPTEXTURECAPS_ALPHAPALETTE every entry must be opaque.
+                if (std::any_of(palette.begin(), palette.end(), [](Dword e) { return e >> 24 != 255; })) return invalid_call;
+                d.palettes[Dword(c.arg(1))] = palette;
+                return ok;
+            }
+            const auto it = d.palettes.find(Dword(c.arg(1)));
+            if (it == d.palettes.end()) return invalid_call;
+            memory.write(entries, it->second);
+            return ok;
+        }
         if (op == "SetCurrentTexturePalette") { d.texture_palette = Dword(c.arg(1)); return ok; }
         if (op == "GetCurrentTexturePalette") {
             if (!c.arg(1)) return invalid_call;
@@ -2911,7 +3063,7 @@ struct Runtime::Impl {
         return ok;
     }
 
-    Va create_standalone(Va device, Name op, Call& c) {
+    Va create_standalone(Va device, Name op, Args& c) {
         const auto width = Dword(c.arg(1)), height = Dword(c.arg(2)), format = Dword(c.arg(3));
         const bool plain = op.starts_with("CreateOffscreen");
         const bool depth = op.starts_with("CreateDepth");
@@ -2927,7 +3079,7 @@ struct Runtime::Impl {
         if (plain) {
             pool = Dword(c.arg(4));
             if (pool > 3 || pool == 1) return invalid_call;
-            if ((f->flags & DepthFormat) && pool != 3) return invalid_call;
+            if ((f->flags & DepthFormat) && pool != 3 && get(device).api != Api::D3D8) return invalid_call;
         } else if (depth) {
             if (!(f->flags & DepthFormat)) return invalid_call;
             usage = 2;
@@ -2939,7 +3091,7 @@ struct Runtime::Impl {
         }
         if (Dword(c.arg(plain ? 0 : 4)) > 1 && !plain) return not_available;
         if (op.ends_with("Ex")) usage |= Dword(c.arg(plain ? 7 : 9)) & ~3u;
-        const auto p = create_surface(device, 0, width, height, format, usage, pool, lockable);
+        const auto p = create_surface(device, 0, width, height, format, usage, pool);
         get(p).lockable = lockable || plain;
         memory.write(out, p);
         return ok;
@@ -2956,7 +3108,7 @@ struct Runtime::Impl {
         return ok;
     }
 
-    Va query_method(Name op, Va self, Object& o, Call& c) {
+    Va query_method(Name op, Va self, Object& o, Args& c) {
         auto& d = *get(o.device).data;
         auto size = [&]() -> Dword { return o.query_type == 10 || o.query_type == 12 ? 8 : 4; };
         if (op == "GetDevice") return resource_method(op, o, c);
@@ -3050,6 +3202,38 @@ struct Runtime::Impl {
         return ok;
     }
 
+    // IDirect3DDevice8::CopyRects: no pool limits, conversion or stretching.
+    Va copy_rects(Va source, Va rects, Dword count, Va target, Va points) {
+        auto* src = find(source, Surface);
+        auto* dst = find(target, Surface);
+        if (!src || !dst || src == dst || src->format != dst->format || is_depth(src->format)) return invalid_call;
+        if (src->lock_count || dst->lock_count) return invalid_call;
+        const auto* f = format_info(src->format);
+        std::vector<Rect> from;
+        for (Dword i = 0; rects && i < count; ++i) from.push_back(memory.read<Rect>(rects + i * sizeof(Rect)));
+        if (!rects) from.push_back({0, 0, std::int32_t(src->width), std::int32_t(src->height)});
+        Dword sp{}, dp{};
+        auto a = surface_bytes(*src, sp);
+        auto b = surface_bytes(*dst, dp);
+        for (std::size_t i = 0; i < from.size(); ++i) {
+            const auto& r = from[i];
+            std::array<std::int32_t,2> at = rects ? std::array<std::int32_t,2>{r.left, r.top} : std::array<std::int32_t,2>{0, 0};
+            if (points) at = memory.read<std::array<std::int32_t,2>>(points + i * 8);
+            if (!fits(r, *src) || !fits({at[0], at[1], at[0] + r.right - r.left, at[1] + r.bottom - r.top}, *dst))
+                return invalid_call;
+            copy_pixels(*f, a, sp, r, b, dp, at[0], at[1]);
+        }
+        store_surface(*dst, b);
+        return ok;
+    }
+
+    // A top-level rectangle at a smaller level, in whole compressed blocks.
+    static Rect scale(Rect r, Dword level, const Rect& bounds) {
+        const std::int32_t round = (1 << level) - 1;
+        return {(r.left >> level) & ~3, (r.top >> level) & ~3, std::min((((r.right + round) >> level) + 3) & ~3, bounds.right),
+                std::min((((r.bottom + round) >> level) + 3) & ~3, bounds.bottom)};
+    }
+
     Va update_texture(Va source, Va target) {
         auto* src = find(source);
         auto* dst = find(target);
@@ -3062,30 +3246,30 @@ struct Runtime::Impl {
         if (skip == src->levels || std::max<Dword>(1, src->height >> skip) != dst->height) return invalid_call;
         const Dword levels = (dst->usage & 0x400) ? 1 : std::min(dst->levels, src->levels - skip);
         if (src->levels - skip < ((dst->usage & 0x400) ? 1 : dst->levels)) return invalid_call;
+        const auto dirty = src->dirty_rect;
+        if (dirty.left >= dirty.right || dirty.top >= dirty.bottom) return ok;
         const Dword faces = src->kind == CubeTexture ? 6 : 1;
         for (Dword face = 0; face < faces; ++face) {
             for (Dword l = 0; l < levels; ++l) {
                 auto& from = get(src->children[face * src->levels + l + skip]);
                 auto& to = get(dst->children[face * dst->levels + l]);
                 if (src->kind == VolumeTexture) {
-                    const auto size = level_bytes(*src, l + skip);
-                    const auto* f = format_info(src->format);
-                    const auto row = row_pitch(*f, to.width);
-                    const auto out_row = storage_pitch(*f, to.width);
-                    std::vector<std::byte> bytes(size), out(std::size_t(out_row) * to.height * to.depth);
-                    memory.read(system_address(*src, l + skip, 0), bytes.data(), size);
-                    for (Dword z = 0; z < to.depth; ++z)
-                        for (Dword y = 0; y < to.height; ++y)
-                            to_storage(*f, bytes.data() + (std::size_t(z) * to.height + y) * row,
-                                       out.data() + (std::size_t(z) * to.height + y) * out_row, to.width);
-                    queue().upload_volume(dst->image, l, out, out_row, std::size_t(out_row) * to.height);
+                    if (dst->image) upload_volume(*dst, l, system_address(*src, l + skip, 0));
                     continue;
                 }
                 Dword pitch{};
                 auto bytes = surface_bytes(from, pitch);
+                const Rect whole{0, 0, std::int32_t(from.width), std::int32_t(from.height)};
+                const auto part = scale(dirty, l + skip, whole);
+                if (part.left || part.top || part.right != whole.right || part.bottom != whole.bottom) {
+                    auto merged = surface_bytes(to, pitch);
+                    copy_pixels(*format_info(src->format), bytes, pitch, part, merged, pitch, part.left, part.top);
+                    bytes = std::move(merged);
+                }
                 store_surface(to, bytes);
             }
         }
+        src->dirty_rect = {};
         if (dst->usage & 0x400) generate(*dst);
         return ok;
     }
@@ -3110,7 +3294,23 @@ struct Runtime::Impl {
         const auto* sf = format_info(src->format);
         const auto* df = format_info(dst->format);
         if ((sf->flags & DepthFormat) || (df->flags & DepthFormat)) {
-            return (src->format == dst->format && !source_rect && !target_rect) ? ok : invalid_call;
+            if (src->format != dst->format || source_rect || target_rect) return invalid_call;
+            if (src == dst) return ok;
+            const auto from = locate(*src), to = locate(*dst);
+            if (src->width == dst->width && src->height == dst->height) {
+                host.stats.metal_ns += queue().copy_region(to.owner->image, {to.level, to.layer, 0, 0}, from.owner->image,
+                                                           {from.level, from.layer, 0, 0}, src->width, src->height);
+                ++host.stats.metal_commands;
+                return ok;
+            }
+            const auto values = read_depth(*src);
+            std::vector<float> scaled;
+            scaled.reserve(std::size_t(dst->width) * dst->height);
+            for (std::size_t y = 0; y < dst->height; ++y)
+                for (std::size_t x = 0; x < dst->width; ++x)
+                    scaled.push_back(values[y * src->height / dst->height * src->width + x * src->width / dst->width]);
+            write_depth(*dst, scaled);
+            return ok;
         }
         if ((sf->flags & Block) || (df->flags & Block)) return invalid_call;
         Rect from{0, 0, std::int32_t(src->width), std::int32_t(src->height)};
@@ -3206,17 +3406,19 @@ struct Runtime::Impl {
 
     Va reset(Va self, DeviceData& d, Va params) {
         if (!params) return invalid_call;
+        d.lost = !d.ex; // until a reset succeeds
+        const auto busy = get(self).api == Api::D3D8 ? device_lost : invalid_call;
         for (const auto& [p, o] : objects) {
             if (o.device == self && o.implicit && o.kind == Surface && o.references && !d.ex) {
                 trace("Reset with a referenced implicit surface");
-                return invalid_call;
+                return busy;
             }
             if (o.device != self || !o.counted || o.pool != 0) continue;
             if (o.kind == Texture || o.kind == CubeTexture || o.kind == VolumeTexture || o.kind == Surface ||
                 o.kind == VertexBuffer || o.kind == IndexBuffer || o.kind == SwapChain) {
                 if (d.ex) continue;
                 trace("Reset with a live D3DPOOL_DEFAULT resource");
-                return invalid_call;
+                return busy;
             }
         }
         auto pp = memory.read<PresentParameters>(params);
@@ -3233,6 +3435,7 @@ struct Runtime::Impl {
         d.in_scene = false;
         d.active_queries.clear();
         if (auto r = setup_chain(self, pp, d.creation.focus); r != ok) return r;
+        d.lost = false;
         memory.write(params, pp);
         return ok;
     }
@@ -3269,6 +3472,9 @@ struct Runtime::Impl {
             auto image = queue().texture(1, 1, metal::Format::Bgra8, false, 1, 6);
             for (unsigned f = 0; f < 6; ++f) queue().upload(image, bytes, 4, 0, f);
             slot = queue().view(image, 0, 1, 0, 6, false, true);
+        } else if (type == ShadowMap) {
+            slot = queue().texture(1, 1, metal::Format::Depth32, false);
+            queue().clear_depth(slot, 1);
         } else {
             slot = queue().texture(1, 1, metal::Format::Bgra8, false);
             queue().upload(slot, bytes, 4);
@@ -3276,7 +3482,9 @@ struct Runtime::Impl {
         return slot;
     }
 
-    static int texture_type(const Object& t) { return t.kind == CubeTexture ? 3 : t.kind == VolumeTexture ? 4 : 2; }
+    static int texture_type(const Object& t) {
+        return t.kind == CubeTexture ? 3 : t.kind == VolumeTexture ? 4 : is_depth(t.format) ? ShadowMap : 2;
+    }
 
     metal::Image texture_view(Object& t, bool srgb) {
         const auto* f = format_info(t.format);
@@ -3298,9 +3506,9 @@ struct Runtime::Impl {
         return t.views[key] = view;
     }
 
-    metal::Sampling sampler_for(const std::array<Dword,14>& st) {
+    metal::Sampling sampler_for(const std::array<Dword,14>& st, bool shadow = false) {
         const std::array<Dword,8> key{st[SampAddressU], st[SampAddressV], st[SampAddressW], st[SampMagFilter],
-                                      st[SampMinFilter], st[SampMipFilter], st[SampMaxMipLevel], 0};
+                                      st[SampMinFilter], st[SampMipFilter], st[SampMaxMipLevel], shadow};
         auto it = samplers.find(key);
         if (it != samplers.end()) return it->second;
         auto address = [](Dword a) {
@@ -3314,7 +3522,7 @@ struct Runtime::Impl {
         const bool none = st[SampMipFilter] == 0;
         auto sampler = queue().sampler(st[SampMinFilter] >= 2, st[SampMagFilter] >= 2, address(st[SampAddressU]),
                                        address(st[SampAddressV]), address(st[SampAddressW]), st[SampMipFilter] == 2,
-                                       base, none ? base : 16.f);
+                                       base, none ? base : 16.f, shadow ? metal::Compare::LessEqual : metal::Compare::Never);
         return samplers[key] = sampler;
     }
 
@@ -3327,7 +3535,7 @@ struct Runtime::Impl {
         return shaders[msl] = shader;
     }
 
-    Va clear(DeviceData& d, Call& c) {
+    Va clear(Va device, DeviceData& d, Args& c) {
         const auto count = Dword(c.arg(1));
         const auto rects = c.arg(2);
         const auto flags = Dword(c.arg(3));
@@ -3335,7 +3543,9 @@ struct Runtime::Impl {
         const auto z = c.fp<float>(5);
         const auto stencil = Dword(c.arg(6));
         if ((flags & ~7u) || !flags) return invalid_call;
-        if (count && !rects) return invalid_call;
+        const bool d3d8 = get(device).api == Api::D3D8;
+        if (count && !rects && !d3d8) return invalid_call;
+        if (!count && rects) return ok;
         Object* depth = d.depth ? find(d.depth) : nullptr;
         if ((flags & 6) && !depth) return invalid_call;
         if ((flags & 4) && !(format_info(depth->format)->flags & StencilFormat)) return invalid_call;
@@ -3348,7 +3558,7 @@ struct Runtime::Impl {
             area = {std::max(area.left, s.left), std::max(area.top, s.top), std::min(area.right, s.right), std::min(area.bottom, s.bottom)};
         }
         std::vector<Rect> list;
-        if (count) {
+        if (count && rects) {
             for (Dword i = 0; i < count; ++i) {
                 const auto r = memory.read<Rect>(rects + i * sizeof(Rect));
                 list.push_back({std::max(area.left, r.left), std::max(area.top, r.top), std::min(area.right, r.right),
@@ -3402,7 +3612,7 @@ struct Runtime::Impl {
         return 99;
     }
 
-    Va draw(Va device, DeviceData& d, Name op, Call& c) {
+    Va draw(Va device, DeviceData& d, Name op, Args& c) {
         auto& s = d.state;
         const bool indexed = op == "DrawIndexedPrimitive" || op == "DrawIndexedPrimitiveUP";
         const bool up = op.ends_with("UP");
@@ -3420,6 +3630,8 @@ struct Runtime::Impl {
             up_vertices = c.arg(7); up_stride = Dword(c.arg(8));
         }
         if (type < 1 || type > 6) return invalid_call;
+        // Direct3D 8 accepts empty draws and draws without an index buffer.
+        if (get(device).api == Api::D3D8 && (!primitives || (indexed && !up && !s.indices))) return ok;
         if (up && (!up_vertices || !up_stride)) return invalid_call;
         if (op == "DrawIndexedPrimitiveUP" && (!up_indices || (index_format != Index16 && index_format != Index32))) return invalid_call;
         if (indexed && !up && !s.indices) return invalid_call;
@@ -3430,7 +3642,7 @@ struct Runtime::Impl {
             if (up) {
                 assign(s.streams[0].buffer, 0);
                 s.streams[0].offset = s.streams[0].stride = 0;
-                if (indexed) assign(s.indices, 0);
+                if (indexed) { assign(s.indices, 0); s.base_vertex = 0; }
             }
         };
         try {
@@ -3500,6 +3712,11 @@ struct Runtime::Impl {
             for (Dword i = 1; i + 1 < count; ++i) { fan.push_back(at(0)); fan.push_back(at(i)); fan.push_back(at(i + 1)); }
             index_bytes.resize(fan.size() * 4);
             std::memcpy(index_bytes.data(), fan.data(), index_bytes.size());
+            index_size = 4;
+        } else if (index_size == 2 && max_index == 0xffff && (type == 3 || type == 5)) {
+            // Metal restarts strips at this index; Direct3D has no restart.
+            index_bytes.resize(std::size_t(count) * 4);
+            for (Dword i = 0; i < count; ++i) std::memcpy(index_bytes.data() + i * 4, up_index_bytes.data() + i * 2, 2);
             index_size = 4;
         } else if (indexed) index_bytes = up_index_bytes;
         const bool use_indices = indexed || type == 6;
@@ -3611,6 +3828,7 @@ struct Runtime::Impl {
             fixed.normalize = rs[RsNormalizeNormals];
             fixed.local_viewer = rs[RsLocalViewer];
             fixed.color_vertex = rs[RsColorVertex];
+            fixed.highlights = rs[RsSpecularEnable];
             fixed.points = vlink.points;
             fixed.range_fog = rs[RsRangeFogEnable];
             if (rs[RsVertexBlend] >= 1 && rs[RsVertexBlend] <= 3 && !fixed.rhw) fixed.blend_weights = rs[RsVertexBlend];
@@ -3683,6 +3901,8 @@ struct Runtime::Impl {
         for (unsigned i = 1; i < 4; ++i) if (d.targets[i]) targets = i + 1;
         plink.targets = targets;
         for (unsigned i = 0; i < 16; ++i) if (s.textures[i]) plink.textures[i] = std::uint8_t(texture_type(get(s.textures[i])));
+        plink.point_sprite = vlink.points && rs[RsPointSpriteEnable];
+        for (unsigned t = 0; t < 8; ++t) plink.projected[t] = s.stage[t][TssTextureTransformFlags] & 256;
         PixelMisc pmisc{};
         pmisc.tfactor = unpack_color(rs[RsTextureFactor]);
         pmisc.fog_color = unpack_color(rs[RsFogColor]);
@@ -3706,7 +3926,8 @@ struct Runtime::Impl {
             pmisc.b = s.ps_b;
             const auto& program = ps->shader->program;
             for (unsigned i = 0; i < 16; ++i) {
-                if (program.major >= 2) sampled[i] = program.samplers[i];
+                if (program.major >= 2)
+                    sampled[i] = program.samplers[i] == 2 && plink.textures[i] == ShadowMap ? ShadowMap : program.samplers[i];
                 else if (i < 8) sampled[i] = plink.textures[i] ? plink.textures[i] : 0;
             }
             if (program.major < 2) {
@@ -3728,9 +3949,7 @@ struct Runtime::Impl {
                 st.alpha_args[2] = std::uint8_t(ss[TssAlphaArg2]);
                 st.result = std::uint8_t(ss[TssResultArg]);
                 st.texture = plink.textures[t];
-                const auto flags = ss[TssTextureTransformFlags];
-                st.projected = (flags & 256) ? std::uint8_t(std::max<Dword>(flags & 0xff, 1)) : 0;
-                if (fixed.rhw && (flags & 256)) st.projected = 4;
+                st.projected = plink.projected[t];
                 if (st.color_op <= 1) break;
                 sampled[t] = st.texture;
             }
@@ -3743,9 +3962,10 @@ struct Runtime::Impl {
             if (!sampled[i]) continue;
             metal::Image image;
             Object* t = s.textures[i] ? &get(s.textures[i]) : nullptr;
+            if (t) t->fresh = false;
             if (t && t->image && texture_type(*t) == sampled[i]) image = texture_view(*t, s.sampler[i][SampSrgbTexture]);
             else image = null_texture(sampled[i]);
-            auto sampler = sampler_for(s.sampler[i]);
+            auto sampler = sampler_for(s.sampler[i], sampled[i] == ShadowMap);
             if (i < 8) { res.pixel.textures[i] = image; res.pixel.samplers[i] = sampler; }
             else { res.high_textures[i - 8] = image; res.high_samplers[i - 8] = sampler; }
         }
@@ -3785,6 +4005,13 @@ struct Runtime::Impl {
         Dword source = rs[RsSrcBlend], target = rs[RsDestBlend];
         if (source == 12) { source = 5; target = 6; }
         else if (source == 13) { source = 6; target = 5; }
+        // A target without alpha reads as opaque.
+        const auto opaque = [&](Dword factor) {
+            if (format_info(rt.format)->swizzle[3] == 3) return factor;
+            return factor == 7 ? 2u : factor == 8 ? 1u : factor;
+        };
+        source = opaque(source);
+        target = opaque(target);
         blend.source = blend_factor(source);
         blend.destination = blend_factor(target);
         blend.color_op = blend_operation(rs[RsBlendOp]);
@@ -3792,8 +4019,8 @@ struct Runtime::Impl {
             Dword sa = rs[RsSrcBlendAlpha], da = rs[RsDestBlendAlpha];
             if (sa == 12) { sa = 5; da = 6; }
             else if (sa == 13) { sa = 6; da = 5; }
-            blend.source_alpha = blend_factor(sa);
-            blend.destination_alpha = blend_factor(da);
+            blend.source_alpha = blend_factor(opaque(sa));
+            blend.destination_alpha = blend_factor(opaque(da));
             blend.alpha_op = blend_operation(rs[RsBlendOpAlpha]);
         } else {
             blend.source_alpha = blend.source;
@@ -3810,6 +4037,8 @@ struct Runtime::Impl {
         auto& raster = res.raster;
         raster.cull = rs[RsCullMode] == 1 ? metal::Cull::None : rs[RsCullMode] == 2 ? metal::Cull::Front : metal::Cull::Back;
         raster.counter_clockwise = false;
+        // Without a depth test, screen-space vertices are never clipped by depth.
+        raster.depth_clip = !(fixed.rhw && !res.depth_test);
         raster.wireframe = rs[RsFillMode] == 2;
         raster.depth_bias = as_float(rs[RsDepthBias]) * 16777215.f;
         raster.slope_bias = as_float(rs[RsSlopeScaleDepthBias]);
@@ -3823,7 +4052,9 @@ struct Runtime::Impl {
             raster.width = Dword(std::clamp<std::int32_t>(r.right, x, std::int32_t(rt.width)) - x);
             raster.height = Dword(std::clamp<std::int32_t>(r.bottom, y, std::int32_t(rt.height)) - y);
         }
-        const metal::Viewport viewport{float(vp.x), float(vp.y), float(vp.width), float(vp.height), vp.min_z, vp.max_z};
+        // An empty or reversed depth range still separates depths a little.
+        const metal::Viewport viewport{float(vp.x), float(vp.y), float(vp.width), float(vp.height), vp.min_z,
+                                       vp.max_z > vp.min_z ? vp.max_z : vp.min_z + 0.001f};
 
         // Uniform buffers.
         auto bytes_of = [](const auto& value) {
@@ -3852,7 +4083,7 @@ struct Runtime::Impl {
 
     // ---- Small interfaces ----------------------------------------------
 
-    Va declaration_method(Name op, Object& o, Call& c) {
+    Va declaration_method(Name op, Object& o, Args& c) {
         if (op == "GetDevice") return resource_method(op, o, c);
         if (op == "GetDeclaration") {
             const auto out = c.arg(1), count = c.arg(2);
@@ -3868,7 +4099,7 @@ struct Runtime::Impl {
         return invalid_call;
     }
 
-    Va shader_method(Name op, Object& o, Call& c) {
+    Va shader_method(Name op, Object& o, Args& c) {
         if (op == "GetDevice") return resource_method(op, o, c);
         if (op == "GetFunction") {
             const auto out = c.arg(1), size = c.arg(2);
@@ -3884,7 +4115,7 @@ struct Runtime::Impl {
         return invalid_call;
     }
 
-    Va block_method(Name op, Object& o, Call& c) {
+    Va block_method(Name op, Object& o, Args& c) {
         if (op == "GetDevice") return resource_method(op, o, c);
         auto& d = *get(o.device).data;
         if (d.recording) return invalid_call;
@@ -3897,7 +4128,7 @@ struct Runtime::Impl {
         return std::find(std::begin(resource_methods), std::end(resource_methods), op) != std::end(resource_methods);
     }
 
-    Va method(Name op, Call& c) {
+    Va method(Name op, Args& c) {
         const auto self = c.arg(0);
         auto* found = find(self);
         if (!found) {
@@ -3936,7 +4167,7 @@ struct Runtime::Impl {
         }
     }
 
-    Va export_call(Name name, Call& c) {
+    Va export_call(Name name, Args& c) {
         if (trace_enabled()) std::fprintf(stderr, "d3d9: export %s\n", std::string(name).c_str());
         if (name == "Direct3DCreate9") {
             const auto version = Dword(c.arg(0)) & 0x7fffffff;
@@ -3975,9 +4206,13 @@ bool Runtime::exports(std::string_view name) {
 }
 
 Va Runtime::dispatch(std::string_view name, Call& call) {
+    Args args(call);
+    return name.starts_with("D3D9.") ? invoke(name.substr(5), args) : invoke(name, args);
+}
+
+Va Runtime::invoke(std::string_view method, Args args) {
     try {
-        if (name.starts_with("D3D9.")) return impl_->method(name.substr(5), call);
-        return impl_->export_call(name, call);
+        return exports(method) ? impl_->export_call(method, args) : impl_->method(method, args);
     } catch (const Error& e) {
         return e.code;
     } catch (const MemoryFault&) {
@@ -3988,5 +4223,31 @@ Va Runtime::dispatch(std::string_view name, Call& call) {
 }
 
 std::size_t Runtime::live() const { return impl_->live(); }
+
+void Runtime::front(Api api, Front front) { impl_->fronts[std::size_t(api)] = std::move(front); }
+
+Va Runtime::create_direct3d(Api api) { return impl_->create_direct3d(false, api); }
+
+std::optional<ObjectInfo> Runtime::describe(Va object) const {
+    const auto* o = impl_->find(object);
+    if (!o) return std::nullopt;
+    return ObjectInfo{o->kind, o->device, o->container, o->format, o->usage, o->pool, o->width, o->height,
+                      o->depth, o->levels, o->size, o->fvf, o->multisample};
+}
+
+std::vector<float> Runtime::read_depth(Va surface) {
+    auto* s = impl_->find(surface, Surface);
+    return s && is_depth(s->format) ? impl_->read_depth(*s) : std::vector<float>{};
+}
+
+void Runtime::write_depth(Va surface, std::span<const float> values) {
+    auto* s = impl_->find(surface, Surface);
+    if (s && is_depth(s->format) && values.size() == std::size_t(s->width) * s->height) impl_->write_depth(*s, values);
+}
+
+Va Runtime::scratch() {
+    if (!impl_->scratch) impl_->scratch = impl_->allocate(scratch_size);
+    return impl_->scratch;
+}
 
 } // namespace transmute::win64::d3d9

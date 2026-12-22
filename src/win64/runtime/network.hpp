@@ -16,7 +16,7 @@ namespace transmute::win64 {
 
 class Call;
 
-// Private keeps Winsock inside one runtime (see Loopback). Host maps guest
+// Private keeps Winsock inside one process tree (see Loopback). Host maps guest
 // sockets, name resolution and HTTP to the macOS network stack.
 enum class Network { Private, Host };
 

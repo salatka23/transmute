@@ -11,13 +11,10 @@ std::optional<SehModule> Runtime::module_for(Va pc, GuestThread* thread) {
     // System-library stubs are leaf functions without unwind data.
     if (pc >= service_base && pc < return_pc) return SehModule{};
     {
-        std::lock_guard lock(modules_mutex_);
-        const auto after = modules_.upper_bound(pc);
-        if (after != modules_.begin()) {
-            const auto& module = std::prev(after)->second;
-            if (module.image && pc - module.base < module.image->size())
-                return SehModule{module.base,module.image->size(),module.image->exception_directory()};
-        }
+        std::shared_lock lock(addresses_mutex_);
+        const auto after = images_.upper_bound(pc);
+        if (after != images_.begin())
+            if (const auto& image = std::prev(after)->second; pc - image.base < image.size) return image;
     }
     if (auto synthetic = cxx_image_module(pc)) return synthetic;
     if (auto table = function_tables_.lookup(pc)) return table;
@@ -116,7 +113,7 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
     return {
         [this,&t](Va pc) { return module_for(pc,&t); },
         [this](Va va) {
-            std::lock_guard lock(modules_mutex_);
+            std::shared_lock lock(addresses_mutex_);
             auto service = services_.find(va);
             return service != services_.end() && !service->second.unavailable &&
                    service->second.name == "__C_specific_handler";

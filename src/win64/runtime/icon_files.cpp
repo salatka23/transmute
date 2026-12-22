@@ -91,7 +91,20 @@ std::span<const CoreOps::Entry> CoreOps::icons() {
         const auto space = scratch(x,name.size()*2+2+65536);
         const auto found = space.address+name.size()*2+2;
         x.m.write(space.address,name.c_str(),name.size()*2+2);
-        if (!Dword(invoke(x,K,"SearchPathW",{0,space.address,0,32768,found,0}))) return out;
+        constexpr Va group_icon = 14;
+        const auto list = [&](Va name) {
+            // LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE
+            out.module = invoke(x,K,"LoadLibraryExW",{name,0,0x22});
+            if (!out.module) return;
+            out.kind = Source::Kind::Module;
+            if (x.r.resources_.list(x.c,out.module,group_icon,0,1,true,out.groups)) out.groups.clear();
+        };
+        if (!Dword(invoke(x,K,"SearchPathW",{0,space.address,0,32768,found,0}))) {
+            // A program started from outside the Windows drives is only
+            // known to the loader.
+            list(space.address);
+            return out;
+        }
         out.path = x.c.wide(found,32768);
         try {
             const auto file = x.r.files_.open(out.path,0x80000000u,7,3);
@@ -108,12 +121,7 @@ std::span<const CoreOps::Entry> CoreOps::icons() {
             }
             if (head[0] != 'M' || head[1] != 'Z') return out;
         } catch (const FileError&) { out.kind = Source::Kind::Missing; return out; }
-        // LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE
-        out.module = invoke(x,K,"LoadLibraryExW",{found,0,0x22});
-        if (!out.module) return out;
-        out.kind = Source::Kind::Module;
-        constexpr Va group_icon = 14;
-        if (x.r.resources_.list(x.c,out.module,group_icon,0,1,true,out.groups)) out.groups.clear();
+        list(found);
         return out;
     };
     // An icon from the bytes of one image, or 0.

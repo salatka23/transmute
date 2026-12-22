@@ -70,6 +70,7 @@ struct Reader {
     const Memory& memory;
     Va cursor, end;
     bool extended{};
+    std::vector<Va> created{}; // menus parsed so far, erased if parsing fails
 
     template<class T> T get() {
         if (cursor > end || end - cursor < sizeof(T)) throw Invalid{13};
@@ -168,16 +169,13 @@ void query(Call& c, const Item& item, Va address, bool ansi = false) {
 
 struct Menus::Impl {
     ResourceApi* resources;
-    std::map<Va, Menu> menus;
-    std::map<Va, Table> keys;
-    Va next = 0x58000;
+    handles::Table& table;
+    handles::Map<Menu> menus{table};
+    handles::Map<Table> keys{table};
 
-    explicit Impl(ResourceApi* api) : resources(api) {}
+    Impl(ResourceApi* api, handles::Table& handles) : resources(api), table(handles) {}
 
-    Va issue() {
-        if (next == 0x5fe00) throw Invalid{8};
-        return next++;
-    }
+    Va issue() { return table.issue(handles::Kind::user); }
 
     Va create(Va parent = 0) {
         auto handle = issue();
@@ -240,6 +238,7 @@ struct Menus::Impl {
     Va parse_menu(Reader& reader, Va parent, unsigned depth) {
         if (depth >= max_depth) throw Invalid{13};
         auto handle = create(parent);
+        reader.created.push_back(handle);
         auto& items = menus.at(handle).items;
         for (;;) {
             Item entry;
@@ -273,9 +272,8 @@ struct Menus::Impl {
 
     Va parse(Call& c, Va address, Va length) {
         if (!address || length > max_template || address >= (Va{1} << 47) || !length) throw Invalid{13};
-        auto before = next;
+        Reader reader{c.memory, address, address + length};
         try {
-            Reader reader{c.memory, address, address + length};
             auto version = reader.get<Short>();
             auto skip = reader.get<Short>();
             if (version > 1 || (version && skip < 4)) throw Invalid{13};
@@ -285,8 +283,7 @@ struct Menus::Impl {
         } catch (...) {
             // A partial tree is never published, even when a nested title
             // crosses the end of the resource or a protected guest page.
-            menus.erase(menus.lower_bound(before), menus.end());
-            next = before;
+            for (auto handle : reader.created) menus.erase(handle);
             throw;
         }
     }
@@ -532,11 +529,10 @@ struct Menus::Impl {
     }
 };
 
-Menus::Menus(ResourceApi* api) : impl_(std::make_unique<Impl>(api)) {}
+Menus::Menus(ResourceApi* api, handles::Table& handles) : impl_(std::make_unique<Impl>(api, handles)) {}
 Menus::~Menus() = default;
 
 bool Menus::contains(Va menu) const { return impl_->menus.contains(menu); }
-std::size_t Menus::count() const { return impl_->menus.size(); }
 
 bool Menus::destroy(Va menu) {
     if (!contains(menu)) return false;
@@ -592,6 +588,20 @@ std::optional<Menus::Selection> Menus::select(Va menu, unsigned id) const {
 unsigned Menus::style(Va menu) const {
     auto it = impl_->menus.find(menu);
     return it == impl_->menus.end() ? 0 : it->second.details.style;
+}
+
+std::vector<std::pair<unsigned,std::u16string>> Menus::commands(Va menu) const {
+    std::vector<std::pair<unsigned,std::u16string>> found;
+    auto visit = [&](auto&& self, Va id) -> void {
+        const auto it = impl_->menus.find(id);
+        if (it == impl_->menus.end()) return;
+        for (const auto& item : it->second.items) {
+            if (item.submenu) self(self,item.submenu);
+            else if (!(item.type & separator)) found.emplace_back(item.id,item.text);
+        }
+    };
+    visit(visit,menu);
+    return found;
 }
 
 Va Menus::system_menu(Call& c,unsigned style) {

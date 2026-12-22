@@ -295,6 +295,7 @@ struct ProcessApi::Impl {
     Va limit;
     Environment* environment;
     bool wait_children{}, host_network{};
+    std::function<std::string()> network_group;
     std::vector<std::string> d3d_routes;
     std::vector<ChildPtr> supervised;
     NamedPipes named;
@@ -894,6 +895,9 @@ struct ProcessApi::Impl {
         if (host_network) {
             arguments.push_back("--network");
             arguments.push_back("host");
+        } else if (network_group) {
+            arguments.push_back("--network-group");
+            arguments.push_back(network_group());
         }
         for (const auto& route : d3d_routes) {
             arguments.push_back("--d3d");
@@ -1244,13 +1248,27 @@ void ProcessApi::set_console_subsystem(bool console) {
     std::lock_guard lock(impl_->mutex);
     impl_->console_subsystem = console;
 }
-void ProcessApi::inherit_network(bool host) { impl_->host_network = host; }
+void ProcessApi::inherit_network(bool host, std::function<std::string()> group) {
+    impl_->host_network = host;
+    impl_->network_group = std::move(group);
+}
 void ProcessApi::inherit_d3d(std::vector<std::string> routes) { impl_->d3d_routes = std::move(routes); }
 void ProcessApi::bind_events(std::function<std::function<void()>(Va)> events) {
     impl_->named.bind_events(std::move(events));
 }
 
 void ProcessApi::bind_files(Streams streams) { impl_->file_streams = std::move(streams); }
+
+std::optional<unsigned> ProcessApi::standard_stream(Va handle) const {
+    std::lock_guard lock(impl_->mutex);
+    if (handle >= 0x100 && handle <= 0x102) {
+        if (!impl_->standard[handle - 0x100]) return std::nullopt;
+        return unsigned(handle - 0x100);
+    }
+    const auto it = impl_->handles.find(handle);
+    if (it == impl_->handles.end() || it->second.stream < 0) return std::nullopt;
+    return unsigned(it->second.stream);
+}
 
 void ProcessApi::bind_names(ObjectNames& names) { impl_->names = &names; }
 

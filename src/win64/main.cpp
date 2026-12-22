@@ -47,17 +47,31 @@ std::vector<GuiCommand> events(const std::filesystem::path& path) {
                 rest.remove_prefix(end == rest.npos ? rest.size() : end+1);
                 return text;
             };
-            const auto selector = field(), action = field();
+            // title="A B" may contain spaces, so it has its own rule.
+            std::string_view title;
+            if (rest.starts_with("title=\"")) {
+                const auto end = rest.find('"',7);
+                if (end == rest.npos || end == 7 || rest.substr(end + 1,1) != " ")
+                    throw std::runtime_error("expected title=\"TEXT\" ACTION");
+                title = rest.substr(7,end - 7);
+                rest.remove_prefix(end + 2);
+            }
+            const auto selector = title.empty() ? field() : std::string_view{}, action = field();
             GuiCommand item{};
             using Target = GuiCommand::Target;
-            if (selector == "main") item.target = Target::Main;
+            if (!title.empty()) {
+                item.target = Target::Title;
+                item.class_name = utf16(title);
+                if (item.class_name.size() > 256) throw std::runtime_error("invalid window title");
+            } else if (selector == "main") item.target = Target::Main;
             else if (selector == "focus") item.target = Target::Focus;
             else if (selector.starts_with("class=")) {
                 item.target = Target::Class;
                 item.class_name = utf16(selector.substr(6));
                 if (item.class_name.empty() || item.class_name.size() > 256)
                     throw std::runtime_error("invalid window class");
-            } else throw std::runtime_error("expected main, focus or class=NAME");
+            } else if (selector == "tray") item.target = Target::Tray;
+            else throw std::runtime_error("expected main, focus, tray, class=NAME or title=\"TEXT\"");
             auto push = [&](unsigned message, Va value, Va maximum) {
                 if (value > maximum) throw std::runtime_error("message parameter out of range");
                 if (result.size() == max_events) throw std::runtime_error("more than 65536 messages");
@@ -65,7 +79,11 @@ std::vector<GuiCommand> events(const std::filesystem::path& path) {
                 item.wparam = value;
                 result.push_back(item);
             };
-            if (action == "text" && !rest.empty()) {
+            if ((selector == "tray") != (action == "click" || action == "menu"))
+                throw std::runtime_error("tray takes click or menu, other targets do not");
+            if (selector == "tray" && !rest.empty()) throw std::runtime_error("unexpected argument");
+            if (selector == "tray") push(action == "click" ? 0x202 : 0x205,0,0); // WM_LBUTTONUP, WM_RBUTTONUP
+            else if (action == "text" && !rest.empty()) {
                 for (auto unit : utf16(rest)) push(0x102,unit,0xffff);
             } else if (action == "expect-row") {
                 if (selector!="class=SysListView32" || rest.find(' ')==rest.npos)
@@ -272,7 +290,7 @@ void add_d3d_route(Launch& options, std::string_view spec) {
 
 int run(int argc, char** argv) {
     Launch options;
-    bool show_stats = false, explicit_prefix = false, reboot = false, inspect = false;
+    bool show_stats = false, explicit_prefix = false, reboot = false, initialize = false, inspect = false;
     std::uint32_t process_id{};
     options.prefix = std::filesystem::absolute(argv[0]).parent_path() / "win64-prefix";
     for (int i = 1; i < argc; ++i) {
@@ -312,6 +330,7 @@ int run(int argc, char** argv) {
                 throw std::runtime_error("--process-id expects a multiple of 4 up to 65532");
         }
         else if (arg == "--prefix-reboot") reboot = true;
+        else if (arg == "--prefix-init") initialize = true;
         else if (arg == "--env") options.environment.emplace_back(next());
         else if (arg == "--cwd") options.cwd = next();
         else if (arg == "--command-line") options.command_line = next();
@@ -321,10 +340,11 @@ int run(int argc, char** argv) {
             else if (mode == "private") options.network = Network::Private;
             else throw std::runtime_error("--network expects private or host");
         }
+        else if (arg == "--network-group") options.network_group = next(); // from a parent process
         else if (arg == "--d3d") add_d3d_route(options, next());
         else if (arg == "--help") {
             std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] [--process-id N] [--network private|host] [--d3d builtin|dxvk[=DIR]|vkd3d[=DIR]]... image.exe [args...]\n"
-                         "  --network private  (default) Winsock stays inside this process: loopback only,\n"
+                         "  --network private  (default) Winsock stays inside this process tree: loopback only,\n"
                          "                     numeric/localhost names, one loopback adapter, no HTTP\n"
                          "  --network host     guest sockets, DNS, adapters and WinINet/WinHTTP use the\n"
                          "                     macOS network stack\n"
@@ -334,7 +354,9 @@ int run(int argc, char** argv) {
                          "  --d3d vkd3d[=DIR]  load vkd3d-proton's d3d12/d3d12core from DIR, with DXVK's\n"
                          "                     dxgi.dll (scripts/win64/fetch-vkd3d-proton.sh)\n"
                          "transmute-win64 --inspect-imports image.exe|library.dll\n"
-                         "transmute-win64 --prefix DIR --prefix-reboot\n";
+                         "transmute-win64 --prefix DIR --prefix-reboot\n"
+                         "transmute-win64 --prefix DIR --prefix-init   create the standard Windows folders\n"
+                         "                     (a prefix the runner itself creates already has them)\n";
             return 0;
         } else if (arg.starts_with('-')) throw std::runtime_error("unexpected argument");
         else options.image = arg;
@@ -343,6 +365,13 @@ int run(int argc, char** argv) {
         if (options.image.empty() || !options.arguments.empty() || reboot)
             throw std::runtime_error("--inspect-imports requires exactly one PE file");
         return inspect_imports(options.image);
+    }
+    if (initialize) {
+        if (!explicit_prefix || options.prefix.empty() || !options.image.empty())
+            throw std::runtime_error("--prefix-init requires an explicit --prefix DIR and no executable");
+        std::filesystem::create_directories(options.prefix);
+        Runtime::create_folders(options.prefix);
+        return 0;
     }
     if (reboot) {
         if (!explicit_prefix || options.prefix.empty() || !options.image.empty())

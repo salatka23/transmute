@@ -194,6 +194,14 @@ win64_fixture(loopback SOURCE "${loopback_tests}/loopback.c" HEADERS "${api_head
 add_test(NAME win64_m4_loopback COMMAND "${Python3_EXECUTABLE}" -B "${loopback_tests}/verify.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/loopback.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m4_loopback PROPERTIES TIMEOUT 60)
+# Two processes: the private network spans a process tree.
+win64_import_library(peers_kernel32 "${loopback_tests}")
+win64_fixture(peers SOURCE "${loopback_tests}/peers.c" HEADERS "${api_header}"
+    LIBS "${guest_dir}/peers_kernel32.lib" "${guest_dir}/loopback_ws2_32.lib")
+add_test(NAME win64_m4_loopback_peers COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/win64/compat/run_in_prefix.py" "$<TARGET_FILE:transmute-win64>"
+    "${guest_dir}/peers.exe" peers.exe "loopback TCP across two processes OK")
+set_tests_properties(win64_m4_loopback_peers PROPERTIES TIMEOUT 120)
 win64_import_library(datagrams "${loopback_tests}")
 win64_fixture(datagrams SOURCE "${loopback_tests}/datagrams.c" HEADERS "${api_header}"
     LIBS "${guest_dir}/loopback_kernel32.lib" "${guest_dir}/datagrams.lib")
@@ -474,6 +482,9 @@ win64_integration(m3_file_io file_io)
 win64_fixture(threads_tls LIBS "${kernel_lib}" HEADERS "${api_header}"
     FLAGS -fno-unroll-loops LINK_FLAGS /include:_tls_used)
 win64_integration(m3_threads_tls threads_tls)
+win64_import_library(attach_lock_kernel32 "${PROJECT_SOURCE_DIR}/tests/win64/fixtures")
+win64_fixture(attach_lock LIBS "${kernel_lib}" "${guest_dir}/attach_lock_kernel32.lib" HEADERS "${api_header}" LINK_FLAGS /include:_tls_used)
+win64_integration(m3_attach_lock attach_lock)
 add_test(NAME win64_m3_hardened_smc COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/win64/integration.py" "$<TARGET_FILE:transmute-win64>"
     "${guest_dir}/jit_smc.exe" "${CMAKE_CURRENT_BINARY_DIR}"
@@ -677,6 +688,28 @@ win64_fixture(threads SOURCE "${gui_tests}/threads.c" SUBSYSTEM windows
 add_test(NAME win64_gui_threads COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/threads.exe" "${CMAKE_CURRENT_BINARY_DIR}" "GUI threads OK")
 set_tests_properties(win64_gui_threads PROPERTIES TIMEOUT 90)
+# Handle reuse over a long run, and direct calls to built-in window procedures.
+win64_import_library(handles_user32 "${gui_tests}")
+win64_import_library(handles_gdi32 "${gui_tests}")
+win64_fixture(handles SOURCE "${gui_tests}/handles.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/handles_user32.lib" "${guest_dir}/handles_gdi32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_handles COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/handles.exe" "${CMAKE_CURRENT_BINARY_DIR}" "GUI handles OK")
+set_tests_properties(win64_gui_handles PROPERTIES TIMEOUT 90)
+win64_import_library(tray_shell32 "${gui_tests}")
+win64_import_library(tray_user32 "${gui_tests}")
+win64_fixture(tray SOURCE "${gui_tests}/tray.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/tray_user32.lib"
+        "${guest_dir}/tray_shell32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_tray COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/tray.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/tray.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_gui_tray PROPERTIES TIMEOUT 90)
+win64_import_library(superclass_user32 "${gui_tests}")
+win64_fixture(superclass SOURCE "${gui_tests}/superclass.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/superclass_user32.lib" "${guest_dir}/comctl32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_superclass COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/superclass.exe" "${CMAKE_CURRENT_BINARY_DIR}" "superclass OK")
+set_tests_properties(win64_gui_superclass PROPERTIES TIMEOUT 90)
 win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")
@@ -1265,11 +1298,15 @@ foreach(program d3d11 triangle swapchain texture composite dynamic depth instanc
     set_tests_properties(win64_m6_${program} PROPERTIES TIMEOUT 65)
 endforeach()
 
-# The built-in d3d9.dll renders through the same Metal queue as D3D11.
+# The built-in d3d9.dll renders through the same Metal queue as D3D11, and
+# d3d8.dll through d3d9.dll's device core.
 win64_import_library(d3d9 "${graphics_tests}")
-foreach(program d3d9 d3d9_pipeline)
+win64_import_library(d3d8 "${graphics_tests}")
+win64_import_library(ddraw "${graphics_tests}")
+foreach(program d3d9 d3d9_pipeline d3d8 ddraw d3d7)
     win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
-        LIBS "${kernel_lib}" "${guest_dir}/d3d9.lib" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
+        LIBS "${kernel_lib}" "${guest_dir}/d3d9.lib" "${guest_dir}/d3d8.lib" "${guest_dir}/ddraw.lib"
+             "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
         HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
     add_test(NAME win64_m6_${program} COMMAND "${Python3_EXECUTABLE}" -B
         "${graphics_tests}/${program}.py" "$<TARGET_FILE:transmute-win64>"
@@ -1333,7 +1370,7 @@ foreach(program menus bitmaps icons dialogs)
         DEPENDS "${gui_tests}/${program}.py" VERBATIM)
     win64_fixture(${program} SOURCE "${gui_tests}/${program}.c" SUBSYSTEM windows
         LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
-            "${guest_dir}/comctl32.lib" "${guest_dir}/${program}.res"
+            "${guest_dir}/comctl32.lib" "${guest_dir}/icons_shell32.lib" "${guest_dir}/${program}.res"
         HEADERS "${api_header}")
     win64_integration(m5_${program} ${program})
 endforeach()

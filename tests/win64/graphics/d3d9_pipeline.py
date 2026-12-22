@@ -15,7 +15,7 @@ for mode in ("interp", "jit"):
             stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
         )
         elapsed = time.perf_counter() - start
-        assert run.returncode == 0 and run.stdout == b"D3D9 pipeline verified 16 features\n", run
+        assert run.returncode == 0 and run.stdout == b"D3D9 pipeline verified 16 features and 16 mip levels\n", run
         stats = json.loads(run.stderr)
         assert not stats["exit_code"] and stats["metal_ns"] > 0, stats
         assert stats["metal_draws"] >= 15 and stats["translated_shaders"] >= 10, stats

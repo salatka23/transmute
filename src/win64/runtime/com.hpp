@@ -42,6 +42,10 @@ public:
     std::optional<Va> dispatch(std::string_view name, Call& call, Va thread, const Modules& modules = {});
     void thread_exit(Va thread, Call* cleanup = nullptr);
 
+    // A class other built-in DLLs serve. Added before the first guest instruction.
+    using Constructor = std::function<unsigned(Call&,const std::array<std::uint8_t,16>&,Va)>;
+    void add_class(const std::array<std::uint8_t,16>& clsid, Constructor creator);
+
 private:
     struct Apartment {
         unsigned type{}, depth{}, ole{};
@@ -78,7 +82,6 @@ private:
     Va stream(std::string_view name, Call& call);
     unsigned create_wic_stream(Memory& memory,Va out);
     Va persist(std::string_view name, Call& call);
-    using Constructor = std::function<unsigned(Call&,const std::array<std::uint8_t,16>&,Va)>;
     struct BuiltinClasses;
     std::shared_ptr<BuiltinClasses> builtins_;
     void bind_classes(const RegisterService& service);
@@ -87,7 +90,6 @@ private:
     void bind_marshal(const RegisterService& service);
     Va marshal_call(std::string_view name,Call& call,Va thread);
     void detach_marshal(Call* cleanup,std::uint64_t apartment);
-    void add_class(const std::array<std::uint8_t,16>& clsid, Constructor creator);
     Va builtin_entry(const std::array<std::uint8_t,16>& clsid) const;
     Va builtin_call(std::string_view name, Call& call);
     struct Wic;

@@ -104,6 +104,9 @@ public:
                                std::uint32_t share, std::uint32_t disposition, std::uint32_t flags = 0,
                                const NativeOpen* native = nullptr);
     FileInfo info(std::u16string_view path) const;
+    // The regular file the host attached to a standard stream (0 to 2). It
+    // shares the stream's position. Other kinds of stream are not files.
+    std::shared_ptr<File> standard_stream(unsigned index);
     FileSpace space() const;
     std::vector<FileInfo> find(std::u16string_view pattern) const;
     std::vector<FileInfo> find(const File& directory, std::u16string_view pattern) const;

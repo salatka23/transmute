@@ -31,7 +31,7 @@ target_compile_options(win64_engine PRIVATE -Wall -Wextra -Wpedantic)
 add_library(win64_seh src/win64/abi/seh.cpp src/win64/abi/jump.cpp src/win64/abi/cxx_eh.cpp)
 target_link_libraries(win64_seh PUBLIC win64_engine win64_pe)
 target_compile_options(win64_seh PRIVATE -Wall -Wextra -Wpedantic)
-add_library(win64_vm src/win64/runtime/vm.cpp)
+add_library(win64_vm src/win64/runtime/vm.cpp src/win64/runtime/small_heap.cpp)
 target_link_libraries(win64_vm PUBLIC win64_engine)
 target_compile_options(win64_vm PRIVATE -Wall -Wextra -Wpedantic)
 add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.cpp
@@ -56,7 +56,9 @@ target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE win64_files win64_vm
     "-framework AppKit" "-framework CoreGraphics" "-framework CoreText" "-framework ImageIO" "-framework Foundation")
 
 add_library(win64_graphics src/win64/graphics/graphics.cpp src/win64/graphics/dxbc.cpp
-    src/win64/graphics/d3d9.cpp src/win64/graphics/d3d9_shader.cpp
+    src/win64/graphics/d3d9.cpp src/win64/graphics/d3d9_shader.cpp src/win64/graphics/d3d8.cpp
+    src/win64/graphics/ddraw.cpp src/win64/graphics/ddraw_pixels.cpp src/win64/graphics/d3d7.cpp
+    src/win64/graphics/vertex_processing.cpp
     src/win64/graphics/metal.mm src/win64/graphics/gl.cpp src/win64/graphics/gl_core.cpp
     src/win64/graphics/devices.cpp
     src/win64/graphics/vulkan.cpp src/win64/graphics/vulkan_layer.mm)
@@ -108,7 +110,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/com_dispatch.cpp src/win64/runtime/com_variant.cpp
     src/win64/runtime/com_typelib.cpp
     src/win64/runtime/typelib_format.cpp src/win64/runtime/com_typeinfo.cpp src/win64/runtime/com_error.cpp
-    src/win64/runtime/system_services.cpp src/win64/runtime/loopback.cpp src/win64/runtime/multimedia.cpp
+    src/win64/runtime/system_services.cpp src/win64/runtime/loopback.cpp src/win64/runtime/loopback_group.cpp src/win64/runtime/multimedia.cpp
     src/win64/runtime/network.cpp src/win64/runtime/host_sockets.cpp src/win64/runtime/resolver.cpp src/win64/runtime/cert_store.cpp
     src/win64/runtime/crypt32_codec.cpp src/win64/runtime/der.cpp src/win64/runtime/sspi.cpp
     src/win64/runtime/interfaces.cpp src/win64/runtime/http_client.cpp src/win64/host/darwin/tls.cpp
@@ -148,8 +150,11 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/cert_keys.cpp
     src/win64/runtime/crypt_text.cpp
     src/win64/runtime/crt_multibyte.cpp
-    src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp src/win64/runtime/once.cpp
+    src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp src/win64/runtime/user_sync.cpp
+    src/win64/runtime/hot_services.cpp src/win64/runtime/once.cpp
     src/win64/runtime/thread_pool.cpp
+    src/win64/runtime/crt_apps.cpp src/win64/runtime/crt_complex.cpp src/win64/runtime/platform_apps.cpp
+    src/win64/runtime/dbghelp.cpp
     src/win64/runtime/service_table.cpp src/win64/runtime/msvcp_memory.cpp src/win64/runtime/kernel_apps.cpp
     src/win64/runtime/dnsapi.cpp src/win64/runtime/accounts.cpp
     src/win64/runtime/desktop_apps.cpp src/win64/runtime/winrt_classes.cpp

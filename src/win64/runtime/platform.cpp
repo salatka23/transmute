@@ -639,4 +639,10 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
     return std::nullopt;
 }
 
+std::optional<std::vector<Va>> Platform::console_handlers(unsigned event) {
+    std::lock_guard lock(mutex_);
+    if (event == 0 && ignore_ctrl_c_) return std::nullopt;
+    return std::vector<Va>(console_handlers_.rbegin(),console_handlers_.rend());
+}
+
 } // namespace transmute::win64

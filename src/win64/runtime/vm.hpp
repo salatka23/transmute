@@ -24,6 +24,12 @@ public:
 
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
+    // The heap calls programs make most, without the lock of the address
+    // space for small blocks. Nothing: use dispatch(), which also reports
+    // failures; the call has had no effect.
+    enum class Quick { Malloc, Free, Calloc, Realloc, HeapAlloc, HeapFree };
+    static std::optional<Quick> quick(std::string_view name);
+    std::optional<Va> quick(Quick op, Call& call);
 
     // Guest-only control-flow target policy for private allocations. This
     // tracks page metadata independently of the generated Darwin code.

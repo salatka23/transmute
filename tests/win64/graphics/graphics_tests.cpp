@@ -32,7 +32,7 @@ struct Harness {
     std::map<Va,std::string> symbols;
     Harness() {
         memory.map(0x10000, 0x6000, Read | Write);
-        gfx.bind([&](std::string_view name) {
+        gfx.bind([&](std::string_view, std::string_view name) {
             const auto token = service_base + 16 * symbols.size();
             symbols.emplace(token, name);
             return token;

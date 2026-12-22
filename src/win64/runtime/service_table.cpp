@@ -22,12 +22,20 @@ struct KeyHash {
 const CoreOps::Entry* CoreOps::find(std::string_view library, std::string_view name) {
     static const auto table = [] {
         std::unordered_map<Key,const Entry*,KeyHash> result;
-        for (const auto list : {pmr(),kernel(),dns(),accounts(),desktop(),winrt(),pool(),icu(),nt_objects(),nt_rtl(),nt_registry(),security(),icons(),logons(),nt_files(),crt(),crt_multibyte(),
-                                cng(),capi(),crypt_text(),cert_keys()})
+        std::string twice;
+        for (const auto list : {pmr(),kernel(),dns(),accounts(),desktop(),winrt(),pool(),icu(),
+                                nt_objects(),nt_rtl(),nt_registry(),nt_files(),security(),logons(),icons(),
+                                crt(),crt_multibyte(),crt_apps(),complex_math(),
+                                cng(),capi(),crypt_text(),cert_keys(),platform_apps(),dbghelp()})
             for (const auto& entry : list)
                 if (!result.emplace(Key{entry.library,entry.name},&entry).second)
-                    throw std::logic_error("duplicate service " + std::string(entry.library) + "!" +
-                                           std::string(entry.name));
+                    twice += " " + std::string(entry.library) + "!" + std::string(entry.name);
+        // One of the C runtimes would hide the entry that serves all of them.
+        for (const auto& [key,entry] : result)
+            if (key.library == "crt")
+                for (const auto library : {"ucrtbase.dll","msvcrt.dll","msvcr120.dll"})
+                    if (result.contains({library,key.name})) twice += " crt!" + std::string(key.name);
+        if (!twice.empty()) throw std::logic_error("duplicate services" + twice);
         return result;
     }();
     if (library == "kernelbase.dll") library = "kernel32.dll";

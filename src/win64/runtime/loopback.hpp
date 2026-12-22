@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace transmute::win64 {
@@ -14,7 +15,10 @@ namespace transmute::win64 {
 class Call;
 
 // One private Winsock namespace per runtime. TCP streams and UDP datagrams
-// have independent port spaces. No endpoint or payload uses a host transport.
+// have independent port spaces. No endpoint or payload uses a host network.
+// Once a guest starts a child process, the tree shares its TCP ports: a
+// connection to a listener of another process runs over a Unix-domain socket
+// (see LoopbackGroup). UDP stays inside one process.
 class Loopback {
 public:
     Loopback();
@@ -31,6 +35,10 @@ public:
     // The caller has checked WSAStartup. Release the startup lock before
     // calls that can wait (accept, select, and all send/receive variants).
     std::optional<Va> dispatch(std::string_view name, Call& call);
+    // Joins the group of the parent process (an empty path is ignored).
+    void join(const std::string& path);
+    // The group a child process must join. Starts sharing this process's ports.
+    std::string share();
     void request_stop(); // terminal, wakes all waiters before worker join
     void reset();        // final WSACleanup, permits another WSAStartup
 
