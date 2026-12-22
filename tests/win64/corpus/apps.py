@@ -54,6 +54,7 @@ def add_survey_cases():
           "json.dumps({'a':[1,2]}),sqlite3.sqlite_version_info[0],len(zlib.compress(b'a'*999)))")
     doom = ["-iwad", "freedoom1.wad", "-nosound", "-width", "640", "-height", "480", "-warp", "1", "1",
             "+vid_renderer", "0", "+vid_forceddraw", "1"]
+    FFMPEG = "survey/ffmpeg/ffmpeg-9.1-essentials_build"
     extra = {
         # name: (dir, exe, args, seconds, gui)
         "pandoc": ("survey/pandoc/pandoc-3.6", "pandoc.exe", ["--version"], 60, False),
@@ -100,6 +101,26 @@ def add_survey_cases():
         "qview": ("survey/qview/qView", "qView.exe", [], 90, True),
         "flameshot": ("survey/flameshot/flameshot-15.0.0-win64", "bin/flameshot.exe", ["config"], 90, True),
         "copyq": ("survey/copyq/copyq-17.0.0", "copyq.exe", [], 90, False),
+        # Encoders: their own codecs, and the H.264 encoder of Media Foundation.
+        "ffmpeg-encode": (FFMPEG, "bin/ffmpeg.exe", ["-v", "error", "-y", "-i", "C:\\Temp\\in.avi", "-c:v", "libx264", "-c:a", "aac",
+                                                     "C:\\Temp\\ffmpeg.mp4"], 90, False),
+        "ffmpeg-mf": (FFMPEG, "bin/ffmpeg.exe", ["-v", "error", "-y", "-i", "C:\\Temp\\in.avi", "-vf", "scale=320:240", "-c:v", "h264_mf",
+                                                 "-c:a", "aac_mf", "-ar", "44100", "C:\\Temp\\mf.mp4"], 90, False),
+        "handbrake-encode": ("survey/handbrake", "HandBrakeCLI.exe", ["-i", "C:\\Temp\\in.avi", "-o", "C:\\Temp\\handbrake.mkv",
+                                                                      "-e", "x264", "-E", "av_aac"], 120, False),
+        # Players: SDL, Direct3D 9 with WASAPI, and VLC's own choice of outputs.
+        "ffplay": (FFMPEG, "bin/ffplay.exe", ["-v", "error", "-autoexit", "C:\\Temp\\in.avi"], 90, False),
+        "mpv-play": ("survey/mpv", "mpv.exe", ["--no-config", "--vo=direct3d", "--ao=wasapi", "C:\\Temp\\in.avi"], 90, False),
+        "mpv-exclusive": ("survey/mpv", "mpv.exe", ["--no-config", "--vo=direct3d", "--ao=wasapi", "--audio-exclusive=yes",
+                                                    "C:\\Temp\\in.avi"], 90, False),
+        "vlc-play": ("survey/vlc/vlc-3.0.24", "vlc.exe", ["--no-qt-privacy-ask", "--play-and-exit", "C:\\Temp\\in.avi"], 120, False),
+        # Games and emulators.
+        "dosboxx": ("survey/dosboxx", "bin/x64/Release SDL2/dosbox-x.exe", ["-fastlaunch", "-set", "sdl output=surface", "-c", "mount c c:\\temp",
+                    "-c", "c:", "-c", "echo hello from DOS > dos.txt", "-c", "exit"], 90, False),
+        "scummvm-lure": ("survey/scummvm/scummvm-2026.4.0-win32-x86_64", "scummvm.exe", ["--no-fullscreen",
+                         "--path=C:\\Apps\\survey_scummvm_scummvm-2026.4.0-win32-x86_64\\lure", "--auto-detect"], 90, True),
+        "chocolate-doom": ("survey/cdoom", "chocolate-doom.exe", ["-iwad", "freedoom1.wad", "-window", "-warp", "1", "1"], 90, True),
+        "openttd": ("survey/ottd/openttd-16.0-windows-win64", "openttd.exe", ["-r", "640x480", "-m", "win32", "-M", "OpenMSX"], 120, True),
     }
     for name, case in extra.items():
         CASES.setdefault(name, case)
@@ -192,6 +213,10 @@ def wave():
 
 CODE = "// \u05e9\u05dc\u05d5\u05dd \u0645\u0631\u062d\u0628\u0627 \u4f60\u597d\n#include <cstdio>\nint main() { return std::puts(\"text\") < 0; }\n"
 INPUTS = {
+    **{name: {"Temp/in.avi": avi} for name in ("ffmpeg-encode", "ffmpeg-mf", "handbrake-encode", "ffplay", "mpv-play", "mpv-exclusive", "vlc-play")},
+    "dosboxx": {"Temp/.keep": ""},
+    # Without this the game asks whether to leave.
+    "openttd": {"Apps/survey_ottd_openttd-16.0-windows-win64/openttd.cfg": "[gui]\nautosave_on_exit = true\n"},
     "out123-wave": {"Temp/in.wav": wave},
     "out123-wasapi": {"Temp/in.wav": wave},
     "virtualdub-job": {"Temp/in.avi": avi, "Temp/job.vdscript": VDSCRIPT},
@@ -209,7 +234,13 @@ INPUTS = {
 }
 
 # Files a program should write. The report has their sizes.
-OUTPUTS = {"virtualdub-job": ["Temp/small.avi", "Temp/out.wav", "Temp/out.avi"]}
+OUTPUTS = {
+    "virtualdub-job": ["Temp/small.avi", "Temp/out.wav", "Temp/out.avi"],
+    "ffmpeg-encode": ["Temp/ffmpeg.mp4"],
+    "ffmpeg-mf": ["Temp/mf.mp4"],
+    "handbrake-encode": ["Temp/handbrake.mkv"],
+    "dosboxx": ["Temp/dos.txt"],
+}
 
 # Scripted input per GUI case; each line is consumed in order (see
 # --events). The default closes the main window.
@@ -225,6 +256,11 @@ EVENTS = {
     "ditto": "tray menu\nclass=#32768 command 32772\n",
     "mpchc-play": "", # it leaves by itself
     "openmpt-play": "main command 32776\n", # Player > Play; the limit ends the song
+    # Each plays for a while before its window is closed.
+    "scummvm-lure": "wait 20000\nmain close\n",
+    # Close, confirm, and leave the text screen at the end.
+    "chocolate-doom": "wait 15000\nmain close\nwait 1000\nmain close\nwait 4000\nmain close\n",
+    "openttd": "wait 20000\nmain close\n",
 }
 
 # The first run of a program in a prefix may ask a question that later runs do
