@@ -66,7 +66,7 @@ typedef void (*text)(handle,pair,handle,handle,u32);
 #define MATRIX(obj,m) SLOT(put,obj,30)(obj,m)
 #define WRONG_STATE 0x88990001u
 #define STACK 0x88990016u
-#define DOMAIN 0x88990015u
+#define WRONG_FACTORY 0x88990012u
 
 enum { WIDE=96, HIGH=68 };
 static header dib={40,WIDE,-HIGH,1,32};
@@ -160,10 +160,17 @@ int entry(void) {
     SLOT(push_clip,target,45)(target,&clip,1);
     if (SLOT(finish,target,49)(target,&first,&second_tag)!=STACK ||
         first!=0x100000002ull || second_tag!=0x300000004ull) return 13;
+    // Targets of one factory share a device, and so their brushes. Those of
+    // another factory do not take them.
+    static const bounds nothing;
     if (create(factory,&props,&second) || bind(second,dc,&area)) return 14;
     BEGIN(second);
-    FILL(second,&all,brush);
-    if (END(second)!=DOMAIN || RELEASE(second)) return 15;
+    FILL(second,&nothing,brush);
+    if (END(second) || RELEASE(second)) return 15;
+    if (D2D1CreateFactory(0,&factory_id,0,&other) || create(other,&props,&second) || bind(second,dc,&area)) return 14;
+    BEGIN(second);
+    FILL(second,&nothing,brush);
+    if (END(second)!=WRONG_FACTORY || RELEASE(second) || RELEASE(other)) return 15;
     if (!IntersectClipRect(dc,6,5,82,61) || !ExcludeClipRect(dc,14,10,16,11)) return 16;
     BEGIN(target);
     CLEAR(target,&blue);
@@ -246,12 +253,13 @@ int entry(void) {
         create(factory,&props,&second) || bind(second,dc,&area)) return 32;
     BEGIN(second);
     FILL(second,&all,orphan);
-    if (END(second)!=DOMAIN || RELEASE(orphan) || RELEASE(second)) return 33;
+    // The device outlives the target that made the brush.
+    if (END(second) || pixels[20*WIDE+15]!=0xff0000ffu || RELEASE(orphan) || RELEASE(second)) return 33;
     // A deleted or replaced selected surface may not be retained by D2D.
     BEGIN(target);
-    CLEAR(target,&blue);
+    CLEAR(target,&white);
     if (SelectObject(dc,old)!=bitmap || END(target)!=0x8899000cu ||
-        pixels[20*WIDE+15]!=0x80800000u || !DeleteObject(bitmap) || !DeleteDC(dc)) return 25;
+        pixels[20*WIDE+15]!=0xff0000ffu || !DeleteObject(bitmap) || !DeleteDC(dc)) return 25;
     BEGIN(target);
     CLEAR(target,&white);
     if (!END(target) || !bind(target,dc,&area)) return 26;

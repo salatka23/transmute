@@ -1080,6 +1080,10 @@ foreach(program d2d geometry)
             "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" HEADERS "${api_header}")
     win64_integration(m6_${program} ${program})
 endforeach()
+win64_fixture(canvas SOURCE "${gui_tests}/canvas.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/d2d.lib" "${guest_dir}/ole32.lib"
+        "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" HEADERS "${api_header}")
+win64_integration(m6_canvas canvas)
 
 win64_import_library(imm32 "${gui_tests}")
 win64_fixture(ime SOURCE "${gui_tests}/ime.c" SUBSYSTEM windows
