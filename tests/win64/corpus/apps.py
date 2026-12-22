@@ -276,6 +276,8 @@ def run(runner, prefix, name, trace):
 
 
 def main():
+    # A program that starts itself without end must not fill the machine.
+    os.environ.setdefault("TRANSMUTE_MAX_PROCESSES", "64")
     runner, prefix = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
     names = sys.argv[3:] or list(CASES)
     trace = os.environ.get("APPS_TRACE") == "1"

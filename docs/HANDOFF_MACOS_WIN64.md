@@ -1561,6 +1561,7 @@ Most new services are entries of `CoreOps` tables (`service_table.hpp`): a libra
 - **Requests to another process** (`peer.hpp`, answered in `child_control.cpp`): `DuplicateHandle` in both directions, suspending threads, thread contexts, memory. A child answers on its link to the parent. Any other process opens a socket, its station, when somebody first asks for it.
 - **Jobs live in the arena** with their members, so a job, its limits and `KILL_ON_JOB_CLOSE` survive the process that made it. Children join the jobs of their parent. Messages wait in the job until the process with the completion port takes them. Record the exit code (`condemn`) before you kill a process, because another one may notice the end first.
 - **What does not travel:** completion ports, registry keys, tokens and sockets. A child misses such a handle.
+- **Limit for tests.** `TRANSMUTE_MAX_PROCESSES` bounds the runners alive in one process group; beyond it `CreateProcess` fails with error 1450 and a message on stderr. It is off by default. CTest, `winetest.py` and `apps.py` set 64.
 - **Fixtures of the corpus have no C runtime**, so `main` is the raw entry point and gets no `argc` and `argv`. Take the role of a child from `GetCommandLineA`, mark children through an environment variable, and end with an error when the role is unknown. A fixture that took its role from `argv` once started itself until the machine had no process left.
 
 ### Debugging

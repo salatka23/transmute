@@ -112,12 +112,12 @@ add_test(NAME win64_corpus_winsock
 set_tests_properties(win64_corpus_winsock PROPERTIES TIMEOUT 20)
 
 win64_import_library(fx_native "${corpus_local}")
-foreach(name messages native os_version random completion providers certificates duplicate page_targets stdio topology hot_paths placeholders child_control shlwapi base_apps ole_objects media_timers file_rules http_local late_services sync_rules shared_handles)
+foreach(name messages native os_version random completion providers certificates duplicate page_targets stdio topology hot_paths placeholders child_control shlwapi base_apps ole_objects media_timers file_rules http_local late_services sync_rules shared_handles process_limit)
     win64_fixture("fx_${name}" SOURCE "${corpus_local}/${name}.c" ENTRY main
         HEADERS "${corpus_local}/compat.h" "${corpus_local}/exceptions.h"
         LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib" "${guest_dir}/fx_native.lib")
     set(installed)
-    if(name MATCHES "^(child_control|base_apps|shared_handles)$") # they use their own file
+    if(name MATCHES "^(child_control|base_apps|shared_handles|process_limit)$") # they use their own file
         set(installed --installed)
     endif()
     add_test(NAME "win64_corpus_${name}"
@@ -127,6 +127,7 @@ foreach(name messages native os_version random completion providers certificates
     set_tests_properties("win64_corpus_${name}" PROPERTIES TIMEOUT 20)
 endforeach()
 set_tests_properties(win64_corpus_shared_handles PROPERTIES TIMEOUT 60)
+set_tests_properties(win64_corpus_process_limit PROPERTIES ENVIRONMENT "TRANSMUTE_MAX_PROCESSES=4")
 add_dependencies(win64_fixture_fx_late_services win64_fixture_fxcorpus_dll)
 set_tests_properties(win64_corpus_hot_paths PROPERTIES TIMEOUT 120)
 

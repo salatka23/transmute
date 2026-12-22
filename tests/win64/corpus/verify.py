@@ -25,6 +25,8 @@ for mode in ("interp", "jit"):
         start = time.perf_counter()
         run = subprocess.run([runner, "--engine", mode, "--stats", "--prefix", root,
                               "--limit", "500000000", program],
+                             # Other tests must not count towards this one's limit.
+                             start_new_session=case == "process_limit",
                              capture_output=True, timeout=180)
         ms = 1000 * (time.perf_counter() - start)
         output = run.stdout.decode().replace("\r\n", "\n")
@@ -32,7 +34,7 @@ for mode in ("interp", "jit"):
             print("".join(unified_diff(answer.splitlines(True), output.splitlines(True),
                                        str(expected), mode)), file=sys.stderr)
             raise SystemExit(f"{mode}: exit={run.returncode}, {run.stderr.decode()}")
-        stats = json.loads(run.stderr)
+        stats = json.loads(run.stderr.splitlines()[-1]) # after any messages
         assert stats["services"] > 0
         if mode == "jit":
             assert stats["jit_instructions"] and not stats["fallback"]

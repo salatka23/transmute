@@ -6,6 +6,7 @@
 
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <mach-o/dyld.h>
 #include <spawn.h>
 #include <signal.h>
@@ -21,6 +22,7 @@
 #include <thread>
 #include <cerrno>
 #include <climits>
+#include <cstdio>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -66,6 +68,30 @@ bool runner_child() {
     else if (err == E2BIG || err == ENAMETOOLONG) code = 206;
     else if (err == EINVAL) code = 87;
     throw FileError(code, operation);
+}
+
+// TRANSMUTE_MAX_PROCESSES bounds the runners alive in this process group. It
+// protects the machine from a test that starts itself without end; without
+// the variable there is no limit, as on Windows.
+void check_process_limit() {
+    const char* setting = std::getenv("TRANSMUTE_MAX_PROCESSES");
+    const auto limit = setting ? std::strtoul(setting,nullptr,10) : 0;
+    if (!limit) return;
+    std::vector<pid_t> ids(8192);
+    const int bytes = proc_listpids(PROC_PGRP_ONLY,static_cast<std::uint32_t>(getpgrp()),
+                                    ids.data(),static_cast<int>(ids.size()*sizeof(pid_t)));
+    if (bytes <= 0) fail("count processes");
+    ids.resize(static_cast<std::size_t>(bytes)/sizeof(pid_t));
+    std::array<char,PROC_PIDPATHINFO_MAXSIZE> mine{}, other{};
+    if (proc_pidpath(getpid(),mine.data(),mine.size()) <= 0) fail("runner path");
+    // A process that has ended but is not yet reaped has no path.
+    const auto live = std::ranges::count_if(ids,[&](pid_t id) {
+        return id > 0 && proc_pidpath(id,other.data(),other.size()) > 0 && !std::strcmp(mine.data(),other.data());
+    });
+    if (static_cast<unsigned long>(live) < limit) return;
+    std::fprintf(stderr,"transmute-win64: CreateProcess refused: %ld processes are alive and "
+                        "TRANSMUTE_MAX_PROCESSES is %lu\n",static_cast<long>(live),limit);
+    throw FileError(1450,"process limit of this run"); // ERROR_NO_SYSTEM_RESOURCES
 }
 
 struct Fd {
@@ -604,6 +630,7 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
                                     std::uint32_t guest_id, int identifiers, bool suspended,
                                     std::shared_ptr<Shared> arena, Shared::Ref place,
                                     std::vector<Inherited> handles) {
+    check_process_limit();
     std::uint32_t length{};
     _NSGetExecutablePath(nullptr, &length);
     std::vector<char> host(length);
@@ -614,7 +641,7 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
 
     // Spawn only this executable. No shell, PATH search, arbitrary dylib
     // environment or unrelated open descriptors are inherited. The time zone
-    // chosen for a run holds for its whole process tree.
+    // and the process limit chosen for a run hold for its whole process tree.
     std::vector<char*> argv{host.data()};
     for (auto& arg : arguments) argv.push_back(arg.data());
     argv.push_back(path.data());
@@ -622,8 +649,11 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     char marker[] = "TRANSMUTE_WIN64_CHILD=1";
     const char* zone = std::getenv("TRANSMUTE_TIME_ZONE");
     std::string fixed_zone = std::string("TRANSMUTE_TIME_ZONE=")+(zone ? zone : "");
+    const char* most = std::getenv("TRANSMUTE_MAX_PROCESSES");
+    std::string process_limit = std::string("TRANSMUTE_MAX_PROCESSES=")+(most ? most : "");
     std::vector<char*> env{marker};
     if (zone) env.push_back(fixed_zone.data());
+    if (most) env.push_back(process_limit.data());
     env.push_back(nullptr);
     auto status = private_pipe();
     auto report = duplicate(status[1].value);
