@@ -137,6 +137,7 @@ struct CoreOps {
     };
 
     static std::span<const Entry> pmr();        // msvcp_memory.cpp
+    static std::span<const Entry> system_tools(); // system_tools.cpp
     static std::span<const Entry> kernel();     // kernel_apps.cpp
     static std::span<const Entry> dns();        // dnsapi.cpp
     static std::span<const Entry> accounts();   // accounts.cpp

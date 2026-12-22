@@ -22,8 +22,10 @@ for mode in ("interp", "jit"):
         if installed:
             program = Path(root) / fixture.name
             shutil.copyfile(fixture, program)
+        # A prefix that the runner creates has the folders of Windows.
+        prefix = Path(root) / "new" if case == "registry_tools" else root
         start = time.perf_counter()
-        run = subprocess.run([runner, "--engine", mode, "--stats", "--prefix", root,
+        run = subprocess.run([runner, "--engine", mode, "--stats", "--prefix", prefix,
                               "--limit", "500000000", program],
                              # Other tests must not count towards this one's limit.
                              start_new_session=case == "process_limit",

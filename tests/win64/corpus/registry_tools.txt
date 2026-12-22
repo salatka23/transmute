@@ -1,0 +1,23 @@
+Operation completed.
+add: 0
+Operation completed.
+add: 0
+text: type 1, two words
+number: number 32
+Operation completed.
+export: 0
+Operation completed.
+delete: 0
+text: error 2
+missing: 1
+import: 0
+text: type 1, two words
+number: number 32
+Operation completed.
+copy: 0
+
+HKEY_CURRENT_USER\Software\Tools\Copy
+    number    REG_DWORD    0x20
+
+query: 0
+no program: -2

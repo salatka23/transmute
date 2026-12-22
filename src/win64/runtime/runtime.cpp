@@ -7,6 +7,7 @@
 #include "win64/runtime/text.hpp"
 #include "win64/host/darwin/process.hpp"
 #include "win64/runtime/fallback_services.hpp"
+#include "win64/runtime/system_tools.hpp"
 #include "win64/runtime/thread_pool.hpp"
 #include "win64/runtime/nt_io.hpp"
 #include "win64/runtime/urls.hpp"
@@ -48,6 +49,7 @@ Runtime::Runtime(Launch options)
     // profile and temporary directories before writing configuration.
     if (std::error_code error; options_.new_prefix && std::filesystem::is_directory(options_.prefix,error))
         create_folders(options_.prefix);
+    system_tools::install(options_.prefix);
     if (!options_.cwd.empty()) files_.set_current_directory(utf16(options_.cwd));
     environment();
     // Inherited launch information is available after environment setup.

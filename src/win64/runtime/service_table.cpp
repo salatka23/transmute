@@ -23,7 +23,7 @@ const CoreOps::Entry* CoreOps::find(std::string_view library, std::string_view n
     static const auto table = [] {
         std::unordered_map<Key,const Entry*,KeyHash> result;
         std::string twice;
-        for (const auto list : {pmr(),kernel(),dns(),accounts(),desktop(),winrt(),pool(),icu(),
+        for (const auto list : {pmr(),system_tools(),kernel(),dns(),accounts(),desktop(),winrt(),pool(),icu(),
                                 nt_objects(),nt_rtl(),nt_registry(),nt_files(),security(),logons(),icons(),
                                 crt(),crt_multibyte(),crt_apps(),complex_math(),
                                 cng(),capi(),crypt_text(),cert_keys(),platform_apps(),dbghelp(),address_space(),child_control(),handles(),libraries(),resource_update(),base_apps(),

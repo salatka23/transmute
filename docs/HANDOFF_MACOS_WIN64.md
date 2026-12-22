@@ -1564,6 +1564,14 @@ Most new services are entries of `CoreOps` tables (`service_table.hpp`): a libra
 - **Limit for tests.** `TRANSMUTE_MAX_PROCESSES` bounds the runners alive in one process group; beyond it `CreateProcess` fails with error 1450 and a message on stderr. It is off by default. CTest, `winetest.py` and `apps.py` set 64.
 - **Fixtures of the corpus have no C runtime**, so `main` is the raw entry point and gets no `argc` and `argv`. Take the role of a child from `GetCommandLineA`, mark children through an environment variable, and end with an error when the role is unknown. A fixture that took its role from `argv` once started itself until the machine had no process left.
 
+### Programs that belong to Windows
+
+`system_tools.cpp` has a table of programs that others start by name. `install` writes a generated stub for each into a prefix with a system folder. The stub calls one service of the runtime, `TransmuteSystemTool`, with its index, and the tool itself is C++ that uses the same exports as a guest. To add a program, add a row and a function.
+
+- `reg.exe`: add, delete, query, copy, export and import. `regedit.exe`: import (`/s`, `/i`), export (`/e`) and `/d`, without a window. Both read REGEDIT4 and version 5.00 files (`registry_tools.cpp`).
+- Exports list values by name. Windows lists them in the order of creation, which our registry does not keep.
+- Still missing: `cmd.exe`, `msiexec.exe`, `regsvr32.exe`, `rundll32.exe`, `taskkill.exe` and others.
+
 ### Debugging
 
 - `--trace-children` traces the whole process tree. `--process-id N` fixes the first process id.
