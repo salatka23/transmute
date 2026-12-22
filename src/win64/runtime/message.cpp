@@ -235,6 +235,7 @@ unsigned dos_error(unsigned status) {
     case 0xc00000bb: return 50;
     case 0xc0000101: return 145;
     case 0xc0000103: return 267;
+    case 0xc000012d: return 1455;
     case 0xc0000120: return 995;
     case 0xc0000135: return 126;
     case 0xc0000139: return 127;

@@ -1,0 +1,13 @@
+limit 256, available is less: 1
+malloc of 279 GB: 0
+heap block: 0
+commit: 0, error 1455
+reserve: 1
+commit in it: 0, error 1455
+150 MB: 1
+the same pages again: 1
+150 MB more: 0, error 1455
+decommit: 1
+then: 1
+release: 1
+blocks one after the other: 20

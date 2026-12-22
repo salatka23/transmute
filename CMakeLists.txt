@@ -380,13 +380,17 @@ if(BUILD_TESTING AND ALCHEMY_CLANG)
     endif()
 endif()
 
-# A program that starts itself without end must not fill the machine.
+# A program that starts itself without end, or asks for memory without end,
+# must not fill the machine.
 if(BUILD_TESTING AND APPLE)
     get_property(all_tests DIRECTORY PROPERTY TESTS)
     foreach(test IN LISTS all_tests)
         get_property(settings TEST "${test}" PROPERTY ENVIRONMENT)
         if(NOT settings MATCHES "TRANSMUTE_MAX_PROCESSES")
             set_property(TEST "${test}" APPEND PROPERTY ENVIRONMENT "TRANSMUTE_MAX_PROCESSES=64")
+        endif()
+        if(NOT settings MATCHES "TRANSMUTE_COMMIT_LIMIT")
+            set_property(TEST "${test}" APPEND PROPERTY ENVIRONMENT "TRANSMUTE_COMMIT_LIMIT=8192")
         endif()
     endforeach()
 endif()

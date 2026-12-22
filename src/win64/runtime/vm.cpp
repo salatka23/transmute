@@ -2,10 +2,12 @@
 #include "win64/runtime/small_heap.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/host/darwin/metrics.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <functional>
 #include <map>
 #include <unordered_map>
 #include <mutex>
@@ -39,6 +41,7 @@ constexpr Word targets_modifier = 0x40000000;
 // PAGE_NOCACHE and PAGE_WRITECOMBINE belong to a whole allocation. They only
 // describe how a processor caches it, so they are remembered and reported.
 constexpr Word cache_modifiers = 0x600;
+constexpr Word commitment_limit = 1455;
 constexpr Word invalid_handle = 6, no_memory = 8, invalid_parameter = 87, invalid_address = 487, no_access = 998;
 constexpr Word heap_zero = 8, heap_in_place = 16;
 // What NtFreeVirtualMemory returns. VirtualFree has fewer error codes.
@@ -156,6 +159,23 @@ void copy_range(Memory& memory, Va destination, Va source, Va size) {
     }
 }
 
+// Windows promises storage for every committed page, so a commit beyond
+// memory and page file fails. `left` only falls; what was freed counts again
+// once it runs out and everything is added up anew.
+struct CommitBudget {
+    std::function<Va()> used;
+    Va left{};
+    bool take(Va size) {
+        if (size > left) {
+            const auto total = used(), limit = host::commit_limit();
+            left = limit > total ? limit - total : 0;
+            if (size > left) return false;
+        }
+        left -= size;
+        return true;
+    }
+};
+
 // PAGE_NOACCESS is a valid committed protection. Reservation state therefore
 // cannot be inferred from access bits. Store boundaries rather than one entry
 // per guest page so a large sparse reservation stays cheap.
@@ -193,6 +213,17 @@ struct Reservation {
         const auto run = std::prev(runs.upper_bound(address));
         const auto after = std::next(run);
         return run->second == State::Committed && (after == runs.end() || after->first >= stop);
+    }
+
+    // Committed bytes in the range.
+    Va charge(Va address, Va stop) const {
+        Va total = 0;
+        for (auto run = std::prev(runs.upper_bound(address)); run != runs.end() && run->first < stop; ++run) {
+            const auto next = std::next(run);
+            const auto last = std::min(stop, next == runs.end() ? end : next->first);
+            if (run->second == State::Committed) total += last - std::max(address, run->first);
+        }
+        return total;
     }
 
     void change(Memory& memory, Va address, Va stop, bool make_accessible, unsigned rights = None) {
@@ -242,6 +273,7 @@ struct Heap {
     };
     bool fixed{}, serialized{true};
     unsigned rights{};
+    CommitBudget* budget{};
     std::map<Va, Va> chunks;
     std::map<Va, Block> blocks;
     std::map<Va, Available> free;
@@ -280,7 +312,7 @@ struct Heap {
 
     Va grow(Memory& memory, Va size, bool first) {
         const auto base = free_address(memory, heap_start, vm_start, size);
-        if (!base) return 0;
+        if (!base || !budget->take(size)) return 0;
         memory.map(base, size, rights);
         chunks.emplace(base, size);
         // Keep the handle distinct from every guest allocation.
@@ -405,6 +437,17 @@ struct VirtualMemory::Impl {
     SmallHeap small;
     static constexpr Va run_growth = 1u << 20;
 
+    CommitBudget budget{[this] {
+        Va total = 0;
+        for (const auto& [address, r] : reservations) total += r.charge(address, r.end);
+        for (const auto& [_, heap] : heaps)
+            for (const auto& [chunk, size] : heap.chunks) total += size;
+        return total;
+    }};
+    void take(Va size) {
+        if (!budget.take(size)) throw Failure{commitment_limit};
+    }
+
     explicit Impl(Memory& memory) : memory(memory), small(memory, heap_start, vm_start) {
         if (create_heap(0, 0, 0) != process_heap) throw std::runtime_error("process heap address unavailable");
     }
@@ -425,6 +468,7 @@ struct VirtualMemory::Impl {
         heap.serialized = !(flags & 1); // HEAP_NO_SERIALIZE
         heap.rights = Read | Write;
         if (flags & 0x40000) heap.rights |= Execute;
+        heap.budget = &budget;
         const auto size = maximum ? up(maximum) : up(std::max<Va>(initial, granule), granule);
         const auto handle = heap.grow(memory, size, true);
         if (!handle) throw Failure{no_memory};
@@ -499,7 +543,10 @@ struct VirtualMemory::Impl {
             const auto rights = access(protect);
             const auto it = placeholder(address, length);
             const bool committed = type & commit;
-            if (committed) memory.protect(address, length, rights);
+            if (committed) {
+                take(length);
+                memory.protect(address, length, rights);
+            }
             it->second = Reservation{address + length, protect,
                 {{address, committed ? State::Committed : State::Reserved}}, {}, Reservation::Kind::Replacement};
             if (committed && (protect & targets_modifier)) it->second.mark_targets(address, address + length, true);
@@ -531,6 +578,7 @@ struct VirtualMemory::Impl {
             }
             if (it == reservations.end() || it->second.end < stop ||
                 it->second.kind == Reservation::Kind::Placeholder) throw Failure{invalid_address};
+            take(stop - begin - it->second.charge(begin, stop));
             it->second.change(memory, begin, stop, true, rights);
             if (rights & Execute) it->second.mark_targets(begin,stop,protect & targets_modifier);
             return begin;
@@ -555,6 +603,7 @@ struct VirtualMemory::Impl {
             if (!begin) throw Failure{no_memory};
         }
         const bool committed = type & commit;
+        if (committed) take(size);
         Reservation info{begin + size, protect, {{begin, committed ? State::Committed : State::Reserved}}, {}};
         if (committed && (protect & targets_modifier)) info.mark_targets(begin,info.end,true);
         if (holds) info.kind = Reservation::Kind::Placeholder;

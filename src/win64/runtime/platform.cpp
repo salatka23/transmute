@@ -606,8 +606,9 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         const auto metrics = host::metrics();
         const Va total = metrics.total, free = std::min(metrics.total,metrics.available);
         const Va load = total ? 100 - 100 * free / total : 0;
+        const Va limit = host::commit_limit(), used = total - free;
         constexpr Va user = address_max - 65535;
-        m.write(p,std::array<Va,7>{56 | (load<<32),total,free,total,free,user,user});
+        m.write(p,std::array<Va,7>{56 | (load<<32),total,free,limit,limit > used ? limit - used : 0,user,user});
         return 0;
     }
     if (name == "GlobalMemoryStatusEx") {
@@ -617,8 +618,10 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         if (!metrics.total) return fail(31);
         const Va free = std::min(metrics.total,metrics.available);
         const Va load = 100 - 100 * free / metrics.total;
+        // The "page file" is what can be committed, memory included.
+        const Va limit = host::commit_limit(), used = metrics.total - free;
         constexpr Va user = address_max - 65535;
-        m.write(p,std::array<Va,8>{64 | (load<<32),metrics.total,free,metrics.total,free,user,user,0});
+        m.write(p,std::array<Va,8>{64 | (load<<32),metrics.total,free,limit,limit > used ? limit - used : 0,user,user,0});
         return 1;
     }
     if (name == "GetProcessAffinityMask" || name == "SetProcessAffinityMask" ||

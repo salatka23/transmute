@@ -35,6 +35,7 @@ Word status_from_error(Word error) {
     case 5: return 0xc0000022;
     case 6: return 0xc0000008;
     case 8: return 0xc0000017;
+    case 1455: return 0xc000012d;
     case 32: return 0xc0000043;
     case 33: return 0xc0000054;
     case 38: return end_of_file;

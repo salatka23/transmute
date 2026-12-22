@@ -31,7 +31,7 @@ target_compile_options(win64_engine PRIVATE -Wall -Wextra -Wpedantic)
 add_library(win64_seh src/win64/abi/seh.cpp src/win64/abi/jump.cpp src/win64/abi/cxx_eh.cpp)
 target_link_libraries(win64_seh PUBLIC win64_engine win64_pe)
 target_compile_options(win64_seh PRIVATE -Wall -Wextra -Wpedantic)
-add_library(win64_vm src/win64/runtime/vm.cpp src/win64/runtime/small_heap.cpp)
+add_library(win64_vm src/win64/runtime/vm.cpp src/win64/runtime/small_heap.cpp src/win64/host/darwin/metrics.cpp)
 target_link_libraries(win64_vm PUBLIC win64_engine)
 target_compile_options(win64_vm PRIVATE -Wall -Wextra -Wpedantic)
 add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.cpp
@@ -123,7 +123,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/interfaces.cpp src/win64/runtime/http_client.cpp src/win64/runtime/cookies.cpp src/win64/runtime/http_apps.cpp src/win64/host/darwin/tls.cpp
     src/win64/runtime/message.cpp src/win64/runtime/urls.cpp
     src/win64/runtime/platform.cpp src/win64/runtime/locale.cpp
-    src/win64/runtime/locales.cpp src/win64/runtime/collation.cpp src/win64/host/darwin/metrics.cpp
+    src/win64/runtime/locales.cpp src/win64/runtime/collation.cpp
     src/win64/host/darwin/cache.cpp src/win64/host/darwin/digest.cpp src/win64/host/darwin/crypto.cpp src/win64/host/darwin/decimal.cpp
     src/win64/runtime/shell.cpp src/win64/runtime/environment.cpp
     src/win64/runtime/clipboard.cpp src/win64/runtime/com_clipboard.cpp src/win64/runtime/com_drag.cpp

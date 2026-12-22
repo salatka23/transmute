@@ -84,7 +84,8 @@ class Prefix:
     def env(self):
         # Results must not depend on where the machine is; a zone given by the caller holds.
         # A unit that starts itself without end must not fill the machine.
-        return {"TRANSMUTE_TIME_ZONE": "UTC", "TRANSMUTE_MAX_PROCESSES": "64", **os.environ, "HOME": str(self.home), "CFFIXED_USER_HOME": str(self.home)}
+        return {"TRANSMUTE_TIME_ZONE": "UTC", "TRANSMUTE_MAX_PROCESSES": "64",
+                "TRANSMUTE_COMMIT_LIMIT": "8192", **os.environ, "HOME": str(self.home), "CFFIXED_USER_HOME": str(self.home)}
 
     def clone(self):
         with self.lock:

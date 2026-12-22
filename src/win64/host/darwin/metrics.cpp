@@ -1,6 +1,7 @@
 #include "win64/host/darwin/metrics.hpp"
 
 #include <cstddef>
+#include <cstdlib>
 #include <chrono>
 #include <mach/mach.h>
 #include <sys/resource.h>
@@ -24,6 +25,18 @@ Metrics metrics() {
         result.user_100ns = ticks(used.ru_utime);
     }
     return result;
+}
+
+std::uint64_t commit_limit() {
+    static const std::uint64_t limit = [] {
+        if (const char* setting = std::getenv("TRANSMUTE_COMMIT_LIMIT"))
+            if (const auto mib = std::strtoull(setting,nullptr,10); mib && mib < 1ull << 32) return std::uint64_t{mib} << 20;
+        std::uint64_t memory = 0;
+        std::size_t n = sizeof(memory);
+        if (sysctlbyname("hw.memsize",&memory,&n,nullptr,0) != 0 || !memory) memory = std::uint64_t{8} << 30;
+        return 2 * memory;
+    }();
+    return limit;
 }
 
 namespace {

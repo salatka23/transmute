@@ -723,19 +723,17 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
 
     // Spawn only this executable. No shell, PATH search, arbitrary dylib
     // environment or unrelated open descriptors are inherited. The time zone
-    // and the process limit chosen for a run hold for its whole process tree.
+    // and the limits chosen for a run hold for its whole process tree.
     std::vector<char*> argv{host.data()};
     for (auto& arg : arguments) argv.push_back(arg.data());
     argv.push_back(path.data());
     argv.push_back(nullptr);
     char marker[] = "TRANSMUTE_WIN64_CHILD=1";
-    const char* zone = std::getenv("TRANSMUTE_TIME_ZONE");
-    std::string fixed_zone = std::string("TRANSMUTE_TIME_ZONE=")+(zone ? zone : "");
-    const char* most = std::getenv("TRANSMUTE_MAX_PROCESSES");
-    std::string process_limit = std::string("TRANSMUTE_MAX_PROCESSES=")+(most ? most : "");
+    std::vector<std::string> settings;
+    for (const char* name : {"TRANSMUTE_TIME_ZONE","TRANSMUTE_MAX_PROCESSES","TRANSMUTE_COMMIT_LIMIT"})
+        if (const char* value = std::getenv(name)) settings.push_back(std::string(name)+"="+value);
     std::vector<char*> env{marker};
-    if (zone) env.push_back(fixed_zone.data());
-    if (most) env.push_back(process_limit.data());
+    for (auto& setting : settings) env.push_back(setting.data());
     env.push_back(nullptr);
     auto status = private_pipe();
     auto report = duplicate(status[1].value);
