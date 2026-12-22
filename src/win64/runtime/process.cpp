@@ -7,6 +7,7 @@
 #include "win64/runtime/environment.hpp"
 #include "win64/runtime/named_pipes.hpp"
 #include "win64/runtime/jobs.hpp"
+#include "win64/runtime/object_names.hpp"
 
 #include <algorithm>
 #include <array>
@@ -293,6 +294,7 @@ struct ProcessApi::Impl {
     Va limit;
     Environment* environment;
     bool wait_children{}, host_network{};
+    std::function<std::string()> network_group;
     std::vector<std::string> d3d_routes;
     std::vector<ChildPtr> supervised;
     NamedPipes named;
@@ -310,7 +312,8 @@ struct ProcessApi::Impl {
     // Every live job, named jobs, and the jobs this process belongs to.
     // Children launched here join this process's jobs unless they break away.
     std::vector<std::weak_ptr<Job>> jobs;
-    std::map<std::u16string,std::weak_ptr<Job>> job_names;
+    ObjectNames own_names;
+    ObjectNames* names{&own_names}; // the process's, once bound
     std::vector<std::weak_ptr<Job>> own_jobs;
     std::shared_ptr<DebugState> debug = std::make_shared<DebugState>();
     // Guest handle state must never close or modify the runner's file descriptors.
@@ -321,7 +324,7 @@ struct ProcessApi::Impl {
     Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env, bool wait_children,
          CompletionPorts* ports)
         : files(files), prefix(std::filesystem::absolute(prefix)), mode(mode), limit(limit),
-          environment(env), wait_children(wait_children), named(ports), ports(ports) {}
+          environment(env), wait_children(wait_children), named(ports,files), ports(ports) {}
 
     Va add(Object object) {
         if (handles.size() >= handle_limit - first_handle) throw FileError(4, "process handle table full");
@@ -336,6 +339,32 @@ struct ProcessApi::Impl {
         auto it = handles.find(token);
         if (it == handles.end()) throw FileError(6, "invalid process handle");
         return it->second;
+    }
+
+    Streams file_streams;
+
+    // What a child gets for one of its standard handles. Windows copies the
+    // value without looking at it, so a handle that the child cannot use
+    // never fails CreateProcess: the child's own I/O fails or finds nothing.
+    darwin::Redirect redirect(Va token, unsigned index, bool inherits) {
+        const bool in = index == 0;
+        if (!token || token == UINT64_MAX || !inherits) return {};
+        if (token >= 0x100 && token <= 0x102) {
+            if (!(standard[token - 0x100].value_or(0) & inherit) || (token == 0x100) != in || (in && !input)) return {};
+            return {{}, static_cast<int>(token - 0x100), {}};
+        }
+        if (NamedPipes::owns(token)) {
+            try { return {named.redirect(token,in), -1, {}}; }
+            catch (const FileError&) { return {}; }
+        }
+        const auto it = handles.find(token);
+        if (it == handles.end()) return {{}, -1, file_streams ? file_streams(token,in) : nullptr};
+        const auto& object = it->second;
+        if (!(object.flags & inherit) || !(object.access & (in ? 0x90000001u : 0x50000006u))) return {};
+        if (object.stream >= 0)
+            return (object.stream == 0) == in && (!in || input) ? darwin::Redirect{{}, object.stream, {}} : darwin::Redirect{};
+        if (!object.pipe || object.pipe->readable() != in) return {};
+        return {object.pipe, -1, {}};
     }
 
     Va standard_token(Memory& memory, unsigned index) const {
@@ -483,14 +512,24 @@ struct ProcessApi::Impl {
         return result;
     }
 
+    // Every handle to a job shares one JobHandle.
+    std::shared_ptr<JobHandle> new_job(const std::u16string& path) {
+        auto job = std::make_shared<Job>(ports);
+        jobs.push_back(job);
+        auto handle = std::make_shared<JobHandle>(std::move(job));
+        if (!path.empty()) names->insert(path,ObjectType::Job,handle);
+        return handle;
+    }
+
     Va job_api(std::string_view name, Call& call) {
         const auto token = call.arg(0);
         auto& m = call.memory;
-        auto job_name = [&](Va address) {
-            const bool wide = name.ends_with('W');
-            auto text = wide ? call.wide(address) : utf16(call.narrow(address));
-            if (text.starts_with(u"Global\\") || text.starts_with(u"Local\\")) text.erase(0,text.find(u'\\')+1);
-            return text;
+        auto find_name = [&](Va address) {
+            const auto text = name.ends_with('W') ? call.wide(address) : utf16(call.narrow(address));
+            auto found = names->find_win32(text);
+            if (found.status) throw FileError(ObjectNames::win32_error(found.status),"job name");
+            if (found.type != ObjectType::None && found.type != ObjectType::Job) throw FileError(6,"not a job");
+            return found;
         };
         if (name.starts_with("CreateJobObject") || name.starts_with("OpenJobObject")) {
             const bool open = name.starts_with("OpenJobObject");
@@ -500,31 +539,23 @@ struct ProcessApi::Impl {
                 if (Dword(call.arg(0)) & 0x12000000u) object.access = UINT32_MAX;
                 object.flags = call.arg(1) ? inherit : 0;
                 if (!call.arg(2)) throw FileError(87,"missing job name");
-                const auto found = job_names.find(job_name(call.arg(2)));
-                std::shared_ptr<Job> job;
-                if (found == job_names.end() || !(job = found->second.lock())) throw FileError(2,"no such job");
-                object.job = std::make_shared<JobHandle>(std::move(job));
+                const auto found = find_name(call.arg(2));
+                if (!found.object) throw FileError(2,"no such job");
+                object.job = std::static_pointer_cast<JobHandle>(found.object);
                 return add(std::move(object));
             }
             // Some callers pass a zero-initialized SECURITY_ATTRIBUTES
             // instead of nullptr for the default, non-inheritable job.
             if (token && (m.read<Dword>(token) || m.read<Va>(token+8) || m.read<Dword>(token+16)))
                 object.flags = inheritance(m,token);
-            std::shared_ptr<Job> job;
-            std::u16string label;
+            std::u16string path;
             if (call.arg(1)) {
-                label = job_name(call.arg(1));
-                if (label.find(u'\\') != label.npos) throw FileError(161,"invalid job name");
-                const auto found = job_names.find(label);
-                if (found != job_names.end()) job = found->second.lock();
+                const auto found = find_name(call.arg(1));
+                path = found.path;
+                object.job = std::static_pointer_cast<JobHandle>(found.object);
             }
-            const bool existed = job != nullptr;
-            if (!job) {
-                job = std::make_shared<Job>(ports);
-                jobs.push_back(job);
-                if (!label.empty()) job_names[label] = job;
-            }
-            object.job = std::make_shared<JobHandle>(std::move(job));
+            const bool existed = object.job != nullptr;
+            if (!existed) object.job = new_job(path);
             const auto handle = add(std::move(object));
             call.error(existed ? 183 : 0); // ERROR_ALREADY_EXISTS
             return handle;
@@ -837,32 +868,10 @@ struct ProcessApi::Impl {
         const bool redirected = m.read<Dword>(startup + 60) & 0x100;
         for (unsigned index = 0; index < streams.size(); ++index) {
             const auto token = redirected ? m.read<Va>(startup + 80 + 8 * index) : standard_token(m,index);
-            if (!token || token == UINT64_MAX) continue; // a null standard handle becomes /dev/null
-            if (!redirected && !arg(4) && (token < 0x100 || token > 0x102)) continue;
-            if (token >= 0x100 && token <= 0x102) {
-                if (!redirected && !(standard[token - 0x100].value_or(0) & inherit)) continue;
-                if ((redirected && !arg(4)) || !(standard[token - 0x100].value_or(0) & inherit))
-                    throw FileError(6, "standard stream is not inheritable");
-                if ((token == 0x100) != (index == 0)) throw FileError(6, "invalid standard stream direction");
-                if (index != 0 || input) streams[index].standard = static_cast<int>(token - 0x100);
-                continue;
-            }
-            if (NamedPipes::owns(token)) {
-                if (!arg(4)) throw FileError(6,"named pipe inheritance disabled");
-                streams[index].pipe = named.redirect(token,index == 0);
-                continue;
-            }
-            const auto& object = get(token);
-            if (!arg(4) || !(object.flags & inherit) || !(object.access & (index ? 0x50000006u : 0x90000001u)))
-                throw FileError(6, "unavailable inherited stream");
-            if (object.stream >= 0) {
-                if ((index == 0) != (object.stream == 0)) throw FileError(6,"wrong stream direction");
-                if (index != 0 || input) streams[index].standard = object.stream;
-            } else {
-                if (!object.pipe || object.pipe->readable() != (index == 0))
-                    throw FileError(6, "invalid inherited pipe");
-                streams[index].pipe = object.pipe;
-            }
+            // Without STARTF_USESTDHANDLES a console program shares its
+            // parent's console streams even when it inherits no handles.
+            const bool console_stream = !redirected && token >= 0x100 && token <= 0x102;
+            streams[index] = redirect(token,index,arg(4) || console_stream);
         }
         if (handles.size() > handle_limit - first_handle - 2) throw FileError(4, "process handle table full");
         auto block = arg(6) ? Environment::read_block(m, arg(6), Dword(arg(5)) & 0x400u)
@@ -874,6 +883,9 @@ struct ProcessApi::Impl {
         if (host_network) {
             arguments.push_back("--network");
             arguments.push_back("host");
+        } else if (network_group) {
+            arguments.push_back("--network-group");
+            arguments.push_back(network_group());
         }
         for (const auto& route : d3d_routes) {
             arguments.push_back("--d3d");
@@ -1062,7 +1074,7 @@ struct ProcessApi::Impl {
         }
         // No other table owns process handles: anything else, including a
         // null handle from a failed CreateProcess, is invalid.
-        if (name == "GetExitCodeProcess" && (handle < first_handle || handle >= handle_limit))
+        if ((name == "GetExitCodeProcess" || name == "GetProcessId") && (handle < first_handle || handle >= handle_limit))
             throw FileError(6, "not a process handle");
         if (handle < first_handle || handle >= handle_limit) return std::nullopt;
         auto& object = get(handle);
@@ -1224,10 +1236,48 @@ void ProcessApi::set_console_subsystem(bool console) {
     std::lock_guard lock(impl_->mutex);
     impl_->console_subsystem = console;
 }
-void ProcessApi::inherit_network(bool host) { impl_->host_network = host; }
+void ProcessApi::inherit_network(bool host, std::function<std::string()> group) {
+    impl_->host_network = host;
+    impl_->network_group = std::move(group);
+}
 void ProcessApi::inherit_d3d(std::vector<std::string> routes) { impl_->d3d_routes = std::move(routes); }
 void ProcessApi::bind_events(std::function<std::function<void()>(Va)> events) {
     impl_->named.bind_events(std::move(events));
+}
+
+void ProcessApi::bind_files(Streams streams) { impl_->file_streams = std::move(streams); }
+
+std::optional<unsigned> ProcessApi::standard_stream(Va handle) const {
+    std::lock_guard lock(impl_->mutex);
+    if (handle >= 0x100 && handle <= 0x102) {
+        if (!impl_->standard[handle - 0x100]) return std::nullopt;
+        return unsigned(handle - 0x100);
+    }
+    const auto it = impl_->handles.find(handle);
+    if (it == impl_->handles.end() || it->second.stream < 0) return std::nullopt;
+    return unsigned(it->second.stream);
+}
+
+void ProcessApi::bind_names(ObjectNames& names) { impl_->names = &names; }
+
+Va ProcessApi::insert_job(const std::shared_ptr<void>& job, const std::u16string& path, std::uint32_t access,
+                          std::uint32_t flags) {
+    std::lock_guard lock(impl_->mutex);
+    Object object{};
+    object.access = access;
+    object.flags = flags;
+    object.job = job ? std::static_pointer_cast<JobHandle>(job) : impl_->new_job(path);
+    return impl_->add(std::move(object));
+}
+
+std::shared_ptr<void> ProcessApi::job_object(Va handle) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto it = impl_->handles.find(handle);
+    return it == impl_->handles.end() ? nullptr : it->second.job;
+}
+
+std::optional<std::u16string> ProcessApi::pipe_name(Va handle) {
+    return NamedPipes::owns(handle) ? impl_->named.name(handle) : std::nullopt;
 }
 
 void ProcessApi::request_stop() {

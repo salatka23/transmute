@@ -1,6 +1,7 @@
 #pragma once
 #include "win64/memory.hpp"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -19,6 +20,9 @@ class CompletionPorts {
     std::map<Va,std::shared_ptr<Port>> ports_;
     Va next_{first};
     bool stopping_{};
+    std::function<bool()> alerts_;
+    enum class Wake { Packet, Timeout, Alert };
+    Wake wait(std::unique_lock<std::mutex>& lock, Port& port, std::int64_t microseconds, bool alertable);
 
 public:
     struct Binding {
@@ -37,6 +41,14 @@ public:
     Va dispatch(std::string_view name, Call& call);
     void complete(const Binding& file, Va request, std::uint32_t bytes,
                   std::uint32_t status = 0, bool deferred = false);
+    // The NT view (nt_objects.cpp): another handle for `port`, or for a new
+    // one, and the port behind a handle.
+    Va insert(std::shared_ptr<void> port = {});
+    std::shared_ptr<void> object(Va handle);
+    unsigned depth(Va handle);
+    // Tells whether the calling thread has queued APCs, which end an
+    // alertable wait with WAIT_IO_COMPLETION. The caller then runs them.
+    void bind_alerts(std::function<bool()> pending) { alerts_ = std::move(pending); }
     void request_stop();
 };
 

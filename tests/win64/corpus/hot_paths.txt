@@ -1,0 +1,2 @@
+threads locks=120000 queue=60000
+single thread ok

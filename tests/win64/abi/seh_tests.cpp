@@ -293,6 +293,27 @@ void chained_frames() {
     check(machine.caller.gpr[Rsp] == sp + 112 && machine.caller.rip == caller, "machine frame");
 }
 
+// A return address in front of a jump to another part of the same function
+// is not an epilog; a jump to the start of a function is a tail call.
+void split_function() {
+    Setup s;
+    s.module.exceptions.size = 24;
+    s.words(0x400c, {0x1100, 0x1200, 0x2100});
+    s.bytes(0x2000, {1, 4, 1, 0, 4, 0x42, 0, 0}); // sub rsp,40
+    s.bytes(0x2100, {0x21, 0, 0, 0});
+    s.words(0x2104, {0x1000, 0x1100, 0x2000});
+    s.bytes(0x1020, {0xe9, 0xeb, 0, 0, 0});            // jmp 0x1110
+    s.bytes(0x1120, {0xe9, 0xdb, 0xfe, 0xff, 0xff});   // jmp 0x1000
+    s.memory.write(sp, Va{0x2af8});
+    s.memory.write(sp + 40, caller);
+    const auto body = virtual_unwind(s.memory, s.module, s.cpu);
+    check(body.caller.rip == caller && body.caller.gpr[Rsp] == sp + 48, "jump between function parts");
+    s.cpu.rip = base + 0x1120;
+    s.cpu.gpr[Rsp] = sp + 40;
+    const auto tail = virtual_unwind(s.memory, s.module, s.cpu);
+    check(tail.caller.rip == caller && tail.caller.gpr[Rsp] == sp + 48, "tail call from a function part");
+}
+
 void dispatch() {
     Setup s;
     s.nested();
@@ -482,6 +503,7 @@ int main() try {
     floating_context();
     unwind_frames();
     chained_frames();
+    split_function();
     dispatch();
     generic_handler();
     reentrant_filter();

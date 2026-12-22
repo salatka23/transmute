@@ -6,8 +6,8 @@
 // fast-pass reference), length, eight reserved bytes and a pointer to the
 // null-terminated UTF-16 payload. A heap string follows its header with a
 // reference count and the payload itself; a reference lives in the
-// caller's 24-byte HSTRING_HEADER and points at the caller's buffer. No Windows Runtime class
-// is registered, so activation fails the way it does for an unknown class.
+// caller's 24-byte HSTRING_HEADER and points at the caller's buffer.
+// winrt_classes.cpp owns activation.
 #include "win64/runtime/runtime.hpp"
 
 #include <algorithm>
@@ -23,7 +23,7 @@ using Name = std::string_view;
 using Dword = std::uint32_t;
 
 constexpr Dword s_ok = 0, e_invalidarg = 0x80070057, e_pointer = 0x80004003, e_outofmemory = 0x8007000e,
-                e_bounds = 0x8000000b, class_not_registered = 0x80040154, not_initialized = 0x800401f0;
+                e_bounds = 0x8000000b;
 
 constexpr Name names[]{
     "WindowsCreateString","WindowsCreateStringReference","WindowsDeleteString","WindowsDuplicateString",
@@ -31,7 +31,7 @@ constexpr Name names[]{
     "WindowsCompareStringOrdinal","WindowsSubstring","WindowsSubstringWithSpecifiedLength",
     "WindowsConcatString","WindowsReplaceString","WindowsTrimStringStart","WindowsTrimStringEnd",
     "WindowsPreallocateStringBuffer","WindowsPromoteStringBuffer","WindowsDeleteStringBuffer",
-    "RoGetActivationFactory","RoActivateInstance","RoGetErrorReportingFlags","RoSetErrorReportingFlags",
+    "RoGetErrorReportingFlags","RoSetErrorReportingFlags",
     "RoOriginateError","RoOriginateErrorW","RoOriginateLanguageException","RoTransformError",
     "RoTransformErrorW","RoClearError","GetRestrictedErrorInfo","SetRestrictedErrorInfo",
     "HSTRING_UserSize","HSTRING_UserMarshal","HSTRING_UserUnmarshal","HSTRING_UserFree",
@@ -70,7 +70,7 @@ bool Runtime::winrt_export(std::string_view library, std::string_view name) {
            library == "api-ms-win-core-winrt-error-l1-1-1.dll";
 }
 
-std::optional<Va> Runtime::winrt_api(std::string_view name, Call& c, GuestThread& t) {
+std::optional<Va> Runtime::winrt_api(std::string_view name, Call& c, GuestThread&) {
     if (std::ranges::find(names,name) == std::end(names)) return std::nullopt;
     auto& m = memory_;
     auto& s = state(&vm_);
@@ -314,21 +314,6 @@ std::optional<Va> Runtime::winrt_api(std::string_view name, Call& c, GuestThread
     }
     lock.unlock();
 
-    if (name == "RoGetActivationFactory" || name == "RoActivateInstance") {
-        const bool factory = name == "RoGetActivationFactory";
-        const auto out = c.arg(factory ? 2 : 1);
-        if (!out) return e_pointer;
-        m.write<Va>(out,0);
-        if (!c.arg(0) || !view(c.arg(0)).length) return e_invalidarg;
-        const auto scratch = vm_.allocate(8,true);
-        if (!scratch) return e_outofmemory;
-        const std::array<Va,2> args{scratch,scratch + 4};
-        Call proxy(m,args);
-        const auto status = com_.dispatch("CoGetApartmentType",proxy,t.cpu.gs_base).value_or(not_initialized);
-        vm_.release(scratch);
-        if (status) return not_initialized;
-        return class_not_registered;
-    }
     if (name == "RoGetErrorReportingFlags") {
         if (!c.arg(0)) return e_pointer;
         m.write<Dword>(c.arg(0),s.reporting);

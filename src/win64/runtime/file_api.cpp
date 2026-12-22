@@ -8,6 +8,7 @@
 #include "win64/runtime/nt_file.hpp"
 #include "win64/runtime/nt_io.hpp"
 #include "win64/runtime/nt_open.hpp"
+#include "win64/runtime/object_names.hpp"
 #include "win64/runtime/sections.hpp"
 
 #include <algorithm>
@@ -353,12 +354,15 @@ unsigned view_rights(unsigned flags) {
 struct FileApi::Impl {
     Files& files;
     std::mutex mutex;
+    std::array<OpenFile,3> streams;
     CompletionPorts ports;
     DirectoryChanges changes{files,ports};
     std::atomic<bool> stopping{};
     Variables variables;
     std::map<Va, Handle> handles;
     std::map<std::u16string, std::weak_ptr<FileSection>> named;
+    ObjectNames own_names;
+    ObjectNames* names{&own_names}; // the process's, once bound
     std::map<Va, std::shared_ptr<MemoryView>> views;
     Va next_handle{first_handle}, next_view{view_base};
     Dword next_temp{};
@@ -423,45 +427,71 @@ struct FileApi::Impl {
 
     Va section_handle(bool create, Request r) {
         const auto key_arg = create ? 5u : 2u;
-        auto key = r.arg(key_arg) ? r.path(key_arg) : std::u16string{};
-        if ((!create && key.empty()) || key.size() >= 260) throw FileError(87, "invalid mapping name");
-        const bool local = key.starts_with(u"Local\\");
-        const auto name_start = local ? 6u : key.starts_with(u"Global\\") ? 7u : 0u;
-        if (key.find(u'\\',name_start) != key.npos || (r.arg(key_arg) && key.size() == name_start))
-            throw FileError(123,"invalid mapping namespace");
-        if (local) key.erase(0,6);
+        SectionRequest request;
+        request.create = create;
+        request.path = r.arg(key_arg) ? r.path(key_arg) : std::u16string{};
+        if ((!create && request.path.empty()) || request.path.size() >= 260) throw FileError(87, "invalid mapping name");
         if (create && r.arg(1)) {
+            // Every guest object belongs to the one guest account, so a
+            // descriptor only has to be well formed.
             const auto attributes = r.arg(1);
             if (r.call.memory.read<Dword>(attributes) < 24) throw FileError(87,"security attributes");
-            if (r.call.memory.read<Va>(attributes+8)) throw FileError(50,"custom mapping ACL");
+            if (const auto descriptor = r.call.memory.read<Va>(attributes+8);
+                descriptor && r.call.memory.read<std::uint8_t>(descriptor) != 1)
+                throw FileError(1338,"invalid mapping security descriptor");
         }
-        const Dword flags = create ? inherit_flag(r,1) : Dword(r.dword(1) != 0);
-        auto requested = create ? (Va{r.dword(3)} << 32) | r.dword(4) : 0;
-        const auto protection = create ? r.dword(2) & ~0x08000000u : 0; // SEC_COMMIT
-        if (create) (void)section_rights(protection);
+        request.flags = create ? inherit_flag(r,1) : Dword(r.dword(1) != 0);
+        if (create) {
+            request.file = r.arg(0);
+            request.size = (Va{r.dword(3)} << 32) | r.dword(4);
+            request.protection = r.dword(2);
+        } else request.access = view_rights(r.dword(0));
+        bool existing{};
+        const auto handle = section_handle(request,existing);
+        if (create) r.call.error(existing ? 183 : 0);
+        return handle;
+    }
+
+    Va section_handle(const SectionRequest& request, bool& existing) {
+        // SEC_COMMIT and SEC_RESERVE: a view's pages are committed on first
+        // use. SEC_NOCACHE and SEC_WRITECOMBINE describe hardware caching.
+        constexpr Dword commit = 0x08000000, reserve = 0x04000000, no_cache = 0x10000000, combine = 0x40000000;
+        if ((request.protection & commit) && (request.protection & reserve)) throw FileError(87,"section attributes");
+        const auto protection = request.protection & ~(commit | reserve | no_cache | combine);
+        if (request.create) (void)section_rights(protection);
         FileSection::Ptr object;
-        if (!key.empty()) {
-            auto found = named.find(key);
-            if (found != named.end()) {
+        auto path = request.path;
+        if (!path.empty() && !request.native) {
+            auto found = names->find_win32(path);
+            if (found.status) throw FileError(ObjectNames::win32_error(found.status),"mapping name");
+            if (found.type != ObjectType::None && found.type != ObjectType::Section) throw FileError(6,"not a mapping");
+            path = std::move(found.path);
+            object = std::static_pointer_cast<FileSection>(found.object);
+        } else if (!path.empty()) {
+            if (const auto found = named.find(path); found != named.end()) {
                 object = found->second.lock();
                 if (!object) named.erase(found);
             }
         }
-        bool existing = bool(object);
+        existing = bool(object);
         if (!object) {
-            if (create && r.arg(0) != UINT64_MAX) {
-                auto& file = get<OpenFile>(r.arg(0));
+            if (request.create && request.file != UINT64_MAX) {
+                auto& file = get<OpenFile>(request.file);
                 if (!(file.access & 1) || ((section_rights(protection) & Write) && !(file.access & 2)))
                     throw FileError(5,"mapping exceeds handle access");
-                object = FileSection::disk(files,file.file,requested,protection);
-            } else object = FileSection::pagefile(files,key,requested,protection,create,existing);
-            if (!key.empty()) named[key] = object;
+                object = FileSection::disk(files,file.file,request.size,protection);
+            } else object = FileSection::pagefile(files,path,request.size,protection,request.create,existing);
+            if (!path.empty()) {
+                named[path] = object;
+                names->insert(path,ObjectType::Section,object);
+            }
         }
         const auto available = section_rights(object->protection());
-        const auto access = create ? available : view_rights(r.dword(0));
+        auto access = request.access == UINT32_MAX ? available : request.access;
+        // An NT handle may ask for more than the protection allows; views fail.
+        if (request.native) access &= available;
         if (access & ~available) throw FileError(5,"mapping access denied");
-        if (create) r.call.error(existing ? 183 : 0);
-        return add(SectionHandle{std::move(object),access,flags});
+        return add(SectionHandle{std::move(object),access,request.flags});
     }
 
     Va section(std::string_view op, Request r) {
@@ -538,13 +568,11 @@ struct FileApi::Impl {
         }
         if (op == "FindFirstFile" || op == "FindFirstFileEx") {
             const bool extended = op == "FindFirstFileEx";
-            if (extended && (r.dword(1) > 1 || r.dword(3) > 1 || (r.dword(5) & ~2u)))
+            // FindExSearchLimitToDirectories and the FIND_FIRST_EX_* flags are
+            // hints. NTFS does not filter directories, so callers see files too.
+            if (extended && (r.dword(1) > 1 || r.dword(3) > 1 || (r.dword(5) & ~7u)))
                 throw FileError(87, "unsupported search flags");
             auto entries = files.find(r.path(0));
-            if (extended && r.dword(3) == 1) {
-                std::erase_if(entries, [](const auto& entry) { return !(entry.attributes & 0x10); });
-                if (entries.empty()) throw FileError(2, "no matching directories");
-            }
             write_info(m, r.arg(extended ? 2 : 1), entries.front(), layout);
             return add(Search{std::move(entries)});
         }
@@ -797,7 +825,11 @@ struct FileApi::Impl {
             close(r.arg(0));
             return 1;
         }
-        auto& object = get<OpenFile>(r.arg(0));
+        return on_file(op, r, get<OpenFile>(r.arg(0)));
+    }
+
+    Va on_file(std::string_view op, Request r, OpenFile& object) {
+        auto& m = r.call.memory;
         auto& file = *object.file;
         if (op == "ReOpenFile") {
             constexpr Dword delete_on_close = 0x04000000;
@@ -1048,6 +1080,38 @@ std::shared_ptr<File> FileApi::stream_file(Va token, unsigned& access) {
     return object.file;
 }
 
+void FileApi::bind_names(ObjectNames& names) { impl_->names = &names; }
+
+Va FileApi::section_handle(const SectionRequest& request, bool& existing) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->section_handle(request,existing);
+}
+
+std::shared_ptr<void> FileApi::file_identity(Va handle) {
+    std::lock_guard lock(impl_->mutex);
+    const auto it = impl_->handles.find(handle);
+    if (it == impl_->handles.end() || !std::holds_alternative<OpenFile>(it->second)) return nullptr;
+    return std::get<OpenFile>(it->second).state;
+}
+
+std::optional<FileApi::SectionInfo> FileApi::section_info(Va handle) {
+    std::lock_guard lock(impl_->mutex);
+    const auto it = impl_->handles.find(handle);
+    if (it == impl_->handles.end() || !std::holds_alternative<SectionHandle>(it->second)) return std::nullopt;
+    const auto& item = std::get<SectionHandle>(it->second);
+    return SectionInfo{item.section->size(),item.section->protection(),item.rights,item.section};
+}
+
+std::shared_ptr<File> FileApi::inherited_stream(Va token, bool input) {
+    std::lock_guard lock(impl_->mutex);
+    try {
+        const auto& object = impl_->get<OpenFile>(token);
+        const bool usable = (object.handle_flags & 1) && !(object.file->info().attributes & 0x10) &&
+            (object.access & (input ? 0x90000001u : 0x50000006u));
+        return usable ? object.file : nullptr;
+    } catch (const FileError&) { return nullptr; }
+}
+
 Va FileApi::duplicate_file(Va token, const File& expected) {
     std::lock_guard lock(impl_->mutex);
     const auto& object = impl_->get<OpenFile>(token);
@@ -1091,6 +1155,17 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
     try {
         if (CompletionPorts::service(op) || (op == "CloseHandle" && CompletionPorts::owns(call.arg(0))))
             return impl_->ports.dispatch(op,call);
+        if (op == "DuplicateHandle" && CompletionPorts::owns(call.arg(1))) {
+            const auto port = impl_->ports.object(call.arg(1));
+            if (!port) throw FileError(6,"invalid completion port");
+            if (call.arg(0) != UINT64_MAX || call.arg(2) != UINT64_MAX) throw FileError(6,"foreign process");
+            call.memory.write<Va>(call.arg(3),impl_->ports.insert(port));
+            if (Dword(call.arg(6)) & 1) {
+                Call close(call.memory,std::array<Va,1>{call.arg(1)});
+                impl_->ports.dispatch("CloseHandle",close);
+            }
+            return 1;
+        }
         if (op == "CloseHandle" || op == "ReadFile" || op == "WriteFile" ||
             op == "GetHandleInformation" || op == "SetHandleInformation" || op == "DuplicateHandle" ||
             op == "GetFileType" || op == "FlushFileBuffers") {
@@ -1163,6 +1238,36 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
         call.error(8);
     }
     return failure(op);
+}
+
+bool FileApi::stream_service(std::string_view name) {
+    static constexpr std::string_view names[]{
+        "GetFileInformationByHandle","GetFileInformationByHandleEx","GetFileSize","GetFileSizeEx",
+        "SetFilePointer","SetFilePointerEx","SetEndOfFile","GetFileTime","FlushFileBuffers"};
+    return std::ranges::find(names,name) != std::end(names);
+}
+
+Va FileApi::stream(std::string_view name, Call& call, unsigned index) {
+    try {
+        std::lock_guard lock(impl_->mutex);
+        // The input stream is read ahead by a forwarding thread, so its host
+        // position says nothing about what the guest has consumed.
+        if (!index && (name.starts_with("SetFilePointer") || name == "SetEndOfFile"))
+            throw FileError(6,"standard input is not seekable");
+        auto& object = impl_->streams[index];
+        if (!object.file) {
+            object.file = impl_->files.standard_stream(index);
+            object.access = file_access(index ? 0x40000000u : 0x80000000u);
+            object.mode = 0x20;
+        }
+        if (index) std::fflush(index == 1 ? stdout : stderr);
+        return impl_->on_file(name,Request{call,true},object);
+    } catch (const FileError& e) {
+        call.error(e.code);
+    } catch (const MemoryFault&) {
+        call.error(998);
+    }
+    return failure(name);
 }
 
 } // namespace transmute::win64

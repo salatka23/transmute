@@ -1,0 +1,9 @@
+LIBRARY GDI32.dll
+EXPORTS
+    CreateSolidBrush
+    CreatePen
+    CreateRectRgn
+    CreateCompatibleDC
+    DeleteDC
+    DeleteObject
+    GetObjectType

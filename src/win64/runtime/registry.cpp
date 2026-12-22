@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/sids.hpp"
 
 #include <algorithm>
 #include <array>
@@ -980,6 +981,27 @@ std::optional<std::u16string> Registry::class_string(
         return false;
     });
     if (expand && impl_->expand) return impl_->expand(*result);
+    return result;
+}
+
+std::u16string Registry::key_path(Va handle) const {
+    std::lock_guard lock(impl_->mutex);
+    std::u16string result;
+    impl_->files.update_state("registry-v1",state_limit,[&](Bytes& bytes) {
+        const Store store(bytes);
+        const auto key = impl_->lookup(store,handle);
+        // Keys are found by folded paths but keep the spelling of their names.
+        const auto root = key.path.substr(0,key.path.find(u'\\'));
+        result = root == u"hklm" ? u"\\REGISTRY\\MACHINE" : root == u"hku" ? u"\\REGISTRY\\USER" :
+                 root == u"hkcr" ? u"\\REGISTRY\\MACHINE\\SOFTWARE\\Classes" :
+                 root == u"hkcc" ? u"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Hardware Profiles\\Current" :
+                 u"\\REGISTRY\\USER\\" + sids::user_text();
+        for (auto at = root.size(); at < key.path.size();) {
+            at = std::min(key.path.find(u'\\',at+1),key.path.size());
+            result += u'\\' + store.keys.at(key.path.substr(0,at)).name;
+        }
+        return false;
+    });
     return result;
 }
 

@@ -31,13 +31,13 @@ target_compile_options(win64_engine PRIVATE -Wall -Wextra -Wpedantic)
 add_library(win64_seh src/win64/abi/seh.cpp src/win64/abi/jump.cpp src/win64/abi/cxx_eh.cpp)
 target_link_libraries(win64_seh PUBLIC win64_engine win64_pe)
 target_compile_options(win64_seh PRIVATE -Wall -Wextra -Wpedantic)
-add_library(win64_vm src/win64/runtime/vm.cpp)
+add_library(win64_vm src/win64/runtime/vm.cpp src/win64/runtime/small_heap.cpp)
 target_link_libraries(win64_vm PUBLIC win64_engine)
 target_compile_options(win64_vm PRIVATE -Wall -Wextra -Wpedantic)
 add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.cpp
     src/win64/runtime/directory_changes.cpp src/win64/host/darwin/directory_changes.cpp
     src/win64/host/darwin/sections.cpp src/win64/host/darwin/byte_locks.cpp
-    src/win64/runtime/file_api.cpp src/win64/runtime/completion.cpp src/win64/runtime/nt_file.cpp
+    src/win64/runtime/file_api.cpp src/win64/runtime/object_names.cpp src/win64/runtime/completion.cpp src/win64/runtime/nt_file.cpp
     src/win64/runtime/nt_open.cpp src/win64/runtime/file_copy.cpp src/win64/runtime/registry.cpp)
 target_link_libraries(win64_files PUBLIC win64_engine PRIVATE "-framework CoreFoundation")
 target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
@@ -109,7 +109,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/com_dispatch.cpp src/win64/runtime/com_variant.cpp
     src/win64/runtime/com_typelib.cpp
     src/win64/runtime/typelib_format.cpp src/win64/runtime/com_typeinfo.cpp src/win64/runtime/com_error.cpp
-    src/win64/runtime/system_services.cpp src/win64/runtime/loopback.cpp src/win64/runtime/multimedia.cpp
+    src/win64/runtime/system_services.cpp src/win64/runtime/loopback.cpp src/win64/runtime/loopback_group.cpp src/win64/runtime/multimedia.cpp
     src/win64/runtime/network.cpp src/win64/runtime/host_sockets.cpp src/win64/runtime/resolver.cpp src/win64/runtime/cert_store.cpp
     src/win64/runtime/crypt32_codec.cpp src/win64/runtime/der.cpp src/win64/runtime/sspi.cpp
     src/win64/runtime/interfaces.cpp src/win64/runtime/http_client.cpp src/win64/host/darwin/tls.cpp
@@ -125,7 +125,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/com_marshal.cpp src/win64/runtime/com_operations.cpp
     src/win64/runtime/com_native.cpp src/win64/runtime/com_stream.cpp src/win64/runtime/com_storage.cpp src/win64/runtime/com_propvariant.cpp src/win64/runtime/com_persist.cpp
     src/win64/runtime/process.cpp src/win64/runtime/jobs.cpp src/win64/runtime/nt_thread.cpp src/win64/runtime/toolhelp.cpp src/win64/runtime/psapi.cpp
-    src/win64/host/darwin/process.cpp src/win64/runtime/named_pipes.cpp
+    src/win64/host/darwin/process.cpp src/win64/host/darwin/pipe_directory.cpp src/win64/runtime/named_pipes.cpp
     src/win64/runtime/nt_io.cpp
     src/win64/runtime/console.cpp
     src/win64/runtime/library_paths.cpp src/win64/runtime/assembly.cpp
@@ -136,10 +136,19 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/crt_signals.cpp src/win64/runtime/crt_time.cpp
     src/win64/runtime/crt_numbers.cpp src/win64/runtime/crt_ctype.cpp src/win64/runtime/crt_locale.cpp
     src/win64/runtime/exceptions.cpp src/win64/runtime/function_tables.cpp
-    src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp src/win64/runtime/once.cpp
-    src/win64/runtime/thread_pool.cpp)
+    src/win64/runtime/nt_objects.cpp
+    src/win64/runtime/nt_rtl.cpp
+    src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp src/win64/runtime/user_sync.cpp
+    src/win64/runtime/hot_services.cpp src/win64/runtime/once.cpp
+    src/win64/runtime/thread_pool.cpp
+    src/win64/runtime/crt_apps.cpp src/win64/runtime/crt_complex.cpp src/win64/runtime/platform_apps.cpp
+    src/win64/runtime/dbghelp.cpp
+    src/win64/runtime/service_table.cpp src/win64/runtime/msvcp_memory.cpp src/win64/runtime/kernel_apps.cpp
+    src/win64/runtime/dnsapi.cpp src/win64/runtime/accounts.cpp
+    src/win64/runtime/desktop_apps.cpp src/win64/runtime/winrt_classes.cpp
+    src/win64/runtime/pool_apps.cpp src/win64/runtime/icu.cpp)
 target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2
-    "-framework Network" "-framework Security" "-framework CoreFoundation")
+    "-framework Network" "-framework Security" "-framework CoreFoundation" resolv icucore)
 # GDI+ flat API: CoreGraphics rendering over the shared imaging codecs.
 target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp)
 target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_managed win64_vm win64_files win64_seh win64_gui win64_graphics)

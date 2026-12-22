@@ -87,7 +87,7 @@ bool Com::supports(std::string_view name) {
     constexpr std::string_view entries[]{
         "OleInitialize","OleUninitialize","CoInitialize","CoInitializeEx","CoUninitialize",
         "OleSetClipboard","OleGetClipboard","OleIsCurrentClipboard","OleFlushClipboard","OleDuplicateData",
-        "CoGetApartmentType","CoGetContextToken","CoGetObjectContext","CoCreateInstance","CoCreateInstanceEx","CoGetClassObject","CoCreateGuid",
+        "CoGetApartmentType","CoIncrementMTAUsage","CoDecrementMTAUsage","CoGetContextToken","CoGetObjectContext","CoCreateInstance","CoCreateInstanceEx","CoGetClassObject","CoCreateGuid",
         "CoFreeUnusedLibraries","CoFreeUnusedLibrariesEx","CLSIDFromString","IIDFromString",
         "CoRegisterClassObject","CoRevokeClassObject","CoSuspendClassObjects","CoResumeClassObjects",
         "CoAddRefServerProcess","CoReleaseServerProcess",
@@ -117,7 +117,7 @@ void Com::thread_exit(Va thread, Call* cleanup) {
         if (thread==sta_) sta_=0;
         if (type==1 && std::ranges::any_of(apartments_,[](const auto& a) { return a.second.type==1; }))
             return; // the other MTA members still share this apartment
-        if (type==1) mta_=0;
+        if (type==1 && !mta_usage_) mta_=0;
         std::erase_if(registrations_,[&](const auto& item) {
             auto& record=*item.second;
             if (!record.same_apartment(thread,type)) return false;
@@ -399,6 +399,22 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
 
     std::unique_lock lock(mutex_);
     const auto it = apartments_.find(thread);
+    // While the process has a multithreaded apartment, every thread that did
+    // not initialize COM belongs to it implicitly.
+    const bool implicit = it == apartments_.end() && mta_;
+    if (name == "CoIncrementMTAUsage") {
+        if (!c.arg(0)) return invalid;
+        if (!mta_) mta_ = ++next_apartment_;
+        ++mta_usage_;
+        m.write<Va>(c.arg(0),mta_);
+        return ok;
+    }
+    if (name == "CoDecrementMTAUsage") {
+        if (!mta_usage_ || c.arg(0) != mta_) return invalid;
+        if (!--mta_usage_ && std::ranges::none_of(apartments_,[](const auto& a) { return a.second.type == 1; }))
+            mta_ = 0;
+        return ok;
+    }
     if (name == "CoRegisterMessageFilter") {
         // Only a single-threaded apartment has a message filter. The
         // previous filter's reference passes to the caller.
@@ -451,8 +467,8 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
         const auto out = c.arg(token ? 0 : 1);
         if (!out) return token ? bad_pointer : invalid;
         if (!token) m.write<Va>(out,0);
-        if (it == apartments_.end()) return not_initialized;
-        auto& object = contexts_[it->second.identity];
+        if (it == apartments_.end() && !implicit) return not_initialized;
+        auto& object = contexts_[implicit ? mta_ : it->second.identity];
         if (!object) {
             object = vm_.allocate(8 + 8*context_slots_.size());
             if (!object) return no_memory;
@@ -467,13 +483,14 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
     }
     if (name == "CoGetApartmentType") {
         if (!c.arg(0) || !c.arg(1)) return invalid;
-        if (it == apartments_.end()) return not_initialized;
-        m.write(c.arg(0),it->second.type);
-        m.write<unsigned>(c.arg(1),0);
+        if (it == apartments_.end() && !implicit) return not_initialized;
+        m.write(c.arg(0),implicit ? 1u : it->second.type); // APTTYPE_MTA
+        m.write<unsigned>(c.arg(1),implicit); // APTTYPEQUALIFIER_IMPLICIT_MTA
         return ok;
     }
     if (name == "CoGetClassObject" || name == "CoCreateInstance" || name == "CoCreateInstanceEx") {
-        const auto apartment=it==apartments_.end() ? std::optional<unsigned>{} : it->second.type;
+        const auto apartment=implicit ? std::optional<unsigned>{1u} :
+            it==apartments_.end() ? std::optional<unsigned>{} : it->second.type;
         lock.unlock();
         try { return activate(name,c,modules,thread,apartment); }
         catch (const std::bad_alloc&) { return no_memory; }

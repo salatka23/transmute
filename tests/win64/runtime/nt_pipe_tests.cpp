@@ -1,12 +1,16 @@
 #include "win64/abi/call.hpp"
+#include "win64/runtime/files.hpp"
 #include "win64/runtime/named_pipes.hpp"
 
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <unistd.h>
 
 using namespace transmute::win64;
 namespace {
@@ -21,13 +25,27 @@ void check(bool good,const char* why) {
     if (!good) throw std::runtime_error(why);
 }
 
+struct Scratch {
+    std::filesystem::path path{std::filesystem::current_path()/("nt-pipe-"+std::to_string(getpid()))};
+    Scratch() { std::filesystem::create_directory(path); }
+    ~Scratch() { std::error_code ec; std::filesystem::remove_all(path,ec); }
+};
+const std::filesystem::path& prefix() {
+    static const Scratch scratch;
+    return scratch.path;
+}
+
+// Each has its own pipes, as a guest process does; all share one prefix.
 struct Process {
     Memory m;
-    NamedPipes pipes{nullptr};
+    Files files{prefix()};
+    NamedPipes pipes{nullptr,files};
+    unsigned last{};
     Process() {
         m.map(attributes,page_size,Read|Write);
         object();
         m.write(timeout,std::int64_t{-500000});
+        m.write(0x10700,u"\\\\.\\pipe\\tests\\Case-Ω",48);
     }
     void object(std::u16string_view value=u"\\Device\\NamedPipe\\tests\\Case-Ω",Va root=0,unsigned flags=0x40) {
         m.write(attributes,std::array<Va,6>{48,root,name,flags,0,0});
@@ -45,6 +63,7 @@ struct Process {
         check(answer.has_value(),"pipe operation not claimed");
         if (service.starts_with("Nt") || service.starts_with("Zw"))
             check(c.error()==0x2357,"NT call changed Win32 last error");
+        last=c.error();
         return *answer;
     }
     Va create(unsigned count=1,unsigned share=3,unsigned mode=0x20,unsigned access=duplex,
@@ -69,7 +88,6 @@ void failures() {
     check(p.open()==missing,"nonexistent named pipe");
     check(p.create(0)==invalid && p.create(1,0)==invalid,"bad pipe count or direction");
     check(p.create(1,3,0x30)==invalid && p.create(1,3,0x20,3)==invalid,"synchronous access contract");
-    check(p.create(1,3,0x20,duplex,1)==unsupported,"silently converted message semantics");
     check(p.create(1,3,0x20,duplex,0,2)==invalid,"invalid completion mode");
     check(p.create(1,3,0x20,duplex,0,0,edge-4)==violation,"faulting timeout");
     p.m.write(timeout,Va{100});
@@ -134,6 +152,71 @@ void directions() {
     p.close(server);
 }
 
+void write(Process& p,Va pipe,std::string_view bytes) {
+    p.m.write(data,bytes.data(),bytes.size());
+    check(p("WriteFile",{pipe,data,bytes.size(),data+0x80,0}) && p.m.read<unsigned>(data+0x80)==bytes.size(),"pipe write");
+}
+// The bytes of one ReadFile, and its last error when it returns FALSE.
+std::pair<std::string,unsigned> read(Process& p,Va pipe,unsigned size) {
+    const auto done=p("ReadFile",{pipe,data+0x100,size,data+0x80,0});
+    std::string bytes(p.m.read<unsigned>(data+0x80),0);
+    if (!bytes.empty()) p.m.read(data+0x100,bytes.data(),bytes.size());
+    return {bytes,done ? 0u : p.last};
+}
+
+void messages() {
+    Process p;
+    check(!p.create(2,3,0x20,duplex,1,0),"message pipe");
+    const auto server=p.token();
+    check(p.create(2,3,0x20,duplex,0)==denied,"instances of one pipe share its type");
+    check(!p.open(),"message client");
+    const auto client=p.token();
+    // The client starts in byte mode and reads across boundaries.
+    write(p,server,"one");
+    write(p,server,"two2");
+    check(p("PeekNamedPipe",{client,data+0x100,64,data+0x90,data+0x94,data+0x98}) &&
+          p.m.read<unsigned>(data+0x90)==7 && p.m.read<unsigned>(data+0x94)==7,"byte-mode peek");
+    check(read(p,client,64)==std::pair<std::string,unsigned>{"onetwo2",0},"byte reads join messages");
+    p.m.write(data+0xa0,2u);
+    check(p("SetNamedPipeHandleState",{client,data+0xa0,0,0}) &&
+          p("GetNamedPipeHandleStateW",{client,data+0xa4,0,0,0,0,0}) && p.m.read<unsigned>(data+0xa4)==2,"message read mode");
+    write(p,server,"first message");
+    write(p,server,"");
+    write(p,server,"last");
+    check(!p("PeekNamedPipe",{client,data+0x100,5,data+0x90,data+0x94,data+0x98}) && p.last==234 &&
+          p.m.read<unsigned>(data+0x90)==5 && p.m.read<unsigned>(data+0x94)==17 && p.m.read<unsigned>(data+0x98)==8,
+          "message peek");
+    check(read(p,client,5)==std::pair<std::string,unsigned>{"first",234},"long message");
+    check(read(p,client,64)==std::pair<std::string,unsigned>{" message",0},"rest of a message");
+    check(read(p,client,64)==std::pair<std::string,unsigned>{"",0},"empty message");
+    check(read(p,client,64)==std::pair<std::string,unsigned>{"last",0},"one message per read");
+    p.close(server);
+    check(read(p,client,64)==std::pair<std::string,unsigned>{"",109},"closed message pipe");
+    p.close(client);
+}
+
+// A pipe of one process, opened by another one of the same prefix.
+void processes() {
+    Process a,b;
+    check(b.open()==missing && !b("WaitNamedPipeW",{0x10700,1}) && b.last==2,"no process serves the pipe");
+    check(!a.create(2,3,0x20,duplex,1),"server process");
+    const auto server=a.token();
+    check(b.create(2,3,0x20,duplex,1,0,timeout,2)==denied,"exclusive name of another process");
+    check(!b.open(),"client process");
+    const auto client=b.token();
+    check(b.open()==no_listener,"busy pipe of another process");
+    write(b,client,"across");
+    check(read(a,server,64)==std::pair<std::string,unsigned>{"across",0},"bytes between processes");
+    write(a,server,"back");
+    check(read(b,client,64)==std::pair<std::string,unsigned>{"back",0},"bytes in the other direction");
+    check(a("DisconnectNamedPipe",{server}) && !b("WriteFile",{client,data,4,data+0x80,0}),"disconnect reaches the client");
+    b.close(client);
+    check(!b.open(),"second client");
+    b.close(b.token());
+    a.close(server);
+    check(b.open()==missing,"last instance closed");
+}
+
 void contention() {
     Process p;
     const auto started=Clock::now();
@@ -170,6 +253,8 @@ void contention() {
 int main() try {
     failures();
     directions();
+    messages();
+    processes();
     contention();
 } catch (const std::exception& e) {
     std::fprintf(stderr,"nt_pipe: %s\n",e.what());

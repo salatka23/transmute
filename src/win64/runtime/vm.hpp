@@ -24,6 +24,12 @@ public:
 
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
+    // The heap calls programs make most, without the lock of the address
+    // space for small blocks. Nothing: use dispatch(), which also reports
+    // failures; the call has had no effect.
+    enum class Quick { Malloc, Free, Calloc, Realloc, HeapAlloc, HeapFree };
+    static std::optional<Quick> quick(std::string_view name);
+    std::optional<Va> quick(Quick op, Call& call);
 
     // Guest-only control-flow target policy for private allocations. This
     // tracks page metadata independently of the generated Darwin code.
@@ -31,6 +37,15 @@ public:
     void register_image(Va base, std::size_t size);
     void unregister_image(Va base);
     std::vector<Va> heap_handles() const;
+    // A heap's regions in address order, each followed by its blocks in
+    // address order. Nothing for an invalid handle.
+    struct HeapItem {
+        enum Kind { Region, Busy, Free } kind;
+        Va address, size, overhead;
+        unsigned region;
+        Va first{}, last{}; // Region: its first block and its end
+    };
+    std::optional<std::vector<HeapItem>> heap_items(Va handle) const;
 
     // Data views have separate allocation identities. The initializer may
     // fill Memory only and runs before VirtualProtect can see the new view.
