@@ -43,12 +43,13 @@ public:
         virtual bool begin(const std::shared_ptr<Parker>& parker, bool timed) = 0;
         virtual void end() = 0;
         virtual std::uint32_t thread_id() = 0;
+        virtual Va allocate(std::size_t bytes) = 0; // zeroed guest memory, or null
     protected:
         ~Blocking() = default;
     };
 
     enum class Op : std::uint8_t {
-        InitializeSection, InitializeSectionSpin, DeleteSection, SetSpin, EnterSection, TryEnterSection, LeaveSection,
+        InitializeSection, InitializeSectionSpin, InitializeSectionEx, DeleteSection, SetSpin, EnterSection, TryEnterSection, LeaveSection,
         InitializeLock, AcquireShared, AcquireExclusive, TryAcquireShared, TryAcquireExclusive,
         ReleaseShared, ReleaseExclusive,
         InitializeCondition, SleepSection, SleepLock, WakeOne, WakeAll,

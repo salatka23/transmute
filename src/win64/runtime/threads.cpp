@@ -251,6 +251,8 @@ struct ThreadApi::Impl final : UserSync::Blocking {
         for (const auto& [_, task] : active) if (task->parker) task->parker->signal();
     }
 
+    Va allocate(std::size_t bytes) override { return vm ? vm->allocate(bytes,true) : 0; }
+
     // The waits of UserSync sleep outside the monitor, but a suspender or
     // terminator finds the thread through it.
     bool begin(const std::shared_ptr<UserSync::Parker>& parker, bool timed) override {

@@ -44,6 +44,7 @@ struct UserLock {
     std::vector<std::pair<Identity,Word>> readers;
     std::deque<Sleeper*> queue;
     std::atomic<bool> busy{}; // a hint for spinning
+    Va debug{}; // the record a critical section was made with
 
     bool idle() const { return !depth && readers.empty(); }
     bool ready(Identity who, bool shared) const {
@@ -123,6 +124,8 @@ void UserSync::Parker::wait(std::optional<Deadline> deadline) {
     else changed_.wait(lock,ready);
     token_ = false;
 }
+
+constexpr Va force_debug_info = 0x10000000; // RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO
 
 struct UserSync::Impl {
     Blocking& blocking;
@@ -364,11 +367,31 @@ struct UserSync::Impl {
         return park(queue,sleeper,Word(call.arg(3))) ? Result{1} : Result{0,timed_out};
     }
 
-    Result initialize(Call& call, bool critical, Word spin_count) {
+    // RTL_CRITICAL_SECTION_DEBUG, which programs ask for to name their locks in
+    // its spare fields. The memory is kept for the next section.
+    static constexpr std::size_t debug_size = 48;
+    std::mutex debug_mutex;
+    std::vector<Va> debug_free;
+    Va debug_record(Call& call, Va section) {
+        std::lock_guard guard(debug_mutex);
+        if (debug_free.empty()) {
+            constexpr std::size_t block = 4096;
+            const auto base = blocking.allocate(block);
+            if (!base) return 0;
+            for (auto at = block / debug_size; at--;) debug_free.push_back(base + at * debug_size);
+        }
+        const auto record = debug_free.back();
+        call.memory.write(record,std::array<Va,6>{0,section,record + 16,record + 16,0,0});
+        debug_free.pop_back();
+        return record;
+    }
+
+    Result initialize(Call& call, bool critical, Word spin_count, bool debug = false) {
         const auto key = call.arg(0);
         auto user = std::make_shared<UserLock>();
         user->critical = critical;
-        if (critical) call.memory.write(key,std::array<Va,5>{0,0xffffffff,0,0,spin_count});
+        if (debug) user->debug = debug_record(call,key);
+        if (critical) call.memory.write(key,std::array<Va,5>{user->debug,0xffffffff,0,0,spin_count});
         else call.memory.write(key,Va{0});
         auto& shard = locks[shard_of(key)];
         ShardLock guard(shard.mutex);
@@ -383,6 +406,10 @@ struct UserSync::Impl {
         const auto it = shard.locks.find(key);
         if (it == shard.locks.end() || !it->second->critical || it->second->depth || it->second->waiting_writers)
             return {0,invalid_parameter};
+        if (it->second->debug) {
+            std::lock_guard debug_guard(debug_mutex);
+            debug_free.push_back(it->second->debug);
+        }
         shard.locks.erase(it);
         return {0};
     }
@@ -403,7 +430,7 @@ UserSync::~UserSync() = default;
 
 std::optional<UserSync::Op> UserSync::find(std::string_view name) {
     static constexpr std::pair<std::string_view,Op> names[]{
-        {"InitializeCriticalSection",Op::InitializeSection},{"InitializeCriticalSectionEx",Op::InitializeSectionSpin},
+        {"InitializeCriticalSection",Op::InitializeSection},{"InitializeCriticalSectionEx",Op::InitializeSectionEx},
         {"InitializeCriticalSectionAndSpinCount",Op::InitializeSectionSpin},
         {"DeleteCriticalSection",Op::DeleteSection},{"SetCriticalSectionSpinCount",Op::SetSpin},
         {"EnterCriticalSection",Op::EnterSection},{"TryEnterCriticalSection",Op::TryEnterSection},
@@ -426,6 +453,7 @@ UserSync::Result UserSync::invoke(Op op, Call& call) {
     switch (op) {
     case Op::InitializeSection: return impl.initialize(call,true,0);
     case Op::InitializeSectionSpin: return impl.initialize(call,true,Word(call.arg(1)));
+    case Op::InitializeSectionEx: return impl.initialize(call,true,Word(call.arg(1)),call.arg(2) & force_debug_info);
     case Op::DeleteSection: return impl.destroy(call);
     case Op::SetSpin: return impl.set_spin(call);
     case Op::EnterSection: return impl.acquire(call,key,true,false,false);
