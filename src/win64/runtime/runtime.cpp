@@ -837,7 +837,11 @@ void Runtime::dispatch(GuestThread& t) {
             t.cpu.tsc_aux = threads_.virtual_processor(t.cpu.tsc_aux);
     }
     if (!result && routes.has(Route::Registry)) result = registry_.dispatch(name,call,t.cpu.gs_base);
-    if (!result && routes.has(Route::Memory)) result = vm_.dispatch(name,call);
+    if (!result && routes.has(Route::Memory)) {
+        std::optional<CoreOps::HeapTurn> turn;
+        if (heap_locks_.load(std::memory_order_acquire)) turn.emplace(*this,name,call,t);
+        result = vm_.dispatch(name,call);
+    }
     if (!result && routes.has(Route::StreamFiles))
         if (const auto index = process_.standard_stream(call.arg(0))) result = file_api_.stream(name,call,*index);
     if (!result && routes.has(Route::Files)) {

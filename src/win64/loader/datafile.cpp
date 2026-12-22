@@ -46,7 +46,7 @@ std::optional<PeDataFile> PeDataFile::parse(std::vector<std::uint8_t> file, bool
     if (!std::has_single_bit(section_alignment) || !std::has_single_bit(file_alignment) ||
         file_alignment>65536 || file_alignment>section_alignment ||
         (section_alignment<page_size ? file_alignment!=section_alignment : file_alignment<512) ||
-        !image_size || image_size>limit || image_size%section_alignment || headers%file_alignment ||
+        !image_size || image_size>limit || image_size%section_alignment || (image && headers%file_alignment) ||
         headers<end || headers>image_size || headers>file.size()) return {};
 
     PeDataFile result;

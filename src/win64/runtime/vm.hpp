@@ -55,6 +55,8 @@ public:
     void register_image(Va base, std::size_t size);
     void unregister_image(Va base);
     std::vector<Va> heap_handles() const;
+    // Whether a heap takes its lock, that is, HeapLock has an effect.
+    std::optional<bool> serialized(Va heap) const;
     // A heap's regions in address order, each followed by its blocks in
     // address order. Nothing for an invalid handle.
     struct HeapItem {

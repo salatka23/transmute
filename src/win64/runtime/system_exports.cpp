@@ -212,7 +212,8 @@ bool Runtime::system_export(Name library, Name name) {
         "__dllonexit","_onexit","atexit","_cexit","_c_exit","_isatty","_get_osfhandle","exit","_exit","_Exit","_endthreadex",
         "printf","puts","getenv","_wgetenv","_fileno"
     };
-    if (contains(strings,name) || name == "__C_specific_handler") return crt || nt;
+    if (contains(strings,name) ) return crt || nt;
+    if (name == "__C_specific_handler") return crt || nt || library == "kernel32.dll";
     if (contains(startup,name)) return crt;
     // The remaining classifications can use prefixes only after checking
     // the complete spelling against the implemented APIs.

@@ -1,0 +1,15 @@
+locked: wait 0x102, allocated 0 then 1
+moved: kept, locks 3
+discarded: 0x4000, size 0
+quoted, 2, 7
+a="quoted"|bare|b=2| (20)
+-3
+26 bytes, 0xe9
+structure 010203FE0509, damaged
+first resource, second
+resources done
+9600 202c 8 0 0, 1200 232c 7 2 1, 0 60000
+tape 6 6
+calendar A.D.
+locale 409 409
+list 2 1

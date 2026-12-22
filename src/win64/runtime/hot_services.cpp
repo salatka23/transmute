@@ -108,6 +108,7 @@ template<Op O, bool Zero> bool HotServices::synchronize(Runtime& r, GuestThread&
 }
 
 template<Quick Q> bool HotServices::heap(Runtime& r, GuestThread& t) {
+    if (r.heap_locks_.load(std::memory_order_acquire)) return false;
     Call call(t);
     const auto result = r.vm_.quick(Q,call);
     if (result) t.complete(*result);

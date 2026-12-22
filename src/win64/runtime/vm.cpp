@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <map>
+#include <unordered_map>
 #include <mutex>
 #include <system_error>
 
@@ -239,7 +240,7 @@ struct Heap {
     struct Block {
         Va size, capacity, chunk;
     };
-    bool fixed{};
+    bool fixed{}, serialized{true};
     unsigned rights{};
     std::map<Va, Va> chunks;
     std::map<Va, Block> blocks;
@@ -393,11 +394,12 @@ struct VirtualMemory::Impl {
     Va next_resource = 0x310000000000;
     std::map<Va, Heap> heaps;
     struct Movable {
-        Va address;
-        Word locks{};
+        Va address; // zero: discarded
+        Word locks{}, flags{};
         bool system_owned{};
     };
-    std::map<Va, Movable> movable;
+    std::map<Va, Movable> movable; // by handle
+    std::unordered_map<Va, Va> handles; // by address
     Va vm_hint = vm_start;
     // Locks nest in this order only: `mutex`, then an arena of `small`.
     SmallHeap small;
@@ -420,6 +422,7 @@ struct VirtualMemory::Impl {
             throw Failure{invalid_parameter};
         Heap heap;
         heap.fixed = maximum != 0;
+        heap.serialized = !(flags & 1); // HEAP_NO_SERIALIZE
         heap.rights = Read | Write;
         if (flags & 0x40000) heap.rights |= Execute;
         const auto size = maximum ? up(maximum) : up(std::max<Va>(initial, granule), granule);
@@ -772,62 +775,141 @@ struct VirtualMemory::Impl {
         return moved;
     }
 
-    Va local(string_view name, Call& call) {
+    // GlobalAlloc and LocalAlloc. The handle of a movable block points behind
+    // the flags of an entry {flags, address} that some programs read.
+    static constexpr Word handle_live = 3, handle_discardable = 4, handle_discarded = 8, handle_shared = 0x8000;
+    static constexpr Word modify = 0x80, moveable = 2, zeroed = 0x40, discardable = 0x100, shared = 0x2000;
+    void publish(Va handle, const Movable& block) {
+        memory.write<Va>(handle-8, block.flags | (block.address ? 0 : handle_discarded) | block.locks << 16);
+        memory.write<Va>(handle, block.address);
+    }
+    Va new_handle(Va address, Word flags) {
+        constexpr auto held = Held::Yes;
+        const auto storage = allocate(held, 16, true);
+        if (!storage) {
+            release(held, address);
+            throw Failure{no_memory};
+        }
+        Movable block{address};
+        block.flags = handle_live | (flags & discardable ? handle_discardable : 0) | (flags & shared ? handle_shared : 0);
+        publish(storage+8, block);
+        movable.emplace(storage+8, block);
+        if (address) handles[address] = storage+8;
+        return storage+8;
+    }
+
+    Va local(string_view name, Call& call, bool global) {
         constexpr auto held = Held::Yes;
         const auto key = call.arg(0);
         if (name == "Alloc") {
-            const auto pointer = allocate(held, call.arg(1), key & 0x40);
-            if (!pointer || !(key & 2)) return pointer;
-            const auto storage = allocate(held, 16, true);
-            if (!storage) {
-                release(held, pointer);
-                throw Failure{no_memory};
-            }
-            const auto handle = storage + 2;
-            movable.emplace(handle, Movable{pointer});
-            return handle;
+            const auto flags = static_cast<Word>(key);
+            const auto bytes = call.arg(1);
+            // A movable block of no size starts out discarded.
+            if ((flags & moveable) && movable.size() >= 0x10000) throw Failure{no_memory}; // the documented limit
+            if ((flags & moveable) && !bytes) return new_handle(0, flags);
+            const auto pointer = allocate(held, bytes, flags & zeroed);
+            return pointer && (flags & moveable) ? new_handle(pointer, flags) : pointer;
         }
         const auto it = movable.find(key);
         const bool moves = it != movable.end();
         const auto pointer = moves ? it->second.address : key;
+        // What is left of a freed handle, which no pointer looks like.
+        const bool stale = !moves && (key & 15) == 8;
         if (moves && it->second.system_owned && (name == "Free" || name == "ReAlloc")) {
             call.error(5);
             return name == "Free" ? key : 0;
         }
         if (name == "Free") {
-            if (!release(held, pointer)) {
+            if (stale || !release(held, pointer)) {
                 call.error(invalid_handle);
                 return key;
             }
             if (moves) {
-                release(held, key - 2);
+                handles.erase(pointer);
+                release(held, key - 8);
                 movable.erase(it);
             }
             return 0;
         }
-        const auto bytes = size(held, pointer);
-        if (bytes == ~Va{}) throw Failure{invalid_handle};
+        if (name == "Unlock" && !moves) {
+            // Fixed blocks are not locked. GlobalUnlock does not look at them.
+            if (stale) call.error(invalid_handle);
+            if (global) return 1;
+            throw Failure{stale || size(held, pointer) == ~Va{} ? invalid_handle : 158u}; // ERROR_NOT_LOCKED
+        }
+        const auto bytes = moves && !pointer ? 0 : stale ? ~Va{} : size(held, pointer);
+        if (bytes == ~Va{}) {
+            if (name != "Flags") throw Failure{invalid_handle};
+            call.error(invalid_handle);
+            return 0x8000; // GMEM_INVALID_HANDLE
+        }
         if (name == "Size") return bytes;
+        if (name == "Flags") {
+            if (!moves) return 0;
+            const auto& block = it->second;
+            return block.locks | (block.flags & handle_discardable ? discardable : 0) |
+                   (block.flags & handle_shared ? shared : 0) | (block.address ? 0 : 0x4000); // GMEM_DISCARDED
+        }
         if (name == "Lock") {
-            if (moves) ++it->second.locks;
+            if (!moves) return pointer;
+            if (!pointer) throw Failure{157}; // ERROR_DISCARDED
+            if (it->second.locks < 0xff) ++it->second.locks;
+            publish(key, it->second);
             return pointer;
         }
         if (name == "Unlock") {
-            if (!moves || !it->second.locks) throw Failure{158}; // ERROR_NOT_LOCKED
-            if (--it->second.locks) return 1;
+            if (!it->second.locks) throw Failure{158}; // ERROR_NOT_LOCKED
+            const auto left = --it->second.locks;
+            publish(key, it->second);
+            if (left) return 1;
             call.error(0);
             return 0;
         }
         if (name == "Handle") {
-            for (const auto& [handle, block] : movable) if (block.address == pointer) return handle;
-            return pointer;
+            if (moves) return key;
+            const auto found = handles.find(pointer);
+            return found == handles.end() ? pointer : found->second;
         }
-        const auto flags = call.arg(2);
-        const bool in_place = moves ? it->second.locks != 0 : !(flags & 2);
-        const auto resized = resize(held, pointer, call.arg(1), flags & 0x40, in_place);
+
+        // ReAlloc
+        const auto wanted = call.arg(1);
+        const auto flags = static_cast<Word>(call.arg(2));
+        if (flags & modify) { // changes what the block is, not its size
+            if (moves) {
+                if (flags & discardable) it->second.flags |= handle_discardable;
+                publish(key, it->second);
+                return key;
+            }
+            if (!global) return key; // LocalReAlloc never turns a fixed block into another kind
+            if (!(flags & moveable)) {
+                if (flags & discardable) throw Failure{invalid_parameter};
+                return key;
+            }
+            const auto copy = allocate(held, bytes, false);
+            if (!copy) throw Failure{no_memory};
+            copy_range(memory, copy, pointer, bytes);
+            const auto handle = new_handle(copy, flags);
+            release(held, pointer);
+            return handle;
+        }
+        if (flags & discardable) throw Failure{invalid_parameter};
+        if (moves && !wanted) { // discards the block
+            if (it->second.locks || !(flags & moveable)) throw Failure{invalid_parameter};
+            handles.erase(pointer);
+            release(held, pointer);
+            it->second.address = 0;
+            publish(key, it->second);
+            return key;
+        }
+        const bool in_place = !(flags & moveable) && (!moves || it->second.locks);
+        const auto resized = pointer ? resize(held, pointer, wanted, flags & zeroed, in_place)
+                                     : allocate(held, wanted, flags & zeroed);
         if (!resized) throw Failure{no_memory};
         if (!moves) return resized;
+        handles.erase(pointer);
+        handles[resized] = key;
         it->second.address = resized;
+        publish(key, it->second);
         return key;
     }
 
@@ -846,6 +928,7 @@ struct VirtualMemory::Impl {
         if (name == "HeapCreate") return create_heap(call.arg(0), call.arg(1), call.arg(2));
         const auto handle = call.arg(0);
         const auto it = heaps.find(handle);
+        if ((name == "HeapFree" || name == "RtlFreeHeap") && !call.arg(2)) return 1; // whatever the heap
         if (it == heaps.end()) {
             if (name == "HeapSize" || name == "RtlSizeHeap") return ~Va{};
             throw Failure{invalid_handle};
@@ -859,6 +942,21 @@ struct VirtualMemory::Impl {
         }
         const auto flags = call.arg(1);
         const auto value = call.arg(2);
+        // The value that belongs to a block is the handle of a movable one.
+        if (name == "RtlGetUserInfoHeap" || name == "RtlSetUserValueHeap") {
+            const auto bytes = handle == process_heap ? size(Held::Yes, value) : heap.size(value);
+            if (bytes == ~Va{}) throw Failure{invalid_parameter};
+            const auto found = handles.find(value);
+            if (name == "RtlSetUserValueHeap") {
+                handles[value] = call.arg(3);
+                return 1;
+            }
+            if (call.arg(3)) memory.write<Va>(call.arg(3), found == handles.end() ? 0 : found->second);
+            if (call.arg(4)) memory.write<Word>(call.arg(4), found == handles.end() ? 0 : 0x200);
+            return 1;
+        }
+        if (name == "HeapValidate" || name == "RtlValidateHeap")
+            if (movable.contains(value+8)) return 0; // the entry of a handle
         if (handle == process_heap) {
             constexpr auto held = Held::Yes;
             if (name == "HeapAlloc" || name == "RtlAllocateHeap") return allocate(held, value, flags & heap_zero);
@@ -931,8 +1029,8 @@ struct VirtualMemory::Impl {
                 return virtual_protect(call.arg(i), call.arg(i + 1), call.arg(i + 2), call.arg(i + 3));
             return query(call.arg(i), call.arg(i + 1), call.arg(i + 2));
         }
-        if (name.starts_with("Local")) return local(name.substr(5), call);
-        if (name.starts_with("Global")) return local(name.substr(6), call);
+        if (name.starts_with("Local")) return local(name.substr(5), call, false);
+        if (name.starts_with("Global")) return local(name.substr(6), call, true);
         if (name.starts_with("Heap") || name.starts_with("Rtl") || name.starts_with("GetProcessHeap") ||
             name == "_get_heap_handle") return heap_api(name, call);
         return crt(name, call);
@@ -949,8 +1047,9 @@ bool VirtualMemory::supports(string_view name) {
         "FlushInstructionCache", "GetLargePageMinimum", "GetProcessHeap", "GetProcessHeaps",
         "HeapAlloc", "HeapReAlloc", "HeapFree", "HeapSize", "HeapCreate", "HeapDestroy", "HeapValidate",
         "RtlAllocateHeap", "RtlReAllocateHeap", "RtlFreeHeap", "RtlSizeHeap", "RtlValidateHeap",
-        "GlobalAlloc", "GlobalReAlloc", "GlobalFree", "GlobalLock", "GlobalUnlock", "GlobalSize", "GlobalHandle",
-        "LocalAlloc", "LocalReAlloc", "LocalFree", "LocalLock", "LocalUnlock", "LocalSize", "LocalHandle",
+        "RtlGetUserInfoHeap", "RtlSetUserValueHeap",
+        "GlobalAlloc", "GlobalReAlloc", "GlobalFree", "GlobalLock", "GlobalUnlock", "GlobalSize", "GlobalHandle", "GlobalFlags",
+        "LocalAlloc", "LocalReAlloc", "LocalFree", "LocalLock", "LocalUnlock", "LocalSize", "LocalHandle", "LocalFlags",
         "malloc", "calloc", "free", "realloc", "_recalloc", "_expand", "_msize", "_get_heap_handle",
         "_aligned_malloc", "_aligned_offset_malloc", "_aligned_realloc", "_aligned_msize", "_aligned_free"
     };
@@ -1118,6 +1217,12 @@ void VirtualMemory::unmap_resource(Va base) {
     impl_->resources.erase(found);
 }
 
+std::optional<bool> VirtualMemory::serialized(Va handle) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto it = impl_->heaps.find(handle);
+    return it == impl_->heaps.end() ? std::nullopt : std::optional(it->second.serialized);
+}
+
 std::vector<Va> VirtualMemory::heap_handles() const {
     std::lock_guard lock(impl_->mutex);
     std::vector<Va> result;
@@ -1193,8 +1298,9 @@ void VirtualMemory::release_global(Va handle) {
     std::lock_guard lock(impl_->mutex);
     auto it = impl_->movable.find(handle);
     if (it == impl_->movable.end() || !it->second.system_owned) return;
+    impl_->handles.erase(it->second.address);
     impl_->release(Impl::Held::Yes, it->second.address);
-    impl_->release(Impl::Held::Yes, handle-2);
+    impl_->release(Impl::Held::Yes, handle-8);
     impl_->movable.erase(it);
 }
 

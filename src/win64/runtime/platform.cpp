@@ -49,7 +49,7 @@ bool Platform::supports(std::string_view name) {
         "GetLengthSid","IsValidSid","EqualSid","CheckTokenMembership",
         "AdjustTokenPrivileges","GetTokenInformation","CloseHandle",
         "SystemFunction036","RtlGenRandom","InitializeSListHead","QueryDepthSList",
-        "InterlockedPushEntrySList","InterlockedPopEntrySList","InterlockedFlushSList",
+        "InterlockedPushEntrySList","InterlockedPopEntrySList","InterlockedFlushSList","InterlockedPushListSListEx",
         "EncodePointer","DecodePointer","IsDebuggerPresent"
     };
     return std::ranges::find(api,name) != std::end(api) || Locale::supports(name);
@@ -283,7 +283,7 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
     if (name == "IsDebuggerPresent") return 0;
     if (name == "InitializeSListHead" || name == "QueryDepthSList" ||
         name == "InterlockedPushEntrySList" || name == "InterlockedPopEntrySList" ||
-        name == "InterlockedFlushSList") {
+        name == "InterlockedFlushSList" || name == "InterlockedPushListSListEx") {
         // The aligned Win64 head carries a depth and sequence number beside
         // a 16-byte-aligned first entry. Serialize native list operations.
         const auto p = c.arg(0);
@@ -300,6 +300,10 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
             m.write(c.arg(1),first);
             head[1] = c.arg(1);
             ++count;
+        } else if (name == "InterlockedPushListSListEx") { // (head, first, last, count)
+            m.write(c.arg(2),first);
+            head[1] = c.arg(1);
+            count = std::uint16_t(count+c.arg(3));
         } else if (first) {
             head[1] = name == "InterlockedFlushSList" ? 0 : m.read<Va>(first);
             count = head[1] ? count-1 : 0;

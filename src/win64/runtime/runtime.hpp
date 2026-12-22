@@ -120,6 +120,7 @@ private:
     friend struct DebugHelp; // dbghelp.cpp
     std::map<std::string,std::shared_ptr<void>,std::less<>> core_state_; // private to each service file
     std::mutex core_mutex_;
+    std::atomic<int> heap_locks_{}; // HeapLock calls in force
     struct Module {
         std::string name;
         std::u16string path;

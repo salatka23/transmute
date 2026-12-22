@@ -41,7 +41,7 @@ constexpr Name extra_names[]{
     "GetVolumeNameForVolumeMountPointW","DefineDosDeviceW","SetVolumeMountPointW","DeleteVolumeMountPointW",
     "GetVolumePathNamesForVolumeNameW","SetVolumeLabelW","SetVolumeLabelA",
     "GetProcessIoCounters","GetProcessWorkingSetSize","GetProcessWorkingSetSizeEx",
-    "SetProcessWorkingSetSize","SetProcessWorkingSetSizeEx","GlobalFlags",
+    "SetProcessWorkingSetSize","SetProcessWorkingSetSizeEx",
     "CreateActCtxW","CreateActCtxA","ActivateActCtx","DeactivateActCtx","ReleaseActCtx","AddRefActCtx",
     "GetCurrentActCtx","ZombifyActCtx","FindActCtxSectionStringW","FindActCtxSectionStringA",
     "FindActCtxSectionGuid","QueryActCtxW","IsBadStringPtrW","IsBadStringPtrA","IsBadReadPtr",
@@ -401,8 +401,16 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
         }
         if (name == "HeapSummary") {
             valid_heap(c.arg(0));
-            if (!c.arg(2) || m.read<std::uint32_t>(c.arg(2)) < 40) throw Fail{87};
-            m.write(c.arg(2)+8,std::array<Va,4>{0,0,0,0});
+            // HEAP_SUMMARY { cb; allocated; committed; reserved; largest reserve }
+            if (!c.arg(2) || m.read<std::uint32_t>(c.arg(2)) != 40) throw Fail{87};
+            Va allocated = 0, regions = 0, largest = 0;
+            if (const auto items = vm_.heap_items(c.arg(0)))
+                for (const auto& item : *items) {
+                    if (item.kind == VirtualMemory::HeapItem::Busy) allocated += item.size;
+                    if (item.kind == VirtualMemory::HeapItem::Region) regions += item.size;
+                    if (item.kind == VirtualMemory::HeapItem::Free) largest = std::max(largest,item.size);
+                }
+            m.write(c.arg(2)+8,std::array<Va,4>{allocated,std::max(allocated,regions),std::max(allocated,regions),largest});
             return 1;
         }
         if (name.starts_with("FoldString")) {
@@ -518,7 +526,6 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
             if (low != ~Va{} && (low > high)) throw Fail{87};
             return 1;
         }
-        if (name == "GlobalFlags") return 0; // fixed, unlocked, not discarded
         if (name.starts_with("CreateActCtx")) {
             // ACTCTX: cbSize, dwFlags, lpSource. Only one assembly version of
             // each system component exists here, so a context is a token.

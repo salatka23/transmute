@@ -70,6 +70,11 @@ struct CoreOps {
         return x.r.vm_.dispatch(name,call).value_or(0);
     }
 
+    static std::optional<bool> heap_serialized(Context& x, Va heap) { return x.r.vm_.serialized(heap); }
+    // Counts the HeapLock calls in force. While there are any, other threads
+    // wait in their heap calls; see HeapTurn.
+    static void heap_locks(Context& x, int change) { x.r.heap_locks_ += change; }
+
     // The guest address that runs an entry of this table, for callbacks and
     // interfaces.
     static Va service_address(Context& x, std::string_view library, std::string_view name) {
@@ -93,6 +98,21 @@ struct CoreOps {
     // Run what a finished pool callback asked for on its return.
     static void callback_returned(Runtime& runtime, GuestThread& thread, Va instance);
 
+    // One heap call of a thread while some heap is locked: waits for the lock
+    // of its heap and holds it.
+    class HeapTurn {
+    public:
+        HeapTurn(Runtime& runtime, std::string_view name, Call& call, GuestThread& thread);
+        ~HeapTurn();
+        HeapTurn(const HeapTurn&) = delete;
+        HeapTurn& operator=(const HeapTurn&) = delete;
+    private:
+        Runtime& runtime_;
+        Call& call_;
+        GuestThread& thread_;
+        Va section_{};
+    };
+
     static std::span<const Entry> pmr();        // msvcp_memory.cpp
     static std::span<const Entry> kernel();     // kernel_apps.cpp
     static std::span<const Entry> dns();        // dnsapi.cpp
@@ -112,7 +132,8 @@ struct CoreOps {
     static std::span<const Entry> crt();        // crt_services.cpp
     static std::span<const Entry> crt_multibyte(); // crt_multibyte.cpp
     static std::span<const Entry> libraries();  // library_apps.cpp
-    static std::span<const Entry> setup();      // setup_apps.cpp
+    static std::span<const Entry> resource_update(); // resource_update.cpp
+    static std::span<const Entry> base_apps();  // base_apps.cpp
     static std::span<const Entry> cng();        // cng.cpp
     static std::span<const Entry> capi();       // capi.cpp
     static std::span<const Entry> crypt_text(); // crypt_text.cpp
