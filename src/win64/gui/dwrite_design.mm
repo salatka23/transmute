@@ -510,6 +510,14 @@ DesignPtr design(const FacePtr& face, const std::vector<Axis>& axes) {
     return made;
 }
 
+FacePtr realized_face(const offscreen::fonts::Realized& font) {
+    if (font.face) return font.face;
+    auto descriptor = CTFontCopyFontDescriptor(ct(font.font));
+    auto face = offscreen::fonts::describe_host(descriptor);
+    CFRelease(descriptor);
+    return face;
+}
+
 FacePtr fallback_face(const Design& base, std::u16string_view text, std::u16string_view locale) {
     @autoreleasepool {
         auto font = ct(CFRetain(base.font));

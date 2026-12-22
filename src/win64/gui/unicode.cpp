@@ -10,6 +10,7 @@ std::int8_t u_hasBinaryProperty(std::int32_t, std::int32_t);
 std::int8_t u_charType(std::int32_t);
 std::int32_t u_charDirection(std::int32_t);
 std::int32_t u_getBidiPairedBracket(std::int32_t);
+std::int32_t u_charMirror(std::int32_t);
 std::int32_t uscript_getScript(std::int32_t, std::int32_t*);
 std::int8_t uscript_hasScript(std::int32_t, std::int32_t);
 const char* uscript_getShortName(std::int32_t);
@@ -41,6 +42,7 @@ std::string script_name(int code) {
 }
 int script_code(std::string_view four) { return u_getPropertyValueEnum(0x100a, std::string(four).c_str()); }
 char32_t mirror(char32_t ch) { return char32_t(u_getBidiPairedBracket(std::int32_t(ch))); }
+char32_t mirrored(char32_t ch) { return char32_t(u_charMirror(std::int32_t(ch))); }
 bool white_space(char32_t ch) { return u_hasBinaryProperty(std::int32_t(ch), 31); } // UCHAR_WHITE_SPACE
 int joining(char32_t ch) { return u_getIntPropertyValue(std::int32_t(ch), 0x1007); }  // UCHAR_JOINING_TYPE
 bool upright(char32_t ch) { return u_getIntPropertyValue(std::int32_t(ch), 0x1018) != 0; } // UCHAR_VERTICAL_ORIENTATION

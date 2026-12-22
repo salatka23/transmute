@@ -103,6 +103,7 @@ Runtime::Runtime(Launch options)
     gdiplus_.bind([this](std::string_view name) { return register_service("gdiplus.dll",name); });
     dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); },
         [this](Call& c, std::string_view name, std::span<const Va> args) { return nested_service(c,name,args); });
+    uniscribe_.bind([this](Call& c, std::string_view name, std::span<const Va> args) { return nested_service(c,name,args); });
     graphics_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
                                   std::span<const std::byte> data) {
         return gui_.present_window(window,width,height,bgra,data);
@@ -376,7 +377,7 @@ bool Runtime::supports(std::string_view name) {
         FunctionTables::supports(name) || Com::supports(name) || Clipboard::supports(name) || InitOnce::supports(name) ||
         SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
         name == "MsgWaitForMultipleObjects" || name == "MsgWaitForMultipleObjectsEx" ||
-        Direct2D::supports(name) || GdiPlus::supports(name) || DirectWrite::supports(name) || Graphics::supports(name) || !Gl::owner(name).empty() ||
+        Direct2D::supports(name) || GdiPlus::supports(name) || DirectWrite::supports(name) || Uniscribe::supports(name) || Graphics::supports(name) || !Gl::owner(name).empty() ||
         shell_supports(name) || Environment::supports(name) || Multimedia::supports(name) || Urls::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
         Automation::supports(name) || Text::supports(name) || Platform::supports(name) ||
@@ -764,6 +765,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && service.library=="d2d1.dll") result = d2d_.dispatch(name,call);
     if (!result && service.library=="gdiplus.dll") result = gdiplus_.dispatch(name,call);
     if (!result && service.library=="dwrite.dll") result = dwrite_.dispatch(name,call);
+    if (!result && service.library=="usp10.dll") result = uniscribe_.dispatch(name,call);
     if (!result && (service.library=="d3d11.dll" || service.library=="dxgi.dll" || service.library=="d3d9.dll" ||
                     service.library=="d3d8.dll" || service.library=="ddraw.dll"))
         result = graphics_.dispatch(name,call);

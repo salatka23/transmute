@@ -33,6 +33,8 @@ Frame frame(const Font& font, const Mapping& mapping);
 // The character set GDI reports for the realized font, and its code page.
 unsigned charset(const Font& font);
 unsigned codepage(const Font& font);
+// The code page of a Windows character set.
+unsigned page_of(unsigned charset);
 
 // Everything a text call needs from its device context.
 struct TextTarget {

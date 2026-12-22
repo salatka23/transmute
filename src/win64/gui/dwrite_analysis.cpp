@@ -92,19 +92,24 @@ enum Justification : Short { // the values Uniscribe's documentation lists
     arabic_seen_middle = 15
 };
 
-Short justification(std::u16string_view text, std::size_t at, bool arabic) {
+// Of the cluster at `at`, which ends before `end`.
+Short justification(std::u16string_view text, std::size_t at, std::size_t end, bool arabic) {
     const auto ch = text[at];
     if (unicode::white_space(ch)) return arabic ? arabic_blank : just_blank;
     if (!arabic) return unicode::mark(unicode::decode(text, at).first) ? just_none : just_character;
     if (ch == 0x640) return arabic_kashida;
-    const auto type = unicode::joining(ch);
+    // A ligature joins the letter after it the way its last letter does.
+    auto type = unicode::joining(ch);
+    auto tail = at;
+    for (auto i = at + 1; i < end; ++i)
+        if (const auto next = unicode::joining(text[i]); next != unicode::joins_transparent) { type = next; tail = i; }
     if (type != unicode::joins_dual && type != unicode::joins_right) return just_none;
-    const auto neighbour = [&](int step) {
-        for (auto i = std::ptrdiff_t(at) + step; i >= 0 && i < std::ptrdiff_t(text.size()); i += step)
+    const auto neighbour = [&](std::size_t from, int step) {
+        for (auto i = std::ptrdiff_t(from) + step; i >= 0 && i < std::ptrdiff_t(text.size()); i += step)
             if (const auto kind = unicode::joining(text[std::size_t(i)]); kind != unicode::joins_transparent) return kind;
         return int(unicode::joins_none);
     };
-    const auto earlier = neighbour(-1), later = neighbour(1);
+    const auto earlier = neighbour(at, -1), later = neighbour(tail, 1);
     const bool joined = earlier == unicode::joins_dual || earlier == unicode::joins_causing || earlier == unicode::joins_left;
     const bool joins = type == unicode::joins_dual &&
         (later == unicode::joins_dual || later == unicode::joins_right || later == unicode::joins_causing);
@@ -408,10 +413,10 @@ Run shape_text(const Design& d, std::u16string_view source, bool sideways, bool 
     for (std::size_t at = 0; at < text.size(); ++at) {
         if (at && s.clusters[at] == s.clusters[at - 1]) continue;
         const auto g = s.clusters[at];
-        out.glyph_properties[g] |= justification(text, at, arabic);
-        // Marks that stand as glyphs of their own after the cluster's base.
         std::size_t end = at + 1;
         while (end < text.size() && s.clusters[end] == g) ++end;
+        out.glyph_properties[g] |= justification(text, at, end, arabic);
+        // Marks that stand as glyphs of their own after the cluster's base.
         std::vector<bool> marks;
         for (auto i = at; i < end;) {
             const auto [ch, units] = unicode::decode(text, i);

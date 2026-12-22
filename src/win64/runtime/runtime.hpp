@@ -3,6 +3,7 @@
 #include "win64/abi/call.hpp"
 #include "win64/gui/gui.hpp"
 #include "win64/gui/dwrite.hpp"
+#include "win64/gui/uniscribe.hpp"
 #include "win64/gui/d2d.hpp"
 #include "win64/gui/gdiplus.hpp"
 #include "win64/graphics/graphics.hpp"
@@ -212,6 +213,7 @@ private:
     Gl gl_{gui_,vm_};
     Devices devices_{vm_};
     DirectWrite dwrite_{memory_,vm_};
+    Uniscribe uniscribe_{memory_,vm_};
     Direct2D d2d_{memory_,vm_,gui_,dwrite_};
     GdiPlus gdiplus_{memory_,vm_,gui_,files_};
     Clipboard clipboard_{vm_,gui_};

@@ -27,6 +27,7 @@ bool script_extension(char32_t ch, int script);
 std::string script_name(int script);      // four letters
 int script_code(std::string_view four);   // -1 when unknown
 char32_t mirror(char32_t ch);             // the other of a bracket pair
+char32_t mirrored(char32_t ch);           // as drawn in right-to-left text
 bool white_space(char32_t ch);
 bool wide(char32_t ch);                   // East Asian wide or fullwidth
 enum Joining { joins_none, joins_causing, joins_dual, joins_left, joins_right, joins_transparent };

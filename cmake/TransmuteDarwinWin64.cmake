@@ -47,6 +47,7 @@ add_library(win64_gui src/win64/gui/gui.cpp src/win64/gui/desktop.cpp src/win64/
     src/win64/gui/bitmaps.cpp src/win64/gui/dib.cpp src/win64/gui/gdi_text.cpp src/win64/gui/offscreen.mm src/win64/gui/fonts.mm src/win64/gui/font_tables.mm src/win64/gui/glyphs.mm
     src/win64/gui/dwrite.cpp src/win64/gui/dwrite_core.cpp src/win64/gui/dwrite_design.mm src/win64/gui/dwrite_fonts.cpp
     src/win64/gui/dwrite_analysis.cpp src/win64/gui/dwrite_layout.cpp src/win64/gui/dwrite_render.cpp src/win64/gui/unicode.cpp
+    src/win64/gui/uniscribe.cpp src/win64/gui/uniscribe_items.cpp
     src/win64/gui/d2d.cpp src/win64/gui/d2d_canvas.cpp src/win64/gui/d2d_geometry.cpp
     src/win64/gui/d2d_resources.cpp src/win64/gui/d2d_target.cpp src/win64/gui/spooler.cpp
     src/win64/gui/characters.cpp src/win64/gui/stations.cpp

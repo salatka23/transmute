@@ -32,7 +32,8 @@ int muldiv(std::int64_t a, std::int64_t b, std::int64_t c) {
 bool lead(char16_t ch) { return ch >= 0xd800 && ch < 0xdc00; }
 bool trail(char16_t ch) { return ch >= 0xdc00 && ch < 0xe000; }
 
-// The Windows character sets and their code pages.
+} // namespace
+
 unsigned page_of(unsigned charset) {
     switch (charset) {
     case 128: return 932;
@@ -53,6 +54,8 @@ unsigned page_of(unsigned charset) {
     default: return 65001; // the process code page
     }
 }
+
+namespace {
 
 std::uint8_t pitch_of(const faces::Face* face, bool mono) {
     // TMPF_FIXED_PITCH set means a variable pitch font.
@@ -485,7 +488,7 @@ Va enumerate_fonts(Call& c, Va scratch, std::optional<std::u16string_view> wante
             AnsiEnumFont narrow{};
             narrow.logical = gdi::ansi(font.logical);
             const auto shrink = [](auto& out, std::u16string_view text) {
-                auto bytes = utf8(text);
+                auto bytes = acp::encode(text);
                 std::copy_n(bytes.begin(), std::min(bytes.size(), std::size(out) - 1), std::begin(out));
             };
             shrink(narrow.full, face.full);
@@ -858,7 +861,7 @@ Va draw_text(Call& c, TextTarget& t, bool wide, bool extended) {
             shown.resize(std::min(shown.size(), in.length + 3));
             if (wide) c.memory.write(ptr, shown.c_str(), (shown.size() + 1) * 2);
             else if (page == 65001) {
-                const auto bytes = utf8(shown);
+                const auto bytes = acp::encode(shown);
                 c.memory.write(ptr, bytes.c_str(), bytes.size() + 1);
             }
         }

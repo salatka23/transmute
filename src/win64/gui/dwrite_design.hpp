@@ -113,6 +113,8 @@ DesignPtr design(const FacePtr& face, const std::vector<Axis>& axes = {});
 // The families Windows always has and the host does not, drawn with the
 // host's own interface fonts: Segoe UI and Consolas.
 std::vector<FacePtr> interface_faces(std::u16string_view family);
+// The face behind a font GDI realized, the host's interface fonts included.
+FacePtr realized_face(const offscreen::fonts::Realized& font);
 // The host face that draws a character the text's own font lacks.
 FacePtr fallback_face(const Design& base, std::u16string_view text, std::u16string_view locale);
 
