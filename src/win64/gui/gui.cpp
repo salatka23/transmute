@@ -1906,39 +1906,101 @@ struct Gui::Impl {
         else c.callback(m.l, args);
     }
 
-    Hwnd make_task(Call& c, dialogs::Task task) {
-        auto make = [&](Va klass, Va parent, Va id, Word style, int y, const std::u16string& text) {
-            auto bytes = (text.size() + 1) * 2;
+    // A message box, task dialog or name prompt. `field` is the first text
+    // of its edit control, if it is to have one.
+    Hwnd make_task(Call& c, dialogs::Task task, const std::u16string* field = nullptr) {
+        auto make = [&](Va klass, Va parent, Va id, Word style, const std::u16string& text) {
+            const auto bytes = (text.size() + 1) * 2;
             Scratch title(c.memory, bytes);
             c.memory.write(title.address, text.c_str(), bytes);
-            int height = klass == 0x8002 ? 360 : 22;
-            int width = 320;
-            if (klass == 0x8002) {
-                const auto edge = desktop::frame(style, 0, false);
-                width += edge.left + edge.right;
-                height += edge.top + edge.bottom;
-            }
-            return create_window(c, CreateInfo{0, 0, id, parent, height, width, 8, y, style, 0,
-                                               title.address, klass, 0});
+            return window(create_window(c, CreateInfo{0, 0, id, parent, 22, 320, 8, 8, style, 0, title.address, klass, 0}));
         };
-        auto win = window(make(0x8002, task.parent, 0, 0x80c00000, 8, task.title));
+        auto win = make(0x8002, task.parent, 0, 0x80c80000, task.title); // WS_POPUP | WS_CAPTION | WS_SYSMENU
         if (!win) return {};
         win->dialog->modal = true;
         auto& t = win->task.emplace(std::move(task));
-        int y = 8;
+        const auto font = nested("GetStockObject", c, {17}); // DEFAULT_GUI_FONT
+        // From top to bottom, with the push buttons in a row at the end.
+        std::vector<std::pair<Hwnd, controls::Extent>> column, row;
         auto add = [&](Va klass, Va id, Word style, const std::u16string& text) {
-            auto hwnd = make(klass, win->hwnd, id, style | child_style | visible, y, text);
-            y += 24;
-            return window(hwnd);
+            const bool push = klass == 0x80 && (style & 15) < 2;
+            auto item = make(klass, win->hwnd, id, style | child_style | visible, text);
+            if (!item) return item;
+            send(c, item, 0x30, font); // WM_SETFONT
+            auto size = text_size(c, item, text, 480);
+            if (klass == 0x81) size = {300, 24};
+            else if (push) size = {std::max(88, size.width + 24), 26};
+            else if (klass == 0x80) size = {size.width + 24, std::max(18, size.height)};
+            (push ? row : column).emplace_back(item, size);
+            return item;
         };
-        if (!t.instruction.empty()) add(0x82, 0xffff, 0, t.instruction);
-        if (!t.content.empty()) add(0x82, 0xffff, 0, t.content);
+        constexpr Word group = 0x20000, stop = 0x10000, plain = 0x80; // SS_NOPREFIX
+        Hwnd icon;
+        if (t.icon) {
+            icon = make(0x82, win->hwnd, 0x14, child_style | visible | 3, {}); // SS_ICON
+            if (icon) send(c, icon, 0x170, nested("LoadIconW", c, {0, t.icon})); // STM_SETICON
+        }
+        if (!t.instruction.empty()) add(0x82, 0xffff, plain, t.instruction);
+        if (!t.content.empty()) add(0x82, 0xffff, plain, t.content);
+        if (field) add(0x81, 0x480, stop | 0x800080, *field); // WS_BORDER | ES_AUTOHSCROLL
         for (const auto& radio : t.radios)
-            if (auto item = add(0x80, radio.id, 9, radio.label)) item->button.check = radio.id == t.radio;
+            if (auto item = add(0x80, radio.id, 9 | (&radio == &t.radios.front() ? group | stop : 0), radio.label))
+                item->button.check = radio.id == t.radio;
         if (!t.verification.empty())
-            if (auto check = add(0x80, 0xfffe, 3, t.verification)) check->button.check = t.checked;
-        for (const auto& button : t.buttons) add(0x80, button.id, 0, button.label);
+            if (auto check = add(0x80, 0xfffe, 3 | group | stop, t.verification)) check->button.check = t.checked;
+        for (std::size_t i = 0; i < t.buttons.size(); ++i) {
+            const auto& button = t.buttons[i];
+            const bool first = t.preferred ? button.id == t.preferred : !i;
+            if (add(0x80, button.id, Word(first) | stop | (i ? 0 : group), button.label) && first)
+                win->dialog->default_id = button.id;
+        }
+        if (win->destroying) return win;
+
+        constexpr int margin = 12, gap = 8;
+        const int left = margin + (icon ? 32 + margin : 0);
+        int width = 0, height = margin, buttons = 0;
+        for (auto& [item, size] : column) width = std::max(width, left + size.width);
+        for (auto& [item, size] : row) buttons += size.width + (buttons ? gap : 0);
+        width = std::max(width, margin + buttons) + margin;
+        auto put = [&](const Hwnd& item, int x, int y, controls::Extent size) {
+            if (!item->destroying) position(c, item, {item->hwnd, 0, x, y, size.width, size.height, 0x14}); // NOZORDER | NOACTIVATE
+        };
+        if (icon) put(icon, margin, margin, {32, 32});
+        for (auto& [item, size] : column) {
+            put(item, left, height, size);
+            height += size.height + gap;
+        }
+        if (icon) height = std::max(height, margin + 32 + gap);
+        height += gap;
+        for (int x = width - margin - buttons; auto& [item, size] : row) {
+            put(item, x, height, size);
+            x += size.width + gap;
+        }
+        height += 26 + margin;
+        if (win->destroying) return win;
+        width += win->outer.right - win->outer.left - win->area.right;
+        height += win->outer.bottom - win->outer.top - win->area.bottom;
+        const auto area = desktop::work_area(screen_bounds());
+        position(c, win, {win->hwnd, 0, area.left + std::max(0, (area.right - area.left - width) / 2),
+                          area.top + std::max(0, (area.bottom - area.top - height) / 2), width, height, 0x14});
         return win;
+    }
+
+    // The size of a text in the font of a control, wrapped at `widest`.
+    controls::Extent text_size(Call& c, const Hwnd& win, const std::u16string& text, int widest) {
+        if (text.empty()) return {};
+        const auto bytes = 2 * (text.size() + 1);
+        Scratch page(c.memory, bytes + sizeof(Rect));
+        const auto words = page.address + sizeof(Rect);
+        c.memory.write(page.address, Rect{0, 0, widest, 0});
+        c.memory.write(words, text.c_str(), bytes);
+        const auto dc = nested("GetDC", c, {win->hwnd});
+        const auto old = nested("SelectObject", c, {dc, win->control_font});
+        nested("DrawTextW", c, {dc, words, Va(-1), page.address, 0xc10}); // DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX
+        if (old) nested("SelectObject", c, {dc, old});
+        nested("ReleaseDC", c, {win->hwnd, dc});
+        const auto r = c.memory.read<Rect>(page.address);
+        return {r.right + 2, r.bottom};
     }
 
     Va message_box(std::string_view name, Call& c) {
@@ -1985,9 +2047,11 @@ struct Gui::Impl {
                        const FolderHooks* folder = nullptr) {
         auto owner = window(task.parent);
         if (task.parent && (!owner || owner->destroying)) return fail(c, 1400);
-        if (selecting || staged || commands.empty()) return fail(c, 1459);
+        // Without a script the user answers, or the time of the box runs out.
+        const bool live = commands.empty() && (endpoint || task.timeout);
+        if (!live && (selecting || staged || commands.empty())) return fail(c, 1459);
         std::u16string text;
-        if (field) {
+        if (field && !live) {
             for (const auto& event : commands) {
                 if (event.target != GuiCommand::Target::Class || event.class_name != u"edit" ||
                     event.message != 0x102) break;
@@ -1995,28 +2059,23 @@ struct Gui::Impl {
                 text.push_back(char16_t(event.wparam));
             }
         }
-        if (text.size()==commands.size()) return fail(c,1459);
-        const auto& choice = commands[text.size()];
+        if (!live && text.size()==commands.size()) return fail(c,1459);
+        const auto choice = live ? GuiCommand{} : commands[text.size()];
         const auto selected = field && choice.message==close ? 2u : Word(choice.wparam);
-        if (choice.target != GuiCommand::Target::Class || choice.class_name != u"#32770" ||
+        if (!live && (choice.target != GuiCommand::Target::Class || choice.class_name != u"#32770" ||
             (choice.message != command && !(field && choice.message==close)) ||
-            std::ranges::find(task.buttons, selected, &dialogs::Task::Choice::id) == task.buttons.end())
+            std::ranges::find(task.buttons, selected, &dialogs::Task::Choice::id) == task.buttons.end()))
             return fail(c, 1459);
-        Constructing pending(selecting);
+        std::optional<Constructing> pending;
+        if (!live) pending.emplace(selecting);
         const auto old_focus=input_of(c).focus;
-        auto win = make_task(c, std::move(task));
+        const auto timeout = task.timeout;
+        auto win = make_task(c, std::move(task), field);
         if (!win) return fail(c, 8);
-        Hwnd edit;
-        if (field) {
-            const auto bytes=2*(field->size()+1);
-            Scratch title(c.memory,bytes);
-            c.memory.write(title.address,field->c_str(),bytes);
-            edit=window(create_window(c,CreateInfo{0,0,0x480,win->hwnd,22,300,64,8,
-                               child_style | visible | 0x10080,0,title.address,0x81,0}));
-            if (!edit || !edit->edit) {
-                if (!win->destroying) remove(c,win);
-                return fail(c,8);
-            }
+        const auto edit = field ? control(win, 0x480) : Hwnd{};
+        if (field && (!edit || !edit->edit)) {
+            if (!win->destroying) remove(c,win);
+            return fail(c,8);
         }
         BrowseReceiver receiver{win->hwnd,edit,folder};
         struct Reset {
@@ -2050,8 +2109,12 @@ struct Gui::Impl {
         }
         if (folder && edit && !win->destroying && !edit->destroying && selected==1)
             folder->notify(win->hwnd,true,edit->edit->state.text);
-        auto button = control(win, selected);
-        if (button && !win->destroying && !button->destroying && enabled(button) && shown(button) &&
+        auto button = control(win, live ? win->dialog->default_id : selected);
+        if (live && !win->destroying) {
+            if (!edit) dialog_focus(c, win, button);
+            if (timeout) nested("SetTimer", c, {win->hwnd, dialogs::Task::timer, timeout, 0});
+            if (!win->dialog->result && !win->destroying) modal_pump(c, win);
+        } else if (button && !win->destroying && !button->destroying && enabled(button) && shown(button) &&
             (!edit || !edit->destroying)) {
             for (std::size_t i=0;i<=text.size();++i) commands.pop_front();
             send(c, button, 0xf5); // BM_CLICK sends BN_CLICKED to the dialog.
@@ -2124,16 +2187,27 @@ struct Gui::Impl {
             task = dialogs::Task::parse(c, resources, page.address);
         } catch (const dialogs::Invalid& e) { return 0x80070000u | (e.code & 0xffff); }
         catch (const MemoryFault&) { return dialogs::Task::invalid; }
-        if (!task.callback) return dialogs::Task::interactive;
+        if (!task.callback && !endpoint && commands.empty()) return dialogs::Task::interactive;
         if (task.parent && !window(task.parent)) return dialogs::Task::invalid;
         auto win = make_task(c, std::move(task));
         if (!win) return dialogs::Task::invalid;
         auto& t = *win->task;
+        auto owner = window(t.parent);
+        if (owner && (owner->destroying || (owner->style & disabled))) owner.reset();
+        const auto old_focus = input_of(c).focus;
         t.notify(c, win->hwnd, 7); // TDN_DIALOG_CONSTRUCTED
         if (!win->destroying) t.notify(c, win->hwnd, 0); // TDN_CREATED
+        if (!win->destroying && !win->dialog->result) {
+            if (owner) nested("EnableWindow", c, {owner->hwnd, 0});
+            show(c, win, true);
+            show_activates(c, win);
+            if (!win->destroying) dialog_focus(c, win, control(win, win->dialog->default_id));
+        } else owner.reset();
         if (!win->destroying && !win->dialog->result) modal_pump(c, win);
         auto result = win->dialog->result;
+        if (owner && !owner->destroying) nested("EnableWindow", c, {owner->hwnd, 1});
         if (!win->destroying) remove(c, win);
+        if (window(old_focus)) set_focus(c, old_focus);
         t.notify(c, win->hwnd, 5); // TDN_DESTROYED, HWND no longer valid.
         if (!result) return dialogs::Task::interactive;
         if (c.arg(1)) c.memory.write(c.arg(1), Word(*result));
@@ -2268,6 +2342,11 @@ struct Gui::Impl {
         if (id==0x28) { // WM_NEXTDLGCTL
             Va target=(second&0xffff) ? first : next_control(win,input_of(c).focus,first!=0,false);
             dialog_focus(c,win,window(target));
+            return 0;
+        }
+        if (id==close) { // as if Cancel was pressed, unless that is disabled
+            const auto cancel=control(win,2);
+            if (!cancel || enabled(cancel)) post(c,win->hwnd,command,2,cancel ? cancel->hwnd : 0);
             return 0;
         }
         if (id==6) { // WM_ACTIVATE: the focus returns to the control that had it
@@ -9500,7 +9579,21 @@ struct Gui::Impl {
         if (name == "CreateWindowExW" || name == "CreateWindowExA") return create_window(c,name.ends_with('W'));
         if (name.starts_with("MessageBox")) return message_box(name, c);
         if (name == "TaskDialogIndirect") return task_dialog(c);
-        if (name == "TaskDialog") return dialogs::Task::interactive;
+        if (name == "TaskDialog") {
+            // The arguments as a TASKDIALOGCONFIG.
+            Scratch page(c.memory, 160);
+            std::array<std::byte, 160> none{};
+            c.memory.write(page.address, none);
+            c.memory.write(page.address, Word(160));
+            c.memory.write(page.address + 4, c.arg(0));
+            c.memory.write(page.address + 12, c.arg(1));
+            c.memory.write(page.address + 24, Word(c.arg(5)));
+            c.memory.write(page.address + 28, c.arg(2));
+            c.memory.write(page.address + 36, c.arg(6));
+            c.memory.write(page.address + 44, c.arg(3));
+            c.memory.write(page.address + 52, c.arg(4));
+            return nested("TaskDialogIndirect", c, {page.address, c.arg(7), 0, 0});
+        }
         if (name.starts_with("CreateDialog") || name.starts_with("DialogBox")) return dialog_box(name, c);
         if (name == "PropertySheetW" || name == "PropertySheetA") return property_sheet(c, name.ends_with('A'));
         if (name == "GetDialogBaseUnits") {
@@ -10297,7 +10390,7 @@ bool Gui::supports(std::string_view name) {
         "GetListBoxInfo",
         "GetOpenFileNameW", "GetOpenFileNameA", "GetSaveFileNameW", "GetSaveFileNameA", "CommDlgExtendedError",
         "TaskDialogIndirect", "TaskDialog", "MessageBoxW", "MessageBoxA", "MessageBoxExW",
-        "MessageBoxExA", "MessageBoxIndirectW", "MessageBoxIndirectA",
+        "MessageBoxExA", "MessageBoxIndirectW", "MessageBoxIndirectA", "MessageBoxTimeoutW", "MessageBoxTimeoutA",
         "GetDlgCtrlID", "GetDlgItem", "SetFocus", "GetFocus", "CreateDialogParamW",
         "CreateDialogIndirectParamW", "DialogBoxParamW", "DialogBoxIndirectParamW", "EndDialog",
         "CreateDialogParamA", "CreateDialogIndirectParamA", "DialogBoxParamA", "DialogBoxIndirectParamA",
