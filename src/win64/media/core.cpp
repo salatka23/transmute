@@ -306,12 +306,12 @@ std::span<const std::span<const Export>> export_tables() {
     static const std::array tables{vfw_exports(), drawdib_exports(), acm_exports(), avifile_exports(), wave_exports(), winmm_exports(),
                                    mmio_exports(), mci_exports(), mciwnd_exports(), capture_exports(), dinput_exports(), xinput_exports(),
                                    mf_attribute_exports(), mf_type_exports(), mf_queue_exports(), mf_buffer_exports(), mf_picture_exports(),
-                                   mf_transform_exports(), mf_stream_exports(), mf_presentation_exports(), mf_source_exports(), mf_clock_exports(), propsys_exports(),
+                                   mf_transform_exports(), mf_reader_exports(), mf_sink_exports(), mf_writer_exports(), mf_stream_exports(), mf_presentation_exports(), mf_source_exports(), mf_clock_exports(), propsys_exports(),
                                    dmo_exports(), dxva2_exports()};
     return tables;
 }
 std::span<const std::span<const Class>> class_tables() {
-    static const std::array tables{avifile_classes(), dinput_classes(), mf_source_classes(), mf_transform_classes()};
+    static const std::array tables{avifile_classes(), dinput_classes(), mf_source_classes(), mf_transform_classes(), mf_reader_classes()};
     return tables;
 }
 
@@ -374,7 +374,7 @@ AudioStats Media::audio_statistics() const {
 bool Media::system_library(Name library) {
     constexpr Name names[] = {"msvfw32.dll", "msacm32.dll", "avifil32.dll", "dinput.dll", "dinput8.dll",
                               "xinput1_1.dll", "xinput1_2.dll", "xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll",
-                              "mfplat.dll", "mf.dll", "rtworkq.dll", "msdmo.dll", "dxva2.dll"};
+                              "mfplat.dll", "mf.dll", "mfreadwrite.dll", "mfsrcsnk.dll", "rtworkq.dll", "msdmo.dll", "dxva2.dll"};
     return std::ranges::find(names, library) != std::end(names);
 }
 

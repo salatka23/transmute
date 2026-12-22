@@ -170,7 +170,21 @@ Va create_presentation_descriptor(Context& x) {
 }
 Va create_simple_handler(Context& x) { return x.arg(0) ? x.give(x.arg(0), x.core.make<SimpleHandler>(), type_handler_type) : e_pointer; }
 
+// Asks any object for a service of its.
+Va get_service(Context& x) {
+    if (!x.arg(0)) return e_pointer;
+    Ptr provider;
+    if (const auto hr = x.query(x.arg(0), iid_get_service, provider); failed(hr)) return hr;
+    return Dword(x.invoke(provider.get(), 3, x.arg(1), x.arg(2), x.arg(3)));
+}
+// Shuts an object down that can be; others have nothing to do.
+Va shut_down_object(Context& x) {
+    if (const auto object = x.arg(0) ? x.query(x.arg(0), iid_shutdown) : Ptr{}) x.invoke(object.get(), 3);
+    return s_ok;
+}
+
 constexpr Export exports[] = {
+    {"mf.dll", "MFGetService", get_service}, {"mf.dll", "MFShutdownObject", shut_down_object},
     {"mfplat.dll", "MFCreateStreamDescriptor", create_stream_descriptor},
     {"mfplat.dll", "MFCreatePresentationDescriptor", create_presentation_descriptor},
     {"mf.dll", "MFCreateSimpleTypeHandler", create_simple_handler},

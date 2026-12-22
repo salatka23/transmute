@@ -106,7 +106,7 @@ class LockedPicture {
 public:
     std::vector<Byte> bytes;
     std::ptrdiff_t stride{}, top{}; // of a buffer that has its own, else zero
-    Dword open(Context& x, Va sample, bool write) {
+    Dword open(Context& x, Va sample, bool write, Dword size) {
         const Scratch cells(x, 40);
         // One buffer is used where it is; more are joined.
         const Dword got = Dword(x.invoke(sample, 39, cells));
@@ -125,7 +125,9 @@ public:
         }
         if (const auto hr = Dword(x.invoke(buffer_.get(), 3, cells, cells + 8, cells + 16)); failed(hr)) return hr;
         data_ = x.memory.read<Va>(cells);
-        bytes = read_array<Byte>(x.memory, data_, x.memory.read<Dword>(cells + (write ? 8 : 16)));
+        // Not every decoder says how much of a buffer it has filled.
+        const auto most = x.memory.read<Dword>(cells + 8), used = x.memory.read<Dword>(cells + 16);
+        bytes = read_array<Byte>(x.memory, data_, write ? most : std::max(used, std::min(most, size)));
         return s_ok;
     }
     // Ends the access. `used` is the length of a written picture.
@@ -147,7 +149,7 @@ struct VideoProcessor : Transform {
     void setup(Context& x) {
         attributes = x.core.make<PlainAttributes>();
         attributes->items.set(guid(0x093f81b1, 0x4f2e, 0x4631, {0x81, 0x68, 0x79, 0x34, 0x03, 0x2a, 0x01, 0xd3}), 1); // MFT_SUPPORT_3DVIDEO
-        attributes->items.set(guid(0x206b4fc8, 0xfcf9, 0x4c51, {0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0}), 1); // MF_SA_D3D11_AWARE
+        attributes->items.set(sa_d3d11_aware, 1);
         output_attributes = x.core.make<PlainAttributes>();
     }
     std::vector<const Interface*> interfaces() const override { return {&transform_type, &processor_type, &realtime_ex_type}; }
@@ -214,9 +216,9 @@ struct VideoProcessor : Transform {
         const auto time = sample_time(x, held.get());
         if (!time) return e_no_timestamp;
         LockedPicture a, b;
-        if (const auto hr = a.open(x, held.get(), false); failed(hr)) return hr;
+        if (const auto hr = a.open(x, held.get(), false, size_of(*in)); failed(hr)) return hr;
         a.close(x, {});
-        if (const auto hr = b.open(x, sample, true); failed(hr)) return hr;
+        if (const auto hr = b.open(x, sample, true, 0); failed(hr)) return hr;
         const auto used = size_of(*out);
         const bool done = draw(a, b);
         b.close(x, done ? std::optional(used) : std::nullopt);
@@ -335,8 +337,8 @@ struct H264Decoder : Transform, CodecSettings {
     void setup(Context& x) {
         attributes = x.core.make<PlainAttributes>();
         attributes->items.set(codec_low_latency, 0); // the same GUID as MF_LOW_LATENCY
-        attributes->items.set(guid(0xeaa35c29, 0x775e, 0x488e, {0x9b, 0x61, 0xb3, 0x28, 0x3e, 0x49, 0x58, 0x3b}), 1); // MF_SA_D3D_AWARE
-        attributes->items.set(guid(0x206b4fc8, 0xfcf9, 0x4c51, {0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0}), 1); // MF_SA_D3D11_AWARE
+        attributes->items.set(sa_d3d_aware, 1);
+        attributes->items.set(sa_d3d11_aware, 1);
         attributes->items.set(guid(0xef80833f, 0xf8fa, 0x44d9, {0x80, 0xd8, 0x41, 0xed, 0x62, 0x32, 0x67, 0x0c}), 0); // ..._IN_NATIVE_ORDER
         attributes->items.set(codec_h264_acceleration, 1);
         output_attributes = x.core.make<PlainAttributes>();

@@ -27,7 +27,7 @@ constexpr Dword e_platform = mf_error(0x36b0), e_buffer_small = mf_error(0x36b1)
                 e_startup_version = mf_error(0x36e3), e_position = mf_error(0x36e5), e_no_attribute = mf_error(0x36e6),
                 e_work_queue = mf_error(0x36ff), e_no_events = mf_error(0x3e80), e_end_of_stream = mf_error(0x3e84),
                 e_shutdown = mf_error(0x3e85), e_not_started = mf_error(0x3e91), e_sink_removed = mf_error(0x4a38),
-                e_sinks_fixed = mf_error(0x4a3a), e_sink_exists = mf_error(0x4a3b), e_allocator_empty = mf_error(0x4a3e),
+                e_sinks_fixed = mf_error(0x4a3b), e_sink_exists = mf_error(0x4a3c), e_allocator_empty = mf_error(0x4a3e),
                 e_no_streams = mf_error(0x4a42), e_type_not_set = mf_error(0x6d60), e_stream_change = mf_error(0x6d61),
                 e_need_input = mf_error(0x6d72), e_no_time_source = mf_error(0x9c41), e_clock_state = mf_error(0x9c42);
 constexpr Dword s_multiple_begin = 0x000d36d8, s_clock_stopped = 0x000d9c44;
@@ -288,7 +288,7 @@ enum : Dword {
     me_session_notify_presentation = 112, me_new_presentation, me_end_of_presentation_segment,
     me_source_started = 201, me_stream_started, me_source_seeked, me_stream_seeked, me_new_stream, me_updated_stream, me_source_stopped,
     me_stream_stopped, me_source_paused, me_stream_paused, me_end_of_presentation, me_end_of_stream, me_media_sample, me_stream_tick,
-    me_source_rate_changed = 217,
+    me_stream_thin_mode, me_source_rate_changed = 217,
     me_sink_started = 301, me_sink_stopped, me_sink_paused, me_sink_rate_changed, me_sink_request, me_sink_marker, me_sink_prerolled,
 };
 
@@ -361,5 +361,6 @@ struct TransformInfo {
 std::span<const TransformInfo> own_transforms();
 // All transforms of a category that take and make these types, best first.
 std::vector<std::shared_ptr<Activate>> find_transforms(Context& x, const Guid& category, Dword flags, const TypeInfo* input, const TypeInfo* output);
+Dword create_transform(Context& x, const Guid& id, Ptr& out);
 
 } // namespace transmute::win64::media::mf

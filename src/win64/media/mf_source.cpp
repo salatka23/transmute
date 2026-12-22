@@ -44,7 +44,9 @@ struct MediaStream : Object, Events {
     bool selected{}, known{};     // known: the program has heard of it
     bool ended{}, told{};         // told: that it has ended
     bool jumped{true};            // the next sample does not follow the last
-    std::deque<Ptr> requests;     // tokens of samples to deliver, some null
+    struct Request { Ptr token; bool thin; };
+    std::deque<Request> requests; // samples to deliver, some with a token
+    bool thin{};                  // the program knows that only key frames come
     std::vector<const Interface*> interfaces() const override;
     void closing(Context& x) override { dispose(x); }
 
@@ -70,6 +72,7 @@ struct MediaSource : Object, Events {
     std::unique_ptr<Container> container;
     std::vector<std::shared_ptr<MediaStream>> streams; // each with a reference
     float rate{1};
+    bool thin{};
     bool ended{};
     Dword work{}; // the queue that reads the file, in order
     std::vector<const Interface*> interfaces() const override;
@@ -117,7 +120,7 @@ struct MediaSource : Object, Events {
         if (down()) return e_shutdown;
         if (!x.arg(1) || !x.arg(3)) return e_invalid_arg;
         if (x.arg(2) && x.id(2) != null_guid) return e_time_format;
-        const auto from = read_variant(x, x.arg(3));
+        auto from = read_variant(x, x.arg(3));
         if (from.type != vt_empty && from.type != vt_i8) return e_time_format;
         std::vector<bool> wanted;
         if (const auto hr = selection(x, x.arg(1), wanted); failed(hr)) return hr;
@@ -143,6 +146,8 @@ struct MediaSource : Object, Events {
         }
         Items about;
         if (from.type == vt_empty && before == State::stopped) about.set(event_actual_start, Value::i64(0));
+        // The source for AVI files says where it starts when that was left open.
+        if (from.type == vt_empty && before == State::stopped && container->mime == u"video/avi") from = Value::i64(0);
         queue(x, seeked ? me_source_seeked : me_source_started, s_ok, from.copy(x), std::move(about));
         for (const auto list = streams; const auto& s : list) {
             if (!s->selected) continue;
@@ -188,10 +193,24 @@ struct MediaSource : Object, Events {
     }
     void deliver(Context& x, MediaStream& s) {
         if (down() || state != State::started || !s.selected || s.requests.empty()) return;
-        const auto token = std::move(s.requests.front());
+        const auto [token, thinned] = std::move(s.requests.front());
         s.requests.pop_front();
+        const auto tell_mode = [&](bool on) {
+            Value v;
+            v.type = 22; // VT_INT
+            v.raw[0] = on;
+            if (std::exchange(s.thin, on) != on) s.queue(x, me_stream_thin_mode, s_ok, std::move(v));
+        };
+        // Even the first one after that mode begins with a key frame.
+        const bool keys = thinned || s.thin;
+        if (!thinned) tell_mode(false);
         Packet packet;
-        if (s.ended || !container->read(x, s.track, packet)) {
+        bool any = !s.ended && container->read(x, s.track, packet);
+        while (any && keys && !packet.key) {
+            if (thinned) tell_mode(true); // now that something is left out
+            any = container->read(x, s.track, packet);
+        }
+        if (!any) {
             if (down()) return;
             s.ended = true;
             if (std::exchange(s.told, true)) return;
@@ -234,6 +253,7 @@ struct MediaSource : Object, Events {
         const auto wanted = x.call.fp<float>(2);
         if (!(wanted >= -fastest && wanted <= fastest)) return e_rate;
         rate = wanted;
+        thin = x.u32(1);
         Value v;
         v.type = 4; // VT_R4
         v.raw[0] = std::bit_cast<Dword>(rate);
@@ -273,7 +293,7 @@ Va MediaStream::RequestSample(Context& x) {
     if (down() || !s) return e_shutdown;
     if (s->state == MediaSource::State::stopped || !selected) return e_invalid_request;
     if (ended) return e_end_of_stream;
-    requests.push_back(Ptr::add(x, x.arg(1)));
+    requests.push_back({Ptr::add(x, x.arg(1)), s->thin});
     // A paused source answers when it runs again.
     if (s->state == MediaSource::State::started) s->later(x, std::static_pointer_cast<MediaStream>(shared_from_this()));
     return s_ok;

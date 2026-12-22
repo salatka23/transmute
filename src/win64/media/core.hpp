@@ -338,6 +338,9 @@ std::span<const Export> mf_queue_exports();
 std::span<const Export> mf_buffer_exports();
 std::span<const Export> mf_picture_exports();
 std::span<const Export> mf_transform_exports();
+std::span<const Export> mf_reader_exports();
+std::span<const Export> mf_sink_exports();
+std::span<const Export> mf_writer_exports();
 std::span<const Export> mf_stream_exports();
 std::span<const Export> mf_presentation_exports();
 std::span<const Export> mf_source_exports();
@@ -349,5 +352,6 @@ std::span<const Class> avifile_classes();
 std::span<const Class> dinput_classes();
 std::span<const Class> mf_source_classes();
 std::span<const Class> mf_transform_classes();
+std::span<const Class> mf_reader_classes();
 
 } // namespace transmute::win64::media

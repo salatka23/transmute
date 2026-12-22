@@ -172,6 +172,12 @@ target_sources(win64_runtime PRIVATE
     src/win64/media/transform.cpp
     src/win64/media/mf_sound.cpp
     src/win64/media/mf_video.cpp
+    src/win64/media/mf_chain.cpp
+    src/win64/media/mf_reader.cpp
+    src/win64/media/mf_sink.cpp
+    src/win64/media/mf_writer.cpp
+    src/win64/media/muxer.cpp
+    src/win64/media/mp4_muxer.cpp
     src/win64/media/sound.cpp
     src/win64/media/raster.cpp
     src/win64/media/h264.cpp

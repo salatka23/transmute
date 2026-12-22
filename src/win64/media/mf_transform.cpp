@@ -107,15 +107,6 @@ std::vector<TransformInfo> registered(Context& x, const Guid& category, Dword fl
     return out;
 }
 
-Dword create_class(Context& x, const Guid& id, Ptr& out) {
-    const Scratch s(x, 40);
-    x.memory.write(s, id);
-    x.memory.write(s + 16, iid_transform);
-    const auto hr = Dword(x.system("ole32.dll", "CoCreateInstance", s, 0, 1, s + 16, s + 32));
-    if (!failed(hr)) out = Ptr::take(x.memory.read<Va>(s + 32));
-    return hr;
-}
-
 std::shared_ptr<Activate> make_activate(Context& x, const Guid& category, const TransformInfo& info, std::shared_ptr<Local> local = {}) {
     const auto a = x.core.make<Activate>();
     if (!local || !local->factory) a->items.set(mft_clsid, Value::id(info.id));
@@ -141,7 +132,7 @@ std::shared_ptr<Activate> make_activate(Context& x, const Guid& category, const 
             return hr;
         }
         const auto id = self.items.id(mft_clsid);
-        return id ? create_class(x, *id, out) : e_no_attribute;
+        return id ? create_transform(x, *id, out) : e_no_attribute;
     };
     return a;
 }
@@ -286,7 +277,7 @@ Va create_activate(Context& x) {
     const auto a = x.core.make<Activate>();
     a->create = [](Context& x, Activate& self, Ptr& out) -> Dword {
         const auto id = self.items.id(mft_clsid);
-        return id ? create_class(x, *id, out) : e_no_attribute;
+        return id ? create_transform(x, *id, out) : e_no_attribute;
     };
     return x.give(x.arg(0), a, activate_type);
 }
@@ -302,6 +293,15 @@ constexpr Export exports[] = {
 
 } // namespace
 
+Dword create_transform(Context& x, const Guid& id, Ptr& out) {
+    const Scratch s(x, 40);
+    x.memory.write(s, id);
+    x.memory.write(s + 16, iid_transform);
+    const auto hr = Dword(x.system("ole32.dll", "CoCreateInstance", s, 0, 1, s + 16, s + 32));
+    if (!failed(hr)) out = Ptr::take(x.memory.read<Va>(s + 32));
+    return hr;
+}
+
 std::vector<std::shared_ptr<Activate>> find_transforms(Context& x, const Guid& category, Dword flags, const TypeInfo* input, const TypeInfo* output) {
     if (!flags) flags = flag_sync | flag_local | flag_sort;
     std::vector<std::shared_ptr<Activate>> out;
@@ -312,7 +312,6 @@ std::vector<std::shared_ptr<Activate>> find_transforms(Context& x, const Guid& c
     for (const auto& info : registered(x, category, flags, input, output)) out.push_back(make_activate(x, category, info));
     return out;
 }
-
 
 } // namespace transmute::win64::media::mf
 

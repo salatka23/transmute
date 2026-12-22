@@ -427,6 +427,8 @@ class Mp4File : public Container {
 public:
     Mp4File(StreamReader in, std::vector<Stream> streams) : in_(std::move(in)), streams_(std::move(streams)) {
         bool video{};
+        // The system presents sound before pictures, whatever the file does.
+        std::ranges::stable_partition(streams_, [](const Stream& s) { return s.kind != box("vide"); });
         for (auto& s : streams_) {
             std::int64_t end{};
             for (const auto& u : s.units) end = std::max(end, u.present + u.duration);

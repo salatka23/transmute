@@ -92,7 +92,7 @@ public:
         const auto& c = s.chunks[at];
         out.data = in_.bytes(x, c.offset, c.size);
         out.time = time_of(s, at);
-        out.duration = time_of(s, at + 1) - out.time;
+        out.duration = s.header.type == avi::type_video ? scaled(1, Va(second) * s.header.scale, s.header.rate) : time_of(s, at + 1) - out.time;
         out.key = c.key;
         ++at;
         return true;
