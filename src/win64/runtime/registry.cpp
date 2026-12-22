@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/media_types.hpp"
 #include "win64/runtime/sids.hpp"
 
 #include <algorithm>
@@ -147,6 +148,7 @@ struct Store {
             for (auto root : roots) if (!root.empty()) keys.emplace(root, Key{next_id++, root});
             keys.emplace(u"hkcu\\software", Key{next_id++, u"Software"});
             keys.emplace(u"hklm\\software", Key{next_id++, u"Software"});
+            media_types();
             return;
         }
         Reader r{bytes};
@@ -188,6 +190,24 @@ struct Store {
             if (separator == path.npos) {
                 if (std::ranges::find(roots,path) == std::end(roots)) corrupt();
             } else if (!keys.contains(path.substr(0,separator))) corrupt();
+        }
+    }
+
+    void media_types() {
+        const auto key = [&](std::u16string parent, std::u16string_view name) -> std::pair<const std::u16string, Key>& {
+            return *keys.try_emplace(parent + u'\\' + fold_case(name), next_id++, name).first;
+        };
+        const auto text = [](Key& k, std::u16string_view name, std::u16string value) {
+            value += u'\0';
+            const auto bytes = std::as_bytes(std::span(value));
+            k.values.insert_or_assign(fold_case(name), Value{1, {bytes.begin(), bytes.end()}, std::u16string(name)});
+        };
+        const auto& types = key(u"hkcr", u"Media Type").first;
+        for (const auto& t : media_type_patterns) {
+            auto& k = key(key(types, t.major).first, t.sub).second;
+            const auto n = k.values.empty() ? 0 : k.values.size() - 1; // beside the filter
+            text(k, utf16(std::to_string(n)), std::u16string(t.pattern.begin(), t.pattern.end()));
+            text(k, u"Source Filter", std::u16string(media_type::source_filter));
         }
     }
 
