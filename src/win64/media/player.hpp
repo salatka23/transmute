@@ -9,24 +9,23 @@
 // Sound and pictures of a file, for players: MCI and the parts above it.
 namespace transmute::win64::media {
 
-// Pictures of an AVI file in order of time.
+// Pictures of a file in order of time.
 class Movie {
-    avi::Stream stream_;
-    std::unique_ptr<VideoDecoder> decoder_;
-    Dib format_;
-    std::int64_t shown_{-1}; // the frame in the decoder
 public:
     std::shared_ptr<GuestFile> file;
     double rate{}; // frames per second
 
-    // Null when no decoder knows the format.
+    virtual ~Movie() = default;
+    // Of a stream of an AVI file. Null when no decoder knows the format.
     static std::unique_ptr<Movie> open(std::shared_ptr<GuestFile> file, const avi::Stream& stream);
-    std::int64_t frames() const { return std::int64_t(stream_.chunks.size()); }
-    Long width() const { return format_.h.width; }
-    Long height() const { return Long(rows(format_.h)); }
+    // Of MPEG-1 video (ISO/IEC 11172-2) without the packets around it.
+    static std::unique_ptr<Movie> open_mpeg(std::vector<Byte> video);
+    virtual std::int64_t frames() const = 0;
+    virtual Long width() const = 0;
+    virtual Long height() const = 0;
     // The frame at an index, kept until the next call. Null when the
     // decoder has not produced any.
-    const Picture* at(Context& x, std::int64_t index);
+    virtual const Picture* at(Context& x, std::int64_t index) = 0;
 };
 
 struct Clip {
@@ -35,10 +34,12 @@ struct Clip {
     std::vector<Byte> format, data; // of a WAVE file as it is
 };
 enum class ClipError { none, not_found, invalid, unknown_format };
-// WAVE and AVI files and, with `mpeg`, MPEG audio.
+// WAVE and AVI files and, with `mpeg`, MPEG audio and MPEG-1 video.
 ClipError open_clip(Context& x, const std::u16string& path, Clip& out, bool mpeg);
 
 std::optional<Sound> decode_mp3(std::span<const Byte> file);
+// MPEG-1 system streams, video and audio of any layer. False for anything else.
+bool open_mpeg_clip(const avi::ReadAt& in, std::uint64_t size, Clip& out);
 
 // Paints a picture on a device context.
 void paint(Context& x, Va dc, const Picture& picture, Area source, Area target);

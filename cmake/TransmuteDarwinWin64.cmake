@@ -178,7 +178,7 @@ target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2
 target_sources(win64_runtime PRIVATE
     src/win64/media/core.cpp src/win64/media/dib.cpp src/win64/media/video_codecs.cpp src/win64/media/audio_codecs.cpp
     src/win64/media/vfw.cpp src/win64/media/drawdib.cpp src/win64/media/acm.cpp src/win64/media/guest_file.cpp src/win64/media/avi.cpp src/win64/media/avifile.cpp
-    src/win64/media/wave.cpp src/win64/media/winmm.cpp src/win64/media/mmio.cpp src/win64/media/player.cpp src/win64/media/mci.cpp src/win64/media/mciwnd.cpp
+    src/win64/media/wave.cpp src/win64/media/winmm.cpp src/win64/media/mmio.cpp src/win64/media/player.cpp src/win64/media/mpeg_clip.cpp src/win64/media/mci.cpp src/win64/media/mciwnd.cpp
     src/win64/media/dinput.cpp
     src/win64/media/xinput.cpp
     src/win64/media/capture.cpp

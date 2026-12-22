@@ -3,10 +3,24 @@
 #include <algorithm>
 
 namespace transmute::win64::media {
+namespace {
+
+struct AviMovie : Movie {
+    avi::Stream stream_;
+    std::unique_ptr<VideoDecoder> decoder_;
+    Dib format_;
+    std::int64_t shown_{-1}; // the frame in the decoder
+    std::int64_t frames() const override { return std::int64_t(stream_.chunks.size()); }
+    Long width() const override { return format_.h.width; }
+    Long height() const override { return Long(rows(format_.h)); }
+    const Picture* at(Context& x, std::int64_t index) override;
+};
+
+} // namespace
 
 std::unique_ptr<Movie> Movie::open(std::shared_ptr<GuestFile> file, const avi::Stream& stream) {
     if (stream.format.size() < sizeof(BitmapHeader) || !stream.header.scale || !stream.header.rate || stream.chunks.empty()) return nullptr;
-    auto movie = std::make_unique<Movie>();
+    auto movie = std::make_unique<AviMovie>();
     auto& f = movie->format_;
     std::memcpy(&f.h, stream.format.data(), sizeof(f.h));
     if (!sane(f.h)) return nullptr;
@@ -34,7 +48,7 @@ std::unique_ptr<Movie> Movie::open(std::shared_ptr<GuestFile> file, const avi::S
     return movie;
 }
 
-const Picture* Movie::at(Context& x, std::int64_t index) {
+const Picture* AviMovie::at(Context& x, std::int64_t index) {
     index = std::clamp<std::int64_t>(index, 0, frames() - 1);
     if (index != shown_) {
         auto first = index;
@@ -125,6 +139,11 @@ ClipError open_clip(Context& x, const std::u16string& path, Clip& out, bool mpeg
         return out.movie ? ClipError::none : finish(out.sound ? ClipError::none : ClipError::unknown_format);
     }
     if (mpeg && size <= limit) {
+        if (open_mpeg_clip(in, size, out)) {
+            if (!out.movie) return finish(ClipError::none);
+            out.movie->file = file;
+            return ClipError::none;
+        }
         out.sound = decode_mp3(file->bytes(x, 0, size));
         if (out.sound) return finish(ClipError::none);
     }

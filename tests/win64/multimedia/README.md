@@ -11,6 +11,12 @@ sound with the ACM and pictures with Video for Windows, plays the results
 through MCI and PlaySound, and reads them back. The script then parses and
 decodes the files with readers written for it alone.
 
+`mpeg.py` codes a small MPEG-1 film with pictures of all three kinds, open
+groups and layer I sound, as a system stream and as plain video. `mpeg.c`
+opens it with MCI, seeks to every picture forwards, backwards and at
+random, paints it on a bitmap and plays the film. The script compares the
+pictures with the values it coded.
+
 `input.py` runs `input.c` with an event script. The guest reads the
 scripted keys and its own `mouse_event` calls through DirectInput 8:
 immediate and buffered data, notification, exclusive access and device

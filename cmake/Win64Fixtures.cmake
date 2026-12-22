@@ -245,6 +245,10 @@ win64_fixture(media_files SOURCE "${media_tests}/files.c" HEADERS "${api_header}
 add_test(NAME win64_m6_media_files COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/files.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_files.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_media_files PROPERTIES TIMEOUT 120)
+win64_fixture(media_mpeg SOURCE "${media_tests}/mpeg.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_mpeg COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/mpeg.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_mpeg.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_mpeg PROPERTIES TIMEOUT 120)
 win64_fixture(media_input SOURCE "${media_tests}/input.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
 add_test(NAME win64_m6_media_input COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/input.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_input.exe" "${CMAKE_CURRENT_BINARY_DIR}")
