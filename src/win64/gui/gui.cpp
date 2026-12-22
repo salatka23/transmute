@@ -3644,6 +3644,7 @@ struct Gui::Impl {
         host.pressed = [this](int vk) { return (keyboard.keys[vk & 0xff] & 128) != 0; };
         host.scrollbar = [&](int bar, int low, int high, unsigned page, int position) {
             auto& scroll = win->scroll[bar & 1];
+            scroll.used = true;
             scroll.low = low;
             scroll.high = high;
             scroll.page = page;
@@ -3651,7 +3652,7 @@ struct Gui::Impl {
             scroll.normalize();
         };
         host.services = &rich_services;
-        host.parent_hwnd = win->parent;
+        host.parent_hwnd = win->above();
         host.client_edge = win->extended & 0x200;
         visit(host);
         if (!win->destroying && win->rich->dirty()) win->invalidate(win->area, false);

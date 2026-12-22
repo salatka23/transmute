@@ -49,6 +49,7 @@ IMPORT int InvalidateRect(handle, const void*, int);
 IMPORT handle GetDC(handle);
 IMPORT int ReleaseDC(handle, handle);
 IMPORT u32 GetPixel(handle, int, int);
+IMPORT int GetScrollInfo(handle, int, void*);
 
 enum {
     SETTEXT = 0x0c, GETTEXT = 0x0d, GETTEXTLENGTH = 0x0e, COMMAND = 0x111, NOTIFY = 0x4e,
@@ -63,7 +64,7 @@ enum {
 };
 
 static window_class cls;
-static u32 changes, selections, maxed, bad;
+static u32 changes, selections, maxed, bad, default_asked;
 static range last_selection;
 static char out[4096];
 static int out_length;
@@ -71,6 +72,7 @@ static const char* in;
 static int in_length, in_offset;
 
 static u64 frame_proc(handle window, u32 msg, u64 w, u64 l) {
+    if (msg == 0x400) { ++default_asked; return 0; } // DM_GETDEFID
     if (msg == COMMAND && (u16)w == ID) {
         if ((u16)(w >> 16) == 0x300) ++changes;
         if ((u16)(w >> 16) == 0x501) ++maxed;
@@ -276,6 +278,19 @@ int entry(void) {
     char bytes[16] = {0};
     if (SendMessageA(narrow, EM_GETSELTEXT, 0, (u64)bytes) != 3 || bytes[0] != 'a' || bytes[2] != 'c' || bytes[3])
         return 42;
+
+    // A bar that went away keeps its range, and an owned popup in dialog mode
+    // asks its owner for the default button.
+    handle popup = CreateWindowExW(0, W("RichEdit20W"), W(""), 0x80200004, 0, 0, 100, 40, frame, 0, 0, 0);
+    if (!popup) return 45;
+    SendMessageW(popup, SETTEXT, 0, (u64)W("1\r2\r3\r4\r5\r6\r7\r8\r9\r10\r11\r12"));
+    SendMessageW(popup, SETTEXT, 0, 0);
+    struct { u32 size, mask; int low, high; u32 page; int position, track; } bar = {28, 3, 0, 0, 0, 0, 0};
+    if (!GetScrollInfo(popup, 1, &bar) || bar.low || !bar.high || !bar.page) return 46;
+    u64 message[6] = {0};
+    SendMessageW(popup, 0x87, 0, (u64)message); // WM_GETDLGCODE from IsDialogMessage
+    SendMessageW(popup, 0x100, 13, 0x1c0001);
+    if (default_asked != 1 || !DestroyWindow(popup)) return 47;
 
     if (bad) return 43;
     DestroyWindow(frame);
