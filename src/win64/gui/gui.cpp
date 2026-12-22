@@ -6617,7 +6617,9 @@ struct Gui::Impl {
                     if (!regions::valid(q)) return fail(c, 87);
                     if (!q.empty()) mapped.push_back(q);
                 }
-                for (auto r : mapped) shape = regions::combine(shape, regions::rectangle(r), 2);
+                if (regions::banded(mapped) && mapped.size() <= regions::max_rects)
+                    shape = regions::combine(mapped, {}, 2); // joins equal bands
+                else for (auto r : mapped) shape = regions::combine(shape, regions::rectangle(r), 2);
             } else {
                 std::vector<std::pair<double, double>> points;
                 std::vector<int> counts;
