@@ -225,13 +225,9 @@ Current baseline, with `feat/blender` and its checkpoints of `feat/core-gaps` an
 
 Previous baseline, with `feat/ddraw-d3d8` merged as well: 227 programs load (111 do not) with 621 units: 101 clean, 136 skipped, 145 failed, 110 stopped at a missing service, 125 crashed and 4 timed out; 4,766,877 checks executed and 57,542 failed. The only unit below the previous baseline is `kernel32:process` (712 failures instead of 709, three fewer checks run); that was not investigated. `d3d9_test:visual` no longer crashes: managed, system-memory and scratch textures keep their mip levels in one block, so `test_mipmap_upload` can write them all through level 0's pointer. Dynamic default-pool textures still have one block per level. `kernel32:change` and `vulkan-1:vulkan` are listed as flaky.
 
-GUI handles are never reused, so a program dies with "Win32 GUI handle limit reached" after about 300,000 of them (WinMerge does).
-
 Previous baseline, with `feat/gui-threads`, `feat/com-typelib` and `feat/kernel-jobs` merged: 224 programs load (114 do not) with 608 units: 97 clean, 138 skipped, 135 failed, 110 stopped at a missing service, 123 crashed and 5 timed out; 4,499,491 checks executed and 58,235 failed. No unit is worse than its best result on main or on the merged branches, except `msftedit:richole` (it now reaches the missing IRichEditOle). `kernel32:change` varies between 29 and 34 failures and is listed as flaky.
 
 Previous baseline: 222 programs load (116 do not) with 605 units: 91 clean, 137 skipped, 113 failed, 145 stopped at a missing service, 117 crashed and 2 timed out; 4,448,558 checks executed and 52,009 failed. Three units used to produce 97% of all failures: atom names that do not fit (`kernel32:atom`, now clean), `GetTempPath` ignoring TMP (`kernel32:path`, 55 left) and NTDLL character classes (`ntdll:string`). 33,023 of what remains is one `toupper` loop in `ntdll:string`. It expects `?` for a lone high byte, because the ANSI code page here is UTF-8. NTDLL's `toupper` leaves such bytes alone on purpose, since replacing them would corrupt UTF-8 text.
-
-Known app issue: the first Audacity launch in an empty prefix does not reach a closable main window within 300 s. Later launches in the same prefix exit 0 in about 15 s.
 
 Baseline after `feat/richedit-gdi` (RichEdit, GDI paths and text queries, DirectWrite interop): 222 programs load (116 do not) with 605 units: 90 clean, 137 skipped, 114 failed, 145 stopped at a missing service, 117 crashed and 2 timed out; 4,448,554 checks executed and 503,147 failed. gdi32 `path`, `dc`, `brush` and `font` and gdiplus `font` now run instead of stopping at a missing service; riched32 `editor` fails 224 of 828 checks (was 520 of 806). `gdi32:dib` and `gdi32:metafile` now crash in the test program after the services they used to stop at, and `msftedit:richole` crashes on the missing IRichEditOle.
 
@@ -293,7 +289,7 @@ Two runtime gaps blocked the harness itself and are fixed here: `kernel32/ntdll!
 
 | | Private (default) | Host |
 |---|---|---|
-| Sockets | TCP and UDP over IPv4 inside one runtime (`loopback.cpp`). Blocking and non-blocking, `select`, `WSAPoll`, `WSAEventSelect`/`WSAEnumNetworkEvents` with kernel events, `WSAAsyncSelect` window messages, socket options and `WSAIoctl`. Wildcard (`INADDR_ANY`) binds share the loopback port space (see below). `WSARecvMsg`, `WSASendMsg` and `WSAPoll` are also reachable through `SIO_GET_EXTENSION_FUNCTION_POINTER` | Darwin sockets (`host_sockets.cpp`). TCP and UDP over IPv4 and IPv6, everything in the private column, plus overlapped `WSASend`/`WSARecv`, IOCP and completion modes, APCs, `AcceptEx`, `ConnectEx`, `DisconnectEx`, `GetAcceptExSockaddrs`, `WSARecvMsg`, `WSASendMsg` and `WSAPoll` through `SIO_GET_EXTENSION_FUNCTION_POINTER`. `errno` values map to WSA errors |
+| Sockets | TCP and UDP over IPv4 (`loopback.cpp`), TCP also between a program and its child processes. Blocking and non-blocking, `select`, `WSAPoll`, `WSAEventSelect`/`WSAEnumNetworkEvents` with kernel events, `WSAAsyncSelect` window messages, socket options and `WSAIoctl`. Wildcard (`INADDR_ANY`) binds share the loopback port space (see below). `WSARecvMsg`, `WSASendMsg` and `WSAPoll` are also reachable through `SIO_GET_EXTENSION_FUNCTION_POINTER` | Darwin sockets (`host_sockets.cpp`). TCP and UDP over IPv4 and IPv6, everything in the private column, plus overlapped `WSASend`/`WSARecv`, IOCP and completion modes, APCs, `AcceptEx`, `ConnectEx`, `DisconnectEx`, `GetAcceptExSockaddrs`, `WSARecvMsg`, `WSASendMsg` and `WSAPoll` through `SIO_GET_EXTENSION_FUNCTION_POINTER`. `errno` values map to WSA errors |
 | Names (`resolver.cpp`) | Numeric hosts, `localhost` and the guest host name `TRANSMUTE`. Anything else returns `WSAHOST_NOT_FOUND` | The macOS resolver. `getaddrinfo`/`GetAddrInfoW`, `getnameinfo`, `gethost*`, `getserv*`, `getproto*` and `inet_*` results live in guest heap memory |
 | IP Helper (`interfaces.cpp`) | One loopback interface, 127.0.0.1/8, LUID `0x18000000000000`, index 1 | `getifaddrs` interfaces with MACs, MTUs and counters. Gateways come from the PF_ROUTE default routes and DNS servers from `/etc/resolv.conf`. `GetBestRoute2` asks the host stack which source address a UDP socket would use |
 | WinINet and WinHTTP (`http_client.cpp`) | Requests fail with `ERROR_INTERNET_NAME_NOT_RESOLVED` (12007), or `ERROR_INTERNET_CANNOT_CONNECT` (12029) for loopback hosts | Synchronous HTTP/1.1 with redirects, chunked bodies, uploads, header queries and timeouts. HTTPS uses Network.framework, and `SecTrust` checks the server against the macOS trust store. Certificate errors map to `ERROR_INTERNET_INVALID_CA`/`SEC_CERT_*` or `ERROR_WINHTTP_SECURE_FAILURE`, and security flags relax them |
@@ -302,7 +298,7 @@ crypt32 system stores (`ROOT`, `CA`, `MY`, …) open empty (`cert_store.cpp`). P
 
 `WSAConnectByNameA/W` resolves through the active resolver and connects to the first address that accepts. `WSALookupServiceBegin/Next/End` validate their arguments and enumerate nothing. `WSARecvMsg` runs as `WSARecvFrom` and always returns an empty control buffer, so `IP_PKTINFO` is not reported. `getaddrinfo` accepts `[v6]` and `[v6]:port` literals.
 
-**Private wildcard binds.** The private namespace has exactly one interface, 127.0.0.1. A bind to 0.0.0.0 succeeds and the socket listens or receives on that port of the loopback port space, so the only traffic it can see comes from guest sockets in the same runtime. No host socket is opened, so isolation is unchanged. `getsockname` reports 0.0.0.0 until the socket is connected, as Windows does for a wildcard bind. Specific addresses other than 127.0.0.1 still fail with `WSAEADDRNOTAVAIL`, and IPv6 sockets fail with `WSAEAFNOSUPPORT`, so dual-stack programs such as DDNet fall back to IPv4.
+**Private wildcard binds.** The private namespace has exactly one interface, 127.0.0.1. A bind to 0.0.0.0 succeeds and the socket listens or receives on that port of the loopback port space, so the only traffic it can see comes from guest sockets of the same process tree. No host network socket is opened, so isolation is unchanged. `getsockname` reports 0.0.0.0 until the socket is connected, as Windows does for a wildcard bind. Specific addresses other than 127.0.0.1 still fail with `WSAEADDRNOTAVAIL`, and IPv6 sockets fail with `WSAEAFNOSUPPORT`, so dual-stack programs such as DDNet fall back to IPv4.
 
 Tests:
 
@@ -736,14 +732,13 @@ Programs, before → after this branch:
 
 - **GZDoom (`gzdoom-gl`):** "Could not load riched20.dll" → its RichEdit startup console works, it initializes OpenGL 4.1 (Metal), loads Freedoom and draws the title screen (over 1,000 GL frames in 60 s). The corpus run's scripted close then exits it with code 0.
 - **Graphviz `dot -Tsvg`:** exit 3 (`GetGdiInterop` E_NOTIMPL) → exit 0 with a correct SVG layout; Pango measures text through the interop (a 28-character label widens its node to rx 125). Pango warns that cairo cannot create a scaled font, because no font file is exposed; SVG output does not need one.
-- **MPC-HC:** `gdi32!GetTextCharsetInfo` → past `SHGetMalloc`, the CBT hook and uxtheme; it creates over 100 windows and reaches its message loop, then idles in `MsgWaitForMultipleObjectsEx` behind a modal MFC dialog that stays hidden, so the scripted close never finds a visible enabled main window (USER32 message core, not this branch). The corpus run times out.
+- **MPC-HC:** `gdi32!GetTextCharsetInfo` → past `SHGetMalloc`, the CBT hook and uxtheme; it creates over 100 windows and reaches its message loop, then idled behind a hidden modal dialog. It exits 0 since [`feat/gui-apps`](#desktop-programs-featgui-apps).
 
 Wine units for the DLLs involved (baseline before → after): riched32 `editor` failed 520/806 → 224/828; riched20 `editor`, `richole`, `txtsrv` crash → crash (see the gaps below); msftedit `richole` failed 2/2 → crash; gdi32 `path` missing BeginPath → 825/1,975 failed; `dc` missing GetMiterLimit → 1,144/1,645; `brush` missing FixBrushOrgEx → 566/699; `font` missing GetGlyphIndicesW → 1,775/74,658; `metafile` missing BeginPath → crash in the test; `dib` missing SetBoundsRect → crash in the test; `mapping`, `palette`, `pen` unchanged; `clipping` still stops at SetMetaRgn and `icm` at GetICMProfileA; gdiplus `font` missing GetTextCharset → 152/610; dwrite `analyzer`, `font`, `layout` crash at start, as before.
 
 Known gaps:
 
 - **ITextServices, ITextDocument and IRichEditOle.** `CreateTextServices` returns E_NOTIMPL and EM_GETOLEINTERFACE returns no interface, so Wine's `riched20:richole`, `riched20:txtsrv` and `msftedit:richole` crash in the test program. Embedded objects, tables, bullets/numbering layout, and IME composition are not modelled; the clipboard messages do nothing.
-- **Superclassing a built-in control.** `GetClassInfo("RichEdit20A")` (or any built-in class) returns the USER32 sentinel procedure 0x5ffff. A superclass window that calls it directly faults, which ends `riched20:editor` after its scrollbar tests. Fixing this belongs to the USER32 core (a callable procedure per built-in class).
 - DirectWrite: no glyph outlines (`GetGlyphRunOutline`), custom collections, font files or loaders, text analyzer, or IDWriteFactory1+ interfaces; render-target transforms other than uniform scale draw unrotated glyphs.
 - GDI paths: WidenPath approximates joins and caps with a square per segment; Wine's `gdi32:path` runs 1,975 checks with 825 failures, mostly exact point lists.
 
@@ -769,7 +764,7 @@ USER32 now follows the Windows threading model, so a Qt application's worker thr
   - Focus, capture and activation messages (`WM_SETFOCUS`, `WM_KILLFOCUS`, `WM_ACTIVATE`, `WM_CAPTURECHANGED`, …) go to another thread's windows as notifications. They never wait across queues, which avoids the deadlock of two threads each waiting for the other's reply.
   - `GetFocus`, `GetCapture` and `GetActiveWindow` return 0 unless the window belongs to the calling thread or an attached one. `SetFocus` and `SetActiveWindow` fail for such windows.
   - Showing a top-level window with an activating `SW_` command, or creating one with `WS_VISIBLE`, activates it unless it is `WS_EX_NOACTIVATE`.
-  - `AttachThreadInput` is basic: it only pairs two queues for these checks.
+  - Each queue has its own active, focus and capture window. `AttachThreadInput` makes two queues share them.
 - **Thread exit.** When a guest thread exits, its windows are destroyed in that thread. Following Windows, they get `WM_NCDESTROY` but not `WM_DESTROY`, and a visible child invalidates its parent in the parent's thread. Its timers, hooks and queue are freed, and pending transfers to it complete as failed.
 - **AppKit stays on the main thread.**
   - Only the host main thread touches AppKit. When it waits for input it runs the offscreen event loop (`offscreen::receive`). Other threads wait on their queue's condition variable.
@@ -847,13 +842,117 @@ There are no regressions against `baseline.json`, which this branch does not cha
 
 ### Left to do
 
-- **TimerProc exceptions.** An exception in a `TimerProc` during `DispatchMessage` should be swallowed (Windows' default timer exception suppression). It needs an SEH boundary in the runtime, and the Wine `msg` unit stops there (`msg.c:11881`).
-- **Per-queue active and focus windows.** The active window is still global, filtered per thread. Wine's `msg` unit fails "expected active … got 0" at lines 20108 and 20115, and "parent should NOT be unlinked" at 10995.
 - **Qt 6 programs.** They need `msvcp140_1` `std::pmr` support (qView, Flameshot) and a fix for CopyQ's `icuuc.dll` base collision (loader).
-- **Audacity.** It hangs or exits 3 depending on the script, on `c0f79b1b` too (see the survey sweep).
 - **DB Browser warnings.** Its warnings box would disappear with `IDWriteGdiInterop` (`gui/dwrite.mm`) and a `NetworkListManager` class.
 - **`win64_m6_com_shell_browse`.** It failed once under `ctest -j2` and passed 30 isolated runs. Watch it.
-- **Wine `cursoricon` unit.** It crashes the host in GDI `Bitmap::sync`. This also happens on `c0f79b1b`.
+
+## Desktop programs (`feat/gui-apps`)
+
+The goal of this branch: desktop programs that nobody here wrote start, show their main window, keep running and close normally.
+
+Corpus cases (`tests/win64/corpus/apps.py`), before at `f1f6e728` and now in an empty prefix:
+
+| Program | Before | Now |
+|---|---|---|
+| WinMerge | exit 125 after 28.9 s and 32,710 paints | exit 0, 0.4 s, 6 paints |
+| Double Commander | exit 217, combo box fails with 1400 | exit 0, 2.5 s |
+| MPC-HC | timeout | exit 0, 2.5 s |
+| Audacity, first launch | timeout (300 s) | exit 0, 7 to 9 s; later launches 5 s |
+| Ditto, Everything | timeout | exit 0, under 1 s, closed through the tray icon |
+| Rufus | exit 125 | exit 0, 6.1 s |
+| VLC, DirectDraw with window decorations | endless resizing | exit 0, 158 presents |
+| qView | missing service | exit 0, 0.7 s |
+
+PuTTY, Notepad4, Notepad++, SumatraPDF, KeePassXC, DB Browser for SQLite and VLC (dummy and Qt interface) still exit 0. Flameshot stops at `shell32` ordinal 6. CopyQ starts, but its case hands the window to a second process, which gets no event script.
+
+Wine units (`winetest.py user32 comctl32 -j 1`), checks/failed, against `baseline.json`. The baseline was not regenerated:
+
+| Unit | Baseline | Now |
+|---|---|---|
+| `user32:broadcast` | missing service | 32/0, clean |
+| `user32:combo` | crash | 414/2 |
+| `user32:dialog` | crash | 410/135 |
+| `user32:listbox` | missing service | 1,391/398 |
+| `user32:monitor` | missing service | 796/168 |
+| `user32:scroll` | crash | 293/99 |
+| `user32:static` | 362/45 | 437/9 |
+| `user32:sysparams` | crash | 6,914/399 |
+| `user32:clipboard` | 54,787/903 | 54,832/931, one more test function runs |
+| `user32:dce` | 204/68 | 204/70 |
+| `user32:win` | crash | timeout at 90 s; with more time it ends at the missing `SetShellWindow` |
+| `user32:input` | missing service | timeout, a child calls address 0 |
+| `user32:menu`, `dde` | missing service | crash later in the test |
+| `comctl32:tab` | crash | 4,837/36 |
+| `comctl32:toolbar` | crash | 1,739/32 |
+| `comctl32:propsheet` | crash | 1,238/8 |
+| `comctl32:trackbar` | crash | 1,641/5 |
+| `comctl32:datetime` | 154/104 | 656/2 |
+| `comctl32:monthcal` | 405/276 | 1,922/22 |
+| `comctl32:listview` | 2,329/1,590 | 3,877/654 |
+| `comctl32:pager` | 708/372 | 2,110/502 |
+| `comctl32:header` | 353/274 | 629/108 |
+| `comctl32:rebar` | 21/16 | 190/42 |
+| `comctl32:combo` | 115/68 | 167/27 |
+| `comctl32:updown` | 149/91 | 388/62 |
+| `comctl32:subclass` | 296/100 | 302/67 |
+| `comctl32:animate`, `status` | 16/6, 519/72 | 16/3, 519/67 |
+| `riched32:editor` | 828/224 | 828/216 |
+
+Still crashing: `user32:class`, `cursoricon`; `comctl32:treeview`, and `dpa`, `imagelist` and `misc`, which call exports that are missing. `user32:edit` and `winstation` stop at a missing service and `msg` still times out at 90 s. When `winetest.py` stops a unit at its time limit, the unit's child processes keep running; end them by hand.
+
+### Handles and class procedures
+
+- **USER and GDI handles** come from a table: 16 bits of slot, 16 bits of generation. Freed slots wait in a queue before they are used again, so a stale handle fails for a long time. When all slots are in use, creation fails with an error; the process is never ended. The maps that hold objects release the handle when an entry is erased. Do not derive an order from handle values: hooks and windows keep their creation order explicitly.
+- **Built-in classes** (USER32, comctl32, RichEdit) each have a wide and an ANSI procedure that guest code can call. A window of a superclass gets its control state with its first message.
+- **Procedure handles** (`0xffff1000` + n) stand for a window procedure of the other encoding. `CallWindowProc`, `SetWindowLongPtr` and `SetClassLongPtr` accept them.
+- **The loader lock** no longer covers the lookup of services and images by address. It stayed held during `DllMain` and TLS callbacks, which deadlocked programs that wait there.
+
+### Windows
+
+- **Frames.** Borders, caption, menu bar and scroll bars lie between the window and its client rectangle. `gui/desktop.hpp` computes the widths once for `AdjustWindowRectEx(ForDpi)`, `WM_NCCALCSIZE` and `GetSystemMetrics`. The pointer sends `WM_NC*` messages there and caption buttons work. **The frame and its scroll bars are not drawn**; the mirror of `--show-window` shows the client area.
+- **Sizes.** A window may have any size that fits 16 bits. Its drawing surface covers only what can be seen.
+- **Activation.** Each input queue has its own active, focus and capture window. The foreground window belongs to one queue. When the active window goes away, its owner or the next window follows.
+- **Parent and owner** are separate fields. Use `Window::above()` for "whichever there is". A window whose parent's thread has ended stays an orphan until its own thread looks for messages.
+- **Z-order.** New children go to the back. Topmost windows stay above the others and take the windows they own along.
+- **DPI awareness contexts** have the Windows values and are kept per thread.
+- **TimerProc exceptions** are swallowed by `DispatchMessage`, unless `SetUserObjectInformation(UOI_TIMERPROC_EXCEPTION_SUPPRESSION)` says otherwise.
+
+### Dialogs
+
+- **A modal loop waits like `GetMessage`.** It ends with error 1459 only if nothing can ever arrive: no visible window, script, timer, incoming message or other thread. While it runs it does not count as "constructing", so scripts and the user reach the dialog.
+- `EndDialog` enables the owner. An idle dialog sends `WM_ENTERIDLE`. `WM_CLOSE` posts `IDCANCEL` instead of destroying the dialog.
+- **Message boxes, task dialogs and name prompts** (`make_task`) are ordinary dialogs. A script answers them as before, for example `class=#32770 command 7`. Without a script, a user with `--show-window` can answer. `win64_presentation_tests` does so with the mouse, Enter, Escape and the close button. Without a script and a visible window they still fail with 1459. The file and folder dialogs ask for a name only.
+- **Property sheets** are in `gui/property_sheet.hpp` (`win64_gui_sheet`).
+
+### Writing a control
+
+A control class derives from `controls::Control` and sees its window only through `controls::Host` (`gui/control.hpp`). To add one, add its atom, a case in `make_control` (`controls.cpp`) and the atom in the creation switch in `gui.cpp`. Without the last step the class exists but its windows do nothing.
+
+- **On this interface:** ComboBox, tab control, toolbar, track bar, month calendar, date picker, hot key, IP address, pager, animation, SysLink. Static and Button draw through `button_face.hpp`.
+- **Older ones** with their own state in `Window`: Edit, list box, list view, tree view, rebar, status bar, tooltips, progress, up-down.
+- A call that reaches guest code can destroy the window. Check `gone()` after it.
+- `CreateToolbarEx` takes the size of the pictures, not of the buttons. Wine's tests, which pass on Windows, show it.
+- A control must invalidate itself only when it changes. A tab control that repainted after each query made WinMerge paint 32,710 times.
+
+New user32 services without per-window state belong in `gui/user_services.hpp`.
+
+### Loopback and event scripts
+
+- **Private TCP is shared by a process tree.** A listener is a Unix-domain socket in a directory that only this user can open. Audacity's plug-in host talks to the program this way. UDP and named pipes are still private to one process.
+- **Scripts** can use `tray click`, `tray menu` and `title="TEXT"`. Ditto and Everything are tray programs: closing their window hides it, on Windows too. Their corpus cases now choose Exit from the icon's menu.
+- `--prefix-init` creates the standard folders in a prefix. `TRANSMUTE_LOG_DIALOGS=1` reports windows, message boxes and popup menus on stderr.
+
+### Left to do
+
+- **What a user sees with `--show-window`.** Frames and scroll bars are not drawn. Lists scroll by wheel and keyboard. Tooltips have no hover timer, and the file dialog has no file list.
+- **Tree view.** Labels cannot be edited and tooltips are missing. Wine's unit also reads undocumented fields behind an `HTREEITEM` and stops there.
+- **List view** shows every view as rows.
+- **Toolbar.** `TB_SAVERESTORE` and `TB_CUSTOMIZE` are missing, and the line above it is not drawn.
+- **Edit** ignores its font and most `EM_*` messages.
+- **Messages.** `WM_SETCURSOR` and `WM_MOUSEACTIVATE` are not sent when a mouse message is retrieved. `WM_PARENTNOTIFY` and most `EVENT_OBJECT_*` events are not sent.
+- **user32 names:** `GetIconInfoExA/W`, `SetWindowCompositionAttribute`, `RegisterSuspendResumeNotification`, `SetShellWindow`, `DdeConnectList`, `DdeQueryNextServer`. **comctl32:** `DllGetVersion`, `RegisterClassNameW`, `ImageList_Read/Write/Merge` and several ordinals.
+- **Version 6 controls.** Activation contexts carry no manifest, so Wine's version 6 comctl32 units (button, combo, listbox, edit) cannot start.
+- **Other areas.** `LockFileEx` with a length of all ones fails with 87 (Audacity's Crashpad). `FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM)` lacks texts such as 1400. `GetProcAddress` misses `NtMapViewOfSection` and `K32GetMappedFileNameW` (MPC-HC). `gdi32` lacks `GdiGetCharDimensions` and `MirrorRgn`.
 
 ## Kernel, crypt32, SSPI and Winsock (`feat/kernel-jobs`)
 
@@ -1155,8 +1254,8 @@ Applications, before this branch and now:
 
 | Program | Before | Now |
 |---|---|---|
-| WinMerge | `oleaut32!LoadTypeLib` | Loads its type library, then reads through a null `CWnd` at `0x14007d42f`. MFC attaches the window in a `WH_CBT` hook, and USER32 accepts that hook without calling it |
-| Ditto | `oleaut32` ordinal 184 | No missing service or exception; idle in `GetMessageW` until the 40 s limit, because the scripted close does not end it |
+| WinMerge | `oleaut32!LoadTypeLib` | Loads its type library, then stopped in USER32. Fixed in [`feat/gui-apps`](#desktop-programs-featgui-apps), like the two below |
+| Ditto | `oleaut32` ordinal 184 | No missing service or exception; idle in `GetMessageW` until the 40 s limit |
 | Double Commander | `shell32!SHGetFolderLocation` | 23 windows, 3 paints, then exits 217 after `CreateWindowExW` fails with error 1400 for a combo box |
 
 Wine units that changed (all of them stopped at a missing service before):
@@ -1213,9 +1312,8 @@ Real programs (`tests/win64/corpus/apps.py`), measured on an uncommitted merge w
 | Case | Needs from `feat/app-compat` | Result |
 |---|---|---|
 | `gzdoom-ddraw`, `gzdoom-ddraw-full` | `riched20.dll` for the startup log | GZDoom 2.1.1 plays Freedoom E1M1 through `IDirectDraw2`, windowed (958 presents) and in a fullscreen 8-bit mode with flips (1,097). A frame of each was inspected. An instruction limit ends both runs, hence exit code 125 |
-| `vlc-ddraw` | windows on worker threads | VLC 3.0.21 `--vout directdraw` plays 8 s of video, 159 presents, exit 0 |
+| `vlc-ddraw` | windows on worker threads | VLC 3.0.21 `--vout directdraw` plays 8 s of video with its window decorations, 159 presents, exit 0 |
 
-- **VLC with window decorations** (its default) resizes its window without end and drops frames. `AdjustWindowRect` adds borders, but `GetClientRect` returns the whole window because the GUI has no non-client area.
 - **VirtualDub 1.10.4 x64** needs `msvfw32.dll`, `msacm32.dll` and more of `avifil32.dll` before it starts.
 - **SDL 1.2.15 x64** with `SDL_VIDEODRIVER=directx` needs `dinput.dll` with keyboard and mouse devices.
 - **Direct3D 8:** a web search found no x64 program that uses it, so only Wine's tests and our fixture cover it.
@@ -1313,4 +1411,4 @@ Blender from process start to its first screenshot, shader cache cleared, three 
 
 Blender 2.79b and 4.5.18 were only probed at startup from partial packages. Blender 5.3.1 replaces them (see above).
 
-TCP and UDP are private to the guest process unless `--network host` is given. WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN when no provider is available. PAGE_TARGETS flags are guest metadata. Full CFG enforcement is open. An unsupported service reports status 125, a null guest exit code, the stopped PC and failed service.
+TCP is private to the guest process tree and UDP to the process unless `--network host` is given. WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN when no provider is available. PAGE_TARGETS flags are guest metadata. Full CFG enforcement is open. An unsupported service reports status 125, a null guest exit code, the stopped PC and failed service.
