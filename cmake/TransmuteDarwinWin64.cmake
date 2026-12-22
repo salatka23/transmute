@@ -187,7 +187,8 @@ target_sources(win64_runtime PRIVATE
     src/win64/media/registry.cpp
     src/win64/media/dmo.cpp
     src/win64/media/dsound.cpp src/win64/media/dsound_effects.cpp src/win64/media/dsound_mixer.cpp
-    src/win64/media/xaudio2.cpp src/win64/media/xapo.cpp src/win64/media/x3daudio.cpp src/win64/media/dxva2.cpp)
+    src/win64/media/xaudio2.cpp src/win64/media/xapo.cpp src/win64/media/x3daudio.cpp src/win64/media/mmdevice.cpp src/win64/media/audio_session.cpp
+    src/win64/media/audio_client.cpp src/win64/media/dxva2.cpp)
 target_link_libraries(win64_runtime PRIVATE "-framework AudioToolbox" "-framework VideoToolbox" "-framework CoreMedia"
     "-framework CoreVideo")
 # GDI+ flat API: CoreGraphics rendering over the shared imaging codecs.

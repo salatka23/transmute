@@ -371,6 +371,7 @@ std::span<const Export> dsound_exports();
 std::span<const Export> xaudio2_exports();
 std::span<const Export> xapo_exports();
 std::span<const Export> x3daudio_exports();
+std::span<const Export> mmdevice_exports();
 std::span<const Class> avifile_classes();
 std::span<const Class> dinput_classes();
 std::span<const Class> mf_source_classes();
@@ -380,5 +381,6 @@ std::span<const Class> dsound_classes();
 std::span<const Class> dsound_effect_classes();
 std::span<const Class> xaudio2_classes();
 std::span<const Class> xapo_classes();
+std::span<const Class> mmdevice_classes();
 
 } // namespace transmute::win64::media

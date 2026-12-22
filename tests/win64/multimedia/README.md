@@ -33,6 +33,10 @@ with other rates, volumes, positions in space and an effect. The script
 computes every frame that must reach the output and compares checksums.
 `xaudio2.py` and `xaudio2.c` do the same for XAudio2 2.7 and 2.9, with a
 graph of voices, loops, an effect the program implements and X3DAudio.
+`wasapi.py` and `wasapi.c` do it for the Windows audio session API: a stream
+fed on its event, volumes of the stream and the session with their
+listeners, the conversions of shared mode, and a loopback stream that must
+record exactly what the device played.
 
 ## Device contract
 
@@ -61,6 +65,12 @@ buffer at another rate is drawn with straight lines between its samples.
 There is no stream while nothing plays. XAudio2 runs its graph every 10 ms.
 What the mastering voice makes is one stream too, without the passes in
 which no source had anything to play and all was silent.
+
+WASAPI has one render endpoint, the same output, in shared mode only, with
+a mix format of stereo floats at 44,100 Hz and periods of 10 ms. A period
+in which streams had less than that to play is as long as the longest of
+them, so the count is what the program wrote. The endpoint volume belongs
+to the amplifier: it is kept and reported, but the samples do not change.
 
 Timer periods are balanced per runtime. No audio devices, microphone or host timer settings
 are accessed.

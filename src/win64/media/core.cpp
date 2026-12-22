@@ -355,12 +355,12 @@ std::span<const std::span<const Export>> export_tables() {
                                    mmio_exports(), mci_exports(), mciwnd_exports(), capture_exports(), dinput_exports(), xinput_exports(),
                                    mf_attribute_exports(), mf_type_exports(), mf_queue_exports(), mf_buffer_exports(), mf_picture_exports(),
                                    mf_transform_exports(), mf_reader_exports(), mf_sink_exports(), mf_writer_exports(), mf_stream_exports(), mf_presentation_exports(), mf_source_exports(), mf_clock_exports(), propsys_exports(),
-                                   dmo_exports(), dxva2_exports(), dsound_exports(), xaudio2_exports(), xapo_exports(), x3daudio_exports()};
+                                   dmo_exports(), dxva2_exports(), dsound_exports(), xaudio2_exports(), xapo_exports(), x3daudio_exports(), mmdevice_exports()};
     return tables;
 }
 std::span<const std::span<const Class>> class_tables() {
     static const std::array tables{avifile_classes(), dinput_classes(), mf_source_classes(), mf_transform_classes(), mf_reader_classes(), dsound_classes(), dsound_effect_classes(),
-                                   xaudio2_classes(), xapo_classes()};
+                                   xaudio2_classes(), xapo_classes(), mmdevice_classes()};
     return tables;
 }
 
@@ -424,7 +424,7 @@ bool Media::system_library(Name library) {
     constexpr Name names[] = {"msvfw32.dll", "msacm32.dll", "avifil32.dll", "dinput.dll", "dinput8.dll",
                               "xinput1_1.dll", "xinput1_2.dll", "xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll",
                               "mfplat.dll", "mf.dll", "mfreadwrite.dll", "mfsrcsnk.dll", "rtworkq.dll", "msdmo.dll", "dxva2.dll", "dsound.dll",
-                              "xaudio2_7.dll", "xaudio2_8.dll", "xaudio2_9.dll", "xapofx1_1.dll", "xapofx1_2.dll", "xapofx1_3.dll",
+                              "mmdevapi.dll", "xaudio2_7.dll", "xaudio2_8.dll", "xaudio2_9.dll", "xapofx1_1.dll", "xapofx1_2.dll", "xapofx1_3.dll",
                               "xapofx1_4.dll", "xapofx1_5.dll", "x3daudio1_0.dll", "x3daudio1_1.dll", "x3daudio1_2.dll", "x3daudio1_3.dll", "x3daudio1_4.dll",
                               "x3daudio1_5.dll", "x3daudio1_6.dll", "x3daudio1_7.dll"};
     return std::ranges::find(names, library) != std::end(names);
