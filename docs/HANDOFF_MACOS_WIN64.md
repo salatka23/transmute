@@ -1048,7 +1048,7 @@ New user32 services without per-window state belong in `gui/user_services.hpp`.
 
 - **Private TCP is shared by a process tree.** A listener is a Unix-domain socket in a directory that only this user can open. Audacity's plug-in host talks to the program this way. UDP and named pipes are still private to one process.
 - **Scripts** can use `tray click`, `tray menu` and `title="TEXT"`. Ditto and Everything are tray programs: closing their window hides it, on Windows too. Their corpus cases now choose Exit from the icon's menu.
-- `--prefix-init` creates the standard folders in a prefix. `TRANSMUTE_LOG_DIALOGS=1` reports windows, message boxes and popup menus on stderr. `apps.py` lists message boxes under `messages`: a program can show an error and still end with 0. `TRANSMUTE_CAPTURE_DIR=DIR` keeps the last picture of each visible window as `window-<hwnd>.ppm`. `TRANSMUTE_LOG_EXCEPTIONS=1` reports every guest exception with its image offset and the callers found on the stack. It showed that the rare exit 217 of Double Commander is most likely a race in the program: a queued background result, which looks like the free disk space of a panel, reaches `doublecmd.exe+0x91970` after a scripted close has already destroyed the panels. It happened once in 150 runs, on the first and slowest start.
+- `--prefix-init` creates the standard folders in a prefix. `TRANSMUTE_LOG_DIALOGS=1` reports windows, message boxes and popup menus on stderr. `apps.py` lists message boxes under `messages`: a program can show an error and still end with 0. `TRANSMUTE_CAPTURE_DIR=DIR` keeps the last picture of each visible window as `window-<hwnd>.ppm`. `TRANSMUTE_LOG_DEBUG=1` prints what the program and its children pass to `OutputDebugString`, which is where many programs explain a failed start. `TRANSMUTE_LOG_EXCEPTIONS=1` reports every guest exception with its image offset and the callers found on the stack. It showed that the rare exit 217 of Double Commander is most likely a race in the program: a queued background result, which looks like the free disk space of a panel, reaches `doublecmd.exe+0x91970` after a scripted close has already destroyed the panels. It happened once in 150 runs, on the first and slowest start.
 
 ### Left to do
 
@@ -1612,6 +1612,14 @@ All programs of `apps.py` that are on this machine end with code 0, in a new pre
 | Flameshot | stopped at `_Aligned_get_default_resource` | opens its configuration window, 1.7 s |
 | CopyQ | "fixed PE base collision for icuuc.dll" | server and clients exchange clipboard items, 2.8 s; 80 of 80 repeats |
 | Audacity | ended with 3 | opens its project window, 9.0 s |
+
+### Text and pipes: what the crash reporters needed
+
+Three errors were hidden because the programs still ended with 0.
+
+- **Short conversion buffers.** `MultiByteToWideChar` and `WideCharToMultiByte` fail with `ERROR_INSUFFICIENT_BUFFER` but still write the characters that fit. Every ATL and MFC `CStringW(const char*)` depends on it: it measures with the terminator, converts into a buffer without room for it and ignores the error. Before, such strings were empty. MPC-HC's CrashRpt told so with "Generate new GUID".
+- **Code pages.** `code_pages.cpp` builds tables for some 60 pages from CoreFoundation when they are first used; before, only 437, 1252, 20127 and UTF-8 existed. It has the lead bytes, the codes that several characters share, and similar characters unless `WC_NO_BEST_FIT_CHARS` is set. The ANSI and OEM page stays UTF-8.
+- **A pipe that passes to a child.** The parent may close its handle and open the pipe by name before the child runs. The parent then keeps the name until the child has the instance (`lent` in `named_pipes.cpp`; `pulses` of the arena's ticket counts instances on their way). A read or transaction that began before `DisconnectNamedPipe` still gets what the server wrote. `GetFileInformationByHandleEx` answers for named pipes. With this, Crashpad's handler registers its client.
 
 ### Left to do
 

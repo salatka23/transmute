@@ -94,10 +94,11 @@ int main() try {
     require(run(text,"MultiByteToWideChar",{65001,0,in,UINT32_MAX,scratch,6}) == 2,"terminated count");
     memory.write<unsigned>(scratch,0x77777777);
     require(!run(text,"WideCharToMultiByte",{65001,0,out,5,scratch,7,0,0}) &&
-            error==122 && memory.read<unsigned>(scratch)==0x77777777,"short buffer must stay unchanged");
+            error==122 && memory.read<std::array<unsigned char,4>>(scratch)==std::array<unsigned char,4>{'A',0,0xcf,0x80},"a short buffer gets the characters that fit");
+    require(memory.read<unsigned char>(scratch+4)!=0xf0,"no part of a character");
     require(run(text,"WideCharToMultiByte",{65001,0x80,out,5,scratch,8,0,0}) == 8,"UTF-16 encode");
     require(memory.read<Va>(scratch)==memory.read<Va>(in),"roundtrip embedded NUL");
-    require(!run(text,"WideCharToMultiByte",{65001,0,out,5,scratch,8,0,in}) && error==87,"invalid default char");
+    require(run(text,"WideCharToMultiByte",{65001,0,out,5,scratch,8,0,in}) == 8 && !memory.read<unsigned>(in),"UTF-8 needs no default char");
     memory.write(in,std::array<std::uint8_t,3>{0xe1,0x80,0x41});
     require(!run(text,"MultiByteToWideChar",{65001,8,in,3,out,5}) && error==1113,"strict bad UTF-8");
     require(run(text,"MultiByteToWideChar",{65001,0,in,3,out,5}) == 2 &&
@@ -120,7 +121,7 @@ int main() try {
             Call(memory,{}).wide(scratch+24)==u"65001 (UTF-8)","wide CPINFOEX layout");
     require(run(text,"GetCPInfoExA",{1252,0,scratch}) && memory.read<unsigned>(scratch)==1 &&
             memory.read<unsigned>(scratch+20)==1252 &&
-            Call(memory,{}).narrow(scratch+24)=="Western European (Windows)","ANSI CPINFOEX layout");
+            Call(memory,{}).narrow(scratch+24)=="1252 (Western European)","ANSI CPINFOEX layout");
     require(!run(text,"GetCPInfo",{99999,scratch}) && error==87 &&
             !run(text,"GetCPInfoExW",{65001,1,scratch}) && error==87 &&
             !run(text,"GetCPInfo",{65001,0}) && error==87,"invalid code page arguments");

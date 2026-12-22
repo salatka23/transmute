@@ -158,6 +158,21 @@ static int serves(char** v) {
     return 9;
 }
 
+// Answers one message like a crash handler: it finds the pipe's name from its
+// handle, and disconnects right after its answer.
+static int replies(char** v) {
+    HANDLE pipe = (HANDLE)number(v[0]);
+    union { DWORD bytes; WCHAR text[64]; } name;
+    char text[16];
+    DWORD done = 0;
+    CHECK(K(GetFileInformationByHandleEx)(pipe,2ull,&name,(Va)sizeof name) && name.bytes == 26 && name.text[2] == '\\' && name.text[14] == 'y');
+    CHECK(K(ConnectNamedPipe)(pipe,NONE) || GetLastError() == 535);
+    CHECK(K(ReadFile)(pipe,text,sizeof text,&done,NONE) && done == 5);
+    CHECK(K(WriteFile)(pipe,"answer",6,&done,NONE) && done == 6);
+    CHECK(K(DisconnectNamedPipe)(pipe));
+    return 11;
+}
+
 // Runs in the parent's job, which allows three processes and no breakaway.
 static int member(char** v) {
     Child child;
@@ -350,6 +365,20 @@ static int pipes(void) {
     CHECK(client != INVALID_HANDLE_VALUE && K(GetNamedPipeServerProcessId)(client,&server));
     CHECK(K(WriteFile)(client,"hello",5,&done,NONE) && K(ReadFile)(client,text,8,&done,NONE) && done == 5);
     CHECK(finish(&child) == 9 && CloseHandle(client));
+    // The pipe exists all the time while it passes to a child, and a reply
+    // reaches a client that already waits for it although the server leaves.
+    for (int i = 0; i < 3; ++i) {
+        pipe = (HANDLE)K(CreateNamedPipeA)("\\\\.\\pipe\\shared-reply",0x80003ull,6ull,1ull,512ull,512ull,0ull,&inheritable);
+        CHECK(pipe != INVALID_HANDLE_VALUE);
+        C(sprintf)(line,"replies %llu",pipe);
+        CHECK(start(&child,line,1,&pipe,1,0) && CloseHandle(pipe));
+        client = (HANDLE)K(CreateFileA)("\\\\.\\pipe\\shared-reply",0xc0000000ull,0ull,NONE,3ull,0ull,NONE);
+        CHECK(client != INVALID_HANDLE_VALUE);
+        DWORD mode = 2;
+        CHECK(K(SetNamedPipeHandleState)(client,&mode,NONE,NONE));
+        CHECK(K(TransactNamedPipe)(client,"hello",5ull,text,8ull,&done,NONE) && done == 6 && !C(memcmp)(text,"answer",6));
+        CHECK(finish(&child) == 11 && FAILS(K(ReadFile)(client,text,8,&done,NONE),233) && CloseHandle(client));
+    }
     return 0;
 }
 
@@ -460,6 +489,7 @@ int main(void) {
         if (!C(strcmp)(role,"counts")) return counts(v+2);
         if (!C(strcmp)(role,"launches")) return launches(v+2);
         if (!C(strcmp)(role,"serves")) return serves(v+2);
+        if (!C(strcmp)(role,"replies")) return replies(v+2);
         if (!C(strcmp)(role,"descriptors")) return descriptors(v+2);
         if (!C(strcmp)(role,"closes")) return closes(v+2);
         if (!C(strcmp)(role,"member")) return member(v+2);

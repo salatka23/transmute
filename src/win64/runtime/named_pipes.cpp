@@ -59,6 +59,7 @@ struct Endpoint {
     const void* writer{};    // the request in the middle of a message
     // Of a listening instance that several processes hold: a count of one
     // for the process that gives the waiting end away, and then the client.
+    // `pulses` counts the handles that are on their way to a new process.
     std::shared_ptr<darwin::Shared::Share> ticket;
     bool dropped() const { return io && io->dropped(); } // the server disconnected
     // What this end may have written before its writes wait for the reader.
@@ -94,6 +95,18 @@ struct Endpoint {
         }
         peer = client;
         return std::exchange(waiting,nullptr);
+    }
+    // Another process will have this instance as soon as it runs.
+    bool travels() const {
+        darwin::Shared::Hold hold(ticket->arena());
+        const auto& object = ticket->object();
+        if (!object.sync.pulses) return false;
+        for (unsigned i = 0; i < darwin::Shared::process_count; ++i) {
+            if (i == ticket->arena().self() || !darwin::Shared::test(object.holders,i)) continue;
+            const auto life = ticket->arena().process(i).life;
+            if (life == darwin::Shared::Life::starting || life == darwin::Shared::Life::running) return true;
+        }
+        return false;
     }
     CompletionPorts::Binding completion;
 };
@@ -169,6 +182,9 @@ struct Request {
     std::thread::id thread{std::this_thread::get_id()};
     bool notify{};
     bool eager{}; // half of a transaction, which does not wait for room
+    // A read that began before the server disconnected. What the server had
+    // written by then went straight to it.
+    bool early{};
     std::function<void()> signal{};
     std::function<void(unsigned,unsigned)> routine{};
 };
@@ -181,6 +197,9 @@ struct NamedPipes::Impl {
     std::function<std::function<void()>(Va)> event_source;
     std::map<Va,Handle> handles;
     Va next{first};
+    // Listening instances whose last handle here is closed, while the child
+    // that inherited them starts. Their names must not vanish in between.
+    std::vector<End> lent;
     std::mutex mutex;
     std::condition_variable changed;
     std::list<Request> requests;
@@ -282,6 +301,8 @@ struct NamedPipes::Impl {
         for (auto& [token,h] : handles)
             if (h.end->server && h.end->name == key && std::ranges::find(result,h.end) == result.end())
                 result.push_back(h.end);
+        std::erase_if(lent,[](const End& end) { return !end->listening() || !end->travels(); });
+        for (const auto& end : lent) if (end->name == key) result.push_back(end);
         // A client gets the instance that has listened for longest.
         std::ranges::sort(result,{},&Endpoint::order);
         return result;
@@ -592,8 +613,13 @@ struct NamedPipes::Impl {
         if (endpoint.closed || stopping) throw FileError(aborted,"endpoint closed");
         if (request.kind == Kind::Connect) return !endpoint.listening();
         if (endpoint.listening()) throw FileError(listening,"no pipe client");
-        if (endpoint.dropped()) throw FileError(not_connected,"disconnected by the server");
         auto& io = *endpoint.io;
+        if (endpoint.dropped()) {
+            bool rest = false;
+            if (request.kind == Kind::Read && request.early && !endpoint.server)
+                try { rest = io.peek(nullptr,0).second; } catch (const FileError&) {}
+            if (!rest) throw FileError(not_connected,"disconnected by the server");
+        }
         std::array<std::byte,65536> bytes;
         const auto n = std::min<std::size_t>(bytes.size(),request.length-request.done);
         if (endpoint.message && request.kind == Kind::Read) return read_message(request);
@@ -827,7 +853,7 @@ struct NamedPipes::Impl {
         return any;
     }
 
-    Va issue(Lock& lock, Call& c, Handle h, Kind kind) {
+    Va issue(Lock& lock, Call& c, Handle h, Kind kind, bool early = false) {
         const auto connect = kind == Kind::Connect;
         const auto overlap = c.arg(connect ? 1 : 4);
         const auto count = connect ? 0 : c.arg(3);
@@ -835,6 +861,7 @@ struct NamedPipes::Impl {
         const auto length = connect ? 0 : Word(c.arg(2));
         if (count) c.memory.write(count,Word{});
         Request request{h.end,&c.memory,kind,c.arg(0),overlap,buffer,length};
+        request.early = early;
         const bool waits = !h.end->completion.overlapped || !overlap;
         if (overlap) {
             check(c.memory,overlap,32,Read);
@@ -877,6 +904,7 @@ struct NamedPipes::Impl {
         if (kind == Kind::Write && !h.writable()) throw FileError(5,"pipe write denied");
         check(c.memory,request.buffer,request.length,kind == Kind::Read ? Write : Read);
         *h.end->signaled = false;
+        request.early = request.early || !h.end->dropped();
         const auto finish = [&](Word code) {
             // STATUS_BUFFER_OVERFLOW is a warning: the operation completed.
             if (request.overlap) publish(request,code,code != 0);
@@ -912,6 +940,11 @@ struct NamedPipes::Impl {
         cancel([&](const Request& r) { return r.handle == token; });
         if (std::ranges::none_of(handles,[&](const auto& item) { return item.second.end == h.end; })) {
             h.end->closed = true;
+            if (h.end->server && h.end->ticket && h.end->listening() && h.end->travels()) {
+                lent.push_back(std::make_shared<Endpoint>(*h.end));
+                lent.back()->closed = false;
+                lent.back()->io.reset();
+            }
             h.end->waiting.reset();
             h.end->ticket.reset();
             h.end->io.reset();
@@ -1040,7 +1073,7 @@ struct NamedPipes::Impl {
             drive(); // the other end may be waiting for this
             const std::array<Va,5> read{token,c.arg(3),c.arg(4),c.arg(5),c.arg(6)};
             Call reply(m,read);
-            const auto done = issue(lock,reply,h,Kind::Read);
+            const auto done = issue(lock,reply,h,Kind::Read,true);
             if (!done) c.error(reply.error());
             return done;
         }
@@ -1330,6 +1363,8 @@ std::optional<Transfer> NamedPipes::export_handle(Va token) {
         out.put(Word(end.ticket->index()));
         out.put(end.ticket->generation());
         out.shared.emplace(end.ticket->index(),end.ticket->generation());
+        darwin::Shared::Hold hold(*impl_->arena);
+        ++end.ticket->object().sync.pulses;
     }
     return out;
 }
@@ -1363,7 +1398,12 @@ Va NamedPipes::import_handle(Transfer& from, unsigned access, unsigned flags, Va
     }
     if (end->server) impl_->directory.serve(); // clients can find it here too
     std::lock_guard lock(impl_->mutex);
-    return impl_->add({end,flags,access},exact);
+    const auto token = impl_->add({end,flags,access},exact);
+    if (listening) {
+        darwin::Shared::Hold hold(*impl_->arena);
+        if (auto& travelling = end->ticket->object().sync.pulses) --travelling;
+    }
+    return token;
 }
 
 } // namespace transmute::win64

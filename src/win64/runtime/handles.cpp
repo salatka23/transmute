@@ -133,6 +133,33 @@ void Runtime::close_local(Va token) {
     file_api_.dispatch("CloseHandle",call);
 }
 
+namespace {
+// A named pipe has a name, sizes and attributes like a file. Crashpad finds
+// the pipe behind an inherited handle this way.
+Va pipe_information(Context& x) { // GetFileInformationByHandleEx(file, class, buffer, size)
+    if (!NamedPipes::owns(x.arg(0))) { x.declined = true; return 0; }
+    try {
+        const auto kind = x.arg32(1), size = x.arg32(3);
+        if (kind == 2) {
+            const auto block = CoreOps::scratch(x,16);
+            const auto status = Dword(CoreOps::invoke(x,T,"NtQueryInformationFile",{x.arg(0),block.address,x.arg(2),size,9}));
+            return status ? x.fail(Dword(CoreOps::invoke(x,T,"RtlNtStatusToDosError",{status})),0) : 1;
+        }
+        if (kind == 0) { // basic: no times, and nothing special
+            if (size < 40) return x.fail(24,0);
+            x.m.write(x.arg(2),std::array<Va,5>{0,0,0,0,0x80});
+            return 1;
+        }
+        if (kind == 1) { // standard: one link, deleted with its last handle
+            if (size < 24) return x.fail(24,0);
+            x.m.write(x.arg(2),std::array<Va,3>{0x1000,0,Va(1) | Va(1) << 32});
+            return 1;
+        }
+        return x.fail(87,0);
+    } catch (const MemoryFault&) { return x.fail(998,0); }
+}
+}
+
 std::span<const CoreOps::Entry> CoreOps::handles() {
     // The thread of another process behind a handle; empty for other handles.
     static constexpr auto outside = [](Context& x, Dword access) -> std::optional<ProcessApi::Remote> {
@@ -168,6 +195,7 @@ std::span<const CoreOps::Entry> CoreOps::handles() {
     };
 
     static constexpr Entry entries[]{
+        {K,"GetFileInformationByHandleEx",pipe_information},
         // (source process, source, target process, target*, access, inherit, options)
         {K,"DuplicateHandle",[](Context& x) -> Va {
             try {

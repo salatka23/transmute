@@ -113,7 +113,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/managed.cpp
     src/win64/runtime/system_exports.cpp src/win64/runtime/desktop_services.cpp
     src/win64/runtime/version.cpp src/win64/runtime/resources.cpp
-    src/win64/runtime/text.cpp src/win64/runtime/automation.cpp src/win64/runtime/com_array.cpp
+    src/win64/runtime/text.cpp src/win64/runtime/code_pages.cpp src/win64/runtime/automation.cpp src/win64/runtime/com_array.cpp
     src/win64/runtime/com_dispatch.cpp src/win64/runtime/com_variant.cpp
     src/win64/runtime/com_typelib.cpp
     src/win64/runtime/typelib_format.cpp src/win64/runtime/com_typeinfo.cpp src/win64/runtime/com_error.cpp
