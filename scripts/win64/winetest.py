@@ -349,6 +349,7 @@ def report(results, out=sys.stdout, top=30):
 # runtime: without MoltenVK, Wine's vulkan test skips after two checks (the
 # GitHub macOS runner has no Vulkan driver). They are reported, not compared.
 HOST_DEPENDENT_PROGRAMS = ("vulkan-1_test",)
+TIMED_UNITS = ("kernel32_test:sync",)
 
 
 def regressed_units(results, baseline):
@@ -375,7 +376,9 @@ def regressed_units(results, baseline):
             # Some units loop until sound or data has arrived, so their number of
             # checks differs from run to run (quartz:mpegsplit 1024 to 1157).
             # Only a large drop in a unit without failures means lost checks.
-            if before["state"] == now["state"] == "clean" and passed_now >= 0.75 * passed_before:
+            # kernel32:sync counts what threads do in a given time, and always fails a few.
+            varies = key in TIMED_UNITS and added <= 0 or before["state"] == now["state"] == "clean"
+            if varies and passed_now >= 0.75 * passed_before:
                 continue
             if passed_now < passed_before or added > now.get("executed", 0) - before.get("executed", 0):
                 regressions[key] = (f"{key}: passed {passed_before} -> {passed_now}, "

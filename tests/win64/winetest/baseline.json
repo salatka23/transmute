@@ -7,6 +7,7 @@
   "advapi32_test:crypt",
   "advapi32_test:crypt_lmhash",
   "advapi32_test:lsa",
+  "amstream_test:amstream",
   "apphelp_test:apphelp",
   "avifil32_test:api",
   "bcrypt_test:bcrypt",
@@ -65,6 +66,7 @@
   "dxcore_test:dxcore",
   "dxdiagn_test:provider",
   "dxva2_test:dxva2",
+  "evr_test:evr",
   "explorer.exe_test:explorer",
   "explorerframe_test:nstc",
   "fc.exe_test:fc",
@@ -464,8 +466,8 @@
    "failures": 0
   },
   "amstream_test:amstream": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 4170,
    "failures": 0
   },
   "apphelp_test:apphelp": {
@@ -861,8 +863,8 @@
   },
   "d3d9_test:visual": {
    "state": "failed",
-   "executed": 208201,
-   "failures": 1340
+   "executed": 210443,
+   "failures": 756
   },
   "d3dxof_test:d3dxof": {
    "state": "skipped",
@@ -955,7 +957,7 @@
   },
   "devenum_test:devenum": {
    "state": "clean",
-   "executed": 570,
+   "executed": 590,
    "failures": 0
   },
   "dinput_test:device8": {
@@ -1120,7 +1122,7 @@
   },
   "dsound_test:dsound8": {
    "state": "clean",
-   "executed": 5311,
+   "executed": 5313,
    "failures": 0
   },
   "dsound_test:duplex": {
@@ -1184,10 +1186,9 @@
    "failures": 0
   },
   "evr_test:evr": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "evr.dll!MFCreateVideoPresenter"
+   "state": "clean",
+   "executed": 1250,
+   "failures": 0
   },
   "explorer.exe_test:explorer": {
    "state": "skipped",
@@ -1518,8 +1519,8 @@
   },
   "kernel32_test:change": {
    "state": "failed",
-   "executed": 325,
-   "failures": 34
+   "executed": 327,
+   "failures": 35
   },
   "kernel32_test:codepage": {
    "state": "failed",
@@ -1533,8 +1534,8 @@
   },
   "kernel32_test:console": {
    "state": "timeout",
-   "executed": 19857,
-   "failures": 351
+   "executed": 19849,
+   "failures": 329
   },
   "kernel32_test:debugger": {
    "state": "timeout",
@@ -1634,7 +1635,7 @@
   },
   "kernel32_test:sync": {
    "state": "failed",
-   "executed": 375714,
+   "executed": 389776,
    "failures": 96
   },
   "kernel32_test:thread": {
@@ -1729,7 +1730,7 @@
   },
   "mf_test:mf": {
    "state": "clean",
-   "executed": 4588,
+   "executed": 4600,
    "failures": 0
   },
   "mf_test:topology": {
@@ -1801,7 +1802,7 @@
   },
   "mmdevapi_test:render": {
    "state": "clean",
-   "executed": 4580,
+   "executed": 4755,
    "failures": 0
   },
   "mmdevapi_test:spatialaudio": {
@@ -2651,7 +2652,7 @@
   },
   "quartz_test:avisplit": {
    "state": "clean",
-   "executed": 878,
+   "executed": 816,
    "failures": 0
   },
   "quartz_test:dsoundrender": {
@@ -2671,7 +2672,7 @@
   },
   "quartz_test:filtermapper": {
    "state": "clean",
-   "executed": 232,
+   "executed": 233,
    "failures": 0
   },
   "quartz_test:memallocator": {
@@ -2691,7 +2692,7 @@
   },
   "quartz_test:mpegsplit": {
    "state": "clean",
-   "executed": 1084,
+   "executed": 1024,
    "failures": 0
   },
   "quartz_test:mpegvideo": {
@@ -2721,7 +2722,7 @@
   },
   "quartz_test:vmr9": {
    "state": "failed",
-   "executed": 3978,
+   "executed": 4052,
    "failures": 2
   },
   "quartz_test:waveparser": {
@@ -3208,7 +3209,7 @@
   "ucrtbase_test:file": {
    "state": "failed",
    "executed": 470,
-   "failures": 61
+   "failures": 60
   },
   "ucrtbase_test:misc": {
    "state": "unimplemented",
@@ -3333,8 +3334,8 @@
   },
   "user32_test:input": {
    "state": "crash",
-   "executed": 5925,
-   "failures": 660
+   "executed": 6059,
+   "failures": 626
   },
   "user32_test:listbox": {
    "state": "failed",
@@ -3470,9 +3471,9 @@
    "failures": 0
   },
   "vulkan-1_test:vulkan": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 1208,
+   "failures": 48
   },
   "wbemdisp_test:wbemdisp": {
    "state": "crash",
@@ -3698,7 +3699,7 @@
   },
   "winmm_test:midi": {
    "state": "clean",
-   "executed": 5,
+   "executed": 406,
    "failures": 0
   },
   "winmm_test:mixer": {
@@ -3837,12 +3838,12 @@
   },
   "xaudio2_7_test:xaudio2": {
    "state": "clean",
-   "executed": 720,
+   "executed": 1074,
    "failures": 0
   },
   "xaudio2_8_test:xaudio2": {
    "state": "clean",
-   "executed": 731,
+   "executed": 725,
    "failures": 0
   },
   "xcopy.exe_test:xcopy": {
