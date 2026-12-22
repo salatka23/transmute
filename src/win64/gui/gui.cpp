@@ -4672,7 +4672,6 @@ struct Gui::Impl {
             win->outer = win->screen = placed(info.x, info.y, info.width, info.height);
             win->area = {0, 0, win->outer.right - win->outer.left, win->outer.bottom - win->outer.top};
         }
-        order.insert(child && !(win->style & maximized) ? order.end() : order.begin(), win->hwnd);
         const Word state = child ? 0 : win->style & (minimized | maximized);
         if (sizable(win->style)) {
             // CREATESTRUCT keeps the size the program asked for.
@@ -4695,6 +4694,11 @@ struct Gui::Impl {
             return 0;
         }
         if (win->destroying) return 0;
+        // Only now do the parent and the siblings see it. MFC's splitter takes
+        // the edge from its parent during WM_NCCREATE. The parent then lays out
+        // its children, and this one is not ready for a size.
+        if (std::ranges::find(order, win->hwnd) == order.end())
+            order.insert(child && !(win->style & maximized) ? order.end() : order.begin(), win->hwnd);
         const auto client = client_rect(c, win, win->outer);
         if (win->destroying) return 0;
         set_client(win, client);
@@ -5206,9 +5210,23 @@ struct Gui::Impl {
         }
     }
 
+    std::function<void(const InputEvent&)> observe_input;
+    void observed(InputEvent event) {
+        if (!observe_input) return;
+        event.foreground = foreground;
+        observe_input(event);
+    }
+    void observed_key(Word vk, bool up) {
+        const auto scan = events::Keyboard::map(vk, 4);
+        observed({.kind = InputEvent::Kind::Key, .key = vk, .scan = scan & 255, .extended = scan > 255, .up = up});
+    }
+
     // SendInput, keybd_event and mouse_event inject into the GUI queue.
     void inject_key(Word vk, Word scan, Word flags) {
         last_input = now_ms();
+        if (!(flags & 4))
+            observed({.kind = InputEvent::Kind::Key, .key = flags & 8 ? events::Keyboard::map(scan, 1) : vk & 255,
+                      .scan = scan & 255, .extended = bool(flags & 1), .up = bool(flags & 2)});
         auto win = window(input_of(foreground_thread).focus);
         if (!win || win->destroying) win = window(foreground);
         if (!win || win->destroying) return;
@@ -5237,6 +5255,7 @@ struct Gui::Impl {
 
     void inject_mouse(int dx, int dy, Word data, Word flags) {
         last_input = now_ms();
+        const auto before = pointer;
         if (flags & 1) { // MOUSEEVENTF_MOVE
             Point target{pointer.x + dx, pointer.y + dy};
             if (flags & 0x8000) { // MOUSEEVENTF_ABSOLUTE: 0..65535 over the primary screen
@@ -5245,7 +5264,14 @@ struct Gui::Impl {
                           int(std::int64_t(dy) * (screen.bottom - screen.top) / 65536) + screen.top};
             }
             move_pointer(target);
-        }
+            if (flags & 0x8000) { dx = pointer.x - before.x; dy = pointer.y - before.y; }
+        } else dx = dy = 0;
+        const auto mask = [&](Word left) { // from the flag for the left button
+            return Word(bool(flags & left)) | Word(bool(flags & left << 2)) << 1 | Word(bool(flags & left << 4)) << 2 |
+                   (flags & left << 6 ? (data & 3) << 3 : 0);
+        };
+        observed({.kind = InputEvent::Kind::Mouse, .dx = dx, .dy = dy, .wheel = flags & 0x800 ? int(data) : 0,
+                  .pressed = mask(2), .released = mask(4)});
         auto win = window(pointer_target());
         if (!win || win->destroying) return;
         const Word modifiers = (keyboard.keys[0x10] & 128 ? 4u : 0u) | (keyboard.keys[0x11] & 128 ? 8u : 0u);
@@ -5390,6 +5416,7 @@ struct Gui::Impl {
                 script_gate_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
             }
             keyboard.consume(staged->id, staged->w);
+            if (staged->id == 0x100 || staged->id == 0x101) observed_key(Word(staged->w), staged->id == 0x101);
             staged.reset();
             commands.pop_front();
             if (pair) commands.pop_front();
@@ -5597,9 +5624,15 @@ struct Gui::Impl {
             if (system) bits |= 1u << 29;
             if (up || input.repeat) bits |= 1u << 30;
             if (up) bits |= 1u << 31;
+            observed_key(input.code, up);
             return enqueue(win->hwnd, (system ? 0x104 : 0x100) + unsigned(up), input.code, bits);
         }
+        const auto before = pointer;
         update_pointer({int(Word(top->screen.left)+Word(input.x)), int(Word(top->screen.top)+Word(input.y))});
+        const Word button = input.code < 3 ? 1u << input.code : 0;
+        observed({.kind = InputEvent::Kind::Mouse, .dx = pointer.x - before.x, .dy = pointer.y - before.y,
+                  .wheel = input.kind == Kind::Wheel ? int(input.delta) : 0, .pressed = input.kind == Kind::Down ? button : 0,
+                  .released = input.kind == Kind::Up ? button : 0});
         auto win = window(input_of(top).capture);
         if (!win || root(win) != top->hwnd) {
             win.reset();
@@ -10494,6 +10527,7 @@ void Gui::library_loaded(std::string_view library, Va base) {
     impl_->common_controls |= richedit::library_classes(library);
 }
 
+void Gui::observe_input(std::function<void(const InputEvent&)> observe) { impl_->observe_input = std::move(observe); }
 bool Gui::notify_icon(Call& c, bool wide) {
     constexpr Word add = 0, modify = 1, remove = 2, set_version = 4; // 3: NIM_SETFOCUS
     constexpr Word has_message = 1, has_guid = 0x20;

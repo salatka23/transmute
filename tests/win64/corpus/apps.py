@@ -13,9 +13,11 @@ APPS_TRACE=1 adds --trace (needed for GetProcAddress misses); APPS_LIMIT
 overrides the per-program time limit.
 """
 import json
+import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -72,6 +74,18 @@ def add_survey_cases():
         "python313": ("survey/python313", "python.exe", ["-c", py], 60, False),
         "notepad4": ("survey/notepad4", "Notepad4.exe", [], 40, True),
         "mpchc": ("survey/mpchc", "mpc-hc64.exe", [], 60, True),
+        # Plays a file through its DirectShow filters and leaves at the end.
+        "mpchc-play": ("survey/mpchc", "mpc-hc64.exe", ["C:\\Temp\\in.avi", "/play", "/close"], 90, True),
+        # Sound through waveOut and through WASAPI. out123 takes the file for
+        # raw samples, its header included.
+        "out123-wave": ("survey/mpg123/mpg123-1.32.10-x86-64", "out123.exe", ["-q", "-o", "win32", "C:\\Temp\\in.wav"], 30, False),
+        "out123-wasapi": ("survey/mpg123/mpg123-1.32.10-x86-64", "out123.exe", ["-q", "-o", "win32_wasapi", "C:\\Temp\\in.wav"], 30, False),
+        "openmpt": ("survey/openmpt", "OpenMPT.exe", [], 60, True),
+        "openmpt-play": ("survey/openmpt", "OpenMPT.exe",
+                         ["C:\\Apps\\survey_openmpt\\ExampleSongs\\LPChip - Voyage Home.mptm"], 90, True),
+        "virtualdub": ("survey/virtualdub", "Veedub64.exe", [], 60, True),
+        # Compresses sound and video, then opens the result and decodes it.
+        "virtualdub-job": ("survey/virtualdub", "Veedub64.exe", ["/s", "C:\\Temp\\job.vdscript", "/x"], 60, False),
         "sqlitebrowser": ("survey/sqlitebrowser", "DB Browser for SQLite.exe", [], 90, True),
         "ditto": ("survey/ditto/Ditto", "Ditto.exe", [], 40, True),
         "sqlite3": ("census/sqlite", "sqlite3.exe", ["-version"], 30, False),
@@ -119,8 +133,69 @@ MARKDOWN = "# Title\n\nSome *emphasis* and a [link](http://example.com).\n\n- on
 # Eight seconds of two-tone 4:2:0 video whose samples are all ASCII.
 VIDEO = "YUV4MPEG2 W160 H120 F10:1 Ip A1:1 C420jpeg\n" + 80 * (
     "FRAME\n" + "Q" * 9600 + "(" * 9600 + "Z" * 2400 + "n" * 2400 + "p" * 2400 + "P" * 2400)
+
+
+def avi():
+    """One second of 64x48 RGB video at 15 frames a second with a 441 Hz tone."""
+    width, height, frames, rate = 64, 48, 15, 22050
+    count = rate // frames
+
+    def chunk(kind, data):
+        return kind + struct.pack("<I", len(data)) + data + bytes(len(data) & 1)
+
+    def group(kind, data):
+        return chunk(b"LIST", kind + data)
+
+    def stream(kind, scale, rate_, length, size, sample):
+        return chunk(b"strh", struct.pack("<4s4sIHHIIIIIIII4h", kind, bytes(4), 0, 0, 0, 0, scale, rate_, 0, length, size, 0,
+                                          sample, 0, 0, width, height))
+
+    size = width * height * 3
+    video = stream(b"vids", 1, frames, frames, size, 0) + chunk(
+        b"strf", struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0, size, 0, 0, 0, 0))
+    audio = stream(b"auds", 2, 2 * rate, frames * count, 2 * count, 2) + chunk(
+        b"strf", struct.pack("<HHIIHHH", 1, 1, rate, 2 * rate, 2, 16, 0))
+    header = chunk(b"avih", struct.pack("<10I4I", 1000000 // frames, 0, 0, 0x10, frames, 0, 2, size, width, height, 0, 0, 0, 0))
+    movie = index = b""
+    for n in range(frames):
+        picture = b"".join(bytes((x * 4 + n * 8 & 255, y * 5 & 255, 255 if (x + n) % 16 < 8 else 0))
+                           for y in reversed(range(height)) for x in range(width))
+        sound = struct.pack(f"<{count}h", *(int(8000 * math.sin(2 * math.pi * 441 * (n * count + i) / rate))
+                                            for i in range(count)))
+        for kind, data in ((b"00db", picture), (b"01wb", sound)):
+            index += kind + struct.pack("<III", 0x10, 4 + len(movie), len(data))
+            movie += chunk(kind, data)
+    return chunk(b"RIFF", b"AVI " + group(b"hdrl", header + group(b"strl", video) + group(b"strl", audio)) +
+                 group(b"movi", movie) + chunk(b"idx1", index))
+
+
+VDSCRIPT = """VirtualDub.Open("C:\\\\Temp\\\\in.avi");
+VirtualDub.audio.SetMode(1);
+VirtualDub.audio.SetCompression(17,22050,1,4,11100,512,2,"+QM=");
+VirtualDub.video.SetMode(3);
+VirtualDub.video.SetCompression(0x6376736d,5,9000,0);
+VirtualDub.SaveAVI("C:\\\\Temp\\\\small.avi");
+VirtualDub.Open("C:\\\\Temp\\\\small.avi");
+VirtualDub.video.SetCompression();
+VirtualDub.audio.SetCompression();
+VirtualDub.SaveWAV("C:\\\\Temp\\\\out.wav");
+VirtualDub.SaveAVI("C:\\\\Temp\\\\out.avi");
+VirtualDub.Close();
+"""
+def wave():
+    """A second of two tones, as a WAV file."""
+    n = 44100
+    data = b"".join(struct.pack("<hh", int(9000 * math.sin(i * .06)), int(7000 * math.sin(i * .09))) for i in range(n))
+    return b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, n, 4 * n, 4, 16) + \
+        b"data" + struct.pack("<I", len(data)) + data
+
+
 CODE = "// \u05e9\u05dc\u05d5\u05dd \u0645\u0631\u062d\u0628\u0627 \u4f60\u597d\n#include <cstdio>\nint main() { return std::puts(\"text\") < 0; }\n"
 INPUTS = {
+    "out123-wave": {"Temp/in.wav": wave},
+    "out123-wasapi": {"Temp/in.wav": wave},
+    "virtualdub-job": {"Temp/in.avi": avi, "Temp/job.vdscript": VDSCRIPT},
+    "mpchc-play": {"Temp/in.avi": avi},
     "scite": {"Temp/in.cpp": CODE},
     "scite-dwrite": {"Temp/in.cpp": CODE},
     "vlc-ddraw": {"Temp/bars.y4m": VIDEO},
@@ -133,6 +208,9 @@ INPUTS = {
     "keepassxc": {"Apps/census_keepassxc_KeePassXC-2.7.9-Win64/config/keepassxc.ini": "[General]\nConfigVersion=2\n"},
 }
 
+# Files a program should write. The report has their sizes.
+OUTPUTS = {"virtualdub-job": ["Temp/small.avi", "Temp/out.wav", "Temp/out.avi"]}
+
 # Scripted input per GUI case; each line is consumed in order (see
 # --events). The default closes the main window.
 EVENTS = {
@@ -141,14 +219,12 @@ EVENTS = {
     # First-run question box, which a 500 ms timer opens over the main window.
     # Naming it keeps a fast start from closing the main window before it.
     "keepassxc": 'title="Check for updates on startup?" close\nmain close\n',
-    # Qt shows the warnings logged during startup in a box after the main
-    # window appears. The NetworkListManager class is still missing; once
-    # it exists this becomes a single close.
-    "sqlitebrowser": "main close\nmain close\n",
     # Tray programs: closing the window (Everything) leaves them running; the
     # user leaves through the icon's menu.
     "everything": "main close\ntray menu\nclass=#32768 command 40006\n",
     "ditto": "tray menu\nclass=#32768 command 32772\n",
+    "mpchc-play": "", # it leaves by itself
+    "openmpt-play": "main command 32776\n", # Player > Play; the limit ends the song
 }
 
 # The first run of a program in a prefix may ask a question that later runs do
@@ -160,6 +236,10 @@ FIRST_RUN_EVENTS = {
     # "Do you want to check periodically for MPC-HC updates?" has only Yes and
     # No buttons, so closing it does nothing (as on Windows). Answer No (7).
     "mpchc": "class=#32770 command 7\nmain close\n",
+    "mpchc-play": "class=#32770 command 7\n",
+    # The licence and the introduction, each in a dialog of its own, then the
+    # main window.
+    "virtualdub": "class=#32770 close\nclass=#32770 close\nmain close\n",
     # The Welcome window, then the main window.
     "qview": 'title="Welcome" close\ntitle="qView" close\n',
     # The first-start setup window, then the configuration window.
@@ -184,6 +264,7 @@ CLIENTS = {
 # Games never end by themselves. An instruction limit stops them with exit
 # code 125 and still reports the statistics, unlike the time limit.
 RUNNER_ARGS = {name: ["--limit", "9000000000"] for name in ("gzdoom-ddraw", "gzdoom-ddraw-full")}
+RUNNER_ARGS["openmpt-play"] = ["--limit", "1200000000"]
 
 
 def serve(server, client, commands, deadline):
@@ -221,7 +302,13 @@ def run(runner, prefix, name, trace):
     for path, text in INPUTS.get(name, {}).items():
         target = Path(prefix) / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text)
+        if callable(text):
+            target.write_bytes(text())
+        else:
+            target.write_text(text)
+    outputs = [Path(prefix) / path for path in OUTPUTS.get(name, ())]
+    for path in outputs:
+        path.unlink(missing_ok=True)
     guest_dir = "C:\\Apps\\" + dest.name
     with tempfile.TemporaryDirectory() as scratch:
         events = Path(scratch) / "events"
@@ -233,7 +320,7 @@ def run(runner, prefix, name, trace):
                 shutil.rmtree(Path(prefix) / path, ignore_errors=True)
         events.write_text(script)
         cmd = [runner, "--engine", "jit", "--stats", "--prefix", prefix, "--cwd", guest_dir]
-        if gui:
+        if gui and script:
             cmd += ["--events", str(events)]
         if trace:
             cmd.append("--trace")
@@ -270,9 +357,10 @@ def run(runner, prefix, name, trace):
                 stats = json.loads(line)
             except ValueError:
                 pass
-    gui_stats = {k: stats.get(k) for k in ("windows", "paints", "presents", "exit_code") if k in stats}
+    gui_stats = {k: stats.get(k) for k in ("windows", "paints", "presents", "audio_frames", "exit_code") if k in stats}
     return {"name": name, "code": code, "seconds": round(elapsed, 1), "first": first.strip()[:240],
-            **gui_stats, "misses": misses[:8], "stdout": out.decode("utf-8", "replace")[-200:]}
+            **gui_stats, **({"files": {p.name: p.stat().st_size if p.exists() else None for p in outputs}} if outputs else {}),
+            "misses": misses[:8], "stdout": out.decode("utf-8", "replace")[-200:]}
 
 
 def main():

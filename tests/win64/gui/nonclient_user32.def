@@ -3,6 +3,7 @@ EXPORTS
     RegisterClassW
     CreateWindowExW
     DestroyWindow
+    GetTopWindow
     DefWindowProcW
     SendMessageW
     AdjustWindowRectEx

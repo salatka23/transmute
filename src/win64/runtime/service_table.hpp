@@ -159,7 +159,6 @@ struct CoreOps {
     static std::span<const Entry> pictures();   // ole_pictures.cpp
     static std::span<const Entry> monikers();   // ole_monikers.cpp
     static std::span<const Entry> ole();        // ole_apps.cpp
-    static std::span<const Entry> media_timers(); // media_timers.cpp
     static std::span<const Entry> http_requests(); // http_apps.cpp
     static std::span<const Entry> ole_objects(); // ole_objects.cpp
     static std::span<const Entry> cng();        // cng.cpp

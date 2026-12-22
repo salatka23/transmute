@@ -380,6 +380,16 @@ struct PresentParameters {
 static_assert(sizeof(PresentParameters) == 64 && offsetof(PresentParameters, window) == 32);
 struct DisplayMode { Dword width, height, refresh, format; };
 struct DisplayModeEx { Dword size, width, height, refresh, format, ordering; };
+// InVBlank and ScanLine of a virtual beam that draws 60 pictures a second, with
+// 45 lines of vertical blank. Programs wait for it to move.
+std::array<Dword,2> raster_status() {
+    using namespace std::chrono;
+    constexpr nanoseconds refresh{1'000'000'000 / 60};
+    const auto lines = Dword(desktop::screen.bottom);
+    const auto now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()) % refresh;
+    const auto line = Dword(now.count() * (lines + 45) / refresh.count());
+    return {line >= lines, line < lines ? line : 0};
+}
 struct SurfaceDesc { Dword format, type, usage, pool, multisample, quality, width, height; };
 struct VolumeDesc { Dword format, type, usage, pool, width, height, depth; };
 struct BufferDesc { Dword format, type, usage, pool, size, fvf; };
@@ -2241,7 +2251,7 @@ struct Runtime::Impl {
         if (op == "GetFrontBufferData") return front_buffer_data(o, c.arg(1));
         if (op == "GetRasterStatus") {
             if (!c.arg(1)) return invalid_call;
-            memory.write(c.arg(1), std::array<Dword,2>{0, 0});
+            memory.write(c.arg(1), raster_status());
             return ok;
         }
         if (op == "GetDisplayMode") {
@@ -2928,7 +2938,7 @@ struct Runtime::Impl {
         }
         if (op == "GetRasterStatus") {
             if (!c.arg(2) || Dword(c.arg(1))) return invalid_call;
-            memory.write(c.arg(2), std::array<Dword,2>{0, 0});
+            memory.write(c.arg(2), raster_status());
             return ok;
         }
         if (op == "SetGammaRamp") {

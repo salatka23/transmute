@@ -71,7 +71,7 @@ int entry(void) {
     u16 text[40], *allocated = 0;
     if (CLSIDFromString(W("{00112233-4455-6677-8899-aabbccddeeff}"),&parsed) ||
         !equal(&parsed,&known,sizeof(known)) || StringFromGUID2(&parsed,text,38) ||
-        StringFromGUID2(&parsed,text,39) != 39 || !equal(canonical,text,sizeof(canonical)) ||
+        StringFromGUID2(0,text,39) || StringFromGUID2(&parsed,text,39) != 39 || !equal(canonical,text,sizeof(canonical)) ||
         StringFromCLSID(&parsed,&allocated) || !allocated || !equal(allocated,text,sizeof(canonical))) return 3;
     CoTaskMemFree(allocated);
     if (!IIDFromString(W("malformed"),&parsed) || CoCreateGuid(&generated) ||

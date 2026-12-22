@@ -141,6 +141,8 @@ public:
     bool stopping() const {
         return thread_ && thread_->stop && thread_->stop->load(std::memory_order_relaxed);
     }
+    // The thread ended inside a callback: no further guest code runs on it.
+    bool exited() const { return thread_ && thread_->exited; }
 
 private:
     struct Outside {

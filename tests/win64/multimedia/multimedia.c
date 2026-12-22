@@ -22,6 +22,7 @@ _Static_assert(sizeof(Format) == 40 && __builtin_offsetof(Format,extra) == 16 &&
 _Static_assert(sizeof(Header) == 48 && __builtin_offsetof(Header,flags) == 24 &&
                sizeof(Position) == 12, "output layouts");
 
+IMPORT void Sleep(u32);
 IMPORT u32 waveOutGetNumDevs(void);
 IMPORT u32 waveInGetNumDevs(void);
 IMPORT u32 waveOutGetDevCapsA(u64,void*,u32);
@@ -38,6 +39,9 @@ IMPORT u32 waveOutPause(handle);
 IMPORT u32 waveOutRestart(handle);
 IMPORT u32 waveOutReset(handle);
 IMPORT u32 waveOutClose(handle);
+IMPORT u32 waveOutBreakLoop(handle);
+IMPORT u32 waveOutGetVolume(handle,u32*);
+IMPORT u32 waveOutSetVolume(handle,u32);
 IMPORT u32 timeGetDevCaps(u32*,u32);
 IMPORT u32 timeBeginPeriod(u32);
 IMPORT u32 timeEndPeriod(u32);
@@ -94,6 +98,7 @@ static u32 metadata(void) {
         "waveOutGetErrorTextA","waveOutGetErrorTextW","waveOutOpen","waveOutGetID",
         "waveOutPrepareHeader","waveOutWrite","waveOutUnprepareHeader","waveOutGetPosition",
         "waveOutPause","waveOutRestart","waveOutReset","waveOutClose",
+        "waveOutBreakLoop","waveOutGetVolume","waveOutSetVolume",
         "timeGetDevCaps","timeBeginPeriod","timeEndPeriod","timeGetTime"
     };
     handle mm = GetModuleHandleW(W("WINMM.DLL")), kernel = GetModuleHandleW(W("kernel32.dll"));
@@ -176,7 +181,7 @@ static u32 invalid(void) {
 
     RECORD(waveOutOpen(&untouched,1,&format,0,0,0));
     RECORD(waveOutOpen(&untouched,0,&format,0,0,0x80));
-    RECORD(waveOutOpen(&untouched,0,&format,0,0,0x50000));
+    RECORD(waveOutOpen(&untouched,0,&format,0,0,0x50000)); // CALLBACK_EVENT without one
     RECORD(waveOutOpen(&untouched,0,&format,0,0,0x30000));
     RECORD(waveOutOpen(&untouched,0,&format,(WaveProc)pcm8,0,0x30000));
     RECORD(waveOutOpen(0,0,&format,0,0,0));
@@ -184,12 +189,17 @@ static u32 invalid(void) {
     RECORD(QUERY(0));
     RECORD(QUERY(BAD));
     CHECK(untouched == BAD);
-    format.tag = 7; RECORD(QUERY(&format));
+    format.tag = 0x7777; RECORD(QUERY(&format));
+    // Only the mapper converts, and not when asked for the device alone.
+    format.tag = 7; CHECK(!QUERY(&format));
+    RECORD(waveOutOpen(0,~0u,&format,0,0,9));
+    RECORD(waveOutOpen(0,0,&format,0,0,1));
     format.tag = 1; format.channels = 3; RECORD(QUERY(&format));
     format.channels = 1; format.rate = 0; RECORD(QUERY(&format));
     format.rate = 8000; format.average = 7999; RECORD(QUERY(&format));
     format.average = 8000; format.align = 2; RECORD(QUERY(&format));
-    format.align = 3; format.bits = 24; format.average = 24000; RECORD(QUERY(&format));
+    format.align = 3; format.bits = 24; format.average = 24000; CHECK(!QUERY(&format));
+    format.align = 4; RECORD(QUERY(&format));
     format.tag = 3; format.align = 2; format.bits = 16; format.average = 16000; RECORD(QUERY(&format));
     format.align = 4; format.bits = 32; format.average = 32000; format.extra = 1; RECORD(QUERY(&format));
     format.tag = 0xfffe; format.subtype = 3; format.valid = 32; RECORD(QUERY(&format));
@@ -211,7 +221,6 @@ static u32 invalid(void) {
     RECORD(PREPARE(output,BAD));
     RECORD(waveOutPrepareHeader(output,&a,47));
     init(&a,pcm16,0); RECORD(PREPARE(output,&a));
-    a.length = 5; RECORD(PREPARE(output,&a));
     a.length = 8; a.data = BAD; RECORD(PREPARE(output,&a));
     init(&a,pcm16,8);
     CHECK(!RELEASE(output,&a));
@@ -225,8 +234,8 @@ static u32 invalid(void) {
     a.length = 12; CHECK(!PREPARE(output,&a)); // Idempotence cannot enlarge capacity.
     RECORD(SUBMIT(output,&a));
     a.length = 8; a.data = pcm8; RECORD(SUBMIT(output,&a));
-    a.data = pcm16; a.length = 6; RECORD(SUBMIT(output,&a));
-    a.length = 8; a.flags = 14; RECORD(SUBMIT(output,&a));
+    a.data = pcm16; a.length = 0; RECORD(SUBMIT(output,&a));
+    a.length = 8; a.flags = 34; RECORD(SUBMIT(output,&a)); // an unknown flag
     a.flags = 18; RECORD(SUBMIT(output,&a));
     a.flags = 2;
     CHECK(!waveOutPause(output) && !SUBMIT(output,&a) && a.flags == 18);
@@ -284,7 +293,7 @@ static u32 playback(u32 type) {
     CHECK(!waveOutOpen(&output,~0u,&format,0,INSTANCE,8) && output);
     format.rate = format.align = 0; // No retained pointer to caller's WAVEFORMATEX.
     u32 id = MARKER;
-    CHECK(!waveOutGetID(output,&id) && !id);
+    CHECK(!waveOutGetID(output,&id) && id == ~0u); // as it was opened
     CHECK(!waveOutGetDevCapsW((u64)output,caps,84) && caps[8] == 'T' && !caps[9]);
     init(&a,input,bytes);
     CHECK(!PREPARE(output,&a) && !PREPARE(output,&a) && a.flags == 2);
@@ -305,7 +314,7 @@ static u8 left[] = {0x10,0xf5}, right[] = {0,0x80,0xff};
 static u32 query_worker(void* device) {
     u32 id = MARKER;
     Position p = {2,MARKER,MARKER};
-    CHECK(!waveOutGetID(device,&id) && !id);
+    CHECK(!waveOutGetID(device,&id) && !id) /* opened by number */;
     CHECK(!waveOutGetPosition(device,&p,sizeof p) && !p.value);
     return 0;
 }
@@ -468,6 +477,94 @@ static u32 streaming(void) {
     return callback_error;
 }
 
+// Formats that are not stereo 16 bit PCM: 24 bit, a cut sample at the end,
+// and one the mapper decodes.
+static u32 formats(void) {
+    static const u8 deep[] = {0x55,0x34,0x12, 0xff,0xff,0x7f, 0,0,0x80, 0xff,0xff,0xff, 0xee};
+    static const u8 law[] = {0x00,0x80,0xff,0x7f,0x55,0xaa};
+    format.bits = 24; format.align = 3; format.average = 24000;
+    CHECK(!waveOutOpen(&output,0,&format,0,0,0));
+    init(&a,deep,sizeof deep);
+    CHECK(!PREPARE(output,&a) && !SUBMIT(output,&a) && a.flags == 3);
+    CHECK(!positions(output) && !RELEASE(output,&a) && !waveOutClose(output));
+    format.tag = 7; format.bits = 8; format.align = 1; format.average = 8000;
+    CHECK(!waveOutOpen(&output,~0u,&format,0,0,0));
+    init(&a,law,sizeof law);
+    CHECK(!PREPARE(output,&a) && !SUBMIT(output,&a) && a.flags == 3);
+    CHECK(!positions(output) && !RELEASE(output,&a) && !waveOutClose(output));
+    return 0;
+}
+
+// Two buffers played three times, then once more until the loop is broken.
+static u32 loops(void) {
+    static const u8 one[] = {0x81,0x82}, two[] = {0x7f};
+    CHECK(!waveOutOpen(&output,0,&format,0,0,0));
+    init(&a,one,sizeof one);
+    init(&b,two,sizeof two);
+    CHECK(!PREPARE(output,&a) && !PREPARE(output,&b));
+    a.flags |= 4; a.loops = 3;
+    b.flags |= 8;
+    CHECK(!waveOutPause(output) && !SUBMIT(output,&a) && !SUBMIT(output,&b));
+    CHECK(a.flags == 22 && b.flags == 26 && !waveOutRestart(output));
+    CHECK(a.flags == 7 && b.flags == 11 && a.loops == 3);
+    CHECK(!positions(output) && !waveOutPause(output));
+    CHECK(!SUBMIT(output,&a) && !SUBMIT(output,&b) && !waveOutBreakLoop(output));
+    CHECK(!waveOutReset(output) && a.flags == 7 && b.flags == 11);
+    CHECK(!RELEASE(output,&a) && !RELEASE(output,&b) && !waveOutClose(output));
+    CHECK(waveOutBreakLoop(output) == 5);
+    return 0;
+}
+
+// Each side has a volume; new streams start with the device's.
+static u32 volume(void) {
+    u32 v = MARKER;
+    CHECK(!waveOutGetVolume(0,&v) && v == ~0u && waveOutGetVolume(0,0) == 11);
+    CHECK(!waveOutSetVolume(0,0x80004000));
+    format.channels = 2; format.bits = 16; format.align = 4; format.average = 32000;
+    CHECK(!waveOutOpen(&output,0,&format,0,0,0));
+    CHECK(!waveOutGetVolume(output,&v) && v == 0x80004000);
+    init(&a,pcm16,8);
+    CHECK(!PREPARE(output,&a) && !SUBMIT(output,&a));
+    CHECK(!waveOutSetVolume(output,0x0000ffff) && !waveOutGetVolume(0,&v) && v == 0x80004000);
+    CHECK(!SUBMIT(output,&a) && !RELEASE(output,&a) && !waveOutClose(output));
+    CHECK(waveOutGetVolume((handle)0x1234,&v) == 5);
+    return 0;
+}
+
+// In real time a buffer stays queued for as long as it lasts, and the
+// position moves with the clock.
+static u32 paced(void) {
+    static u8 silence[2000]; // a quarter of a second
+    CHECK(!waveOutOpen(&output,0,&format,0,0,0));
+    for (u32 i = 0; i < sizeof silence; ++i) silence[i] = 0x80;
+    init(&a,silence,sizeof silence);
+    init(&b,silence,800);
+    CHECK(!PREPARE(output,&a) && !PREPARE(output,&b));
+    const u32 start = timeGetTime();
+    CHECK(!SUBMIT(output,&a) && !SUBMIT(output,&b) && a.flags == 18 && b.flags == 18);
+    CHECK(waveOutWrite(output,&a,sizeof a) == 33 && RELEASE(output,&a) == 33 && waveOutClose(output) == 33);
+    Position p = {2,MARKER,MARKER};
+    u32 last = 0;
+    while (((volatile Header*)&a)->flags == 18) {
+        CHECK(!waveOutGetPosition(output,&p,sizeof p) && p.value >= last && p.value <= 2800);
+        CHECK(p.value <= (timeGetTime() - start + 2) * 8);
+        last = p.value;
+        Sleep(5);
+        CHECK(timeGetTime() - start < 10000);
+    }
+    CHECK(a.flags == 3 && last && timeGetTime() - start >= 248);
+    // Pausing holds the position.
+    CHECK(!waveOutPause(output) && !waveOutGetPosition(output,&p,sizeof p));
+    last = p.value;
+    Sleep(150);
+    CHECK(!waveOutGetPosition(output,&p,sizeof p) && p.value == last && b.flags == 18);
+    CHECK(!waveOutRestart(output));
+    while (((volatile Header*)&b)->flags == 18) { Sleep(5); CHECK(timeGetTime() - start < 10000); }
+    CHECK(timeGetTime() - start >= 498 && b.flags == 3 && !positions(output));
+    CHECK(!RELEASE(output,&a) && !RELEASE(output,&b) && !waveOutClose(output));
+    return 0;
+}
+
 u32 entry(u32 tag, u32 phase) {
     // Refuse to run as an ordinary Windows executable.
     CHECK(tag == 0x6d6d7063);
@@ -478,5 +575,9 @@ u32 entry(u32 tag, u32 phase) {
     if (phase == 9) return boundaries();
     if (phase == 10) return bulk();
     if (phase == 11) return streaming();
+    if (phase == 12) return formats();
+    if (phase == 13) return loops();
+    if (phase == 14) return volume();
+    if (phase == 15) return paced();
     return __LINE__;
 }

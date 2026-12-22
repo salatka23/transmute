@@ -1,4 +1,5 @@
 #include "win64/runtime/registry_defaults.hpp"
+#include "win64/runtime/media_types.hpp"
 #include "win64/runtime/time_zone.hpp"
 #include "win64/runtime/user_formats.hpp"
 
@@ -6,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <unordered_map>
 
 namespace transmute::win64 {
 namespace {
@@ -68,6 +70,18 @@ void add_time_zones(std::vector<RegistryDefault>& out) {
     }
 }
 
+// How the DirectShow file source tells the kinds of file apart, and the filter
+// that reads them.
+void add_media_types(std::vector<RegistryDefault>& out) {
+    std::unordered_map<std::u16string,int> patterns;
+    for (const auto& t : media_type_patterns) {
+        const auto path = u"hkcr\\Media Type\\"+std::u16string(t.major)+u"\\"+std::u16string(t.sub);
+        const auto number = patterns[path]++;
+        if (!number) out.push_back(text_value(path,"Source Filter",media_type::source_filter));
+        out.push_back(text_value(path,std::to_string(number),wide(t.pattern)));
+    }
+}
+
 } // namespace
 
 std::vector<RegistryDefault> local_zone_values() {
@@ -117,6 +131,7 @@ std::vector<RegistryDefault> registry_defaults() {
     string("ReleaseId","2009");
     string("SystemRoot","C:\\Windows");
     add_time_zones(out);
+    add_media_types(out);
 
     path = u"hklm\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
     string("ProgramFilesDir","C:\\Program Files");

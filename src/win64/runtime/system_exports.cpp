@@ -141,6 +141,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (crt_extra_export(library,name)) return true;
     if (cxx_support_export(library,name)) return true;
     if (auto owner=Gl::owner(name); !owner.empty()) return Gl::exported(library,name);
+    if (Media::exported(library,name)) return true;
     if (Devices::owns(library)) return Devices::exported(library,name);
     if (auto owner=DesktopServices::owner(name); !owner.empty()) return library==owner;
     if (library=="mscoree.dll") return name=="_CorExeMain" || name=="_CorDllMain";
@@ -214,7 +215,7 @@ bool Runtime::system_export(Name library, Name name) {
         "__dllonexit","_onexit","atexit","_cexit","_c_exit","_isatty","_get_osfhandle","exit","_exit","_Exit","_endthreadex",
         "printf","puts","getenv","_wgetenv","_fileno"
     };
-    if (contains(strings,name) ) return crt || nt;
+    if (contains(strings,name)) return crt || nt;
     if (name == "__C_specific_handler") return crt || nt || library == "kernel32.dll";
     if (contains(startup,name)) return crt;
     // The remaining classifications can use prefixes only after checking
@@ -269,7 +270,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (name.starts_with("GetUserProfileDirectory")) return library == "userenv.dll";
     if (name == "WinVerifyTrust") return library == "wintrust.dll";
     if (name == "IsNetworkAlive" || name == "IsDestinationReachableW") return library == "sensapi.dll";
-    if (name == "timeGetTime" || Multimedia::supports(name)) return library == "winmm.dll";
+    if (name == "timeGetTime") return library == "winmm.dll";
     if (VersionApi::supports(name)) return library == "version.dll";
     if (shell_strings::supports(name)) return library == "shlwapi.dll";
     // KernelBase also exports the shlwapi path functions.

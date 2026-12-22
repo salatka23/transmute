@@ -85,6 +85,7 @@ Runtime::Runtime(Launch options)
     if (options_.network == Network::Private) system_services_.join_network(options_.network_group);
     if (options_.trace_children) process_.trace_children();
     process_.inherit_network(options_.network == Network::Host,[this] { return system_services_.share_network(); });
+    process_.inherit_audio(options_.instant_audio);
     process_.inherit_d3d(options_.d3d_routes);
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
         if (FileApi::owns_wait(handle)) return file_api_.wait_source(handle,std::move(wake));
@@ -119,10 +120,17 @@ Runtime::Runtime(Launch options)
         return gui_.present_window(window,width,height,bgra,data);
     });
     gl_.bind([this](std::string_view name) { return register_service("opengl32.dll",name); });
-    devices_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
     graphics_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
     for (const auto& id : Graphics::classes())
         com_.add_class(id,[this,id](Call&, const Graphics::ClassId& iid, Va out) { return graphics_.create(id,iid,out); });
+    media_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
+    media_.add_classes(com_);
+    media_.bind_input_signal([this](Va event) {
+        const std::array<Va,1> args{event};
+        Call proxy(memory_,args);
+        threads_.dispatch("SetEvent",proxy);
+    });
+    gui_.observe_input([this](const InputEvent& event) { media_.input(event); });
     // Classes made of CoreOps services take the two halves of the IID, the
     // place of the result and, for monikers, the number of the class.
     const auto native_class = [this](std::uint32_t number, bool standard_class, std::string_view library, std::string_view name) {
@@ -458,7 +466,7 @@ bool Runtime::supports(std::string_view name) {
         SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) ||
         name == "MsgWaitForMultipleObjects" || name == "MsgWaitForMultipleObjectsEx" ||
         Direct2D::supports(name) || GdiPlus::supports(name) || DirectWrite::supports(name) || Uniscribe::supports(name) || Graphics::supports(name) || !Gl::owner(name).empty() ||
-        shell_supports(name) || Environment::supports(name) || Multimedia::supports(name) || Urls::supports(name) ||
+        shell_supports(name) || Environment::supports(name) || Urls::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
         Automation::supports(name) || Text::supports(name) || Platform::supports(name) ||
         psapi_supports(name) || Toolhelp::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) ||
@@ -592,6 +600,7 @@ Runtime::Routes Runtime::find_routes(std::string_view library, std::string_view 
     add(Route::Core,CoreOps::find(library,name) != nullptr);
     add(Route::LibraryPaths,LibraryPaths::supports(name));
     add(Route::Streams,Streams::supports(name));
+    add(Route::Media,library=="media" || Media::exported(library,name)); // see media/
     return routes;
 }
 
@@ -710,6 +719,14 @@ void Runtime::dispatch(GuestThread& t) {
             static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
             static_cast<unsigned long long>(*result));
         if (!t.exited) t.complete(*result);
+        return;
+    }
+    if (routes.has(Route::Media)) {
+        const auto result = media_.dispatch(service.library,name,call);
+        if (options_.trace) std::fprintf(stderr, "[%llx]   -> %s = %llx\n",
+            static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
+            static_cast<unsigned long long>(result.value_or(0)));
+        if (!t.exited) t.complete(result.value_or(0));
         return;
     }
     // Drawing calls are frequent, and no stage before the GUI claims them.
@@ -849,7 +866,6 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && routes.has(Route::Version)) result = version_.dispatch(name,call);
     if (!result && (service.library=="wininet.dll" || service.library=="winhttp.dll"))
         result = Urls::dispatch(name,call);
-    if (!result && service.library=="winmm.dll") result = multimedia_.dispatch(name,call);
     if (!result && service.library=="d2d1.dll") result = d2d_.dispatch(name,call);
     if (!result && service.library=="gdiplus.dll") result = gdiplus_.dispatch(name,call);
     if (!result && service.library=="dwrite.dll") result = dwrite_.dispatch(name,call);

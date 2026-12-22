@@ -117,7 +117,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/com_dispatch.cpp src/win64/runtime/com_variant.cpp
     src/win64/runtime/com_typelib.cpp
     src/win64/runtime/typelib_format.cpp src/win64/runtime/com_typeinfo.cpp src/win64/runtime/com_error.cpp
-    src/win64/runtime/system_services.cpp src/win64/runtime/loopback.cpp src/win64/runtime/loopback_group.cpp src/win64/runtime/multimedia.cpp
+    src/win64/runtime/system_services.cpp src/win64/runtime/loopback.cpp src/win64/runtime/loopback_group.cpp
     src/win64/runtime/network.cpp src/win64/runtime/host_sockets.cpp src/win64/runtime/resolver.cpp src/win64/runtime/cert_store.cpp
     src/win64/runtime/crypt32_codec.cpp src/win64/runtime/der.cpp src/win64/runtime/sspi.cpp
     src/win64/runtime/interfaces.cpp src/win64/runtime/http_client.cpp src/win64/runtime/cookies.cpp src/win64/runtime/http_apps.cpp src/win64/host/darwin/tls.cpp
@@ -164,7 +164,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/crt_apps.cpp src/win64/runtime/crt_complex.cpp src/win64/runtime/platform_apps.cpp
     src/win64/runtime/memory_apps.cpp src/win64/runtime/library_apps.cpp
     src/win64/runtime/resource_update.cpp
-    src/win64/runtime/survey_apps.cpp src/win64/runtime/media_timers.cpp src/win64/runtime/ole_objects.cpp
+    src/win64/runtime/survey_apps.cpp src/win64/runtime/ole_objects.cpp
     src/win64/runtime/ole_pictures.cpp src/win64/runtime/ole_monikers.cpp src/win64/runtime/ole_apps.cpp
     src/win64/runtime/base_apps.cpp src/win64/runtime/child_control.cpp
     src/win64/runtime/dbghelp.cpp
@@ -174,6 +174,85 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/pool_apps.cpp src/win64/runtime/icu.cpp)
 target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2
     "-framework Network" "-framework Security" "-framework CoreFoundation" resolv icucore)
+# Video for Windows, the audio compression manager and the other media DLLs.
+target_sources(win64_runtime PRIVATE
+    src/win64/media/core.cpp src/win64/media/dib.cpp src/win64/media/video_codecs.cpp src/win64/media/audio_codecs.cpp
+    src/win64/media/vfw.cpp src/win64/media/drawdib.cpp src/win64/media/acm.cpp src/win64/media/guest_file.cpp src/win64/media/avi.cpp src/win64/media/avifile.cpp
+    src/win64/media/wave.cpp src/win64/media/winmm.cpp src/win64/media/mmio.cpp src/win64/media/player.cpp src/win64/media/mp3_object.cpp src/win64/media/mpeg_clip.cpp src/win64/media/mci.cpp src/win64/media/mciwnd.cpp
+    src/win64/media/dinput.cpp
+    src/win64/media/xinput.cpp
+    src/win64/media/capture.cpp
+    src/win64/media/asf.cpp
+    src/win64/media/container.cpp
+    src/win64/media/mf_attributes.cpp
+    src/win64/media/mf_types.cpp
+    src/win64/media/mf_queue.cpp
+    src/win64/media/mf_buffer.cpp
+    src/win64/media/mf_clock.cpp
+    src/win64/media/mf_topology.cpp
+    src/win64/media/mf_loader.cpp
+    src/win64/media/mf_renderer.cpp
+    src/win64/media/mf_audio_renderer.cpp
+    src/win64/media/mf_video_renderer.cpp
+    src/win64/media/mf_grabber.cpp
+    src/win64/media/mf_sequencer.cpp
+    src/win64/media/mf_session.cpp
+    src/win64/media/mf_mixing.cpp
+    src/win64/media/mf_display.cpp
+    src/win64/media/mfplay.cpp
+    src/win64/media/network_list.cpp
+    src/win64/media/ds.cpp
+    src/win64/media/ds_sample.cpp
+    src/win64/media/ds_clock.cpp
+    src/win64/media/ds_seeking.cpp
+    src/win64/media/ds_source.cpp
+    src/win64/media/ds_split.cpp
+    src/win64/media/ds_mpeg.cpp
+    src/win64/media/ds_device.cpp
+    src/win64/media/ds_dispatch.cpp
+    src/win64/media/ds_grabber.cpp
+    src/win64/media/ds_capture.cpp
+    src/win64/media/ds_mux.cpp
+    src/win64/media/ds_compressor.cpp
+    src/win64/media/ds_graph.cpp
+    src/win64/media/ds_transform.cpp
+    src/win64/media/ds_decoders.cpp
+    src/win64/media/ds_dmo.cpp
+    src/win64/media/ds_module.cpp
+    src/win64/media/ds_render.cpp
+    src/win64/media/ds_sound_renderer.cpp
+    src/win64/media/ds_video_renderer.cpp
+    src/win64/media/ds_vmr.cpp
+    src/win64/media/ds_evr.cpp
+    src/win64/media/ds_window.cpp
+    src/win64/media/mf_copier.cpp
+    src/win64/media/mf_picture.cpp
+    src/win64/media/mf_presentation.cpp
+    src/win64/media/mf_source.cpp
+    src/win64/media/mf_stream.cpp
+    src/win64/media/mf_transform.cpp
+    src/win64/media/transform.cpp
+    src/win64/media/mf_sound.cpp
+    src/win64/media/mf_video.cpp
+    src/win64/media/mf_chain.cpp
+    src/win64/media/mf_reader.cpp
+    src/win64/media/mf_sink.cpp
+    src/win64/media/mf_writer.cpp
+    src/win64/media/muxer.cpp
+    src/win64/media/mp4_muxer.cpp
+    src/win64/media/sound.cpp
+    src/win64/media/raster.cpp
+    src/win64/media/h264.cpp
+    src/win64/media/host_codec.cpp
+    src/win64/media/mp4.cpp
+    src/win64/media/propsys.cpp
+    src/win64/media/registry.cpp
+    src/win64/media/dmo.cpp
+    src/win64/media/dsound.cpp src/win64/media/dsound_effects.cpp src/win64/media/dsound_mixer.cpp
+    src/win64/media/xaudio2.cpp src/win64/media/xapo.cpp src/win64/media/x3daudio.cpp src/win64/media/mmdevice.cpp src/win64/media/audio_session.cpp
+    src/win64/media/audio_client.cpp src/win64/media/dxva2.cpp)
+target_link_libraries(win64_runtime PRIVATE "-framework AudioToolbox" "-framework VideoToolbox" "-framework CoreMedia"
+    "-framework CoreVideo")
 # GDI+ flat API: the objects and their drawing, then the functions by topic.
 target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp
     src/win64/gui/gdiplus_path.cpp src/win64/gui/gdiplus_brush.cpp src/win64/gui/gdiplus_image.cpp

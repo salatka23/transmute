@@ -45,6 +45,10 @@ public:
     // A class other built-in DLLs serve. Added before the first guest instruction.
     using Constructor = std::function<unsigned(Call&,const std::array<std::uint8_t,16>&,Va)>;
     void add_class(const std::array<std::uint8_t,16>& clsid, Constructor creator);
+    // The same for a class that can be part of an aggregate. The third
+    // argument is the controlling IUnknown, or zero.
+    using AggregateConstructor = std::function<unsigned(Call&,const std::array<std::uint8_t,16>&,Va,Va)>;
+    void add_aggregate_class(const std::array<std::uint8_t,16>& clsid, AggregateConstructor creator);
 
 private:
     struct Apartment {

@@ -13,3 +13,4 @@ EXPORTS
     CreateThread
     WaitForSingleObject
     GetExitCodeThread
+    Sleep
