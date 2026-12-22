@@ -848,8 +848,10 @@ std::span<const CoreOps::Entry> CoreOps::nt_objects() {
         }); }},
         {T,"NtAlertMultipleThreadByThreadId",[](Context& x) { return native(x,[&]() -> Va {
             // (thread IDs, count, reserved, reserved)
-            for (Dword i = 0; i < x.arg32(1); ++i)
-                if (!x.r.threads_.alert(Dword(x.m.read<Va>(x.arg(0)+8*i)))) return invalid_cid;
+            std::vector<Va> threads;
+            for (Dword i = 0; i < x.arg32(1); ++i) threads.push_back(x.m.read<Va>(x.arg(0)+8*i));
+            for (const auto id : threads) if (!x.r.threads_.known_thread(Dword(id))) return invalid_cid;
+            for (const auto id : threads) x.r.threads_.alert(Dword(id));
             return 0;
         }); }},
         {T,"NtWaitForAlertByThreadId",[](Context& x) { return native(x,[&]() -> Va {

@@ -67,6 +67,8 @@ Runtime::Runtime(Launch options)
     process_.bind_names(threads_.object_names());
     process_.bind_files([this](Va token, bool input) { return file_api_.inherited_stream(token,input); });
     process_.bind_events([this](Va handle) { return threads_.io_event(handle); });
+    try { registry_.prepare(); }
+    catch (const FileError&) {} // no prefix to write to: the first real access reports it
     registry_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     file_api_.bind_environment([this](std::u16string_view name) { return env_.get(name); });
     file_api_.bind_events([this](Va handle) { return threads_.io_event(handle); },
@@ -85,7 +87,9 @@ Runtime::Runtime(Launch options)
             const std::array<Va,4> args{window,message,wparam,lparam};
             Call proxy(memory_,args);
             gui_.dispatch("PostMessageW",proxy);
-        }});
+        },
+        {[this] { return threads_.apc_pending(); },[this](Call& call) { threads_.test_alert(call); },
+         [this](std::function<void()> wake) { threads_.interrupt_with(std::move(wake)); }}});
     process_.inherit_network(options_.network == Network::Host);
     process_.inherit_d3d(options_.d3d_routes);
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
@@ -95,6 +99,7 @@ Runtime::Runtime(Launch options)
     stats_.events = options_.events.size();
     if (options_.show_window) gui_.show_window(true);
     gui_.bind_files(files_);
+    gui_.bind_shell_lists([this](int side) { return CoreOps::shell_image_list(*this,side); });
     gui_.bind_threads([this] { return threads_.live_threads().size(); });
     gui_.script(std::move(options_.events));
     com_.bind_clipboard(clipboard_);
@@ -130,6 +135,7 @@ void Runtime::environment() {
     env_.initialize(parameters,options_.environment);
     memory_.write(peb+0x30,VirtualMemory::process_heap);
     memory_.write<unsigned>(peb+0xb8,4);
+    memory_.write<unsigned>(peb+0x2c0,1); // SessionId, as ProcessIdToSessionId reports it
     memory_.write<unsigned>(peb+0x118,10);
     memory_.write<std::uint16_t>(peb+0x120,19045);
     // External tools get a synthetic drive-root name. Programs installed

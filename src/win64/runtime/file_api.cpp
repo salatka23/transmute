@@ -1128,9 +1128,10 @@ CompletionPorts& FileApi::completion_ports() { return impl_->ports; }
 void FileApi::bind_events(Events events, Apcs apcs) { impl_->changes.bind(std::move(events),std::move(apcs)); }
 void FileApi::bind_environment(Variables variables) { impl_->variables = std::move(variables); }
 bool FileApi::owns_wait(Va handle) {
-    return DirectoryChanges::owns(handle) || (handle>=first_handle && handle<handle_limit);
+    return DirectoryChanges::owns(handle) || CompletionPorts::owns(handle) || (handle>=first_handle && handle<handle_limit);
 }
 WaitSource FileApi::wait_source(Va handle, std::function<void()> wake) {
+    if (CompletionPorts::owns(handle)) return impl_->ports.wait_source(handle,std::move(wake));
     return impl_->changes.wait_source(handle,std::move(wake));
 }
 void FileApi::request_stop() {

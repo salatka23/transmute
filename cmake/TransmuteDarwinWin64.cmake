@@ -38,7 +38,8 @@ add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.
     src/win64/runtime/directory_changes.cpp src/win64/host/darwin/directory_changes.cpp
     src/win64/host/darwin/sections.cpp src/win64/host/darwin/byte_locks.cpp
     src/win64/runtime/file_api.cpp src/win64/runtime/object_names.cpp src/win64/runtime/completion.cpp src/win64/runtime/nt_file.cpp
-    src/win64/runtime/nt_open.cpp src/win64/runtime/file_copy.cpp src/win64/runtime/registry.cpp)
+    src/win64/runtime/nt_open.cpp src/win64/runtime/file_copy.cpp src/win64/runtime/registry.cpp
+    src/win64/runtime/registry_defaults.cpp)
 target_link_libraries(win64_files PUBLIC win64_engine PRIVATE "-framework CoreFoundation")
 target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -136,6 +137,11 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/exceptions.cpp src/win64/runtime/function_tables.cpp
     src/win64/runtime/nt_objects.cpp
     src/win64/runtime/nt_rtl.cpp
+    src/win64/runtime/nt_registry.cpp
+    src/win64/runtime/security_apps.cpp
+    src/win64/runtime/icon_files.cpp
+    src/win64/runtime/advapi_apps.cpp
+    src/win64/runtime/nt_files.cpp
     src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp src/win64/runtime/once.cpp
     src/win64/runtime/thread_pool.cpp
     src/win64/runtime/service_table.cpp src/win64/runtime/msvcp_memory.cpp src/win64/runtime/kernel_apps.cpp

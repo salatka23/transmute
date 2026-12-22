@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,6 +19,17 @@ class Call;
 // Private keeps Winsock inside one runtime (see Loopback). Host maps guest
 // sockets, name resolution and HTTP to the macOS network stack.
 enum class Network { Private, Host };
+
+// A blocking Winsock call waits alertably: it runs APCs queued to its thread
+// and then goes on waiting. `pending` may be called with the network lock
+// held, `run` may not. `wake` sets the function that interrupts this thread's
+// wait when an APC arrives (empty to clear). The thread monitor calls it with
+// its own lock held, so it may only take leaf locks.
+struct AlertableWait {
+    std::function<bool()> pending;
+    std::function<void(Call&)> run;
+    std::function<void(std::function<void()>)> wake;
+};
 
 namespace net {
 

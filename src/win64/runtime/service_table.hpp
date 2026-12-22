@@ -28,7 +28,8 @@ struct CoreOps {
         bool wide() const { return !name.ends_with('A'); }
     };
     using Handler = Va (*)(Context&);
-    // `library` "kernel32.dll" also covers kernelbase.dll. For ntdll.dll an
+    // `library` "crt" stands for ucrtbase, msvcrt and msvcr120;
+    // "kernel32.dll" also covers kernelbase.dll. For ntdll.dll an
     // "Nt" entry also provides the identical "Zw" export.
     struct Entry {
         std::string_view library, name;
@@ -46,6 +47,32 @@ struct CoreOps {
     // Temporary guest memory, unmapped when the result goes away.
     static Runtime::ScratchMapping scratch(Context& x, Va bytes) { return x.r.scratch(bytes); }
 
+    // State one source file keeps for the process, under the lock its other
+    // users take: with_state<State>(x, "name", [](State&) {...}).
+    template <class State, class Body>
+    static auto with_state(Context& x, const std::string& name, Body body) {
+        std::lock_guard lock(x.r.core_mutex_);
+        auto& state = x.r.core_state_[name];
+        if (!state) state = std::make_shared<State>();
+        return body(*static_cast<State*>(state.get()));
+    }
+    static bool is_token(Context& x, Va handle) { return bool(x.r.platform_.token_handle(handle)); }
+    // The access a service manager handle was opened with; zero when it is none.
+    static std::uint32_t service_access(Context& x, Va handle) {
+        std::lock_guard lock(x.r.crt_mutex_);
+        const auto it = x.r.crt_data_.find("compat.service."+std::to_string(handle));
+        return it == x.r.crt_data_.end() ? 0 : std::uint32_t(it->second);
+    }
+
+    // The guest address that runs an entry of this table, for callbacks and
+    // interfaces.
+    static Va service_address(Context& x, std::string_view library, std::string_view name) {
+        return x.r.register_service(library,name,false);
+    }
+
+    // The address of a variable that the C runtime exports.
+    static Va crt_data(Context& x, std::string_view name) { return x.r.crt_data(name); }
+
     // Run what a finished pool callback asked for on its return.
     static void callback_returned(Runtime& runtime, GuestThread& thread, Va instance);
 
@@ -58,6 +85,17 @@ struct CoreOps {
     static std::span<const Entry> pool();       // pool_apps.cpp
     static std::span<const Entry> nt_objects(); // nt_objects.cpp
     static std::span<const Entry> nt_rtl();     // nt_rtl.cpp
+    static std::span<const Entry> nt_registry(); // nt_registry.cpp
+    static std::span<const Entry> security();   // security_apps.cpp
+    static std::span<const Entry> icons();      // icon_files.cpp
+    static std::span<const Entry> logons();     // advapi_apps.cpp
+    static std::span<const Entry> nt_files();   // nt_files.cpp
+    static std::span<const Entry> nt_data();    // nt_data.cpp
+    static std::span<const Entry> libraries();  // library_apps.cpp
+    static std::span<const Entry> setup();      // setup_apps.cpp
+    static std::span<const Entry> keys();       // crypto_keys.cpp
+    // A guest IImageList for the system image list of one icon size.
+    static Va shell_image_list(Runtime& runtime, int side);
     static std::span<const Entry> icu();        // icu.cpp
 };
 

@@ -83,6 +83,9 @@ public:
     // Safe for shell lookups on workers. This does not create a host DC,
     // start AppKit or touch a window. Only the returned HICON is owned.
     shell_images::Handles shell_icon(shell_images::Glyph glyph, unsigned flags);
+    Va shell_list(int side);
+    void bind_shell_lists(std::function<Va(int side)> allocate);
+    Va shell_glyph(shell_images::Glyph glyph, int width, int height);
 
     // A native compositor may borrow a DC only for a synchronous draw on
     // the GUI thread. Neither the surface nor the clip may escape the visit.

@@ -24,6 +24,10 @@ public:
     Registry(const Registry&) = delete;
     Registry& operator=(const Registry&) = delete;
 
+    // Keep the values of a new prefix, some of which are random, from the
+    // first process on.
+    void prepare();
+
     // Shell class strings are read only from the prefix. Prefer the
     // per-user overlay unless a caller requested machine-wide classes.
     std::optional<std::u16string> class_string(std::u16string_view key,

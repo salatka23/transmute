@@ -92,7 +92,7 @@ struct DebugEvent {
     std::uint32_t code{}, pid{}, tid{};
     std::array<std::byte,160> info{};
     darwin::Child* release{};          // start gate to open on continue
-    std::vector<Va> handles;           // closed on continue (EXIT_PROCESS)
+    std::vector<Va> handles{};         // closed on continue (EXIT_PROCESS)
 };
 
 struct DebugState {
@@ -129,6 +129,7 @@ struct Object {
     std::shared_ptr<JobHandle> job{};
     std::shared_ptr<Console> console{};
     Console::Device device{Console::Device::none};
+    Console::ScreenPtr screen{}; // of an output handle
 };
 
 void check_buffer(Memory& memory, Va address, Va length, unsigned access = Write) {
@@ -398,6 +399,7 @@ struct ProcessApi::Impl {
                     item.flags = inherit;
                     item.console = session;
                     item.device = i ? Console::Device::output : Console::Device::input;
+                    if (i) item.screen = session->active_screen();
                     tokens[i] = add(std::move(item));
                 }
                 set_standard(call.memory,tokens);
@@ -425,6 +427,15 @@ struct ProcessApi::Impl {
         }
         auto session = console;
         if (!session) throw FileError(6,"guest has no console");
+        if (name == "CreateConsoleScreenBuffer") {
+            Object item{};
+            item.console = session;
+            item.device = Console::Device::output;
+            item.screen = session->create_screen(call);
+            item.flags = inheritance(call.memory,call.arg(2));
+            item.access = Dword(call.arg(0));
+            return add(std::move(item));
+        }
         lock.unlock();
         return session->settings(name,call);
     }
@@ -438,6 +449,7 @@ struct ProcessApi::Impl {
         Object item{};
         item.console = console;
         item.device = device;
+        if (device == Console::Device::output) item.screen = console->active_screen();
         item.flags = inheritance(call.memory,call.arg(3));
         item.access = Dword(call.arg(1));
         return add(std::move(item));
@@ -1084,7 +1096,7 @@ struct ProcessApi::Impl {
             if (name == "WaitForSingleObjectEx" && call.arg(2)) return std::nullopt;
             const auto snapshot = object;
             lock.unlock();
-            return snapshot.console->invoke(name,call,snapshot.device,snapshot.access,stop);
+            return snapshot.console->invoke(name,call,snapshot.device,snapshot.access,stop,snapshot.screen);
         }
         if (object.stream >= 0) return stream(unsigned(object.stream));
         if (name == "GetFileType") {
@@ -1354,7 +1366,7 @@ std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
     } catch (const std::bad_alloc&) {
         call.error(8);
     }
-    if (name == "GetStdHandle" || name == "CreateFileA" || name == "CreateFileW") return UINT64_MAX;
+    if (name == "GetStdHandle" || name == "CreateFileA" || name == "CreateFileW" || name == "CreateConsoleScreenBuffer") return UINT64_MAX;
     return name=="ResumeThread" || name.starts_with("WaitForSingleObject") ? UINT32_MAX : 0;
 }
 

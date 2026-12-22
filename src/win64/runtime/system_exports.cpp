@@ -241,7 +241,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (name == "RtlGenRandom" || name == "SystemFunction036" || name.starts_with("Crypt") ||
         name.starts_with("Event") || Registry::supports(name) || name == "OpenProcessToken" ||
         name == "LsaOpenPolicy" || name.starts_with("GetUserName") ||
-        name == "GetTokenInformation" || name.starts_with("LookupPrivilegeValue") ||
+        name == "GetTokenInformation" ||
         name == "AdjustTokenPrivileges" || name.find("Sid") != name.npos || name == "CheckTokenMembership" ||
         name.starts_with("DuplicateToken") || name == "OpenThreadToken" || name == "ImpersonateSelf" ||
         name == "RevertToSelf" || name == "MapGenericMask" ||

@@ -205,7 +205,14 @@ std::optional<std::pair<Bytes,Account>> account_named(Text name) {
     }
     const auto wanted = lower(name);
     auto matches = [&](const Account& a) {
-        return lower(a.name) == wanted && (domain.empty() || lower(a.domain) == domain);
+        if (!domain.empty() && lower(a.domain) != domain) return false;
+        auto known_as = lower(a.name);
+        if (known_as == wanted) return true;
+        // Service accounts are also written without the space, as in
+        // "NT AUTHORITY\\LocalService".
+        if (!known_as.ends_with(u" service")) return false;
+        std::erase(known_as,u' ');
+        return known_as == wanted;
     };
     std::vector<Bytes> candidates{user_sid(),none_sid(),machine_sid()};
     for (const auto& k : known) candidates.push_back(make_sid(k));

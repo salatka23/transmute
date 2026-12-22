@@ -22,7 +22,7 @@ struct KeyHash {
 const CoreOps::Entry* CoreOps::find(std::string_view library, std::string_view name) {
     static const auto table = [] {
         std::unordered_map<Key,const Entry*,KeyHash> result;
-        for (const auto list : {pmr(),kernel(),dns(),accounts(),desktop(),winrt(),pool(),icu(),nt_objects(),nt_rtl()})
+        for (const auto list : {pmr(),kernel(),dns(),accounts(),desktop(),winrt(),pool(),icu(),nt_objects(),nt_rtl(),nt_registry(),security(),icons(),logons(),nt_files()})
             for (const auto& entry : list)
                 if (!result.emplace(Key{entry.library,entry.name},&entry).second)
                     throw std::logic_error("duplicate service " + std::string(entry.library) + "!" +

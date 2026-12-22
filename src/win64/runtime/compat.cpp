@@ -93,7 +93,7 @@ constexpr Name service_names[]{
     "QueryServiceStatus","QueryServiceStatusEx","QueryServiceConfigW","QueryServiceConfigA",
     "ChangeServiceConfigW","ChangeServiceConfig2W","StartServiceCtrlDispatcherW","StartServiceCtrlDispatcherA",
     "RegisterServiceCtrlHandlerW","RegisterServiceCtrlHandlerA","RegisterServiceCtrlHandlerExW",
-    "RegisterServiceCtrlHandlerExA","SetServiceStatus","EnumServicesStatusW","EnumServicesStatusExW",
+    "RegisterServiceCtrlHandlerExA","SetServiceStatus",
     "RegisterEventSourceW","RegisterEventSourceA","DeregisterEventSource","ReportEventW","ReportEventA"};
 constexpr Name shell_names[]{"Shell_NotifyIconW","Shell_NotifyIconA","SHChangeNotify","SHAddToRecentDocs",
     "SHCreateDirectoryExW"};
@@ -593,20 +593,34 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
     if (listed(service_names,name)) {
         auto& next = crt_data_["compat.service_handle"];
         auto valid = [&](Va handle) { return crt_data_.contains("compat.service." + std::to_string(handle)); };
-        auto issue = [&] {
+        auto issue = [&](Va access) {
             if (!next) next = 0x7fe00000;
             next += 16;
-            crt_data_["compat.service." + std::to_string(next)] = 1;
+            crt_data_["compat.service." + std::to_string(next)] = access;
             return next;
         };
-        if (name.starts_with("OpenSCManager") || name.starts_with("RegisterEventSource")) {
+        const bool manager = name.starts_with("OpenSCManager");
+        if (manager || name.starts_with("RegisterEventSource")) {
             // Remote machines are unreachable; the local database exists.
             if (c.arg(0)) {
                 const bool w = name.ends_with('W');
                 const auto first = w ? memory_.read<char16_t>(c.arg(0)) : memory_.read<char>(c.arg(0));
                 if (first) { c.error(1722); return 0; } // RPC_S_SERVER_UNAVAILABLE
             }
-            return issue();
+            if (!manager) return issue(1);
+            if (c.arg(1)) {
+                const auto database = fold_case(name.ends_with('W') ? c.wide(c.arg(1)) : utf16(c.narrow(c.arg(1))));
+                if (database == u"servicesfailed") { c.error(1065); return 0; } // ERROR_DATABASE_DOES_NOT_EXIST
+                if (database != u"servicesactive") { c.error(123); return 0; }
+            }
+            // Interactive users may connect, enumerate and query the lock
+            // status; creating services, locking and boot configuration
+            // (and so GENERIC_WRITE and GENERIC_ALL) are for administrators.
+            auto access = static_cast<std::uint32_t>(c.arg(2));
+            if (access & 0x500d002a) { c.error(5); return 0; }
+            if (access & 0x82000000) access |= 0x20014; // GENERIC_READ, MAXIMUM_ALLOWED
+            c.error(0);
+            return issue((access & 0xffff) | 1); // every caller may connect
         }
         if (name == "CloseServiceHandle" || name == "DeregisterEventSource") {
             if (!crt_data_.erase("compat.service." + std::to_string(c.arg(0)))) { c.error(6); return 0; }
@@ -620,15 +634,11 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
         if (name.starts_with("RegisterServiceCtrlHandler")) { c.error(1063); return 0; }
         if (name == "SetServiceStatus") { c.error(6); return 0; }
         if (!valid(c.arg(0))) { c.error(6); return 0; }
-        if (name.starts_with("OpenService")) { c.error(1060); return 0; } // does not exist
-        if (name.starts_with("CreateService")) { c.error(5); return 0; } // not elevated
-        if (name.starts_with("EnumServicesStatus")) {
-            // An empty database: zero bytes needed and zero entries.
-            const bool ex = name.ends_with("ExW");
-            const auto needed = c.arg(ex ? 5 : 4), returned = c.arg(ex ? 6 : 5);
-            if (needed) memory_.write<std::uint32_t>(needed, 0);
-            if (returned) memory_.write<std::uint32_t>(returned, 0);
-            return 1;
+        const bool create = name.starts_with("CreateService");
+        if (create || name.starts_with("OpenService")) {
+            if (!c.arg(1) || (create && !c.arg(7))) { c.error(487); return 0; }
+            c.error(create ? 5 : 1060); // not elevated; does not exist
+            return 0;
         }
         // Every other call names a service handle, which can never be open.
         c.error(6);

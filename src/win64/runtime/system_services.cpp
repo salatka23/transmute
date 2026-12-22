@@ -551,7 +551,7 @@ void SystemServices::request_stop() {
 }
 Network SystemServices::network() const { return impl_->winsock.network; }
 void SystemServices::bind_network(HostSockets::Hooks hooks) {
-    impl_->winsock.loopback.bind_events(hooks.event,hooks.reset_event,hooks.post,hooks.service);
+    impl_->winsock.loopback.bind_events(hooks.event,hooks.reset_event,hooks.post,hooks.service,hooks.alerts);
     if (impl_->winsock.host) impl_->winsock.host->bind(std::move(hooks));
 }
 bool SystemServices::owns_socket(Va handle) {

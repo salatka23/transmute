@@ -19,6 +19,7 @@ namespace {
 
 using Name = std::string_view;
 using Lock = std::unique_lock<std::mutex>;
+using Clock = std::chrono::steady_clock;
 using Word = std::uint16_t;
 using Dword = std::uint32_t;
 using Int = std::int32_t;
@@ -246,9 +247,39 @@ struct Socket {
 
 } // namespace
 
+// The state-change signal. Its own lock is a leaf, so the thread monitor can
+// raise it for an APC. A waiter takes a ticket before it looks at the state;
+// a change after that ends the wait at once.
+class Changes {
+public:
+    std::uint64_t ticket() {
+        std::lock_guard lock(mutex_);
+        return count_;
+    }
+    void notify_all() {
+        { std::lock_guard lock(mutex_); ++count_; }
+        signal_.notify_all();
+    }
+    void wait(Lock& outer, std::uint64_t ticket, const std::optional<Clock::time_point>& deadline) {
+        outer.unlock();
+        {
+            std::unique_lock lock(mutex_);
+            const auto moved = [&] { return count_ != ticket; };
+            if (deadline) signal_.wait_until(lock,*deadline,moved);
+            else signal_.wait(lock,moved);
+        }
+        outer.lock();
+    }
+private:
+    std::mutex mutex_;
+    std::condition_variable signal_;
+    std::uint64_t count_{};
+};
+
 struct Loopback::Impl {
     std::mutex mutex;
-    std::condition_variable changed;
+    Changes changed;
+    AlertableWait alerts;
     std::map<Va,Socket> sockets;
     std::unique_ptr<std::byte[]> transfer;
     std::size_t queued{}; // pending server endpoints count against the same budget
@@ -396,20 +427,46 @@ struct Loopback::Impl {
     // invalidates the handle and final cleanup cancels the entire generation.
     // A nonzero `timeout` (SO_RCVTIMEO/SO_SNDTIMEO, ms) fails with WSAETIMEDOUT.
     template<class Predicate>
-    Socket& await(Lock& lock, Va token, Predicate ready, Dword timeout = 0) {
+    Socket& await(Lock& lock, Call& c, Va token, Predicate ready, Dword timeout = 0) {
         const auto start = generation;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
+        std::optional<Clock::time_point> deadline;
+        if (timeout) deadline = Clock::now() + std::chrono::milliseconds(timeout);
         for (;;) {
+            const auto ticket = changed.ticket();
             auto& s = get(token);
             if (ready(s)) return s;
             if (s.nonblocking) throw Failure{would_block};
-            if (!timeout) changed.wait(lock);
-            else if (changed.wait_until(lock,deadline) == std::cv_status::timeout) {
-                auto& again = get(token);
-                if (ready(again)) return again;
-                throw Failure{10060}; // WSAETIMEDOUT
-            }
+            if (deadline && Clock::now() >= *deadline) throw Failure{10060}; // WSAETIMEDOUT
+            pause(lock,c,ticket,deadline);
             if (stopping || start != generation) throw Failure{interrupted};
+        }
+    }
+
+    // Wait for a change after `ticket`, or run APCs queued to this thread.
+    // Either way the caller looks at the state again.
+    void pause(Lock& lock, Call& c, std::uint64_t ticket, const std::optional<Clock::time_point>& deadline) {
+        const bool alertable = alerts.pending && alerts.run && alerts.wake;
+        if (alertable) {
+            alerts.wake([this] { changed.notify_all(); });
+            if (alerts.pending()) {
+                alerts.wake({});
+                lock.unlock();
+                struct Relock { Lock& lock; ~Relock() { lock.lock(); } } relock{lock};
+                alerts.run(c);
+                return;
+            }
+        }
+        changed.wait(lock,ticket,deadline);
+        if (alertable) alerts.wake({});
+    }
+
+    // Wait until `check` holds or the time limit passes.
+    template<class Check>
+    void wait_until(Lock& lock, Call& c, std::optional<Clock::time_point> deadline, Check check) {
+        for (;;) {
+            const auto ticket = changed.ticket();
+            if (check() || (deadline && Clock::now() >= *deadline)) return;
+            pause(lock,c,ticket,deadline);
         }
     }
 
@@ -419,7 +476,7 @@ struct Loopback::Impl {
         if (!get(token).backlog) throw Failure{invalid};
         if (address) check_address(c,address,length);
         reenable(get(token),fd_accept);
-        auto& listener = await(lock,token,[](const Socket& s) { return !s.pending.empty(); });
+        auto& listener = await(lock,c,token,[](const Socket& s) { return !s.pending.empty(); });
         const auto child = allocate();
         auto& s = get(child);
         auto& owner = get(token);
@@ -514,7 +571,7 @@ struct Loopback::Impl {
             return !target || target->room(buffers.length) || target->receive_closed;
         };
         if (!writable(get(token))) {
-            await(lock,token,writable);
+            await(lock,c,token,writable);
             buffers.check_result(c.memory);
             buffers.gather(c.memory,transfer.get(),buffers.length);
         }
@@ -564,7 +621,7 @@ struct Loopback::Impl {
         if (limit && !transfer) transfer = std::make_unique<std::byte[]>(byte_limit);
         if (!writable(get(token)) && !get(token).nonblocking)
             buffers.gather(c.memory,transfer.get(),limit);
-        auto& out = await(lock,token,writable,get(token).send_timeout).outgoing().bytes;
+        auto& out = await(lock,c,token,writable,get(token).send_timeout).outgoing().bytes;
         const auto size = std::min(limit,byte_limit - out.size());
         if (!size) return buffers.complete(c.memory,0);
         // A short vectored write still validates later spans within the
@@ -589,7 +646,7 @@ struct Loopback::Impl {
         const auto length = address ? c.arg(index+1) : 0;
         if (address) check_address(c,address,length);
         buffers.check_output(c.memory,std::min(buffers.length,max_payload));
-        auto& d = *await(lock,token,[&](const Socket& s) {
+        auto& d = *await(lock,c,token,[&](const Socket& s) {
             if (s.datagrams->receive_closed) throw Failure{shut_down};
             if (!index && s.datagrams->disconnected) throw Failure{not_connected};
             return !s.datagrams->inbox.empty();
@@ -626,7 +683,7 @@ struct Loopback::Impl {
         if (message) return receive_packet(lock,c,buffers);
         const auto size = std::min(buffers.length,byte_limit);
         buffers.check_output(c.memory,size);
-        auto& in = await(lock,token,[&](const Socket& s) {
+        auto& in = await(lock,c,token,[&](const Socket& s) {
             if (s.incoming().receive_closed) throw Failure{shut_down};
             if (s.connection->aborted) throw Failure{connection_reset};
             if ((flags & wait_all) && s.nonblocking) throw Failure{unsupported};
@@ -837,9 +894,9 @@ struct Loopback::Impl {
             }
             return total != 0;
         };
-        if (timeout < 0) changed.wait(lock,check);
-        else if (!timeout) check();
-        else changed.wait_for(lock,std::chrono::milliseconds(timeout),check);
+        std::optional<Clock::time_point> deadline;
+        if (timeout >= 0) deadline = Clock::now() + std::chrono::milliseconds(timeout);
+        wait_until(lock,c,deadline,check);
         c.memory.write(array,entries.data(),count * sizeof(Entry));
         return total;
     }
@@ -929,9 +986,8 @@ struct Loopback::Impl {
             const auto t = c.memory.read<Timeout>(timeout);
             if (t.seconds < 0 || t.microseconds < 0 || t.microseconds >= 1000000) throw Failure{invalid};
             const auto duration = std::chrono::seconds(t.seconds) + std::chrono::microseconds(t.microseconds);
-            if (!duration.count()) poll();
-            else changed.wait_for(lock,duration,poll);
-        } else changed.wait(lock,poll);
+            wait_until(lock,c,Clock::now() + duration,poll);
+        } else wait_until(lock,c,std::nullopt,poll);
         for (const auto& result : output) result.store(c.memory);
         return count;
     }
@@ -1049,12 +1105,13 @@ bool Loopback::owns(Va handle) {
 
 void Loopback::bind_events(std::function<std::function<void()>(Va)> signal, std::function<void(Va)> reset,
                            std::function<void(Va,std::uint32_t,Va,Va)> post,
-                           std::function<Va(std::string_view)> service) {
+                           std::function<Va(std::string_view)> service, AlertableWait alerts) {
     std::lock_guard lock(impl_->mutex);
     impl_->signal_event = std::move(signal);
     impl_->reset_event = std::move(reset);
     impl_->post_message = std::move(post);
     impl_->service = std::move(service);
+    impl_->alerts = std::move(alerts);
 }
 
 void Loopback::request_stop() {

@@ -403,6 +403,10 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
     // SHELL32 exports the item-ID list helpers by ordinal.
     if (name.empty() && library == "shell32.dll") {
         switch (ordinal) {
+        case 3: name = "SHDefExtractIconA"; break;
+        case 6: name = "SHDefExtractIconW"; break;
+        case 71: name = "Shell_GetImageLists"; break;
+        case 727: name = "SHGetImageList"; break;
         case 16: name = "ILFindLastID"; break;
         case 17: name = "ILRemoveLastID"; break;
         case 18: name = "ILClone"; break;

@@ -74,6 +74,12 @@ public:
     Va create_default();
     Va toolbar_images(unsigned resource);
     shell_images::Handles shell_icon(shell_images::Glyph glyph, unsigned flags);
+    // The system image list for icons of one size, whose HIMAGELIST is also
+    // an IImageList pointer: `allocate` creates that object once per size.
+    Va shell_list(int side);
+    void bind_shell_lists(std::function<Va(int side)> allocate);
+    // A single icon of any size.
+    Va shell_glyph(shell_images::Glyph glyph, int width, int height);
     bool destroy(Va id, bool release_default = false);
     offscreen::Surface* surface(Va id);
     Va get_object(Call& c);

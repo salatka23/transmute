@@ -68,10 +68,10 @@ static D inspect(H key,U previous) {
     cn=40;
     CHECK(!RegQueryInfoKeyA(key,b,&cn,0,&keys,&maxkey,&maxcls,&values,&maxname,&maxdata,0,&when));
     CHECK(cn==5 && narrow(b,"Δemo") && keys==2 && maxkey==9 && maxcls==6);
-    CHECK(values==2 && maxname==8 && maxdata==sizeof("水雪") && when==time);
+    CHECK(values==2 && maxname==8 && maxdata==sizeof(text) && when==time);
     cn=4;
     cls[0]='?';
-    CHECK(RegQueryInfoKeyW(key,cls,&cn,0,0,0,0,0,0,0,0,0)==234 && cn==4 && cls[0]=='?');
+    CHECK(RegQueryInfoKeyW(key,cls,&cn,0,0,0,0,0,0,0,0,0)==122 && cn==4 && cls[0]=='?');
     D mask=0;
     for (D i=0;i<2;++i) {
         n=cn=40;

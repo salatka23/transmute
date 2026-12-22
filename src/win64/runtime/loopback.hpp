@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/memory.hpp"
+#include "win64/runtime/network.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -26,7 +27,7 @@ public:
     // WSAEventSelect signals guest events without resetting them first.
     void bind_events(std::function<std::function<void()>(Va)> signal, std::function<void(Va)> reset,
                      std::function<void(Va,std::uint32_t,Va,Va)> post = {},
-                     std::function<Va(std::string_view)> service = {});
+                     std::function<Va(std::string_view)> service = {}, AlertableWait alerts = {});
     // The caller has checked WSAStartup. Release the startup lock before
     // calls that can wait (accept, select, and all send/receive variants).
     std::optional<Va> dispatch(std::string_view name, Call& call);

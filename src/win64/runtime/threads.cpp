@@ -41,7 +41,8 @@ using Failure = ThreadFailure;
 struct Stop {};
 using Terminated = ThreadTerminated;
 
-// Opaque objects are never signaled and carry another service's data.
+// Opaque objects carry another service's data and are not waited on, but
+// for keyed events.
 enum class Kind { Thread, Event, Mutex, Semaphore, Timer, External, Opaque };
 
 struct Object {
@@ -92,13 +93,18 @@ struct Object {
         Va timer{};
     };
     std::deque<Apc> apcs;
+    std::function<void()> interrupt; // wakes a wait outside the monitor
+    void push(Apc apc) {
+        apcs.push_back(std::move(apc));
+        if (interrupt) interrupt();
+    }
     std::atomic_size_t reserved_apcs{};
 
     bool ready(Identity self) const {
         if (kind == Kind::External) return external();
         if (kind == Kind::Mutex) return !count || owner == self;
         if (kind == Kind::Thread) return completed;
-        if (kind == Kind::Opaque) return false;
+        if (kind == Kind::Opaque) return type == ObjectType::KeyedEvent; // always, on Windows too
         return count != 0;
     }
 
@@ -317,7 +323,7 @@ struct ThreadApi::Impl {
             }
             if (std::ranges::none_of(task->apcs,[&](const Object::Apc& item) { return item.timer==timer.id; })) {
                 const auto utc=time::file_time();
-                task->apcs.push_back({timer.callback,{timer.argument,Word(utc),Word(utc>>32)},3,timer.id});
+                task->push({timer.callback,{timer.argument,Word(utc),Word(utc>>32)},3,timer.id});
             }
         }
         object->count=1;
@@ -1079,7 +1085,7 @@ struct ThreadApi::Impl {
             const auto task = get(call.arg(1), Kind::Thread, 0x10);
             if (task->completed) throw Failure{31};
             if (task->apcs.size()+task->reserved_apcs >= 16384) throw Failure{8};
-            task->apcs.push_back({call.arg(0),{call.arg(2)},1});
+            task->push({call.arg(0),{call.arg(2)},1});
             changed.notify_all();
             return 1;
         }
@@ -1315,13 +1321,24 @@ bool ThreadApi::keyed_event(const std::shared_ptr<void>& event, Va key, bool rel
     return impl_->meet(lock,event.get(),key,release,milliseconds);
 }
 
+bool ThreadApi::known_thread(unsigned thread) {
+    Lock lock(impl_->mutex);
+    if (impl_->live.contains(thread)) return true;
+    // A thread that has ended keeps its identifier while a handle is open.
+    return std::ranges::any_of(impl_->handles,[&](const auto& item) {
+        return item.second.object->kind == Kind::Thread && item.second.object->id == thread;
+    });
+}
+
 bool ThreadApi::alert(unsigned thread) {
     Lock lock(impl_->mutex);
-    const auto it = impl_->live.find(thread);
-    if (it == impl_->live.end()) return false;
-    it->second->alerted = true;
-    impl_->changed.notify_all();
-    return true;
+    if (const auto it = impl_->live.find(thread); it != impl_->live.end()) {
+        it->second->alerted = true;
+        impl_->changed.notify_all();
+        return true;
+    }
+    lock.unlock();
+    return known_thread(thread);
 }
 
 bool ThreadApi::wait_alert(unsigned milliseconds) {
@@ -1338,7 +1355,7 @@ bool ThreadApi::queue_apc(Va thread, Va callback, std::span<const Va> arguments)
     if (task->apcs.size()+task->reserved_apcs >= 16384) throw Failure{8};
     Object::Apc apc{callback,{},unsigned(std::min<std::size_t>(arguments.size(),3))};
     std::copy_n(arguments.begin(),apc.count,apc.arguments.begin());
-    task->apcs.push_back(apc);
+    task->push(apc);
     impl_->changed.notify_all();
     return true;
 }
@@ -1346,6 +1363,11 @@ bool ThreadApi::queue_apc(Va thread, Va callback, std::span<const Va> arguments)
 bool ThreadApi::apc_pending() const {
     Lock lock(impl_->mutex);
     return !impl_->self()->apcs.empty();
+}
+
+void ThreadApi::interrupt_with(std::function<void()> wake) {
+    Lock lock(impl_->mutex);
+    impl_->self()->interrupt = std::move(wake);
 }
 
 bool ThreadApi::test_alert(Call& call) {
@@ -1428,7 +1450,7 @@ std::function<void(unsigned,unsigned)> ThreadApi::io_apc(Va callback, Va overlap
             request->issuer.reset();
             --task->reserved_apcs;
             if (task->completed || monitor->stopping) return;
-            task->apcs.push_back({callback,{error,bytes,overlap},3});
+            task->push({callback,{error,bytes,overlap},3});
             monitor->changed.notify_all();
         }
     };
@@ -1439,7 +1461,7 @@ bool ThreadApi::queue_io_apc(Va callback, Va first, Va second, Va third) {
     if (!callback || impl_->stopping) return false;
     auto task=impl_->self();
     if (task->apcs.size()+task->reserved_apcs>=16384) return false;
-    task->apcs.push_back({callback,{first,second,third},3});
+    task->push({callback,{first,second,third},3});
     impl_->changed.notify_all();
     return true;
 }
