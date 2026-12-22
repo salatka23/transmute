@@ -118,8 +118,10 @@ int entry(void) {
         GetWindowTextW(h,text,32)!=2 || text[0]!='X' || text[1]!=0x3a9 || text[2] ||
         GetWindowTextA(h,bytes,32)!=3 || !matches(bytes,"X\xce\xa9") || errors) return 5;
     override_text=0;
-    if (SetWindowLongPtrW(h,8,(u64)wide_proc)!=(u64)ansi_proc || !SetWindowTextA(h,VALUE) ||
-        wide_text!=1 || SetWindowLongPtrA(h,8,(u64)ansi_proc)!=(u64)wide_proc || errors) return 6;
+    // Through the other API a procedure is a handle that restores it with its encoding.
+    const u64 old=SetWindowLongPtrW(h,8,(u64)wide_proc);
+    if (old>>16!=0xffff || !SetWindowTextA(h,VALUE) || wide_text!=1 ||
+        SetWindowLongPtrW(h,8,old)!=(u64)wide_proc || GetWindowLongPtrA(h,8)!=(u64)ansi_proc || errors) return 6;
     if (SendMessageA(h,0x400,0,0)!=DEF(103) || DefDlgProcW(h,0x400,0,0)!=DEF(103) ||
         !DefDlgProcA(h,0x401,2,0) || SendMessageW(h,0x400,0,0)!=DEF(2) ||
         !SendMessageW(h,0x401,103,0)) return 7;

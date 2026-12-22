@@ -204,6 +204,7 @@ bool Clipboard::supports(std::string_view name) {
         "GetClipboardFormatNameW","OpenClipboard","GetOpenClipboardWindow","GetClipboardOwner",
         "CloseClipboard","EmptyClipboard","SetClipboardData","GetClipboardData","CountClipboardFormats",
         "EnumClipboardFormats","IsClipboardFormatAvailable","GetClipboardSequenceNumber",
+        "GetPriorityClipboardFormat","GetUpdatedClipboardFormats",
         "AddClipboardFormatListener","RemoveClipboardFormatListener","GetClipboardViewer",
         "SetClipboardViewer","ChangeClipboardChain"
     };
@@ -282,6 +283,26 @@ std::optional<Va> Clipboard::dispatch(std::string_view name, Call& c, Va thread)
         return std::find_if(contents_.begin(),contents_.end(),[&](auto item) { return item.first == id; });
     };
     if (name == "IsClipboardFormatAvailable") return lookup(c.arg(0)) != contents_.end();
+    if (name == "GetPriorityClipboardFormat") { // the first of a list that is available
+        if (contents_.empty()) return 0;
+        for (int i = 0; i < int(c.arg(1)); ++i) {
+            const auto format = c.memory.read<unsigned>(c.arg(0) + 4 * i);
+            if (lookup(format) != contents_.end()) return format;
+        }
+        return unsigned(-1);
+    }
+    if (name == "GetUpdatedClipboardFormats") { // (formats, capacity, count*)
+        if (!c.arg(2)) return fail(998);
+        const auto count = unsigned(contents_.size());
+        c.memory.write(c.arg(2),count);
+        if (count > unsigned(c.arg(1))) return fail(122);
+        if (count && !c.arg(0)) return fail(998);
+        for (auto at = c.arg(0); auto item : contents_) {
+            c.memory.write(at,unsigned(item.first));
+            at += 4;
+        }
+        return 1;
+    }
     if (thread_ != thread) return fail(1418);
     if (name == "CloseClipboard") {
         window_ = thread_ = 0;

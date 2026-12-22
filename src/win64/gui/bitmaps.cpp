@@ -859,6 +859,23 @@ struct Bitmaps::Impl {
         return result;
     }
 
+    // LoadImage replaces colours in the colour table of a bitmap: the greys
+    // of a button by today's, and the first pixel's by the background.
+    void recolor(Call& c, Image& image, Word flags) {
+        const auto [address, length] = find(c, c.arg(0), c.arg(1), 2); // RT_BITMAP
+        if (length < 16 || !image.width) return;
+        const bool core = c.memory.read<Word>(address) == 12; // BITMAPCOREHEADER
+        const auto depth = c.memory.read<std::uint16_t>(address + (core ? 10 : 14));
+        if (!depth || depth > 8) return; // it has no colour table
+        constexpr Color face = 0xf0f0f0, shadow = 0xa0a0a0, light = 0xe3e3e3;
+        const bool map = flags & 0x1000;
+        const Color first = image.at(0, 0);
+        for (auto& color : image.colors) {
+            if ((flags & 0x20) && color == first) color = map ? face : white; // COLOR_WINDOW
+            else if (map) color = color == 0x808080 ? shadow : color == 0xc0c0c0 ? face : color == 0xdfdfdf ? light : color;
+        }
+    }
+
     Va load(std::string_view name, Call& c) {
         if (name == "LoadIconWithScaleDown" || name == "LoadIconMetric") {
             const bool metric = name == "LoadIconMetric";
@@ -880,15 +897,39 @@ struct Bitmaps::Impl {
             return load_icon(name, c);
         const bool extended = name == "LoadImageW";
         const Word flags = extended ? Word(c.arg(5)) : 0;
-        if (extended && (Word(c.arg(2)) != 0 || (flags & ~0x2000u))) throw Invalid{50};
+        // LR_LOADTRANSPARENT, LR_DEFAULTSIZE (for icons), LR_LOADMAP3DCOLORS,
+        // LR_CREATEDIBSECTION and LR_SHARED. Never load paths.
+        if (extended && (Word(c.arg(2)) != 0 || (flags & ~0xb060u))) throw Invalid{50};
         auto image = resource(c, c.arg(0), c.arg(1));
+        if (flags & 0x1020) recolor(c, image, flags);
+        bool scaled{};
         int w = image.width, h = image.height;
         if (extended) {
             if (int(c.arg(3))) w = int(c.arg(3));
             if (int(c.arg(4))) h = int(c.arg(4));
-            if (w != image.width || h != image.height) image = scale(image, w, h);
+            scaled = w != image.width || h != image.height;
+            if (scaled) image = scale(image, w, h);
         }
-        return create({40, w, h, 1, 32}, &image, flags & 0x2000 ? &c.memory : nullptr);
+        const auto handle = create({40, w, h, 1, 32}, &image, flags & 0x2000 ? &c.memory : nullptr);
+        if (!scaled) load_alpha(c, object(handle));
+        return handle;
+    }
+
+    // A decoded picture has lost the fourth byte of 32-bit pixels, which is
+    // where toolbar pictures keep their alpha channel.
+    void load_alpha(Call& c, Bitmap& bitmap) {
+        const auto [data, length] = find(c, c.arg(0), c.arg(1), 2);
+        const auto h = c.memory.read<Header>(data);
+        if (h.depth != 32) return;
+        const auto pitch = h.width * 4;
+        std::vector<Byte> row(pitch);
+        std::vector<Color> colors(h.width);
+        for (int i = 0; i < magnitude(h.height); ++i) {
+            c.memory.read(data + sizeof(Header) + h.colors * 4 + Va(i) * pitch, row.data(), row.size());
+            decode(colors, row.data(), 32, true);
+            const int y = h.height < 0 ? i : magnitude(h.height) - i - 1;
+            bitmap.blend_row({0, y, h.width, y + 1}, colors, true);
+        }
     }
 
     static void room(const ImageList& list, unsigned count) {
@@ -898,7 +939,8 @@ struct Bitmaps::Impl {
 
     Va add(ImageList& list, Call& c, bool masked) {
         auto image = snapshot(c.arg(1));
-        if (image.width % list.width || image.height != list.height) throw Invalid{};
+        // What is left at the end of the strip is no picture.
+        if (image.width < list.width || image.height != list.height) throw Invalid{};
         const int count = image.width / list.width;
         room(list, count);
         Color key = masked ? Color(c.arg(2)) : transparent;
@@ -1560,8 +1602,8 @@ struct Bitmaps::Impl {
             // WORD-aligned rows; AND 1 with XOR 0 is transparent.
             const bool cursor = name == "CreateCursor";
             const int w = int(c.arg(cursor ? 3 : 1)), h = int(c.arg(cursor ? 4 : 2));
-            const int depth = cursor ? 1 : int(c.arg(4));
-            if (!cursor && Word(c.arg(3)) != 1) throw Invalid{};
+            const int depth = cursor ? 1 : int(c.arg(4) & 0xff); // planes and depth are BYTEs
+            if (!cursor && (c.arg(3) & 0xff) != 1) throw Invalid{};
             if (!valid(w, h) || !c.arg(5) || !c.arg(6)) throw Invalid{};
             auto and_plane = read_image(c.memory, c.arg(5), w, -h, 1, 16);
             auto xor_plane = read_image(c.memory, c.arg(6), w, -h, depth, 16);
@@ -1592,6 +1634,7 @@ struct Bitmaps::Impl {
                 const bool keep_palette = section && !bm.palette.empty();
                 if (!keep_palette && info.depth != 1 && info.depth < 24) info.depth = 32;
                 auto palette = keep_palette ? bm.palette : std::vector<Color>{};
+                if (section && info.depth == 1 && palette.empty()) palette = {0, white}; // from a monochrome bitmap
                 auto id = create(info, nullptr, section ? &c.memory : nullptr);
                 auto& copy = object(id);
                 copy.palette = std::move(palette);

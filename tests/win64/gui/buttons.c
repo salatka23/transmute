@@ -51,6 +51,44 @@ static int number(handle h,const u16* text,int sign,u32 expected,int valid) {
            GetDlgItemInt(h,11,0,sign)==expected;
 }
 
+typedef struct { u32 mask,pad; u64 glyph; u32 style; int width,height,pad2; } split_info;
+typedef struct { int width,height; } extent;
+
+// Split buttons, command links and ideal sizes. Returns the line that failed.
+static u32 version6(handle h) {
+    handle split=add(h,30,12,60),link=add(h,31,14,60),plain=add(h,32,0,60);
+    split_info info={15,0,0,0,0,0,0};
+    if (!SendMessageW(split,0x1608,0,(u64)&info) || info.style!=2 || info.width<=0 || info.height) return __LINE__;
+    const int usual=info.width;
+    info.mask=8; info.width=40; info.height=7;
+    if (!SendMessageW(split,0x1607,0,(u64)&info)) return __LINE__;
+    info.width=0;
+    if (!SendMessageW(split,0x1608,0,(u64)&info) || info.width!=40 || info.height!=7) return __LINE__;
+    info.width=-3; // back to the glyph's own width
+    SendMessageW(split,0x1607,0,(u64)&info);
+    if (!SendMessageW(split,0x1608,0,(u64)&info) || info.width!=usual) return __LINE__;
+
+    u16 note[8]={'x',0};
+    u32 room=8;
+    if (SendMessageW(link,0x160a,(u64)&room,(u64)note) || note[0]!='x' || room!=8) return __LINE__; // none yet
+    if (!SendMessageW(link,0x1609,0,(u64)W("note")) || SendMessageW(link,0x160b,0,0)!=4 ||
+        !SendMessageW(link,0x160a,(u64)&room,(u64)note) || note[3]!='e' || note[4]) return __LINE__;
+    room=4; // too short: what fits, and the size needed
+    if (SendMessageW(link,0x160a,(u64)&room,(u64)note) || room!=5 || note[2]!='t' || note[3]) return __LINE__;
+    if (SendMessageW(plain,0x1609,0,(u64)W("note"))) return __LINE__;
+
+    extent size={0,0},wide={1000,0};
+    if (!SendMessageW(plain,0x1601,0,(u64)&size) || size.width<=0 || size.width>=115 || size.height<=0) return __LINE__;
+    if (!SendMessageW(link,0x1601,0,(u64)&wide) || wide.width<=0 || wide.width>=1000) return __LINE__;
+    size.width=13;
+    if (!SendMessageW(link,0x1601,0,(u64)&size) || size.width!=13 || size.height<=0) return __LINE__; // stays within
+    SendMessageW(plain,12,0,(u64)W(""));
+    size.width=0;
+    if (!SendMessageW(plain,0x1601,0,(u64)&size) || size.width!=115 || size.height!=20) return __LINE__; // nothing to show
+    DestroyWindow(split); DestroyWindow(link); DestroyWindow(plain);
+    return 0;
+}
+
 u32 entry(void) {
     handle h=CreateDialogIndirectParamW(GetModuleHandleW(0),minimal,0,proc,0);
     handle manual=add(h,10,2,0),automatic=add(h,12,3,20),tri=add(h,13,6,40);
@@ -112,8 +150,10 @@ u32 entry(void) {
     EnableWindow(b,0);
     if (GetNextDlgGroupItem(h,a,0)!=c || GetNextDlgGroupItem(h,c,1)!=a) return 24;
     message right={c,0x100,39,1,0,0,0,0};
-    if (!IsDialogMessageW(h,&right) || GetFocus()!=a || clicks!=10 || latest!=101 ||
+    // An unchecked radio button reports a click when it gets the focus, and the arrow then clicks it.
+    if (!IsDialogMessageW(h,&right) || GetFocus()!=a || clicks!=11 || latest!=101 ||
         !IsDlgButtonChecked(h,101) || IsDlgButtonChecked(h,103) || GetNextDlgTabItem(h,d,1)!=a) return 25;
+    if (version6(h)) return 27;
     char ansi[8]={0};
     if (!SendDlgItemMessageA(h,11,12,0,(u64)"aΩz") ||
         SendDlgItemMessageA(h,11,14,0,0)!=4 || SendDlgItemMessageA(h,11,13,3,(u64)ansi)!=1 ||

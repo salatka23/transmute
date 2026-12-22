@@ -33,6 +33,8 @@ struct SehCallbacks {
     // that no scope of the function handles calls `terminate`.
     std::function<bool(Va)> is_noexcept{};
     std::function<void()> terminate{};
+    // True at the host's return from a callback that handles every exception.
+    std::function<bool(const Cpu& cursor)> guarded_bridge{};
 };
 
 struct SehFrame {

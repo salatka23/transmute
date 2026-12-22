@@ -37,6 +37,13 @@ bool GuestThread::unwind_bridge(Cpu& cursor) const {
     return false;
 }
 
+bool GuestThread::guarded_bridge(const Cpu& cursor) const {
+    if (cursor.rip!=return_pc) return false;
+    for (auto frame=bridge;frame;frame=frame->previous)
+        if (cursor.gpr[Rsp]==frame->sp+8) return frame->guarded;
+    return false;
+}
+
 bool GuestThread::abandoned_bridge() const {
     if (!bridge || cpu.gpr[Rsp] <= bridge->sp + 8) return false;
     // Compare only addresses on the current thread stack (TEB StackBase,
@@ -51,6 +58,10 @@ Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested, con
     return invoke(address,arguments,nested,unwind_caller,nullptr);
 }
 
+Va GuestThread::call_guarded(Va address, std::span<const Va> arguments) {
+    return invoke(address,arguments,true,nullptr,nullptr,true);
+}
+
 Va GuestThread::call_fp(Va address, std::span<const Va> arguments, const CallbackFp& layout) {
     const auto valid=[](unsigned bytes) { return !bytes || bytes==4 || bytes==8; };
     if (!valid(layout.result_bytes)) throw std::invalid_argument("invalid Win64 floating return width");
@@ -63,7 +74,7 @@ Va GuestThread::call_fp(Va address, std::span<const Va> arguments, const Callbac
 }
 
 Va GuestThread::invoke(Va address, std::span<const Va> arguments, bool nested, const Cpu* unwind_caller,
-                       const CallbackFp* layout) {
+                       const CallbackFp* layout, bool guarded) {
     const auto saved = cpu;
     if (arguments.size() > 64) throw std::runtime_error("too many guest arguments");
     // Reserve four home slots even for a parameterless call. At function
@@ -86,7 +97,7 @@ Va GuestThread::invoke(Va address, std::span<const Va> arguments, bool nested, c
     if (nested && exception_depth) cpu.rflags &= ~trap_flag;
     // A catch funclet's caller during unwind is the caller of its parent
     // function. Normal callback return still restores the interrupted CPU.
-    const CallbackFrame frame{sp,unwind_caller ? *unwind_caller : saved,bridge};
+    const CallbackFrame frame{sp,unwind_caller ? *unwind_caller : saved,bridge,guarded};
     struct RestoreBridge {
         GuestThread& thread;
         const CallbackFrame* previous;

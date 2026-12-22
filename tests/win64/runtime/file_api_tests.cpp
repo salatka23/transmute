@@ -742,6 +742,34 @@ void time_and_paths(Process& p) {
           m.read<std::uint16_t>(overlap)==2023 && m.read<std::uint16_t>(overlap+8)==23,"zone year crossing");
     check(p("TzSpecificLocalTimeToSystemTime",{path,overlap,overlap}) &&
           m.read<std::array<unsigned,4>>(overlap)==m.read<std::array<unsigned,4>>(result),"reverse fixed zone");
+    {
+        // UTC-5 with daylight time from the second Sunday of March to the
+        // first of November, both at 02:00 wall time.
+        using Fields = std::array<std::uint16_t,8>;
+        const auto zone = path, time = overlap;
+        m.write(zone, std::array<std::byte,172>{});
+        m.write<std::int32_t>(zone, 300);
+        m.write(zone+68, Fields{0,11,0,1,2,0,0,0});
+        m.write(zone+152, Fields{0,3,0,2,2,0,0,0});
+        m.write<std::int32_t>(zone+168, -60);
+        const auto hour = [&](const char* op, Fields fields) {
+            m.write(time, fields);
+            check(p(op, {zone, time, time}), "daylight conversion");
+            return m.read<Fields>(time)[4];
+        };
+        check(hour("TzSpecificLocalTimeToSystemTime", {2024,3,0,10,1,59,59,0}) == 6 &&
+              hour("TzSpecificLocalTimeToSystemTime", {2024,3,0,10,3,0,0,0}) == 7 &&
+              hour("TzSpecificLocalTimeToSystemTime", {2024,11,0,3,1,59,0,0}) == 5 &&
+              hour("TzSpecificLocalTimeToSystemTime", {2024,11,0,3,2,0,0,0}) == 7, "daylight local to UTC");
+        check(hour("SystemTimeToTzSpecificLocalTime", {2024,3,0,10,6,59,59,0}) == 1 &&
+              hour("SystemTimeToTzSpecificLocalTime", {2024,3,0,10,7,0,0,0}) == 3 &&
+              hour("SystemTimeToTzSpecificLocalTime", {2024,11,0,3,5,59,0,0}) == 1 &&
+              hour("SystemTimeToTzSpecificLocalTime", {2024,11,0,3,6,0,0,0}) == 1 &&
+              hour("SystemTimeToTzSpecificLocalTime", {2025,1,0,1,3,0,0,0}) == 22, "daylight UTC to local");
+        m.write(zone+68, Fields{});
+        m.write(time, Fields{2024,3,0,10,1,0,0,0});
+        check(!p("TzSpecificLocalTimeToSystemTime", {zone, time, time}) && p.last == 87, "incomplete daylight rule");
+    }
     check(p("FileTimeToDosDateTime", {data, result, result+2}) && m.read<unsigned>(result) == 0x5821,
           "DOS date 2024-01-01");
     check(p("DosDateTimeToFileTime", {0x5821, 0, result}) && m.read<Va>(result) == jan_2024, "DOS reverse");

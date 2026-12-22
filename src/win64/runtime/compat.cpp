@@ -99,7 +99,7 @@ constexpr Name shell_names[]{"Shell_NotifyIconW","Shell_NotifyIconA","SHChangeNo
     "SHCreateDirectoryExW"};
 // Loading a registry hive needs SE_RESTORE_NAME, which a standard user lacks.
 constexpr Name hive_names[]{"RegLoadKeyW","RegUnLoadKeyW"};
-constexpr Name user_names[]{"MessageBeep","FlashWindow","FlashWindowEx","RegisterHotKey","UnregisterHotKey"};
+constexpr Name user_names[]{"MessageBeep","RegisterHotKey","UnregisterHotKey"};
 constexpr Name sspi_names[]{"InitSecurityInterfaceA","InitSecurityInterfaceW"};
 constexpr Name nt_names[]{"RtlGetCurrentPeb","RtlGetNtVersionNumbers","NtWaitForSingleObject"};
 
@@ -511,8 +511,6 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
     if (name == "SetHandleCount") return c.arg(0); // obsolete; reports the request
     // There is no audio output device. The calls complete without sound.
     if (name == "Beep" || name == "MessageBeep") return 1;
-    // No window is ever highlighted on the host; report "was not active".
-    if (name == "FlashWindow" || name == "FlashWindowEx") return 0;
     if (name == "SetThreadExecutionState") {
         // Idle-timer hints do not reach the host power manager. Keep the
         // documented continuous state and return the previous flags.

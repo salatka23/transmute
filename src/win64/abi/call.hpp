@@ -26,6 +26,7 @@ inline thread_local Callout* active_callout{};
 class Call {
     GuestThread* thread_{};
     std::span<const Va> arguments_;
+    bool own_arguments_{};
     unsigned last_error_{}, native_status_{};
 
     template<class T>
@@ -49,6 +50,9 @@ public:
     bool msvcrt{};
     explicit Call(GuestThread& thread) : thread_(&thread), memory(thread.memory) {}
     Call(Memory& m, std::span<const Va> args) : arguments_(args), memory(m) {}
+    // One service uses another: the same guest thread, other arguments.
+    Call(const Call& outer, std::span<const Va> args)
+        : thread_(outer.thread_), arguments_(args), own_arguments_(true), memory(outer.memory) {}
 
     // A guest thread issued this call (not a native nested request).
     bool has_thread() const { return thread_ != nullptr; }
@@ -60,15 +64,19 @@ public:
         return thread_ ? memory.read<unsigned>(thread_->cpu.gs_base + 0x48) : 1;
     }
 
+    Va image_base() const { // PEB.ImageBaseAddress
+        return thread_ ? memory.read<Va>(memory.read<Va>(thread_->cpu.gs_base + 0x60) + 0x10) : 0;
+    }
+
     Va arg(unsigned index) const {
-        if (thread_) return thread_->argument(index);
+        if (thread_ && !own_arguments_) return thread_->argument(index);
         if (index >= arguments_.size()) throw std::out_of_range("missing service argument");
         return arguments_[index];
     }
 
     template<class T> T fp(unsigned index) const {
         static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>);
-        if (thread_ && index < 4) {
+        if (thread_ && !own_arguments_ && index < 4) {
             T value;
             std::memcpy(&value, thread_->cpu.xmm[index], sizeof(T));
             return value;
@@ -112,6 +120,12 @@ public:
         if (!thread_) throw std::runtime_error("callback outside guest execution");
         Outside outside;
         return thread_->call(target, args);
+    }
+    // An exception the callback does not handle ends it with the result zero.
+    Va callback_guarded(Va target, std::span<const Va> args) {
+        if (!thread_) throw std::runtime_error("callback outside guest execution");
+        Outside outside;
+        return thread_->call_guarded(target, args);
     }
     Va callback_fp(Va target, std::span<const Va> args, const CallbackFp& layout) {
         if (!thread_) throw std::runtime_error("callback outside guest execution");

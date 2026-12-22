@@ -92,7 +92,7 @@ static int pattern(u32 width,u32 height,u32 format) {
 }
 
 int entry(u32 srgb) {
-    hwnd=CreateWindowExW(0,W("STATIC"),W("Swap chain"),0,0,0,8,6,0,0,GetModuleHandleW(0),0);
+    hwnd=CreateWindowExW(0,W("STATIC"),W("Swap chain"),0x80000000,0,0,8,6,0,0,GetModuleHandleW(0),0);
     if (!hwnd || IsWindowVisible(hwnd) || !(dc=GetDC(hwnd))) return 1;
     desc.window=(handle)0x777;
     if (!CREATE() || chain || device || context || level) return 2;

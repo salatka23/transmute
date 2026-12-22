@@ -2,6 +2,8 @@
 
 #include "win64/gui/desktop.hpp"
 
+#include <optional>
+#include <unordered_map>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -175,47 +177,97 @@ struct Display {
     }
 };
 
-// One process default with an optional override on the GUI thread. Window
+// One process default with an optional override per thread. Window
 // procedures run in the context in which their HWND was created.
+//
+// A DPI_AWARENESS_CONTEXT is one of the constants -1 ... -5 or a value:
+// the awareness in bits 0-3, a version in bits 4-7, the DPI in bits 8-23,
+// GDI scaling in bit 30, and bit 31 for the context of the process.
 struct Awareness {
-    Va process{}, thread{};
-    Va current() const { return thread ? thread : process ? process : Va(-1); }
-    static bool valid(Va context) { return context >= Va(-5); }
-    static int level(Va context) {
-        if (!valid(context)) return -1;
-        if (context == Va(-1) || context == Va(-5)) return 0;
-        return context == Va(-2) ? 1 : 2;
+    using Word = std::uint32_t;
+    enum : Va { process_default = 0x80000000, gdi_scaled = 0x40000000 };
+    static constexpr Va unaware = Va(dpi) << 8 | 0x10, system = Va(dpi) << 8 | 0x11, monitor_v1 = 0x12, monitor_v2 = 0x22;
+    Va process{};
+    std::unordered_map<Word, Va> overrides;
+
+    static Va plain(Va context) {
+        constexpr Va constants[]{unaware, system, monitor_v1, monitor_v2, gdi_scaled | unaware};
+        return context >= Va(-5) ? constants[Va(-1) - context] : context;
     }
+    static bool valid(Va context) {
+        context = plain(context) & ~Va(process_default);
+        if (context == unaware || context == (gdi_scaled | unaware) || context == monitor_v1 || context == monitor_v2) return true;
+        const auto resolution = context >> 8;
+        return (context & 0xff) == 0x11 && resolution && resolution <= 480;
+    }
+    static int level(Va context) { return valid(context) ? int(plain(context) & 15) : -1; }
+    Va base() const { return process ? process : unaware; }
+    Va current(Word thread) const {
+        const auto it = overrides.find(thread);
+        return it == overrides.end() ? base() : it->second;
+    }
+
     static bool supports(std::string_view name) {
         constexpr std::string_view names[]{
             "SetProcessDPIAware", "IsProcessDPIAware", "SetProcessDpiAwarenessContext",
             "GetThreadDpiAwarenessContext", "SetThreadDpiAwarenessContext", "IsValidDpiAwarenessContext",
-            "GetAwarenessFromDpiAwarenessContext", "AreDpiAwarenessContextsEqual"
+            "GetAwarenessFromDpiAwarenessContext", "AreDpiAwarenessContextsEqual", "GetDpiFromDpiAwarenessContext",
+            "SetProcessDpiAwarenessInternal", "GetProcessDpiAwarenessInternal", "GetDpiForMonitorInternal"
         };
         return std::ranges::find(names, name) != std::end(names);
     }
     Va dispatch(std::string_view name, Call& c) {
-        if (name == "IsProcessDPIAware") return level(process) > 0;
-        if (name == "GetThreadDpiAwarenessContext") return current();
-        const auto context = name == "SetProcessDPIAware" ? Va(-2) : c.arg(0);
-        if (name == "GetAwarenessFromDpiAwarenessContext") return std::uint32_t(level(context));
+        const auto thread = c.thread_id();
+        auto fail = [&](Word error) { c.error(error); return Va(0); };
+        if (name == "IsProcessDPIAware") return level(current(thread)) > 0;
+        if (name == "GetThreadDpiAwarenessContext") return current(thread);
+        if (name == "GetDpiForMonitorInternal") {
+            if (Word(c.arg(1)) > 2) return fail(160); // ERROR_BAD_ARGUMENTS
+            if (!c.arg(2) || !c.arg(3)) return fail(487);
+            if (c.arg(0) != monitor) return fail(1461);
+            c.memory.write(c.arg(2), Word(dpi));
+            c.memory.write(c.arg(3), Word(dpi));
+            return 1;
+        }
+        if (name == "GetProcessDpiAwarenessInternal") {
+            const bool self = !c.arg(0) || c.arg(0) == Va(-1);
+            if (c.arg(1)) c.memory.write(c.arg(1), self ? level(base()) : -1);
+            return self && c.arg(1) ? 1 : fail(87);
+        }
+        const Word requested = Word(c.arg(0));
+        const auto context = name == "SetProcessDPIAware" ? Va(-2) :
+            name == "SetProcessDpiAwarenessInternal" ? requested <= 2 ? ~Va(requested) : 0 : c.arg(0);
+        if (name == "GetAwarenessFromDpiAwarenessContext") return Word(level(context));
+        if (name == "GetDpiFromDpiAwarenessContext") return valid(context) ? plain(context) >> 8 & 0xffff : 0;
         if (name == "IsValidDpiAwarenessContext") return valid(context);
-        if (name == "AreDpiAwarenessContextsEqual") return valid(context) && context == c.arg(1);
-        if (!valid(context)) { c.error(87); return 0; }
+        if (name == "AreDpiAwarenessContextsEqual") {
+            const auto same = [](Va a) { return plain(a) & ~Va(process_default); };
+            return valid(context) && valid(c.arg(1)) && same(context) == same(c.arg(1));
+        }
+        const auto value = plain(context);
+        if (!valid(context) || ((value & 0xff) == 0x11 && (value & 0xffffff) != system)) return fail(87);
         if (name == "SetThreadDpiAwarenessContext") {
-            const auto prior = current();
-            thread = context;
+            const auto prior = overrides.contains(thread) ? current(thread) : base() | process_default;
+            if (value & process_default) overrides.erase(thread);
+            else overrides[thread] = value;
             return prior;
         }
-        if (process) { c.error(5); return 0; }
-        process = context;
+        if (process) return fail(5);
+        process = value;
         return 1;
     }
     struct Scope {
         Awareness& state;
-        Va prior;
-        Scope(Awareness& a, Va context) : state(a), prior(std::exchange(a.thread, context)) {}
-        ~Scope() { state.thread = prior; }
+        const Word thread;
+        std::optional<Va> prior;
+        Scope(Awareness& a, Word id, Va context) : state(a), thread(id) {
+            if (const auto it = a.overrides.find(id); it != a.overrides.end()) prior = it->second;
+            a.overrides[id] = context;
+        }
+        ~Scope() {
+            if (prior) state.overrides[thread] = *prior;
+            else state.overrides.erase(thread);
+        }
     };
 };
 

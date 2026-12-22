@@ -11,8 +11,8 @@ runner, fixture, scratch = map(Path, sys.argv[1:])
 choices = "".join(f"class=#32770 command {button}\n" for button in (7,2,11,5))
 for engine in ("jit","interp"):
     for script, expected, windows in (
-        ("", b"GUI dialog requires selection OK\n", 1),
-        (choices, b"GUI dialog choices OK\n", 19),
+        ("", b"GUI dialog requires selection OK\n", 5),
+        (choices, b"GUI dialog choices OK\n", 24),
         ("main command 7\n", None, 1),
     ):
         with tempfile.TemporaryDirectory(dir=scratch) as root:

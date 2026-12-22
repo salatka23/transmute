@@ -53,6 +53,9 @@ inline Task message_box(Call& c, std::string_view name, ResourceApi* resources, 
     task.title = box.title ? text(box.title) : u"Error";
     task.content = text(box.text);
     for (auto id : choices[type]) if (id) task.buttons.push_back({id, labels[id]});
+    if (const auto at = (box.style >> 8) & 15; at < task.buttons.size()) task.preferred = task.buttons[at].id;
+    if (box.style & 0xf0) task.icon = 32512 + ((box.style & 0xf0) >> 4); // IDI_HAND to IDI_ASTERISK
+    if (name.starts_with("MessageBoxTimeout") && Word(c.arg(5)) != ~Word{}) task.timeout = std::max(Word(c.arg(5)), 1u);
     return task;
 }
 

@@ -145,7 +145,8 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
             Call c(memory_,{});
             signals_.dispatch("terminate",c,t,streams_);
             if (t.exited) throw GuestTransfer(t.cpu);
-        }
+        },
+        [&t](const Cpu& frame) { return t.guarded_bridge(frame); }
     };
 }
 

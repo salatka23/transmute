@@ -46,6 +46,7 @@ EXPECTED = {
     "accelerators": b"GUI accelerator tables OK\n",
     "rebar": b"GUI rebars and toolbars OK\n",
     "buttons": b"GUI dialog buttons and integers OK\n",
+    "faces": b"GUI faces OK\n",
     "controls": b"GUI common controls OK\n",
     "subclass": b"GUI subclass chains OK\n",
     "icons": b"GUI icons and guest cursors OK\n",
@@ -121,7 +122,7 @@ def run(runner, image, scratch, signing_wrapper=None):
             if signing_wrapper:
                 cmd = ["sh", signing_wrapper, runner, scratch, *cmd[1:]]
             env = os.environ.copy()
-            if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "taskdlg", "tips", "hooks", "geometry", "d2d", "dwrite", "ime", "regions", "menus", "dialogs", "bitmaps", "icons", "buttons", "classes", "message_acp", "listbox", "tree", "progress", "dialog_acp", "window_owner", "listview", "listedit", "combo", "accelerators", "rebar", "controls", "subclass", "events", "related", "text", "clipboard", "com"):
+            if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "taskdlg", "tips", "hooks", "geometry", "d2d", "dwrite", "ime", "regions", "menus", "dialogs", "bitmaps", "icons", "buttons", "faces", "classes", "message_acp", "listbox", "tree", "progress", "dialog_acp", "window_owner", "listview", "listedit", "combo", "accelerators", "rebar", "controls", "subclass", "events", "related", "text", "clipboard", "com"):
                 home = Path(root) / ".home"
                 home.mkdir()
                 env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))
@@ -179,10 +180,10 @@ def run(runner, image, scratch, signing_wrapper=None):
             if image.stem == "accelerators":
                 assert s["windows"] == 1 and s["callbacks"] >= 28 and s["messages"] >= 28, s
             if image.stem == "combo":
-                assert s["windows"] == 7 and s["callbacks"] >= 20, s
+                assert s["windows"] == 8 and s["callbacks"] >= 20, s
                 assert s["messages"] >= 140 and s["paints"] >= 2, s
             if image.stem == "rebar":
-                assert s["windows"] == 8 and s["callbacks"] >= 25, s
+                assert s["windows"] == 10 and s["callbacks"] >= 25, s
                 assert s["messages"] >= 165 and s["paints"] >= 1, s
             if image.stem == "listview":
                 assert s["windows"] == 5 and s["callbacks"] >= 25, s

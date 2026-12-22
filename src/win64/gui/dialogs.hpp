@@ -35,6 +35,7 @@ struct State {
     Units units;
     Va own_font{};
     Word default_id{};
+    Va saved_focus{}; // the control that had the focus when the dialog became inactive
     bool modal{};
     std::optional<Va> result;
 };
@@ -50,6 +51,7 @@ struct Template {
     std::optional<gdi::Font> font;
     Units units;
     std::vector<Control> items;
+    Va end{}; // the first byte after the template
 };
 
 struct Reader {
@@ -160,7 +162,12 @@ inline Template parse(const Memory& memory, Va address, Va length) {
         r.dimensions(item);
         item.id = extended ? r.get<Word>() : r.get<Short>();
         item.klass = r.field(true);
+        // A resource ordinal stays where it is: the window procedure finds
+        // the marker 0xffff and the ordinal at CREATESTRUCT.lpszName.
+        const auto at = r.cursor;
         item.title = r.field(true);
+        if (item.title && item.title <= 0xffff) item.title = at;
+        else if (!item.title && memory.read<Short>(at) == 0xffff) item.title = at;
         if (!item.klass) throw Invalid{};
         auto bytes = r.get<Short>();
         if (bytes) {
@@ -171,6 +178,7 @@ inline Template parse(const Memory& memory, Va address, Va length) {
             r.advance(extended ? bytes : bytes - 2);
         }
     }
+    result.end = r.cursor;
     return result;
 }
 

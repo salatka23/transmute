@@ -22,6 +22,9 @@ static_assert(sizeof(Point) == 8 && sizeof(Pen) == 16);
 // Region objects and the system/application clip stay in device coordinates.
 struct Mapping {
     Point window{}, viewport{};
+    // The device origin inside the surface: a GetWindowDC context starts at
+    // the corner of the window, left of and above its client-sized surface.
+    Point origin{};
 
     static bool translate(Point& p, Point from, Point to) {
         const auto x = std::int64_t(p.x) - from.x + to.x;
@@ -36,8 +39,8 @@ struct Mapping {
         return device.x >= -limit && device.x < limit && device.y >= -limit && device.y < limit;
     }
 
-    bool device(Point& p) const { return translate(p, window, viewport) && valid(p); }
-    bool logical(Point& p) const { return valid(p) && translate(p, viewport, window); }
+    bool device(Point& p) const { return translate(p, window, viewport) && translate(p, {}, origin) && valid(p); }
+    bool logical(Point& p) const { return valid(p) && translate(p, origin, {}) && translate(p, viewport, window); }
 
     bool rectangle(offscreen::Rect& r, bool inverse = false) const {
         Point a{r.left, r.top}, b{r.right, r.bottom};

@@ -157,7 +157,7 @@ static int check_frame(void) {
 }
 
 int entry(void) {
-    handle window=CreateWindowExW(0,W("STATIC"),W("Core"),0x10000000,0,0,WIDTH,HEIGHT,0,0,0,0);
+    handle window=CreateWindowExW(0,W("STATIC"),W("Core"),0x90000000,0,0,WIDTH,HEIGHT,0,0,0,0);
     handle dc=GetDC(window);
     static const pixel_format requested={40,1,0x25,0,32};
     if (!window || !dc || !SetPixelFormat(dc,ChoosePixelFormat(dc,&requested),&requested)) return 1;
