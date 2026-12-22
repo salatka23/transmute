@@ -8,6 +8,7 @@ import socketserver
 import ssl
 import sys
 import threading
+import time
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -26,6 +27,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
+            time.sleep(0.02)  # the head arrives alone
             self.wfile.write(body)
 
     def do_HEAD(self):

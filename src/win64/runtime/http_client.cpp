@@ -663,7 +663,8 @@ struct HttpSessions::Impl {
     }
 
     // Read the response head; skips interim 1xx responses.
-    void read_head(Handle& r) {
+    std::size_t read_head(Handle& r) {
+        std::size_t taken = 0; // bytes that came from the server meanwhile
         for (;;) {
             std::size_t end;
             for (;;) {
@@ -682,6 +683,7 @@ struct HttpSessions::Impl {
                 const auto n = r.transport->receive(buffer,sizeof(buffer),r.settings.receive);
                 if (!n) fail(r.raw.empty() ? e_aborted : e_invalid_response);
                 r.raw.append(buffer,n);
+                taken += n;
             }
             const string head = r.raw.substr(0,end);
             r.raw.erase(0,end);
@@ -740,6 +742,7 @@ struct HttpSessions::Impl {
         if (r.framing == Framing::None || (r.framing == Framing::Length && !r.remaining)) r.eof = true;
         decode(r);
         r.stage = Handle::Stage::Received;
+        return taken;
     }
 
     // Move received bytes into decoded body bytes.
@@ -855,8 +858,7 @@ struct HttpSessions::Impl {
         if (r.stage != Handle::Stage::Sending) fail(e_handle_state);
         for (int hop = 0;; ++hop) {
             r.note(receiving);
-            read_head(r);
-            r.note(received,{},static_cast<Dword>(r.ready.size()));
+            r.note(received,{},static_cast<Dword>(read_head(r)));
             // A server that asks for a name and password gets the program's.
             if (r.status == 401 && !r.authorized && !r.user.empty() && !(r.streamed && r.written) &&
                 !has_header(r.headers,"Authorization") && schemes(r).first & 1) {
