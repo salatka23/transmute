@@ -3,6 +3,7 @@
 // the environment of a user. Behaviour follows Microsoft Learn; where it says
 // nothing, Wine's conformance tests for kernel32.
 #include "win64/runtime/locale.hpp"
+#include "win64/runtime/locales.hpp"
 #include "win64/runtime/message.hpp"
 #include "win64/runtime/nt_util.hpp"
 #include "win64/runtime/user_formats.hpp"
@@ -342,8 +343,63 @@ Va convert_locale(Context& x) {
     const auto id = x.arg32(0);
     if (id == 0 || id == 0x400 || id == 0xc00 || id == 0x1000 || id == 0x1400) return kernel(x,"GetUserDefaultLCID",{});
     if (id == 0x800) return kernel(x,"GetSystemDefaultLCID",{});
-    if (!(id & ~0x3ffu) && Dword(kernel(x,"IsValidLocale",{id | 0x400,1}))) return id | 0x400;
-    return id;
+    const auto sort = id & 0xf0000, language = id & 0xffff;
+    if (language == 9) return sort | 0x409;
+    return locales::known(language) && locales::neutral(language) ? sort | locales::specific(language) : id;
+}
+
+// The NT forms of the locale functions. Flag 2 admits languages alone.
+Va nt_error(Context& x) {
+    switch (const auto code = x.c.error()) {
+    case 122: return 0xc0000023u;
+    case 87: case 1004: return 0xc000000du;
+    default: return 0xc0070000u | code;
+    }
+}
+// (flags, reserved, count, buffer, size); a thread's has no reserved word.
+template<int Function> Va nt_languages(Context& x) {
+    constexpr std::string_view names[]{"GetSystemPreferredUILanguages","GetUserPreferredUILanguages",
+                                       "GetThreadPreferredUILanguages"};
+    constexpr int at = Function == 2 ? 1 : 2;
+    return Dword(kernel(x,names[Function],{x.arg32(0),x.arg(at),x.arg(at+1),x.arg(at+2)})) ? 0 : nt_error(x);
+}
+Dword nt_locale(Context& x, Va name, Dword flags) { // 0 when it is none
+    if (!name) return 0;
+    const auto text = x.c.wide(name);
+    if (text.empty()) return 0x7f;
+    const auto id = locales::find(text);
+    return id && (!locales::neutral(id) || (flags & 2)) ? id : 0;
+}
+Va nt_name_to_id(Context& x) {
+    const auto id = nt_locale(x,x.arg(0),x.arg32(2));
+    if (!id || !x.arg(1)) return 0xc00000efu; // STATUS_INVALID_PARAMETER_1
+    x.m.write(x.arg(1),id);
+    return 0;
+}
+Va nt_id_to_name(Context& x) { // (id, string, flags, allocate)
+    const auto id = x.arg32(0);
+    if (!x.arg(1)) return 0xc00000f0u;
+    String text;
+    if (id != 0x7f) {
+        const auto known = !id ? 0 : id == 0x400 || id == 0x800 || id == 0xc00 || id == 0x1400 ? 0x409 : locales::known(id);
+        if (!known || (locales::neutral(known) && !(x.arg32(2) & 2))) return 0xc00000efu;
+        text = locales::name(known);
+    }
+    struct { std::uint16_t length, capacity; std::uint32_t padding; Va buffer; } string{};
+    x.m.read(x.arg(1),&string,sizeof(string));
+    const auto bytes = std::uint16_t(text.size()*2);
+    if (x.arg(3)) {
+        string.capacity = bytes + 2;
+        string.buffer = CoreOps::invoke(x,T,"RtlAllocateHeap",{kernel(x,"GetProcessHeap",{}),0,string.capacity});
+        if (!string.buffer) return 0xc0000017u;
+    } else if (string.capacity < bytes + 2) {
+        return 0xc0000023u;
+    }
+    string.length = bytes;
+    text += u'\0';
+    x.m.write(string.buffer,text.data(),bytes + 2);
+    x.m.write(x.arg(1),string);
+    return 0;
 }
 
 // ---- Files and processes ---------------------------------------------------
@@ -594,6 +650,10 @@ std::span<const CoreOps::Entry> CoreOps::base_apps() {
         {K,"DelayLoadFailureHook",[](Context&) -> Va { return 0; }},
         {K,"RtlCompareMemory",[](Context& x) { return forward(x,T,"RtlCompareMemory"); }},
 
+        {T,"RtlGetSystemPreferredUILanguages",nt_languages<0>}, {T,"RtlGetUserPreferredUILanguages",nt_languages<1>},
+        {T,"RtlGetThreadPreferredUILanguages",nt_languages<2>},
+        {T,"RtlLocaleNameToLcid",nt_name_to_id}, {T,"RtlLcidToLocaleName",nt_id_to_name},
+        {T,"RtlIsValidLocaleName",[](Context& x) -> Va { return nt_locale(x,x.arg(0),x.arg32(1)) != 0; }},
         {T,"NtQueryInformationJobObject",query_job}, {T,"NtSetInformationJobObject",set_job},
         {T,"NtSetInformationProcess",set_process},
 

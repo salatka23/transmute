@@ -116,7 +116,8 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/crypt32_codec.cpp src/win64/runtime/der.cpp src/win64/runtime/sspi.cpp
     src/win64/runtime/interfaces.cpp src/win64/runtime/http_client.cpp src/win64/runtime/cookies.cpp src/win64/runtime/http_apps.cpp src/win64/host/darwin/tls.cpp
     src/win64/runtime/message.cpp src/win64/runtime/urls.cpp
-    src/win64/runtime/platform.cpp src/win64/runtime/locale.cpp src/win64/host/darwin/metrics.cpp
+    src/win64/runtime/platform.cpp src/win64/runtime/locale.cpp
+    src/win64/runtime/locales.cpp src/win64/runtime/collation.cpp src/win64/host/darwin/metrics.cpp
     src/win64/host/darwin/cache.cpp src/win64/host/darwin/digest.cpp src/win64/host/darwin/crypto.cpp src/win64/host/darwin/decimal.cpp
     src/win64/runtime/shell.cpp src/win64/runtime/environment.cpp
     src/win64/runtime/clipboard.cpp src/win64/runtime/com_clipboard.cpp src/win64/runtime/com_drag.cpp

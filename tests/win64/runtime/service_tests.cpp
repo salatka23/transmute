@@ -117,7 +117,7 @@ int main() try {
             "UTF-8 CPINFO layout and bounds");
     require(run(text,"GetCPInfoExW",{0,0,scratch}) && memory.read<unsigned>(scratch+20)==65001 &&
             memory.read<char16_t>(scratch+18)==0xfffd &&
-            Call(memory,{}).wide(scratch+24)==u"Unicode (UTF-8)","wide CPINFOEX layout");
+            Call(memory,{}).wide(scratch+24)==u"65001 (UTF-8)","wide CPINFOEX layout");
     require(run(text,"GetCPInfoExA",{1252,0,scratch}) && memory.read<unsigned>(scratch)==1 &&
             memory.read<unsigned>(scratch+20)==1252 &&
             Call(memory,{}).narrow(scratch+24)=="Western European (Windows)","ANSI CPINFOEX layout");

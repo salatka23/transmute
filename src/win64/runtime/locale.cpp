@@ -1,8 +1,11 @@
 #include "win64/runtime/locale.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/runtime/collation.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/locales.hpp"
 #include "win64/runtime/nls/decimal.hpp"
+#include "win64/runtime/text.hpp"
 #include "win64/runtime/time_zone.hpp"
 #include "win64/runtime/user_formats.hpp"
 
@@ -11,12 +14,19 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <system_error>
+
+// The macOS SDK ships only some headers of its ICU library.
+extern "C" {
+std::int32_t u_toupper(std::int32_t);
+std::int32_t u_tolower(std::int32_t);
+}
 
 namespace transmute::win64 {
 namespace {
@@ -33,12 +43,22 @@ constexpr View days[]{u"Sunday", u"Monday", u"Tuesday", u"Wednesday", u"Thursday
 constexpr View months[]{u"January", u"February", u"March", u"April", u"May", u"June",
                         u"July", u"August", u"September", u"October", u"November", u"December"};
 
-Dword locale_id(Dword id) {
+// An LCID as written: a language alone stays one.
+Dword raw_locale(Dword id) {
     switch (id) {
-    case 0: case 0x400: case 0x800: case en_us: return en_us;
+    case 0: case 0x400: case 0x800: case 0xc00: case 0x1000: case 0x1400: case en_us: return en_us;
     case neutral: case invariant: return id;
-    default: throw FileError(invalid, "unsupported guest locale");
+    default:
+        if (id & ~0xfffffu) break;
+        if (const auto other = locales::known(id)) return other;
     }
+    throw FileError(invalid, "unsupported guest locale");
+}
+
+// Functions that take an LCID use a language's default country.
+Dword locale_id(Dword id) {
+    const auto raw = raw_locale(id);
+    return raw == neutral ? en_us : raw == invariant ? raw : locales::specific(raw);
 }
 
 Text bounded_string(Call& c, Va pointer, bool wide, std::size_t limit) {
@@ -61,13 +81,15 @@ Dword locale_name(Call& call, Va pointer) {
     if (name.empty()) return invariant;
     if (name == u"en-us" || name == u"!x-sys-default-locale") return en_us;
     if (name == u"en") return neutral;
+    if (const auto other = locales::find(name)) return other;
     throw FileError(invalid, "unsupported guest locale name");
 }
 
 View name_for(Dword id, Dword flags) {
     if (id == invariant) return u"";
     if (id == neutral && (flags & allow_neutral)) return u"en";
-    return u"en-US";
+    if (id == neutral || id == en_us) return u"en-US";
+    return locales::name(locales::neutral(id) && !(flags & allow_neutral) ? locales::specific(id) : id);
 }
 
 void check_output(Va output, int capacity, std::size_t needed) {
@@ -118,10 +140,7 @@ void digits(Text& out, unsigned value, unsigned width) {
     out.append(text.begin(), text.end());
 }
 
-struct Field {
-    View text;
-    std::optional<Dword> number{};
-};
+using locales::Field;
 
 Dword number_in(View text) {
     Dword number = 0;
@@ -130,6 +149,11 @@ Dword number_in(View text) {
 }
 
 Field standard_field(Dword id, Dword type) {
+    if (id != en_us && id != invariant && id != neutral) {
+        if (const auto field = locales::field(id,type)) return *field;
+        throw FileError(bad_flags, "unsupported locale field");
+    }
+    type &= ~0x10000000u; // English has no genitive names
     if (id == invariant) {
         switch (type) { // where it differs from English (US)
         case 0x1f: return {u"MM/dd/yyyy"};
@@ -138,6 +162,22 @@ Field standard_field(Dword id, Dword type) {
         case 0x79: return {u"HH:mm"};
         case 0x1003: return {u"HH:mm:ss"};
         case 0x1006: return {u"yyyy MMMM"};
+        case 0x03: return {u"IVL"};
+        case 0x04: case 0x6f: case 0x1001: return {u"Invariant Language"};
+        case 0x06: case 0x08: case 0x1002: return {u"Invariant Country"};
+        case 0x07: return {u"IVC"};
+        case 0x0b: return {u"437",437};
+        case 0x1004: return {u"1252",1252};
+        case 0x0d: return {u"0",0};
+        case 0x14: return {u"\u00a4"};
+        case 0x15: return {u"XDR"};
+        case 0x22: return {u"1",1};
+        case 0x50: return {u"+"};
+        case 0x52: return {u"3",3};
+        case 0x59: return {u"iv"};
+        case 0x5a: return {u"IV"};
+        case 0x100a: return {u"9",9};
+        case 0x1007: case 0x1008: return {u"International Monetary Fund"};
         }
     }
     for (const auto& [known,name,value] : user_formats)
@@ -149,10 +189,10 @@ Field standard_field(Dword id, Dword type) {
     if (type >= 0x60 && type <= 0x66) return {days[(type-0x60+1)%7].substr(0,2)};
     switch (type) {
     case 1: case 9:
-        return id == invariant ? Field{u"007f", 0x7f} : id == neutral ? Field{u"0009",9} : Field{u"0409",en_us};
-    case 2: return {id == invariant ? u"Invariant Language (Invariant Country)" : u"English (United States)"};
+        return id == invariant && type == 1 ? Field{u"007f", 0x7f} : Field{u"0409",en_us};
+    case 2: case 0x72: case 0x73: return {id == invariant ? u"Invariant Language (Invariant Country)" : u"English (United States)"};
     case 3: return {u"ENU"};
-    case 4: case 0x1001: return {u"English"};
+    case 4: case 0x6f: case 0x1001: return {u"English"};
     case 5: case 0xa: return {u"1",1};
     case 6: case 8: case 0x1002: return {u"United States"};
     case 7: case 0x68: return {u"USA"};
@@ -168,8 +208,18 @@ Field standard_field(Dword id, Dword type) {
     case 0x5c: return {name_for(id, allow_neutral)};
     case 0x67: return {u"eng"};
     case 0x6d: return {id == en_us ? u"en" : u""};
+    case 0x70: return {u"0",0};
     case 0x71: return id == neutral ? Field{u"1",1} : Field{u"0",0};
     case 0x78: return {u"MMMM d"};
+    case 0x1007: case 0x1008: return {u"US Dollar"};
+    case 0x52: case 0x53: return {u"0",0};        // where the signs go: around
+    case 0x54: case 0x56: return {u"1",1};        // the symbol comes first
+    case 0x55: case 0x57: return {u"0",0};        // without a space
+    case 0x6c: return {u"Latn;"};
+    case 0x1011: return {u"10000",10000};         // Macintosh Roman
+    case 0x1012: return {u"037",37};              // EBCDIC
+    case 0x1013: return {u"Default"};             // the sort order
+    case 0x100b: return {u"0",0};
     default: throw FileError(bad_flags, "unsupported locale field");
     }
 }
@@ -218,7 +268,21 @@ Field locale_field(Dword id, Dword type, bool user = true) {
     return standard_field(id,type);
 }
 
-Text picture(const SystemTime& st, View format, bool date, Dword flags, View morning, View afternoon) {
+Text picture(const SystemTime& st, View format, bool date, Dword flags, Dword id, bool user) {
+    const auto morning = locale_field(id, 0x28, user).text, afternoon = locale_field(id, 0x29, user).text;
+    char16_t last = 0; // the token before, D for a day in digits
+    // A month beside the number of its day is in the genitive.
+    auto day_follows = [&](std::size_t at) {
+        bool literal = false;
+        for (; at < format.size(); ++at) {
+            if (format[at] == u'\'') literal = !literal;
+            else if (!literal && View(u"dMyg").find(format[at]) != View::npos) {
+                const auto end = format.find_first_not_of(format[at],at);
+                return format[at] == u'd' && (end == View::npos ? format.size() : end) - at <= 2;
+            }
+        }
+        return false;
+    };
     const auto day = date ? weekday(st) : 0;
     if (!date && (st[4] > 23 || st[5] > 59 || st[6] > 59 || st[7] > 999))
         throw FileError(invalid, "invalid time");
@@ -245,6 +309,8 @@ Text picture(const SystemTime& st, View format, bool date, Dword flags, View mor
         if (!date && ((ch == 'm' && (flags & 1)) || (ch == 's' && (flags & 3)) ||
                       (ch == 't' && (flags & 4)))) {
             separator.clear();
+            // What stood between it and the next token goes too, up to a space.
+            while (i < format.size() && format[i] != u' ' && format[i] != u'\'' && types.find(format[i]) == View::npos) ++i;
             skip_separator = ch == 't';
             continue;
         }
@@ -254,11 +320,12 @@ Text picture(const SystemTime& st, View format, bool date, Dword flags, View mor
         switch (ch) {
         case 'd':
             if (n <= 2) digits(out, st[3], width);
-            else out += days[day].substr(0, n == 3 ? 3 : View::npos);
+            else out += locale_field(id, (n == 3 ? 0x31 : 0x2a) + (day+6)%7, user).text;
             break;
         case 'M':
             if (n <= 2) digits(out, st[1], width);
-            else out += months[st[1]-1].substr(0, n == 3 ? 3 : View::npos);
+            else out += locale_field(id, ((n == 3 ? 0x44 : 0x38) + st[1]-1) |
+                                           (last == u'D' || day_follows(i) ? 0x10000000u : 0), user).text;
             break;
         case 'y': digits(out, n <= 2 ? st[0] % 100 : st[0], n <= 2 ? 2 : 4); break;
         case 'g': out += u"A.D."; break;
@@ -270,6 +337,7 @@ Text picture(const SystemTime& st, View format, bool date, Dword flags, View mor
             out += (st[4] < 12 ? morning : afternoon).substr(0, n >= 2 ? View::npos : 1);
             break;
         }
+        last = ch == u'd' && n <= 2 ? u'D' : ch;
     }
     if (!skip_separator) out += separator;
     return out;
@@ -282,6 +350,7 @@ Va format(Call& c, bool date, bool extended, bool wide) {
     const bool user = !(static_cast<Dword>(c.arg(1)) & no_override);
     if (date && extended && c.arg(6)) throw FileError(invalid, "reserved calendar argument");
     if (custom && custom == c.arg(4)) throw FileError(invalid, "overlapping format and output");
+    if (custom && !user) throw FileError(bad_flags, "a format of the caller's has nothing to override");
     Text format;
     if (date) {
         if (flags & ~0xffu || std::popcount(flags & 0x8bu) > 1 || std::popcount(flags & 0x70u) > 1 ||
@@ -294,8 +363,7 @@ Va format(Call& c, bool date, bool extended, bool wide) {
     }
     if (custom) format = wide ? c.wide(custom) : utf16(c.narrow(custom));
     const auto st = c.arg(2) ? c.memory.read<SystemTime>(c.arg(2)) : local_now();
-    return output_string(c, c.arg(4), static_cast<int>(c.arg(5)), wide, picture(st, format, date, flags,
-                                 locale_field(id, 0x28, user).text, locale_field(id, 0x29, user).text));
+    return output_string(c, c.arg(4), static_cast<int>(c.arg(5)), wide, picture(st, format, date, flags, id, user));
 }
 
 nls::DecimalFormat decimal_format(Call& c, Dword id, Va custom, bool currency, bool wide, bool user) {
@@ -331,7 +399,7 @@ nls::DecimalFormat decimal_format(Call& c, Dword id, Va custom, bool currency, b
 
 Va format_value(Call& c, bool currency, bool extended, bool wide) {
     const auto id = extended ? locale_name(c, c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
-    const auto flags = static_cast<Dword>(c.arg(1));
+    const auto flags = static_cast<Dword>(c.arg(1)) & ~use_acp;
     const auto input = c.arg(2), custom = c.arg(3), output = c.arg(4);
     const auto capacity = static_cast<int>(c.arg(5));
     if ((flags & ~no_override) || (custom && flags)) throw FileError(bad_flags, "invalid number format flags");
@@ -398,7 +466,6 @@ Va enumerate_system(Call& c, bool locales, bool extended, bool wide) {
     } else {
         if ((flags & ~(installed | supported | alternate)) || ((flags & installed) && (flags & supported)))
             throw FileError(bad_flags, "invalid LCID enumeration flags");
-        if (flags == alternate) return 1;
     }
     Enumeration items(c, wide);
     if (!locales) {
@@ -406,20 +473,35 @@ Va enumerate_system(Call& c, bool locales, bool extended, bool wide) {
         constexpr View pages[]{u"437", u"1252", u"20127", u"65001"};
         for (auto page : pages) if (!items.emit(page)) break;
     } else if (!extended) {
-        items.emit(u"00000409");
+        bool more = true;
+        auto emit = [&](Dword id) {
+            Text text;
+            for (int shift = 28; shift >= 0; shift -= 4) text += u"0123456789ABCDEF"[(id >> shift) & 15];
+            return more = items.emit(text);
+        };
+        if (flags != alternate) emit(en_us);
+        if (more && (flags & supported))
+            locales::each([&](Dword id) { return id == en_us || locales::neutral(id) || emit(id); });
+        if (more && (flags & alternate)) locales::each_sort([&](Dword id) { return id <= 0xffff || emit(id); });
     } else {
         const auto kinds = flags & (neutral_data | specific_data);
         if ((!kinds || (kinds & neutral_data)) &&
             !items.emit(name_for(neutral, allow_neutral), windows | neutral_data, context))
             return 1;
-        if (!kinds || (kinds & specific_data)) items.emit(name_for(en_us, 0), windows | specific_data, context);
+        if ((!kinds || (kinds & specific_data)) && !items.emit(name_for(en_us, 0), windows | specific_data, context))
+            return 1;
+        locales::each([&](Dword id) {
+            const auto kind = locales::neutral(id) ? neutral_data : specific_data;
+            if (id == en_us || id == neutral || (kinds && !(kinds & kind))) return true;
+            return items.emit(locales::name(id), windows | kind, context);
+        });
     }
     return 1; // A callback returning FALSE requests a successful early stop.
 }
 
 Va enumerate_formats(Call& c, std::string_view name, bool extended, bool wide) {
     const auto id = extended ? locale_name(c, c.arg(1)) : locale_id(static_cast<Dword>(c.arg(1)));
-    const auto flags = static_cast<Dword>(c.arg(2)) & ~(wide ? 0u : use_acp);
+    const auto flags = static_cast<Dword>(c.arg(2)) & ~use_acp;
     const bool date = name.starts_with("EnumDateFormats");
     Dword field;
     if (date) {
@@ -481,38 +563,98 @@ void transform(CFMutableStringRef text, CFStringRef operation, bool reverse = fa
         throw FileError(1113,"unsupported Unicode transformation");
 }
 
-bool symbol(char16_t ch) {
-    return CFCharacterSetIsCharacterMember(CFCharacterSetGetPredefined(kCFCharacterSetPunctuation),ch) ||
-           CFCharacterSetIsCharacterMember(CFCharacterSetGetPredefined(kCFCharacterSetSymbol),ch) ||
-           CFCharacterSetIsCharacterMember(CFCharacterSetGetPredefined(kCFCharacterSetWhitespaceAndNewline),ch);
+using collation::symbol;
+
+// Arrows and box lines have a form of the other width that Windows does not use.
+Text change_width(View text, bool full) {
+    const auto kept = [](char16_t ch) { return (ch >= 0x2190 && ch <= 0x25ff) || (ch >= 0xffe8 && ch <= 0xffee); };
+    Text result;
+    for (std::size_t i = 0; i < text.size();) {
+        const bool keep = kept(text[i]);
+        auto end = i + 1;
+        while (end < text.size() && kept(text[end]) == keep) ++end;
+        auto part = local_string(text.substr(i,end-i));
+        if (!keep) transform(part.get(),kCFStringTransformFullwidthHalfwidth,full);
+        const auto at = result.size();
+        result.resize(at + CFStringGetLength(part.get()));
+        CFStringGetCharacters(part.get(),CFRangeMake(0,result.size() - at),reinterpret_cast<UniChar*>(result.data() + at));
+        i = end;
+    }
+    return result;
+}
+
+// LCMAP_SORTKEY: a string of bytes whatever the form of the function. A short
+// buffer receives the levels that fit.
+Va sort_key(Call& c, bool wide, std::string_view locale, Dword flags) {
+    constexpr Dword reverse = 0x800, key = 0x400;
+    if (flags & ~(collation::all_flags | reverse | key)) throw FileError(bad_flags,"invalid sort key flags");
+    const auto dst = c.arg(4);
+    const auto capacity = static_cast<int>(c.arg(5));
+    if (!static_cast<int>(c.arg(3)) || capacity < 0 || (capacity && !dst) || (dst && dst == c.arg(2)))
+        throw FileError(invalid,"invalid sort key buffer");
+    auto result = collation::key(read_text(c,2,wide),flags & collation::all_flags,locale);
+    if (flags & reverse)
+        for (std::size_t i = 0; i + 1 < result.size(); i += 2) std::swap(result[i],result[i+1]);
+    if (!capacity) return result.size();
+    if (static_cast<std::size_t>(capacity) < result.size()) {
+        const auto end = result.rfind('\1',capacity - 1);
+        if (end != std::string::npos) c.memory.write(dst,result.data(),end + 1);
+        throw FileError(insufficient,"short sort key buffer");
+    }
+    c.memory.write(dst,result.data(),result.size());
+    return result.size();
+}
+
+bool turkic(CFLocaleRef locale) {
+    const auto language = static_cast<CFStringRef>(CFLocaleGetValue(locale,kCFLocaleLanguageCode));
+    return language && (CFEqual(language,CFSTR("tr")) || CFEqual(language,CFSTR("az")));
+}
+
+// One character becomes one character: \u00df stays when made upper case.
+void change_case(Text& text, bool upper, bool dotted) {
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        auto& ch = text[i];
+        if (dotted && (upper ? ch == u'i' || ch == 0x131 : ch == u'I' || ch == 0x130)) {
+            ch = upper ? (ch == u'i' ? 0x130 : u'I') : ch == u'I' ? 0x131 : u'i';
+        } else if ((ch & 0xfc00) == 0xd800 && i + 1 < text.size() && (text[i+1] & 0xfc00) == 0xdc00) {
+            const auto point = 0x10000 + ((ch & 0x3ff) << 10) + (text[i+1] & 0x3ff);
+            const auto other = (upper ? u_toupper(point) : u_tolower(point)) - 0x10000;
+            ch = char16_t(0xd800 + (other >> 10));
+            text[++i] = char16_t(0xdc00 + (other & 0x3ff));
+        } else {
+            ch = win64::Text::change_case(ch,upper);
+        }
+    }
 }
 
 Va map_string(Call& c, bool wide, CFLocaleRef locale, Dword flags) {
     constexpr Dword lower=0x100, upper=0x200, reverse=0x800, hiragana=0x100000, katakana=0x200000;
     constexpr Dword half=0x400000, full=0x800000, linguistic=0x1000000, accents=2, symbols=4;
     const auto which = flags & (lower|upper);
-    if (!(flags & ~linguistic) ||
-        (flags & ~(lower|upper|reverse|hiragana|katakana|half|full|linguistic|accents|symbols)) ||
-        ((flags & (symbols|accents)) && (flags & ~(symbols|accents|reverse))) ||
-        ((flags & linguistic) && !which) || ((flags & hiragana) && (flags & katakana)) ||
-        ((flags & half) && (flags & full))) throw FileError(bad_flags,"invalid mapping flags");
     const auto dst = c.arg(4);
     const auto count = static_cast<int>(c.arg(3)), capacity = static_cast<int>(c.arg(5));
     if (!count || (dst && dst == c.arg(2) && which != lower && which != upper))
         throw FileError(invalid,"invalid mapping buffer");
+    if (!(flags & ~linguistic) || (!wide && which == (lower|upper)) ||
+        (flags & ~(lower|upper|reverse|hiragana|katakana|half|full|linguistic|accents|symbols)) ||
+        ((flags & (symbols|accents)) && (flags & ~(symbols|accents|reverse))) ||
+        ((flags & linguistic) && !which) || ((flags & hiragana) && (flags & katakana)) ||
+        ((flags & half) && (flags & full))) throw FileError(bad_flags,"invalid mapping flags");
     auto text = read_text(c,2,wide);
     if (flags & symbols) std::erase_if(text,symbol);
+    if (flags & full) text = change_width(text,true);
+    if (flags & hiragana)
+        for (auto& ch : text) if ((ch >= 0x30a1 && ch <= 0x30f6) || ch == 0x30fd || ch == 0x30fe) ch -= 0x60;
+    if (flags & katakana)
+        for (auto& ch : text) if ((ch >= 0x3041 && ch <= 0x3096) || ch == 0x309d || ch == 0x309e) ch += 0x60;
+    if (flags & half) text = change_width(text,false);
     auto mapped = local_string(text);
-    if (flags & full) transform(mapped.get(),kCFStringTransformFullwidthHalfwidth,true);
-    if (flags & (hiragana|katakana)) transform(mapped.get(),kCFStringTransformHiraganaKatakana,flags & hiragana);
-    if (flags & half) transform(mapped.get(),kCFStringTransformFullwidthHalfwidth);
     if (flags & accents) transform(mapped.get(),kCFStringTransformStripCombiningMarks);
-    if (which == lower) CFStringLowercase(mapped.get(),locale);
-    else if (which == upper) CFStringUppercase(mapped.get(),locale);
-    else if (which) CFStringCapitalize(mapped.get(),locale);
+    if (which == (lower|upper)) CFStringCapitalize(mapped.get(),locale);
     text.resize(CFStringGetLength(mapped.get()));
     if (!text.empty()) CFStringGetCharacters(mapped.get(),CFRangeMake(0,text.size()),
                                              reinterpret_cast<UniChar*>(text.data()));
+    if (which == lower || which == upper) change_case(text,which == upper,(flags & linguistic) && turkic(locale));
     if (flags & reverse) for (auto& ch : text) ch = __builtin_bswap16(ch);
     if (count < 0) text += u'\0';
     if (wide) {
@@ -538,6 +680,7 @@ Va find_string(Call& c, CFLocaleRef locale, Dword flags) {
         throw FileError(bad_flags,"unsupported search flags");
     // Ignored characters are removed; `origin` maps back to source units.
     std::vector<std::size_t> origin;
+    if (static_cast<int>(c.arg(3)) < -1 || static_cast<int>(c.arg(5)) < -1) throw FileError(invalid,"invalid search length");
     auto read = [&](unsigned at, bool source) {
         auto text = read_text(c,at,true);
         Text kept;
@@ -573,26 +716,28 @@ Va find_string(Call& c, CFLocaleRef locale, Dword flags) {
     return first;
 }
 
-Va compare_strings(Call& c, bool wide, CFLocaleRef locale, Dword flags) {
-    constexpr Dword nocase=1, accents=2, symbols=4, numbers=8, linguistic_case=0x10,
-        diacritics=0x20, kana=0x10000, width=0x20000, casing=0x08000000;
-    if (flags & ~(nocase|accents|symbols|numbers|linguistic_case|diacritics|kana|width|casing))
+Va compare_strings(Call& c, bool wide, std::string_view locale, Dword flags) {
+    if ((flags & ~collation::all_flags) || (!wide && (flags & collation::digits_as_numbers)))
         throw FileError(bad_flags,"unsupported comparison flags");
+    // A count may reach past the memory of a string whose difference comes
+    // before that.
+    bool complete = true;
     auto read = [&](unsigned at) {
-        auto text = read_text(c,at,wide);
-        std::erase_if(text,[&](char16_t ch){ return ch == 0x640 || ((flags & symbols) && symbol(ch)); });
-        auto value = local_string(text);
-        if (flags & kana) transform(value.get(),kCFStringTransformHiraganaKatakana);
-        return value;
+        try { return read_text(c,at,wide); }
+        catch (const MemoryFault&) {
+            if (!wide || static_cast<int>(c.arg(at+1)) < 0) throw;
+            Text text;
+            try {
+                for (auto address = c.arg(at);; address += 2) text += c.memory.read<char16_t>(address);
+            } catch (const MemoryFault&) {}
+            if (text.empty()) throw;
+            complete = false;
+            return text;
+        }
     };
-    auto a = read(2), b = read(4);
-    CFStringCompareFlags options = kCFCompareNonliteral;
-    if (flags & (nocase|linguistic_case)) options |= kCFCompareCaseInsensitive;
-    if (flags & (accents|diacritics)) options |= kCFCompareDiacriticInsensitive;
-    if (flags & numbers) options |= kCFCompareNumerically;
-    if (flags & width) options |= kCFCompareWidthInsensitive;
-    auto range = CFRangeMake(0,CFStringGetLength(a.get()));
-    auto order = CFStringCompareWithOptionsAndLocale(a.get(),b.get(),range,options,locale);
+    const auto a = read(2), b = read(4);
+    const auto order = collation::compare(a,b,flags,locale);
+    if (!order && !complete) throw FileError(998,"inaccessible comparison string");
     return order < 0 ? 1 : order > 0 ? 3 : 2;
 }
 
@@ -662,14 +807,16 @@ Va enumerate_calendar(Call& c) {
 // the only UI language is en-US. The list is a double-null-terminated
 // multi-string of names (MUI_LANGUAGE_NAME) or hexadecimal ids
 // (MUI_LANGUAGE_ID).
-Va preferred_languages(Call& c, bool thread) {
+Va preferred_languages(Call& c, bool thread, bool system) {
     constexpr Dword by_id = 4, by_name = 8, thread_flags = 0x10 | 0x20 | 0x40 | 0x80 | 0x100;
     const auto flags = static_cast<Dword>(c.arg(0));
     if ((flags & by_id) && (flags & by_name)) throw FileError(invalid, "conflicting language flags");
-    if (flags & ~(by_id | by_name | (thread ? thread_flags : 0))) throw FileError(bad_flags, "invalid language flags");
+    // MUI_MACHINE_LANGUAGE_SETTINGS asks the system for the same list.
+    if (flags & ~(by_id | by_name | (thread ? thread_flags : system ? 0x400u : 0u))) throw FileError(invalid, "invalid language flags");
     if (!c.arg(1) || !c.arg(3)) throw FileError(invalid, "missing language output");
     const View list = flags & by_id ? View(u"0409\0", 6) : View(u"en-US\0", 7);
     const auto capacity = c.memory.read<Dword>(c.arg(3));
+    if (!c.arg(2) && capacity) throw FileError(invalid, "missing language buffer");
     if (c.arg(2) && capacity < list.size()) {
         c.memory.write(c.arg(3), static_cast<Dword>(list.size()));
         throw FileError(insufficient, "language buffer too small");
@@ -684,10 +831,18 @@ Va preferred_languages(Call& c, bool thread) {
 
 Va locale_info(Call& c, Dword id, bool wide) {
     const auto flags = static_cast<Dword>(c.arg(1));
+    if (!wide && (flags & 0x10000000u)) throw FileError(bad_flags, "genitive names need the wide form");
     const auto field = locale_field(id, flags & ~(no_override | use_acp | return_number), !(flags & no_override));
     const auto output = c.arg(2);
     const auto capacity = static_cast<int>(c.arg(3));
-    if (!(flags & return_number)) return output_string(c, output, capacity, wide, field.text);
+    if (!(flags & return_number)) {
+        if (!wide && capacity > 0 && output) {
+            // The narrow form fills even a buffer that is too short.
+            const auto text = utf8(field.text);
+            if (text.size() >= static_cast<std::size_t>(capacity)) c.memory.write(output, text.data(), capacity);
+        }
+        return output_string(c, output, capacity, wide, field.text);
+    }
     if (!field.number) throw FileError(bad_flags, "nonnumeric locale field");
     const auto count = wide ? 2u : 4u;
     check_output(output, capacity, count);
@@ -745,22 +900,33 @@ std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
             return find_string(c,locale.get(),static_cast<Dword>(c.arg(1)));
         }
         if (name.starts_with("LCMapString") || name.starts_with("CompareString")) {
-            if (extended && (c.arg(6) || c.arg(7) || c.arg(8))) throw FileError(invalid,"unsupported sort data");
-            const auto id = extended ? locale_name(c,c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
+            // The version and a sort handle change nothing. Only a comparison
+            // looks at the reserved word.
+            if (name == "CompareStringEx" && c.arg(7)) throw FileError(invalid,"reserved comparison argument");
             const auto flags = static_cast<Dword>(c.arg(1)) & ~use_acp;
-            LocalLocale locale(CFLocaleCreate(nullptr,id == invariant ? CFSTR("en_US_POSIX") : CFSTR("en_US")),CFRelease);
+            const bool independent = name == "LCMapStringEx" && !(flags & 0x700);
+            const auto id = independent ? en_us :
+                            extended ? locale_name(c,c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
+            const auto sort_name = utf8(name_for(id,0));
+            if (name.starts_with("CompareString")) return compare_strings(c,wide,sort_name,flags);
+            if (flags & 0x400) return sort_key(c,wide,sort_name,flags);
+            const auto host = CFStringCreateWithCString(nullptr,sort_name.c_str(),kCFStringEncodingUTF8);
+            LocalLocale locale(CFLocaleCreate(nullptr,id == invariant ? CFSTR("en_US_POSIX") : host),CFRelease);
+            CFRelease(host);
             if (!locale) throw FileError(8,"cannot allocate guest locale");
-            if (name.starts_with("LCMapString")) return map_string(c,wide,locale.get(),flags);
-            return compare_strings(c,wide,locale.get(),flags);
+            return map_string(c,wide,locale.get(),flags);
         }
         if (name.starts_with("GetLocaleInfo")) {
             const auto id = extended ? locale_name(c, c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
             return locale_info(c, id, wide);
         }
-        if (name == "IsValidLocaleName") return locale_name(c, c.arg(0)) || !c.arg(0);
+        if (name == "IsValidLocaleName") {
+            if (!c.arg(0) || fold_case(bounded_string(c, c.arg(0), true, 84)).starts_with(u'!')) return 0;
+            return locale_name(c, c.arg(0)) != 0;
+        }
         if (name == "IsValidLocale") {
-            if (c.arg(1) != 1 && c.arg(1) != 2) throw FileError(bad_flags, "invalid locale check");
-            return locale_id(static_cast<Dword>(c.arg(0))) != 0;
+            const auto id = static_cast<Dword>(c.arg(0));
+            return id && id != 0x400 && id != 0x800 && raw_locale(id) != 0;
         }
         if (name == "LocaleNameToLCID" || name == "LCIDToLocaleName") {
             const bool to_id = name == "LocaleNameToLCID";
@@ -768,19 +934,21 @@ std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
             if (flags & ~allow_neutral) throw FileError(bad_flags, "invalid locale flags");
             if (to_id) {
                 const auto id = locale_name(c, c.arg(0));
-                return id == neutral && !(flags & allow_neutral) ? en_us : id;
+                if (flags & allow_neutral || id == invariant) return id;
+                return id == neutral ? en_us : locales::neutral(id) ? locales::specific(id) : id;
             }
             return output_string(c, c.arg(1), static_cast<int>(c.arg(2)), true,
-                                 name_for(locale_id(static_cast<Dword>(c.arg(0))), flags));
+                                 name_for(raw_locale(static_cast<Dword>(c.arg(0))), flags));
         }
         if (name.starts_with("GetCalendarInfo")) return calendar_info(c, extended, wide);
         if (name == "EnumCalendarInfoExEx") return enumerate_calendar(c);
-        if (name.ends_with("PreferredUILanguages")) return preferred_languages(c, name.starts_with("GetThread"));
+        if (name.ends_with("PreferredUILanguages")) return preferred_languages(c, name.starts_with("GetThread"), name.starts_with("GetSystem"));
         if (name.starts_with("EnumUILanguages")) {
             // (callback, flags, lParam): the one installed UI language, as
             // an ID ("0409") by default or a name with MUI_LANGUAGE_NAME.
             constexpr Dword by_id = 4, by_name = 8, licensed = 0x10;
             const auto flags = static_cast<Dword>(c.arg(1));
+            if (!c.arg(0)) throw FileError(invalid, "missing UI language callback");
             if ((flags & ~(by_id | by_name | licensed)) || (flags & by_id && flags & by_name))
                 throw FileError(bad_flags, "invalid UI language flags");
             Enumeration items(c, wide);
@@ -795,9 +963,20 @@ std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
         }
         if (name == "ResolveLocaleName") {
             // (name, output, capacity): the closest supported specific
-            // locale. A null name resolves the user default.
-            const auto id = locale_name(c, c.arg(0));
-            return output_string(c, c.arg(1), static_cast<int>(c.arg(2)), true, name_for(id == neutral ? en_us : id, 0));
+            // locale, or the invariant one for a language nobody knows.
+            const auto output = c.arg(1);
+            const auto capacity = static_cast<int>(c.arg(2));
+            auto wanted = c.arg(0) ? bounded_string(c, c.arg(0), true, 84) : std::u16string{u"en-US"};
+            if (wanted == u"!x-sys-default-locale") wanted = u"en-US";
+            for (const auto ch : wanted)
+                if (ch != u'-' && ch != u'_' && !(ch < 0x80 && std::isalnum(ch))) throw FileError(invalid, "invalid locale name");
+            const auto id = locales::nearest(wanted);
+            const auto result = id ? locales::name(locales::specific(id)) : View{};
+            if (capacity > 0 && output && result.size() >= static_cast<std::size_t>(capacity)) {
+                const auto part = std::u16string(result.substr(0, capacity - 1)) + u'\0';
+                c.memory.write(output, part.data(), part.size() * 2);
+            }
+            return output_string(c, output, capacity, true, result);
         }
         if (name == "GetUserGeoID") {
             // The en-US user's nation is the United States (GEOID 244).
@@ -824,7 +1003,10 @@ std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
         if (name.ends_with("DefaultLocaleName"))
             return output_string(c, c.arg(0), static_cast<int>(c.arg(1)), true, u"en-US");
         return en_us;
-    } catch (const FileError& e) { c.error(e.code); return 0; }
+    } catch (const FileError& e) {
+        c.error(e.code);
+        return name.starts_with("FindNLSString") ? UINT32_MAX : 0; // no position
+    }
     catch (const MemoryFault&) {
         // Faults in guest callback code must propagate through the ABI bridge.
         if (name.starts_with("Enum")) throw;

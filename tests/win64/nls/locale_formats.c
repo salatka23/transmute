@@ -3,6 +3,7 @@
 
 IMPORT int EnumSystemLocalesA(int (*)(char*), u32);
 IMPORT int EnumSystemLocalesW(int (*)(u16*), u32);
+IMPORT int LCIDToLocaleName(u32, u16*, int, u32);
 IMPORT int EnumSystemLocalesEx(int (*)(u16*,u32,u64), u32, u64, void*);
 IMPORT int EnumSystemCodePagesA(int (*)(char*), u32);
 IMPORT int EnumSystemCodePagesW(int (*)(u16*), u32);
@@ -56,9 +57,22 @@ static int lcid_a(char* s) {
     return 0;
 }
 
+// English comes first; any other identifier must be one that has a name.
+static u32 others, sorts;
 static int lcid_w(u16* s) {
-    CALLBACK_CHECK(same(s, L"00000409"));
-    ++lcids;
+    if (same(s, L"00000409")) {
+        CALLBACK_CHECK(!others);
+        ++lcids;
+        return 1;
+    }
+    u32 id = 0;
+    u16 name[85];
+    for (u32 i = 0; i < 8; ++i) {
+        CALLBACK_CHECK((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'A' && s[i] <= 'F'));
+        id = id * 16 + (s[i] <= '9' ? s[i] - '0' : s[i] - 'A' + 10);
+    }
+    CALLBACK_CHECK(!s[8] && LCIDToLocaleName(id, name, 85, 0) && LocaleNameToLCID(name, 0) == id);
+    ++*(id >> 16 ? &sorts : &others);
     return 1;
 }
 
@@ -92,13 +106,19 @@ static int page_w(u16* s) {
 static int inner(u16* name, u32 flags, u64 context) {
     CALLBACK_CHECK(context == ~COOKIE && flags == 0x21 && same(name, L"en-US"));
     ++nested;
-    return 1;
+    return 0;
 }
 
 static int named(u16* name, u32 flags, u64 context) {
     u16 text[32];
     u32 neutral = 9;
     const int is_en = same(name, L"en");
+    if (!is_en && !same(name, L"en-US")) { // a language or a country of another
+        CALLBACK_CHECK(context == COOKIE && (flags == 0x11 || flags == 0x21) && LocaleNameToLCID(name, 0x08000000));
+        CALLBACK_CHECK(GetLocaleInfoEx(name, 0x20000071, (u16*)&neutral, 2) == 2 && neutral == (u32)(flags == 0x11));
+        ++others;
+        return 1;
+    }
     const u32 bit = is_en ? 1 : 2;
     CALLBACK_CHECK(context == COOKIE && !(name_mask & bit));
     CALLBACK_CHECK(flags == (is_en ? 0x11 : 0x21));
@@ -150,8 +170,10 @@ static int time_ex(u16* s, u64 context) {
 
 static int enumerations(void) {
     CHECK(EnumSystemLocalesA(lcid_a, 0) && EnumSystemLocalesW(lcid_w, 1));
-    CHECK(EnumSystemLocalesA(lcid_a, 2) && EnumSystemLocalesW(lcid_w, 5) && lcids == 4);
-    CHECK(EnumSystemLocalesW(lcid_w, 4) && lcids == 4);
+    CHECK(EnumSystemLocalesA(lcid_a, 2) && EnumSystemLocalesW(lcid_w, 5) && lcids == 4 && !others && sorts);
+    CHECK(EnumSystemLocalesW(lcid_w, 2) && lcids == 5 && others > 100);
+    sorts = others = 0;
+    CHECK(EnumSystemLocalesW(lcid_w, 4) && lcids == 5 && sorts && !others);
     FAILS(EnumSystemLocalesA(lcid_a, 3), 1004);
     FAILS(EnumSystemLocalesW(0, 0), 87);
     FAILS(EnumSystemLocalesEx(named, 8, COOKIE, 0), 1004);
@@ -224,8 +246,8 @@ static int errors(void) {
     FAILS(GetNumberFormatA(0x409, 0, "1", &fmt, out, 64), 87);
     fmt.digits = 2; fmt.leading = 2;
     FAILS(GetCurrencyFormatA(0x409, 0, "1", &fmt, out, 64), 87);
-    fmt.leading = 1; fmt.grouping = 302;
-    FAILS(GetNumberFormatA(0x409, 0, "1", &fmt, out, 64), 87);
+    fmt.leading = 1; fmt.grouping = 302; // a zero between widths is a group without digits
+    CHECK(GetNumberFormatA(0x409, 0, "1", &fmt, out, 64));
     fmt.grouping = 3; fmt.negative = 5;
     FAILS(GetNumberFormatA(0x409, 0, "1", &fmt, out, 64), 87);
     fmt.negative = 16;
