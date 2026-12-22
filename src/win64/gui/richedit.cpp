@@ -148,6 +148,8 @@ struct Control::Impl {
         legacy = atom == 0x9f;
         unicode = atom != 0x9d && atom != 0x9f;
         style = window_style;
+        // Decided once: a later change of the window style does not matter.
+        wrap = !(style & (legacy ? es_autohscroll : es_autohscroll | ws_hscroll));
         doc.crlf = legacy;
         if (legacy) limit = 32767;
         else limit = 32767;
@@ -342,7 +344,7 @@ struct Control::Impl {
         layout_width = width;
         layout_valid = true;
         lines.clear();
-        const bool wrapping = wrap && multiline() && !(style & ws_hscroll);
+        const bool wrapping = wrap && multiline();
         int y = 0;
         content_width = 0;
         std::size_t p = 0;
