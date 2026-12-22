@@ -174,6 +174,7 @@ target_sources(win64_runtime PRIVATE
     src/win64/media/mf_session.cpp
     src/win64/media/mf_mixing.cpp
     src/win64/media/mfplay.cpp
+    src/win64/media/network_list.cpp
     src/win64/media/mf_copier.cpp
     src/win64/media/mf_picture.cpp
     src/win64/media/mf_presentation.cpp

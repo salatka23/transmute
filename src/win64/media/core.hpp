@@ -392,5 +392,6 @@ std::span<const Class> dsound_effect_classes();
 std::span<const Class> xaudio2_classes();
 std::span<const Class> xapo_classes();
 std::span<const Class> mmdevice_classes();
+std::span<const Class> network_list_classes();
 
 } // namespace transmute::win64::media

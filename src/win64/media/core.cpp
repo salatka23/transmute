@@ -367,7 +367,7 @@ std::span<const std::span<const Export>> export_tables() {
 }
 std::span<const std::span<const Class>> class_tables() {
     static const std::array tables{avifile_classes(), dinput_classes(), mf_source_classes(), mf_transform_classes(), mf_reader_classes(), dsound_classes(), dsound_effect_classes(),
-                                   xaudio2_classes(), xapo_classes(), mmdevice_classes()};
+                                   xaudio2_classes(), xapo_classes(), mmdevice_classes(), network_list_classes()};
     return tables;
 }
 
