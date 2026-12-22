@@ -21,6 +21,15 @@ void GuestThread::complete(Va result) {
     cpu.gpr[Rax] = result;
 }
 
+Va GuestThread::exception_page() {
+    constexpr unsigned beside_teb = 12;
+    const auto depth = exception_depth++;
+    if (depth < beside_teb) return cpu.gs_base + 0x4000 + page_size * depth;
+    const auto page = cpu.gs_base + 0x20000 + page_size * (depth - beside_teb);
+    if (!(memory.rights(page) & Write)) memory.map(page, page_size, Read | Write);
+    return page;
+}
+
 bool GuestThread::unwind_bridge(Cpu& cursor) const {
     if (cursor.rip!=return_pc) return false;
     for (auto frame=bridge;frame;frame=frame->previous) {

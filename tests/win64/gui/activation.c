@@ -82,6 +82,20 @@ static u32 worker(void* arg) {
     return 0;
 }
 
+// A thread whose window is a child of the first thread's window. The two
+// threads share their input from then on.
+static handle guest;
+static u32 lodger(void* arg) {
+    (void)arg;
+    guest = CreateWindowExW(0, W("activation"), 0, 0x40000000 | VISIBLE, 60, 5, 50, 20, first, 0, app, 0);
+    other_state = guest && GetFocus() == field && GetActiveWindow() == first ? 3 : -6;
+    if (SetFocus(guest) != field || GetFocus() != guest || GetActiveWindow() != first) other_state = -7;
+    SetEvent(ready);
+    while (WaitForSingleObject(leave, 1)) pump();
+    DestroyWindow(guest);
+    return 0;
+}
+
 static u64 __stdcall dialog(handle w, u32 id, u64 wp, u64 lp) {
     (void)wp; (void)lp;
     if (id == WM_INITDIALOG) return 1;
@@ -167,6 +181,16 @@ static int run(void) {
     SetEvent(leave);
     while (WaitForSingleObject(thread, 1)) pump();
     if (GetFocus() != field || GetActiveWindow() != first) return 54;
+
+    if (!(thread = CreateThread(0, 0, lodger, 0, 0, &other_thread))) return 61;
+    while (WaitForSingleObject(ready, 1)) pump();
+    if (other_state != 3) return 60 - other_state;
+    if (GetFocus() != guest || GetActiveWindow() != first) return 55;
+    if (SetFocus(field) != guest || GetFocus() != field || SetFocus(guest) != field) return 56;
+    SetFocus(field);
+    SetEvent(leave);
+    while (WaitForSingleObject(thread, 1)) pump();
+    if (GetFocus() != field || GetActiveWindow() != first) return 57;
 
     // A modal dialog takes the focus to its first control and gives it back.
     static const struct {

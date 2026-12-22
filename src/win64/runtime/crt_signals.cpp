@@ -38,7 +38,8 @@ bool Signals::supports(std::string_view name) {
     return name=="signal" || name=="raise" || name=="abort" || name=="_XcptFilter" ||
            name=="_seh_filter_exe" || name=="__pxcptinfoptrs" || name=="__fpecode" ||
            name=="terminate" || name=="set_terminate" || name=="_get_terminate" ||
-           name=="_purecall" || name=="_get_purecall_handler" || name=="_set_purecall_handler";
+           name=="_purecall" || name=="_get_purecall_handler" || name=="_set_purecall_handler" ||
+           name=="_SetWinRTOutOfMemoryExceptionCallback";
 }
 
 Va Signals::info(Va teb) {
@@ -67,6 +68,8 @@ Va Signals::dispatch(std::string_view name,Call& c,GuestThread& t,Streams& strea
         auto& current=locals_[teb].terminate;
         return name=="set_terminate" ? std::exchange(current,c.arg(0)) : current;
     }
+    // It supplies the exception for a failed allocation of a C++/CX exception.
+    if (name=="_SetWinRTOutOfMemoryExceptionCallback") return 0;
     if (name=="terminate" || name=="_purecall") {
         Va action;
         {

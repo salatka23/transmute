@@ -13,7 +13,7 @@ namespace transmute::win64::media::wasapi {
 constexpr Dword audclnt(Word code) { return 0x88890000 | code; }
 constexpr Dword au_not_initialized = audclnt(1), au_already_initialized = audclnt(2), au_wrong_endpoint = audclnt(3), au_not_stopped = audclnt(5),
                 au_too_large = audclnt(6), au_out_of_order = audclnt(7), au_unsupported_format = audclnt(8), au_invalid_size = audclnt(9),
-                au_operation_pending = audclnt(0xb), au_exclusive_not_allowed = audclnt(0xe), au_event_not_expected = audclnt(0x11),
+                au_operation_pending = audclnt(0xb), au_invalidated = audclnt(4), au_in_use = audclnt(0xa), au_periods_differ = audclnt(0x13), au_buffer_size = audclnt(0x16), au_event_not_expected = audclnt(0x11),
                 au_event_not_set = audclnt(0x14), au_invalid_period = audclnt(0x20), au_invalid_flag = audclnt(0x21), au_not_offload = audclnt(0x22),
                 au_offload_only = audclnt(0x23), au_buffer_empty = 0x08890001;
 constexpr Dword e_not_found = 0x80070490, null_reference = 0x800706f4; // RPC_X_NULL_REF_POINTER
@@ -49,10 +49,18 @@ struct Stream {
 
     std::vector<Byte> queue;   // written, but not taken
     std::uint64_t taken{};     // frames
-    double part{}, time{};     // of a frame, and when `taken` was right
+    double part{}, time{};     // of a frame, and when the last frames were taken
+    std::uint32_t recent{};    // those frames, which are heard from then on
     std::unique_ptr<Resampler> resampler;
     std::vector<float> ready;  // at the output's rate
     bool draining{};
+
+    // The device belongs to this stream alone. Its volumes do not count.
+    bool exclusive{};
+    std::uint32_t period{};    // frames, of an exclusive stream
+    bool asked{};              // told to fill a buffer, which it has not done yet
+    unsigned waited{};         // passes since then
+    bool lost{};               // an exclusive stream took the device away
 
     std::deque<Packet> packets;
     std::uint64_t captured{};
@@ -62,6 +70,8 @@ struct Stream {
     std::function<void(Context&, Stream&, std::uint32_t frames)> played;
 
     bool loopback() const { return flags & 0x20000; }
+    // Two buffers take turns, and the event asks for the next one.
+    bool alternates() const { return exclusive && flags & 0x40000; }
     std::uint32_t queued() const {
         if (!loopback()) return std::uint32_t(queue.size() / format.align);
         std::uint32_t n{};
@@ -99,6 +109,8 @@ struct Session {
 std::shared_ptr<Session> find_session(Context& x, const Guid& id);
 // Tells the listeners when the state changed.
 void state_changed(Context& x, const std::shared_ptr<Session>& session);
+// Tells them that an exclusive stream took the device.
+void overridden(Context& x, const std::shared_ptr<Session>& session);
 
 // The controls of a session. `owner` is the client they came from and is
 // referenced by them, as the service objects of a client keep it alive.

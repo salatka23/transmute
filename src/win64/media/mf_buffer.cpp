@@ -201,8 +201,8 @@ constexpr Method sample_methods[] = {
     MEDIA_METHOD(Sample, GetBufferByIndex), MEDIA_METHOD(Sample, ConvertToContiguousBuffer), MEDIA_METHOD(Sample, AddBuffer),
     MEDIA_METHOD(Sample, RemoveBufferByIndex), MEDIA_METHOD(Sample, RemoveAllBuffers), MEDIA_METHOD(Sample, GetTotalLength), MEDIA_METHOD(Sample, CopyToBuffer)};
 constexpr Method tracked_methods[] = {MEDIA_METHOD(TrackedSample, SetAllocator)};
-constexpr Interface tracked_type{"IMFTrackedSample", iid_tracked_sample, nullptr, tracked_methods};
 } // namespace
+extern const Interface tracked_type{"IMFTrackedSample", iid_tracked_sample, nullptr, tracked_methods};
 extern const Interface sample_type{"IMFSample", iid_sample, &attributes_type, sample_methods};
 
 std::vector<const Interface*> TrackedSample::interfaces() const { return {&sample_type, &tracked_type}; }

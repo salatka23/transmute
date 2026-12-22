@@ -55,6 +55,11 @@ void wasapi::state_changed(Context& x, const std::shared_ptr<Session>& s) {
     announce(x, s->events, [now](Context& x, Va to) { x.invoke(to, on_state_changed, now); });
 }
 
+void wasapi::overridden(Context& x, const std::shared_ptr<Session>& s) {
+    constexpr unsigned on_session_disconnected = 9, exclusive_mode_override = 5;
+    announce(x, s->events, [=](Context& x, Va to) { x.invoke(to, on_session_disconnected, exclusive_mode_override); });
+}
+
 std::shared_ptr<Session> wasapi::find_session(Context& x, const Guid& id) {
     auto& sessions = x.core.state<Sessions>();
     for (const auto& s : sessions.all) if (s->id == id) return s;

@@ -46,6 +46,7 @@
 #include "win64/gui/gdi_text_info.hpp"
 #include "win64/gui/richedit_com.hpp"
 #include "win64/gui/user_services.hpp"
+#include "win64/gui/raw_input.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -545,6 +546,7 @@ struct Gui::Impl {
     };
     std::map<Word, std::unique_ptr<ThreadQueue>> queues;
     std::set<std::pair<Word, Word>> attachments; // AttachThreadInput
+    std::set<std::pair<Word, Word>> related;     // threads with a child or an owned window on another's
     std::function<std::size_t()> thread_count;
     // Short slices let a blocked thread notice process teardown.
     static constexpr auto wait_slice = std::chrono::milliseconds(100);
@@ -600,6 +602,7 @@ struct Gui::Impl {
     // A scripted close is user input that takes effect when the target
     // thread has handled it. Hold the next action until that thread next
     // goes idle (blocks for input), or at most a second for one that polls.
+    std::optional<std::chrono::steady_clock::time_point> script_due; // of a delayed action in front
     Word script_gate{};
     std::chrono::steady_clock::time_point script_gate_until{};
     bool script_gated() {
@@ -631,6 +634,7 @@ struct Gui::Impl {
     std::vector<Layer> composition;
     std::u16string mirror_title;
     std::vector<std::byte> mirror_frame;
+    bool mirror_pointer{true};
     Point pointer{}, last_position{};
     std::optional<Rect> pointer_limit;
     bool cursor_shown{true};
@@ -1107,6 +1111,7 @@ struct Gui::Impl {
         }
         if (message_only) win->message_only = true;
         else if (target || where == desktop::window || !where) win->message_only = false;
+        relate_input(win, replacement);
         if (update_lock) for (auto& [id, dc] : dcs) refresh_lock(dc);
         return old ? old : desktop::window;
     }
@@ -4055,6 +4060,7 @@ struct Gui::Impl {
     }
 
     user_services::State user_state;
+    raw_input::State raw;
     user_services::Extra& extra(const Hwnd& win) {
         if (!win->more) win->more = std::make_unique<user_services::Extra>();
         return *win->more;
@@ -4256,7 +4262,8 @@ struct Gui::Impl {
         }
         for (auto& t : q->receiving) complete(t, 0);
         // Others' hooks into this thread and its attachment end with it.
-        std::erase_if(attachments, [&](const auto& pair) { return pair.first == thread || pair.second == thread; });
+        for (auto* links : {&attachments, &related})
+            std::erase_if(*links, [&](const auto& pair) { return pair.first == thread || pair.second == thread; });
         if (foreground_thread == thread && !window(foreground)) foreground = 0;
     }
 
@@ -4651,6 +4658,7 @@ struct Gui::Impl {
             if (win->surface->appkit()) have_app = true;
         }
         ++stats.windows;
+        relate_input(win, parent);
         if (auto& cbt = self(c).cbt; !cbt.empty()) {
             // HCBT_CREATEWND with CBT_CREATEWND { CREATESTRUCT*, hwndInsertAfter }.
             // A nonzero result prevents the window from being created.
@@ -5049,6 +5057,7 @@ struct Gui::Impl {
         if (id >= 0x201 && id <= 0x20e) return 0x4;    // QS_MOUSEBUTTON
         if (id == 0x113) return 0x10;                  // QS_TIMER
         if (id == 0x312) return 0x80;                  // QS_HOTKEY
+        if (id == raw_input::wm_input) return 0x400;   // QS_RAWINPUT
         return 0x108;                                  // QS_POSTMESSAGE | QS_ALLPOSTMESSAGE
     }
 
@@ -5074,6 +5083,26 @@ struct Gui::Impl {
                queue_of(win->thread_id).input == queue_of(c.thread_id()).input;
     }
 
+    void share_input(ThreadQueue& source, ThreadQueue& target) {
+        const auto old = source.input, shared = target.input;
+        if (old == shared) return;
+        auto keep = *shared, other = *old;
+        if (queue_of(foreground_thread).input == old || !keep.active) std::swap(keep, other);
+        *shared = keep;
+        for (auto& [id, q] : queues) if (q->input == old) q->input = shared;
+    }
+
+    // A window whose parent or owner belongs to another thread attaches the
+    // two threads to each other. SDL draws in such a child window.
+    void relate_input(const Hwnd& win, const Hwnd& other) {
+        if (!other || win->thread_id == other->thread_id || win->message_only || other->message_only) return;
+        auto* source = existing_queue(win->thread_id);
+        auto* target = existing_queue(other->thread_id);
+        if (!source || !target) return;
+        related.insert({win->thread_id, other->thread_id});
+        share_input(*source, *target);
+    }
+
     // AttachThreadInput. Attached threads share one input state. The
     // foreground thread's windows stay active in it.
     Va attach_input(Call& c, Word from, Word to, bool attach) {
@@ -5082,12 +5111,7 @@ struct Gui::Impl {
         if (!source || !target || from == to) return fail(c, 87);
         if (attach) {
             attachments.insert({from, to});
-            const auto old = source->input, shared = target->input;
-            if (old == shared) return 1;
-            auto keep = *shared, other = *old;
-            if (queue_of(foreground_thread).input == old || !keep.active) std::swap(keep, other);
-            *shared = keep;
-            for (auto& [id, q] : queues) if (q->input == old) q->input = shared;
+            share_input(*source, *target);
             return 1;
         }
         if (!attachments.erase({from, to})) return fail(c, 87);
@@ -5095,10 +5119,11 @@ struct Gui::Impl {
         std::set<Word> reached{from};
         for (bool grew = true; grew;) {
             grew = false;
-            for (const auto& [a, b] : attachments) {
-                if (reached.contains(a) && reached.insert(b).second) grew = true;
-                if (reached.contains(b) && reached.insert(a).second) grew = true;
-            }
+            for (auto* links : {&attachments, &related})
+                for (const auto& [a, b] : *links) {
+                    if (reached.contains(a) && reached.insert(b).second) grew = true;
+                    if (reached.contains(b) && reached.insert(a).second) grew = true;
+                }
         }
         if (reached.contains(to)) return 1;
         const auto shared = source->input;
@@ -5115,14 +5140,29 @@ struct Gui::Impl {
         return win && win->thread_id == thread;
     }
 
+    // The next script action is for this window or one inside it.
+    bool awaits_script(Va hwnd) {
+        if (commands.empty() || commands.front().expected_row || commands.front().target == GuiCommand::Target::Tray) return false;
+        for (auto win = window(staged ? staged->hwnd : script_target(commands.front())); win; win = window(win->parent))
+            if (win->hwnd == hwnd) return true;
+        return false;
+    }
+
     // The window a pending script action would go to, if `thread` owns it.
     bool script_ready(Word thread) {
         if (constructing || commands.empty() || script_gated()) return false;
-        const auto& item = commands.front();
-        if (item.expected_row) return true;
+        auto& item = commands.front();
+        if (item.expected_row && !item.delay) return true;
         if (staged) return owned_by(staged->hwnd, thread);
         const auto target = script_target(item);
-        return target && owned_by(target, thread);
+        if (!target || !owned_by(target, thread)) return false;
+        if (!item.delay) return true;
+        const auto now = std::chrono::steady_clock::now();
+        if (!script_due) script_due = now + std::chrono::milliseconds(item.delay);
+        if (now < *script_due) return false;
+        script_due.reset();
+        item.delay = 0;
+        return true;
     }
 
     // Paint, due timers and deliverable script actions are generated on
@@ -5212,9 +5252,27 @@ struct Gui::Impl {
 
     std::function<void(const InputEvent&)> observe_input;
     void observed(InputEvent event) {
-        if (!observe_input) return;
         event.foreground = foreground;
-        observe_input(event);
+        event.system = event.key == 0x12 || event.key == 0xa4 || event.key == 0xa5 || (keyboard.keys[0x12] & 128 && !(keyboard.keys[0x11] & 128));
+        raw.publish(*this, event);
+        if (observe_input) observe_input(event);
+    }
+    // No message is made of input that a program reads from the device.
+    // What the services say about keys and buttons still follows it.
+    bool silenced(Word id, Va w) {
+        if (!raw.silences(id, foreground)) return false;
+        keyboard.consume(id, w);
+        if (id >= 0x200 && id <= 0x20e) hold_buttons(Word(w));
+        return true;
+    }
+    void hold_buttons(Word state) {
+        keyboard.keys[1] = state & 1 ? 128 : 0;
+        keyboard.keys[2] = state & 2 ? 128 : 0;
+        keyboard.keys[4] = state & 16 ? 128 : 0;
+    }
+    void forget_movement() {
+        for (auto& [id, q] : queues)
+            std::erase_if(q->posted, [](const Posted& m) { return m.id == 0x200 || m.id == 0xa0; });
     }
     void observed_key(Word vk, bool up) {
         const auto scan = events::Keyboard::map(vk, 4);
@@ -5226,7 +5284,7 @@ struct Gui::Impl {
         last_input = now_ms();
         if (!(flags & 4))
             observed({.kind = InputEvent::Kind::Key, .key = flags & 8 ? events::Keyboard::map(scan, 1) : vk & 255,
-                      .scan = scan & 255, .extended = bool(flags & 1), .up = bool(flags & 2)});
+                      .scan = scan & 255, .extended = bool(flags & 1), .up = bool(flags & 2), .injected = true});
         auto win = window(input_of(foreground_thread).focus);
         if (!win || win->destroying) win = window(foreground);
         if (!win || win->destroying) return;
@@ -5256,6 +5314,7 @@ struct Gui::Impl {
     void inject_mouse(int dx, int dy, Word data, Word flags) {
         last_input = now_ms();
         const auto before = pointer;
+        bool moved = false;
         if (flags & 1) { // MOUSEEVENTF_MOVE
             Point target{pointer.x + dx, pointer.y + dy};
             if (flags & 0x8000) { // MOUSEEVENTF_ABSOLUTE: 0..65535 over the primary screen
@@ -5263,7 +5322,7 @@ struct Gui::Impl {
                 target = {int(std::int64_t(dx) * (screen.right - screen.left) / 65536) + screen.left,
                           int(std::int64_t(dy) * (screen.bottom - screen.top) / 65536) + screen.top};
             }
-            move_pointer(target);
+            moved = update_pointer(target);
             if (flags & 0x8000) { dx = pointer.x - before.x; dy = pointer.y - before.y; }
         } else dx = dy = 0;
         const auto mask = [&](Word left) { // from the flag for the left button
@@ -5271,7 +5330,8 @@ struct Gui::Impl {
                    (flags & left << 6 ? (data & 3) << 3 : 0);
         };
         observed({.kind = InputEvent::Kind::Mouse, .dx = dx, .dy = dy, .wheel = flags & 0x800 ? int(data) : 0,
-                  .pressed = mask(2), .released = mask(4)});
+                  .tilt = flags & 0x1000 ? int(data) : 0, .injected = true, .pressed = mask(2), .released = mask(4)});
+        if (moved) announce_move();
         auto win = window(pointer_target());
         if (!win || win->destroying) return;
         const Word modifiers = (keyboard.keys[0x10] & 128 ? 4u : 0u) | (keyboard.keys[0x11] & 128 ? 8u : 0u);
@@ -5375,17 +5435,18 @@ struct Gui::Impl {
                              utf8(child->edit ? child->edit->state.text : child->title).c_str());
     }
 
+    bool script_observed{}; // the devices know of the key in front
     bool scripted_message(Call& c, Va output, bool remove,bool ansi) {
         // A script action goes to the thread that owns its target window.
         auto& q = self(c);
         if (!script_ready(q.id)) return false;
         // Assertions are observations, not input. Never enqueue the guest
         // pointer to a temporary LVITEM or alter a staged PM_NOREMOVE event.
-        while (!commands.empty() && commands.front().expected_row) {
+        while (!commands.empty() && commands.front().expected_row && !commands.front().delay) {
             if (!check_list_row(c,commands.front())) return false;
             commands.pop_front();
         }
-        if (commands.empty()) return false;
+        if (commands.empty() || commands.front().delay) return false;
         const auto& item = commands.front();
         if (item.target == GuiCommand::Target::Tray) {
             log_script(item, script_target(item));
@@ -5403,10 +5464,22 @@ struct Gui::Impl {
                              item.message == 0x100 || item.message == 0x102 ? 1 : 0;
             staged = Message{hwnd, item.message, 0, item.wparam, flags, now_ms()};
             log_script(item, hwnd);
+            // Whoever reads the device learns of a key first.
+            if (item.message == 0x100 || item.message == 0x101) {
+                const auto waiting = q.posted.size();
+                if (!std::exchange(script_observed, true)) observed_key(Word(item.wparam), item.message == 0x101);
+                if (silenced(item.message, item.wparam)) {
+                    staged.reset();
+                    script_observed = false;
+                    commands.pop_front();
+                    return false;
+                }
+                if (q.posted.size() != waiting) return false; // WM_INPUT comes before the message
+            }
         }
         Va following{};
         if (commands.size()>1 && commands[1].target==item.target &&
-            commands[1].class_name==item.class_name && commands[1].message==item.message)
+            commands[1].class_name==item.class_name && commands[1].message==item.message && !commands[1].delay)
             following=commands[1].wparam;
         auto pair=copy_event(c,q,output,*staged,ansi,remove,following);
         q.message_time = staged->time;
@@ -5416,7 +5489,7 @@ struct Gui::Impl {
                 script_gate_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
             }
             keyboard.consume(staged->id, staged->w);
-            if (staged->id == 0x100 || staged->id == 0x101) observed_key(Word(staged->w), staged->id == 0x101);
+            script_observed = false;
             staged.reset();
             commands.pop_front();
             if (pair) commands.pop_front();
@@ -5469,7 +5542,9 @@ struct Gui::Impl {
             }
         };
         collect(collect, top, top->area, top->area);
-        if (composition == layers && mirror_title == top->title) return;
+        const bool pointing = pointer_visible();
+        if (composition == layers && mirror_title == top->title && mirror_pointer == pointing) return;
+        mirror_pointer = pointing;
         const auto width = unsigned(top->area.right), height = unsigned(top->area.bottom);
         const auto stride = std::size_t(width)*4;
         mirror_frame.resize(stride*height);
@@ -5480,7 +5555,7 @@ struct Gui::Impl {
         }
         composition = std::move(layers);
         mirror_title = top->title;
-        endpoint->publish({top->hwnd, width, height, mirror_title, mirror_frame});
+        endpoint->publish({top->hwnd, width, height, mirror_title, mirror_frame, pointing});
     }
 
     static Word packed(Point pt) { return (Word(pt.x) & 0xffff) | (Word(pt.y) << 16); }
@@ -5489,7 +5564,7 @@ struct Gui::Impl {
     // Coalesce only adjacent moves to one HWND.
     void enqueue(Va hwnd, Word id, Va w, Va l) {
         auto win = window(hwnd);
-        if (!win) return;
+        if (!win || silenced(id, w)) return;
         auto& q = queue_of(win->thread_id);
         auto& queue = q.posted;
         Message event{hwnd, id, 0, w, l, now_ms(), pointer.x, pointer.y};
@@ -5569,7 +5644,9 @@ struct Gui::Impl {
     }
 
     void move_pointer(Point desired) {
-        if (!update_pointer(desired)) return;
+        if (update_pointer(desired)) announce_move();
+    }
+    void announce_move() {
         auto win = window(pointer_target());
         if (!win || win->destroying) return;
         const Word modifiers = (keyboard.keys[0x10] & 128 ? 4u : 0u) | (keyboard.keys[0x11] & 128 ? 8u : 0u);
@@ -5600,11 +5677,13 @@ struct Gui::Impl {
                 static_assert(sizeof(CursorInfo) == 24);
                 if (c.memory.read<Word>(address) != sizeof(CursorInfo)) return fail(c, 87);
                 auto cursor = bitmaps.dispatch("GetCursor", c, {}).value();
-                c.memory.write(address, CursorInfo{sizeof(CursorInfo), Word(cursor && cursor_shown), cursor, pointer});
+                c.memory.write(address, CursorInfo{sizeof(CursorInfo), Word(cursor && pointer_visible()), cursor, pointer});
             } else c.memory.write(address, pointer);
             return 1;
         } catch (const MemoryFault&) { return fail(c, 998); }
     }
+
+    bool pointer_visible() const { return cursor_shown && !(raw.own_mouse && raw.own_mouse == foreground); }
 
     void route(Call& c, const presentation::Input& input) {
         using presentation::Kind;
@@ -5630,8 +5709,11 @@ struct Gui::Impl {
         const auto before = pointer;
         update_pointer({int(Word(top->screen.left)+Word(input.x)), int(Word(top->screen.top)+Word(input.y))});
         const Word button = input.code < 3 ? 1u << input.code : 0;
-        observed({.kind = InputEvent::Kind::Mouse, .dx = pointer.x - before.x, .dy = pointer.y - before.y,
-                  .wheel = input.kind == Kind::Wheel ? int(input.delta) : 0, .pressed = input.kind == Kind::Down ? button : 0,
+        // At the edge of the screen a device still moves.
+        const bool moved = input.dx || input.dy;
+        observed({.kind = InputEvent::Kind::Mouse, .dx = moved ? input.dx : pointer.x - before.x, .dy = moved ? input.dy : pointer.y - before.y,
+                  .wheel = input.kind == Kind::Wheel ? int(input.delta) : 0,
+                  .tilt = input.kind == Kind::HorizontalWheel ? int(input.delta) : 0, .pressed = input.kind == Kind::Down ? button : 0,
                   .released = input.kind == Kind::Up ? button : 0});
         auto win = window(input_of(top).capture);
         if (!win || root(win) != top->hwnd) {
@@ -5778,11 +5860,8 @@ struct Gui::Impl {
                     last_position = {event.x, event.y};
                     if (remove) {
                         keyboard.consume(event.id, event.w);
-                        if (event.id >= 0x200 && event.id <= 0x20e) {
-                            keyboard.keys[1] = event.w & 1 ? 128 : 0;
-                            keyboard.keys[2] = event.w & 2 ? 128 : 0;
-                            keyboard.keys[4] = event.w & 16 ? 128 : 0;
-                        }
+                        if (event.id >= 0x200 && event.id <= 0x20e) hold_buttons(Word(event.w));
+                        if (event.id == raw_input::wm_input) raw.taken(q.id, event.l);
                         queue.erase(found,next);
                     }
                     return peek || event.id != quit;
@@ -5844,7 +5923,8 @@ struct Gui::Impl {
             }
             // Deliver at most one scalar guest message at an idle, unfiltered
             // pump. A filtered query must never materialize or consume input.
-            if (!hwnd && !first && !last && (!peek || !(Word(flags) >> 16)) &&
+            // A thread that waits for one window gets what is meant for it.
+            if ((!hwnd || (!peek && awaits_script(hwnd))) && !first && !last && (!peek || !(Word(flags) >> 16)) &&
                 scripted_message(c,output,!peek || (flags&1),ansi)) return 1;
             if (!hwnd && !first && !last && !q.posted.empty()) continue; // a scripted tray click
             if (peek && !wait) return 0;
@@ -9302,6 +9382,10 @@ struct Gui::Impl {
         }
         if (name == "SetWindowsHookExW" || name == "SetWindowsHookExA" || name == "CallNextHookEx" ||
             name == "UnhookWindowsHookEx") return hooks(name, c);
+        if (raw_input::supports(name)) {
+            try { return raw_input::Services<Impl>{*this, raw, c, name}.run(); }
+            catch (const MemoryFault&) { return fail(c, 998, raw_input::Services<Impl>::failed); }
+        }
         if (user_services::supports(name)) {
             try { return user_services::Services<Impl>{*this, c, name}.run(); }
             catch (const MemoryFault&) { return fail(c, 998); }
@@ -10270,7 +10354,7 @@ Va Gui::shell_glyph(shell_images::Glyph glyph,int width,int height) {
 }
 
 bool Gui::supports(std::string_view name) {
-    if (user_services::supports(name)) return true;
+    if (user_services::supports(name) || raw_input::supports(name)) return true;
     if (name.find(window_classes::Procedures::suffix) != name.npos) return true;
     if (Impl::dc_attribute(name) || name == "DrawEdge" || name == "DrawFrameControl") return true;
     constexpr std::string_view entries[]{
@@ -10528,6 +10612,10 @@ void Gui::library_loaded(std::string_view library, Va base) {
 }
 
 void Gui::observe_input(std::function<void(const InputEvent&)> observe) { impl_->observe_input = std::move(observe); }
+void Gui::claim_input(bool mouse, Va window) {
+    Impl::Guard guard(impl_->user);
+    (mouse ? impl_->raw.own_mouse : impl_->raw.own_keys) = window;
+}
 bool Gui::notify_icon(Call& c, bool wide) {
     constexpr Word add = 0, modify = 1, remove = 2, set_version = 4; // 3: NIM_SETFOCUS
     constexpr Word has_message = 1, has_guid = 0x20;

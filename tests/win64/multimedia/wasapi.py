@@ -33,6 +33,10 @@ def main():
     frames += [(v, v) for v in noise(4000)]
     # Silence of a muted session: 4000 frames at 48000 Hz have this many places at 44100 Hz.
     frames += [(0, 0)] * (3999 * 44100 // 48000 + 1)
+    noise(8000)  # what the muted session was given
+    # An exclusive stream: 40 buffers, not touched by any volume.
+    alone = noise(2 * 40 * 441)
+    frames += list(zip(alone[::2], alone[1::2]))
     expected = checksum(frames)
     for engine in ("interp", "jit"):
         with tempfile.TemporaryDirectory(dir=scratch) as root:

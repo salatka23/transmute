@@ -278,6 +278,14 @@ Va lookup_runtime_function(const Memory& memory, const SehModule& module, Va pc)
     return 0;
 }
 
+bool has_handler(const Memory& memory, const SehModule& module, Va pc) {
+    const auto entry = lookup_runtime_function(memory, module, pc);
+    if (!entry) return false;
+    const auto f = function_at(memory, module, entry);
+    if (f.unwind & 1) return true; // the record of another entry
+    return memory.read<Byte>(image_address(module, f.unwind, 4)) >> 3 & (exception_handler | termination_handler);
+}
+
 namespace {
 
 // The start of the function that a chained unwind record belongs to.

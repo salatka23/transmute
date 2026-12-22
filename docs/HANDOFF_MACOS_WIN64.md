@@ -458,7 +458,7 @@ ctest --test-dir "$b" -V -R 'win64_m[3456]_'
 | `feat/app-compat` | Compatibility survey of 13 unmodified third-party programs, 27 cases passing in both engines (none passed before). Loader leniency, stdin forwarding, `_fmode`, wildcard arguments, lexical `GetFullPathNameW`, `KUSER_SHARED_DATA`, Go and Python process services. 395 tests ran, 394 passed and 1 optional case skipped. Paired ripgrep 16.8 MB median 173.5 → 173.3 ms (21 pairs) and `--version` launch 16.0 → 16.2 ms (31 pairs), both within noise |
 | `58054b5d`, `7a11eae7`, `0dafe486` | OpenGL 3.3–4.1 core on CGL through WGL_ARB_create_context and WGL_ARB_pixel_format: shaders, instancing, persistent and explicit-flush mapping, uniform blocks, FBO blits, fences and swap, 6,144 pixels per engine. Godot 4.3 GL project manager and a 3D scene render; offscreen device DLLs and icon resources, 32 pixels |
 
-The optional `--events FILE` sends a UTF-8 script to guest windows only. Each line names `main`, `focus` or `class=Edit` and an operation such as `text A`, `keydown 0x41`, `keyup 0x41`, `char 0x3a9`, `command 0x501` or `close`. `class=SysListView32 expect-row 0 Ω.txt` checks guest row zero. A response such as `class=#32770 command 7` must match an offered dialog button. Leftover events fail the run. `win64_m5_scripted` verifies the saved UTF-16LE bytes `41 00 a9 03`. This uses no host keyboard events or Accessibility permission.
+The optional `--events FILE` sends a UTF-8 script to guest windows only. Each line names `main`, `focus` or `class=Edit` and an operation such as `text A`, `keydown 0x41`, `keyup 0x41`, `char 0x3a9`, `command 0x501` or `close`. `class=SysListView32 expect-row 0 Ω.txt` checks guest row zero. A response such as `class=#32770 command 7` must match an offered dialog button. A line `wait 5000` holds the next action back for that many milliseconds from the moment its target could take it, for games that draw without end. Leftover events fail the run. `win64_m5_scripted` verifies the saved UTF-16LE bytes `41 00 a9 03`. This uses no host keyboard events or Accessibility permission.
 
 ## Machine and capability probes
 
@@ -1319,7 +1319,7 @@ What works:
 - Vertex and index buffers (including `Lock` flags and `DrawPrimitiveUP`/`DrawIndexedPrimitiveUP`), FVF and vertex declarations, stream frequency instancing, all primitive types (fans are converted to indexed lists).
 - The fixed-function pipeline generated as MSL: transforms and RHW vertices, lighting with materials and up to eight lights, vertex fog, texture coordinate generation and transforms, eight texture stages with all `D3DTOP` operations, alpha test, user clip planes.
 - Shader model 1.1–3.0 vertex and pixel bytecode translated to MSL (`TRANSMUTE_D3D9_MSL=1` dumps it under `--trace`), including flow control, relative addressing, `def`/`defi`/`defb`, texture ops of ps 1.x.
-- 2D, cube and volume textures, surfaces, render targets, depth-stencil (D16/D24S8/D24X8/D32 and lockable D16/D32F), DXT1–5, YUY2/UYVY (system memory only), mip levels, `Lock`/`Unlock` with dirty regions, `UpdateSurface`, `UpdateTexture`, `StretchRect`, `ColorFill`, `GetRenderTargetData`, `GenerateMipSubLevels`, sampler and render states, scissor, blending, stencil, depth bias, colour write masks, sRGB, occlusion/event queries, state blocks (capture, apply, recording), private data.
+- 2D, cube and volume textures, surfaces, render targets, depth-stencil (D16/D24S8/D24X8/D32 and lockable D16/D32F), DXT1–5, YUY2/UYVY/NV12/YV12 surfaces (plain ones; `StretchRect` converts them to RGB), mip levels, `Lock`/`Unlock` with dirty regions, `UpdateSurface`, `UpdateTexture`, `StretchRect`, `ColorFill`, `GetRenderTargetData`, `GenerateMipSubLevels`, sampler and render states, scissor, blending, stencil, depth bias, colour write masks, sRGB, occlusion/event queries, state blocks (capture, apply, recording), private data.
 
 Fixtures, all passing on both engines:
 
@@ -1342,7 +1342,7 @@ Wine `d3d9_test` (`scripts/win64/winetest.py build-d3d/transmute-win64 d3d9 -j1`
 Missing or known wrong:
 
 - `d3dx9_*.dll`. (`ddraw.dll` and `d3d8.dll` are described below.)
-- YUY2/UYVY and compressed volume textures sample as black; point sprites and point size, table fog and some fog/vertex-shader combinations, N-patches, software vertex processing differences, multisampled render targets render single-sampled.
+- YUY2/UYVY textures (scratch pool only) and compressed volume textures sample as black; point sprites and point size, table fog and some fog/vertex-shader combinations, N-patches, software vertex processing differences, multisampled render targets render single-sampled.
 - Some `d3d9ex` resource creation pool/usage combinations return the wrong result.
 - Only windowed presentation to a hidden window has been tested; full-screen devices and display mode changes are not.
 
@@ -1453,7 +1453,7 @@ Wine units, failed/executed checks, JIT, one worker (`scripts/win64/winetest.py 
 | d3d9 visual | 2,149/207,236 | 1,340/208,201 |
 
 - `d3d9ex` executes 236 fewer checks because 33 resources with a pool or usage that Windows rejects are now rejected, so the test skips its checks on them.
-- `amstream_test` now loads, but crashes at once because there is no `amstream.dll` to create its objects. `d3drm_test` needs `d3drm.dll`.
+- `amstream_test` had no `amstream.dll` then; it is clean since (see [media](#wine-units)). `d3drm_test` needs `d3drm.dll`.
 - Most remaining `ddraw` and `d3d8` failures are focus, activation and window-message checks, the `E_NOINTERFACE` expectations above, and unsynchronised maps.
 
 ## Blender 5.3 and the cost of a service (`feat/blender`)
@@ -1634,7 +1634,7 @@ Three errors were hidden because the programs still ended with 0.
 
 ## Sound, video and input (`feat/media-dlls`)
 
-The multimedia DLLs of Windows, written from Microsoft's public documentation and the format specifications: Video for Windows, the ACM, AVIFile and winmm; DirectInput and XInput; DirectSound, XAudio2 and WASAPI; Media Foundation; DirectShow. Everything plays into the offline output and shows pictures in the guest's hidden windows. No host audio device, microphone, camera or controller is opened. [The test README](../tests/win64/multimedia/README.md) describes the output and the fixtures.
+The multimedia DLLs of Windows, written from Microsoft's public documentation and the format specifications: Video for Windows, the ACM, AVIFile and winmm; DirectInput and XInput; DirectSound, XAudio2 and WASAPI; Media Foundation; DirectShow. Everything plays into the offline output and shows pictures in the guest's hidden windows. No host audio device, microphone or camera is opened, and game controllers only with `--controllers host`. [The test README](../tests/win64/multimedia/README.md) describes the output and the fixtures.
 
 ### Design
 
@@ -1642,14 +1642,18 @@ The multimedia DLLs of Windows, written from Microsoft's public documentation an
 |---|---|
 | `core`, `registry`, `guest_file`, `media.hpp` | Exports, COM objects, events, threads and files. New exports go into a table `{library, name, function}` that `core.cpp` lists. They may belong to another DLL, and `Route::Media` finds them |
 | `wave`, `winmm`, `mmio`, `mci`, `player`, `mpeg_clip` | winmm. `wave.hpp` is the one offline output that every API ends in |
+| `midi`, `midi_synth` | One MIDI output with streams and MCI's sequencer: the DLS synthesizer of macOS (AudioToolbox), rendered into the offline output |
 | `vfw`, `drawdib`, `mciwnd`, `capture`, `acm`, `avifile`, `avi`, `video_codecs`, `audio_codecs` | msvfw32, avicap32, msacm32, avifil32 and the codecs Windows installs: MS RLE, Video 1, uncompressed YUV; PCM, ADPCM, G.711, GSM 6.10 |
-| `dinput`, `xinput` | One keyboard and one mouse, fed by the event script and the guest's own `SendInput`. XInput has no controller |
+| `dinput` | One keyboard and one mouse, fed by the event script, the shown window and the guest's own `SendInput`. Exclusive use hides the pointer and keeps the messages of the device away |
+| `controllers`, `controllers_host.mm`, `xinput`, `dinput_pad`, `joystick` | Game controllers, which XInput, DirectInput and winmm all show as an Xbox 360 pad |
 | `dsound*`, `dsp.hpp` | DirectSound with its effects and 3D positions |
 | `xaudio2`, `xapo`, `x3daudio` | XAudio2 2.7, 2.8 and 2.9 |
-| `mmdevice`, `audio_client`, `audio_session`, `propsys` | WASAPI in shared mode, with loopback |
+| `mmdevice`, `audio_client`, `audio_session`, `propsys` | WASAPI in shared mode, with loopback, and in exclusive mode |
 | `mf_*`, `mfplay`, `transform`, `mp3_object`, `raster`, `sound` | Media Foundation: platform, source resolver, transforms, reader, writer, topologies, session, renderers, MFPlay |
 | `container`, `mp4*`, `muxer`, `asf`, `h264`, `host_codec` | Files taken apart and put together. H.264, HEVC, AAC, MP3 and MPEG-1 go through VideoToolbox and AudioToolbox |
+| `evr*` | The parts of the enhanced video renderer that programs replace or use alone: `evr_mixer` (an `IMFTransform` on Direct3D 9 surfaces), `evr_presenter` (owns the device and shows pictures on time), `evr_host` (joins the two for a renderer), `evr_surface` (samples on surfaces) |
 | `ds*` | DirectShow: `ds.hpp` (pins and filters), graph, device enumeration, allocator, clock, splitters, decoders, renderers (sound, video, VMR 7 and 9, EVR), qedit, qcap, the DMO wrapper |
+| `am*` | Multimedia streaming (amstream.dll): the object that programs open, its filter, and streams that fill DirectDraw surfaces or memory on request |
 | `network_list` | The Network List Manager, which VLC and Qt ask for a connection |
 
 Rules that are easy to break:
@@ -1657,9 +1661,19 @@ Rules that are easy to break:
 - **The Core lock.** One lock guards all objects during a service. It is released around every call into the guest and into kernel32, so check state again after one. Two such calls in a row are not atomic.
 - **Released references.** Dropping a `Ptr` queues the `Release`. It runs at `x.settle()` or when the service ends. Settle before asking an allocator with one buffer for it again.
 - **Guest files.** `GuestFile` passes an offset with every read and write. Several threads may use one file at a time.
+- **The EVR.** Both renderers draw their pictures themselves until a program calls `InitializeRenderer` or names a part in the activation object. Then `EvrHost` feeds the mixer, passes clock changes on, and holds back the end of the stream until the presenter sends `EC_COMPLETE`. What the parts keep of the renderer is a small object of its own, so there is no circle of references.
+- **Buffers with a type.** An allocator may attach a media type to a buffer, which the filter that fills it must follow: amstream hands out locked surfaces, which are top-down and as wide as their pitch. `OutputPin::deliver` moves the rows for pins that only copy, and transforms take the type as a change of format.
 - **Tables.** An interface needs a name of its own for each method set. A DLL has to be in `system_library` in `core.cpp`.
 
 `--audio paced` (the default) plays in real time, `--audio instant` completes buffers at once.
+
+WASAPI's exclusive mode takes 16, 24 and 32 bit whole numbers in stereo at 44.1 to 192 kHz, as sound cards do; 16 bits at 44.1 kHz reach the output unchanged. The shortest period is 10 ms, the step of the engine. An exclusive stream ends the shared streams of its process (`AUDCLNT_E_DEVICE_INVALIDATED`, `OnSessionDisconnected`), but not winmm, DirectSound or streams of other processes. Nothing can be recorded except by loopback: there is no capture device, so macOS never asks for the microphone.
+
+`--controllers none` (the default) connects no controller. `host` uses those of the Mac through GameController.framework. A file name connects what the file says, one line for each slot: `0 buttons=0x1000 lt=255 lx=-32768 wireless charge=2`, in the units of XInput. The file may change while the program runs, and motor speeds are appended to `FILE.motors`. Child processes inherit the option.
+
+Raw input is in `gui/raw_input.hpp`. `Gui::observed` hands every action of a device to it and to DirectInput before any message is made. With `RIDEV_NOLEGACY`, or while a window has a device to itself in DirectInput, `enqueue` drops the messages; `GetAsyncKeyState` still follows the device. A host window that shows the guest (`--show-window`) reports movement as the mouse does and hides the pointer with the guest's, but does not hold it: movement ends where the pointer leaves the window.
+
+Not there: force feedback and motors of real controllers, controllers as raw input (`RIM_TYPEHID`, which needs `hid.dll`), action maps for controllers, and the messages of `joySetCapture`. `--controllers host` was only run with no controller attached.
 
 Changes outside `media/`:
 
@@ -1668,6 +1682,10 @@ Changes outside `media/`:
 - **COM.** `CoIncrementMTAUsage`, the implicit multithreaded apartment and aggregation errors that are left to the class.
 - **kernel32.** `__C_specific_handler`, `MapViewOfFile` rounding of its size to pages, `GetTempFileName` without a prefix, the debug information of `InitializeCriticalSectionEx`.
 - **Others.** comctl32 ordinal 6, `newdev.dll`, `StringFromGUID2`, `capCreateCaptureWindow`, a null GUID or prefix where Windows allows one. msvcrt's `operator new` comes from the heap and throws `bad_alloc`.
+- **Exceptions.** A callback of an unwind with `STATUS_UNWIND_CONSOLIDATE` runs with the target frame as its caller, so an exception thrown from a catch of a C++ runtime inside the program does not walk the dead frames again (DOSBox-X). An FH4 catch without a frame handler of its own is cleaned up by the function around it (foobar2000). `throw;` may be active in 64 catches at once.
+- **Input of related threads.** Windows of two threads that are parent and child, or owner and owned, share focus, activation and capture as if by `AttachThreadInput` (SDL 1). In event scripts `wait MS` holds the next action back, and a thread that waits for one window gets the actions for it.
+- **Consoles.** `CONIN$` and `CONOUT$` open with any disposition from 1 to 4.
+- **C runtime.** `setvbuf` works on a stream in use (HandBrake).
 - **Windows.** A new child window is linked to its siblings after `WM_NCCREATE`, so that MFC's splitter does not find itself while it is made.
 - `runtime/multimedia.*` and `runtime/media_timers.*` are gone. `media/` replaces it.
 
@@ -1682,8 +1700,13 @@ All are in `tests/win64/multimedia` and run under both engines. Each script make
 | `win64_m6_media_mpeg` | MPEG-1 through MCI: every picture after seeks forwards, backwards and at random |
 | `win64_m6_media_mp3` | the MP3 decoder as a DirectX media object, at two rates, and in MCI |
 | `win64_m6_media_input` | DirectInput from the event script |
+| `win64_m6_media_devices` | raw input with and without messages, exclusive mode, and made-up controllers in XInput, DirectInput and winmm |
 | `win64_m6_media_foundation`, `codecs`, `record`, `play` | source resolver, transforms, reader and writer, session and MFPlay |
 | `win64_m6_media_directshow` | playback, still picture, sample grabber, AVI capture |
+| `win64_m6_media_web` | byte streams, films, songs and transmissions from a web server that the test starts on the loopback interface |
+| `win64_m6_media_midi`, `win64_midi_tests` | notes, streams, callbacks and MCI on the MIDI output |
+| `win64_m6_media_evr` | a presenter and a mixer of the program in the EVR, as a filter and as a media sink: every picture with its time |
+| `win64_m6_media_amstream` | an AVI and an MPEG-1 film fetched picture by picture into a DirectDraw surface, with the sound played or fetched into memory |
 | `win64_m6_media_dsound`, `xaudio2`, `wasapi` | the checksum of every frame that reaches the output |
 
 ### Programs
@@ -1696,6 +1719,18 @@ Survey cases (`python3 -B tests/win64/corpus/apps.py build-clr/transmute-win64 P
 | mpg123 1.32.10 `out123`, `out123-wave`, `out123-wasapi` | not run | one second of tone through winmm (44,111 frames) and WASAPI (44,100) |
 | MPC-HC 2.3.7, `mpchc`, `mpchc-play` | not run with a film | plays an AVI file through LAV Filters and DirectShow: about 54,000 frames of sound, 16 presents |
 | OpenMPT 1.31.15, `openmpt`, `openmpt-play` | stopped in `CSplitterWnd` | opens and closes, and opens a module. **Playing needs `WM_CHILDACTIVATE` for the shown MDI child**, which `feat/gui-apps` has; with an equivalent change here it played 732,942 frames |
+| FFmpeg 9.1, `ffmpeg-encode`, `ffmpeg-mf`, `ffplay` | not run; `h264_mf` refused its input type | encodes H.264 and AAC with its own encoders and with Media Foundation's (PSNR 36 dB); ffplay shows and plays the film (15 presents, 44,641 frames) |
+| mpv, `mpv-play`, `mpv-exclusive` | not run; stopped at `ole32!GetErrorInfo` | plays the film through Direct3D 9 and WASAPI, shared (43,659 frames) and exclusive (44,100) |
+| HandBrake CLI, `handbrake-encode` | not run; stopped at `setvbuf` | encodes to MKV with x264 |
+| VLC 3.0.24, `vlc-play` | not run with a film; stopped at `msvcrt!_wfindfirst` | plays the film (14 presents, 27,513 frames). It draws no text on the picture: DirectWrite gives it no stream for a font of the Mac |
+| DOSBox-X, `dosboxx` | not run; an exception at the end | runs a DOS command that writes a file, and ends |
+| ScummVM 2026.4.0 with Lure of the Temptress, `scummvm-lure` | not run | plays the intro: 312 presents, 872,739 frames |
+| Chocolate Doom with Freedoom, `chocolate-doom` | not run; closing the window did nothing | 599 presents, 1,662,129 frames of music and effects |
+| OpenTTD 16.0 with OpenMSX, `openttd` | not run; no music without MIDI | 1,677,832 frames of music |
+| foobar2000 2.26.4, by hand | not run; stopped at `_set_purecall_handler`, later hung at the end of a song | plays WAV, MP3, FLAC and Ogg files, exit 0 |
+| MPC-HC 2.8.7, by hand | not run | plays the film: 101 presents, 182,023 frames |
+| OBS Studio 33.0.3, by hand | not run | does not start here for want of Direct3D 11 parts; starts with the runner of `feat/d3d11-12` |
+| Kodi 21.3 | not run | does not start: `wsdapi.dll`, `CONCRT140`, names of MSVCP140, `pdh`, `IcmpSendEcho`, Direct3D 11 |
 | VLC 3.0.21 with a WAV file, by hand | not run with sound | `--aout` directsound, waveout and mmdevice play all of it |
 | SDL 1.2.15 with its directx driver, by hand | `dinput.dll` was missing | draws, plays through DirectSound and gets key and mouse events |
 
@@ -1717,21 +1752,35 @@ One worker, JIT.
 | qcap, qedit, qasf | did not load or skipped | clean, but for qedit:timeline (skipped) and qasf:asfreader (no ASF reader) |
 | xaudio2_7, xaudio2_8 | skipped, did not load | clean |
 | mmdevapi, netprofm | skipped or crashed | clean |
-| evr, amstream | did not load | evr stops at `MFCreateVideoPresenter`; amstream is not there |
+| evr | did not load | clean |
+| amstream | did not load | clean (4,170 checks) |
 
 What still fails belongs mostly to windows: the smallest width of a window (filtergraph), which window is on top or active (videorenderer, vmr7, vmr9), and flags of DirectDraw surfaces (vmr7).
 
+### Windows Media codecs
+
+ASF, the file format, has a public specification, and `asf.cpp` reads it. The codecs inside need a decoder of our own, as macOS has none: AudioToolbox lists no WMA among its formats and `AudioConverterNew` refuses the format tags 0x160 to 0x163, and VideoToolbox makes no session for WMV1, WMV2, WMV3 or WVC1 (tried on macOS 27, M1).
+
+| Codec | Public specification | What a decoder would take |
+|---|---|---|
+| WMV 9 (`WMV3`) and VC-1 (`WVC1`) | SMPTE ST 421:2013 with its amendments, free at pub.smpte.org, about 500 pages. RP 227 and RP 228 describe the transport and the conformance streams | possible under the clean-room rule: Simple and Main profile first, then Advanced. Some 5,000 lines |
+| WMV 7 and 8 (`WMV1`, `WMV2`), MS MPEG-4 | none | not possible from public documents |
+| WMA 1 and 2 (0x160, 0x161), WMA Pro, WMA Lossless, WMA Voice | none. Microsoft documents the media types only | not possible from public documents. What others know of them comes from reverse engineering |
+
+A film in WMV 9 nearly always has WMA sound, so a VC-1 decoder alone gives pictures without sound.
+
 ### Left to do
 
-- **DirectShow:** amstream, the EVR's own mixer and presenter objects, `IAMTimeline`, the ASF reader and writer, more than one stream in the VMR, overlays, MPEG-2 files, script interfaces (`IMediaControl::AddSourceFilter`, `get_FilterCollection`). `RenderFile` connects a null renderer that is already in the graph to the undecoded stream.
-- **Media Foundation:** WMV and WMA, HTTP, third-party byte stream handlers, HEVC in the MP4 writer. The sink writer never slows down its caller. mf:mf failed once in 31 runs in its own shutdown test.
-- **Sound:** exclusive mode and capture in WASAPI, `ISpatialAudioClient`, `IDeviceTopology`; WMA and XMA in XAudio2, its versions before 2.7 and XACT; reverb presets in DirectSound.
-- **Input:** an exclusive keyboard still sends key messages, and an exclusive mouse does not hide the pointer. There is no joystick and no force feedback.
-- **MCI:** no CD, MIDI or recording device.
+- **DirectShow:** `IAMTimeline`, the ASF reader and writer, more than one stream in the VMR and the EVR, overlays, MPEG-2 files, script interfaces (`IMediaControl::AddSourceFilter`, `get_FilterCollection`). `RenderFile` connects a null renderer that is already in the graph to the undecoded stream.
+- **Media Foundation over HTTP:** `mf_http.cpp` makes requests through WinINet for http, https, httpd, httpsd and mms, keeps what has come in a temporary file without a name, and asks a server that can send parts for the part it needs. It loads nothing ahead of what is read, so `IMFByteStreamBuffering` is not offered. MPEG audio and AAC from a network are indexed as they play: their length comes from the Xing or VBRI header or from the size of the first frame. An ASF file is still read to its end when it is opened, and so is an MP4 file whose `moov` box comes last on a server without ranges. Shoutcast metadata and playlists (HLS, ASX) are not understood.
+- **Media Foundation:** WMV and WMA, third-party byte stream handlers, HEVC in the MP4 writer. The sink writer never slows down its caller. The test programs mf and mfsrcsnk have races of their own, which show under load: mf.c:7633 closes a session and shuts its source down without waiting, and the timed-out wait in mfsrcsnk.c leaves a `BeginGetEvent` behind that can take the first event of the second start (lines 579 to 594). Delays of 30 to 50 ms in the test's favour or against it turn both on and off.
+- **Sound:** capture in WASAPI other than by loopback, DirectMusic (dmusic, dmime, dmsynth, dmloader), `ISpatialAudioClient`, `IDeviceTopology`; WMA and XMA in XAudio2, its versions before 2.7 and XACT; reverb presets in DirectSound.
+- **Input:** see the list under Design.
+- **MCI:** no CD or recording device. There is no MIDI input.
 
 ## Current blockers and next steps
 
-1. Expand process and thread control. Snapshots currently show this guest, live local threads and known direct children with primary-thread visibility. The suspended child regression first stopped at `CreateProcessW` with flags `0x08000404`. Guest threads now support nested `SuspendThread`/`ResumeThread` (maximum 127, `ERROR_SIGNAL_REFRAINED` beyond it), self-suspension, and `GetThreadContext`/`SetThreadContext` for the control, integer, segment and floating-point groups of the AMD64 `CONTEXT`. A suspended thread stops at a guest instruction boundary or inside a thread-API wait, and edits apply when the last suspension is released. Debug registers read as zero, `CONTEXT_XSTATE` is rejected, and a thread blocked in another native service (for example a pipe read) is reached only when that service returns. Current gaps include `vcruntime140_1.dll!__CxxFrameHandler4`.
+1. Expand process and thread control. Snapshots currently show this guest, live local threads and known direct children with primary-thread visibility. The suspended child regression first stopped at `CreateProcessW` with flags `0x08000404`. Guest threads now support nested `SuspendThread`/`ResumeThread` (maximum 127, `ERROR_SIGNAL_REFRAINED` beyond it), self-suspension, and `GetThreadContext`/`SetThreadContext` for the control, integer, segment and floating-point groups of the AMD64 `CONTEXT`. A suspended thread stops at a guest instruction boundary or inside a thread-API wait, and edits apply when the last suspension is released. Debug registers read as zero, `CONTEXT_XSTATE` is rejected, and a thread blocked in another native service (for example a pipe read) is reached only when that service returns.
 2. Broaden graphics, COM and managed library support. Current CLI support is a subset of IL and BCL with unsigned sibling assemblies. The runtime has no managed finalization or resurrection. The C# collector tests are separate from native x64 JIT tests. File dialogs remain scripted without hooks or custom templates.
 3. Broaden compatibility beyond the survey in `tests/win64/corpus/survey.py`. Add programs to `scripts/win64/fetch-survey.sh` and fix the first failure of each; `--trace` reports failed `GetProcAddress` lookups. Open items: a low-address layout for images without high-entropy ASLR, launching programs from outside the prefix with their real directory, the networking gaps listed above, and interactive console input.
 4. Profile real application throughput. Warm JIT medians were 8.779% for ripgrep, 2.956% for SQLite and 3.182% for Node at `3437a35d`. Flat guest memory then made warm ripgrep 1.85–2.32×, SQLite 1.41× and Node 1.58× faster (see above). Next: inline SIMD memory operands and persist ordered translations. Reduce block dispatch, dynamic-code churn and VM overhead. Verify on older macOS releases and additional Apple Silicon models when available. Only one physical Apple M1 has been exercised.

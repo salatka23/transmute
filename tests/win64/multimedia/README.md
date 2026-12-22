@@ -27,6 +27,13 @@ scripted keys and its own `mouse_event` calls through DirectInput 8:
 immediate and buffered data, notification, exclusive access and device
 enumeration. No host input is read or sent.
 
+`devices.py` runs `devices.c`, which takes devices away from the message
+queue: raw input next to messages and without them, the buffered reader, and
+DirectInput in exclusive mode. Its game controllers come from a file that
+the guest itself writes (`--controllers FILE`); it reads them through
+XInput, DirectInput 5 and 8 and winmm, and unplugs one. The script checks
+the speeds of the motors.
+
 `foundation.py` runs `foundation.c`, which opens a WAV file and an MP4 file
 made with `afconvert` through the Media Foundation source resolver. It
 takes the samples in callbacks on a work queue and writes them out. The
@@ -42,11 +49,26 @@ topology and the media session, and through the MFPlay player with a window,
 a pause and a seek. Every picture must reach the program's callback and every
 frame of the sound the output, unchanged.
 
+`web.py` is a web server on the loopback interface for `web.c`, which reads
+files as byte streams, plays a film, a song from its middle and a song
+without a length, and closes a stream while the server says nothing. The
+server sends parts of files or not, breaks connections and moves files.
+
 `directshow.py` runs `directshow.c`, which plays the same film through a
 DirectShow filter graph in the renderer's own window, from the middle after
 a still picture, through a sample grabber, and into a new AVI file with the
 capture graph builder. The script compares pictures, sound and the streams
 of the new file, which it parses itself, with what the film holds.
+
+`evr.py` runs `evr.c`, a program with its own presenter and mixer for the
+enhanced video renderer. The presenter takes the film from a filter graph and
+six pictures from a media sink, and writes each with its time to a file. The
+mixer stands in front of the one of the system and works for its presenter.
+
+`amstream.py` runs `amstream.c`, which reads an AVI and an MPEG-1 film through multimedia
+streaming. Once each picture goes into a DirectDraw surface when it is due and
+the sound plays by itself. Then pictures and sound are both fetched into
+memory, whichever is ready first. The script compares both with the films.
 
 `dsound.py` runs `dsound.c`, which plays known samples through DirectSound
 with other rates, volumes, positions in space and an effect. The script
@@ -60,8 +82,8 @@ record exactly what the device played.
 
 ## Device contract
 
-The runtime exposes one offline output, and no capture, MIDI or mixer
-devices. Device 0 and `WAVE_MAPPER` select the same sink. It takes PCM of
+The runtime exposes one offline output and one MIDI output that ends in it,
+and no capture, MIDI input or mixer devices. Device 0 and `WAVE_MAPPER` select the same sink. It takes PCM of
 8 to 32 bits and IEEE float, mono or stereo; `WAVE_MAPPER` also takes what
 the ACM can decode to PCM.
 

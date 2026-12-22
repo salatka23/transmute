@@ -118,14 +118,15 @@ void entry(void) {
         CHECK(close(store, 0) == 1);
     }
 
-    // Raw input registration succeeds but there are no HID devices.
+    // Raw input registration succeeds. The devices are a mouse and a keyboard.
+    // The size of a list entry, RAWINPUTDEVICELIST, is 16.
     {
         raw_register reg = (raw_register)GetProcAddress(user, "RegisterRawInputDevices");
         raw_list list = (raw_list)GetProcAddress(user, "GetRawInputDeviceList");
         raw_device mouse = {1, 2, 0, 0};
         u32 count = 7;
         CHECK(reg && list && reg(&mouse, 1, sizeof mouse) == 1 && !reg(&mouse, 1, 8));
-        CHECK(list(0, &count, 24) == 0 && count == 0);
+        CHECK(list(0, &count, 24) == ~0u && list(0, &count, 16) == 0 && count == 2);
     }
 
     // Private font files cannot be loaded: no font is added.

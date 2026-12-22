@@ -51,11 +51,13 @@ enum : Dword {
 constexpr Dword DXT1 = fourcc('D','X','T','1'), DXT2 = fourcc('D','X','T','2'), DXT3 = fourcc('D','X','T','3');
 constexpr Dword DXT4 = fourcc('D','X','T','4'), DXT5 = fourcc('D','X','T','5');
 constexpr Dword YUY2 = fourcc('Y','U','Y','2'), UYVY = fourcc('U','Y','V','Y');
+constexpr Dword NV12 = fourcc('N','V','1','2'), YV12 = fourcc('Y','V','1','2');
 
 enum class Convert : std::uint8_t { None, R5G6B5, X1R5G5B5, A1R5G5B5, A4R4G4B4, X4R4G4B4, R8G8B8, A8, A4L4, R3G3B2, X8L8V8U8, L6V5U5 };
 enum FormatFlag : std::uint8_t {
     RenderTarget = 1, DepthFormat = 2, StencilFormat = 4, Block = 8, Display = 16, LockableDepth = 32,
-    Packed = 64 // 4:2:2 video, two pixels in four bytes; kept in guest memory and sampled as black
+    Packed = 64, // 4:2:2 video, two pixels in four bytes; kept in guest memory and sampled as black
+    Planar = 128 // 4:2:0 video, a plane of luminance and one or two of half the size; kept the same way
 };
 
 struct FormatInfo {
@@ -116,6 +118,8 @@ constexpr FormatInfo formats[] = {
     {D24FS8, metal::Format::Depth32Stencil8, Convert::None, 4, rgba, DepthFormat | StencilFormat},
     {YUY2, metal::Format::Bgra8, Convert::None, 2, rgba, Packed},
     {UYVY, metal::Format::Bgra8, Convert::None, 2, rgba, Packed},
+    {NV12, metal::Format::Bgra8, Convert::None, 1, rgba, Planar},
+    {YV12, metal::Format::Bgra8, Convert::None, 1, rgba, Planar},
 };
 
 const FormatInfo* format_info(Dword code) {
@@ -132,10 +136,11 @@ bool is_depth(Dword code) {
 Dword row_pitch(const FormatInfo& f, Dword width) {
     if (f.flags & Block) return ((width + 3) / 4) * f.bytes;
     if (f.flags & Packed) return ((width + 1) / 2) * 4;
+    if (f.flags & Planar) return (width + 7) & ~7u; // so that half of it is one of four bytes
     return (width * f.bytes + 3) & ~3u;
 }
 Dword row_count(const FormatInfo& f, Dword height) {
-    return (f.flags & Block) ? (height + 3) / 4 : height;
+    return (f.flags & Block) ? (height + 3) / 4 : (f.flags & Planar) ? height + (height + 1) / 2 : height;
 }
 Dword storage_pitch(const FormatInfo& f, Dword width) {
     if (f.flags & Block) return ((width + 3) / 4) * metal::element_bytes(f.storage);
@@ -1270,7 +1275,7 @@ struct Runtime::Impl {
         }
         if ((usage & 1) && !(f->flags & RenderTarget)) return not_available;
         if (resource == 4 && (f->flags & Block)) return not_available;
-        if ((f->flags & Packed) && (resource != 1 || usage)) return not_available;
+        if ((f->flags & (Packed | Planar)) && (resource != 1 || usage)) return not_available;
         if ((usage & 0x100000) && !(f->storage == metal::Format::R32F || f->storage == metal::Format::Rgba32F))
             return not_available; // vertex textures
         if (usage & 0x400) { // D3DUSAGE_AUTOGENMIPMAP
@@ -1491,7 +1496,7 @@ struct Runtime::Impl {
 
     void allocate_storage(Object& o, Dword levels, Dword layers) {
         const auto* f = format_info(o.format);
-        const bool system = o.pool == 2 || o.pool == 3 || (o.kind == VolumeTexture && (f->flags & Block)) || (f->flags & Packed);
+        const bool system = o.pool == 2 || o.pool == 3 || (o.kind == VolumeTexture && (f->flags & Block)) || (f->flags & (Packed | Planar));
         o.dirty_rect = {0, 0, std::int32_t(o.width), std::int32_t(o.height)};
         if (system || o.pool == 1) {
             // System memory: contiguous D3D-layout levels in guest memory.
@@ -1688,10 +1693,10 @@ struct Runtime::Impl {
         if (area) {
             r = memory.read<Rect>(area);
             // Compressed and packed YUV locks outside the default pool are not validated.
-            const bool loose = lax || ((f->flags & (Block | Packed)) && s.pool != 0);
+            const bool loose = lax || ((f->flags & (Block | Packed | Planar)) && s.pool != 0);
             if (!loose && (r.left < 0 || r.top < 0 || r.left >= r.right || r.top >= r.bottom ||
                 r.right > std::int32_t(s.width) || r.bottom > std::int32_t(s.height))) return invalid_call;
-            if ((f->flags & Packed) && !loose && ((r.left & 1) || ((r.right & 1) && r.right != std::int32_t(s.width))))
+            if ((f->flags & (Packed | Planar)) && !loose && ((r.left & 1) || ((r.right & 1) && r.right != std::int32_t(s.width))))
                 return invalid_call;
             if ((f->flags & Block) && !loose && ((r.left | r.top) & 3 ||
                 ((r.right & 3) && r.right != std::int32_t(s.width)) || ((r.bottom & 3) && r.bottom != std::int32_t(s.height))))
@@ -1759,6 +1764,7 @@ struct Runtime::Impl {
         if (width > 8192 || height > 8192) return invalid_call;
         if ((f->flags & Block) && ((width | height) & 3)) return invalid_call;
         if ((f->flags & Packed) && pool != 3) return invalid_call;
+        if (f->flags & Planar) return invalid_call;
         const auto max_levels = Dword(std::bit_width(std::max({width, height, depth})));
         if (usage & 0x400) {
             if (pool == 2) return invalid_call;
@@ -3180,6 +3186,21 @@ struct Runtime::Impl {
             return;
         }
         const auto w = from.right - from.left;
+        if (f.flags & Planar) {
+            const auto from_height = src.size() / src_pitch * 2 / 3, to_height = dst.size() / dst_pitch * 2 / 3;
+            const auto rows = (from.bottom - from.top + 1) / 2, columns = (w + 1) / 2;
+            const auto from_at = from_height * src_pitch, to_at = to_height * dst_pitch;
+            for (std::int32_t row = 0; row < rows; ++row) {
+                const auto a = std::size_t(from.top / 2 + row), b = std::size_t(y / 2 + row);
+                if (f.code == NV12) {
+                    std::memcpy(dst.data() + to_at + b * dst_pitch + std::size_t(x / 2) * 2, src.data() + from_at + a * src_pitch + std::size_t(from.left / 2) * 2, std::size_t(columns) * 2);
+                    continue;
+                }
+                for (std::size_t plane = 0; plane < 2; ++plane)
+                    std::memcpy(dst.data() + to_at + (plane * ((to_height + 1) / 2) + b) * (dst_pitch / 2) + x / 2,
+                                src.data() + from_at + (plane * ((from_height + 1) / 2) + a) * (src_pitch / 2) + from.left / 2, std::size_t(columns));
+            }
+        }
         for (std::int32_t row = 0; row < from.bottom - from.top; ++row)
             std::memcpy(dst.data() + std::size_t(y + row) * dst_pitch + std::size_t(x) * f.bytes,
                         src.data() + std::size_t(from.top + row) * src_pitch + std::size_t(from.left) * f.bytes,
@@ -3296,6 +3317,33 @@ struct Runtime::Impl {
         return ok;
     }
 
+    // A video surface as pixels of four bytes. BT.601 with a reduced range, as drivers read them.
+    static std::vector<std::byte> decode_video(const FormatInfo& f, const std::vector<std::byte>& in, Dword pitch, Dword width, Dword height) {
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(in.data());
+        const auto chroma = std::size_t(pitch) * height, second = chroma + std::size_t(pitch / 2) * ((height + 1) / 2);
+        std::vector<std::byte> out(std::size_t(width) * height * 4);
+        const auto part = [](int v) { return std::byte(std::clamp((v + 128) >> 8, 0, 255)); };
+        for (Dword y = 0; y < height; ++y) {
+            for (Dword x = 0; x < width; ++x) {
+                int l, u, v;
+                if (f.flags & Packed) {
+                    const auto* p = bytes + std::size_t(y) * pitch + std::size_t(x / 2) * 4;
+                    const int at = f.code == YUY2 ? 0 : 1;
+                    l = p[at + (x & 1) * 2], u = p[1 - at], v = p[3 - at];
+                } else {
+                    l = bytes[std::size_t(y) * pitch + x];
+                    const auto row = std::size_t(y / 2);
+                    if (f.code == NV12) u = bytes[chroma + row * pitch + (x & ~1u)], v = bytes[chroma + row * pitch + (x | 1)];
+                    else v = bytes[chroma + row * (pitch / 2) + x / 2], u = bytes[second + row * (pitch / 2) + x / 2];
+                }
+                const int c = 298 * (l - 16), d = u - 128, e = v - 128;
+                auto* q = out.data() + (std::size_t(y) * width + x) * 4;
+                q[0] = part(c + 516 * d), q[1] = part(c - 100 * d - 208 * e), q[2] = part(c + 409 * e), q[3] = std::byte{255};
+            }
+        }
+        return out;
+    }
+
     Va stretch_rect(Va source, Va source_rect, Va target, Va target_rect, Dword filter) {
         auto* src = find(source, Surface);
         auto* dst = find(target, Surface);
@@ -3338,6 +3386,18 @@ struct Runtime::Impl {
         const auto fw = from.right - from.left, fh = from.bottom - from.top;
         const auto tw = to.right - to.left, th = to.bottom - to.top;
         const bool linear = filter == 2 && (fw != tw || fh != th);
+        if ((sf->flags | df->flags) & (Packed | Planar)) {
+            if (sf->code == df->code) {
+                if (fw != tw || fh != th) return invalid_call;
+                copy_pixels(*sf, a, sp, from, b, dp, to.left, to.top);
+                store_surface(*dst, b);
+                return ok;
+            }
+            if (df->flags & (Packed | Planar)) return invalid_call;
+            a = decode_video(*sf, a, sp, src->width, src->height);
+            sp = src->width * 4;
+            sf = format_info(A8R8G8B8);
+        }
         auto texel = [&](std::int32_t x, std::int32_t y) {
             std::array<std::byte,16> px{};
             const auto* p = a.data() + std::size_t(y) * sp + std::size_t(x) * sf->bytes;
@@ -3391,6 +3451,27 @@ struct Runtime::Impl {
         if (area) {
             r = memory.read<Rect>(area);
             if (!fits(r, *s)) return invalid_call;
+        }
+        if (f->flags & (Packed | Planar)) { // the color has the parts of a pixel: 0xAAYYUUVV
+            const auto l = std::byte(color >> 16), u = std::byte(color >> 8), v = std::byte(color);
+            Dword pitch{};
+            auto bytes = surface_bytes(*s, pitch);
+            const auto chroma = std::size_t(pitch) * s->height, second = chroma + std::size_t(pitch / 2) * ((s->height + 1) / 2);
+            for (std::size_t y = r.top; y < std::size_t(r.bottom); ++y) {
+                for (std::size_t x = r.left; x < std::size_t(r.right); ++x) {
+                    if (f->flags & Packed) {
+                        auto* p = bytes.data() + y * pitch + x / 2 * 4;
+                        const auto at = f->code == YUY2 ? 0 : 1;
+                        p[at + (x & 1) * 2] = l, p[1 - at] = u, p[3 - at] = v;
+                        continue;
+                    }
+                    bytes[y * pitch + x] = l;
+                    if (f->code == NV12) bytes[chroma + y / 2 * pitch + (x & ~std::size_t{1})] = u, bytes[chroma + y / 2 * pitch + (x | 1)] = v;
+                    else bytes[chroma + y / 2 * (pitch / 2) + x / 2] = v, bytes[second + y / 2 * (pitch / 2) + x / 2] = u;
+                }
+            }
+            store_surface(*s, bytes);
+            return ok;
         }
         std::array<std::uint8_t,4> bgra{std::uint8_t(color), std::uint8_t(color >> 8), std::uint8_t(color >> 16), std::uint8_t(color >> 24)};
         std::array<std::byte,16> pixel{};

@@ -107,4 +107,40 @@ fetch scite https://www.scintilla.org/wscite570.zip \
     2a3913b267d1b243715751fa25231bf0dc0cee023823d12311358e08349133f9 zip
 fetch jpegview "$gh/sylikc/jpegview/releases/download/v1.3.46/JPEGView_1.3.46.zip" \
     ba71d5983b6c9e2dc55abbec0da53be54e67cf3251d6e9d2d8be82fe7d85bbe5 zip
+# Players, encoders, recorders and emulators (feat/media-dlls, second round).
+fetch ffmpeg https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip \
+    b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd zip
+fetch mpv "$gh/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-x86_64-20261210-git-afd386480c.7z" \
+    f91b579ecbbf620c7dcd4de100e5a79589fb5ea224e9d2e95c78c792d5eea63a zip
+fetch handbrake "$gh/HandBrake/HandBrake/releases/download/1.12.0/HandBrakeCLI-1.12.0-win-x86_64.zip" \
+    1b2e6b7dbd78e434d681a5171f779358ea0b4b73392fc182804c146bd37af4b7 zip
+fetch vlc https://get.videolan.org/vlc/3.0.24/win64/vlc-3.0.24-win64.zip \
+    fcf30850371ad10c9373cc4f0f4501e7dee49e3e9ae9f20c72fb2661a1ca6323 zip
+fetch scummvm https://downloads.scummvm.org/frs/scummvm/2026.4.0/scummvm-2026.4.0-win32-x86_64.zip \
+    fb60cfc0828ed86ef24a60c04b9390676493ab85892d81c56d1de90367d56736 zip
+# A freeware game from ScummVM's own download page.
+fetch lure "https://downloads.scummvm.org/frs/extras/Lure%20of%20the%20Temptress/lure-1.1.zip" \
+    f3178245a1483da1168c3a11e70b65d33c389f1f5df63d4f3a356886c1890108 zip
+scumm="$dir/scummvm/scummvm-2026.4.0-win32-x86_64"
+test -d "$scumm/lure" || cp -R "$dir/lure/lure" "$scumm/lure"
+fetch dosboxx "$gh/joncampbell123/dosbox-x/releases/download/dosbox-x-v2026.12.01/dosbox-x-vsbuild-win64-2026.12.01-portable.zip" \
+    631ec7d088e60695bedf567b02d586fc0d8217b6b144588a3992064200141ab6 zip
+fetch obs "$gh/obsproject/obs-studio/releases/download/33.0.3/OBS-Studio-33.0.3-Windows-x64.zip" \
+    18a68c325adbda6f6082d5281021a8d1e35a6432842800618e8690b71925c107 zip
+# Games with music for the MIDI synthesizer.
+fetch cdoom "$gh/chocolate-doom/chocolate-doom/releases/download/chocolate-doom-3.1.1/chocolate-doom-3.1.1-win64.zip" \
+    58c34c61ae954493fce5ff01fd553898240a0de25658aa97b43ac9510c49581f zip
+test -f "$dir/cdoom/freedoom1.wad" || cp "$dir/freedoom/freedoom-0.13.0/freedoom1.wad" "$dir/cdoom/"
+fetch ottd https://cdn.openttd.org/openttd-releases/16.0/openttd-16.0-windows-win64.zip \
+    db4a41bb5f5c4fa331a4fa0fd3a35222d3c61465351955c67001d701b435038a zip
+fetch opengfx https://cdn.openttd.org/opengfx-releases/8.0/opengfx-8.0-all.zip \
+    43a0c1dabf39cb865394f3a6cc36d4da5c10ecfaaf55652043104806810903be zip
+fetch opensfx https://cdn.openttd.org/opensfx-releases/1.0.3/opensfx-1.0.3-all.zip \
+    e0a218b7dd9438e701503b0f84c25a97c1c11b7c2f025323fb19d6db16ef3759 zip
+fetch openmsx https://cdn.openttd.org/openmsx-releases/0.4.2/openmsx-0.4.2-all.zip \
+    5a4277a2e62d87f2952ea5020dc20fb2f6ffafdccf9913fbf35ad45ee30ec762 zip
+base="$dir/ottd/openttd-16.0-windows-win64/baseset"
+test -f "$base/opengfx-8.0.tar" || cp "$dir/opengfx/opengfx-8.0.tar" "$dir/opensfx/opensfx-1.0.3.tar" "$base/"
+# The game looks for music outside of archives only.
+test -d "$base/openmsx-0.4.2" || tar xf "$dir/openmsx/openmsx-0.4.2.tar" -C "$base"
 echo "survey programs ready in $dir"

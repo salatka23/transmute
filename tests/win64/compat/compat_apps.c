@@ -62,11 +62,11 @@ int entry(void) {
     if (!synch || !GetProcAddress(synch, "WaitOnAddress") || !GetProcAddress(synch, "WakeByAddressAll") ||
         !GetModuleHandleW(W("kernelbase")) || !GetModuleHandleW(W("ntdll"))) return 6;
 
-    // winmm: no MIDI, mixer, joystick or wave input devices, and a timer that sets an event.
+    // winmm: the MIDI synthesizer, no mixer, joystick or input devices, and a timer that sets an event.
     u8 caps[256];
     u32 preferred = 7, flags = 7;
     handle fired = CreateEventW(0, 0, 0, 0);
-    if (get("winmm", "midiOutGetNumDevs")() || get("winmm", "midiInGetNumDevs")() ||
+    if (get("winmm", "midiOutGetNumDevs")() != 1 || get("winmm", "midiInGetNumDevs")() ||
         get("winmm", "mixerGetNumDevs")() || get("winmm", "midiInGetDevCapsA")(~0u, caps, 64) != 2 ||
         get("winmm", "waveInGetDevCapsW")(0, caps, 80) != 2 || get("winmm", "joyGetPosEx")(0, caps) != 167 ||
         get("winmm", "timeKillEvent")(5) != 97 || !get("winmm", "timeSetEvent")(10, 1, fired, 0, 0x10) ||

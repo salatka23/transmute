@@ -16,9 +16,6 @@ struct Export { Name library, name; };
 
 constexpr Export exports[] = {
     {"kernel32.dll","AttachConsole"}, {"kernel32.dll","FlushFileBuffers"},
-    {"user32.dll","RegisterRawInputDevices"}, {"user32.dll","GetRegisteredRawInputDevices"},
-    {"user32.dll","GetRawInputDeviceList"}, {"user32.dll","GetRawInputData"},
-    {"user32.dll","GetRawInputDeviceInfoA"}, {"user32.dll","GetRawInputDeviceInfoW"}, {"user32.dll","GetRawInputBuffer"},
     {"shell32.dll","SetCurrentProcessExplicitAppUserModelID"},
     {"shell32.dll","SHGetPropertyStoreForWindow"},
     {"user32.dll","RegisterTouchWindow"}, {"user32.dll","UnregisterTouchWindow"}, {"user32.dll","IsTouchWindow"},
@@ -54,19 +51,6 @@ std::optional<Va> dispatch(Name library, Name name, Call& c) {
         c.error(error_invalid_handle);
         return 0;
     }
-    // Raw input: registration succeeds, but an offscreen session has no
-    // HID devices, so no WM_INPUT is generated and no device is listed.
-    if (name=="RegisterRawInputDevices") {
-        const auto count=std::uint32_t(c.arg(1)), size=std::uint32_t(c.arg(2));
-        if (!c.arg(0) || !count || size!=16) { c.error(error_invalid_parameter); return 0; }
-        return 1;
-    }
-    if (name=="GetRegisteredRawInputDevices" || name=="GetRawInputDeviceList") {
-        if (!c.arg(1)) { c.error(error_invalid_parameter); return ~std::uint32_t{0}; }
-        c.memory.write<std::uint32_t>(c.arg(1),0);
-        return 0;
-    }
-    if (name.starts_with("GetRawInput")) { c.error(error_invalid_handle); return ~std::uint32_t{0}; }
     // Touch: windows may register, but there is no digitizer, so no
     // WM_TOUCH and no touch input handle ever exists.
     if (name=="RegisterTouchWindow" || name=="UnregisterTouchWindow") {

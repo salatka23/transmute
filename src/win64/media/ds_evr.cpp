@@ -1,9 +1,10 @@
 #include "win64/media/ds_video_renderer.hpp"
-#include "win64/media/mf_display.hpp"
+#include "win64/media/evr.hpp"
 
 // The enhanced video renderer as a filter. Its window belongs to the program,
-// which reaches the controls as services. Mixers and presenters of the program
-// and further streams are refused, as by the media sink of the same name.
+// which reaches the controls as services. A mixer or presenter of the program
+// does the work when there is one. Further streams are refused, as by the
+// media sink of the same name.
 namespace transmute::win64::media::ds {
 namespace {
 
@@ -14,16 +15,16 @@ struct EvrInput : RendererInput {
     std::vector<const Interface*> interfaces() const override { return {&pin_type, &input_type, &quality_type}; }
 };
 
-struct Evr : TimedRenderer, mf::Display {
+struct Evr : TimedRenderer, mf::Display, mf::EvrHost {
     std::optional<PictureReader> reader;
     std::optional<VideoFormat> video;
     Picture waiting;
-    bool still{}, drawn{};
+    bool still{}, drawn{}, clocked{}; // clocked: the parts of the program were told of a start
     Dword last_drawn{};
 
     std::vector<const Interface*> interfaces() const override {
         return {&filter_type, &evr_flags_type, &evr_config_type, &evr_service_type, &evr_renderer_type, &evr_events_type, &passing_seeking_type, &position_type, &filter_quality_type,
-                &mf::display_type, &mf::processor_type, &mf::mixer_bitmap_type, &mf::mixer_control_type, &mf::position_mapper_type};
+                &mf::display_type, &mf::processor_type, &mf::mixer_bitmap_type, &mf::mixer_control_type, &mf::position_mapper_type, &mf::service_lookup_type};
     }
     bool offers(const Interface& i) const override { return !hidden(i); }
     void setup(Context& x) {
@@ -38,12 +39,20 @@ struct Evr : TimedRenderer, mf::Display {
         reader = open_kind(in->format);
         const auto before = std::exchange(video, VideoFormat::parse(in->format));
         if (!reader || !video) return e_type_not_accepted;
+        if (joined()) return describe(x);
         if (before && before->bitmap.width == video->bitmap.width && rows(before->bitmap) == rows(video->bitmap)) return s_ok;
         shown = {};
         if (state != State::stopped) notify(x, ec_video_size, Dword(video->bitmap.width) | rows(video->bitmap) << 16, 0);
         return s_ok;
     }
-    void lost(Context&) override { video.reset(), reader.reset(), waiting = {}, shown = {}; }
+    void lost(Context& x) override {
+        video.reset(), reader.reset(), waiting = {}, shown = {};
+        if (joined()) set_type(x, 0, nullptr);
+    }
+    void closing(Context& x) override {
+        TimedRenderer::closing(x);
+        leave(x);
+    }
     Dword refused(Dword hr) const override { return hr; }
 
     Dword arrived_sample(Context& x, SampleInfo& info) override {
@@ -64,6 +73,68 @@ struct Evr : TimedRenderer, mf::Display {
         if (waiting.width) show(x, waiting, info.start.value_or(0));
     }
 
+    // ---- With a mixer and a presenter ----
+
+    // Tells the mixer the type of the pictures.
+    Dword describe(Context& x) {
+        const Scratch am(x, Format::bytes);
+        in->format.write(x, am);
+        const auto type = mf::make_media_type(x);
+        auto hr = Dword(x.system("mfplat.dll", "MFInitMediaTypeFromAMMediaType", type->pointer(mf::media_type_type), am));
+        free_format(x, am, false);
+        if (!failed(hr)) hr = set_type(x, 0, &type->items);
+        x.core.release(x, *type);
+        return failed(hr) ? e_type_not_accepted : Dword(s_ok);
+    }
+    void host_event(Context& x, Dword code, Va first, Va second) override {
+        if (code == mf::ec_complete) return void(state == State::running ? TimedRenderer::finish(x) : void());
+        if (code != mf::ec_sample_needed) notify(x, code, first, second);
+    }
+    std::optional<mf::Time> host_time(Context& x) override { return stream_time(x); }
+    mf::ClockState host_state() const override {
+        return state == State::running ? mf::ClockState::running : state == State::paused ? mf::ClockState::paused : mf::ClockState::stopped;
+    }
+    Dword begin(Context& x) override {
+        if (joined()) message(x, mf::mfvp_begin);
+        return TimedRenderer::begin(x);
+    }
+    void run(Context& x) override {
+        TimedRenderer::run(x);
+        if (!joined()) return;
+        if (std::exchange(clocked, true)) clock_restart(x);
+        else clock_start(x, 0);
+    }
+    void halt(Context& x) override {
+        TimedRenderer::halt(x);
+        if (joined()) clock_pause(x);
+    }
+    void flush(Context& x) override {
+        TimedRenderer::flush(x);
+        if (joined()) message(x, mf::mfvp_flush);
+    }
+    void end(Context& x) override {
+        TimedRenderer::end(x);
+        if (std::exchange(clocked, false) && joined()) clock_stop(x);
+        if (joined()) message(x, mf::mfvp_end);
+    }
+    Dword receive(Context& x, SampleInfo& info) override {
+        if (!joined()) return TimedRenderer::receive(x, info);
+        const auto mine = generation;
+        const auto length = info.start && info.stop ? std::optional(*info.stop - *info.start) : std::nullopt;
+        const auto sample = mf::make_sample(x, read_array<Byte>(x.memory, info.data, info.size), info.start, length);
+        const auto hr = feed(x, 0, sample->pointer(mf::sample_type), [&] { return mine == generation && state != State::stopped; });
+        x.core.release(x, *sample);
+        if (failed(hr) || mine != generation) return failed(hr) ? hr : Dword(s_ok);
+        last_stop = info.stop;
+        arrive(x);
+        return s_ok;
+    }
+    // The presenter says when it has shown the last picture.
+    void finish(Context& x) override {
+        if (!joined()) return TimedRenderer::finish(x);
+        message(x, mf::mfvp_end_of_stream);
+    }
+
     bool typed() const override { return video.has_value(); }
     std::pair<Dword, Dword> native(Context&) const override {
         if (!video) return {};
@@ -78,11 +149,17 @@ struct Evr : TimedRenderer, mf::Display {
     Va GetMiscFlags(Context&) { return 1; } // AM_FILTER_MISC_FLAGS_IS_RENDERER
     Va SetNumberOfStreams(Context& x) { return x.u32(1) == 1 ? s_ok : x.u32(1) && x.u32(1) <= 16 ? e_not_impl : e_invalid_arg; }
     Va GetNumberOfStreams(Context& x) { return x.put(1, Dword{1}) ? s_ok : e_pointer; }
-    Va InitializeRenderer(Context& x) { return x.arg(1) || x.arg(2) ? e_not_impl : s_ok; }
+    Va InitializeRenderer(Context& x) {
+        if (state != State::stopped) return e_wrong_state;
+        if (!x.arg(1) && !x.arg(2)) return leave(x), s_ok;
+        if (const auto hr = join(x, shared_from_this(), x.arg(1), x.arg(2)); failed(hr)) return hr;
+        return video ? describe(x) : Dword(s_ok);
+    }
     Va Notify(Context& x) { return notify(x, x.u32(1), x.arg(2), x.arg(3)), s_ok; }
     Va GetService(Context& x) {
         if (!x.arg(1) || !x.arg(2) || !x.arg(3)) return e_pointer;
         x.put(3, Va{});
+        if (joined()) return service(x, x.id(1), x.id(2), x.arg(3));
         const auto* f = face(x.id(1), x.id(2));
         if (!f) return faces(x.id(1)).empty() ? unsupported_service : e_no_interface;
         x.put(3, Object::pointer(*f));

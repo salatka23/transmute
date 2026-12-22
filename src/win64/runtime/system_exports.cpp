@@ -191,7 +191,8 @@ bool Runtime::system_export(Name library, Name name) {
         constexpr Name runtime[]{"__intrinsic_setjmp","_setjmp","_setjmpex","longjmp","memcpy","memmove","memset","memcmp","__C_specific_handler","__C_specific_handler_noexcept","wcsstr",
                                  "memchr","strchr","strrchr","strstr","wcschr","wcsrchr",
                                  "__std_type_info_compare","__std_type_info_name","__std_type_info_destroy_list",
-                                 "__std_exception_copy","__std_exception_destroy","__std_terminate","_purecall"};
+                                 "__std_exception_copy","__std_exception_destroy","__std_terminate","_purecall",
+                                 "_set_purecall_handler","_get_purecall_handler","_SetWinRTOutOfMemoryExceptionCallback"};
         return contains(runtime,name);
     }
     if (library == "msvcp140.dll") {
@@ -285,7 +286,8 @@ bool Runtime::system_export(Name library, Name name) {
     if (Com::supports(name) || name == "PropVariantClear" || name == "PropVariantCopy" ||
         name == "FreePropVariantArray")
         return library == "ole32.dll";
-    if (Automation::supports(name)) return library == "oleaut32.dll";
+    if (Automation::supports(name))
+        return library == "oleaut32.dll" || (library == "ole32.dll" && name.ends_with("ErrorInfo")); // both have these
     if (DirectWrite::supports(name)) return library == "dwrite.dll";
     if (Uniscribe::supports(name)) return library == "usp10.dll";
     if (Direct2D::supports(name)) return library == "d2d1.dll";

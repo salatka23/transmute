@@ -83,6 +83,8 @@ void install_xstate(const Memory& memory, Va context, Cpu& cpu);
 void write_exception_record(Memory& memory, Va address, const SehException& record);
 SehException read_exception_record(const Memory& memory, Va address);
 
+// Whether the function at `pc` names an exception or termination handler.
+bool has_handler(const Memory& memory, const SehModule& module, Va pc);
 Va lookup_runtime_function(const Memory& memory, const SehModule& module, Va pc);
 SehFrame virtual_unwind(const Memory& memory, const SehModule& module, const Cpu& cpu,
                         Va function_entry = 0);

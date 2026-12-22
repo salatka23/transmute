@@ -21,12 +21,13 @@ struct AudioStats {
 
 // The built-in multimedia DLLs: Video for Windows (msvfw32, avifil32), the
 // Audio Compression Manager (msacm32), winmm, DirectInput and XInput. All of it runs
-// offscreen and offline: no host audio, camera or input device is
-// ever opened. See media/core.hpp for the object model the parts share.
+// offscreen and offline: no host audio or camera is ever opened, and game
+// controllers only when the runner was told to. See media/core.hpp for the object model the parts share.
 class Media {
 public:
-    // Sound takes as long as on a real device unless `instant_audio`.
-    Media(Memory& memory, VirtualMemory& vm, bool instant_audio);
+    // Sound takes as long as on a real device unless `instant_audio`. Game
+    // controllers are those of the "host", or what a file says, or none.
+    Media(Memory& memory, VirtualMemory& vm, bool instant_audio, std::string controllers);
     ~Media();
     Media(const Media&) = delete;
     Media& operator=(const Media&) = delete;
@@ -41,6 +42,7 @@ public:
     // Keys and mouse actions for DirectInput, and how to set the event of a
     // program that waits for them.
     void bind_input_signal(std::function<void(Va)> set_event);
+    void bind_input_claim(std::function<void(bool mouse, Va window)> claim); // for exclusive use
     void input(const InputEvent& event);
     // Offers the COM classes to CoCreateInstance.
     void add_classes(Com& com);

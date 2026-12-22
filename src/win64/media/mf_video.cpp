@@ -547,7 +547,8 @@ struct H264Encoder : ByteTransform, CodecSettings {
     void input_changed() override { flush(); }
     void output_changed() override {
         flush();
-        in.reset();
+        // The same picture may be set out anew: FFmpeg does it after the input.
+        if (in && (!out || accept_input(*in))) in.reset();
         if (out) settings.set(codec_mean_rate, out->u32(mt_bitrate, 0));
     }
     void setting_changed(const Guid&) override { if (ready.empty()) encoder.reset(); }

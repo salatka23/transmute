@@ -70,6 +70,12 @@ D entry(void) {
     CHECK(!GetConsoleMode(out,&mode) && GetLastError()==6 && SetStdHandle((D)-11,copy));
     H reader=CreateFileW(L"ConOut$",0x80000000,3,0,3,0,0);
     CHECK(reader!=(H)-1 && !WriteConsoleW(reader,L"!",1,&n,0) && GetLastError()==5);
+    // A console exists, so it can be "created" too, as freopen does it.
+    for (D how=1;how<5;++how) {
+        H same=CreateFileW(L"CONOUT$",0x40000000,3,0,how,0x80,0);
+        CHECK(same!=(H)-1 && CloseHandle(same));
+    }
+    CHECK(CreateFileW(L"CONIN$",0x80000000,3,0,0,0x80,0)==(H)-1 && GetLastError()==87);
     CHECK(!WriteConsoleW(in,L"!",1,&n,0) && GetLastError()==6);
     CHECK(!ReadConsoleW(copy,text,4,&n,0) && GetLastError()==6);
 

@@ -182,7 +182,7 @@ struct MemoryBuffer : Object {
 };
 std::shared_ptr<MemoryBuffer> make_buffer(Context& x, Dword size, Dword alignment = 0);
 
-extern const Interface sample_type;
+extern const Interface sample_type, tracked_type;
 struct Sample : Object, Attributes {
     Dword flags{};
     std::optional<Time> time, duration;
@@ -200,6 +200,12 @@ struct TrackedSample : Sample {
     std::vector<const Interface*> interfaces() const override;
     bool reclaimed(Context& x) override;
     Va SetAllocator(Context&);
+};
+// One that a presenter can ask for the picture of a certain time.
+struct DesiredSample : TrackedSample {
+    std::optional<std::pair<Time, Time>> desired; // time and duration
+    std::vector<const Interface*> interfaces() const override;
+    Va GetDesiredSampleTimeAndDuration(Context&), SetDesiredSampleTimeAndDuration(Context&), Clear(Context&);
 };
 // A sample with one buffer that holds `data`.
 std::shared_ptr<Sample> make_sample(Context& x, std::span<const Byte> data, std::optional<Time> time = {}, std::optional<Time> duration = {});
@@ -312,13 +318,18 @@ extern const Interface byte_stream_type;
 class StreamReader {
     Ptr stream_;
     Va size_{};
+    bool distant_{};
     Va start_{}; // of the bytes kept from the last read
     std::vector<Byte> kept_;
     std::size_t fetch(Context& x, Va at, std::span<Byte> out);
 public:
     StreamReader(Context& x, Va stream);
     Va stream() const { return stream_.get(); }
+    // More than any file has when nobody knows the size, as in a transmission.
     Va size() const { return size_; }
+    static constexpr Va unknown_size = Va{1} << 62;
+    // Whether what lies ahead still has to come from a network.
+    bool distant() const { return distant_; }
     // Less than asked for at the end.
     std::vector<Byte> bytes(Context& x, Va at, std::size_t count);
 };

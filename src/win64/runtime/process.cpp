@@ -308,6 +308,7 @@ struct ProcessApi::Impl {
     Va limit;
     Environment* environment;
     bool wait_children{}, host_network{}, trace_children{}, instant_audio{};
+    std::string controllers;
     std::function<std::string()> network_group;
     std::vector<std::string> d3d_routes;
     std::vector<ChildPtr> supervised;
@@ -582,7 +583,9 @@ struct ProcessApi::Impl {
         if (device == Console::Device::none) return std::nullopt;
         if (!console && console_subsystem) console = std::make_shared<Console>();
         if (!console) throw FileError(6,"guest has no console");
-        if (Dword(call.arg(4)) != 3) throw FileError(87,"console requires OPEN_EXISTING");
+        // A console always exists, so every way to create or open it means the
+        // same: freopen passes OPEN_ALWAYS or CREATE_ALWAYS.
+        if (const auto how = Dword(call.arg(4)); how < 1 || how > 4) throw FileError(87,"invalid console disposition");
         Object item{};
         item.console = console;
         item.device = device;
@@ -1155,6 +1158,10 @@ struct ProcessApi::Impl {
             arguments.push_back("--audio");
             arguments.push_back("instant");
         }
+        if (!controllers.empty()) {
+            arguments.push_back("--controllers");
+            arguments.push_back(controllers);
+        }
         for (const auto& route : d3d_routes) {
             arguments.push_back("--d3d");
             arguments.push_back(route);
@@ -1574,6 +1581,7 @@ void ProcessApi::inherit_network(bool host, std::function<std::string()> group) 
     impl_->network_group = std::move(group);
 }
 void ProcessApi::inherit_audio(bool instant) { impl_->instant_audio = instant; }
+void ProcessApi::inherit_controllers(std::string source) { impl_->controllers = std::move(source); }
 void ProcessApi::inherit_d3d(std::vector<std::string> routes) { impl_->d3d_routes = std::move(routes); }
 void ProcessApi::bind_events(std::function<std::function<void()>(Va)> events) {
     impl_->named.bind_events(std::move(events));

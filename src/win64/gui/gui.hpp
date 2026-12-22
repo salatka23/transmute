@@ -34,6 +34,7 @@ struct GuiCommand {
     std::uint32_t message;
     Va wparam;
     std::optional<std::u16string> expected_row{};
+    std::uint32_t delay{}; // milliseconds from the time the target could take it
 };
 
 struct GuiStats {
@@ -129,6 +130,9 @@ public:
     // DirectInput reads devices, not messages. `observe` runs inside USER
     // and must not call back into it.
     void observe_input(std::function<void(const InputEvent&)> observe);
+    // While `window` is in front, no messages come from the mouse or the
+    // keyboard, and the pointer is hidden. Zero ends that.
+    void claim_input(bool mouse, Va window);
 
     void script(std::vector<GuiCommand> commands);
     std::size_t pending_script() const;

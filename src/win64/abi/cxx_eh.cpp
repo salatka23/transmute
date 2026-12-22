@@ -19,6 +19,12 @@ struct ActiveCatch {
     // funclet. Its stack and nonvolatiles differ from the parent function.
     Va containing_entry;
     const Cpu& containing_context;
+    Va containing_stack;
+    // Set for a catch without a frame handler of its own, as MSVC writes it
+    // for __CxxFrameHandler4 when nothing in the catch needs cleaning up:
+    // the call in the containing frame that threw. The frame is passed again
+    // at this place, in the state of the catch.
+    Va passed_at;
 };
 
 namespace {
@@ -453,10 +459,14 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks,bool fh4) {
     const auto dispatch=t.memory.read<std::array<Va,10>>(c.arg(3));
     const auto target=dispatch[4];
     const auto function_rva=t.memory.read<Word>(dispatch[2]);
-    const Frame frame(t.memory,hooks,dispatch[0],dispatch[1],dispatch[7],function_rva,fh4);
+    Frame frame(t.memory,hooks,dispatch[0],dispatch[1],dispatch[7],function_rva,fh4);
     const auto function=frame.image.module.base+function_rva;
     auto active=t.active_catch;
-    while (active && active->proc!=function) active=active->previous;
+    const auto passes=[&](const ActiveCatch& scope) {
+        return scope.passed_at && scope.passed_at==dispatch[0] && scope.containing_stack==stack;
+    };
+    while (active && active->proc!=function && !passes(*active)) active=active->previous;
+    if (active && passes(*active)) frame.state=active->catch_state;
     const auto parent=active ? active->frame : stack;
     if (record.flags&2) {
         frame.cleanup(t,parent,record.flags&0x20,target,active,record);
@@ -468,7 +478,7 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks,bool fh4) {
         // throws, the C++ exception replaces this one from the fault site.
         const auto& translator=t.se_translator;
         if (record.code!=exception_code && translator.handler && translator.pointers && t.exception_depth &&
-            t.exception_depth<=12 && std::ranges::any_of(frame.tries,[&](const TryBlock& b) {
+            t.exception_depth<=t.exception_limit && std::ranges::any_of(frame.tries,[&](const TryBlock& b) {
                 return frame.state>=b.low && frame.state<=b.high; })) {
             const auto pointers=translator.pointers+16*(t.exception_depth-1);
             t.memory.write(pointers,std::array<Va,2>{c.arg(0),c.arg(2)});
@@ -479,14 +489,14 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks,bool fh4) {
     const Thrown exception(t.memory,hooks,record);
     const auto selected=frame.select(exception);
     if (!selected) return 1;
-    if (!t.exception_origin || t.exception_depth>=12) malformed("no active exception frame");
+    if (!t.exception_origin || t.exception_depth>=t.exception_limit) malformed("no active exception frame");
     const auto proc=frame.image.code(selected->handler.proc);
 
     // Stay below the throw site while constructing the catch variable,
     // invoking destruction funclets and running the catch. Its return value
     // names the continuation in the original function, not a C++ result.
     auto next=*t.exception_origin;
-    const auto scratch=t.cpu.gs_base+0x4000+page_size*t.exception_depth++;
+    const auto scratch=t.exception_page();
     struct Restore { unsigned& depth; ~Restore() { --depth; } } restore{t.exception_depth};
     auto owner=next;
     if (active) owner=active->parent;
@@ -502,8 +512,13 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks,bool fh4) {
     }
     exception.bind(t,*selected,parent);
     unwind_seh(next,t.memory,record,hooks,scratch,stack,proc,0);
+    // A catch with a frame handler runs the cleanup of the whole function
+    // when it is left, so the walk goes on behind that function.
+    const bool handled=has_handler(t.memory,frame.image.module,proc);
+    auto passed=next;
+    passed.rip=dispatch[0];
     const ActiveCatch activation{t.active_catch,record,proc,parent,destroy,selected->state,
-                                 owner,dispatch[2],next};
+                                 owner,dispatch[2],next,stack,handled ? 0 : dispatch[0]};
     Va resume;
     {
         struct Reset {
@@ -517,7 +532,7 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks,bool fh4) {
             const auto pending=t.memory.read<Signed>(t.uncaught_cell);
             if (pending>0) t.memory.write<Signed>(t.uncaught_cell,pending-1);
         }
-        resume=t.call(proc,std::array<Va,2>{0,parent},true,&caller);
+        resume=t.call(proc,std::array<Va,2>{0,parent},true,handled ? &caller : &passed);
     }
     if (destroy) t.call(destroy,std::array<Va,1>{exception.object});
     // An FH4 catch may return an index into its continuation addresses.

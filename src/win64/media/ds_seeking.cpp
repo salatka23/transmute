@@ -95,9 +95,9 @@ Va Seeking::GetPreroll(Context&) { return e_not_impl; }
 
 Dword Passing::upstream(Context& x, Ptr& out) {
     const auto pin = passing_pin();
-    if (!pin) return e_not_connected;
+    if (!pin) return unconnected();
     const auto peer = connected_to(x, pin);
-    if (!peer) return e_not_connected;
+    if (!peer) return unconnected();
     return failed(x.query(peer.get(), iid_seeking, out)) ? e_not_impl : s_ok;
 }
 Va Passing::pass(Context& x, unsigned slot) {

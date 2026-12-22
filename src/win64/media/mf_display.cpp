@@ -27,39 +27,49 @@ const Interface* Display::face(const Guid& service, const Guid& interface) {
     return nullptr;
 }
 
+Rect Display::area(Context& x) const {
+    if (target) return *target;
+    const Scratch s(x, 16);
+    x.memory.write(s, Rect{});
+    x.user("GetClientRect", window, s);
+    return x.memory.read<Rect>(s);
+}
+Rect Display::fitted(const Rect& to, Dword w, Dword h) {
+    const auto width = to.right - to.left, height = to.bottom - to.top;
+    const auto scale = std::min(double(width) / w, double(height) / h);
+    const auto iw = Long(std::lround(w * scale)), ih = Long(std::lround(h * scale));
+    Rect inner{to.left + (width - iw) / 2, to.top + (height - ih) / 2, 0, 0};
+    inner.right = inner.left + iw;
+    inner.bottom = inner.top + ih;
+    return inner;
+}
 void Display::draw(Context& x) {
     if (!window || shown.pixels.empty() || !Dword(x.user("IsWindow", window))) return;
-    auto to = target.value_or(Rect{});
-    if (!target) {
-        const Scratch s(x, 16);
-        x.memory.write(s, Rect{});
-        x.user("GetClientRect", window, s);
-        to = x.memory.read<Rect>(s);
-    }
-    auto inner = to;
+    const auto to = area(x);
+    if (to.right <= to.left || to.bottom <= to.top) return;
     const auto [w, h] = native(x);
-    const auto width = to.right - to.left, height = to.bottom - to.top;
-    if (width <= 0 || height <= 0) return;
-    if (aspect_mode & 1 && w && h) {
-        const auto scale = std::min(double(width) / w, double(height) / h);
-        const auto iw = Long(std::lround(w * scale)), ih = Long(std::lround(h * scale));
-        inner = {to.left + (width - iw) / 2, to.top + (height - ih) / 2, 0, 0};
-        inner.right = inner.left + iw;
-        inner.bottom = inner.top + ih;
-    }
+    auto inner = aspect_mode & 1 && w && h ? fitted(to, w, h) : to;
     const auto iw = float(inner.right - inner.left), ih = float(inner.bottom - inner.top);
     inner = {inner.left + Long(std::lround(place.left * iw)), inner.top + Long(std::lround(place.top * ih)), inner.left + Long(std::lround(place.right * iw)),
              inner.top + Long(std::lround(place.bottom * ih))};
+    // What GDI cannot do is done here first.
+    if (changes_picture() && inner.right > inner.left && inner.bottom > inner.top)
+        paint(x, to, inner, compose(shown, source, inner.right - inner.left, inner.bottom - inner.top), Share{});
+    else paint(x, to, inner, shown, source);
+}
+void Display::paint(Context& x, const Rect& to, const Rect& inner, const Picture& image, const Share& part) {
+    const Scratch s(x, 64 + 4 * image.pixels.size());
+    BitmapHeader header;
+    header.width = image.width;
+    header.height = -image.height;
+    header.bits = 32;
+    x.memory.write(s + 64, image.pixels.data(), 4 * image.pixels.size());
+    const auto fx = Long(part.left * float(image.width)), fy = Long(part.top * float(image.height));
+    const auto fw = Long(std::lround((part.right - part.left) * float(image.width))), fh = Long(std::lround((part.bottom - part.top) * float(image.height)));
+    const auto height = image.height;
     const auto dc = x.user("GetDC", window);
     if (!dc) return;
     const auto brush = x.gdi("CreateSolidBrush", border);
-    // What GDI cannot do is done here first.
-    Picture composed;
-    const bool own = changes_picture() && inner.right > inner.left && inner.bottom > inner.top;
-    if (own) composed = compose(shown, source, inner.right - inner.left, inner.bottom - inner.top);
-    const auto& image = own ? composed : shown;
-    const auto part = own ? Share{} : source;
-    const Scratch s(x, 64 + 4 * image.pixels.size());
     for (const auto& r : {Rect{to.left, to.top, to.right, inner.top}, Rect{to.left, inner.bottom, to.right, to.bottom},
                           Rect{to.left, inner.top, inner.left, inner.bottom}, Rect{inner.right, inner.top, to.right, inner.bottom}}) {
         if (r.left >= r.right || r.top >= r.bottom) continue;
@@ -67,17 +77,10 @@ void Display::draw(Context& x) {
         x.user("FillRect", dc, s, brush);
     }
     x.gdi("DeleteObject", brush);
-    BitmapHeader header;
-    header.width = image.width;
-    header.height = -image.height;
-    header.bits = 32;
     x.memory.write(s, header);
-    x.memory.write(s + 64, image.pixels.data(), 4 * image.pixels.size());
-    const auto fx = Long(part.left * float(image.width)), fy = Long(part.top * float(image.height));
-    const auto fw = Long(std::lround((part.right - part.left) * float(image.width))), fh = Long(std::lround((part.bottom - part.top) * float(image.height)));
     x.gdi("SetStretchBltMode", dc, 3); // COLORONCOLOR
     // The source rectangle of a top-down bitmap counts from its last row.
-    x.gdi("StretchDIBits", dc, inner.left, inner.top, inner.right - inner.left, inner.bottom - inner.top, fx, image.height - fy - fh, fw, fh, s + 64, Va(s), 0,
+    x.gdi("StretchDIBits", dc, inner.left, inner.top, inner.right - inner.left, inner.bottom - inner.top, fx, height - fy - fh, fw, fh, s + 64, Va(s), 0,
           0x00cc0020); // SRCCOPY
     x.user("ReleaseDC", window, dc);
 }
@@ -135,7 +138,8 @@ Va Display::GetVideoWindow(Context& x) { return x.put(1, window) ? s_ok : e_poin
 Va Display::RepaintVideo(Context& x) { return draw(x), s_ok; }
 Va Display::GetCurrentImage(Context& x) {
     if (!x.arg(1) || !x.arg(2) || !x.arg(3)) return e_pointer;
-    if (shown.pixels.empty()) return e_fail;
+    if (closed()) return e_shutdown;
+    if (shown.pixels.empty()) return e_invalid_request;
     BitmapHeader h;
     h.width = shown.width;
     h.height = shown.height;

@@ -257,6 +257,10 @@ win64_fixture(media_input SOURCE "${media_tests}/input.c" HEADERS "${api_header}
 add_test(NAME win64_m6_media_input COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/input.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_input.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_media_input PROPERTIES TIMEOUT 60)
+win64_fixture(media_devices SOURCE "${media_tests}/devices.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_devices COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/devices.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_devices.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_devices PROPERTIES TIMEOUT 240)
 win64_fixture(media_foundation SOURCE "${media_tests}/foundation.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
 add_test(NAME win64_m6_media_foundation COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/foundation.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_foundation.exe" "${CMAKE_CURRENT_BINARY_DIR}")
@@ -273,10 +277,22 @@ win64_fixture(media_play SOURCE "${media_tests}/play.c" HEADERS "${api_header}" 
 add_test(NAME win64_m6_media_play COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/play.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_play.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_media_play PROPERTIES TIMEOUT 240)
+win64_fixture(media_web SOURCE "${media_tests}/web.c" HEADERS "${api_header}" "${media_tests}/samples.h" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_web COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/web.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_web.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_web PROPERTIES TIMEOUT 240)
 win64_fixture(media_directshow SOURCE "${media_tests}/directshow.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
 add_test(NAME win64_m6_media_directshow COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/directshow.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_directshow.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_media_directshow PROPERTIES TIMEOUT 240)
+win64_fixture(media_evr SOURCE "${media_tests}/evr.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_evr COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/evr.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_evr.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_evr PROPERTIES TIMEOUT 240)
+win64_fixture(media_amstream SOURCE "${media_tests}/amstream.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_amstream COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/amstream.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_amstream.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_amstream PROPERTIES TIMEOUT 240)
 win64_fixture(media_dsound SOURCE "${media_tests}/dsound.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
 add_test(NAME win64_m6_media_dsound COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/dsound.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_dsound.exe" "${CMAKE_CURRENT_BINARY_DIR}")
@@ -289,6 +305,10 @@ win64_fixture(media_wasapi SOURCE "${media_tests}/wasapi.c" HEADERS "${api_heade
 add_test(NAME win64_m6_media_wasapi COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/wasapi.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_wasapi.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_media_wasapi PROPERTIES TIMEOUT 120)
+win64_fixture(media_midi SOURCE "${media_tests}/midi.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_midi COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/midi.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_midi.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_midi PROPERTIES TIMEOUT 240)
 
 win64_fixture(nested HEADERS "${api_header}" LIBS "${kernel_lib}")
 add_dependencies(win64_fixture_nested win64_fixture_late64 win64_fixture_math64)
@@ -500,6 +520,8 @@ add_test(NAME win64_m3_cxx_runtime COMMAND "${Python3_EXECUTABLE}" -B "${abi_tes
 set_tests_properties(win64_m3_cxx_runtime PROPERTIES TIMEOUT 35)
 win64_fixture(unwind SOURCE "${guest_source}/unwind.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
 win64_integration(m3_unwind unwind)
+win64_fixture(consolidate SOURCE "${guest_source}/consolidate.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
+win64_integration(m3_consolidate consolidate)
 win64_fixture(target_context SOURCE "${guest_source}/target_context.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
 win64_integration(m3_target_context target_context)
 win64_fixture(foreign_unwind SOURCE "${guest_source}/foreign_unwind.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
@@ -1576,7 +1598,8 @@ foreach(lib vcr msvcp)
     win64_import_library(fh4_${lib} "${cxx_support_tests}")
 endforeach()
 win64_fixture(cxx_fh4 SOURCE "${cxx_support_tests}/fh4.S" FLAGS -Qunused-arguments
-    LIBS "${kernel_lib}" "${guest_dir}/fh4_vcr.lib" "${guest_dir}/fh4_msvcp.lib")
+    LIBS "${kernel_lib}" "${guest_dir}/fh4_vcr.lib" "${guest_dir}/fh4_msvcp.lib"
+         "${guest_dir}/cxx_support_vcr.lib")
 add_test(NAME win64_cxx_fh4 COMMAND "${Python3_EXECUTABLE}" -B "${crt_extra_tests}/crt_extra.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/cxx_fh4.exe" "${CMAKE_CURRENT_BINARY_DIR}" "FH4 OK\\n")
 set_tests_properties(win64_cxx_fh4 PROPERTIES TIMEOUT 120)

@@ -178,8 +178,9 @@ target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2
 target_sources(win64_runtime PRIVATE
     src/win64/media/core.cpp src/win64/media/dib.cpp src/win64/media/video_codecs.cpp src/win64/media/audio_codecs.cpp
     src/win64/media/vfw.cpp src/win64/media/drawdib.cpp src/win64/media/acm.cpp src/win64/media/guest_file.cpp src/win64/media/avi.cpp src/win64/media/avifile.cpp
-    src/win64/media/wave.cpp src/win64/media/winmm.cpp src/win64/media/mmio.cpp src/win64/media/player.cpp src/win64/media/mp3_object.cpp src/win64/media/mpeg_clip.cpp src/win64/media/mci.cpp src/win64/media/mciwnd.cpp
-    src/win64/media/dinput.cpp
+    src/win64/media/wave.cpp src/win64/media/midi_synth.cpp src/win64/media/midi.cpp src/win64/media/winmm.cpp src/win64/media/mmio.cpp src/win64/media/player.cpp src/win64/media/mp3_object.cpp src/win64/media/mpeg_clip.cpp src/win64/media/mci.cpp src/win64/media/mciwnd.cpp
+    src/win64/media/dinput.cpp src/win64/media/dinput_pad.cpp src/win64/media/joystick.cpp
+    src/win64/media/controllers.cpp src/win64/media/controllers_host.mm
     src/win64/media/xinput.cpp
     src/win64/media/capture.cpp
     src/win64/media/asf.cpp
@@ -199,6 +200,7 @@ target_sources(win64_runtime PRIVATE
     src/win64/media/mf_session.cpp
     src/win64/media/mf_mixing.cpp
     src/win64/media/mf_display.cpp
+    src/win64/media/evr_surface.cpp src/win64/media/evr_mixer.cpp src/win64/media/evr_presenter.cpp src/win64/media/evr_host.cpp
     src/win64/media/mfplay.cpp
     src/win64/media/network_list.cpp
     src/win64/media/ds.cpp
@@ -224,10 +226,16 @@ target_sources(win64_runtime PRIVATE
     src/win64/media/ds_video_renderer.cpp
     src/win64/media/ds_vmr.cpp
     src/win64/media/ds_evr.cpp
+    src/win64/media/am_multimedia.cpp
+    src/win64/media/am_filter.cpp
+    src/win64/media/am_stream.cpp
+    src/win64/media/am_audio.cpp
+    src/win64/media/am_draw.cpp
     src/win64/media/ds_window.cpp
     src/win64/media/mf_copier.cpp
     src/win64/media/mf_picture.cpp
     src/win64/media/mf_presentation.cpp
+    src/win64/media/mf_http.cpp
     src/win64/media/mf_source.cpp
     src/win64/media/mf_stream.cpp
     src/win64/media/mf_transform.cpp
@@ -252,7 +260,7 @@ target_sources(win64_runtime PRIVATE
     src/win64/media/xaudio2.cpp src/win64/media/xapo.cpp src/win64/media/x3daudio.cpp src/win64/media/mmdevice.cpp src/win64/media/audio_session.cpp
     src/win64/media/audio_client.cpp src/win64/media/dxva2.cpp)
 target_link_libraries(win64_runtime PRIVATE "-framework AudioToolbox" "-framework VideoToolbox" "-framework CoreMedia"
-    "-framework CoreVideo")
+    "-framework CoreVideo" "-framework GameController")
 # GDI+ flat API: the objects and their drawing, then the functions by topic.
 target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp
     src/win64/gui/gdiplus_path.cpp src/win64/gui/gdiplus_brush.cpp src/win64/gui/gdiplus_image.cpp
@@ -282,6 +290,7 @@ if(BUILD_TESTING)
     set_tests_properties(win64_gl_probe PROPERTIES SKIP_RETURN_CODE 77)
     win64_test(service_tests runtime/service_tests.cpp win64_runtime)
     win64_test(managed_io_tests runtime/managed_io_tests.cpp win64_runtime)
+    win64_test(midi_tests runtime/midi_tests.cpp win64_runtime)
     win64_test(wic_host com/wic_host.cpp win64_runtime)
     win64_test(presentation_tests gui/presentation_tests.cpp win64_runtime)
     set(presentation_home "${CMAKE_CURRENT_BINARY_DIR}/presentation-home")

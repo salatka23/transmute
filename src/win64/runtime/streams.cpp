@@ -381,9 +381,12 @@ struct Stream {
 
     void configure(Call& c) {
         const auto mode = static_cast<unsigned>(c.arg(2));
-        if (started || (mode != 0 && mode != 4 && mode != 0x40)) throw FileError(87,"invalid setvbuf mode");
+        if (mode != 0 && mode != 4 && mode != 0x40) throw FileError(87,"invalid setvbuf mode");
         const auto size = mode == 4 ? 0 : c.arg(3) & ~Va{1};
         if (mode != 4 && (size < 2 || size > INT_MAX)) throw FileError(87,"invalid setvbuf capacity");
+        // A stream in use is flushed first. What a pipe has read ahead stays.
+        if (started) flush();
+        if (used != consumed || queued) return;
         auto address = size ? c.arg(1) : 0;
         if (size && !address) {
             address = process->vm.allocate(size);

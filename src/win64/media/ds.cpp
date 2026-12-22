@@ -610,17 +610,64 @@ Dword OutputPin::deliver(Context& x, Va sample) {
     return Dword(x.invoke(to.get(), 6, sample));
 }
 
+namespace {
+// The type a buffer asks for, when its allocator attached one.
+std::optional<Format> asked_of(Context& x, Va sample) {
+    Scratch cell(x, 8);
+    x.memory.write(cell, Va{});
+    if (Dword(x.invoke(sample, 13, cell)) != s_ok) return {};
+    const auto type = x.memory.read<Va>(cell);
+    if (!type) return {};
+    auto f = Format::read(x.memory, type);
+    free_format(x, type, true);
+    return f;
+}
+
+// Puts an uncompressed picture into a buffer that wants its rows elsewhere: in
+// the other order, further apart or inside a larger picture, as a surface does.
+// Gives the bytes that the whole picture has, or nothing when it fits as it is.
+std::optional<Dword> place_rows(Context& x, Va to, Dword room, std::span<const Byte> data, const Format& own, const Format& asked) {
+    if (own.major != major_video || asked.sub != own.sub) return {};
+    const auto a = VideoFormat::parse(own), b = VideoFormat::parse(asked);
+    if (!a || !b || (a->bitmap.compression != bi_rgb && a->bitmap.compression != bi_bitfields) || a->bitmap.bits < 8 || a->bitmap.bits != b->bitmap.bits) return {};
+    if (a->bitmap.width == b->bitmap.width && a->bitmap.height == b->bitmap.height) return {};
+    struct Layout { std::int64_t stride, rows; bool up; };
+    const auto layout = [](const BitmapHeader& h) {
+        return Layout{(std::int64_t(h.width) * h.bits + 31) / 32 * 4, std::abs(std::int64_t(h.height)), h.height > 0};
+    };
+    const auto from = layout(a->bitmap), into = layout(b->bitmap);
+    const auto& r = b->target;
+    const std::int64_t left = std::max<Long>(r[0], 0), top = std::max<Long>(r[1], 0), pixel = a->bitmap.bits / 8;
+    const auto width = std::min<std::int64_t>(a->bitmap.width, (r[2] > r[0] ? r[2] : b->bitmap.width) - left) * pixel;
+    const auto height = std::min(from.rows, (r[3] > r[1] ? std::int64_t(r[3]) : into.rows) - top);
+    for (std::int64_t y = 0; width > 0 && y < height; ++y) {
+        const auto source = (from.up ? from.rows - 1 - y : y) * from.stride;
+        const auto target = (into.up ? into.rows - 1 - top - y : top + y) * into.stride + left * pixel;
+        if (source + width > std::int64_t(data.size()) || target < 0 || target + width > std::int64_t(room)) continue;
+        x.memory.write(to + Va(target), data.data() + source, std::size_t(width));
+    }
+    return Dword(std::min<std::int64_t>(into.stride * into.rows, room));
+}
+} // namespace
+
 Dword OutputPin::deliver(Context& x, std::span<const Byte> data, SampleInfo info) {
     do {
         Ptr sample;
         if (const auto hr = get_buffer(x, sample); failed(hr)) return hr;
         const auto room = Dword(x.invoke(sample.get(), 4));
         if (!room) return e_overflow;
-        const auto part = data.first(std::min<std::size_t>(room, data.size()));
+        auto part = data.first(std::min<std::size_t>(room, data.size()));
         Scratch cell(x, 8);
         x.invoke(sample.get(), 3, cell);
-        x.memory.write(x.memory.read<Va>(cell), part.data(), part.size());
-        x.invoke(sample.get(), 12, part.size());
+        const auto to = x.memory.read<Va>(cell);
+        const auto asked = format.major == major_video ? asked_of(x, sample.get()) : std::nullopt;
+        if (const auto placed = asked ? place_rows(x, to, room, data, format, *asked) : std::nullopt) {
+            x.invoke(sample.get(), 12, *placed);
+            part = data;
+        } else {
+            x.memory.write(to, part.data(), part.size());
+            x.invoke(sample.get(), 12, part.size());
+        }
         describe_sample(x, sample.get(), info);
         if (const auto hr = deliver(x, sample.get()); hr != s_ok) return hr;
         data = data.subspan(part.size());

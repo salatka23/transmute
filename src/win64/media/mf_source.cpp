@@ -1,4 +1,5 @@
 #include "win64/media/container.hpp"
+#include "win64/media/mf_stream.hpp"
 #include "win64/media/registry.hpp"
 
 #include <algorithm>
@@ -74,6 +75,7 @@ struct MediaSource : Object, Events {
     float rate{1};
     bool thin{};
     bool ended{};
+    bool seekable{true};
     Dword work{}; // the queue that reads the file, in order
     std::vector<const Interface*> interfaces() const override;
 
@@ -90,7 +92,7 @@ struct MediaSource : Object, Events {
 
     Va GetCharacteristics(Context& x) {
         if (down()) return e_shutdown;
-        return x.put(1, Dword(2 | 4)) ? s_ok : e_pointer; // it can seek and pause
+        return x.put(1, Dword(seekable ? 2 | 4 : 4)) ? s_ok : e_pointer; // it can seek and pause
     }
     Va CreatePresentationDescriptor(Context& x) {
         if (down()) return e_shutdown;
@@ -367,6 +369,16 @@ Scratch guest_text(Context& x, const std::u16string& text) {
     return s;
 }
 
+// The byte stream for a URL or a path.
+Dword open_url(Context& x, const std::u16string& url, Dword flags, Ptr& out) {
+    const auto scheme = scheme_of(url);
+    if (is_web_scheme(scheme)) return flags & 0x20000 ? e_not_impl : open_web_stream(x, url, out);
+    if (scheme == u"httpt" || scheme == u"httpu") return e_byte_stream_type; // tunnels for streaming, long gone
+    const auto path = scheme.empty() ? std::optional(url) : url_path(x, url);
+    if (!path) return e_scheme;
+    return open_file_stream(x, flags & 0x20000 ? flags & 0x10000 ? 3 : 2 : 1, 0, 0, *path, out);
+}
+
 } // namespace
 
 Dword create_source(Context& x, Va byte_stream, Ptr& out) {
@@ -375,6 +387,10 @@ Dword create_source(Context& x, Va byte_stream, Ptr& out) {
     const auto source = x.core.make<MediaSource>();
     out = Ptr::take(source->pointer(source_type));
     source->bytes = Ptr::add(x, byte_stream);
+    {
+        const Scratch s(x, 4);
+        if (!failed(Dword(x.invoke(byte_stream, 3, s)))) source->seekable = x.memory.read<Dword>(s) & can_seek;
+    }
     std::vector<Ptr> descriptors;
     std::array<bool, 2> chosen{};
     std::vector<bool> select;
@@ -401,7 +417,7 @@ Dword create_source(Context& x, Va byte_stream, Ptr& out) {
     Items about;
     const Scratch s(x, 8);
     if (!failed(Dword(x.invoke(byte_stream, 4, s)))) about.set(pd_file_size, Value::u64(x.memory.read<Va>(s)));
-    about.set(pd_duration, Value::u64(Va(container->duration)));
+    if (container->duration || source->seekable) about.set(pd_duration, Value::u64(Va(container->duration)));
     about.set(pd_mime_type, Value::string(std::u16string(container->mime)));
     source->presentation = make_presentation(x, std::move(descriptors), std::move(about));
     for (std::size_t i = 0; i < select.size(); ++i)
@@ -445,13 +461,7 @@ Dword resolve_url(Context& x, const std::u16string& url, Dword flags, Va propert
     if ((flags & resolve_no_local) || scheme.empty() ||
         failed(try_locals(x, x.core.state<Handlers>().schemes, iid_scheme_handler, [&](const auto& l) { return l.key == scheme || l.key == scheme + u":"; },
                           {Va(name), flags, properties}, kind, made))) {
-        std::u16string path = url;
-        if (!scheme.empty()) {
-            const auto file = url_path(x, url);
-            if (!file) return e_scheme;
-            path = *file;
-        }
-        if (const auto hr = open_file_stream(x, flags & 0x20000 ? flags & 0x10000 ? 3 : 2 : 1, 0, 0, path, made); failed(hr)) return hr;
+        if (const auto hr = open_url(x, url, flags, made); failed(hr)) return hr;
         kind = object_bytes;
     }
     if (kind == object_bytes && !(flags & resolve_bytes)) return resolve_stream(x, made.get(), url, flags & ~Dword(resolve_keep_stream), properties, type, out);
@@ -549,25 +559,24 @@ std::vector<const Interface*> Resolver::interfaces() const { return {&resolver_t
 
 // ---- Handlers as classes -----------------------------------------------
 
-struct FileScheme : Object {
+// For files and for web addresses.
+struct UrlScheme : Object {
     std::vector<const Interface*> interfaces() const override;
     Va BeginCreateObject(Context& x) {
         if (!x.arg(1)) return e_pointer;
         return begin(x, x.arg(4), x.arg(5), x.arg(6), [url = x.text(x.arg(1), true), flags = x.u32(2)](Context& x, Made& m) {
-            const auto path = scheme_of(url).empty() ? std::optional(url) : url_path(x, url);
-            if (!path) return e_scheme;
             m.type = object_bytes;
-            return open_file_stream(x, flags & 0x20000 ? flags & 0x10000 ? 3 : 2 : 1, 0, 0, *path, m.object);
+            return open_url(x, url, flags, m.object);
         });
     }
     Va EndCreateObject(Context& x) { return end(x, 1); }
     Va CancelObjectCreation(Context& x) { return cancel(x); }
 };
 constexpr Method scheme_methods[] = {
-    MEDIA_METHOD(FileScheme, BeginCreateObject), MEDIA_METHOD(FileScheme, EndCreateObject), MEDIA_METHOD(FileScheme, CancelObjectCreation),
+    MEDIA_METHOD(UrlScheme, BeginCreateObject), MEDIA_METHOD(UrlScheme, EndCreateObject), MEDIA_METHOD(UrlScheme, CancelObjectCreation),
 };
 constexpr Interface scheme_type{"IMFSchemeHandler", iid_scheme_handler, nullptr, scheme_methods};
-std::vector<const Interface*> FileScheme::interfaces() const { return {&scheme_type}; }
+std::vector<const Interface*> UrlScheme::interfaces() const { return {&scheme_type}; }
 
 struct StreamHandler : Object {
     std::vector<const Interface*> interfaces() const override;
@@ -589,9 +598,10 @@ constexpr Method handler_methods[] = {
 constexpr Interface handler_type{"IMFByteStreamHandler", iid_byte_stream_handler, nullptr, handler_methods};
 std::vector<const Interface*> StreamHandler::interfaces() const { return {&handler_type}; }
 
+std::shared_ptr<Object> make_scheme(Context& x) { return x.core.make<UrlScheme>(); }
 std::shared_ptr<Object> make_stream_handler(Context& x) { return x.core.make<StreamHandler>(); }
 constexpr Class classes[] = {
-    {class_file_scheme, [](Context& x) -> std::shared_ptr<Object> { return x.core.make<FileScheme>(); }},
+    {class_file_scheme, make_scheme}, {class_http_scheme, make_scheme}, {class_net_scheme, make_scheme},
     {class_mp4_handler, make_stream_handler}, {class_avi_handler, make_stream_handler}, {class_mp3_handler, make_stream_handler},
     {class_wave_handler, make_stream_handler},
 };
@@ -624,7 +634,7 @@ Va mime_types(Context& x) {
     return text_list(x, all);
 }
 Va schemes(Context& x) {
-    constexpr std::u16string_view all[]{u"file"};
+    constexpr std::u16string_view all[]{u"file", u"http", u"httpd", u"https", u"httpsd", u"mms"};
     return text_list(x, all);
 }
 // There are no cameras or microphones.
