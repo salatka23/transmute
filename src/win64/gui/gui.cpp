@@ -4672,7 +4672,6 @@ struct Gui::Impl {
             win->outer = win->screen = placed(info.x, info.y, info.width, info.height);
             win->area = {0, 0, win->outer.right - win->outer.left, win->outer.bottom - win->outer.top};
         }
-        order.insert(child && !(win->style & maximized) ? order.end() : order.begin(), win->hwnd);
         const Word state = child ? 0 : win->style & (minimized | maximized);
         if (sizable(win->style)) {
             // CREATESTRUCT keeps the size the program asked for.
@@ -4695,6 +4694,11 @@ struct Gui::Impl {
             return 0;
         }
         if (win->destroying) return 0;
+        // Only now do the parent and the siblings see it. MFC's splitter takes
+        // the edge from its parent during WM_NCCREATE. The parent then lays out
+        // its children, and this one is not ready for a size.
+        if (std::ranges::find(order, win->hwnd) == order.end())
+            order.insert(child && !(win->style & maximized) ? order.end() : order.begin(), win->hwnd);
         const auto client = client_rect(c, win, win->outer);
         if (win->destroying) return 0;
         set_client(win, client);
