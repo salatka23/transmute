@@ -8,7 +8,10 @@
 //    running its "destroy object" and "destroy object through pointer"
 //    unwind actions in state order;
 //  - catch(...) whose funclet returns continuation index 1 of two
-//    image-relative continuation addresses.
+//    image-relative continuation addresses;
+//  - a rethrow from a catch that has no frame handler itself: MSVC leaves it
+//    out when nothing in the catch needs cleaning up. The object of the
+//    surrounding function is destroyed and its outer try block catches.
 // Compressed integers here use the 1-byte form (value << 1) or the 5-byte
 // form (0x0f followed by a 32-bit value).
 .intel_syntax noprefix
@@ -89,7 +92,8 @@ main_cont_b:
     cmp dword ptr [rip+inner_caught], 0
     mov eax, 19
     jne main_out
-    xor eax, eax
+    mov dword ptr [rip+log_count], 0
+    call fh4_rethrow
 main_out:
     add rsp, 64
     pop rbx
@@ -127,6 +131,85 @@ catch_b:
     .seh_endprologue
     inc dword ptr [rip+caught_all]
     mov eax, 1
+    add rsp, 32
+    pop rbp
+    ret
+.seh_endproc
+
+// ----------------------------------------------------------- fh4_rethrow
+.seh_proc fh4_rethrow
+fh4_rethrow:
+    push rbx
+    .seh_pushreg rbx
+    sub rsp, 64
+    .seh_stackalloc 64
+    .seh_endprologue
+    .seh_handler __CxxFrameHandler4, @unwind, @except
+    mov ebx, 0x5a5a
+rethrow_s0:                         // state 0: try D
+    mov dword ptr [rsp+32], 0x44
+rethrow_s1:                         // state 1: [frame+32] is live
+    nop
+rethrow_s2:                         // state 2: try E
+    lea rcx, [rip+range_text]
+    call qword ptr [rip+__imp_?_Xout_of_range@std@@YAXPEBD@Z]
+    nop
+rethrow_s3:                         // state -1
+    mov eax, 20
+    jmp rethrow_out
+rethrow_cont:
+    mov eax, 21
+    cmp ebx, 0x5a5a
+    jne rethrow_out
+    mov eax, 22
+    cmp dword ptr [rip+rethrown], 1
+    jne rethrow_out
+    mov eax, 23
+    cmp dword ptr [rip+caught_all], 2
+    jne rethrow_out
+    mov eax, 24
+    cmp dword ptr [rip+log_count], 1
+    jne rethrow_out
+    mov eax, 25
+    cmp dword ptr [rip+log], 0x44
+    jne rethrow_out
+    xor eax, eax
+rethrow_out:
+    add rsp, 64
+    pop rbx
+    ret
+.seh_handlerdata
+    .long funcinfo_rethrow@IMGREL
+.text
+.seh_endproc
+
+// catch (...) { throw; }
+.seh_proc catch_e
+catch_e:
+    mov qword ptr [rsp+16], rdx
+    push rbp
+    .seh_pushreg rbp
+    sub rsp, 32
+    .seh_stackalloc 32
+    .seh_endprologue
+    inc dword ptr [rip+rethrown]
+    xor ecx, ecx
+    xor edx, edx
+    call qword ptr [rip+__imp__CxxThrowException]
+    int3
+.seh_endproc
+
+// catch (...): continue at index 0.
+.seh_proc catch_d
+catch_d:
+    mov qword ptr [rsp+16], rdx
+    push rbp
+    .seh_pushreg rbp
+    sub rsp, 32
+    .seh_stackalloc 32
+    .seh_endprologue
+    inc dword ptr [rip+caught_all]
+    xor eax, eax
     add rsp, 32
     pop rbp
     ret
@@ -280,6 +363,59 @@ handlers_c:
     .byte 0x0f
     .long inner_cont - fh4_inner
 
+.p2align 2
+funcinfo_rethrow:
+    .byte 0x18
+    .long unwind_rethrow@IMGREL
+    .long tries_rethrow@IMGREL
+    .long ips_rethrow@IMGREL
+ips_rethrow:
+    .byte 4 << 1
+    .byte 0x0f
+    .long rethrow_s0 - fh4_rethrow
+    .byte (0 + 1) << 1
+    .byte 0x0f
+    .long rethrow_s1 - rethrow_s0
+    .byte (1 + 1) << 1
+    .byte 0x0f
+    .long rethrow_s2 - rethrow_s1
+    .byte (2 + 1) << 1
+    .byte 0x0f
+    .long rethrow_s3 - rethrow_s2
+    .byte 0
+unwind_rethrow:
+    .byte 5 << 1
+    .byte 0x0f                      // offset 1: try D, next -1
+    .long 1 << 2
+    .byte 0x0f                      // offset 6: destroy [frame+32], next state 0
+    .long (5 << 2) | 1
+    .long dtor_object@IMGREL
+    .byte 32 << 1
+    .byte 0x0f                      // offset 16: try E, next state 1
+    .long 10 << 2
+    .byte 0x0f                      // offset 21: catch of E, next state 1
+    .long 15 << 2
+    .byte 0x0f                      // offset 26: catch of D, next -1
+    .long 26 << 2
+tries_rethrow:
+    .byte 2 << 1
+    .byte 2 << 1, 2 << 1, 3 << 1    // try E
+    .long handlers_e@IMGREL
+    .byte 0 << 1, 3 << 1, 4 << 1    // try D
+    .long handlers_d@IMGREL
+handlers_e:
+    .byte 1 << 1
+    .byte 0x10
+    .long catch_e@IMGREL
+    .byte 0x0f
+    .long rethrow_cont - fh4_rethrow
+handlers_d:
+    .byte 1 << 1
+    .byte 0x10
+    .long catch_d@IMGREL
+    .byte 0x0f
+    .long rethrow_cont - fh4_rethrow
+
 .data
 .p2align 3
 type_logic_error:
@@ -293,6 +429,7 @@ type_int:
 caught_ptr: .quad 0
 caught_all: .long 0
 inner_caught: .long 0
+rethrown: .long 0
 log_count: .long 0
 log: .long 0, 0, 0, 0
 ok_text: .ascii "FH4 OK\n"

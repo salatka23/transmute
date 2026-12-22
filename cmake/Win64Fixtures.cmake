@@ -1590,7 +1590,8 @@ foreach(lib vcr msvcp)
     win64_import_library(fh4_${lib} "${cxx_support_tests}")
 endforeach()
 win64_fixture(cxx_fh4 SOURCE "${cxx_support_tests}/fh4.S" FLAGS -Qunused-arguments
-    LIBS "${kernel_lib}" "${guest_dir}/fh4_vcr.lib" "${guest_dir}/fh4_msvcp.lib")
+    LIBS "${kernel_lib}" "${guest_dir}/fh4_vcr.lib" "${guest_dir}/fh4_msvcp.lib"
+         "${guest_dir}/cxx_support_vcr.lib")
 add_test(NAME win64_cxx_fh4 COMMAND "${Python3_EXECUTABLE}" -B "${crt_extra_tests}/crt_extra.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/cxx_fh4.exe" "${CMAKE_CURRENT_BINARY_DIR}" "FH4 OK\\n")
 set_tests_properties(win64_cxx_fh4 PROPERTIES TIMEOUT 120)
