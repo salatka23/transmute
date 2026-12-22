@@ -104,7 +104,10 @@ struct CoreOps {
     static std::span<const Entry> crt_multibyte(); // crt_multibyte.cpp
     static std::span<const Entry> libraries();  // library_apps.cpp
     static std::span<const Entry> setup();      // setup_apps.cpp
-    static std::span<const Entry> keys();       // crypto_keys.cpp
+    static std::span<const Entry> cng();        // cng.cpp
+    static std::span<const Entry> capi();       // capi.cpp
+    static std::span<const Entry> crypt_text(); // crypt_text.cpp
+    static std::span<const Entry> cert_keys();  // cert_keys.cpp
     // A guest IImageList for the system image list of one icon size.
     static Va shell_image_list(Runtime& runtime, int side);
     static std::span<const Entry> icu();        // icu.cpp

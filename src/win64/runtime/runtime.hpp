@@ -20,7 +20,6 @@
 #include "win64/runtime/process.hpp"
 #include "win64/runtime/environment.hpp"
 #include "win64/runtime/cache.hpp"
-#include "win64/runtime/digest.hpp"
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/system_services.hpp"
 #include "win64/runtime/multimedia.hpp"
@@ -169,7 +168,6 @@ private:
     GdiPlus gdiplus_{memory_,vm_,gui_,files_};
     Clipboard clipboard_{vm_,gui_};
     Com com_{vm_,gui_,&registry_,&files_};
-    Digests digests_;
     Graphics graphics_{memory_,vm_};
     Vulkan vulkan_{memory_,vm_};
     std::unique_ptr<PersistentCache> cache_;

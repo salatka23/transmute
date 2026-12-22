@@ -238,7 +238,7 @@ bool Runtime::system_export(Name library, Name name) {
         name == "realloc" || name == "free") return crt;
     if (name == "GetUserNameExW" || name == "GetUserNameExA" || SecurityPackages::supports(name))
         return library == "secur32.dll" || library == "sspicli.dll";
-    if (name == "RtlGenRandom" || name == "SystemFunction036" || name.starts_with("Crypt") ||
+    if (name == "RtlGenRandom" || name == "SystemFunction036" ||
         name.starts_with("Event") || Registry::supports(name) || name == "OpenProcessToken" ||
         name == "LsaOpenPolicy" || name.starts_with("GetUserName") ||
         name == "GetTokenInformation" ||
@@ -261,8 +261,6 @@ bool Runtime::system_export(Name library, Name name) {
     if (psapi_supports(name))
         return (name.starts_with("K32") || name.starts_with("QueryFullProcessImageName"))
             ? kernel : library=="psapi.dll";
-    if (name=="ProcessPrng") return library=="bcryptprimitives.dll";
-    if (name.starts_with("BCrypt")) return library == "bcrypt.dll";
     if (name.starts_with("GetUserProfileDirectory")) return library == "userenv.dll";
     if (name == "WinVerifyTrust") return library == "wintrust.dll";
     if (name == "IsNetworkAlive" || name == "IsDestinationReachableW") return library == "sensapi.dll";

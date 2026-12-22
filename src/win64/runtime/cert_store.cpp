@@ -1,7 +1,9 @@
 #include "win64/runtime/cert_store.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/host/darwin/crypto.hpp"
 #include "win64/runtime/crypt32.hpp"
+#include "win64/runtime/crypt_text.hpp"
 #include "win64/runtime/digest.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/vm.hpp"
@@ -52,8 +54,8 @@ constexpr std::array names{
     "CryptEncodeObject","CryptDecodeObjectEx","CryptDecodeObject","CryptMsgOpenToDecode",
     "CryptMsgOpenToEncode","CryptMsgUpdate","CryptMsgGetParam","CryptMsgClose","CryptMsgDuplicate",
     "CryptMsgControl","CryptGetMessageSignerCount","CryptQueryObject","CryptMemAlloc","CryptMemFree",
-    "CryptMemRealloc","CryptBinaryToStringA","CryptBinaryToStringW","CryptStringToBinaryA",
-    "CryptStringToBinaryW","CertOIDToAlgId","CertAlgIdToOID","CryptFindOIDInfo","CryptFormatObject",
+    "CryptMemRealloc",
+    "CertOIDToAlgId","CertAlgIdToOID","CryptFindOIDInfo","CryptFormatObject",
     "I_CryptAllocTls","I_CryptGetTls","I_CryptSetTls","I_CryptDetachTls","I_CryptFreeTls",
     "I_CryptInstallOssGlobal","CertStrToNameA","CertStrToNameW",
     "CryptProtectData","CryptUnprotectData","CryptVerifyCertificateSignature","CryptVerifyCertificateSignatureEx",
@@ -65,9 +67,8 @@ constexpr std::array names{
     "CryptFreeOIDFunctionAddress","CryptGetDefaultOIDDllList","CryptRegisterOIDFunction",
     "CryptUnregisterOIDFunction","CryptRegisterDefaultOIDFunction","CryptUnregisterDefaultOIDFunction",
     "CryptRegisterOIDInfo","CryptUnregisterOIDInfo","CryptSIPAddProvider","CryptSIPRemoveProvider","CryptSIPLoad",
-    "CryptSIPRetrieveSubjectGuid","CertCreateSelfSignCertificate","CryptAcquireCertificatePrivateKey",
-    "PFXImportCertStore","CryptSignMessage","CryptEncryptMessage","CryptSignCertificate",
-    "CryptSignAndEncodeCertificate","CryptHashMessage","CryptVerifyMessageSignature",
+    "CryptSIPRetrieveSubjectGuid",
+    "PFXImportCertStore","CryptSignMessage","CryptEncryptMessage","CryptHashMessage","CryptVerifyMessageSignature",
     "CryptVerifyDetachedMessageSignature","CryptVerifyMessageHash","CryptVerifyDetachedMessageHash",
     "CryptMsgGetAndVerifySigner","CertCreateCRLContext","CertAddEncodedCRLToStore","CertAddCRLContextToStore","CertDeleteCRLFromStore",
     "CertDuplicateCRLContext","CertGetCRLContextProperty","CertSetCRLContextProperty",
@@ -75,8 +76,6 @@ constexpr std::array names{
     "CertIsValidCRLForCertificate","CertVerifyCRLRevocation","CertVerifyRevocation","CertCreateCTLContext",
     "CertAddEncodedCTLToStore","CertDuplicateCTLContext","CertEnumCTLContextProperties",
     "CertGetCTLContextProperty","CertRegisterSystemStore","CertUnregisterSystemStore",
-    "CryptImportPublicKeyInfo","CryptImportPublicKeyInfoEx","CryptImportPublicKeyInfoEx2",
-    "CryptExportPublicKeyInfoEx",
 };
 
 struct Context {
@@ -156,74 +155,6 @@ std::optional<Bytes> embedded_signature(View file) {
     return Bytes(file.begin() + offset + 8, file.begin() + offset + length);
 }
 
-std::string base64(View data, bool wrap, const char* newline) {
-    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out, line;
-    for (std::size_t i = 0; i < data.size(); i += 3) {
-        const Dword chunk = Dword(data[i]) << 16 | (i + 1 < data.size() ? data[i + 1] << 8 : 0) |
-                            (i + 2 < data.size() ? data[i + 2] : 0);
-        line += alphabet[chunk >> 18 & 63];
-        line += alphabet[chunk >> 12 & 63];
-        line += i + 1 < data.size() ? alphabet[chunk >> 6 & 63] : '=';
-        line += i + 2 < data.size() ? alphabet[chunk & 63] : '=';
-        if (wrap && line.size() == 64) { out += line + newline; line.clear(); }
-    }
-    if (!line.empty()) out += line + (wrap ? newline : "");
-    return out;
-}
-
-// Decodes base64 text, ignoring whitespace. Nothing on invalid input.
-std::optional<Bytes> unbase64(std::string_view text) {
-    Bytes out;
-    Dword chunk = 0;
-    unsigned bits = 0, padding = 0;
-    for (char ch : text) {
-        int value;
-        if (ch >= 'A' && ch <= 'Z') value = ch - 'A';
-        else if (ch >= 'a' && ch <= 'z') value = ch - 'a' + 26;
-        else if (ch >= '0' && ch <= '9') value = ch - '0' + 52;
-        else if (ch == '+') value = 62;
-        else if (ch == '/') value = 63;
-        else if (ch == '=') { ++padding; continue; }
-        else if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
-        else return std::nullopt;
-        if (padding) return std::nullopt;
-        chunk = chunk << 6 | Dword(value);
-        bits += 6;
-        if (bits >= 8) { bits -= 8; out.push_back(std::uint8_t(chunk >> bits)); }
-    }
-    if (padding > 2) return std::nullopt;
-    return out;
-}
-
-// Text between a "-----BEGIN x-----" line and its "-----END x-----".
-std::optional<Bytes> unarmor(std::string_view text) {
-    const auto begin = text.find("-----BEGIN");
-    if (begin == text.npos) return std::nullopt;
-    const auto body = text.find("-----", begin + 10);
-    if (body == text.npos) return std::nullopt;
-    const auto end = text.find("-----END", body + 5);
-    if (end == text.npos) return std::nullopt;
-    return unbase64(text.substr(body + 5, end - body - 5));
-}
-
-std::optional<Bytes> unhex(std::string_view text) {
-    Bytes out;
-    int high = -1;
-    for (char ch : text) {
-        int value;
-        if (ch >= '0' && ch <= '9') value = ch - '0';
-        else if (ch >= 'a' && ch <= 'f') value = ch - 'a' + 10;
-        else if (ch >= 'A' && ch <= 'F') value = ch - 'A' + 10;
-        else if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') { if (high >= 0) return std::nullopt; continue; }
-        else return std::nullopt;
-        if (high < 0) high = value;
-        else { out.push_back(std::uint8_t(high << 4 | value)); high = -1; }
-    }
-    if (high >= 0) return std::nullopt;
-    return out;
-}
-
 const std::pair<const char*, Dword> algorithms[]{
     {"1.2.840.113549.1.1.1", 0xa400}, {"1.2.840.113549.1.1.2", 0x8001}, {"1.2.840.113549.1.1.4", 0x8003},
     {"1.2.840.113549.1.1.5", 0x8004}, {"1.2.840.113549.1.1.11", 0x800c}, {"1.2.840.113549.1.1.12", 0x800d},
@@ -232,6 +163,8 @@ const std::pair<const char*, Dword> algorithms[]{
     {"2.16.840.1.101.3.4.2.2", 0x800d}, {"2.16.840.1.101.3.4.2.3", 0x800e}, {"1.2.840.113549.3.4", 0x6801},
     {"1.2.840.113549.3.7", 0x6603}, {"1.3.14.3.2.7", 0x6601}, {"1.2.840.113549.3.2", 0x6602},
     {"1.2.840.10040.4.1", 0x2200}, {"1.2.840.10040.4.3", 0x8004}, {"1.2.840.10045.2.1", 0x2203},
+    {"1.2.840.10045.4.1", 0x8004}, {"1.2.840.10045.4.3.2", 0x800c}, {"1.2.840.10045.4.3.3", 0x800d},
+    {"1.2.840.10045.4.3.4", 0x800e},
 };
 // The preferred OID for an ALG_ID (CertAlgIdToOID).
 // CRYPT_OID_INFO entries: hash (1), public key (3), signature (4) and
@@ -252,6 +185,10 @@ const OidInfo oid_infos[]{
     {"1.2.840.113549.1.1.11", u"sha256RSA", 4, 0x800c, u"SHA256", u"RSA"},
     {"1.2.840.113549.1.1.12", u"sha384RSA", 4, 0x800d, u"SHA384", u"RSA"},
     {"1.2.840.113549.1.1.13", u"sha512RSA", 4, 0x800e, u"SHA512", u"RSA"},
+    {"1.2.840.10045.4.1", u"sha1ECDSA", 4, 0x8004, u"SHA1", u"ECDSA"},
+    {"1.2.840.10045.4.3.2", u"sha256ECDSA", 4, 0x800c, u"SHA256", u"ECDSA"},
+    {"1.2.840.10045.4.3.3", u"sha384ECDSA", 4, 0x800d, u"SHA384", u"ECDSA"},
+    {"1.2.840.10045.4.3.4", u"sha512ECDSA", 4, 0x800e, u"SHA512", u"ECDSA"},
     {"1.3.6.1.5.5.7.3.1", u"Server Authentication", 7, 0, u"", u""},
     {"1.3.6.1.5.5.7.3.2", u"Client Authentication", 7, 0, u"", u""},
     {"1.3.6.1.5.5.7.3.3", u"Code Signing", 7, 0, u"", u""},
@@ -1147,17 +1084,41 @@ struct CertStores::Impl {
         return 0;
     }
 
-    // RSA public key (PKCS #1 RSAPublicKey) from SubjectPublicKeyInfo bits.
-    static bool verify_with_key(const std::string& key_algorithm, View key, Dword hash_algorithm, View data,
-                                View signature) {
-        if (key_algorithm != "1.2.840.113549.1.1.1") throw Failure{0x80090008u}; // NTE_BAD_ALGID
+    // The key is the SubjectPublicKeyInfo's bits: a PKCS #1 RSAPublicKey, or
+    // a point on the named curve that the parameters give.
+    static bool verify_with_key(const Algorithm& algorithm, View key, Dword hash_algorithm, View data, View signature) {
         const auto value = digest(hash_algorithm, data);
-        if (value.empty()) throw Failure{0x80090008u};
+        if (value.empty()) throw Failure{0x80090008u}; // NTE_BAD_ALGID
+        if (algorithm.oid == "1.2.840.10045.2.1") {
+            const auto curve = der::read(algorithm.parameters);
+            const auto name = curve.tag == der::oid ? der::oid_string(curve.content) : std::string{};
+            crypto::EcKey point;
+            point.bits = name == "1.2.840.10045.3.1.7" ? 256 : name == "1.3.132.0.34" ? 384 : name == "1.3.132.0.35" ? 521 : 0;
+            const std::size_t size = crypto::ec_size(point.bits);
+            if (!point.bits || key.size() != 1 + 2 * size || key[0] != 4) throw Failure{0x80090008u};
+            point.x.assign(key.begin() + 1, key.begin() + 1 + size);
+            point.y.assign(key.begin() + 1 + size, key.end());
+            // Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }
+            const auto node = der::read(signature);
+            if (node.tag != der::sequence) throw der::Error{der::bad_tag};
+            der::Cursor parts(node);
+            Bytes flat;
+            for (int i = 0; i < 2; ++i) {
+                auto part = parts.next(der::integer).content;
+                while (part.size() > size && part[0] == 0) part = part.subspan(1);
+                if (part.size() > size) return false;
+                flat.resize(size * i + size - part.size());
+                flat.insert(flat.end(), part.begin(), part.end());
+            }
+            return crypto::ec_verify(point, value, flat);
+        }
+        // The key may also be named by a signature algorithm of PKCS #1.
+        if (!algorithm.oid.starts_with("1.2.840.113549.1.1.")) throw Failure{0x80090008u};
         return verify_rsa(key, unsigned(value.size()), value, signature);
     }
 
     // Signed blobs: SEQUENCE { toBeSigned, AlgorithmIdentifier, BIT STRING }.
-    void verify_signed_blob(View encoded, const std::string& key_algorithm, View key) {
+    void verify_signed_blob(View encoded, const Algorithm& key_algorithm, View key) {
         const auto node = der::read(encoded);
         if (node.tag != der::sequence) throw der::Error{der::bad_tag};
         der::Cursor fields(node);
@@ -1181,7 +1142,7 @@ struct CertStores::Impl {
         der::Node inner;
         if (!msg.octets && !msg.content.empty()) { inner = der::read(msg.content); content = inner.content; }
         if (signer.authenticated.empty())
-            return verify_with_key(cert.key_algorithm.oid, cert.key, hash, content, signer.encrypted);
+            return verify_with_key(cert.key_algorithm, cert.key, hash, content, signer.encrypted);
         const auto expected = digest(hash, content);
         bool digest_ok = false;
         for (const auto& attribute : signer.authenticated)
@@ -1190,7 +1151,7 @@ struct CertStores::Impl {
                 digest_ok = node.tag == der::octet_string && Bytes(node.content.begin(), node.content.end()) == expected;
             }
         if (!digest_ok) return false;
-        return verify_with_key(cert.key_algorithm.oid, cert.key, hash, signer.authenticated_der, signer.encrypted);
+        return verify_with_key(cert.key_algorithm, cert.key, hash, signer.authenticated_der, signer.encrypted);
     }
 
     // The message certificate a signer names by issuer and serial or key id.
@@ -1853,8 +1814,8 @@ struct CertStores::Impl {
             const auto flags = extended ? dword(3) : 0u;
             const auto output = c.arg(extended ? 5 : 3), size = c.arg(extended ? 6 : 4);
             if (!(dword(0) & (x509_encoding | pkcs7_encoding))) throw Failure{file_missing};
-            if (!info) throw Failure{invalid_arg};
             const auto encoded = encode_struct(m, type, oid, info);
+            c.error(0);
             constexpr Dword allocate = 0x8000;
             if (flags & allocate) {
                 if (!output) throw Failure{invalid_arg};
@@ -1877,6 +1838,7 @@ struct CertStores::Impl {
             if (!(dword(0) & (x509_encoding | pkcs7_encoding))) throw Failure{file_missing};
             if (!c.arg(2) && dword(3)) throw Failure{invalid_arg};
             const auto layout = decode_struct(type, oid, data, flags);
+            c.error(0);
             constexpr Dword allocate = 0x8000;
             if (extended && (flags & allocate)) {
                 if (!output) throw Failure{invalid_arg};
@@ -2018,9 +1980,6 @@ struct CertStores::Impl {
         }
         if (name == "CryptQueryObject") return query(c);
 
-        if (name.starts_with("CryptBinaryToString")) return binary_to_string(c, name.back() == 'W');
-        if (name.starts_with("CryptStringToBinary")) return string_to_binary(c, name.back() == 'W');
-
         if (name == "CertOIDToAlgId") {
             if (!c.arg(0)) return 0;
             const auto text = c.narrow(c.arg(0), 256);
@@ -2136,123 +2095,6 @@ struct CertStores::Impl {
         }
     }
 
-    Va binary_to_string(Call& c, bool wide) {
-        // (data, length, flags, output, characters*)
-        auto& m = c.memory;
-        const auto data = In{m, 0}.bytes(c.arg(0), Dword(c.arg(1)));
-        const auto flags = Dword(c.arg(2));
-        const auto format = flags & 0xffff;
-        if (!c.arg(4)) throw Failure{invalid_parameter};
-        const char* newline = flags & 0x40000000 ? "" : flags & 0x80000000 ? "\n" : "\r\n";
-        const bool wrap = !(flags & 0x40000000);
-        std::string text;
-        auto armor = [&](const char* label) {
-            text = std::string("-----BEGIN ") + label + "-----" + newline + base64(data, true, newline) +
-                   "-----END " + label + "-----" + newline;
-        };
-        auto hex_line = [&](bool ascii, bool address) {
-            static const char digits[] = "0123456789abcdef";
-            for (std::size_t row = 0; row < data.size(); row += 16) {
-                if (address) { char buffer[16]; std::snprintf(buffer, sizeof buffer, "%04zx    ", row); text += buffer; }
-                std::string line;
-                for (std::size_t i = row; i < std::min(row + 16, data.size()); ++i) {
-                    if (i > row) line += i - row == 8 ? "  " : " ";
-                    line += digits[data[i] >> 4];
-                    line += digits[data[i] & 15];
-                }
-                if (ascii) {
-                    line.resize(47, ' ');
-                    line += "   ";
-                    for (std::size_t i = row; i < std::min(row + 16, data.size()); ++i)
-                        line += data[i] >= 0x20 && data[i] < 0x7f ? char(data[i]) : '.';
-                }
-                text += line + newline;
-            }
-        };
-        switch (format) {
-        case 0: armor("CERTIFICATE"); break;
-        case 1: text = base64(data, wrap, newline); break;
-        case 2:
-            if (wide) throw Failure{invalid_parameter};
-            text.assign(data.begin(), data.end());
-            break;
-        case 3: armor("NEW CERTIFICATE REQUEST"); break;
-        case 4: hex_line(false, false); break;
-        case 5: hex_line(true, false); break;
-        case 9: armor("X509 CRL"); break;
-        case 0xa: hex_line(false, true); break;
-        case 0xb: hex_line(true, true); break;
-        case 0xc: {
-            static const char digits[] = "0123456789abcdef";
-            for (auto byte : data) { text += digits[byte >> 4]; text += digits[byte & 15]; }
-            text += newline;
-            break;
-        }
-        default: throw Failure{invalid_parameter};
-        }
-        const auto output = c.arg(3);
-        const bool binary = format == 2;
-        const std::size_t needed = text.size() + (binary ? 0 : 1);
-        if (!output) { m.write<Dword>(c.arg(4), Dword(needed)); return 1; }
-        if (m.read<Dword>(c.arg(4)) < needed) { m.write<Dword>(c.arg(4), Dword(needed)); throw Failure{more_data}; }
-        if (wide) {
-            const auto converted = crypt::utf16(text);
-            m.write(output, converted.c_str(), (converted.size() + 1) * 2);
-        } else m.write(output, text.c_str(), text.size() + (binary ? 0 : 1));
-        m.write<Dword>(c.arg(4), Dword(text.size()));
-        return 1;
-    }
-
-    Va string_to_binary(Call& c, bool wide) {
-        // (text, characters, flags, output, size*, skip*, flags*)
-        auto& m = c.memory;
-        const auto length = Dword(c.arg(1));
-        std::string text;
-        if (!c.arg(0)) throw Failure{invalid_parameter};
-        if (wide) {
-            std::u16string source;
-            if (length) { source.resize(length); m.read(c.arg(0), source.data(), length * 2); }
-            else source = c.wide(c.arg(0), 1u << 24);
-            text = crypt::utf8(source);
-        } else if (length) {
-            text.resize(length);
-            m.read(c.arg(0), text.data(), length);
-        } else text = c.narrow(c.arg(0), 1u << 24);
-        if (!c.arg(4)) throw Failure{invalid_parameter};
-        const auto format = Dword(c.arg(2)) & 0xffff;
-        std::optional<Bytes> result;
-        Dword used = format;
-        switch (format) {
-        case 0: case 3: case 9: result = unarmor(text); break;
-        case 1: result = unbase64(text); break;
-        case 2: result = Bytes(text.begin(), text.end()); break;
-        case 4: case 0xc: result = unhex(text); break;
-        case 6:
-            if ((result = unarmor(text))) used = 0;
-            else if ((result = unbase64(text))) used = 1;
-            break;
-        case 7:
-            if ((result = unarmor(text))) used = 0;
-            else if ((result = unbase64(text))) used = 1;
-            else { result = Bytes(text.begin(), text.end()); used = 2; }
-            break;
-        case 8:
-            if ((result = unhex(text))) used = 4;
-            break;
-        default: throw Failure{invalid_parameter};
-        }
-        if (!result) throw Failure{invalid_data};
-        if (c.arg(5)) m.write<Dword>(c.arg(5), 0);
-        if (c.arg(6)) m.write<Dword>(c.arg(6), used);
-        const auto output = c.arg(3);
-        const auto available = m.read<Dword>(c.arg(4));
-        m.write<Dword>(c.arg(4), Dword(result->size()));
-        if (!output) return 1;
-        if (available < result->size()) throw Failure{more_data};
-        if (!result->empty()) m.write(output, result->data(), result->size());
-        return 1;
-    }
-
     Va find_oid_info(Call& c) {
         // (key type, key, group): CRYPT_OID_INFO {cbSize, pszOID, pwszName,
         // dwGroupId, Algid, ExtraInfo, ...}. Hash and signature groups only.
@@ -2306,7 +2148,7 @@ Va CertStores::Impl::more(Call& c, Text name) {
     auto dword = [&](unsigned i) { return Dword(c.arg(i)); };
     constexpr Va unhandled = ~Va{};
     constexpr Dword not_impl = 0x80004001u, bad_signature = 0x80090006u, subject_form_unknown = 0x800b0003u,
-                    no_key_property = 0x8009200bu, no_revocation_check = 0x80092012u;
+                    no_revocation_check = 0x80092012u;
 
     if (name == "CryptProtectData" || name == "CryptUnprotectData") {
         // (in, description, entropy, reserved, prompt, flags, out)
@@ -2340,14 +2182,15 @@ Va CertStores::Impl::more(Call& c, Text name) {
         // (provider, encoding, data, length, CERT_PUBLIC_KEY_INFO*) or
         // (provider, encoding, subject type, subject, issuer type, issuer, flags, extra)
         Bytes encoded;
-        std::string key_algorithm;
+        Algorithm key_algorithm;
         Bytes key;
         if (name == "CryptVerifyCertificateSignature") {
-            if (!(dword(1) & x509_encoding)) throw Failure{invalid_arg};
+            if (!(dword(1) & x509_encoding)) throw Failure{file_missing};
             encoded = In{m, 0}.bytes(c.arg(2), dword(3));
+            if (encoded.empty()) throw der::Error{der::end_of_data};
             if (!c.arg(4)) throw Failure{invalid_arg};
             const In info{m, c.arg(4)};
-            key_algorithm = info.string(0);
+            key_algorithm = {info.string(0), info.blob(8)};
             key = info.blob(24);
         } else {
             if (!(dword(1) & x509_encoding)) throw Failure{invalid_arg};
@@ -2356,15 +2199,30 @@ Va CertStores::Impl::more(Call& c, Text name) {
             if (subject_type == 1) encoded = In{m, c.arg(3)}.blob(0);
             else if (subject_type == 2) encoded = context(c.arg(3)).encoded;
             else throw Failure{invalid_arg};
-            if (issuer_type == 4) return 1; // CRYPT_VERIFY_CERT_SIGN_ISSUER_NULL
+            if (encoded.empty()) throw der::Error{der::end_of_data};
+            if (issuer_type == 4) { // CRYPT_VERIFY_CERT_SIGN_ISSUER_NULL: a hash in place of a signature
+                if (c.arg(5)) throw Failure{invalid_arg};
+                const auto node = der::read(encoded);
+                der::Cursor fields(node);
+                const auto& tbs = fields.next();
+                const auto oid = der::oid_string(der::children(fields.next(der::sequence)).at(0).content);
+                const auto& bits = fields.next(der::bit_string);
+                const auto hash = hash_for(oid);
+                const bool plain = oid.starts_with("1.2.840.113549.2.") || oid.starts_with("2.16.840.1.101.3.4.2.") || oid == "1.3.14.3.2.26";
+                if (!hash || !plain) throw Failure{invalid_arg};
+                const auto value = digest(hash, tbs.whole);
+                if (bits.content.size() != value.size() + 1 || !std::equal(value.begin(), value.end(), bits.content.begin() + 1))
+                    throw Failure{0x80090006u};
+                return 1;
+            }
             if (!c.arg(5)) throw Failure{invalid_arg};
             if (issuer_type == 1) {
                 const In info{m, c.arg(5)};
-                key_algorithm = info.string(0);
+                key_algorithm = {info.string(0), info.blob(8)};
                 key = info.blob(24);
             } else if (issuer_type == 2) {
                 const auto& issuer = context(c.arg(5)).parsed;
-                key_algorithm = issuer.key_algorithm.oid;
+                key_algorithm = issuer.key_algorithm;
                 key = issuer.key;
             } else throw Failure{invalid_arg};
         }
@@ -2566,7 +2424,7 @@ Va CertStores::Impl::more(Call& c, Text name) {
         }
         if (flags & signature) {
             const auto& issuer = context(c.arg(1)).parsed;
-            try { verify_signed_blob(subject.encoded, issuer.key_algorithm.oid, issuer.key); flags &= ~signature; }
+            try { verify_signed_blob(subject.encoded, issuer.key_algorithm, issuer.key); flags &= ~signature; }
             catch (const Failure&) {} catch (const der::Error&) {}
         }
         if (flags & revocation) flags |= no_crl;
@@ -2672,15 +2530,9 @@ Va CertStores::Impl::more(Call& c, Text name) {
         throw Failure{subject_form_unknown};
     }
 
-    // No private keys exist in the guest.
-    if (name == "CertCreateSelfSignCertificate" || name == "CryptAcquireCertificatePrivateKey" ||
-        name == "CryptSignCertificate" || name == "CryptSignAndEncodeCertificate" || name == "CryptSignMessage")
-        throw Failure{no_key_property};
     if (name == "PFXImportCertStore") throw Failure{bad_encode};
-    if (name == "CryptEncryptMessage" || name == "CryptHashMessage" || name == "CryptVerifyMessageHash" ||
-        name == "CryptVerifyDetachedMessageHash" || name == "CryptImportPublicKeyInfo" ||
-        name == "CryptImportPublicKeyInfoEx" || name == "CryptImportPublicKeyInfoEx2" ||
-        name == "CryptExportPublicKeyInfoEx")
+    if (name == "CryptSignMessage" || name == "CryptEncryptMessage" || name == "CryptHashMessage" ||
+        name == "CryptVerifyMessageHash" || name == "CryptVerifyDetachedMessageHash")
         throw Failure{not_impl};
 
     if (name == "CryptVerifyMessageSignature" || name == "CryptVerifyDetachedMessageSignature") {
@@ -2950,7 +2802,7 @@ std::optional<Va> CertStores::dispatch(Text name, Call& c) {
     } catch (const der::Error& e) {
         c.error(e.code);
     } catch (const MemoryFault&) {
-        c.error(998);
+        c.error(0xc0000005u); // the exception code, as crypt32 reports it
     } catch (const std::out_of_range&) {
         c.error(invalid_parameter);
     }

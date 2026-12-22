@@ -10,7 +10,6 @@
 #include "win64/runtime/sspi.hpp"
 #include "win64/host/darwin/metrics.hpp"
 #include "win64/runtime/message.hpp"
-#include "win64/runtime/random.hpp"
 #include "win64/runtime/vm.hpp"
 
 #include <algorithm>
@@ -530,7 +529,6 @@ struct SystemServices::Impl {
     VirtualMemory& vm;
     Winsock winsock;
     DesktopServices desktop;
-    RandomProviders random;
     EventProviders events;
     CertStores certificates;
     SecurityPackages security;
@@ -623,14 +621,13 @@ bool SystemServices::supports(Name name) {
            name == "VerSetConditionMask" || name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA" ||
            name == "FormatMessageA" || name == "FormatMessageW" || name == "RtlNtStatusToDosError" ||
            name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation" ||
-           RandomProviders::supports(name) || EventProviders::supports(name) || Winsock::supports(name) ||
+           EventProviders::supports(name) || Winsock::supports(name) ||
            CertStores::supports(name) || SecurityPackages::supports(name) || Interfaces::supports(name) || HttpSessions::supports(name);
 }
 
 std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va teb) {
     if (auto value=impl_->desktop.dispatch(name,c)) return value;
     if (EventProviders::supports(name)) return impl_->events.dispatch(name, c, teb);
-    if (RandomProviders::supports(name)) return impl_->random.dispatch(name, c);
     if (name == "GetLogicalProcessorInformation") return processor_topology(c);
     if (name == "VerSetConditionMask") return set_version_mask(c);
     if (name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA") return verify_version(c, name.ends_with('W'));

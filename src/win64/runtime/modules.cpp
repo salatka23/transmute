@@ -46,6 +46,7 @@ std::string key(std::string_view name) {
         const auto end = result.find("-l",start);
         if (end != std::string::npos) return result.substr(start,end-start) + ".dll";
     }
+    if (result == "cryptsp.dll") return "advapi32.dll"; // the same CryptoAPI functions
     return result;
 }
 

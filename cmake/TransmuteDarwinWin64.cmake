@@ -112,9 +112,9 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/network.cpp src/win64/runtime/host_sockets.cpp src/win64/runtime/resolver.cpp src/win64/runtime/cert_store.cpp
     src/win64/runtime/crypt32_codec.cpp src/win64/runtime/der.cpp src/win64/runtime/sspi.cpp
     src/win64/runtime/interfaces.cpp src/win64/runtime/http_client.cpp src/win64/host/darwin/tls.cpp
-    src/win64/runtime/message.cpp src/win64/runtime/random.cpp src/win64/runtime/urls.cpp
+    src/win64/runtime/message.cpp src/win64/runtime/urls.cpp
     src/win64/runtime/platform.cpp src/win64/runtime/locale.cpp src/win64/host/darwin/metrics.cpp
-    src/win64/host/darwin/cache.cpp src/win64/host/darwin/digest.cpp src/win64/host/darwin/decimal.cpp
+    src/win64/host/darwin/cache.cpp src/win64/host/darwin/digest.cpp src/win64/host/darwin/crypto.cpp src/win64/host/darwin/decimal.cpp
     src/win64/runtime/shell.cpp src/win64/runtime/environment.cpp
     src/win64/runtime/clipboard.cpp src/win64/runtime/com_clipboard.cpp src/win64/runtime/com_drag.cpp
     src/win64/runtime/com.cpp src/win64/runtime/com_activation.cpp
@@ -142,7 +142,11 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/icon_files.cpp
     src/win64/runtime/advapi_apps.cpp
     src/win64/runtime/nt_files.cpp
-    src/win64/runtime/crt_apps.cpp
+    src/win64/runtime/crt_apps.cpp src/win64/runtime/number.cpp src/win64/runtime/key_pairs.cpp
+    src/win64/runtime/cng.cpp
+    src/win64/runtime/capi.cpp
+    src/win64/runtime/cert_keys.cpp
+    src/win64/runtime/crypt_text.cpp
     src/win64/runtime/crt_multibyte.cpp
     src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp src/win64/runtime/once.cpp
     src/win64/runtime/thread_pool.cpp

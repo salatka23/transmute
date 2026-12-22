@@ -350,7 +350,7 @@ bool Runtime::supports(std::string_view name) {
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
         FunctionTables::supports(name) || Com::supports(name) || Clipboard::supports(name) || InitOnce::supports(name) ||
-        SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
+        SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) ||
         name == "MsgWaitForMultipleObjects" || name == "MsgWaitForMultipleObjectsEx" ||
         Direct2D::supports(name) || GdiPlus::supports(name) || DirectWrite::supports(name) || Graphics::supports(name) || !Gl::owner(name).empty() ||
         shell_supports(name) || Environment::supports(name) || Multimedia::supports(name) || Urls::supports(name) ||
@@ -677,7 +677,6 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && Environment::supports(name)) result = env_.dispatch(name,call);
     if (!result && ResourceApi::supports(name)) result = resources_.dispatch(name,call);
     if (!result && VersionApi::supports(name)) result = version_.dispatch(name,call);
-    if (!result && Digests::supports(name)) result = digests_.dispatch(name,call);
     if (!result && (service.library=="wininet.dll" || service.library=="winhttp.dll"))
         result = Urls::dispatch(name,call);
     if (!result && service.library=="winmm.dll") result = multimedia_.dispatch(name,call);

@@ -65,8 +65,7 @@ Algorithm read_algorithm(const Node& node) {
 }
 
 Bytes encode_algorithm(const In& in, std::size_t at) {
-    const auto name = in.string(at);
-    if (name.empty()) throw der::Error{der::bad_encode};
+    const auto name = in.string(at); // may be absent, which encodes as an empty identifier
     auto parameters = in.blob(at + 8);
     return sequence({oid(name), parameters});
 }
@@ -324,7 +323,6 @@ Bytes encode_extensions(const In& in) {
     for (Dword i = 0; i < in.u32(0); ++i) {
         const auto item = list.at(list.base + 32 * i);
         const auto id = item.string(0);
-        if (id.empty()) throw der::Error{der::bad_encode};
         Bytes body = oid(id);
         if (item.u32(8)) { const Bytes yes{0x01, 0x01, 0xff}; body.insert(body.end(), yes.begin(), yes.end()); }
         const auto value = octets(item.blob(16));
@@ -390,7 +388,7 @@ Bytes encode_cert_info(const In& in) {
     const auto version = in.u32(0);
     if (version) fields.push_back(der::tlv(der::context | der::constructed, der::encode_integer(version)));
     auto serial = in.blob(8);
-    fields.push_back(der::tlv(der::integer, der::integer_content(serial, false)));
+    fields.push_back(der::tlv(der::integer, serial.empty() ? Bytes{} : der::integer_content(serial, false)));
     fields.push_back(encode_algorithm(in, 24));
     fields.push_back(in.blob(48));
     fields.push_back(sequence({der::time(in.memory.read<std::uint64_t>(in.base + 64)),
@@ -899,6 +897,8 @@ std::u16string name_to_string(View encoded, Dword format) {
 
 Bytes encode_struct(const Memory& memory, Va type, const std::string& oid_name, Va info) {
     if (!type) type = struct_for_oid(oid_name);
+    if (!type) throw Failure{2};
+    (void)memory.read<std::uint8_t>(info); // a null structure is an access violation
     const In in{memory, info};
     switch (type) {
     case integer: case enumerated: {
@@ -966,9 +966,9 @@ Bytes encode_struct(const Memory& memory, Va type, const std::string& oid_name, 
         return set_of(std::move(items));
     }
     case cert: {
-        auto signature = in.blob(48);
+        auto signature = in.blob(40);
         std::reverse(signature.begin(), signature.end());
-        return sequence({in.blob(0), encode_algorithm(in, 16), bit_string(signature, in.u32(64))});
+        return sequence({in.blob(0), encode_algorithm(in, 16), bit_string(signature, in.u32(56))});
     }
     case cert_to_be_signed: return encode_cert_info(in);
     case rsa_public_key: return encode_rsa_key(in, 20 + in.u32(12) / 8);

@@ -65,6 +65,31 @@ std::vector<RegistryDefault> registry_defaults() {
     path = u"hklm\\SOFTWARE\\Microsoft\\Cryptography";
     string("MachineGuid",machine_guid());
 
+    path = u"hklm\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\FIPSAlgorithmPolicy";
+    number("Enabled",0);
+
+    // The cryptographic service providers of CryptoAPI (capi.cpp).
+    constexpr struct { unsigned type; const char* name; const char* label; bool standard; } providers[]{
+        {1,"Microsoft Base Cryptographic Provider v1.0","",false},
+        {1,"Microsoft Enhanced Cryptographic Provider v1.0","",false},
+        {1,"Microsoft Strong Cryptographic Provider","RSA Full (Signature and Key Exchange)",true},
+        {3,"Microsoft Base DSS Cryptographic Provider","DSS Signature",true},
+        {12,"Microsoft RSA SChannel Cryptographic Provider","RSA SChannel",true},
+        {13,"Microsoft Base DSS and Diffie-Hellman Cryptographic Provider","",false},
+        {13,"Microsoft Enhanced DSS and Diffie-Hellman Cryptographic Provider","DSS Signature with Diffie-Hellman Key Exchange",true},
+        {18,"Microsoft DH SChannel Cryptographic Provider","Diffie-Hellman SChannel",true},
+        {24,"Microsoft Enhanced RSA and AES Cryptographic Provider","RSA Full and AES",true}};
+    const std::u16string providers_key = u"hklm\\SOFTWARE\\Microsoft\\Cryptography\\Defaults\\";
+    for (const auto& p : providers) {
+        path = providers_key+u"Provider\\"+wide(p.name);
+        number("Type",p.type);
+        string("Image Path",p.type%10 == 3 || p.type == 18 ? "%SystemRoot%\\system32\\dssenh.dll" : "%SystemRoot%\\system32\\rsaenh.dll",2);
+        if (!p.standard) continue;
+        path = providers_key+u"Provider Types\\Type 0"+char16_t(u'0'+p.type/10)+char16_t(u'0'+p.type%10);
+        string("Name",p.name);
+        string("TypeName",p.label);
+    }
+
     path = u"hklm\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\";
     const auto processors = path;
     for (char16_t cpu = u'0'; cpu < u'8'; ++cpu) { // as GetSystemInfo counts them
