@@ -240,15 +240,19 @@ std::vector<std::pair<Device, Values>> system_devices(Context& x, const Guid& ca
         more[u"FilterData"] = encode({merit, {{pin_renderer, 1, {{major, null_guid}}, {}, {}}}});
         out.emplace_back(managed(category, name), std::move(more));
     };
+    // The mapper and the devices of one kind that winmm has.
+    const auto winmm = [&](const std::string& kind, const std::u16string& mapper, const Guid& id, const Guid& major, const std::u16string& number) {
+        const auto count = Long(Dword(x.system("winmm.dll", kind + "GetNumDevs")));
+        Scratch caps(x, 96);
+        for (Long i = -1; i < count; ++i) {
+            if (Dword(x.system("winmm.dll", kind + "GetDevCapsW", Va(std::int64_t(i)), caps, 84))) continue;
+            add(i < 0 ? mapper : x.text(caps + 8, true), id, merit_do_not_use, major, {{number, Dword(i)}});
+        }
+    };
     if (category == category_audio_renderer) {
         add(u"Default DirectSound Device", class_dsound_renderer, merit_preferred, major_audio, {{u"DSGuid", guid_text(null_guid)}});
         add(u"DirectSound: " + std::u16string(device_name), class_dsound_renderer, merit_do_not_use, major_audio, {{u"DSGuid", guid_text(playback_device)}});
-        const auto count = Long(Dword(x.system("winmm.dll", "waveOutGetNumDevs")));
-        Scratch caps(x, 96);
-        for (Long i = -1; i < count; ++i) {
-            if (Dword(x.system("winmm.dll", "waveOutGetDevCapsW", Va(std::int64_t(i)), caps, 84))) continue;
-            add(i < 0 ? u"Default WaveOut Device" : x.text(caps + 8, true), class_wave_renderer, merit_do_not_use, major_audio, {{u"WaveOutId", Dword(i)}});
-        }
+        winmm("waveOut", u"Default WaveOut Device", class_wave_renderer, major_audio, u"WaveOutId");
     }
     if (category == category_video_compressor)
         for (auto& c : video_compressors(x)) {
@@ -256,7 +260,7 @@ std::vector<std::pair<Device, Values>> system_devices(Context& x, const Guid& ca
             out.back().first = managed(category, c.handler);
             out.back().second[u"FilterData"] = encode({merit_do_not_use, {{0, 1, {{major_video, null_guid}}, {}, {}}, {pin_output, 1, {{major_video, null_guid}}, {}, {}}}});
         }
-    if (category == category_midi_renderer) add(u"Default MidiOut Device", class_midi_renderer, merit_do_not_use, major_midi, {{u"MidiOutId", Dword(-1)}});
+    if (category == category_midi_renderer) winmm("midiOut", u"Default MidiOut Device", class_midi_renderer, major_midi, u"MidiOutId");
     if (category == category_filters) // registered through IFilterMapper
         for (const auto& name : RegistryKey::open(x, RegistryKey::classes, u"Filter").keys()) {
             const auto id = parse_guid(name);
