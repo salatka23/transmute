@@ -226,6 +226,11 @@ target_sources(win64_runtime PRIVATE
     src/win64/media/ds_video_renderer.cpp
     src/win64/media/ds_vmr.cpp
     src/win64/media/ds_evr.cpp
+    src/win64/media/am_multimedia.cpp
+    src/win64/media/am_filter.cpp
+    src/win64/media/am_stream.cpp
+    src/win64/media/am_audio.cpp
+    src/win64/media/am_draw.cpp
     src/win64/media/ds_window.cpp
     src/win64/media/mf_copier.cpp
     src/win64/media/mf_picture.cpp

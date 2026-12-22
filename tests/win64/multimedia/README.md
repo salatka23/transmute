@@ -65,6 +65,11 @@ enhanced video renderer. The presenter takes the film from a filter graph and
 six pictures from a media sink, and writes each with its time to a file. The
 mixer stands in front of the one of the system and works for its presenter.
 
+`amstream.py` runs `amstream.c`, which reads the film through multimedia
+streaming. Once each picture goes into a DirectDraw surface when it is due and
+the sound plays by itself. Then pictures and sound are both fetched into
+memory, whichever is ready first. The script compares both with the film.
+
 `dsound.py` runs `dsound.c`, which plays known samples through DirectSound
 with other rates, volumes, positions in space and an effect. The script
 computes every frame that must reach the output and compares checksums.

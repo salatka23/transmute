@@ -238,7 +238,8 @@ struct Filter : Object {
 
     std::vector<const Interface*> interfaces() const override { return {&filter_type}; }
     Va GetClassID(Context&), Stop(Context&), Pause(Context&), Run(Context&), GetState(Context&), SetSyncSource(Context&), GetSyncSource(Context&),
-        EnumPins(Context&), FindPin(Context&), QueryFilterInfo(Context&), JoinFilterGraph(Context&), QueryVendorInfo(Context&);
+        QueryFilterInfo(Context&), QueryVendorInfo(Context&);
+    virtual Va EnumPins(Context&), FindPin(Context&), JoinFilterGraph(Context&);
     // IPersistPropertyBag, of filters made for one of several devices.
     Va InitNew(Context&) { return s_ok; }
     virtual Va LoadBag(Context&) { return e_not_impl; }
@@ -315,6 +316,7 @@ private:
 };
 struct Passing : Positioned {
     virtual Va passing_pin() = 0; // borrowed, or null
+    virtual Dword unconnected() const { return e_not_connected; } // what everything answers then
 
     Va GetCapabilities(Context&), CheckCapabilities(Context&), IsFormatSupported(Context&), QueryPreferredFormat(Context&), GetTimeFormat(Context&),
         IsUsingTimeFormat(Context&), SetTimeFormat(Context&), GetDuration(Context&), GetStopPosition(Context&),

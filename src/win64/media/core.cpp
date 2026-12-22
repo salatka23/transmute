@@ -380,7 +380,8 @@ std::span<const std::span<const Export>> export_tables() {
                                    mf_presentation_exports(), mf_source_exports(), mf_clock_exports(), mf_topology_exports(), mf_loader_exports(),
                                    mf_grabber_exports(), mf_sequencer_exports(), mf_session_exports(), mf_audio_renderer_exports(),
                                    mf_video_renderer_exports(), evr_surface_exports(), evr_host_exports(), mfplay_exports(), propsys_exports(),
-                                   dmo_exports(), dxva2_exports(), dsound_exports(), xaudio2_exports(), xapo_exports(), x3daudio_exports(), mmdevice_exports(), ds::ds_exports(), ds::ds_window_exports()};
+                                   dmo_exports(), dxva2_exports(), dsound_exports(), xaudio2_exports(), xapo_exports(), x3daudio_exports(), mmdevice_exports(), ds::ds_exports(), ds::ds_window_exports(),
+                                   am::am_exports()};
     return tables;
 }
 std::span<const std::span<const Class>> class_tables() {
@@ -389,7 +390,7 @@ std::span<const std::span<const Class>> class_tables() {
                                    ds::ds_sample_classes(), ds::ds_clock_classes(), ds::ds_seeking_classes(), ds::ds_source_classes(), ds::ds_split_classes(), ds::ds_device_classes(), ds::ds_graph_classes(),
                                    ds::ds_decoder_classes(), ds::ds_dmo_classes(), ds::ds_grabber_classes(), ds::ds_capture_classes(), ds::ds_mux_classes(),
                                    ds::ds_compressor_classes(), ds::ds_sound_renderer_classes(), ds::ds_video_renderer_classes(), ds::ds_vmr_classes(),
-                                   ds::ds_evr_classes(), evr_host_classes()};
+                                   ds::ds_evr_classes(), evr_host_classes(), am::am_classes()};
     return tables;
 }
 
@@ -455,7 +456,7 @@ bool Media::system_library(Name library) {
     constexpr Name names[] = {"msvfw32.dll", "msacm32.dll", "avifil32.dll", "dinput.dll", "dinput8.dll",
                               "xinput1_1.dll", "xinput1_2.dll", "xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll",
                               "mfplat.dll", "mf.dll", "evr.dll", "mfreadwrite.dll", "mfplay.dll", "mfsrcsnk.dll", "rtworkq.dll", "msdmo.dll", "dxva2.dll", "dsound.dll",
-                              "mmdevapi.dll", "quartz.dll", "devenum.dll", "qedit.dll", "qcap.dll", "xaudio2_7.dll", "xaudio2_8.dll", "xaudio2_9.dll", "xapofx1_1.dll", "xapofx1_2.dll", "xapofx1_3.dll",
+                              "mmdevapi.dll", "quartz.dll", "amstream.dll", "devenum.dll", "qedit.dll", "qcap.dll", "xaudio2_7.dll", "xaudio2_8.dll", "xaudio2_9.dll", "xapofx1_1.dll", "xapofx1_2.dll", "xapofx1_3.dll",
                               "xapofx1_4.dll", "xapofx1_5.dll", "x3daudio1_0.dll", "x3daudio1_1.dll", "x3daudio1_2.dll", "x3daudio1_3.dll", "x3daudio1_4.dll",
                               "x3daudio1_5.dll", "x3daudio1_6.dll", "x3daudio1_7.dll"};
     return std::ranges::find(names, library) != std::end(names);

@@ -1451,7 +1451,7 @@ Wine units, failed/executed checks, JIT, one worker (`scripts/win64/winetest.py 
 | d3d9 visual | 2,149/207,236 | 1,340/208,201 |
 
 - `d3d9ex` executes 236 fewer checks because 33 resources with a pool or usage that Windows rejects are now rejected, so the test skips its checks on them.
-- `amstream_test` now loads, but crashes at once because there is no `amstream.dll` to create its objects. `d3drm_test` needs `d3drm.dll`.
+- `amstream_test` had no `amstream.dll` then; it is clean since (see [media](#wine-units)). `d3drm_test` needs `d3drm.dll`.
 - Most remaining `ddraw` and `d3d8` failures are focus, activation and window-message checks, the `E_NOINTERFACE` expectations above, and unsynchronised maps.
 
 ## Blender 5.3 and the cost of a service (`feat/blender`)
@@ -1650,6 +1650,7 @@ The multimedia DLLs of Windows, written from Microsoft's public documentation an
 | `container`, `mp4*`, `muxer`, `asf`, `h264`, `host_codec` | Files taken apart and put together. H.264, HEVC, AAC, MP3 and MPEG-1 go through VideoToolbox and AudioToolbox |
 | `evr*` | The parts of the enhanced video renderer that programs replace or use alone: `evr_mixer` (an `IMFTransform` on Direct3D 9 surfaces), `evr_presenter` (owns the device and shows pictures on time), `evr_host` (joins the two for a renderer), `evr_surface` (samples on surfaces) |
 | `ds*` | DirectShow: `ds.hpp` (pins and filters), graph, device enumeration, allocator, clock, splitters, decoders, renderers (sound, video, VMR 7 and 9, EVR), qedit, qcap, the DMO wrapper |
+| `am*` | Multimedia streaming (amstream.dll): the object that programs open, its filter, and streams that fill DirectDraw surfaces or memory on request |
 | `network_list` | The Network List Manager, which VLC and Qt ask for a connection |
 
 Rules that are easy to break:
@@ -1658,6 +1659,7 @@ Rules that are easy to break:
 - **Released references.** Dropping a `Ptr` queues the `Release`. It runs at `x.settle()` or when the service ends. Settle before asking an allocator with one buffer for it again.
 - **Guest files.** `GuestFile` passes an offset with every read and write. Several threads may use one file at a time.
 - **The EVR.** Both renderers draw their pictures themselves until a program calls `InitializeRenderer` or names a part in the activation object. Then `EvrHost` feeds the mixer, passes clock changes on, and holds back the end of the stream until the presenter sends `EC_COMPLETE`. What the parts keep of the renderer is a small object of its own, so there is no circle of references.
+- **Buffers with a type.** An allocator may attach a media type to a buffer, which the filter that fills it must follow: amstream hands out locked surfaces, which are top-down and as wide as their pitch. `OutputPin::deliver` moves the rows for pins that only copy, and transforms take the type as a change of format.
 - **Tables.** An interface needs a name of its own for each method set. A DLL has to be in `system_library` in `core.cpp`.
 
 `--audio paced` (the default) plays in real time, `--audio instant` completes buffers at once.
@@ -1696,6 +1698,7 @@ All are in `tests/win64/multimedia` and run under both engines. Each script make
 | `win64_m6_media_directshow` | playback, still picture, sample grabber, AVI capture |
 | `win64_m6_media_web` | byte streams, films, songs and transmissions from a web server that the test starts on the loopback interface |
 | `win64_m6_media_evr` | a presenter and a mixer of the program in the EVR, as a filter and as a media sink: every picture with its time |
+| `win64_m6_media_amstream` | a film fetched picture by picture into a DirectDraw surface, with the sound played or fetched into memory |
 | `win64_m6_media_dsound`, `xaudio2`, `wasapi` | the checksum of every frame that reaches the output |
 
 ### Programs
@@ -1730,7 +1733,7 @@ One worker, JIT.
 | xaudio2_7, xaudio2_8 | skipped, did not load | clean |
 | mmdevapi, netprofm | skipped or crashed | clean |
 | evr | did not load | clean |
-| amstream | did not load | not there |
+| amstream | did not load | clean (4,170 checks) |
 
 What still fails belongs mostly to windows: the smallest width of a window (filtergraph), which window is on top or active (videorenderer, vmr7, vmr9), and flags of DirectDraw surfaces (vmr7).
 
@@ -1748,7 +1751,7 @@ A film in WMV 9 nearly always has WMA sound, so a VC-1 decoder alone gives pictu
 
 ### Left to do
 
-- **DirectShow:** amstream, `IAMTimeline`, the ASF reader and writer, more than one stream in the VMR and the EVR, overlays, MPEG-2 files, script interfaces (`IMediaControl::AddSourceFilter`, `get_FilterCollection`). `RenderFile` connects a null renderer that is already in the graph to the undecoded stream.
+- **DirectShow:** `IAMTimeline`, the ASF reader and writer, more than one stream in the VMR and the EVR, overlays, MPEG-2 files, script interfaces (`IMediaControl::AddSourceFilter`, `get_FilterCollection`). `RenderFile` connects a null renderer that is already in the graph to the undecoded stream.
 - **Media Foundation over HTTP:** `mf_http.cpp` makes requests through WinINet for http, https, httpd, httpsd and mms, keeps what has come in a temporary file without a name, and asks a server that can send parts for the part it needs. It loads nothing ahead of what is read, so `IMFByteStreamBuffering` is not offered. MPEG audio and AAC from a network are indexed as they play: their length comes from the Xing or VBRI header or from the size of the first frame. An ASF file is still read to its end when it is opened, and so is an MP4 file whose `moov` box comes last on a server without ranges. Shoutcast metadata and playlists (HLS, ASX) are not understood.
 - **Media Foundation:** WMV and WMA, third-party byte stream handlers, HEVC in the MP4 writer. The sink writer never slows down its caller. The test programs mf and mfsrcsnk have races of their own, which show under load: mf.c:7633 closes a session and shuts its source down without waiting, and the timed-out wait in mfsrcsnk.c leaves a `BeginGetEvent` behind that can take the first event of the second start (lines 579 to 594). Delays of 30 to 50 ms in the test's favour or against it turn both on and off.
 - **Sound:** exclusive mode and capture in WASAPI, `ISpatialAudioClient`, `IDeviceTopology`; WMA and XMA in XAudio2, its versions before 2.7 and XACT; reverb presets in DirectSound.

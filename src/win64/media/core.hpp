@@ -440,5 +440,9 @@ std::span<const Class> ds_video_renderer_classes();
 std::span<const Class> ds_vmr_classes();
 std::span<const Class> ds_evr_classes();
 }
+namespace am {
+std::span<const Export> am_exports();
+std::span<const Class> am_classes();
+}
 
 } // namespace transmute::win64::media
