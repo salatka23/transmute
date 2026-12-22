@@ -1317,6 +1317,37 @@ void Files::update_state(std::string_view name, std::size_t limit,
     }
 }
 
+int Files::pass(const File& file, Passport& passport) const {
+    const auto& from = *file.impl_;
+    const auto& mode = from.access;
+    const bool modes[]{mode.read,mode.write,mode.append,mode.set_times,from.list_directory,from.unbuffered};
+    passport = {from.name,from.share->required,from.share->allowed,0};
+    for (unsigned i = 0; i < std::size(modes); ++i) passport.modes |= unsigned(modes[i]) << i;
+    const int fd = fcntl(from.fd.get(),F_DUPFD_CLOEXEC,8);
+    if (fd < 0) fail("duplicate file for another process");
+    return fd;
+}
+
+std::shared_ptr<File> Files::receive(int descriptor, const Passport& passport) {
+    Descriptor fd(descriptor);
+    if (fd.get() < 0) throw FileError(6,"missing file descriptor");
+    AccessMode mode(0);
+    mode.read = passport.modes & 1;
+    mode.write = passport.modes & 2;
+    mode.append = passport.modes & 4;
+    mode.set_times = passport.modes & 8;
+    mode.required = passport.required;
+    std::lock_guard lock(impl_->mutex);
+    auto object = std::make_unique<File::Impl>(std::move(fd),passport.name,mode,true,passport.allowed);
+    object->list_directory = passport.modes & 16;
+    object->unbuffered = passport.modes & 32;
+    object->share->deletion = std::make_shared<Deletion>();
+    if (!impl_->lock_domain) impl_->lock_domain = ByteLocks::domain(impl_->drive.get());
+    object->locks = std::make_unique<ByteLocks>(impl_->lock_domain,object->share->ino);
+    impl_->shares.push_back(object->share);
+    return std::shared_ptr<File>(new File(std::move(object)));
+}
+
 std::shared_ptr<File> Files::standard_stream(unsigned index) {
     struct stat st{};
     if (index > 2 || fstat(int(index),&st)) throw FileError(6,"no standard stream");

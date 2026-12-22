@@ -1,0 +1,9 @@
+inheritance: 0
+named objects: 0
+duplicates: 0
+threads: 0
+strangers: 0
+pipes: 0
+standard output: 0
+descriptors: 0
+jobs: 0

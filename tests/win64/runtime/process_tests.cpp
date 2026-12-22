@@ -53,8 +53,15 @@ struct Process {
         return 0u;
     }};
     ProcessApi api;
+    std::shared_ptr<darwin::Shared> arena;
     unsigned last{};
+    ~Process() { arena->silence(); }
     explicit Process(const fs::path& prefix) : files(prefix), file_api(files), api(files, prefix, Mode::Jit, 1000000, nullptr, false, &file_api.completion_ports()) {
+        // Jobs live in the state that the processes of a prefix share.
+        arena = darwin::Shared::open(files);
+        check(bool(arena), "shared state");
+        arena->enter(ProcessApi::current_id(), 0, u"C:\\test.exe");
+        api.bind_shared(arena);
         api.bind_events([this](Va handle) { return threads.io_event(handle); });
         threads.bind_waits([this](Va handle,std::function<void()> wake) {
             return api.wait_source(handle,std::move(wake));

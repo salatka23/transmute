@@ -752,7 +752,7 @@ std::span<const CoreOps::Entry> CoreOps::nt_objects() {
             x.m.write<Va>(x.arg(4),0);
             if (x.arg32(3) > 1) throw Status{nt::invalid_parameter};
             std::vector<Dword> ids{ProcessApi::current_id()};
-            for (const auto& child : x.r.process_.active_children()) ids.push_back(child.id);
+            for (const auto& child : x.r.process_.other_processes()) ids.push_back(child.id);
             std::ranges::sort(ids);
             if (x.arg32(3)) std::ranges::reverse(ids);
             auto next = ids.begin();

@@ -2,6 +2,7 @@
 
 #include "win64/cpu.hpp"
 #include "win64/memory.hpp"
+#include "win64/host/darwin/shared.hpp"
 #include "win64/runtime/object_names.hpp"
 #include "win64/runtime/user_sync.hpp"
 #include "win64/runtime/wait_source.hpp"
@@ -16,6 +17,7 @@ namespace transmute::win64 {
 class Call;
 struct ThreadFailure;
 class VirtualMemory;
+struct Transfer;
 struct GuestThread;
 
 // TerminateThread: unwinds the target's host frames at its next attention
@@ -51,6 +53,20 @@ public:
     // The NT view of the same objects (nt_objects.cpp). Failures are
     // ThreadFailure with a Win32 error. An unnamed object has no path.
     ObjectNames& object_names();
+    // Named objects are shared through the arena from now on.
+    void bind_shared(std::shared_ptr<darwin::Shared> arena);
+    // This process's object for one that another process has made.
+    std::shared_ptr<void> wrap(const darwin::Shared::Made& made);
+    // Handles for another process; empty for a handle of another table.
+    // Both throw ThreadFailure. `exact` 0: any free handle.
+    std::optional<Transfer> export_handle(Va handle);
+    Va import_handle(const Transfer& from, unsigned access, unsigned flags, Va exact = 0);
+    std::vector<Va> inheritable() const;
+    // What another process asks of a thread here. Suspend and Resume return
+    // the previous count and take thread 0 for all; Status returns the exit
+    // code. The context goes through `cpu`. Throws ThreadFailure.
+    enum class Remote : std::uint8_t { Suspend, Resume, Terminate, Get, Set, Status };
+    unsigned remote(unsigned thread, Remote operation, unsigned value = 0, Cpu* cpu = nullptr);
     struct ObjectRequest {
         ObjectType type{};
         std::u16string path;

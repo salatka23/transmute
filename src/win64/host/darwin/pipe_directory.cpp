@@ -48,7 +48,9 @@ struct Fd {
     Fd& operator=(const Fd&) = delete;
 };
 
-int socket_at(int directory, const std::string& name, bool listening) {
+} // namespace
+
+int local_socket(int directory, const std::string& name, bool listening) {
     const int fd = socket(AF_UNIX,SOCK_STREAM,0);
     if (fd < 0) return -1;
     const int enabled = 1;
@@ -73,6 +75,10 @@ int socket_at(int directory, const std::string& name, bool listening) {
     errno = error;
     return -1;
 }
+
+namespace {
+
+int socket_at(int directory, const std::string& name, bool listening) { return local_socket(directory,name,listening); }
 
 bool same_user(int connection) {
     uid_t user{};

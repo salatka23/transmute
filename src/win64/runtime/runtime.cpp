@@ -7,6 +7,7 @@
 #include "win64/runtime/text.hpp"
 #include "win64/host/darwin/process.hpp"
 #include "win64/runtime/fallback_services.hpp"
+#include "win64/runtime/thread_pool.hpp"
 #include "win64/runtime/nt_io.hpp"
 #include "win64/runtime/urls.hpp"
 #include "win64/runtime/shell/folders.hpp"
@@ -50,6 +51,27 @@ Runtime::Runtime(Launch options)
     if (!options_.cwd.empty()) files_.set_current_directory(utf16(options_.cwd));
     environment();
     // Inherited launch information is available after environment setup.
+    prepare_server();
+    shared_ = darwin::Shared::open(files_);
+    if (shared_) {
+        shared_->enter(ProcessApi::current_id(),ProcessApi::parent_id(),image_name_,darwin::inherited_place());
+        if (shared_->self() == darwin::Shared::none) shared_.reset();
+    }
+    if (shared_) {
+        threads_.bind_shared(shared_);
+        shared_->on_bell([this] { if (shared_->station_wanted()) open_station(); });
+        process_.bind_shared(shared_);
+        threads_.object_names().bind_foreign([this](const std::u16string& path, bool insensitive) {
+            ObjectNames::Found found;
+            const auto made = shared_->find(path,insensitive);
+            if (!made.share) return found;
+            found.type = static_cast<ObjectType>(made.type);
+            const auto& item = made.share->object();
+            found.path.assign(item.name,item.units);
+            found.object = found.type == ObjectType::Job ? process_.wrap_job(made) : threads_.wrap(made);
+            return found;
+        });
+    }
     threads_.bind_ids(ProcessApi::current_id()+1,[this] { return process_.allocate_thread_id(); });
     streams_.bind(file_api_,process_,[this] { return crt_data("_iob"); },
                   [this] { return crt_data("_fmode"); });
@@ -86,6 +108,16 @@ Runtime::Runtime(Launch options)
     if (options_.trace_children) process_.trace_children();
     process_.inherit_network(options_.network == Network::Host,[this] { return system_services_.share_network(); });
     process_.inherit_d3d(options_.d3d_routes);
+    process_.bind_inheritance([this](const std::vector<Va>* only) { return inheritance(only); });
+    for (auto& [token,handle] : darwin::inherited_handles()) {
+        // A handle that this process cannot use fails when it is used.
+        try { import_handle(handle,handle.access,handle.flags,token); }
+        catch (const FileError&) {} catch (const ThreadFailure&) {}
+    }
+    if (const auto& startup = darwin::inherited_startup()) {
+        streams_.standard(memory_,startup->standard);
+        streams_.inherit(memory_,startup->runtime_data);
+    }
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
         if (FileApi::owns_wait(handle)) return file_api_.wait_source(handle,std::move(wake));
         return process_.wait_source(handle,std::move(wake));
@@ -220,10 +252,10 @@ void Runtime::environment() {
     // _pgmptr's narrow image path; the wide one is the PEB's ImagePathName.
     const auto image_ansi = utf8(image_name_);
     memory_.write(process_strings+0x20000,image_ansi.c_str(),image_ansi.size()+1);
-    for (unsigned i=0; i<3; ++i) memory_.write<Va>(parameters+0x20+8*i,0x100+i);
     // The window fields of STARTUPINFO, and its strings in both widths.
     auto startup = darwin::inherited_startup().value_or(
         darwin::StartupFields{{0,0,0,0,0,0,0,0x100,0},image_name_,u"WinSta0\\Default"});
+    memory_.write(parameters+0x20,startup.standard);
     memory_.write(parameters+0x88,startup.values);
     std::array<Va,2> narrow{};
     constexpr std::array<std::array<Va,3>,2> places{{{0xb0,0x40000,0x50000},{0xc0,0x68000,0x6a000}}};
@@ -235,6 +267,13 @@ void Runtime::environment() {
         ansi_text.resize(std::min<std::size_t>(ansi_text.size(),i ? 0x3fff : 0x17fff));
         narrow[i] = peb+places[i][2];
         memory_.write(narrow[i],ansi_text.c_str(),ansi_text.size()+1);
+    }
+    if (const auto size = startup.runtime_data.size()) {
+        const auto data = vm_.allocate(size,true);
+        if (!data) throw std::runtime_error("startup data allocation failed");
+        memory_.write(data,startup.runtime_data.data(),size);
+        memory_.write(parameters+0xe0,std::array<std::uint16_t,2>{std::uint16_t(size),std::uint16_t(size)});
+        memory_.write(parameters+0xe8,data);
     }
     process_.bind_parameters(parameters,narrow);
 }
@@ -347,6 +386,17 @@ void Runtime::exit_process(GuestThread& t, unsigned code, bool force) {
     request_stop();
 }
 
+Runtime::~Runtime() {
+    if (shared_) shared_->silence();
+    parent_server_.reset();
+}
+
+void Runtime::leave(std::uint32_t code) noexcept {
+    if (shared_) shared_->silence();
+    parent_server_.reset();
+    if (shared_) shared_->leave(code);
+}
+
 std::uint32_t Runtime::run() try {
     auto stop_workers = [&] {
         main_.stop = nullptr;
@@ -396,6 +446,7 @@ std::uint32_t Runtime::run() try {
                 const auto& stack = main_.stack;
                 release_thread(primary,main_.cpu.gs_base,stack.bottom,stack.top-stack.bottom);
                 threads_.retire_primary(code);
+                if (shared_) shared_->primary_ended(code);
                 report_primary_exit(code);
                 threads_.wait_for_stop();
             }
@@ -472,6 +523,11 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
     if (name == "TerminateProcess" && c.arg(0)==~Va{0}) {
         exit_process(t,static_cast<unsigned>(c.arg(1)),true);
         return 0;
+    }
+    if (name == "TerminateJobObject") {
+        const auto result = process_.dispatch(name,c);
+        if (process_.ended_by_job()) exit_process(t,static_cast<unsigned>(c.arg(1)),true);
+        return result;
     }
     if (name == "ExitProcess" || name == "exit" || name == "_exit" || name == "_Exit") {
         const auto code=static_cast<unsigned>(c.arg(0));

@@ -12,7 +12,7 @@
 
 namespace transmute::win64 {
 
-namespace darwin { class Child; class DirectoryObserver; class Identifiers; class PipeDirectory; }
+namespace darwin { class Child; class DirectoryObserver; class Identifiers; class PipeDirectory; class Shared; }
 
 struct FileError : std::runtime_error {
     unsigned code; // Win32 last-error value
@@ -105,6 +105,11 @@ public:
                                std::uint32_t share, std::uint32_t disposition, std::uint32_t flags = 0,
                                const NativeOpen* native = nullptr);
     FileInfo info(std::u16string_view path) const;
+    // An open file on its way between processes. The descriptor shares its
+    // position; the caller of pass() closes it, receive() takes it.
+    struct Passport { std::u16string name; std::uint32_t required{}, allowed{}, modes{}; };
+    int pass(const File& file, Passport& passport) const;
+    std::shared_ptr<File> receive(int descriptor, const Passport& passport);
     // The regular file the host attached to a standard stream (0 to 2). It
     // shares the stream's position. Other kinds of stream are not files.
     std::shared_ptr<File> standard_stream(unsigned index);
@@ -144,6 +149,7 @@ private:
     friend class darwin::DirectoryObserver;
     friend class darwin::Identifiers;
     friend class darwin::PipeDirectory;
+    friend class darwin::Shared;
     int state_directory() const;
     // The same file for a section, which only keeps others from forbidding
     // writes while it can write itself.

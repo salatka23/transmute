@@ -1,9 +1,10 @@
 #include "win64/runtime/jobs.hpp"
 
-#include "win64/host/darwin/process.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/object_names.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 namespace transmute::win64 {
@@ -11,9 +12,7 @@ namespace {
 
 using Dword = std::uint32_t;
 
-// JOB_OBJECT_MSG_* codes (winnt.h names, values from the public documentation).
-constexpr Dword msg_active_process_limit = 3, msg_active_process_zero = 4, msg_new_process = 6,
-                msg_exit_process = 7, msg_abnormal_exit_process = 8;
+using darwin::Shared;
 
 // JOBOBJECTINFOCLASS values.
 constexpr Dword basic_accounting = 1, basic_limits = 2, process_ids = 3, ui_restrictions = 4,
@@ -23,22 +22,6 @@ constexpr Dword basic_accounting = 1, basic_limits = 2, process_ids = 3, ui_rest
 // Limit flags that are valid in JOBOBJECT_BASIC_LIMIT_INFORMATION, and the
 // further ones that need JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
 constexpr Dword basic_flags = 0xff, extended_flags = 0x7fff;
-constexpr Dword active_process_flag = 0x8;
-
-// The exit codes JOBOBJECT_ASSOCIATE_COMPLETION_PORT lists as abnormal.
-bool abnormal(Dword code) {
-    switch (code) {
-    case 0x80000001u: case 0x80000002u: case 0x80000003u: case 0x80000004u:
-    case 0xc0000005u: case 0xc0000006u: case 0xc0000008u: case 0xc0000017u:
-    case 0xc000001du: case 0xc0000025u: case 0xc0000026u: case 0xc000008cu:
-    case 0xc000008du: case 0xc000008eu: case 0xc000008fu: case 0xc0000090u:
-    case 0xc0000091u: case 0xc0000092u: case 0xc0000093u: case 0xc0000094u:
-    case 0xc0000095u: case 0xc0000096u: case 0xc00000fdu: case 0xc000013au:
-        return true;
-    default:
-        return false;
-    }
-}
 
 void check(Memory& memory, Va address, Va length, bool write) {
     if (!length) return;
@@ -49,89 +32,43 @@ void check(Memory& memory, Va address, Va length, bool write) {
 
 } // namespace
 
-void Job::post(Dword message, Va process) {
-    // Callers hold mutex_. Filtered messages (JobObjectCompletionFilter) and
-    // jobs without a port are dropped, as Windows does.
-    if (!port_ || !ports_ || (completion_filter_ & (1u << message))) return;
-    ports_->complete(*port_, process, message);
+void Job::assign(Shared::Ref process) {
+    share_->arena().assign(share_->index(),process);
+    jobs_.deliver();
 }
 
-void Job::assign(const ChildPtr& child, Dword id) {
-    std::unique_lock lock(mutex_);
-    if (std::ranges::any_of(members_, [&](const Member& m) { return m.id == id && m.active; }))
-        throw FileError(5, "process already in job");
-    Dword flags{};
-    std::memcpy(&flags, limits_.data() + 16, sizeof(flags));
-    Dword limit{};
-    std::memcpy(&limit, limits_.data() + 48, sizeof(limit));
-    if ((flags & active_process_flag) && active_ >= limit) {
-        post(msg_active_process_limit, 0);
-        throw FileError(1816, "job active process limit"); // ERROR_NOT_ENOUGH_QUOTA
-    }
-    members_.push_back({child, id, true});
-    ++total_;
-    ++active_;
-    post(msg_new_process, id);
-    lock.unlock();
-    if (child) {
-        child->on_exit([weak = weak_from_this(), id](Dword code) {
-            if (auto job = weak.lock()) job->exited(id, code);
-        });
-    }
-}
-
-void Job::exited(Dword id, Dword code) {
-    std::lock_guard lock(mutex_);
-    const auto it = std::ranges::find_if(members_, [&](const Member& m) { return m.id == id && m.active; });
-    if (it == members_.end()) return;
-    it->active = false;
-    it->child.reset();
-    post(abnormal(code) ? msg_abnormal_exit_process : msg_exit_process, id);
-    if (!--active_) post(msg_active_process_zero, 0);
-}
-
-bool Job::contains(Dword id) const {
-    std::lock_guard lock(mutex_);
+bool Job::contains(Shared::Ref process) const {
+    auto& arena = share_->arena();
+    Shared::Hold hold(arena);
     // A process that has exited still belongs to its job (IsProcessInJob).
-    return std::ranges::any_of(members_, [&](const Member& m) { return m.id == id; });
+    return arena.contains(process) && Shared::test(share_->object().job.members,process.index);
 }
 
-Dword Job::limit_flags() const {
-    std::lock_guard lock(mutex_);
-    Dword flags{};
-    std::memcpy(&flags, limits_.data() + 16, sizeof(flags));
-    return flags;
+bool Job::terminate(Dword code) {
+    auto& arena = share_->arena();
+    Shared::Hold hold(arena);
+    return arena.terminate_job(hold,share_->object(),code,true);
 }
 
-void Job::terminate(Dword code) {
-    std::vector<ChildPtr> targets;
-    std::function<void()> wake;
+WaitSource Job::wait_source() {
+    auto& arena = share_->arena();
     {
-        std::lock_guard lock(mutex_);
-        for (const auto& m : members_)
-            if (m.active && m.child) targets.push_back(m.child);
-        signaled_ = true;
-        wake = wake_;
+        // The arena's bell wakes every wait of this process.
+        Shared::Hold hold(arena);
+        Shared::mark(share_->object().waiters,arena.self());
     }
-    for (const auto& child : targets) child->terminate(code);
-    if (wake) wake();
-}
-
-void Job::handles_closed() {
-    if (limit_flags() & kill_on_close) terminate(0xc0000001);
-}
-
-WaitSource Job::wait_source(std::function<void()> wake) {
-    std::lock_guard lock(mutex_);
-    wake_ = std::move(wake);
-    return {[job = shared_from_this()] {
-        std::lock_guard lock(job->mutex_);
-        return job->signaled_;
+    return {[share = share_] {
+        Shared::Hold hold(share->arena());
+        return share->object().job.signaled != 0;
     }};
 }
 
 Va Job::query(Memory& m, Dword kind, Va data, Dword size, Va returned) {
-    std::lock_guard lock(mutex_);
+    auto& arena = share_->arena();
+    const auto job = [&] {
+        Shared::Hold hold(arena);
+        return share_->object().job;
+    }();
     std::vector<std::byte> out;
     auto put = [&](std::size_t offset, auto value) {
         if (out.size() < offset + sizeof(value)) out.resize(offset + sizeof(value));
@@ -143,34 +80,32 @@ Va Job::query(Memory& m, Dword kind, Va data, Dword size, Va returned) {
         // Times and page faults are not sampled from the host. Terminated
         // processes count only limit violations, which are not enforced.
         out.resize(kind == basic_accounting ? 48 : 96);
-        put(36, total_);
-        put(40, active_);
+        put(36, job.total);
+        put(40, Dword(arena.members(share_->index()).size()));
         break;
     case basic_limits:
     case extended_limits:
-        out.assign(limits_.begin(), limits_.begin() + (kind == basic_limits ? 64 : 144));
+        out.assign(job.limits.begin(), job.limits.begin() + (kind == basic_limits ? 64 : 144));
         break;
     case process_ids: {
         if (size < 8) throw FileError(24, "job process list header");
-        Dword count{};
-        for (const auto& member : members_) count += member.active;
+        const auto members = arena.members(share_->index());
+        const auto count = Dword(members.size());
         const Dword fits = std::min<Dword>(count, (size - 8) / 8);
         out.resize(8 + 8 * fits);
         put(0, fits);
         put(4, fits);
-        Dword index{};
-        for (const auto& member : members_)
-            if (member.active && index < fits) put(8 + 8 * index++, Va{member.id});
+        for (Dword i = 0; i < fits; ++i) put(8 + 8 * i, Va{members[i]});
         check(m, data, out.size(), true);
         m.write(data, out.data(), out.size());
         if (returned) m.write(returned, Dword(out.size()));
         if (fits < count) throw FileError(234, "job process list truncated"); // ERROR_MORE_DATA
         return 1;
     }
-    case ui_restrictions: put(0, ui_restrictions_); break;
-    case end_of_job_time: put(0, end_of_job_action_); break;
-    case cpu_rate: out.assign(cpu_rate_.begin(), cpu_rate_.end()); break;
-    case completion_filter: put(0, completion_filter_); break;
+    case ui_restrictions: put(0, job.ui); break;
+    case end_of_job_time: put(0, job.end_action); break;
+    case cpu_rate: out.assign(job.cpu_rate.begin(), job.cpu_rate.end()); break;
+    case completion_filter: put(0, job.filter); break;
     default: throw FileError(87, "unsupported job information class");
     }
     if (size < out.size()) throw FileError(24, "job information length");
@@ -194,7 +129,8 @@ Va Job::set(Memory& m, Dword kind, Va data, Dword size) {
         std::memcpy(&value, bytes.data() + offset, sizeof(value));
         return value;
     };
-    std::lock_guard lock(mutex_);
+    auto& arena = share_->arena();
+    auto& job = share_->object().job;
     switch (kind) {
     case basic_limits:
     case extended_limits: {
@@ -205,31 +141,36 @@ Va Job::set(Memory& m, Dword kind, Va data, Dword size) {
         // kill-on-close and die-on-unhandled-exception limits act here
         // (a child runner always exits on an unhandled exception).
         if (flags & ~(extended ? extended_flags : basic_flags)) throw FileError(87, "invalid job limit flags");
-        std::ranges::fill(limits_, std::byte{});
-        std::ranges::copy(bytes, limits_.begin());
+        std::array<std::byte,144> limits{};
+        std::ranges::copy(bytes, limits.begin());
+        arena.limit_job(share_->index(),limits);
         return 1;
     }
     case ui_restrictions: {
         const auto value = dword(read(4), 0);
         if (value & ~0x1ffu) throw FileError(87, "invalid UI restrictions");
-        ui_restrictions_ = value;
+        const Shared::Hold hold(arena);
+        job.ui = value;
         return 1;
     }
     case end_of_job_time: {
         const auto value = dword(read(4), 0);
         if (value > 1) throw FileError(87, "invalid end-of-job action");
-        end_of_job_action_ = value;
+        const Shared::Hold hold(arena);
+        job.end_action = value;
         return 1;
     }
     case cpu_rate: {
         const auto bytes = read(8);
-        std::memcpy(cpu_rate_.data(), bytes.data(), 8);
+        const Shared::Hold hold(arena);
+        std::memcpy(job.cpu_rate.data(), bytes.data(), 8);
         return 1;
     }
     case completion_filter: {
         const auto value = dword(read(4), 0);
         if (value & ~0x7feu) throw FileError(87, "invalid completion filter");
-        completion_filter_ = value;
+        const Shared::Hold hold(arena);
+        job.filter = value;
         return 1;
     }
     case completion_port: {
@@ -240,16 +181,119 @@ Va Job::set(Memory& m, Dword kind, Va data, Dword size) {
         // A null port is accepted and changes nothing. Once associated,
         // the association cannot be changed.
         if (!port) return 1;
-        if (port_) throw FileError(87, "job already has a completion port");
-        if (!ports_ || !CompletionPorts::owns(port)) throw FileError(6, "not a completion port");
-        port_ = ports_->associate(port, key);
-        // Processes that are already in the job are announced to the port.
-        for (const auto& member : members_)
-            if (member.active) post(msg_new_process, member.id);
+        jobs_.associate(share_->index(),share_->generation(),port,key);
         return 1;
     }
     default:
         throw FileError(87, "unsupported job information class");
+    }
+}
+
+void Jobs::bind_shared(std::shared_ptr<Shared> arena) {
+    arena_ = std::move(arena);
+    arena_->on_bell([this] { deliver(); });
+}
+
+std::shared_ptr<Job> Jobs::create(std::u16string_view path) {
+    if (!arena_) throw FileError(1450, "no shared state for jobs"); // ERROR_NO_SYSTEM_RESOURCES
+    auto made = arena_->create(path,static_cast<std::uint8_t>(ObjectType::Job),{});
+    if (!made.share) throw FileError(1450, "too many kernel objects");
+    if (made.existed && made.type != static_cast<std::uint8_t>(ObjectType::Job)) throw FileError(6, "not a job");
+    return wrap(made);
+}
+
+std::shared_ptr<Job> Jobs::wrap(const Shared::Made& made) {
+    std::lock_guard lock(mutex_);
+    std::erase_if(jobs_,[](const auto& item) { return item.second.expired(); });
+    auto& known = jobs_[{made.share->index(),made.share->generation()}];
+    auto job = known.lock();
+    if (!job) known = job = std::make_shared<Job>(made.share,*this);
+    return job;
+}
+
+std::shared_ptr<Job> Jobs::adopt(unsigned index, Dword generation) {
+    if (!arena_) return nullptr;
+    const auto made = arena_->adopt(index,generation);
+    return made.share && made.type == static_cast<std::uint8_t>(ObjectType::Job) ? wrap(made) : nullptr;
+}
+
+std::shared_ptr<Job> Jobs::own() {
+    if (!arena_) return nullptr;
+    Key innermost{};
+    std::size_t fewest = SIZE_MAX;
+    {
+        Shared::Hold hold(*arena_);
+        arena_->each_job(hold,arena_->self(),[&](unsigned index, Shared::Object& item) {
+            // A nested job has some of the members of the job around it.
+            std::size_t members = 0;
+            for (const auto word : item.job.members) members += static_cast<std::size_t>(std::popcount(word));
+            if (members > fewest) return;
+            fewest = members;
+            innermost = {index,item.generation};
+        });
+    }
+    return fewest == SIZE_MAX ? nullptr : adopt(innermost.first,innermost.second);
+}
+
+bool Jobs::in_job(Shared::Ref process) {
+    if (!arena_) return false;
+    Shared::Hold hold(*arena_);
+    bool found = false;
+    if (arena_->contains(process)) arena_->each_job(hold,process.index,[&](unsigned, Shared::Object&) { found = true; });
+    return found;
+}
+
+void Jobs::started(Dword child) {
+    std::lock_guard lock(mutex_);
+    running_.insert(child);
+}
+
+void Jobs::finished(Dword child) {
+    {
+        std::lock_guard lock(mutex_);
+        running_.erase(child);
+    }
+    deliver();
+}
+
+void Jobs::associate(unsigned index, Dword generation, Va port, Va key) {
+    if (!ports_ || !CompletionPorts::owns(port)) throw FileError(6, "not a completion port");
+    {
+        std::lock_guard lock(mutex_);
+        if (bindings_.contains({index,generation})) throw FileError(87, "job already has a completion port");
+        bindings_[{index,generation}] = ports_->associate(port,key);
+    }
+    // Processes that are already in the job are announced to the port.
+    if (!arena_->announce_job(index)) {
+        std::lock_guard lock(mutex_);
+        bindings_.erase({index,generation});
+        throw FileError(87, "job already has a completion port");
+    }
+    deliver();
+}
+
+void Jobs::deliver() {
+    std::lock_guard order(delivery_);
+    std::map<Key,CompletionPorts::Binding> bindings;
+    {
+        std::lock_guard lock(mutex_);
+        if (bindings_.empty()) return;
+        bindings = bindings_;
+    }
+    for (const auto& [key,binding] : bindings) {
+        for (;;) {
+            const auto next = arena_->next_message(key.first,key.second,[this](Dword process) {
+                std::lock_guard lock(mutex_);
+                return !running_.contains(process);
+            });
+            if (!next) break;
+            if (!next->message) { // the job is gone
+                std::lock_guard lock(mutex_);
+                bindings_.erase(key);
+                break;
+            }
+            ports_->complete(binding,next->process,next->message);
+        }
     }
 }
 

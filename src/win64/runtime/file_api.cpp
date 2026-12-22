@@ -1,6 +1,7 @@
 #include "win64/runtime/file_api.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/runtime/handle_transfer.hpp"
 #include "win64/runtime/byte_locks.hpp"
 #include "win64/runtime/directory_changes.hpp"
 #include "win64/runtime/file_copy.hpp"
@@ -467,6 +468,12 @@ struct FileApi::Impl {
 
     explicit Impl(Files& files) : files(files) {}
 
+    Va add(Handle object, Va exact) {
+        if (!exact) return add(std::move(object));
+        if (exact < first_handle || exact >= handle_limit || !handles.try_emplace(exact,std::move(object)).second)
+            throw FileError(6,"handle value in use");
+        return exact;
+    }
     Va add(Handle object) {
         if (handles.size() >= handle_limit - first_handle) throw FileError(4, "file handle table full");
         for (;;) {
@@ -1228,9 +1235,9 @@ struct FileApi::Impl {
 
 FileApi::FileApi(Files& files) : impl_(std::make_unique<Impl>(files)) {}
 FileApi::~FileApi() = default;
-Va FileApi::add_file(std::shared_ptr<File> file, std::u16string path, unsigned access) {
+Va FileApi::add_file(std::shared_ptr<File> file, std::u16string path, unsigned access, unsigned flags) {
     std::lock_guard lock(impl_->mutex);
-    return impl_->add_file(std::move(file),std::move(path),access,0);
+    return impl_->add_file(std::move(file),std::move(path),access,0,flags);
 }
 
 bool FileApi::native_transfer(FileTransfer& io) {
@@ -1316,12 +1323,76 @@ std::shared_ptr<File> FileApi::inherited_stream(Va token, bool input) {
     } catch (const FileError&) { return nullptr; }
 }
 
+std::vector<Va> FileApi::inheritable() const {
+    std::lock_guard lock(impl_->mutex);
+    std::vector<Va> result;
+    for (auto& [token,handle] : impl_->handles)
+        if (!std::holds_alternative<Search>(handle) && (Impl::flags(handle) & 1)) result.push_back(token);
+    return result;
+}
+
+std::optional<Transfer> FileApi::export_handle(Va token) {
+    std::lock_guard lock(impl_->mutex);
+    const auto it = impl_->handles.find(token);
+    if (it == impl_->handles.end() || std::holds_alternative<Search>(it->second)) return std::nullopt;
+    Transfer out;
+    out.flags = Impl::flags(it->second);
+    if (const auto* section = std::get_if<SectionHandle>(&it->second)) {
+        out.access = section->rights;
+        section->section->pass(impl_->files,out);
+        return out;
+    }
+    const auto& object = std::get<OpenFile>(it->second);
+    out.kind = Transfer::Kind::file;
+    out.access = object.access;
+    Files::Passport passport;
+    out.fds.add(impl_->files.pass(*object.file,passport));
+    out.put(passport.name);
+    out.put(passport.required);
+    out.put(passport.allowed);
+    out.put(passport.modes);
+    out.put(object.path);
+    out.put(object.mode);
+    out.put(static_cast<std::uint8_t>(object.state->completion.overlapped));
+    return out;
+}
+
+Va FileApi::import_handle(Transfer& from, unsigned access, unsigned flags, Va exact) {
+    if (from.kind == Transfer::Kind::section) {
+        auto section = FileSection::receive(impl_->files,from);
+        std::lock_guard lock(impl_->mutex);
+        return impl_->add(SectionHandle{std::move(section),access,flags},exact);
+    }
+    Transfer::Reader in(from);
+    OpenFile object;
+    if (from.kind == Transfer::Kind::stream) { // a standard stream that is a file
+        const auto index = in.next<std::int32_t>();
+        object.file = impl_->files.receive(from.fds.take(0),{u"",index ? 2u : 1u,7,index ? 10u : 1u});
+        object.mode = 0x20;
+        access = file_access(index ? 0x40000000u : 0x80000000u);
+    } else {
+        Files::Passport passport;
+        passport.name = in.text();
+        passport.required = in.next<unsigned>();
+        passport.allowed = in.next<unsigned>();
+        passport.modes = in.next<unsigned>();
+        object.path = in.text();
+        object.mode = in.next<Dword>();
+        object.state->completion.overlapped = in.next<std::uint8_t>();
+        object.file = impl_->files.receive(from.fds.take(0),passport);
+    }
+    object.access = access;
+    object.handle_flags = flags;
+    std::lock_guard lock(impl_->mutex);
+    return impl_->add(std::move(object),exact);
+}
+
 Va FileApi::duplicate_file(Va token, const File& expected) {
     std::lock_guard lock(impl_->mutex);
     const auto& object = impl_->get<OpenFile>(token);
     if (object.file.get() != &expected) throw FileError(6,"stale CRT file token");
     auto copy = object;
-    copy.handle_flags = 0;
+    copy.handle_flags = 1; // _dup's descriptors go to children
     return impl_->add(std::move(copy));
 }
 

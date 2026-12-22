@@ -5,10 +5,12 @@
 #include <functional>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace transmute::win64 {
 
-namespace darwin { class Pipe; }
+struct Transfer;
+namespace darwin { class Pipe; class Shared; }
 class Call;
 class Files;
 class CompletionPorts;
@@ -27,6 +29,11 @@ public:
     void bind_events(std::function<std::function<void()>(Va)> events);
     // The name below \Device\NamedPipe, or null for a bad handle.
     std::optional<std::u16string> name(Va token);
+    // Handles for another process, as in ProcessApi.
+    std::optional<Transfer> export_handle(Va token);
+    Va import_handle(Transfer& from, unsigned access, unsigned flags, Va exact);
+    std::vector<Va> inheritable() const;
+    void bind_shared(std::shared_ptr<darwin::Shared> arena);
     void request_stop();
     bool cancel_wait(unsigned thread); // ends a synchronous request of that thread
 

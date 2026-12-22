@@ -6,6 +6,7 @@
 
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace transmute::win64 {
 
@@ -18,6 +19,7 @@ struct FileTransfer;
 
 // Native file services. Guest handles are process-local tokens. Calls on
 // other handle classes are returned to the process dispatcher.
+struct Transfer;
 class FileApi {
 public:
     explicit FileApi(Files& files);
@@ -26,11 +28,15 @@ public:
     FileApi& operator=(const FileApi&) = delete;
 
     // CRT descriptors share the Win32 cursor and object, never a host fd.
-    Va add_file(std::shared_ptr<File> file, std::u16string path, unsigned access);
+    Va add_file(std::shared_ptr<File> file, std::u16string path, unsigned access, unsigned flags = 0);
     std::shared_ptr<File> stream_file(Va token, unsigned& access);
     // The file behind a handle that a child process inherits as a standard
     // stream; null when the child would not get a usable handle.
     std::shared_ptr<File> inherited_stream(Va token, bool input);
+    // Handles for another process, as in ProcessApi.
+    std::optional<Transfer> export_handle(Va token);
+    Va import_handle(Transfer& from, unsigned access, unsigned flags, Va exact = 0);
+    std::vector<Va> inheritable() const;
     Va duplicate_file(Va token, const File& expected);
     void close_file(Va token, const File& expected, bool borrowed = false);
 

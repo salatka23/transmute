@@ -908,7 +908,7 @@ std::optional<Va> Runtime::loader_api(std::string_view name, Call& c, GuestThrea
             version = {m.read<std::uint16_t>(header + 24 + 50), m.read<std::uint16_t>(header + 24 + 48)};
         } else {
             std::optional<std::u16string> path;
-            for (const auto& child : process_.active_children()) if (child.id == pid) path = child.path;
+            for (const auto& child : process_.other_processes()) if (child.id == pid) path = child.path;
             if (!path) { c.error(87); return 0; }
             try {
                 auto file = files_.open(*path, 0x80000000u, 1, 3);

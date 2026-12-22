@@ -31,8 +31,15 @@ namespace {
 constexpr int status_fd = 3, image_fd = 4, environment_fd = 5, identifiers_fd = 6, link_fd = 7;
 struct LaunchInfo {
     std::uint32_t guest_id, parent_id, units, suspended;
+    std::int32_t place;
     std::array<std::uint32_t,9> startup;
-    std::uint32_t title_units, desktop_units;
+    std::array<std::uint64_t,3> standard;
+    std::uint32_t title_units, desktop_units, runtime_bytes;
+    std::uint32_t handles;
+};
+struct HandleInfo {
+    std::uint64_t token;
+    std::uint32_t kind, access, flags, bytes, descriptors;
 };
 std::atomic<std::uint32_t> current_id{1}, parent_id{0};
 constexpr std::uint32_t status_magic = 0x32584554; // TEX2
@@ -187,13 +194,41 @@ void begin_launch_tree(std::uint32_t id) {
 Link::~Link() { ::close(fd_); }
 void Link::close() noexcept { shutdown(fd_,SHUT_RDWR); }
 
-bool Link::send(std::span<const std::uint8_t> data) {
-    const auto size = static_cast<std::uint32_t>(data.size());
-    return write_exact(fd_,&size,sizeof size) && write_exact(fd_,data.data(),data.size());
+constexpr std::size_t most_descriptors = 8;
+
+bool Link::send(std::span<const std::uint8_t> data, std::span<const int> fds) {
+    if (fds.size() > most_descriptors) return false;
+    std::array<std::uint32_t,2> head{static_cast<std::uint32_t>(data.size()),static_cast<std::uint32_t>(fds.size())};
+    if (fds.empty()) return write_exact(fd_,head.data(),sizeof head) && write_exact(fd_,data.data(),data.size());
+    iovec part{head.data(),sizeof head};
+    alignas(cmsghdr) std::array<char,CMSG_SPACE(most_descriptors*sizeof(int))> control{};
+    msghdr message{};
+    message.msg_iov = &part;
+    message.msg_iovlen = 1;
+    message.msg_control = control.data();
+    message.msg_controllen = static_cast<socklen_t>(CMSG_SPACE(fds.size_bytes()));
+    auto* rights = CMSG_FIRSTHDR(&message);
+    rights->cmsg_level = SOL_SOCKET;
+    rights->cmsg_type = SCM_RIGHTS;
+    rights->cmsg_len = static_cast<socklen_t>(CMSG_LEN(fds.size_bytes()));
+    std::memcpy(CMSG_DATA(rights),fds.data(),fds.size_bytes());
+    ssize_t sent;
+    do { sent = sendmsg(fd_,&message,0); } while (sent < 0 && errno == EINTR);
+    if (sent <= 0) return false;
+    const auto done = static_cast<std::size_t>(sent);
+    return write_exact(fd_,reinterpret_cast<const char*>(head.data())+done,sizeof head-done) &&
+           write_exact(fd_,data.data(),data.size());
 }
 
-Link::Bytes Link::receive() {
-    std::uint32_t size{};
+bool Link::answer(const Message& message) {
+    if (!send(message.data,message.fds.all())) return false;
+    char taken{};
+    return !message.fds.size() || read_retry(fd_,&taken,1) == 1;
+}
+
+Link::Message Link::receive() {
+    std::array<std::uint32_t,2> head{};
+    Descriptors fds;
     const auto fill = [&](void* to, std::size_t bytes) {
         auto* out = static_cast<std::uint8_t*>(to);
         while (bytes) {
@@ -204,24 +239,56 @@ Link::Bytes Link::receive() {
         }
         return true;
     };
-    if (!fill(&size,sizeof size)) return {};
-    Bytes data(size);
+    {
+        iovec part{head.data(),sizeof head};
+        alignas(cmsghdr) std::array<char,CMSG_SPACE(most_descriptors*sizeof(int))> control{};
+        msghdr message{};
+        message.msg_iov = &part;
+        message.msg_iovlen = 1;
+        message.msg_control = control.data();
+        message.msg_controllen = control.size();
+        ssize_t count;
+        do { count = recvmsg(fd_,&message,0); } while (count < 0 && errno == EINTR);
+        if (count <= 0) return {};
+        for (auto* item = CMSG_FIRSTHDR(&message); item; item = CMSG_NXTHDR(&message,item)) {
+            if (item->cmsg_level != SOL_SOCKET || item->cmsg_type != SCM_RIGHTS) continue;
+            for (std::size_t at = CMSG_LEN(0); at+sizeof(int) <= item->cmsg_len; at += sizeof(int)) {
+                int fd{};
+                std::memcpy(&fd,reinterpret_cast<const char*>(item)+at,sizeof fd);
+                fcntl(fd,F_SETFD,FD_CLOEXEC);
+                fds.add(fd);
+            }
+        }
+        const auto done = static_cast<std::size_t>(count);
+        if (!fill(reinterpret_cast<char*>(head.data())+done,sizeof head-done)) return {};
+    }
+    Bytes data(head[0]);
     if (!fill(data.data(),data.size())) return {};
-    return data;
+    return {std::move(data),std::move(fds)};
 }
 
-Link::Bytes Link::request(std::span<const std::uint8_t> data) {
+Link::Message Link::exchange(std::span<const std::uint8_t> data, std::span<const int> fds) {
     std::lock_guard lock(exchange_);
-    return send(data) ? receive() : Bytes{};
+    if (!send(data,fds)) return {};
+    auto result = receive();
+    if (result.fds.size()) {
+        const char taken{};
+        write_exact(fd_,&taken,1);
+    }
+    return result;
 }
 
 namespace {
 std::shared_ptr<Link> own_link;
+int own_place = -1;
+std::vector<Inherited> own_handles;
 bool own_suspended{};
 std::optional<StartupFields> own_startup;
 }
 const std::optional<StartupFields>& inherited_startup() { return own_startup; }
 std::shared_ptr<Link> parent_link() { return own_link; }
+int inherited_place() { return own_place; }
+std::vector<Inherited> inherited_handles() { return std::exchange(own_handles,{}); }
 bool launched_suspended() { return own_suspended; }
 
 std::optional<std::u16string> inherited_environment() {
@@ -234,7 +301,7 @@ std::optional<std::u16string> inherited_environment() {
     read_exact(input.value, &info, sizeof(info));
     if (info.guest_id <= 2 || info.guest_id >= UINT32_MAX-1 || !info.parent_id || info.parent_id >= info.guest_id ||
         info.units < 2 || info.units > Environment::max_block_units ||
-        info.title_units > 32767 || info.desktop_units > 32767)
+        info.title_units > 32767 || info.desktop_units > 32767 || info.runtime_bytes > 65535 || info.handles > 65536)
         throw FileError(13, "invalid guest launch information");
     std::u16string block(info.units, 0);
     read_exact(input.value, block.data(), block.size() * sizeof(char16_t));
@@ -242,10 +309,32 @@ std::optional<std::u16string> inherited_environment() {
                                                       std::u16string(info.desktop_units,0)});
     for (auto* text : {&startup.title,&startup.desktop})
         read_exact(input.value,text->data(),text->size()*sizeof(char16_t));
+    startup.standard = info.standard;
+    startup.runtime_data.resize(info.runtime_bytes);
+    read_exact(input.value,startup.runtime_data.data(),info.runtime_bytes);
+    for (auto count = info.handles; count; --count) {
+        HandleInfo head{};
+        read_exact(input.value,&head,sizeof head);
+        if (head.bytes > 1u << 20 || head.descriptors > most_descriptors) throw FileError(13,"invalid inherited handle");
+        auto& item = own_handles.emplace_back();
+        item.token = head.token;
+        item.handle.kind = static_cast<Transfer::Kind>(head.kind);
+        item.handle.access = head.access;
+        item.handle.flags = head.flags;
+        item.handle.data.resize(head.bytes);
+        read_exact(input.value,item.handle.data.data(),head.bytes);
+        for (auto left = head.descriptors; left; --left) {
+            int fd{};
+            read_exact(input.value,&fd,sizeof fd);
+            if (fd <= link_fd || fcntl(fd,F_SETFD,FD_CLOEXEC) < 0) throw FileError(13,"invalid inherited descriptor");
+            item.handle.fds.add(fd);
+        }
+    }
     if (fstat(link_fd,&status) || !S_ISSOCK(status.st_mode) || fcntl(link_fd,F_SETFD,FD_CLOEXEC) < 0)
         throw FileError(6,"missing child link");
     own_link = std::make_shared<Link>(link_fd);
     own_suspended = info.suspended;
+    own_place = info.place;
     current_id = info.guest_id;
     parent_id = info.parent_id;
     return block;
@@ -440,6 +529,8 @@ Pipe::Ptr Pipe::inherited_stream(unsigned index) {
 
 Pipe::~Pipe() { close(fd_); }
 
+int Pipe::copy_descriptor() const { return duplicate(fd_).release(); }
+
 void Pipe::nowait(bool mode) {
     // All socket attempts are nonblocking. Only the local guest policy
     // controls whether readiness is awaited after an EWOULDBLOCK result.
@@ -510,7 +601,9 @@ std::pair<std::size_t, std::size_t> Pipe::peek(void* data, std::size_t size) {
 std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> arguments,
                                     const std::array<Redirect, 3>& redirects,
                                     std::u16string environment, StartupFields startup,
-                                    std::uint32_t guest_id, int identifiers, bool suspended) {
+                                    std::uint32_t guest_id, int identifiers, bool suspended,
+                                    std::shared_ptr<Shared> arena, Shared::Ref place,
+                                    std::vector<Inherited> handles) {
     std::uint32_t length{};
     _NSGetExecutablePath(nullptr, &length);
     std::vector<char> host(length);
@@ -529,7 +622,9 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     char marker[] = "TRANSMUTE_WIN64_CHILD=1";
     const char* zone = std::getenv("TRANSMUTE_TIME_ZONE");
     std::string fixed_zone = std::string("TRANSMUTE_TIME_ZONE=")+(zone ? zone : "");
-    char* env[]{marker, zone ? fixed_zone.data() : nullptr, nullptr};
+    std::vector<char*> env{marker};
+    if (zone) env.push_back(fixed_zone.data());
+    env.push_back(nullptr);
     auto status = private_pipe();
     auto report = duplicate(status[1].value);
     auto channel = private_pipe();
@@ -559,43 +654,71 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
             fail("configure child link");
     auto link = duplicate(far.value);
     launch.redirect(link.value,link_fd);
+    // Descriptors of inherited handles keep their numbers.
+    std::vector<std::uint8_t> passed;
+    const auto pass = [&](const auto& value) {
+        const auto* from = reinterpret_cast<const std::uint8_t*>(&value);
+        passed.insert(passed.end(),from,from+sizeof value);
+    };
+    for (const auto& item : handles) {
+        const auto& handle = item.handle;
+        pass(HandleInfo{item.token,static_cast<std::uint32_t>(handle.kind),handle.access,handle.flags,
+                        static_cast<std::uint32_t>(handle.data.size()),static_cast<std::uint32_t>(handle.fds.size())});
+        passed.insert(passed.end(),handle.data.begin(),handle.data.end());
+        for (const int fd : handle.fds.all()) {
+            const auto& copy = sources.emplace_back(duplicate(fd));
+            if (auto err = posix_spawn_file_actions_addinherit_np(&launch.actions,copy.value)) fail("inherit handle",err);
+            pass(copy.value);
+        }
+    }
 
     struct Pending {
         std::shared_ptr<Child> child;
-        Fd status, channel;
-        std::u16string environment;
-        StartupFields startup;
-        bool suspended;
+        Fd status;
         pid_t pid{};
     };
     auto child = std::make_shared<Child>();
     auto pending = std::make_unique<Pending>(Pending{
-        child, std::move(status[0]), std::move(channel[1]), std::move(environment),
-        std::move(startup), suspended});
-    if (auto err = posix_spawn(&pending->pid, host.data(), &launch.actions, &launch.attributes, argv.data(), env))
+        child, std::move(status[0])});
+    child->arena_ = std::move(arena);
+    child->place_ = place;
+    if (auto err = posix_spawn(&pending->pid, host.data(), &launch.actions, &launch.attributes, argv.data(), env.data()))
         fail("spawn native runner", err);
+    if (place) child->arena_->launched(place,pending->pid);
     child->link_ = std::make_shared<Link>(near.release());
     child->started_ = !suspended;
     child->id_ = guest_id;
     child->host_pid_ = static_cast<std::uint32_t>(pending->pid);
 
+    // Pass a snapshot on an anonymous private fd. Guest PATH and other
+    // variables must never influence Darwin startup or appear in argv. It is
+    // complete before CreateProcess returns: this process may end right then.
+    {
+        for (auto* end : {&input,&channel[0]}) close(end->release()); // so that a dead child ends the write
+        const LaunchInfo info{guest_id,guest_process_id(),static_cast<std::uint32_t>(environment.size()),suspended,
+                              place ? static_cast<int>(place.index) : -1,startup.values,startup.standard,
+                              static_cast<std::uint32_t>(startup.title.size()),
+                              static_cast<std::uint32_t>(startup.desktop.size()),
+                              static_cast<std::uint32_t>(startup.runtime_data.size()),
+                              static_cast<std::uint32_t>(handles.size())};
+        std::vector<std::uint8_t> message;
+        const auto add = [&](const void* data, std::size_t size) {
+            const auto* from = static_cast<const std::uint8_t*>(data);
+            message.insert(message.end(),from,from+size);
+        };
+        add(&info,sizeof info);
+        for (const auto* text : {&environment,&startup.title,&startup.desktop}) add(text->data(),text->size()*sizeof(char16_t));
+        add(startup.runtime_data.data(),startup.runtime_data.size());
+        add(passed.data(),passed.size());
+        // A child that has ended already reports so by its status.
+        write_exact(channel[1].value,message.data(),message.size());
+        close(channel[1].release());
+    }
+
     // Independent reaping avoids zombies even when the guest immediately
     // closes both handles. No reference into guest memory survives here.
     dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), pending.release(), [](void* context) {
         std::unique_ptr<Pending> job(static_cast<Pending*>(context));
-        // Pass a snapshot on an anonymous private fd. Guest PATH and other
-        // variables must never influence Darwin startup or appear in argv.
-        {
-            Fd channel(std::move(job->channel));
-            auto block = std::move(job->environment);
-            const LaunchInfo info{job->child->id_, guest_process_id(),
-                                  static_cast<std::uint32_t>(block.size()), job->suspended, job->startup.values,
-                                  static_cast<std::uint32_t>(job->startup.title.size()),
-                                  static_cast<std::uint32_t>(job->startup.desktop.size())};
-            bool sent = write_exact(channel.value, &info, sizeof(info));
-            for (const auto* text : {&block,&job->startup.title,&job->startup.desktop})
-                sent = sent && write_exact(channel.value,text->data(),text->size()*sizeof(char16_t));
-        }
         // A primary thread can exit long before its process. Publish
         // that status immediately so the parent can release a surviving
         // worker (e.g. by writing its inherited input pipe). The child's
@@ -640,9 +763,17 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
                 report = result.report;
             } else exit_code = static_cast<std::uint32_t>(WEXITSTATUS(state));
         }
-        if (waited == job->pid && WIFSIGNALED(state) && job->child->termination_)
-            exit_code = *job->child->termination_;
+        if (waited == job->pid && WIFSIGNALED(state)) {
+            if (job->child->termination_) exit_code = *job->child->termination_;
+            else if (job->child->place_) {
+                // Another process or a job may have ended it.
+                job->child->arena_->ended(job->child->place_);
+                if (const auto status = job->child->arena_->status(job->child->place_); status && status->code)
+                    exit_code = *status->code;
+            }
+        }
         job->child->link_->close();
+        if (job->child->place_) job->child->arena_->ended(job->child->place_,exit_code);
         job->child->started_ = true;
         job->child->report_ = report;
         job->child->code_ = exit_code;
@@ -659,6 +790,53 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
 
 Child::~Child() = default;
 
+std::shared_ptr<Child> Child::attach(std::shared_ptr<Shared> arena, Shared::Ref place, std::uint32_t id) {
+    auto child = std::make_shared<Child>();
+    child->id_ = id;
+    child->arena_ = arena;
+    child->place_ = place;
+    child->foreign_ = child->started_ = true;
+    arena->on_end(place,[weak = std::weak_ptr(child)] {
+        const auto child = weak.lock();
+        if (!child) return;
+        const auto status = child->arena_->status(child->place_);
+        const auto code = status && status->code ? *status->code : 0xc0000001u;
+        std::unique_lock lock(child->mutex_);
+        child->code_ = code;
+        if (child->link_) child->link_->close();
+        auto wake = std::move(child->wake_);
+        auto observers = std::move(child->observers_);
+        lock.unlock();
+        child->changed_.notify_all();
+        if (wake) wake();
+        for (auto& observer : observers) observer(code);
+    });
+    return child;
+}
+
+Link::Message Child::exchange(std::span<const std::uint8_t> data, std::span<const int> fds) {
+    std::shared_ptr<Link> link;
+    {
+        std::lock_guard lock(mutex_);
+        link = link_;
+    }
+    if (!link) {
+        const int fd = arena_->connect(place_);
+        if (fd < 0) return {};
+        link = std::make_shared<Link>(fd);
+        std::lock_guard lock(mutex_);
+        if (link_) link = link_;
+        else link_ = link;
+    }
+    return link->exchange(data,fds);
+}
+
+std::optional<unsigned> Child::hold_primary() {
+    std::lock_guard lock(mutex_);
+    if (started_ || primary_code_) return std::nullopt;
+    return ++holds_;
+}
+
 bool Child::started() {
     std::lock_guard lock(mutex_);
     return started_;
@@ -672,7 +850,9 @@ void Child::start_with(std::function<Link::Bytes()> order) {
 unsigned Child::resume_primary() {
     std::lock_guard lock(mutex_);
     if (primary_code_ || termination_) throw FileError(31,"child thread has exited");
-    if (std::exchange(started_,true)) return 0;
+    if (started_) return 0;
+    if (holds_) return 1+holds_--;
+    started_ = true;
     // The child sends no answer: its runtime may still be starting up.
     const auto order = order_ ? std::exchange(order_,{})() : Link::Bytes{start_child};
     if (!link_->send(order)) throw FileError(31,"failed to resume child");
@@ -683,7 +863,7 @@ void Child::cancel_start() {
     // All guest threads in the launch owner are done. No remaining caller
     // can release this startup gate. Let the child exit without a PE entry.
     std::lock_guard lock(mutex_);
-    if (!started_) link_->close();
+    if (!started_ && link_) link_->close();
 }
 
 void Child::notify_exit(std::function<void()> wake) {
@@ -705,12 +885,16 @@ void Child::on_exit(std::function<void(std::uint32_t)> observer) {
 }
 
 bool Child::terminate(std::uint32_t exit_code) {
+    if (foreign_) return arena_->terminate(place_,exit_code);
     std::lock_guard lock(mutex_);
     if (code_ || termination_ || !host_pid_) return false;
     siginfo_t info{};
     int result;
     do { result = waitid(P_PID, host_pid_, &info, WEXITED | WNOHANG | WNOWAIT); } while (result < 0 && errno == EINTR);
-    if (result != 0 || info.si_pid || kill(static_cast<pid_t>(host_pid_), SIGKILL)) return false;
+    if (result != 0 || info.si_pid) return false;
+    // Another process may notice the end before this one does.
+    if (place_) arena_->condemn(place_,exit_code);
+    if (kill(static_cast<pid_t>(host_pid_), SIGKILL)) return false;
     termination_ = exit_code;
     return true;
 }
@@ -721,7 +905,7 @@ bool Child::wait(std::uint32_t milliseconds, Cancellation& stop, bool primary) {
         changed_.notify_all();
     });
     std::unique_lock lock(mutex_);
-    const auto& status = primary ? primary_code_ : code_;
+    const auto& status = primary && !foreign_ ? primary_code_ : code_;
     const auto finished = [&] { return status.has_value() || stop.stop_requested(); };
     if (milliseconds == UINT32_MAX) changed_.wait(lock,finished);
     else changed_.wait_for(lock,std::chrono::milliseconds(milliseconds),finished);
@@ -736,8 +920,13 @@ ChildReport Child::join() {
 }
 
 std::optional<std::uint32_t> Child::exit_code(bool primary) {
-    std::lock_guard lock(mutex_);
-    return primary ? primary_code_ : code_;
+    std::unique_lock lock(mutex_);
+    if (foreign_ && primary && !code_) {
+        lock.unlock();
+        const auto status = arena_->status(place_);
+        return status ? status->primary : std::nullopt;
+    }
+    return primary && !foreign_ ? primary_code_ : code_;
 }
 
 } // namespace darwin

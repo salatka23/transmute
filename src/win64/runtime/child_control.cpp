@@ -3,16 +3,23 @@
 // Virtual*Ex functions, GetThreadContext and SetThreadContext.
 //
 // Every guest process is a runner of its own, with its own address space. A
-// child answers its parent's requests on a private socket (darwin::Link).
-// Only the process that launched a child can reach it this way. A child that
-// was created suspended answers before it loads anything but its image.
+// child answers its parent's requests on a private socket (darwin::Link), and
+// any process those of the others on a socket that it opens when one of them
+// asks for it (its station). A child that was created suspended answers
+// before it loads anything but its image.
 #include "win64/abi/seh.hpp"
 #include "win64/host/darwin/process.hpp"
+#include "win64/runtime/handle_transfer.hpp"
 #include "win64/runtime/nt_util.hpp"
+#include "win64/runtime/peer.hpp"
 
 #include <cstring>
 #include <functional>
+#include <list>
+#include <fcntl.h>
 #include <map>
+#include <poll.h>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 
@@ -25,7 +32,7 @@ using Handler = CoreOps::Handler;
 using Bytes = std::vector<std::uint8_t>;
 using ChildPtr = std::shared_ptr<darwin::Child>;
 
-enum class Op : std::uint8_t { Start = darwin::start_child, Describe, Read, Write, Service, Query };
+enum class Op : std::uint8_t { Start = darwin::start_child, Describe, Read, Write, Service, Query, Take, Give, Thread, Threads };
 constexpr std::size_t chunk = 1u << 20;
 constexpr Dword partial_copy = 299, no_access = 998;
 constexpr std::string_view starter = "RtlUserThreadStart";
@@ -128,17 +135,89 @@ struct Runtime::ParentServer {
     std::shared_ptr<darwin::Link> link;
     Description description; // of the first thread, before it runs
     std::thread thread;
+    // Connections to the station.
+    struct Visitor { std::shared_ptr<darwin::Link> link; std::thread thread; std::atomic_bool done{}; };
+    int station{-1}, wake[2]{-1,-1};
+    std::thread doorman;
+    std::mutex mutex;
+    std::list<std::shared_ptr<Visitor>> visitors;
+    bool closing{};
     ~ParentServer() {
-        link->close();
+        if (link) link->close();
         if (thread.joinable()) thread.join();
+        if (station >= 0) {
+            {
+                std::lock_guard lock(mutex);
+                closing = true;
+            }
+            close(wake[1]);
+            doorman.join();
+            close(station);
+            close(wake[0]);
+        }
+        for (const auto& visitor : visitors) {
+            visitor->link->close();
+            visitor->thread.join();
+        }
     }
 };
+
+void Runtime::prepare_server() { parent_server_ = std::make_shared<ParentServer>(); }
+
+void Runtime::serve(darwin::Link& link) {
+    for (;;) {
+        auto request = link.receive();
+        if (request.data.empty() || !link.answer(answer(std::move(request)))) return;
+    }
+}
+
+void Runtime::open_station() {
+    auto& server = *parent_server_;
+    if (server.station >= 0) return;
+    if (server.wake[0] < 0) {
+        if (pipe(server.wake)) return;
+        for (const int end : server.wake) fcntl(end,F_SETFD,FD_CLOEXEC);
+    }
+    const int fd = shared_->open_station();
+    if (fd < 0) return;
+    server.station = fd;
+    server.doorman = std::thread([this,&server,fd] {
+        for (;;) {
+            pollfd polls[]{{fd,POLLIN,0},{server.wake[0],POLLIN,0}};
+            if (poll(polls,2,-1) < 0 && errno != EINTR) return;
+            if (polls[1].revents) return;
+            if (!polls[0].revents) continue;
+            const int connection = accept(fd,nullptr,nullptr);
+            if (connection < 0 && (errno == EINTR || errno == ECONNABORTED)) continue;
+            if (connection < 0) return;
+            uid_t user{};
+            gid_t group{};
+            const int quiet = 1;
+            fcntl(connection,F_SETFD,FD_CLOEXEC);
+            setsockopt(connection,SOL_SOCKET,SO_NOSIGPIPE,&quiet,sizeof quiet);
+            const auto visitor = std::make_shared<ParentServer::Visitor>();
+            visitor->link = std::make_shared<darwin::Link>(connection);
+            if (getpeereid(connection,&user,&group) || user != geteuid()) continue;
+            std::lock_guard lock(server.mutex);
+            if (server.closing) return;
+            for (auto it = server.visitors.begin(); it != server.visitors.end();) {
+                if (!(*it)->done) { ++it; continue; }
+                (*it)->thread.join();
+                it = server.visitors.erase(it);
+            }
+            visitor->thread = std::thread([this,visitor] {
+                serve(*visitor->link);
+                visitor->done = true;
+            });
+            server.visitors.push_back(visitor);
+        }
+    });
+}
 
 std::optional<Cpu> Runtime::await_parent() {
     const auto link = darwin::parent_link();
     if (!link) return std::nullopt;
     std::optional<Cpu> context;
-    parent_server_ = std::make_shared<ParentServer>();
     parent_server_->link = link;
     parent_server_->description = {0,peb,main_.cpu.gs_base,main_.entry_context(0,{}).gpr[Rsp]};
     if (darwin::launched_suspended()) {
@@ -150,14 +229,14 @@ std::optional<Cpu> Runtime::await_parent() {
             memory_.write<Va>(peb+loader_cells[i],0);
         }
         for (;;) {
-            const auto request = link->receive();
+            auto request = link->receive();
             // The parent is gone or gave the launch up: nothing has run.
-            if (request.empty()) _exit(125);
-            if (request[0] != std::uint8_t(Op::Start)) {
-                if (!link->send(answer_parent(request))) _exit(125);
+            if (request.data.empty()) _exit(125);
+            if (request.data[0] != std::uint8_t(Op::Start)) {
+                if (!link->answer(answer(std::move(request)))) _exit(125);
                 continue;
             }
-            Reader order{std::span(request).subspan(1)};
+            Reader order{std::span(request.data).subspan(1)};
             for (auto count = order.next<Dword>(); count; --count) {
                 const auto address = order.next<Va>();
                 const bool unavailable = order.next<std::uint8_t>();
@@ -175,16 +254,74 @@ std::optional<Cpu> Runtime::await_parent() {
             if (top > main_.stack.guard+page_size && top < main_.cpu.gpr[Rsp]) main_.cpu.gpr[Rsp] = top;
         }
     }
-    parent_server_->thread = std::thread([this,link] {
-        for (;;) {
-            const auto request = link->receive();
-            if (request.empty() || !link->send(answer_parent(request))) return;
-        }
-    });
+    parent_server_->thread = std::thread([this,link] { serve(*link); });
     return context;
 }
 
-std::vector<std::uint8_t> Runtime::answer_parent(std::span<const std::uint8_t> request) {
+// Take, Give and Thread answer with an error code before anything else.
+darwin::Link::Message Runtime::answer(darwin::Link::Message request) {
+    Reader in{std::span(request.data).subspan(1)};
+    const auto op = Op(request.data[0]);
+    darwin::Link::Message out;
+    if (op != Op::Take && op != Op::Give && op != Op::Thread && op != Op::Threads) {
+        out.data = answer_memory(request.data);
+        return out;
+    }
+    Dword failure = 5;
+    try {
+        push(out.data,Dword{0});
+        switch (op) {
+        case Op::Take: {
+            const auto token = in.next<Va>();
+            const bool closing = in.next<std::uint8_t>();
+            const auto receiver = in.next<Dword>();
+            auto handle = export_handle(token);
+            if (handle.shared && receiver < darwin::Shared::process_count)
+                process_.arena()->lend(handle.shared->first,handle.shared->second,receiver);
+            push(out.data,std::uint8_t(handle.kind));
+            push(out.data,handle.access);
+            push(out.data,handle.flags);
+            out.data.insert(out.data.end(),handle.data.begin(),handle.data.end());
+            out.fds = std::move(handle.fds);
+            if (closing) close_local(token);
+            return out;
+        }
+        case Op::Give: {
+            Transfer handle;
+            handle.kind = Transfer::Kind(in.next<std::uint8_t>());
+            const auto access = in.next<Dword>(), flags = in.next<Dword>();
+            handle.data.assign(in.data.begin(),in.data.end());
+            handle.fds = std::move(request.fds);
+            push(out.data,import_handle(handle,access,flags));
+            return out;
+        }
+        case Op::Thread: {
+            const auto id = in.next<Dword>();
+            const auto operation = ThreadApi::Remote(in.next<std::uint8_t>());
+            const auto value = in.next<Dword>();
+            Cpu cpu;
+            if (operation == ThreadApi::Remote::Set) cpu = in.next<Cpu>();
+            push(out.data,Dword(threads_.remote(id,operation,value,&cpu)));
+            if (operation == ThreadApi::Remote::Get) push(out.data,cpu);
+            return out;
+        }
+        case Op::Threads:
+            for (const auto& thread : threads_.live_threads()) {
+                push(out.data,Dword(thread.id));
+                push(out.data,std::int32_t(thread.priority));
+            }
+            return out;
+        default: break;
+        }
+    } catch (const FileError& e) { failure = e.code; }
+    catch (const ThreadFailure& e) { failure = e.error; }
+    catch (const std::exception&) {}
+    out = {};
+    push(out.data,failure ? failure : 5u);
+    return out;
+}
+
+std::vector<std::uint8_t> Runtime::answer_memory(std::span<const std::uint8_t> request) {
     Reader in{request.subspan(1)};
     Bytes out;
     try {
@@ -224,13 +361,71 @@ std::vector<std::uint8_t> Runtime::answer_parent(std::span<const std::uint8_t> r
             else out.push_back(0);
             return out;
         }
-        case Op::Start: break;
+        default: break;
         }
     } catch (const std::exception&) {}
     return Bytes{0};
 }
 
 // ---- The parent's side ----
+
+namespace peer {
+
+Transfer take(darwin::Child& process, Va token, bool close) {
+    Bytes request{std::uint8_t(Op::Take)};
+    push(request,token);
+    push(request,std::uint8_t(close));
+    push(request,Dword(process.arena() ? process.arena()->self() : darwin::Shared::none));
+    auto answer = process.exchange(request,{});
+    Reader in{answer.data};
+    if (const auto error = answer.data.empty() ? 5u : in.next<Dword>()) throw FileError(error,"handle of another process");
+    Transfer handle;
+    handle.kind = Transfer::Kind(in.next<std::uint8_t>());
+    handle.access = in.next<Dword>();
+    handle.flags = in.next<Dword>();
+    handle.data.assign(in.data.begin(),in.data.end());
+    handle.fds = std::move(answer.fds);
+    return handle;
+}
+
+Va give(darwin::Child& process, const Transfer& handle, Dword access, Dword flags) {
+    Bytes request{std::uint8_t(Op::Give),std::uint8_t(handle.kind)};
+    push(request,access);
+    push(request,flags);
+    request.insert(request.end(),handle.data.begin(),handle.data.end());
+    const auto answer = process.exchange(request,handle.fds.all());
+    Reader in{answer.data};
+    if (const auto error = answer.data.empty() ? 5u : in.next<Dword>()) throw FileError(error,"handle for another process");
+    return in.next<Va>();
+}
+
+Dword thread(darwin::Child& process, Dword id, ThreadApi::Remote operation, Dword value, Cpu* cpu) {
+    Bytes request{std::uint8_t(Op::Thread)};
+    push(request,id);
+    push(request,std::uint8_t(operation));
+    push(request,value);
+    if (operation == ThreadApi::Remote::Set) push(request,*cpu);
+    const auto answer = process.exchange(request,{});
+    Reader in{answer.data};
+    if (const auto error = answer.data.empty() ? 5u : in.next<Dword>()) throw FileError(error,"thread of another process");
+    const auto result = in.next<Dword>();
+    if (operation == ThreadApi::Remote::Get) *cpu = in.next<Cpu>();
+    return result;
+}
+
+std::vector<ThreadApi::ThreadInfo> threads(darwin::Child& process) {
+    const auto answer = process.exchange(Bytes{std::uint8_t(Op::Threads)},{});
+    Reader in{answer.data};
+    std::vector<ThreadApi::ThreadInfo> result;
+    if (answer.data.empty() || in.next<Dword>()) return result;
+    while (!in.data.empty()) {
+        const auto id = in.next<Dword>();
+        result.push_back({id,in.next<std::int32_t>()});
+    }
+    return result;
+}
+
+} // namespace peer
 
 std::span<const CoreOps::Entry> CoreOps::child_control() {
     // The child behind a handle with this access; null for this process.
@@ -281,7 +476,7 @@ std::span<const CoreOps::Entry> CoreOps::child_control() {
         return slot;
     };
     static constexpr auto ask = [](Context& x, const ChildPtr& child, Op op, const Bytes& body) -> Bytes {
-        (void)staged(x,child);
+        if (!child->foreign()) (void)staged(x,child);
         Bytes request{std::uint8_t(op)};
         request.insert(request.end(),body.begin(),body.end());
         return child->request(request);
@@ -377,16 +572,13 @@ std::span<const CoreOps::Entry> CoreOps::child_control() {
         if (name == "VirtualProtect") x.m.write(old,in.next<Dword>());
         return result.value;
     };
-    // An unstarted child's first thread, or null when the handle belongs to
-    // this process.
+    // The process of another process's thread, or null when the handle
+    // belongs to this one.
     static constexpr auto first_thread = [](Context& x, Va handle, Dword access) -> ChildPtr {
         const auto remote = x.r.process_.remote(handle);
         if (!remote || !remote->child) return nullptr;
         if (!remote->thread) throw FileError(6,"not a thread");
         if ((remote->access & access) != access) throw FileError(5,"missing thread access");
-        // A running thread has no context to look at, and only its own
-        // process can suspend it.
-        if (remote->child->started()) throw FileError(5,"child thread is running");
         return remote->child;
     };
     static constexpr auto describe_child = [](Context& x, const ChildPtr& child) -> Description {
@@ -405,6 +597,21 @@ std::span<const CoreOps::Entry> CoreOps::child_control() {
         const auto flags = x.m.read<Dword>(address+0x30);
         if (!(flags & flag::amd64) || (flags & ~(flag::amd64 | flag::groups | flag::xstate | flag::ignored)))
             return x.fail(87);
+        if (child->started()) {
+            const auto id = x.r.process_.remote(x.arg(0))->tid;
+            Cpu cpu;
+            peer::thread(*child,id,ThreadApi::Remote::Get,0,&cpu);
+            if (!set) {
+                capture_context(cpu,flags,image);
+                x.m.write(address,image.data(),image.size());
+                if (flags & flag::xstate) capture_xstate(x.m,address,cpu);
+                return 1;
+            }
+            install_context(cpu,flags,image);
+            if (flags & flag::xstate) install_xstate(x.m,address,cpu);
+            peer::thread(*child,id,ThreadApi::Remote::Set,0,&cpu);
+            return 1;
+        }
         const auto item = staged(x,child);
         auto cpu = item->context.value_or(Cpu{});
         if (!item->context) {
@@ -474,8 +681,17 @@ std::span<const CoreOps::Entry> CoreOps::child_control() {
                 const auto& child = remote->child;
                 // THREAD_BASIC_INFORMATION: status, TEB, process and thread,
                 // affinity and priorities.
-                const std::array<Va,6> info{child->exit_code(true).value_or(259),
-                    child->exit_code() ? 0 : describe_child(x,child).teb,child->id(),child->id()+1,0xff,8 | 8ull << 32};
+                const bool first = remote->tid == child->id()+1;
+                const auto teb = [&]() -> Va {
+                    if (child->exit_code()) return 0;
+                    if (first) return describe_child(x,child).teb;
+                    Cpu cpu;
+                    try { peer::thread(*child,remote->tid,ThreadApi::Remote::Get,0,&cpu); }
+                    catch (const FileError&) { return 0; } // only a suspended thread shows it
+                    return cpu.gs_base;
+                }();
+                const std::array<Va,6> info{first ? child->exit_code(true).value_or(259) : child->exit_code().value_or(259),
+                    teb,child->id(),remote->tid,0xff,8 | 8ull << 32};
                 x.m.write(x.arg(2),info);
                 put(x,x.arg(4),Dword(sizeof info));
                 return 0;

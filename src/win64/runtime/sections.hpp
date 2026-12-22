@@ -7,6 +7,7 @@
 namespace transmute::win64 {
 
 class File;
+struct Transfer;
 class Files;
 
 // Native backing and lifetime of a Windows file-mapping object. The caller
@@ -19,6 +20,9 @@ public:
     static Ptr pagefile(Files& files, std::u16string_view name, Va size, unsigned protection,
                         bool create, bool& existing);
     ~FileSection();
+    // A section on its way between processes.
+    void pass(Files& files, Transfer& out) const;
+    static Ptr receive(Files& files, Transfer& from);
 
     Va size() const;
     unsigned protection() const;

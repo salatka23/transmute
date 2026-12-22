@@ -61,7 +61,7 @@ Va Runtime::process_status(Name name,Call& c) try {
     if (name.starts_with("K32")) name.remove_prefix(3);
     if (name=="EnumProcesses") {
         std::vector<Dword> ids{ProcessApi::current_id()};
-        for (const auto& child : process_.active_children()) ids.push_back(child.id);
+        for (const auto& child : process_.other_processes()) ids.push_back(child.id);
         return list(c,c.arg(0),Dword(c.arg(1)),c.arg(2),ids,false);
     }
 

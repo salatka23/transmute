@@ -1,5 +1,6 @@
 #include "win64/runtime/sections.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/handle_transfer.hpp"
 #include "win64/host/darwin/state_file.hpp"
 
 #include <fcntl.h>
@@ -326,6 +327,58 @@ FileSection::Ptr FileSection::pagefile(Files& files, std::u16string_view name, V
         p.header = static_cast<Header*>(map_pages(fd,0,data_offset,true));
     }
     if (!name.empty()) p.leaf = leaf;
+    return section;
+}
+
+void FileSection::pass(Files& files, Transfer& out) const {
+    const auto& p = *impl_;
+    out.kind = Transfer::Kind::section;
+    out.put(p.size);
+    out.put(p.protection);
+    out.put(static_cast<std::uint8_t>(p.file ? 1 : 0));
+    if (p.leaf.empty()) {
+        const int copy = fcntl(p.storage.value,F_DUPFD_CLOEXEC,8);
+        if (copy < 0) fail("duplicate section");
+        out.fds.add(copy);
+        out.put(std::u16string_view{});
+        if (!p.file) return;
+        Files::Passport passport;
+        out.fds.add(files.pass(*p.file,passport));
+        out.put(passport.name);
+        out.put(passport.required);
+        out.put(passport.allowed);
+        out.put(passport.modes);
+        return;
+    }
+    // The name goes with the last lease, so the receiver needs its own.
+    DirectoryLock guard(p.directory.value);
+    const int opened = openat(p.directory.value,p.leaf.c_str(),safe_open);
+    if (opened < 0) fail("share named section");
+    out.fds.add(opened);
+    lock_section(opened,LOCK_SH);
+    out.put(utf16(p.leaf));
+}
+
+FileSection::Ptr FileSection::receive(Files& files, Transfer& from) {
+    Transfer::Reader in(from);
+    auto section = Ptr(new FileSection);
+    auto& p = *section->impl_;
+    p.size = in.next<Va>();
+    p.protection = in.next<unsigned>();
+    const bool disk = in.next<std::uint8_t>();
+    p.leaf = utf8(in.text());
+    p.directory.value = files.state_directory();
+    p.gate.open(p.directory.value);
+    p.storage.value = from.fds.take(0);
+    if (p.storage.value < 0) throw FileError(6,"missing section storage");
+    if (disk) {
+        Files::Passport passport;
+        passport.name = in.text();
+        passport.required = in.next<unsigned>();
+        passport.allowed = in.next<unsigned>();
+        passport.modes = in.next<unsigned>();
+        p.file = files.receive(from.fds.take(1),passport);
+    } else p.header = static_cast<Header*>(map_pages(p.storage.value,0,data_offset,true));
     return section;
 }
 

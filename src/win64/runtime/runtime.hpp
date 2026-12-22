@@ -18,6 +18,7 @@
 #include "win64/runtime/registry.hpp"
 #include "win64/runtime/version.hpp"
 #include "win64/runtime/resources.hpp"
+#include "win64/host/darwin/process.hpp"
 #include "win64/runtime/process.hpp"
 #include "win64/runtime/environment.hpp"
 #include "win64/runtime/cache.hpp"
@@ -98,7 +99,10 @@ public:
     explicit Runtime(Launch options);
     // Adds the standard Windows folders that a new prefix gets.
     static void create_folders(const std::filesystem::path& prefix);
+    ~Runtime();
     std::uint32_t run();
+    // The last step: other processes see the exit code from now on.
+    void leave(std::uint32_t code) noexcept;
     Counters counters() const;
     const GuestThread& main_thread() const { return main_; }
     MultimediaStats audio_statistics() const { return multimedia_.stats(); }
@@ -185,6 +189,9 @@ private:
     Memory memory_;
     VirtualMemory vm_{memory_};
     Files files_;
+    // Processes and named objects of the whole prefix; null without a prefix
+    // to write to.
+    std::shared_ptr<darwin::Shared> shared_;
     FileApi file_api_{files_};
     FunctionTables function_tables_;
     Streams streams_{files_,vm_};
@@ -422,7 +429,17 @@ private:
     Va map_image(const PeImage& image, const std::string& name);
     void premap_image();
     std::optional<Cpu> await_parent();
-    std::vector<std::uint8_t> answer_parent(std::span<const std::uint8_t> request);
+    // A process of the prefix asks the same way, over this one's station.
+    void open_station();
+    void serve(darwin::Link& link);
+    void prepare_server();
+    darwin::Link::Message answer(darwin::Link::Message request);
+    std::vector<std::uint8_t> answer_memory(std::span<const std::uint8_t> request);
+    // handles.cpp: handles of every table. Throw FileError or ThreadFailure.
+    Transfer export_handle(Va token);
+    Va import_handle(Transfer& from, std::uint32_t access, std::uint32_t flags, Va exact = 0);
+    std::vector<darwin::Inherited> inheritance(const std::vector<Va>* only);
+    void close_local(Va token);
     struct ParentServer;
     // Last: it stops before anything it answers about goes away.
     std::shared_ptr<ParentServer> parent_server_;

@@ -1538,7 +1538,7 @@ Most new services are entries of `CoreOps` tables (`service_table.hpp`): a libra
 - **Named pipes between processes.** `PipeDirectory` gives each serving process a socket `pipe-PROCESS-RANDOM` in the prefix. The name appears only once the socket listens. Others delete it only when that process has ended.
 - **Waits.** `SleepEx`, the wait functions, completion ports, pipes and blocking Winsock calls all run queued APCs. Closing or `CancelSynchronousIo` ends a blocked pipe call.
 - **Locks.** A slim lock has no owner: any thread may release it. Its word holds 1 while it is owned and 16*n+1 for n readers, and the program may write it. An ending thread abandons every mutex it owns, also one whose handles are closed but which another thread waits for. The two low bits of a handle are ignored. Pseudo handles work in the single waits only.
-- **Children.** A child that was created suspended has a channel through which `GetThreadContext` and `SetThreadContext` reach its first thread. It receives the whole `STARTUPINFO` except `lpReserved2`. Of the handles only the standard streams are inherited.
+- **Children.** See "Objects shared by processes" below. A child receives the whole `STARTUPINFO`, with the C runtime's descriptors in `lpReserved2`.
 - **Memory.** `VirtualAlloc2`, `MapViewOfFile3` and `UnmapViewOfFile2` split, replace and coalesce placeholders. `HeapLock` keeps other threads out but does not wait for a heap call that is already running.
 - **x87.** The control word starts at `0x27f` (53 bits), as on Windows x64.
 - **Paths.** `..` above the root stays at the root. Byte locks reach 2^64-1.
@@ -1549,6 +1549,19 @@ Most new services are entries of `CoreOps` tables (`service_table.hpp`): a libra
 - **Messages.** `messages.inc` holds texts of our own for system errors. Do not copy Microsoft's.
 - **Crypto.** Session keys from a Diffie-Hellman agreement use a rule of our own. Key wrap blobs, TLS key derivation through CryptoAPI, CMS signing and PFX import are missing. ncrypt can be built on `key_pairs`.
 - **HTTP.** With `--network private` the clients reach servers that listen inside the guest (`Loopback::dial`) and nothing else. Cookies live as long as the process. Basic authentication works; Digest, NTLM, HTTP caches, proxies and WebSockets do not.
+
+### Objects shared by processes
+
+`host/darwin/shared.*` keeps an arena for each prefix: a file that every runner of the prefix maps, with a table of processes and one of kernel objects. The first process clears it. It holds no guest memory.
+
+- **One lock guards the arena**, for a few memory accesses at a time. When its holder dies, the next process takes it over. Never call guest code, wait or take another lock while you hold `Shared::Hold`.
+- **Waits.** A process that waits for shared state sleeps on its own monitor. Whoever changes the state rings the bell of each process in `waiters`; a thread there wakes the monitor.
+- **An object moves into the arena when it needs to**: at once if it has a name, else when a handle leaves the process (`promote`). It lives while some process has a share (`holders`), and also when a process ends without warning, because the others notice the death of its host process and clean up (`reap`).
+- **A handle travels as a `Transfer`** (`handle_transfer.hpp`): its kind, its rights, the data its table wrote and host descriptors. `export_handle` and `import_handle` of `ThreadApi`, `ProcessApi`, `FileApi` and `NamedPipes` are the two ends. `CreateProcess` sends all inheritable handles, or those of `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, over the launch pipe; they keep their values. `Transfer::shared` names the arena's object, which the sender must `lend` to the receiver before its own handle can close.
+- **Requests to another process** (`peer.hpp`, answered in `child_control.cpp`): `DuplicateHandle` in both directions, suspending threads, thread contexts, memory. A child answers on its link to the parent. Any other process opens a socket, its station, when somebody first asks for it.
+- **Jobs live in the arena** with their members, so a job, its limits and `KILL_ON_JOB_CLOSE` survive the process that made it. Children join the jobs of their parent. Messages wait in the job until the process with the completion port takes them. Record the exit code (`condemn`) before you kill a process, because another one may notice the end first.
+- **What does not travel:** completion ports, registry keys, tokens and sockets. A child misses such a handle.
+- **Fixtures of the corpus have no C runtime**, so `main` is the raw entry point and gets no `argc` and `argv`. Take the role of a child from `GetCommandLineA`, mark children through an environment variable, and end with an error when the role is unknown. A fixture that took its role from `argv` once started itself until the machine had no process left.
 
 ### Debugging
 
@@ -1584,8 +1597,7 @@ All programs of `apps.py` that are on this machine end with code 0, in a new pre
 
 ### Left to do
 
-- **Inheritance of handles other than standard streams**, and events, mutexes, jobs and sections shared by name between processes. Audacity's Crashpad handler ends with an error because of this, without harm to Audacity.
-- `CreateRemoteThread` into a child, nested jobs, hard links, `SEC_IMAGE` sections of files.
+- `CreateRemoteThread` into a child, hard links, `SEC_IMAGE` sections of files.
 - INF parsing in setupapi (102 names), most of rpcrt4 (150 names), msi, propsys, performance counters.
 - The `WinHttp.WinHttpRequest` COM class.
 - ntdll: `NtCreateMailslotFile`, directory change notification, debug objects, atom tables, timer queues.

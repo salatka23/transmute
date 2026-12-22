@@ -21,6 +21,8 @@ struct CoreOps {
         // Set by a handler that has already completed the call, for example
         // by raising a C++ exception in the guest.
         bool completed{};
+        // Set by a handler that leaves the call to the other stages.
+        bool declined{};
 
         Va arg(unsigned index) const { return c.arg(index); }
         std::uint32_t arg32(unsigned index) const { return static_cast<std::uint32_t>(c.arg(index)); }
@@ -150,6 +152,7 @@ struct CoreOps {
     static std::span<const Entry> nt_files();   // nt_files.cpp
     static std::span<const Entry> address_space(); // memory_apps.cpp
     static std::span<const Entry> child_control(); // child_control.cpp
+    static std::span<const Entry> handles();
     static std::span<const Entry> crt();        // crt_services.cpp
     static std::span<const Entry> crt_multibyte(); // crt_multibyte.cpp
     static std::span<const Entry> libraries();  // library_apps.cpp
