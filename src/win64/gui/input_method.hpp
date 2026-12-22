@@ -69,7 +69,7 @@ public:
             "ImmGetCompositionFontW","ImmSetCompositionFontW","ImmNotifyIME",
             "ImmGetCompositionFontA","ImmSetCompositionFontA","ImmAssociateContext","ImmAssociateContextEx",
             "ImmGetDefaultIMEWnd","ImmGetOpenStatus","ImmGetVirtualKey","ImmEscapeW","ImmEscapeA",
-            "ImmDisableIME"
+            "ImmDisableIME","ImmGetProperty"
         };
         return std::ranges::find(names,name)!=std::end(names);
     }
@@ -118,6 +118,9 @@ public:
         // no UI window and answers no driver escapes.
         if (name=="ImmGetDefaultIMEWnd" || name=="ImmGetVirtualKey" || name.starts_with("ImmEscape")) return 0;
         if (name=="ImmGetOpenStatus") return 0;
+        // ImmGetProperty(layout, index): no layout has an IME, so none has
+        // conversion modes, sentence modes or composition capabilities.
+        if (name=="ImmGetProperty") return 0;
         // ImmDisableIME(thread): with no IME engine there is nothing to
         // disable for any thread, 0 (current) or -1 (process).
         if (name=="ImmDisableIME") return 1;

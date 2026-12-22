@@ -15,7 +15,9 @@ class Call;
 // Darwin sockets and HTTPS through Network.framework with the macOS trust
 // store. Private mode has no route off the guest: requests fail with
 // ERROR_INTERNET_NAME_NOT_RESOLVED, or ERROR_INTERNET_CANNOT_CONNECT for
-// loopback and numeric hosts. Asynchronous sessions are not supported.
+// loopback and numeric hosts. A WinHTTP status callback hears of each step
+// as it is taken, in the thread that made the call. Asynchronous sessions are
+// not supported: opening one fails with ERROR_NOT_SUPPORTED.
 class HttpSessions {
 public:
     explicit HttpSessions(Network network);
