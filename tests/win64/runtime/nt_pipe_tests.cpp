@@ -248,6 +248,31 @@ void contention() {
     std::printf("32 competing client pairs and 256 recycled listeners in %.2f ms\n",
                 std::chrono::duration<double,std::milli>(Clock::now()-started).count());
 }
+
+// A process that starts to serve pipes while others look for theirs must
+// stay reachable: they may not take it for one that has ended.
+void starting() {
+    std::atomic<bool> done{};
+    std::exception_ptr failure;
+    std::thread seekers[2];
+    for (auto& t : seekers) t=std::thread([&] {
+        try {
+            Process seeker;
+            seeker.object(u"\\??\\pipe\\absent");
+            while (!done) check(seeker.open()==missing,"absent pipe");
+        } catch (...) { failure=std::current_exception(); }
+    });
+    unsigned lost=0;
+    for (unsigned i=0;i<200;++i) {
+        Process server,client;
+        if (server.create() || client.open()) ++lost;
+    }
+    done=true;
+    for (auto& t : seekers) t.join();
+    if (failure) std::rethrow_exception(failure);
+    check(!lost,"a starting server became unreachable");
+    std::printf("200 servers started while two clients looked for a pipe\n");
+}
 } // namespace
 
 int main() try {
@@ -256,6 +281,7 @@ int main() try {
     messages();
     processes();
     contention();
+    starting();
 } catch (const std::exception& e) {
     std::fprintf(stderr,"nt_pipe: %s\n",e.what());
     return 1;
