@@ -546,6 +546,7 @@ struct Gui::Impl {
     };
     std::map<Word, std::unique_ptr<ThreadQueue>> queues;
     std::set<std::pair<Word, Word>> attachments; // AttachThreadInput
+    std::set<std::pair<Word, Word>> related;     // threads with a child or an owned window on another's
     std::function<std::size_t()> thread_count;
     // Short slices let a blocked thread notice process teardown.
     static constexpr auto wait_slice = std::chrono::milliseconds(100);
@@ -601,6 +602,7 @@ struct Gui::Impl {
     // A scripted close is user input that takes effect when the target
     // thread has handled it. Hold the next action until that thread next
     // goes idle (blocks for input), or at most a second for one that polls.
+    std::optional<std::chrono::steady_clock::time_point> script_due; // of a delayed action in front
     Word script_gate{};
     std::chrono::steady_clock::time_point script_gate_until{};
     bool script_gated() {
@@ -1109,6 +1111,7 @@ struct Gui::Impl {
         }
         if (message_only) win->message_only = true;
         else if (target || where == desktop::window || !where) win->message_only = false;
+        relate_input(win, replacement);
         if (update_lock) for (auto& [id, dc] : dcs) refresh_lock(dc);
         return old ? old : desktop::window;
     }
@@ -4259,7 +4262,8 @@ struct Gui::Impl {
         }
         for (auto& t : q->receiving) complete(t, 0);
         // Others' hooks into this thread and its attachment end with it.
-        std::erase_if(attachments, [&](const auto& pair) { return pair.first == thread || pair.second == thread; });
+        for (auto* links : {&attachments, &related})
+            std::erase_if(*links, [&](const auto& pair) { return pair.first == thread || pair.second == thread; });
         if (foreground_thread == thread && !window(foreground)) foreground = 0;
     }
 
@@ -4654,6 +4658,7 @@ struct Gui::Impl {
             if (win->surface->appkit()) have_app = true;
         }
         ++stats.windows;
+        relate_input(win, parent);
         if (auto& cbt = self(c).cbt; !cbt.empty()) {
             // HCBT_CREATEWND with CBT_CREATEWND { CREATESTRUCT*, hwndInsertAfter }.
             // A nonzero result prevents the window from being created.
@@ -5078,6 +5083,26 @@ struct Gui::Impl {
                queue_of(win->thread_id).input == queue_of(c.thread_id()).input;
     }
 
+    void share_input(ThreadQueue& source, ThreadQueue& target) {
+        const auto old = source.input, shared = target.input;
+        if (old == shared) return;
+        auto keep = *shared, other = *old;
+        if (queue_of(foreground_thread).input == old || !keep.active) std::swap(keep, other);
+        *shared = keep;
+        for (auto& [id, q] : queues) if (q->input == old) q->input = shared;
+    }
+
+    // A window whose parent or owner belongs to another thread attaches the
+    // two threads to each other. SDL draws in such a child window.
+    void relate_input(const Hwnd& win, const Hwnd& other) {
+        if (!other || win->thread_id == other->thread_id || win->message_only || other->message_only) return;
+        auto* source = existing_queue(win->thread_id);
+        auto* target = existing_queue(other->thread_id);
+        if (!source || !target) return;
+        related.insert({win->thread_id, other->thread_id});
+        share_input(*source, *target);
+    }
+
     // AttachThreadInput. Attached threads share one input state. The
     // foreground thread's windows stay active in it.
     Va attach_input(Call& c, Word from, Word to, bool attach) {
@@ -5086,12 +5111,7 @@ struct Gui::Impl {
         if (!source || !target || from == to) return fail(c, 87);
         if (attach) {
             attachments.insert({from, to});
-            const auto old = source->input, shared = target->input;
-            if (old == shared) return 1;
-            auto keep = *shared, other = *old;
-            if (queue_of(foreground_thread).input == old || !keep.active) std::swap(keep, other);
-            *shared = keep;
-            for (auto& [id, q] : queues) if (q->input == old) q->input = shared;
+            share_input(*source, *target);
             return 1;
         }
         if (!attachments.erase({from, to})) return fail(c, 87);
@@ -5099,10 +5119,11 @@ struct Gui::Impl {
         std::set<Word> reached{from};
         for (bool grew = true; grew;) {
             grew = false;
-            for (const auto& [a, b] : attachments) {
-                if (reached.contains(a) && reached.insert(b).second) grew = true;
-                if (reached.contains(b) && reached.insert(a).second) grew = true;
-            }
+            for (auto* links : {&attachments, &related})
+                for (const auto& [a, b] : *links) {
+                    if (reached.contains(a) && reached.insert(b).second) grew = true;
+                    if (reached.contains(b) && reached.insert(a).second) grew = true;
+                }
         }
         if (reached.contains(to)) return 1;
         const auto shared = source->input;
@@ -5119,14 +5140,29 @@ struct Gui::Impl {
         return win && win->thread_id == thread;
     }
 
+    // The next script action is for this window or one inside it.
+    bool awaits_script(Va hwnd) {
+        if (commands.empty() || commands.front().expected_row || commands.front().target == GuiCommand::Target::Tray) return false;
+        for (auto win = window(staged ? staged->hwnd : script_target(commands.front())); win; win = window(win->parent))
+            if (win->hwnd == hwnd) return true;
+        return false;
+    }
+
     // The window a pending script action would go to, if `thread` owns it.
     bool script_ready(Word thread) {
         if (constructing || commands.empty() || script_gated()) return false;
-        const auto& item = commands.front();
-        if (item.expected_row) return true;
+        auto& item = commands.front();
+        if (item.expected_row && !item.delay) return true;
         if (staged) return owned_by(staged->hwnd, thread);
         const auto target = script_target(item);
-        return target && owned_by(target, thread);
+        if (!target || !owned_by(target, thread)) return false;
+        if (!item.delay) return true;
+        const auto now = std::chrono::steady_clock::now();
+        if (!script_due) script_due = now + std::chrono::milliseconds(item.delay);
+        if (now < *script_due) return false;
+        script_due.reset();
+        item.delay = 0;
+        return true;
     }
 
     // Paint, due timers and deliverable script actions are generated on
@@ -5406,11 +5442,11 @@ struct Gui::Impl {
         if (!script_ready(q.id)) return false;
         // Assertions are observations, not input. Never enqueue the guest
         // pointer to a temporary LVITEM or alter a staged PM_NOREMOVE event.
-        while (!commands.empty() && commands.front().expected_row) {
+        while (!commands.empty() && commands.front().expected_row && !commands.front().delay) {
             if (!check_list_row(c,commands.front())) return false;
             commands.pop_front();
         }
-        if (commands.empty()) return false;
+        if (commands.empty() || commands.front().delay) return false;
         const auto& item = commands.front();
         if (item.target == GuiCommand::Target::Tray) {
             log_script(item, script_target(item));
@@ -5443,7 +5479,7 @@ struct Gui::Impl {
         }
         Va following{};
         if (commands.size()>1 && commands[1].target==item.target &&
-            commands[1].class_name==item.class_name && commands[1].message==item.message)
+            commands[1].class_name==item.class_name && commands[1].message==item.message && !commands[1].delay)
             following=commands[1].wparam;
         auto pair=copy_event(c,q,output,*staged,ansi,remove,following);
         q.message_time = staged->time;
@@ -5887,7 +5923,8 @@ struct Gui::Impl {
             }
             // Deliver at most one scalar guest message at an idle, unfiltered
             // pump. A filtered query must never materialize or consume input.
-            if (!hwnd && !first && !last && (!peek || !(Word(flags) >> 16)) &&
+            // A thread that waits for one window gets what is meant for it.
+            if ((!hwnd || (!peek && awaits_script(hwnd))) && !first && !last && (!peek || !(Word(flags) >> 16)) &&
                 scripted_message(c,output,!peek || (flags&1),ansi)) return 1;
             if (!hwnd && !first && !last && !q.posted.empty()) continue; // a scripted tray click
             if (peek && !wait) return 0;

@@ -34,6 +34,7 @@ struct GuiCommand {
     std::uint32_t message;
     Va wparam;
     std::optional<std::u16string> expected_row{};
+    std::uint32_t delay{}; // milliseconds from the time the target could take it
 };
 
 struct GuiStats {

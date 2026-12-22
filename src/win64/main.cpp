@@ -35,6 +35,7 @@ std::vector<GuiCommand> events(const std::filesystem::path& path) {
     std::vector<GuiCommand> result;
     std::string line;
     unsigned row = 0;
+    std::uint32_t delay = 0;
     while (std::getline(input,line)) {
         ++row;
         if (line.ends_with('\r')) line.pop_back();
@@ -48,6 +49,13 @@ std::vector<GuiCommand> events(const std::filesystem::path& path) {
                 rest.remove_prefix(end == rest.npos ? rest.size() : end+1);
                 return text;
             };
+            if (rest.starts_with("wait ")) {
+                field();
+                const auto time = number(rest);
+                if (time > 600000 || delay) throw std::runtime_error("expected one wait of at most 600000 milliseconds before an action");
+                delay = std::uint32_t(time);
+                continue;
+            }
             // title="A B" may contain spaces, so it has its own rule.
             std::string_view title;
             if (rest.starts_with("title=\"")) {
@@ -78,6 +86,7 @@ std::vector<GuiCommand> events(const std::filesystem::path& path) {
                 if (result.size() == max_events) throw std::runtime_error("more than 65536 messages");
                 item.message = message;
                 item.wparam = value;
+                item.delay = std::exchange(delay,0);
                 result.push_back(item);
             };
             if ((selector == "tray") != (action == "click" || action == "menu"))
