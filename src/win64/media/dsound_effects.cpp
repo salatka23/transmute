@@ -1,10 +1,10 @@
+#include "win64/media/dsp.hpp"
 #include "win64/media/sound.hpp"
 #include "win64/media/transform.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <numbers>
 
 // The standard effects of DirectSound: DirectX media objects that change
 // sound in place. Their settings, ranges and defaults are the documented
@@ -12,51 +12,9 @@
 namespace transmute::win64::media {
 namespace {
 using namespace mf;
-
-constexpr double pi = std::numbers::pi;
-double gain(double decibels) { return std::pow(10.0, decibels / 20); }
+using namespace dsp;
 
 struct Setting { float low, high, start; bool whole{}; };
-
-// A line of past samples to read from at any distance.
-class Delay {
-    std::vector<float> line_;
-    std::size_t at_{};
-public:
-    void resize(double samples) { line_.assign(std::size_t(std::max(1.0, samples)) + 2, 0); at_ = 0; }
-    float read(double back) const {
-        back = std::clamp(back, 0.0, double(line_.size() - 2));
-        const auto whole = std::size_t(back);
-        const auto a = line_[(at_ + line_.size() - whole) % line_.size()], b = line_[(at_ + line_.size() - whole - 1) % line_.size()];
-        return a + float(back - double(whole)) * (b - a);
-    }
-    void write(float value) { at_ = (at_ + 1) % line_.size(); line_[at_] = value; }
-};
-
-struct LowPass {
-    double keep{}, last{};
-    void tune(double cutoff, double rate) { keep = std::exp(-2 * pi * cutoff / rate); }
-    double run(double in) { return last = in + keep * (last - in); }
-};
-
-// A second order filter that raises or lowers a band.
-struct Peak {
-    double b0{1}, b1{}, b2{}, a1{}, a2{}, x1{}, x2{}, y1{}, y2{};
-    void tune(double center, double octaves, double decibels, double rate) {
-        const auto w = 2 * pi * std::min(center, rate * 0.49) / rate, a = std::pow(10.0, decibels / 40);
-        const auto alpha = std::sin(w) * std::sinh(std::numbers::ln2 / 2 * octaves * w / std::sin(w)), a0 = 1 + alpha / a;
-        b0 = (1 + alpha * a) / a0;
-        b1 = a1 = -2 * std::cos(w) / a0;
-        b2 = (1 - alpha * a) / a0;
-        a2 = (1 - alpha / a) / a0;
-    }
-    double run(double in) {
-        const auto out = b0 * in + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-        x2 = std::exchange(x1, in);
-        y2 = std::exchange(y1, out);
-        return out;
-    }
-};
 
 extern const Interface in_place_type;
 
@@ -303,47 +261,10 @@ struct Equalizer : SoundEffect {
     void run(float* f) override { for (unsigned c = 0; c < channels; ++c) f[c] = float(filters[c].run(f[c])); }
 };
 
-// Both reverberations: comb filters whose loops lose the high tones faster,
-// and two all-pass filters to blur them.
 struct Reverb : SoundEffect {
     using SoundEffect::SoundEffect;
-    static constexpr double combs[] = {29.7, 37.1, 41.1, 43.7}, blurs[] = {5.0, 1.7}; // milliseconds
-    struct Side {
-        Delay input, comb[4], blur[2];
-        LowPass damp[4], tone;
-    } sides[2];
-    double loop[4]{};
+    ReverbTail late;
     bool rings() const override { return true; }
-    void build(double seconds, double high_ratio, double longest) {
-        for (int s : {0, 1}) {
-            sides[s] = {};
-            sides[s].input.resize(rate * longest);
-            for (int i = 0; i < 4; ++i) {
-                const auto time = combs[i] / 1000 * (s ? 1.03 : 1); // the ears differ a little
-                sides[s].comb[i].resize(rate * time);
-                loop[i] = std::pow(10.0, -3 * time / seconds);
-                // The part of the loop's gain that is left at 5 kHz.
-                const auto high = std::clamp(std::pow(10.0, -3 * time / (seconds * std::max(0.001, high_ratio))) / loop[i], 1e-4, 1.0);
-                sides[s].damp[i].tune(high > 0.999 ? rate : 5000 * high / std::sqrt(1.0001 - high * high), rate);
-            }
-            for (int i = 0; i < 2; ++i) sides[s].blur[i].resize(rate * blurs[i] / 1000);
-        }
-    }
-    double tail(int s, double in) {
-        auto& side = sides[s];
-        double sum{};
-        for (int i = 0; i < 4; ++i) {
-            const auto late = side.comb[i].read(rate * combs[i] / 1000 * (s ? 1.03 : 1) - 1);
-            side.comb[i].write(float(in + side.damp[i].run(late) * loop[i]));
-            sum += late / 4;
-        }
-        for (int i = 0; i < 2; ++i) {
-            const auto late = side.blur[i].read(rate * blurs[i] / 1000 - 1), entry = float(sum + 0.7 * late);
-            side.blur[i].write(entry);
-            sum = late - 0.7 * entry;
-        }
-        return sum;
-    }
 };
 struct Room : Reverb {
     // Room, its high tones, rolloff, decay time and its ratio for high
@@ -356,16 +277,16 @@ struct Room : Reverb {
     Room() : Reverb(list) {}
     const Interface& own() const override { return room_type; }
     void prepare() override {
-        build(value[3], value[4], value[6] + value[8]);
+        late.build(rate, value[3], value[4], value[6] + value[8]);
         const auto high = std::clamp(gain(value[1] / 100), 1e-4, 1.0);
-        for (auto& s : sides) s.tone.tune(high > 0.999 ? rate : value[11] * high / std::sqrt(1.0001 - high * high), rate);
+        for (auto& s : late.sides) s.tone.tune(high > 0.999 ? rate : value[11] * high / std::sqrt(1.0001 - high * high), rate);
     }
     void run(float* f) override {
-        const auto room = gain(value[0] / 100), early = gain(value[5] / 100), late = gain(value[7] / 100);
+        const auto room = gain(value[0] / 100), early = gain(value[5] / 100), loud = gain(value[7] / 100);
         for (unsigned c = 0; c < channels; ++c) {
-            auto& s = sides[c];
+            auto& s = late.sides[c];
             s.input.write(float(s.tone.run(f[c]) * room));
-            f[c] += float(early * s.input.read(rate * value[6]) + late * tail(int(c), s.input.read(rate * (value[6] + value[8]))));
+            f[c] += float(early * s.input.read(rate * value[6]) + loud * late.tail(int(c), s.input.read(rate * (value[6] + value[8]))));
         }
     }
 };
@@ -373,11 +294,11 @@ struct Waves : Reverb {
     static constexpr Setting list[] = {{-96, 0, 0}, {-96, 0, 0}, {0.001f, 3000, 1000}, {0.001f, 0.999f, 0.001f}}; // gain, mix, time, high tones
     Waves() : Reverb(list) {}
     const Interface& own() const override { return reverb_type; }
-    void prepare() override { build(std::max(0.001, value[2] / 1000), value[3], 0); }
+    void prepare() override { late.build(rate, std::max(0.001, value[2] / 1000), value[3], 0); }
     void run(float* f) override {
         for (unsigned c = 0; c < channels; ++c) {
             const auto in = f[c] * gain(value[0]);
-            f[c] = float(in + gain(value[1]) * tail(int(c), in));
+            f[c] = float(in + gain(value[1]) * late.tail(int(c), in));
         }
     }
 };

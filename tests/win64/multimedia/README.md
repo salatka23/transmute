@@ -31,6 +31,8 @@ went in.
 `dsound.py` runs `dsound.c`, which plays known samples through DirectSound
 with other rates, volumes, positions in space and an effect. The script
 computes every frame that must reach the output and compares checksums.
+`xaudio2.py` and `xaudio2.c` do the same for XAudio2 2.7 and 2.9, with a
+graph of voices, loops, an effect the program implements and X3DAudio.
 
 ## Device contract
 
@@ -56,7 +58,9 @@ applies to the samples.
 DirectSound mixes the buffers that play into one such stream, 44,100 frames
 a second unless the program sets another format for the primary buffer. A
 buffer at another rate is drawn with straight lines between its samples.
-There is no stream while nothing plays.
+There is no stream while nothing plays. XAudio2 runs its graph every 10 ms.
+What the mastering voice makes is one stream too, without the passes in
+which no source had anything to play and all was silent.
 
 Timer periods are balanced per runtime. No audio devices, microphone or host timer settings
 are accessed.

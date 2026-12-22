@@ -73,6 +73,7 @@ struct Interface {
     Guid id;
     const Interface* base; // null: IUnknown
     std::span<const Method> methods; // after those of `base`
+    bool bare{}; // a C++ class of the API without the methods of IUnknown
 };
 
 // Adapts a member function of the class that implements an interface.
@@ -161,6 +162,9 @@ struct Class {
     bool aggregates{true};
 };
 
+// DllGetClassObject for some classes: the class, the interface and where to put it.
+Va class_object(Context& x, std::span<const Class> classes);
+
 // Guest memory owned by the service.
 class Scratch {
     VirtualMemory* vm_;
@@ -221,6 +225,8 @@ public:
         attach(object);
         return object;
     }
+    // The same for an object whose interfaces depend on what it was given first.
+    void adopt(const std::shared_ptr<Object>& object) { attach(object); }
     Object* find(Va pointer, unsigned* face = nullptr) const;
     std::shared_ptr<Object> share(Va pointer) const;
     // The implementation behind a guest interface pointer, if it is ours.
@@ -362,6 +368,9 @@ std::span<const Export> propsys_exports();
 std::span<const Export> dmo_exports();
 std::span<const Export> dxva2_exports();
 std::span<const Export> dsound_exports();
+std::span<const Export> xaudio2_exports();
+std::span<const Export> xapo_exports();
+std::span<const Export> x3daudio_exports();
 std::span<const Class> avifile_classes();
 std::span<const Class> dinput_classes();
 std::span<const Class> mf_source_classes();
@@ -369,5 +378,7 @@ std::span<const Class> mf_transform_classes();
 std::span<const Class> mf_reader_classes();
 std::span<const Class> dsound_classes();
 std::span<const Class> dsound_effect_classes();
+std::span<const Class> xaudio2_classes();
+std::span<const Class> xapo_classes();
 
 } // namespace transmute::win64::media

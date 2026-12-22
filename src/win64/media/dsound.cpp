@@ -872,31 +872,9 @@ constexpr Class classes[] = {
 // Not registered; only DllGetClassObject knows it.
 constexpr Class private_class{class_private, new_object<DeviceProperties>, false};
 
-extern const Interface factory_type;
-struct Factory : Object {
-    const Class& made;
-    explicit Factory(const Class& c) : made(c) {}
-    std::vector<const Interface*> interfaces() const override { return {&factory_type}; }
-    Va CreateInstance(Context& x) {
-        if (!x.arg(3)) return e_invalid_arg;
-        x.put(3, Va{0});
-        if (x.arg(1)) return class_no_aggregation;
-        return x.give(x.arg(3), made.create(x), x.id(2));
-    }
-    Va LockServer(Context&) { return s_ok; }
-};
-constexpr Method factory_methods[] = {MEDIA_METHOD(Factory, CreateInstance), MEDIA_METHOD(Factory, LockServer)};
-constexpr Interface factory_type{"SoundClassFactory", guid(1, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}), nullptr, factory_methods};
-
 Va DllGetClassObject(Context& x) {
-    if (!x.arg(2)) return e_invalid_arg;
-    x.put(2, Va{0});
-    const auto id = x.id(0);
-    const auto* found = id == class_private ? &private_class : nullptr;
-    for (const auto& c : classes)
-        if (c.id == id) found = &c;
-    if (!found) return 0x80040111; // CLASS_E_CLASSNOTAVAILABLE
-    return x.give(x.arg(2), x.core.make<Factory>(*found), x.id(1));
+    const bool own = x.arg(2) && x.id(0) == class_private;
+    return class_object(x, own ? std::span<const Class>(&private_class, 1) : classes);
 }
 Va DllCanUnloadNow(Context&) { return s_false; }
 

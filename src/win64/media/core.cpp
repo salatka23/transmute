@@ -190,7 +190,7 @@ Va Core::vtable(const Interface& type) {
         if (t.base) self(self, *t.base);
         for (const auto& m : t.methods) entries.emplace_back("MEDIA:" + std::string(t.name) + '.' + std::string(m.name), m);
     };
-    for (const auto& m : &type == &inner_unknown ? inner_methods : unknown_methods)
+    if (!type.bare) for (const auto& m : &type == &inner_unknown ? inner_methods : unknown_methods)
         entries.emplace_back((&type == &inner_unknown ? "MEDIA:InnerUnknown." : "MEDIA:IUnknown.") + std::string(m.name), m);
     collect(collect, type);
     const auto address = vm.allocate(8 * entries.size(), true);
@@ -302,6 +302,32 @@ Scratch::Scratch(VirtualMemory& vm, std::size_t size) : vm_(&vm), address_(vm.al
 }
 Scratch::Scratch(Context& x, std::size_t size) : Scratch(x.core.vm, size) {}
 
+namespace {
+extern const Interface factory_type;
+struct Factory : Object {
+    const Class& made;
+    explicit Factory(const Class& c) : made(c) {}
+    std::vector<const Interface*> interfaces() const override { return {&factory_type}; }
+    Va CreateInstance(Context& x) {
+        if (!x.arg(3)) return e_invalid_arg;
+        x.put(3, Va{0});
+        if (x.arg(1)) return class_no_aggregation;
+        return x.give(x.arg(3), made.create(x), x.id(2));
+    }
+    Va LockServer(Context&) { return s_ok; }
+};
+constexpr Method factory_methods[] = {MEDIA_METHOD(Factory, CreateInstance), MEDIA_METHOD(Factory, LockServer)};
+constexpr Interface factory_type{"MediaClassFactory", guid(1, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}), nullptr, factory_methods};
+} // namespace
+
+Va class_object(Context& x, std::span<const Class> classes) {
+    if (!x.arg(2)) return e_invalid_arg;
+    x.put(2, Va{0});
+    const auto found = std::ranges::find(classes, x.id(0), &Class::id);
+    if (found == classes.end()) return 0x80040111; // CLASS_E_CLASSNOTAVAILABLE
+    return x.give(x.arg(2), x.core.make<Factory>(*found), x.id(1));
+}
+
 std::u16string widen(Name text) { return {text.begin(), text.end()}; }
 
 Dword now_ms() {
@@ -329,11 +355,12 @@ std::span<const std::span<const Export>> export_tables() {
                                    mmio_exports(), mci_exports(), mciwnd_exports(), capture_exports(), dinput_exports(), xinput_exports(),
                                    mf_attribute_exports(), mf_type_exports(), mf_queue_exports(), mf_buffer_exports(), mf_picture_exports(),
                                    mf_transform_exports(), mf_reader_exports(), mf_sink_exports(), mf_writer_exports(), mf_stream_exports(), mf_presentation_exports(), mf_source_exports(), mf_clock_exports(), propsys_exports(),
-                                   dmo_exports(), dxva2_exports(), dsound_exports()};
+                                   dmo_exports(), dxva2_exports(), dsound_exports(), xaudio2_exports(), xapo_exports(), x3daudio_exports()};
     return tables;
 }
 std::span<const std::span<const Class>> class_tables() {
-    static const std::array tables{avifile_classes(), dinput_classes(), mf_source_classes(), mf_transform_classes(), mf_reader_classes(), dsound_classes(), dsound_effect_classes()};
+    static const std::array tables{avifile_classes(), dinput_classes(), mf_source_classes(), mf_transform_classes(), mf_reader_classes(), dsound_classes(), dsound_effect_classes(),
+                                   xaudio2_classes(), xapo_classes()};
     return tables;
 }
 
@@ -396,7 +423,10 @@ AudioStats Media::audio_statistics() const {
 bool Media::system_library(Name library) {
     constexpr Name names[] = {"msvfw32.dll", "msacm32.dll", "avifil32.dll", "dinput.dll", "dinput8.dll",
                               "xinput1_1.dll", "xinput1_2.dll", "xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll",
-                              "mfplat.dll", "mf.dll", "mfreadwrite.dll", "mfsrcsnk.dll", "rtworkq.dll", "msdmo.dll", "dxva2.dll", "dsound.dll"};
+                              "mfplat.dll", "mf.dll", "mfreadwrite.dll", "mfsrcsnk.dll", "rtworkq.dll", "msdmo.dll", "dxva2.dll", "dsound.dll",
+                              "xaudio2_7.dll", "xaudio2_8.dll", "xaudio2_9.dll", "xapofx1_1.dll", "xapofx1_2.dll", "xapofx1_3.dll",
+                              "xapofx1_4.dll", "xapofx1_5.dll", "x3daudio1_0.dll", "x3daudio1_1.dll", "x3daudio1_2.dll", "x3daudio1_3.dll", "x3daudio1_4.dll",
+                              "x3daudio1_5.dll", "x3daudio1_6.dll", "x3daudio1_7.dll"};
     return std::ranges::find(names, library) != std::end(names);
 }
 
