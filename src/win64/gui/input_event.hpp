@@ -12,7 +12,9 @@ struct InputEvent {
     unsigned scan{};      // as given, zero when only the virtual key is known
     bool extended{}, up{};
     int dx{}, dy{};       // movement, before the pointer is confined
-    int wheel{};
+    int wheel{}, tilt{};  // the two wheels
+    bool injected{};      // by a program
+    bool system{};        // Alt is down
     unsigned pressed{}, released{}; // left, right, middle, X1, X2 from bit 0
     Va foreground{};      // the active window
 };

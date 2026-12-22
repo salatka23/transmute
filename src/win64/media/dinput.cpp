@@ -1,41 +1,14 @@
 #include "win64/gui/events.hpp"
-#include "win64/media/core.hpp"
+#include "win64/media/dinput.hpp"
 
-#include <algorithm>
-#include <deque>
+#include <atomic>
 
 // DirectInput 1 to 8 with one keyboard and one mouse. Both follow the event
 // scripts and synthesized input of the offscreen session; no host device is
-// opened and there are no game controllers.
+// opened. Game controllers are in dinput_pad.cpp.
 namespace transmute::win64::media {
 namespace {
-
-// ---- Results and constants ---------------------------------------------
-
-constexpr Dword no_effect = 1, overflowed = 1, settings_not_saved = 0xb; // DI_NOEFFECT, DI_BUFFEROVERFLOW
-constexpr Dword old_version = 0x8007047e, beta_version = 0x80070481, not_initialized = 0x80070015, not_registered = 0x80040154,
-                not_found = 0x80070002, input_lost = 0x8007001e, not_acquired = 0x8007000c, acquired_already = 0x800700aa,
-                other_has_priority = 0x80070005, not_buffered = 0x80040207, no_more_items = 0x80070103, unsupported = e_not_impl;
-
-constexpr Dword type_relative = 1, type_axis = 3, type_push = 4, type_button = 0xc, type_pov = 0x10;
-constexpr Dword type_optional = 0x80000000, type_forced = 0x01800000 /* DIDFT_FFACTUATOR, DIDFT_FFEFFECTTRIGGER */;
-constexpr Dword aspect_position = 0x100;
-constexpr Dword exclusive = 1, nonexclusive = 2, foreground = 4, background = 8;
-constexpr Dword by_device = 0, by_offset = 1, by_id = 2, by_usage = 3;
-
-enum Property : Dword {
-    buffer_size = 1, axis_mode, granularity, range, dead_zone, saturation, force_gain, force_load, auto_center, calibration_mode,
-    calibration, guid_and_path, instance_name, product_name, joystick_id, port_display_name, physical_range = 18, logical_range,
-    key_name, calibration_points, app_data, scan_code, vendor_product, user_name, type_name
-};
-
-constexpr Guid direct_guid(Dword first) { return guid(first, 0xc9f3, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0, 0}); }
-constexpr Guid x_axis = direct_guid(0xa36d02e0), y_axis = direct_guid(0xa36d02e1), z_axis = direct_guid(0xa36d02e2),
-               button_guid = direct_guid(0xa36d02f0), key_guid = guid(0x55728220, 0xd33c, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0, 0});
-constexpr Guid system_guid(Dword first) { return guid(first, 0xd5a0, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0, 0}); }
-constexpr Guid mouse_guid = system_guid(0x6f1d2b60), keyboard_guid = system_guid(0x6f1d2b61);
-constexpr Guid other_mice[] = {system_guid(0x6f1d2b80), system_guid(0x6f1d2b81)},
-               other_keyboards[] = {system_guid(0x6f1d2b82), system_guid(0x6f1d2b83)};
+using namespace dinput;
 
 bool is_mouse(const Guid& g) { return g == mouse_guid || std::ranges::find(other_mice, g) != std::end(other_mice); }
 bool is_keyboard(const Guid& g) { return g == keyboard_guid || std::ranges::find(other_keyboards, g) != std::end(other_keyboards); }
@@ -81,47 +54,6 @@ const std::vector<Part>& parts(bool mouse) {
     return mouse ? pointer : keys;
 }
 
-// ---- Structures --------------------------------------------------------
-
-struct ObjectFormat { Va guid; Dword offset, type, flags, padding; }; // DIOBJECTDATAFORMAT
-struct DataFormat { Dword size, object_size, flags, data_size, count, padding; Va objects; }; // DIDATAFORMAT
-struct PropertyHeader { Dword size, header, object, how; };
-struct ObjectData { Dword offset, data, time, sequence; Va app; }; // DIDEVICEOBJECTDATA; before version 8 without `app`
-struct Caps { Dword size, flags, type, axes, buttons, povs, sample_period, time_resolution, firmware, hardware, driver; };
-template<class Char> struct Instance { // DIDEVICEINSTANCE
-    Dword size;
-    Guid instance, product;
-    Dword type;
-    Char name[260], product_name[260];
-    Guid force_driver;
-    Word usage_page, usage;
-};
-template<class Char> struct ObjectInstance { // DIDEVICEOBJECTINSTANCE
-    Dword size;
-    Guid type;
-    Dword offset, kind, flags;
-    Char name[260];
-    Dword max_force, force_resolution;
-    Word collection, designator, usage_page, usage;
-    Dword dimension;
-    Word exponent, report;
-};
-struct Action { Va app; Dword semantic, flags; Va name; Guid instance; Dword object, how; }; // DIACTION
-struct ActionFormat { // DIACTIONFORMAT up to its name
-    Dword size, action_size, data_size, count;
-    Va actions;
-    Guid map;
-    Dword genre, buffer;
-    Long axis_low, axis_high;
-    Va strings;
-};
-static_assert(sizeof(ObjectFormat) == 24 && sizeof(DataFormat) == 32 && sizeof(ObjectData) == 24 && sizeof(Caps) == 44);
-static_assert(sizeof(Instance<char>) == 580 && sizeof(Instance<char16_t>) == 1100);
-static_assert(sizeof(ObjectInstance<char>) == 316 && sizeof(ObjectInstance<char16_t>) == 576);
-static_assert(sizeof(Action) == 48 && sizeof(ActionFormat) == 64);
-
-template<class Char> void set_name(Char (&out)[260], std::u16string_view text) { std::copy(text.begin(), text.end(), out); }
-
 template<class Char> std::vector<Byte> device_instance(const Guid& id, bool mouse, Dword version, Dword size) {
     Instance<Char> i{};
     i.size = size;
@@ -142,8 +74,6 @@ struct Owners : State {
 };
 
 // ---- Input as it arrives -----------------------------------------------
-
-struct Record { Dword slot, data, time, sequence; };
 
 // The side of a device that the input feed writes to. Everything is guarded
 // by the feed's mutex.
@@ -192,8 +122,7 @@ struct Channel : InputFeed::Listener {
 
     Va receive(const InputEvent& e) override {
         if (!acquired || mouse != (e.kind == InputEvent::Kind::Mouse) || (window && window != e.foreground)) return 0;
-        static Dword last = 0;
-        const auto time = now_ms(), sequence = ++last;
+        const auto time = now_ms(), sequence = next_sequence();
         bool changed = false;
         if (!mouse) {
             changed = set(key(e, version), !e.up, time, sequence);
@@ -239,9 +168,16 @@ struct Device : Object {
     }
     void closing(Context& x) override {
         x.core.input.remove(*channel);
-        auto& holder = x.core.state<Owners>().exclusive[mouse];
-        if (holder == this) holder = nullptr;
+        yield(x);
     }
+    // Gives up exclusive use.
+    void yield(Context& x) {
+        auto& holder = x.core.state<Owners>().exclusive[mouse];
+        if (holder != this) return;
+        holder = nullptr;
+        claim(x, 0);
+    }
+    void claim(Context& x, Va window) { x.outside([&] { x.core.claim_input(mouse, window); }); }
 
     auto lock(Context& x) const { return std::lock_guard<std::mutex>(x.core.input.mutex); }
     static bool wide(Context& x) {
@@ -473,8 +409,6 @@ struct Device : Object {
 
     // ---- Data format
 
-    struct Wanted { std::optional<Guid> guid; Dword offset, type; };
-
     // Gives each entry the first unused part that fits.
     Dword use(Context& x, const std::vector<Wanted>& wanted, Dword size, bool relative) {
         std::vector<Entry> entries;
@@ -510,15 +444,12 @@ struct Device : Object {
     }
 
     Va SetDataFormat(Context& x) {
-        if (!x.arg(1)) return e_pointer;
-        const auto f = x.memory.read<DataFormat>(x.arg(1));
-        if (f.size != sizeof(DataFormat) || f.object_size != sizeof(ObjectFormat) || f.data_size & 3 || f.data_size > 0x10000 ||
-            f.count > 0x1000 || (f.flags & 3) == 3) return e_invalid_arg;
-        if (acquired(x)) return acquired_already;
         std::vector<Wanted> wanted;
-        for (const auto& o : read_array<ObjectFormat>(x.memory, f.objects, f.count))
-            wanted.push_back({o.guid ? std::optional(x.memory.read<Guid>(o.guid)) : std::nullopt, o.offset, o.type});
-        return use(x, wanted, f.data_size, f.flags & 2);
+        Dword size{};
+        bool relative{};
+        if (const auto hr = read_format(x, x.arg(1), wanted, size, relative)) return hr;
+        if (acquired(x)) return acquired_already;
+        return use(x, wanted, size, relative);
     }
 
     // ---- Reading
@@ -555,7 +486,7 @@ struct Device : Object {
         auto& holder = x.core.state<Owners>().exclusive[mouse];
         if (level & exclusive) {
             if (holder && holder != this) return other_has_priority;
-            holder = this;
+            if (std::exchange(holder, this) != this) claim(x, channel->window);
         }
         const auto guard = lock(x);
         if (channel->acquired) return no_effect;
@@ -567,8 +498,7 @@ struct Device : Object {
     }
 
     Va Unacquire(Context& x) {
-        auto& holder = x.core.state<Owners>().exclusive[mouse];
-        if (holder == this) holder = nullptr;
+        yield(x);
         const auto guard = lock(x);
         channel->lost = false;
         return std::exchange(channel->acquired, false) ? s_ok : no_effect;
@@ -579,6 +509,7 @@ struct Device : Object {
     Dword reading(Context& x) {
         const auto window = channel->window;
         const bool behind = window && x.user("GetForegroundWindow") != window;
+        if (behind) yield(x);
         const auto guard = lock(x);
         if (behind && channel->acquired) {
             channel->acquired = false;
@@ -743,9 +674,6 @@ constexpr Method device7_methods[] = {MEDIA_MISSING(EnumEffectsInFile), MEDIA_MI
 constexpr Method device8_methods[] = {
     MEDIA_METHOD(Device, BuildActionMap), MEDIA_METHOD(Device, SetActionMap), MEDIA_MISSING(GetImageInfo)};
 
-constexpr Guid device_id(Dword first) { return guid(first, 0xc92e, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0, 0}); }
-constexpr Guid device7_id(Dword first) { return guid(first, 0x2356, 0x11d3, {0x8e, 0x9d, 0, 0xc0, 0x4f, 0x68, 0x44, 0xae}); }
-constexpr Guid device8_id(Dword first) { return guid(first, 0xdc15, 0x4833, {0xa4, 0x1b, 0x74, 0x8f, 0x73, 0xa3, 0x81, 0x79}); }
 const Interface device1w{"IDirectInputDeviceW", device_id(0x5944e681), nullptr, device_methods};
 const Interface device1a{"IDirectInputDeviceA", device_id(0x5944e680), nullptr, device_methods};
 const Interface device2w{"IDirectInputDevice2W", device_id(0x5944e683), &device1w, device2_methods};
@@ -796,10 +724,11 @@ struct DirectInput : Object {
         if (!version) return not_initialized;
         if (x.arg(3)) return class_no_aggregation;
         const auto id = x.id(1);
-        if (!is_mouse(id) && !is_keyboard(id)) return not_registered;
-        const auto device = create(x, id);
         unsigned face = 0;
         x.core.find(x.arg(0), &face);
+        if (const auto slot = pad_slot(id); slot && pad_connected(x, *slot)) return x.give(x.arg(2), make_pad(x, *slot, version), pad_interface(face == 1, eight));
+        if (!is_mouse(id) && !is_keyboard(id)) return not_registered;
+        const auto device = create(x, id);
         return x.give(x.arg(2), device, face == 1 ? eight ? device8w : device7w : eight ? device8a : device7a);
     }
     Va CreateDeviceEx(Context& x) {
@@ -808,6 +737,7 @@ struct DirectInput : Object {
         if (!x.arg(1) || !x.arg(2)) return e_pointer;
         if (!version) return not_initialized;
         const auto id = x.id(1);
+        if (const auto slot = pad_slot(id); slot && pad_connected(x, *slot)) return x.give(x.arg(3), make_pad(x, *slot, version), x.id(2));
         if (!is_mouse(id) && !is_keyboard(id)) return not_registered;
         return x.give(x.arg(3), create(x, id), x.id(2));
     }
@@ -840,6 +770,14 @@ struct DirectInput : Object {
             const auto info = describe(mouse, face == 1);
             Scratch memory(x, info.size());
             x.memory.write(memory, info.data(), info.size());
+            if (!Dword(x.guest(callback, {memory, x.arg(3)}))) return s_ok;
+        }
+        if (type && type != 4 && !(eight && type == 0x15)) return s_ok; // game controllers, gamepads
+        for (unsigned slot = 0; slot < 4; ++slot) {
+            if (!pad_connected(x, slot)) continue;
+            const auto info = pad_instance(slot, face == 1, version, face == 1 ? 1100 : 580);
+            Scratch memory(x, info.size());
+            x.memory.write(memory, info.data(), info.size());
             if (!Dword(x.guest(callback, {memory, x.arg(3)}))) break;
         }
         return s_ok;
@@ -853,6 +791,7 @@ struct DirectInput : Object {
         if (!x.arg(1)) return e_pointer;
         if (!version) return not_initialized;
         const auto id = x.id(1);
+        if (const auto slot = pad_slot(id)) return pad_connected(x, *slot) ? s_ok : no_effect; // DI_NOTATTACHED
         return is_mouse(id) || is_keyboard(id) ? s_ok : not_registered;
     }
     Va RunControlPanel(Context& x) {
@@ -902,7 +841,7 @@ struct DirectInput : Object {
         return s_ok;
     }
 
-    // IDirectInputJoyConfig8: there is no controller to configure.
+    // IDirectInputJoyConfig8: no controller has a configuration.
     Va GetConfig(Context&) { return no_more_items; }
     Va EnumTypes(Context& x) { return x.arg(1) ? s_ok : e_invalid_arg; }
 };
@@ -972,6 +911,27 @@ Va DirectInput8Create(Context& x) {
 }
 
 } // namespace
+
+namespace dinput {
+
+Dword read_format(Context& x, Va address, std::vector<Wanted>& wanted, Dword& size, bool& relative) {
+    if (!address) return e_pointer;
+    const auto f = x.memory.read<DataFormat>(address);
+    if (f.size != sizeof(DataFormat) || f.object_size != sizeof(ObjectFormat) || f.data_size & 3 || f.data_size > 0x10000 ||
+        f.count > 0x1000 || (f.flags & 3) == 3) return e_invalid_arg;
+    for (const auto& o : read_array<ObjectFormat>(x.memory, f.objects, f.count))
+        wanted.push_back({o.guid ? std::optional(x.memory.read<Guid>(o.guid)) : std::nullopt, o.offset, o.type});
+    size = f.data_size;
+    relative = f.flags & 2;
+    return s_ok;
+}
+
+Dword next_sequence() {
+    static std::atomic<Dword> last{};
+    return ++last;
+}
+
+} // namespace dinput
 
 std::span<const Export> dinput_exports() {
     static constexpr Export table[] = {

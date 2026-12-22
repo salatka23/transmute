@@ -431,6 +431,7 @@ using InputKind = transmute::win64::presentation::Kind;
     unsigned pixel_width, pixel_height;
     std::vector<GuestInput> pending;
     NSEventModifierFlags held;
+    bool pointer_hidden;
 }
 @end
 
@@ -444,6 +445,12 @@ using InputKind = transmute::win64::presentation::Kind;
     pending.push_back({guest, InputKind::Close});
     return NO; // Only the guest window procedure decides whether to close.
 }
+// Only over this view, and only while the guest hides its own.
+- (void)resetCursorRects {
+    if (!pointer_hidden) return;
+    static NSCursor* const none = [[NSCursor alloc] initWithImage:[[NSImage alloc] initWithSize:NSMakeSize(1, 1)] hotSpot:NSZeroPoint];
+    [self addCursorRect:self.bounds cursor:none];
+}
 - (void)pointer:(NSEvent*)event action:(InputKind)kind {
     const auto size = self.bounds.size;
     if (size.width <= 0 || size.height <= 0) return;
@@ -455,6 +462,10 @@ using InputKind = transmute::win64::presentation::Kind;
     const auto button = kind == InputKind::Down || kind == InputKind::Up ? unsigned(event.buttonNumber) : 0u;
     GuestInput input{guest, kind, coordinate(point.x*pixel_width/size.width),
                      coordinate(point.y*pixel_height/size.height), button, flags};
+    if (kind == InputKind::Move) {
+        input.dx = coordinate(std::round(event.deltaX*pixel_width/size.width));
+        input.dy = coordinate(std::round(event.deltaY*pixel_height/size.height));
+    }
     if (kind == InputKind::Wheel) {
         const double scale = event.hasPreciseScrollingDeltas ? 3. : 120.;
         auto scroll = [&](InputKind axis, double amount) {
@@ -609,6 +620,8 @@ public:
                                                  std::max(1., frame.height*scale))];
                 if (!panel_.isVisible) [panel_ center];
             }
+            if (std::exchange(canvas_->pointer_hidden, !frame.pointer) == frame.pointer)
+                [panel_ invalidateCursorRectsForView:canvas_];
             auto title = [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar*>(frame.title.data())
                                                       length:frame.title.size()];
             panel_.title = title.length ? [@"Transmute — " stringByAppendingString:title] : @"Transmute";

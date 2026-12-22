@@ -27,6 +27,13 @@ scripted keys and its own `mouse_event` calls through DirectInput 8:
 immediate and buffered data, notification, exclusive access and device
 enumeration. No host input is read or sent.
 
+`devices.py` runs `devices.c`, which takes devices away from the message
+queue: raw input next to messages and without them, the buffered reader, and
+DirectInput in exclusive mode. Its game controllers come from a file that
+the guest itself writes (`--controllers FILE`); it reads them through
+XInput, DirectInput 5 and 8 and winmm, and unplugs one. The script checks
+the speeds of the motors.
+
 `foundation.py` runs `foundation.c`, which opens a WAV file and an MP4 file
 made with `afconvert` through the Media Foundation source resolver. It
 takes the samples in callbacks on a work queue and writes them out. The

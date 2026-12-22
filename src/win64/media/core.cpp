@@ -229,6 +229,10 @@ Va Core::service(Name library, Name name) {
 
 // ---- Context -----------------------------------------------------------
 
+void Context::outside(const std::function<void()>& body) {
+    Unlocked unlocked(core.mutex);
+    body();
+}
 Va Context::guest(Va target, std::span<const Va> args) {
     Unlocked unlocked(core.mutex);
     const auto result = call.callback(target, args);
@@ -369,7 +373,7 @@ void put_text(Memory& m, Va out, std::size_t limit, std::u16string_view text, bo
 namespace {
 
 std::span<const std::span<const Export>> export_tables() {
-    static const std::array tables{vfw_exports(), drawdib_exports(), acm_exports(), avifile_exports(), wave_exports(), winmm_exports(),
+    static const std::array tables{vfw_exports(), drawdib_exports(), acm_exports(), avifile_exports(), wave_exports(), winmm_exports(), joystick_exports(),
                                    mmio_exports(), mci_exports(), mciwnd_exports(), capture_exports(), dinput_exports(), xinput_exports(),
                                    mf_attribute_exports(), mf_type_exports(), mf_queue_exports(), mf_buffer_exports(), mf_picture_exports(),
                                    mf_transform_exports(), mf_reader_exports(), mf_sink_exports(), mf_writer_exports(), mf_stream_exports(),
@@ -429,14 +433,16 @@ struct Media::Impl : Core {
     }
 };
 
-Media::Media(Memory& memory, VirtualMemory& vm, bool instant_audio) : impl_(std::make_unique<Impl>(memory, vm)) {
+Media::Media(Memory& memory, VirtualMemory& vm, bool instant_audio, std::string controllers) : impl_(std::make_unique<Impl>(memory, vm)) {
     impl_->instant_audio = instant_audio;
+    impl_->controllers = std::move(controllers);
 }
 Media::~Media() = default;
 
 void Media::bind(std::function<Va(Name, Name)> register_service) { impl_->register_service = std::move(register_service); }
 
 void Media::bind_input_signal(std::function<void(Va)> set_event) { impl_->input.signal = std::move(set_event); }
+void Media::bind_input_claim(std::function<void(bool, Va)> claim) { impl_->claim_input = std::move(claim); }
 void Media::input(const InputEvent& event) { impl_->input.publish(event); }
 
 AudioStats Media::audio_statistics() const {

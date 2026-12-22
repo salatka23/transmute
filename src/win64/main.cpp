@@ -355,16 +355,25 @@ int run(int argc, char** argv) {
             else if (mode == "paced") options.instant_audio = false;
             else throw std::runtime_error("--audio expects paced or instant");
         }
+        else if (arg == "--controllers") {
+            const std::string source(next());
+            options.controllers = source == "none" || source == "host" ? (source == "none" ? "" : source)
+                                                                       : std::filesystem::absolute(source).string();
+        }
         else if (arg == "--network-group") options.network_group = next(); // from a parent process
         else if (arg == "--d3d") add_d3d_route(options, next());
         else if (arg == "--help") {
-            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--trace-children] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--time-zone NAME] [--command-line TEXT] [--process-id N] [--network private|host] [--audio paced|instant] [--d3d builtin|dxvk[=DIR]|vkd3d[=DIR]]... image.exe [args...]\n"
+            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--trace-children] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--time-zone NAME] [--command-line TEXT] [--process-id N] [--network private|host] [--audio paced|instant] [--controllers none|host|FILE] [--d3d builtin|dxvk[=DIR]|vkd3d[=DIR]]... image.exe [args...]\n"
                          "  --network private  (default) Winsock stays inside this process tree: loopback only,\n"
                          "                     numeric/localhost names, one loopback adapter, no HTTP\n"
                          "  --network host     guest sockets, DNS, adapters and WinINet/WinHTTP use the\n"
                          "                     macOS network stack\n"
                          "  --audio paced      (default) sound output, which is only counted, takes real time\n"
                          "  --audio instant    sound buffers are done as soon as they are written\n"
+                         "  --controllers none (default) no game controller is connected\n"
+                         "  --controllers host the Mac's controllers, for XInput, DirectInput and winmm\n"
+                         "  --controllers FILE made-up controllers for tests, a line such as\n"
+                         "                     `0 buttons=0x1000 lt=255 lx=-32768` for each\n"
                          "  --d3d builtin      (default) built-in Direct3D 9/11 and DXGI on Metal\n"
                          "  --d3d dxvk[=DIR]   load DXVK's d3d9/d3d10core/d3d11/dxgi(/d3d8) from DIR over\n"
                          "                     vulkan-1.dll and MoltenVK (scripts/win64/fetch-dxvk.sh)\n"

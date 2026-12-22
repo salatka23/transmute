@@ -16,6 +16,7 @@ struct Frame {
     unsigned width{}, height{};
     std::u16string_view title;
     std::span<const std::byte> rgba;
+    bool pointer{true};         // whether the program shows the pointer
 };
 
 enum class Kind { Close, KeyDown, KeyUp, Character, Move, Down, Up, Wheel, HorizontalWheel };
@@ -27,6 +28,7 @@ struct Input {
     unsigned modifiers{};       // MK_SHIFT and MK_CONTROL.
     int delta{};
     bool repeat{};
+    int dx{}, dy{};             // how far the device moved, in guest pixels
 };
 
 // Only the native implementation creates a mirror. A headless consumer can

@@ -337,18 +337,6 @@ Va DriverCallback(Context& x) {
     return 1;
 }
 
-// ---- Joysticks: none ---------------------------------------------------
-
-constexpr Dword joy_unplugged = 167, joy_parameters = 165;
-Va none(Context&) { return 0; }
-Va unplugged(Context&) { return joy_unplugged; }
-Va no_joystick(Context& x) { return x.arg(0) != ~Va{0} && x.u32(0) >= 16 ? joy_parameters : mm_no_driver; }
-Va joyGetPos(Context& x) { return !x.arg(1) ? mm_bad_param : x.u32(0) >= 16 ? joy_parameters : joy_unplugged; }
-Va joyGetPosEx(Context& x) {
-    if (!x.arg(1)) return mm_bad_param;
-    return x.u32(0) >= 16 ? joy_parameters : joy_unplugged; // the size only matters to a device
-}
-
 // ---- Leftovers ---------------------------------------------------------
 
 Va mmsystemGetVersion(Context&) { return 0x30a; }
@@ -368,9 +356,6 @@ std::span<const Export> winmm_exports() {
         {"winmm.dll", "sndPlaySoundA", sndPlaySound<false>}, {"winmm.dll", "sndPlaySoundW", sndPlaySound<true>},
         MM(OpenDriver), MM(CloseDriver), MM(SendDriverMessage), MM(GetDriverModuleHandle), MMA(DrvGetModuleHandle, GetDriverModuleHandle),
         MM(DefDriverProc), MM(DriverCallback),
-        MMA(joyGetNumDevs, none), MMA(joyGetDevCapsA, no_joystick), MMA(joyGetDevCapsW, no_joystick), MM(joyGetPos), MM(joyGetPosEx),
-        MMA(joyGetThreshold, unplugged), MMA(joySetThreshold, unplugged), MMA(joySetCapture, unplugged), MMA(joyReleaseCapture, none),
-        MMA(joyConfigChanged, none),
         MM(mmsystemGetVersion), MM(mmGetCurrentTask), MM(mmTaskSignal), MM(mmTaskYield),
     };
     return exports;

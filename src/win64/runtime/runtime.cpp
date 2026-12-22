@@ -86,6 +86,7 @@ Runtime::Runtime(Launch options)
     if (options_.trace_children) process_.trace_children();
     process_.inherit_network(options_.network == Network::Host,[this] { return system_services_.share_network(); });
     process_.inherit_audio(options_.instant_audio);
+    process_.inherit_controllers(options_.controllers);
     process_.inherit_d3d(options_.d3d_routes);
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
         if (FileApi::owns_wait(handle)) return file_api_.wait_source(handle,std::move(wake));
@@ -130,6 +131,7 @@ Runtime::Runtime(Launch options)
         Call proxy(memory_,args);
         threads_.dispatch("SetEvent",proxy);
     });
+    media_.bind_input_claim([this](bool mouse, Va window) { gui_.claim_input(mouse,window); });
     gui_.observe_input([this](const InputEvent& event) { media_.input(event); });
     // Classes made of CoreOps services take the two halves of the IID, the
     // place of the result and, for monikers, the number of the class.

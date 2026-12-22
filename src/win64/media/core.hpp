@@ -222,7 +222,10 @@ public:
     std::mutex mutex;
     std::function<Va(Name, Name)> register_service;
     bool instant_audio{}; // buffers are done as soon as they are written
+    std::string controllers; // where they are: nowhere, on the "host" or in a file. See controllers.hpp
     InputFeed input;
+    // Keeps the messages of the mouse or the keyboard from a window.
+    std::function<void(bool mouse, Va window)> claim_input;
 
     Va service(Name library, Name name);
     Va vtable(const Interface& type);
@@ -320,6 +323,9 @@ public:
     // The same through QueryInterface, dropping that reference.
     Dword give(Va out, const std::shared_ptr<Object>& object, const Guid& id);
 
+    // Runs `body` with the lock released.
+    void outside(const std::function<void()>& body);
+
     // Kernel events, so that waits end when the thread or process does.
     Va make_event(bool manual, bool set = false) { return kernel("CreateEventW", 0, manual, set, 0); }
     void set_event(Va event) { kernel("SetEvent", event); }
@@ -362,6 +368,7 @@ std::span<const Export> acm_exports();
 std::span<const Export> avifile_exports();
 std::span<const Export> wave_exports();
 std::span<const Export> winmm_exports();
+std::span<const Export> joystick_exports();
 std::span<const Export> mmio_exports();
 std::span<const Export> mci_exports();
 std::span<const Export> mciwnd_exports();

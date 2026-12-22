@@ -1593,7 +1593,7 @@ All programs of `apps.py` that are on this machine end with code 0, in a new pre
 
 ## Sound, video and input (`feat/media-dlls`)
 
-The multimedia DLLs of Windows, written from Microsoft's public documentation and the format specifications: Video for Windows, the ACM, AVIFile and winmm; DirectInput and XInput; DirectSound, XAudio2 and WASAPI; Media Foundation; DirectShow. Everything plays into the offline output and shows pictures in the guest's hidden windows. No host audio device, microphone, camera or controller is opened. [The test README](../tests/win64/multimedia/README.md) describes the output and the fixtures.
+The multimedia DLLs of Windows, written from Microsoft's public documentation and the format specifications: Video for Windows, the ACM, AVIFile and winmm; DirectInput and XInput; DirectSound, XAudio2 and WASAPI; Media Foundation; DirectShow. Everything plays into the offline output and shows pictures in the guest's hidden windows. No host audio device, microphone or camera is opened, and game controllers only with `--controllers host`. [The test README](../tests/win64/multimedia/README.md) describes the output and the fixtures.
 
 ### Design
 
@@ -1602,7 +1602,8 @@ The multimedia DLLs of Windows, written from Microsoft's public documentation an
 | `core`, `registry`, `guest_file`, `media.hpp` | Exports, COM objects, events, threads and files. New exports go into a table `{library, name, function}` that `core.cpp` lists. They may belong to another DLL, and `Route::Media` finds them |
 | `wave`, `winmm`, `mmio`, `mci`, `player`, `mpeg_clip` | winmm. `wave.hpp` is the one offline output that every API ends in |
 | `vfw`, `drawdib`, `mciwnd`, `capture`, `acm`, `avifile`, `avi`, `video_codecs`, `audio_codecs` | msvfw32, avicap32, msacm32, avifil32 and the codecs Windows installs: MS RLE, Video 1, uncompressed YUV; PCM, ADPCM, G.711, GSM 6.10 |
-| `dinput`, `xinput` | One keyboard and one mouse, fed by the event script and the guest's own `SendInput`. XInput has no controller |
+| `dinput` | One keyboard and one mouse, fed by the event script, the shown window and the guest's own `SendInput`. Exclusive use hides the pointer and keeps the messages of the device away |
+| `controllers`, `controllers_host.mm`, `xinput`, `dinput_pad`, `joystick` | Game controllers, which XInput, DirectInput and winmm all show as an Xbox 360 pad |
 | `dsound*`, `dsp.hpp` | DirectSound with its effects and 3D positions |
 | `xaudio2`, `xapo`, `x3daudio` | XAudio2 2.7, 2.8 and 2.9 |
 | `mmdevice`, `audio_client`, `audio_session`, `propsys` | WASAPI in shared mode, with loopback |
@@ -1621,6 +1622,12 @@ Rules that are easy to break:
 - **Tables.** An interface needs a name of its own for each method set. A DLL has to be in `system_library` in `core.cpp`.
 
 `--audio paced` (the default) plays in real time, `--audio instant` completes buffers at once.
+
+`--controllers none` (the default) connects no controller. `host` uses those of the Mac through GameController.framework. A file name connects what the file says, one line for each slot: `0 buttons=0x1000 lt=255 lx=-32768 wireless charge=2`, in the units of XInput. The file may change while the program runs, and motor speeds are appended to `FILE.motors`. Child processes inherit the option.
+
+Raw input is in `gui/raw_input.hpp`. `Gui::observed` hands every action of a device to it and to DirectInput before any message is made. With `RIDEV_NOLEGACY`, or while a window has a device to itself in DirectInput, `enqueue` drops the messages; `GetAsyncKeyState` still follows the device. A host window that shows the guest (`--show-window`) reports movement as the mouse does and hides the pointer with the guest's, but does not hold it: movement ends where the pointer leaves the window.
+
+Not there: force feedback and motors of real controllers, controllers as raw input (`RIM_TYPEHID`, which needs `hid.dll`), action maps for controllers, and the messages of `joySetCapture`. `--controllers host` was only run with no controller attached.
 
 Changes outside `media/`:
 
@@ -1643,6 +1650,7 @@ All are in `tests/win64/multimedia` and run under both engines. Each script make
 | `win64_m6_media_mpeg` | MPEG-1 through MCI: every picture after seeks forwards, backwards and at random |
 | `win64_m6_media_mp3` | the MP3 decoder as a DirectX media object, at two rates, and in MCI |
 | `win64_m6_media_input` | DirectInput from the event script |
+| `win64_m6_media_devices` | raw input with and without messages, exclusive mode, and made-up controllers in XInput, DirectInput and winmm |
 | `win64_m6_media_foundation`, `codecs`, `record`, `play` | source resolver, transforms, reader and writer, session and MFPlay |
 | `win64_m6_media_directshow` | playback, still picture, sample grabber, AVI capture |
 | `win64_m6_media_web` | byte streams, films, songs and transmissions from a web server that the test starts on the loopback interface |

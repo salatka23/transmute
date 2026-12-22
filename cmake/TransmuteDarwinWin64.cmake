@@ -179,7 +179,8 @@ target_sources(win64_runtime PRIVATE
     src/win64/media/core.cpp src/win64/media/dib.cpp src/win64/media/video_codecs.cpp src/win64/media/audio_codecs.cpp
     src/win64/media/vfw.cpp src/win64/media/drawdib.cpp src/win64/media/acm.cpp src/win64/media/guest_file.cpp src/win64/media/avi.cpp src/win64/media/avifile.cpp
     src/win64/media/wave.cpp src/win64/media/winmm.cpp src/win64/media/mmio.cpp src/win64/media/player.cpp src/win64/media/mp3_object.cpp src/win64/media/mpeg_clip.cpp src/win64/media/mci.cpp src/win64/media/mciwnd.cpp
-    src/win64/media/dinput.cpp
+    src/win64/media/dinput.cpp src/win64/media/dinput_pad.cpp src/win64/media/joystick.cpp
+    src/win64/media/controllers.cpp src/win64/media/controllers_host.mm
     src/win64/media/xinput.cpp
     src/win64/media/capture.cpp
     src/win64/media/asf.cpp
@@ -254,7 +255,7 @@ target_sources(win64_runtime PRIVATE
     src/win64/media/xaudio2.cpp src/win64/media/xapo.cpp src/win64/media/x3daudio.cpp src/win64/media/mmdevice.cpp src/win64/media/audio_session.cpp
     src/win64/media/audio_client.cpp src/win64/media/dxva2.cpp)
 target_link_libraries(win64_runtime PRIVATE "-framework AudioToolbox" "-framework VideoToolbox" "-framework CoreMedia"
-    "-framework CoreVideo")
+    "-framework CoreVideo" "-framework GameController")
 # GDI+ flat API: the objects and their drawing, then the functions by topic.
 target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp
     src/win64/gui/gdiplus_path.cpp src/win64/gui/gdiplus_brush.cpp src/win64/gui/gdiplus_image.cpp

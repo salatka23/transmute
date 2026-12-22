@@ -46,6 +46,7 @@ public:
     void inherit_network(bool host, std::function<std::string()> group);
     // Likewise for `--audio instant`.
     void inherit_audio(bool instant);
+    void inherit_controllers(std::string source);
     void inherit_d3d(std::vector<std::string> routes);
     static std::uint32_t current_id();
     static std::uint32_t parent_id();

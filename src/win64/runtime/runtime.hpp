@@ -72,6 +72,8 @@ struct Launch {
     Network network = Network::Private;
     // Sound output finishes at once instead of lasting as long as it would.
     bool instant_audio{};
+    // Game controllers: none, those of the "host", or what this file says.
+    std::string controllers;
     // Set by a parent process: the private TCP ports this child shares.
     std::string network_group;
     // Set when this launch creates the prefix directory. A new prefix gets
@@ -222,7 +224,7 @@ private:
     Com com_{vm_,gui_,&registry_,&files_};
     Graphics graphics_{memory_,vm_};
     Vulkan vulkan_{memory_,vm_};
-    Media media_{memory_,vm_,options_.instant_audio};
+    Media media_{memory_,vm_,options_.instant_audio,options_.controllers};
     std::unique_ptr<PersistentCache> cache_;
     GuestThread main_;
     ProcessStats stats_;
