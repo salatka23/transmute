@@ -127,8 +127,9 @@ INPUTS = {
 # Scripted input per GUI case; each line is consumed in order (see
 # --events). The default closes the main window.
 EVENTS = {
-    # First-run question box (owned, modal), then the main window.
-    "keepassxc": "main close\nmain close\n",
+    # First-run question box, which a 500 ms timer opens over the main window.
+    # Naming it keeps a fast start from closing the main window before it.
+    "keepassxc": 'title="Check for updates on startup?" close\nmain close\n',
     # Qt shows the warnings logged during startup in a box after the main
     # window appears. Transmute still triggers two (IDWriteFactory::
     # GetGdiInterop and the NetworkListManager class are missing); when

@@ -5,12 +5,14 @@
 #include "win64/gui/ip_address.hpp"
 #include "win64/gui/link.hpp"
 #include "win64/gui/pager.hpp"
+#include "win64/gui/static_text.hpp"
 #include "win64/gui/trackbar.hpp"
 
 namespace transmute::win64::controls {
 
 std::unique_ptr<Control> make_control(Word atom, Word style) {
     switch (atom) {
+    case static_atom: return std::make_unique<Static>();
     case combo_atom: return std::make_unique<ComboBox>(style);
     case trackbar_atom: return std::make_unique<Trackbar>();
     case link_atom: return std::make_unique<Link>();
@@ -23,5 +25,7 @@ std::unique_ptr<Control> make_control(Word atom, Word style) {
     default: return {};
     }
 }
+
+Word control_edges(Word atom, Word style) { return atom == static_atom ? Static::edges(style) : 0; }
 
 } // namespace transmute::win64::controls

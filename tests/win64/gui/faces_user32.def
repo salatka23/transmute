@@ -1,0 +1,15 @@
+LIBRARY USER32.dll
+EXPORTS
+    RegisterClassW
+    CreateWindowExW
+    DestroyWindow
+    DefWindowProcW
+    SendMessageW
+    WindowFromPoint
+    GetWindowRect
+    UpdateWindow
+    InvalidateRect
+    EnableWindow
+    GetDC
+    ReleaseDC
+    FillRect

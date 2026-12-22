@@ -19,7 +19,7 @@
 #include "win64/gui/rebar.hpp"
 #include "win64/gui/combo.hpp"
 #include "win64/gui/control.hpp"
-#include "win64/gui/buttons.hpp"
+#include "win64/gui/button_face.hpp"
 #include "win64/gui/classes.hpp"
 #include "win64/gui/tooltips.hpp"
 #include "win64/gui/events.hpp"
@@ -240,6 +240,7 @@ struct Window {
     std::optional<dialogs::Task> task;
     Va control_font{};
     buttons::State button;
+    buttons::Face face;
     std::optional<Edit> edit;
     std::optional<StatusBar> status;
     theme::State theme;
@@ -992,8 +993,31 @@ struct Gui::Impl {
             x = int(Word(x) + Word(origin.left));
             y = int(Word(y) + Word(origin.top));
         }
-        auto result = hit_test(x, y, parent, flags, child);
-        return !result && child ? desktop::window : result;
+        if (!child) return under(c, x, y, 0);
+        const auto result = hit_test(x, y, parent, flags, true);
+        return result ? result : desktop::window;
+    }
+
+    // The window that takes the mouse at a point on the screen. One that
+    // answers HTTRANSPARENT passes it to what is behind it in its thread.
+    Va under(Call& c, int x, int y, Va parent) {
+        const auto win = window(parent);
+        if (!win || screen_rect(win).contains(x, y)) // else on its frame
+            for (auto id : std::vector<Va>(order.begin(), order.end())) {
+                const auto w = window(id);
+                if (!w || w->destroying || w->parent != parent || w->message_only || !shown(w) || !enabled(w) || !covers(w, x, y)) continue;
+                if (const auto found = under(c, x, y, id)) return found;
+            }
+        return win && !transparent(c, win, x, y) ? parent : 0;
+    }
+    bool transparent(Call& c, const Hwnd& win, int x, int y) {
+        return !win->destroying && win->thread_id == c.thread_id() &&
+               int(send(c, win, 0x84, 0, Word(x & 0xffff) | (Word(y) << 16))) == -1; // WM_NCHITTEST
+    }
+    bool covers(const Hwnd& w, int x, int y) {
+        const auto bounds = window_rect(w);
+        return bounds.contains(x, y) && (!w->shape || std::ranges::any_of(*w->shape, [&](Rect r) {
+            return r.contains(x - bounds.left, y - bounds.top); }));
     }
 
     Va hit_test(int x, int y, Va parent = 0, Word flags = 3, bool child = false) {
@@ -1004,9 +1028,7 @@ struct Gui::Impl {
                 auto w = window(id);
                 if (w->parent != parent || w->message_only || ((flags & 1) && !shown(w)) ||
                     ((flags & 2) && !enabled(w)) || ((flags & 4) && (w->extended & 0x20))) continue;
-                const auto bounds = window_rect(w);
-                if (bounds.contains(x, y) && (!w->shape || std::ranges::any_of(*w->shape, [&](Rect r) {
-                        return r.contains(x - bounds.left, y - bounds.top); }))) { match = id; break; }
+                if (covers(w, x, y)) { match = id; break; }
             }
             if (!match) return parent;
             if (child) return match;
@@ -1362,8 +1384,11 @@ struct Gui::Impl {
         if (builtin) {
             // Built-in controls draw their own border and scroll bars inside
             // the client area. Only a caption or sizing border adds a frame.
-            if ((style & 0xc00000) != 0xc00000 && !(style & 0x40000)) return {};
-            extended &= ~0x20200u;
+            // Buttons and static controls have the usual ones.
+            if (win->control != 0x80 && win->control != 0x82) {
+                if ((style & 0xc00000) != 0xc00000 && !(style & 0x40000)) return {};
+                extended &= ~0x20200u;
+            }
         }
         auto edge = desktop::frame(style, extended, !is_child(style) && menus.contains(win->menu));
         if (!builtin) {
@@ -2293,51 +2318,93 @@ struct Gui::Impl {
         if (!win->destroying) notify(c,win,0); // BN_CLICKED observes the new state.
     }
 
+    // The menu part of a split button.
+    void drop_down(Call& c, const Hwnd& win) {
+        Rect record=win->area; // NMBCDROPDOWN
+        send(c,win,0x1606,1); // BCM_SETDROPDOWNSTATE
+        if (!win->destroying) ControlHost(*this,c,win).notify(-1248,&record,sizeof record); // BCN_DROPDOWN
+        if (!win->destroying) send(c,win,0x1606);
+    }
+
     std::optional<Va> button_message(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         auto& state = win->button;
+        // The button hears about its own state through its whole subclass chain.
         auto pushed = [&](bool value) {
-            if (std::exchange(state.pushed,value)!=value) win->invalidate(win->area,false);
+            if (state.pushed!=value) send(c,win,0xf3,value);
+        };
+        // Ends the click under way. Without one, nothing here belongs to the button.
+        auto finish = [&] {
+            if (!std::exchange(state.tracking,false)) return;
+            pushed(false);
+            if (!win->destroying && captured(win)) set_capture(c,0);
         };
         auto inside = [&] { return win->area.contains(std::int16_t(second),std::int16_t(second>>16)); };
         switch (id) {
+        case 0x203: // WM_LBUTTONDBLCLK: a second press, except where the program wants to know
+            if (enabled(win) && ((win->style & 0x4000) || buttons::is_radio(win->style) || buttons::kind(win->style)==11)) {
+                notify(c,win,5); // BN_DBLCLK
+                return 0;
+            }
+            [[fallthrough]];
         case 0x201: // WM_LBUTTONDOWN
             if (enabled(win) && buttons::kind(win->style)!=buttons::group) {
-                set_focus(c,win->hwnd);
-                if (!win->destroying && enabled(win)) {
-                    set_capture(c,win->hwnd);
-                    if (captured(win)) pushed(true);
+                if (buttons::Face::is_split(win->style)) {
+                    ControlHost host(*this,c,win);
+                    if (std::int16_t(second) >= win->area.right-win->face.split_width(host)) {
+                        drop_down(c,win);
+                        return 0;
+                    }
                 }
+                state.tracking=true;
+                set_capture(c,win->hwnd);
+                if (!win->destroying) set_focus(c,win->hwnd);
+                if (win->destroying || !enabled(win)) return 0;
+                if (state.tracking) pushed(true);
             }
             return 0;
         case 0x200:
-            if (captured(win)) pushed(inside());
+            if (state.tracking && captured(win)) pushed(inside());
             return 0;
         case 0x202:
-            if (captured(win)) {
+            if (state.tracking && !state.keyboard) {
                 const bool click=state.pushed && inside();
-                set_capture(c,0);
-                if (click) button_action(c,win);
+                finish();
+                if (click && !win->destroying) button_action(c,win);
             }
             return 0;
         case 0x1f: case 0x215: case kill_focus: // cancel, capture lost, focus lost
             state.keyboard=false;
-            pushed(false);
-            if (id!=0x215 && captured(win)) set_capture(c,0);
-            if (id==kill_focus && (win->style & 0x4000)) notify(c,win,7);
+            if (id==0x215) {
+                if (std::exchange(state.tracking,false)) pushed(false);
+                return 0;
+            }
+            finish();
+            if (id==kill_focus && !win->destroying) {
+                if (win->style & 0x4000) notify(c,win,7);
+                if (!win->destroying) win->invalidate(win->area,false);
+            }
             return 0;
         case gain_focus:
+            win->invalidate(win->area,false);
             if (win->style & 0x4000) notify(c,win,6); // BS_NOTIFY
+            // Reaching an unchecked radio button other than with the mouse chooses it.
+            if (!win->destroying && buttons::is_radio(win->style) && !state.check && !state.tracking) notify(c,win,0);
             return 0;
         case 0x100:
+            if (first==40 && enabled(win) && buttons::Face::is_split(win->style)) { // VK_DOWN
+                drop_down(c,win);
+                return 0;
+            }
             if (first==32 && enabled(win) && focused(win)) {
-                state.keyboard=true;
-                pushed(true);
+                state.keyboard=state.tracking=true;
+                set_capture(c,win->hwnd);
+                if (!win->destroying) pushed(true);
             }
             return 0;
         case 0x101:
             if (first==32 && std::exchange(state.keyboard,false)) {
-                pushed(false);
-                if (focused(win)) button_action(c,win);
+                finish();
+                if (!win->destroying && focused(win)) button_action(c,win);
             }
             return 0;
         case 0xf0: return state.check;
@@ -2346,7 +2413,9 @@ struct Gui::Impl {
                 win->invalidate(win->area,false);
             return 0;
         case 0xf2: return state.bits(focused(win));
-        case 0xf3: pushed(Word(first)!=0); return 0;
+        case 0xf3: // BM_SETSTATE
+            if (const bool value=Word(first)!=0; std::exchange(state.pushed,value)!=value) win->invalidate(win->area,false);
+            return 0;
         case 0xf4: // BM_SETSTYLE changes the button type only.
             win->style=(win->style & ~15u) | buttons::kind(Word(first));
             state.check=std::min(state.check,buttons::maximum(win->style));
@@ -2358,6 +2427,9 @@ struct Gui::Impl {
                 if (!win->destroying) send(c,win,0x202);
             }
             return 0;
+        case 0x84: // WM_NCHITTEST: what a group box surrounds is not its own
+            if (buttons::kind(win->style)==buttons::group) return Va(-1);
+            return {};
         case 0x87: return buttons::dialog_code(win->style);
         default: return {};
         }
@@ -2521,6 +2593,7 @@ struct Gui::Impl {
             return id;
         }
         void close_dc(Va dc) override { g.dcs.erase(dc); }
+        Va service(std::string_view name, std::initializer_list<Va> args) override { return g.nested(name, c, args); }
         std::vector<std::uint8_t> resource(Va module, Va name, std::u16string_view type, bool wide) override {
             if (!g.resources) { c.error(1814); return {}; }
             const std::u16string kind(type);
@@ -3118,28 +3191,24 @@ struct Gui::Impl {
         if (id == 0x31) return win->control_font;
         if (win->edit) return edit_message(c, win, id, first, second);
         if (win->control==0x80) {
-            if (auto result=button_message(c,win,id,first,second)) return *result;
-        }
-        if ((win->control==0x80 || win->control==0x82) && id == paint) {
-            auto& canvas = *win->surface;
-            auto style = fonts.contains(win->control_font) ? gdi::style(fonts.at(win->control_font)) :
-                         offscreen::Style{};
-            canvas.fill(win->area, 0xf0f0f0);
-            auto text = win->title;
-            if (win->control==0x80) {
-                win->button.draw(canvas,win->area,win->style,enabled(win));
-                if (auto mark = text.find(u'&'); mark != text.npos) text.erase(mark, 1);
+            ControlHost host(*this, c, win);
+            if (id == paint || id == 0x318) { // WM_PRINTCLIENT
+                if (id == paint) {
+                    win->dirty.clear();
+                    win->erase = false;
+                    ++stats.paints;
+                }
+                const auto dc = id == paint ? host.open_dc(nullptr) : first;
+                win->face.paint(host, win->button, dc, id == paint);
+                if (id == paint) {
+                    host.close_dc(dc);
+                    if (!win->destroying) win->surface->present();
+                }
+                return 0;
             }
-            auto span = canvas.measure(text, style);
-            int x = win->control==0x80 ? (win->area.right - span.width) / 2 : 1;
-            if (win->control==0x80 && buttons::maximum(win->style) && !(win->style & 0x1000)) x=19;
-            int y = win->control==0x80 ? (win->area.bottom - span.height) / 2 : 1;
-            canvas.text(std::array{win->area}, x, y, text, 0, 0xffffff, false, style);
-            canvas.present();
-            win->dirty.clear();
-            win->erase = false;
-            ++stats.paints;
-            return 0;
+            if (auto result = win->face.message(host, id, first, second)) return *result;
+            if (win->destroying && id != nc_destroy) return 0;
+            if (auto result=button_message(c,win,id,first,second)) return *result;
         }
         if (win->tips) {
             if (id == paint) {
@@ -4088,6 +4157,7 @@ struct Gui::Impl {
     void attach_control(Call& c, const Hwnd& win, Word atom, Va param, int width) {
         auto parent = window(win->above());
         win->control = atom;
+        if (atom == 0x80 && buttons::kind(win->style) == buttons::user) win->style &= ~15u; // BS_USERBUTTON is a push button now
         if (richedit::atom(atom)) win->rich = std::make_unique<richedit::Control>(atom, win->style, win->title);
         switch (atom) {
         case 0x8002: if (!win->dialog) win->dialog.emplace(); break;
@@ -4133,6 +4203,7 @@ struct Gui::Impl {
             }
             if (atom == 0x85) win->combo->inner = win->hwnd;
             break;
+        case controls::static_atom:
         case controls::trackbar_atom: case controls::link_atom: case controls::hotkey_atom: case controls::animate_atom:
         case controls::address_atom: case controls::pager_atom: case controls::month_atom: case controls::date_atom:
             win->custom = controls::make_control(atom, win->style);
@@ -4287,7 +4358,8 @@ struct Gui::Impl {
         const Word kind = info.style & (child_style | 0x80000000u);
         // They are added after the CBT hook, and CREATESTRUCT never shows them.
         const Word full_style = info.style | (kind ? 0 : 0xc00000u) | (kind == child_style ? 0 : 0x04000000u);
-        const Word full_extended = window_edge(info.extended, full_style) | (kind ? 0 : 0x100u);
+        const Word full_extended = window_edge(info.extended, full_style) | (kind ? 0 : 0x100u) |
+            (bound.entry->system ? controls::control_edges(bound.entry->atom, info.style) : 0);
         info.extended = window_edge(info.extended, info.style);
         const bool show = info.style & visible; // once it is complete
         win->style = full_style & ~visible;
@@ -5279,7 +5351,10 @@ struct Gui::Impl {
             for (auto it = composition.rbegin(); it != composition.rend(); ++it) {
                 if (!it->clip.contains(pt.x, pt.y)) continue;
                 auto candidate = window(it->hwnd);
-                if (candidate && enabled(candidate) && shown(candidate)) { win = candidate; break; }
+                if (candidate && enabled(candidate) && shown(candidate) && !transparent(c, candidate, pointer.x, pointer.y)) {
+                    win = candidate;
+                    break;
+                }
             }
         }
         if (!win || win->destroying) return;
@@ -9972,8 +10047,8 @@ struct Gui::Impl {
             return id;
         }
         if (name == "ReleaseDC" || name == "EndPaint") return release(c, win, name == "EndPaint");
-        if (name == "UpdateWindow") {
-            update(c, win, true);
+        if (name == "UpdateWindow") { // like RedrawWindow, it includes the children
+            redraw(c, win, regions::rectangle(win->area), 0x100);
             return 1;
         }
         if (name == "GetDCEx") {

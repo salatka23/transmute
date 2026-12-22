@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -76,6 +77,8 @@ public:
     // A DC for the client area, or a part of it, for owner and custom drawing.
     virtual Va open_dc(const Rect* part = nullptr) = 0;
     virtual void close_dc(Va dc) = 0;
+    // A USER32, GDI32 or image list service, by name.
+    virtual Va service(std::string_view name, std::initializer_list<Va> args) = 0;
     // The bytes of a resource or file; empty when there is none, with the
     // error set.
     virtual std::vector<std::uint8_t> resource(Va module, Va name, std::u16string_view type, bool wide) = 0;
@@ -102,11 +105,13 @@ public:
 
 // Window class atoms of the controls made by make_control.
 enum : Word {
-    combo_atom = 0x85, combo_list_atom = 0x86,
+    static_atom = 0x82, combo_atom = 0x85, combo_list_atom = 0x86,
     trackbar_atom = 0xa0, link_atom, hotkey_atom, animate_atom, address_atom, pager_atom,
     month_atom, date_atom
 };
 std::unique_ptr<Control> make_control(Word atom, Word style);
+// Extended styles that a new window of the class adds to its own.
+Word control_edges(Word atom, Word style);
 
 inline int low_word(Va value) { return std::int16_t(value); }
 inline int high_word(Va value) { return std::int16_t(value >> 16); }
