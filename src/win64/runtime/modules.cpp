@@ -459,6 +459,7 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
         case 3: name = "SHDefExtractIconA"; break;
         case 6: name = "SHDefExtractIconW"; break;
         case 71: name = "Shell_GetImageLists"; break;
+        case 74: name = "SHCreateStdEnumFmtEtc"; break;
         case 180: name = "SHGetNewLinkInfoW"; break;
         case 680: name = "IsUserAnAdmin"; break;
         case 727: name = "SHGetImageList"; break;

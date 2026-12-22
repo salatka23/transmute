@@ -191,7 +191,8 @@ bool Runtime::system_export(Name library, Name name) {
         constexpr Name runtime[]{"__intrinsic_setjmp","_setjmp","_setjmpex","longjmp","memcpy","memmove","memset","memcmp","__C_specific_handler","__C_specific_handler_noexcept","wcsstr",
                                  "memchr","strchr","strrchr","strstr","wcschr","wcsrchr",
                                  "__std_type_info_compare","__std_type_info_name","__std_type_info_destroy_list",
-                                 "__std_exception_copy","__std_exception_destroy","__std_terminate","_purecall"};
+                                 "__std_exception_copy","__std_exception_destroy","__std_terminate","_purecall",
+                                 "_set_purecall_handler","_get_purecall_handler","_SetWinRTOutOfMemoryExceptionCallback"};
         return contains(runtime,name);
     }
     if (library == "msvcp140.dll") {
