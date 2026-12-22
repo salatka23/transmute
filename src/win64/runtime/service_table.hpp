@@ -100,7 +100,7 @@ struct CoreOps {
     static std::span<const Entry> logons();     // advapi_apps.cpp
     static std::span<const Entry> nt_files();   // nt_files.cpp
     static std::span<const Entry> nt_data();    // nt_data.cpp
-    static std::span<const Entry> crt();        // crt_apps.cpp
+    static std::span<const Entry> crt();        // crt_services.cpp
     static std::span<const Entry> crt_multibyte(); // crt_multibyte.cpp
     static std::span<const Entry> libraries();  // library_apps.cpp
     static std::span<const Entry> setup();      // setup_apps.cpp

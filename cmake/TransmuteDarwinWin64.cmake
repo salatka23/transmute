@@ -142,7 +142,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/icon_files.cpp
     src/win64/runtime/advapi_apps.cpp
     src/win64/runtime/nt_files.cpp
-    src/win64/runtime/crt_apps.cpp src/win64/runtime/number.cpp src/win64/runtime/key_pairs.cpp
+    src/win64/runtime/crt_services.cpp src/win64/runtime/number.cpp src/win64/runtime/key_pairs.cpp
     src/win64/runtime/cng.cpp
     src/win64/runtime/capi.cpp
     src/win64/runtime/cert_keys.cpp
