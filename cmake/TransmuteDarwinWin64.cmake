@@ -44,15 +44,21 @@ target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_language(OBJCXX)
 add_library(win64_gui src/win64/gui/gui.cpp src/win64/gui/desktop.cpp src/win64/gui/menus.cpp
-    src/win64/gui/bitmaps.cpp src/win64/gui/offscreen.mm src/win64/gui/dwrite.mm src/win64/gui/dwrite_interop.mm src/win64/gui/glyphs.mm
-    src/win64/gui/d2d.cpp src/win64/gui/spooler.cpp
+    src/win64/gui/bitmaps.cpp src/win64/gui/dib.cpp src/win64/gui/gdi_text.cpp src/win64/gui/offscreen.mm src/win64/gui/fonts.mm src/win64/gui/font_tables.mm src/win64/gui/glyphs.mm
+    src/win64/gui/dwrite.cpp src/win64/gui/dwrite_core.cpp src/win64/gui/dwrite_design.mm src/win64/gui/dwrite_fonts.cpp
+    src/win64/gui/dwrite_analysis.cpp src/win64/gui/dwrite_layout.cpp src/win64/gui/dwrite_render.cpp src/win64/gui/unicode.cpp
+    src/win64/gui/uniscribe.cpp src/win64/gui/uniscribe_items.cpp
+    src/win64/gui/d2d.cpp src/win64/gui/d2d_canvas.cpp src/win64/gui/d2d_geometry.cpp
+    src/win64/gui/d2d_resources.cpp src/win64/gui/d2d_target.cpp src/win64/gui/spooler.cpp
     src/win64/gui/characters.cpp src/win64/gui/stations.cpp
     src/win64/gui/accessibility.cpp src/win64/gui/dde.cpp src/win64/gui/metafiles.cpp
-    src/win64/gui/richedit.cpp src/win64/gui/richedit_rtf.cpp src/win64/gui/controls.cpp)
+    src/win64/gui/richedit.cpp src/win64/gui/richedit_rtf.cpp
+    src/win64/gui/richedit_com.cpp src/win64/gui/richedit_tom.cpp src/win64/gui/richedit_host.cpp
+    src/win64/gui/richedit_typelib.cpp src/win64/gui/controls.cpp)
 set_target_properties(win64_gui PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
 target_compile_options(win64_gui PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE win64_files win64_vm
-    "-framework AppKit" "-framework CoreGraphics" "-framework CoreText" "-framework ImageIO" "-framework Foundation")
+    "-framework AppKit" "-framework CoreGraphics" "-framework CoreText" "-framework ImageIO" "-framework Foundation" -licucore)
 
 add_library(win64_graphics src/win64/graphics/graphics.cpp src/win64/graphics/dxbc.cpp
     src/win64/graphics/d3d9.cpp src/win64/graphics/d3d9_shader.cpp src/win64/graphics/d3d8.cpp
@@ -149,8 +155,13 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/pool_apps.cpp src/win64/runtime/icu.cpp)
 target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2
     "-framework Network" "-framework Security" "-framework CoreFoundation" resolv icucore)
-# GDI+ flat API: CoreGraphics rendering over the shared imaging codecs.
-target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp)
+# GDI+ flat API: the objects and their drawing, then the functions by topic.
+target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp
+    src/win64/gui/gdiplus_path.cpp src/win64/gui/gdiplus_brush.cpp src/win64/gui/gdiplus_image.cpp
+    src/win64/gui/gdiplus_text.cpp src/win64/gui/gdiplus_draw.cpp
+    src/win64/gui/gdiplus_api_graphics.cpp src/win64/gui/gdiplus_api_paths.cpp
+    src/win64/gui/gdiplus_api_brushes.cpp src/win64/gui/gdiplus_api_images.cpp src/win64/gui/gdiplus_api_text.cpp)
+target_link_libraries(win64_runtime PRIVATE z)
 target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_managed win64_vm win64_files win64_seh win64_gui win64_graphics)
 target_compile_options(win64_runtime PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 add_executable(transmute-win64 src/win64/main.cpp)

@@ -1,5 +1,6 @@
 #include "win64/gui/menus.hpp"
 
+#include "win64/gui/message_acp.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/resources.hpp"
 
@@ -104,7 +105,7 @@ Item legacy(Call& c, Word flags, Va id, Va text, bool ansi) {
     else result.id = Word(id);
     if (flags & bitmap) result.image = text;
     else if (flags & owner_draw) result.data = text;
-    else if (!(flags & separator) && text) result.text = ansi ? utf16(c.narrow(text)) : c.wide(text);
+    else if (!(flags & separator) && text) result.text = ansi ? acp::decode(c.narrow(text)) : c.wide(text);
     return result;
 }
 
@@ -117,7 +118,7 @@ Info info(Call& c, Va address) {
 }
 
 std::u16string guest_text(Call& c, Va text, bool ansi) {
-    return ansi ? utf16(c.narrow(text)) : c.wide(text);
+    return ansi ? acp::decode(c.narrow(text)) : c.wide(text);
 }
 
 Word copy_narrow(Call& c, Va target, Word capacity, const std::u16string& text) {

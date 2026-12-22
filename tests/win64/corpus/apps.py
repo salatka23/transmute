@@ -75,11 +75,17 @@ def add_survey_cases():
         "sqlitebrowser": ("survey/sqlitebrowser", "DB Browser for SQLite.exe", [], 90, True),
         "ditto": ("survey/ditto/Ditto", "Ditto.exe", [], 40, True),
         "sqlite3": ("census/sqlite", "sqlite3.exe", ["-version"], 30, False),
+        # Text through GDI and through DirectWrite with Direct2D, and an image
+        # viewer that draws its own panels with GDI and GDI+.
+        "scite": ("survey/scite/wscite", "SciTE.exe", ["-technology=0", "C:\\Temp\\in.cpp"], 40, True),
+        "scite-dwrite": ("survey/scite/wscite", "SciTE.exe", ["-technology=1", "C:\\Temp\\in.cpp"], 40, True),
+        "jpegview": ("survey/jpegview/JPEGView64", "JPEGView.exe",
+                     ["C:\\Apps\\survey_jpegview_JPEGView64\\NavPanel.png"], 40, True),
         # Qt GUIs whose event loops run on more than one thread.
         "vlc-qt": ("census/vlc/vlc-3.0.21", "vlc.exe", ["--no-qt-privacy-ask", "--no-video"], 90, True),
         "qview": ("survey/qview/qView", "qView.exe", [], 90, True),
         "flameshot": ("survey/flameshot/flameshot-15.0.0-win64", "bin/flameshot.exe", ["config"], 90, True),
-        "copyq": ("survey/copyq/copyq-17.0.0", "copyq.exe", ["--start-server", "show"], 90, True),
+        "copyq": ("survey/copyq/copyq-17.0.0", "copyq.exe", [], 90, False),
     }
     for name, case in extra.items():
         CASES.setdefault(name, case)
@@ -113,7 +119,10 @@ MARKDOWN = "# Title\n\nSome *emphasis* and a [link](http://example.com).\n\n- on
 # Eight seconds of two-tone 4:2:0 video whose samples are all ASCII.
 VIDEO = "YUV4MPEG2 W160 H120 F10:1 Ip A1:1 C420jpeg\n" + 80 * (
     "FRAME\n" + "Q" * 9600 + "(" * 9600 + "Z" * 2400 + "n" * 2400 + "p" * 2400 + "P" * 2400)
+CODE = "// \u05e9\u05dc\u05d5\u05dd \u0645\u0631\u062d\u0628\u0627 \u4f60\u597d\n#include <cstdio>\nint main() { return std::puts(\"text\") < 0; }\n"
 INPUTS = {
+    "scite": {"Temp/in.cpp": CODE},
+    "scite-dwrite": {"Temp/in.cpp": CODE},
     "vlc-ddraw": {"Temp/bars.y4m": VIDEO},
     "pandoc-md": {"Temp/in.md": MARKDOWN},
     "cmake-e": {"Temp/in.md": MARKDOWN},
@@ -127,13 +136,14 @@ INPUTS = {
 # Scripted input per GUI case; each line is consumed in order (see
 # --events). The default closes the main window.
 EVENTS = {
+    # The program's only window is a modal dialog.
+    "jpegview": "class=#32770 close\n",
     # First-run question box, which a 500 ms timer opens over the main window.
     # Naming it keeps a fast start from closing the main window before it.
     "keepassxc": 'title="Check for updates on startup?" close\nmain close\n',
     # Qt shows the warnings logged during startup in a box after the main
-    # window appears. Transmute still triggers two (IDWriteFactory::
-    # GetGdiInterop and the NetworkListManager class are missing); when
-    # they are fixed this becomes a single close.
+    # window appears. The NetworkListManager class is still missing; once
+    # it exists this becomes a single close.
     "sqlitebrowser": "main close\nmain close\n",
     # Tray programs: closing the window (Everything) leaves them running; the
     # user leaves through the icon's menu.
@@ -147,16 +157,53 @@ FIRST_RUN_EVENTS = {
     # A progress dialog while it looks for plug-ins, then two welcome dialogs
     # over the main window.
     "audacity": 'title="App updates" close\ntitle="Welcome to Audacity!" close\ntitle="Audacity" close\n',
-    "qview": 'title="Welcome" close\ntitle="qView" close\n',
     # "Do you want to check periodically for MPC-HC updates?" has only Yes and
     # No buttons, so closing it does nothing (as on Windows). Answer No (7).
     "mpchc": "class=#32770 command 7\nmain close\n",
+    # The Welcome window, then the main window.
+    "qview": 'title="Welcome" close\ntitle="qView" close\n',
+    # The first-start setup window, then the configuration window.
+    "flameshot": "main close\nmain close\n",
+}
+
+# Commands for a program that serves other instances of itself. The program is
+# started first; each command is a second process in the same prefix. The last
+# one asks the program to leave.
+CLIENTS = {
+    "copyq": [["add", "first", "second"], ["read", "0", "1"], ["count"], ["exit"]],
 }
 
 
 # Games never end by themselves. An instruction limit stops them with exit
 # code 125 and still reports the statistics, unlike the time limit.
 RUNNER_ARGS = {name: ["--limit", "9000000000"] for name in ("gzdoom-ddraw", "gzdoom-ddraw-full")}
+
+
+def serve(server, client, commands, deadline):
+    """Run SERVER and COMMANDS against it; report the server and the clients' output."""
+    left = lambda: max(1, deadline - time.time())
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        main = subprocess.Popen(server, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+        said = b""
+        try:
+            for command in commands:
+                # The first command may come before the server listens.
+                while True:
+                    proc = subprocess.run([*client, *command], stdin=subprocess.DEVNULL,
+                                          capture_output=True, timeout=left())
+                    if proc.returncode == 0 or command is not commands[0] or main.poll() is not None \
+                            or time.time() > deadline:
+                        break
+                    time.sleep(1)
+                said += proc.stdout + (b"" if proc.returncode == 0 else b"[%s: %d]" % (command[0].encode(), proc.returncode))
+            code = main.wait(left())
+        except subprocess.TimeoutExpired:
+            main.kill()
+            main.wait()
+            code = "timeout"
+        out.seek(0)
+        err.seek(0)
+        return code, out.read() + said, err.read()
 
 
 def run(runner, prefix, name, trace):
@@ -186,8 +233,12 @@ def run(runner, prefix, name, trace):
         start = time.time()
         try:
             limit = int(os.environ.get("APPS_LIMIT", limit))
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit)
-            code, out, err = proc.returncode, proc.stdout, proc.stderr
+            if name in CLIENTS:
+                code, out, err = serve(cmd, [runner, "--prefix", prefix, "--cwd", guest_dir, str(dest / exe)],
+                                       CLIENTS[name], start + limit)
+            else:
+                proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit)
+                code, out, err = proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as e:
             code, out, err = "timeout", e.stdout or b"", e.stderr or b""
         elapsed = time.time() - start

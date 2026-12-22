@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/abi/call.hpp"
+#include "win64/gui/message_acp.hpp"
 #include "win64/gui/offscreen.hpp"
 #include "win64/runtime/files.hpp"
 
@@ -78,7 +79,7 @@ struct StatusBar {
                 part.data = second;
                 part.text.clear();
                 if (second && !(part.type & 0x1000))
-                    part.text = wide ? c.wide(second,65536) : utf16(c.narrow(second,65536));
+                    part.text = wide ? c.wide(second,65536) : acp::decode(c.narrow(second,65536));
                 return 1;
             }
             const bool get = id == 0x402 || id == 0x40d;

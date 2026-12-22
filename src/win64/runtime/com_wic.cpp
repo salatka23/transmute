@@ -60,7 +60,9 @@ constexpr Format formats[]{
     {pixel_id(15),4,false,false}, {pixel_id(16),4,false,true},
     {id(0xf5c7ad2d,0x6a8d,0x43dd,0xa7a8a29935261ae9),4,true,false},
     {pixel_id(12),3,false,false}, {pixel_id(13),3,true,false},
-    {pixel_id(14),4,false,false,true}, {pixel_id(8),1,false,false}
+    {pixel_id(14),4,false,false,true}, {pixel_id(8),1,false,false},
+    {id(0x3cc4a650,0xa527,0x4d37,0xa9163142c7ebedba),4,true,true},       // 32bppPRGBA
+    {id(0xd98c6b95,0x3efe,0x47d6,0xbb25eb1748ab0cf1),4,true,false,true}  // 32bppRGB
 };
 constexpr auto& bgr24=formats[3];
 constexpr auto& bgr32=formats[5];

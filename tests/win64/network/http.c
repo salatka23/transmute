@@ -40,6 +40,8 @@ IMPORT int WinHttpReadData(Net,void*,u32,u32*);
 IMPORT int WinHttpSetOption(Net,u32,const void*,u32);
 IMPORT int WinHttpSetTimeouts(Net,int,int,int,int);
 IMPORT int WinHttpCloseHandle(Net);
+typedef void (*Status)(Net,u64,u32,void*,u32);
+IMPORT Status WinHttpSetStatusCallback(Net,Status,u32,u64);
 
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
 #define TRY(x) do { u32 code_ = (x); if (code_) return code_; } while (0)
@@ -184,6 +186,64 @@ static u32 wininet(void) {
     return 0;
 }
 
+// Records each step a status callback hears of, and checks what it carries.
+static u32 steps[32], step_count, step_bad, step_bytes;
+static Net step_handle;
+static void on_step(Net h, u64 context, u32 what, void* info, u32 length) {
+    if (step_count < 32) steps[step_count] = what;
+    ++step_count;
+    const u16* text = info;
+    switch (what) {
+    case 0x1: case 0x2: case 0x4: case 0x8: // the server's name or address
+        for (u32 i = 0; i < 9; ++i) if (text[i] != (u8)"127.0.0.1"[i]) ++step_bad;
+        if (text[9] || length != 9) ++step_bad;
+        break;
+    case 0x20: case 0x80: step_bytes = *(u32*)info; if (length != 4 || !step_bytes) ++step_bad; break;
+    case 0x400: case 0x800: if (*(Net*)info != h) ++step_bad; break;
+    case 0x4000: if (text[0] != 'h' || text[length] || length < 20) ++step_bad; break;
+    default: if (info) ++step_bad;
+    }
+    if (what < 0x400 && (h != step_handle || context != 77)) ++step_bad;
+}
+static u32 heard(const u32* expected, u32 count) {
+    const u32 same_steps = step_count == count && !step_bad;
+    for (u32 i = 0; same_steps && i < count; ++i) if (steps[i] != expected[i]) return 0;
+    step_count = 0;
+    return same_steps;
+}
+#define HEARD(...) do { static const u32 list[] = {__VA_ARGS__}; CHECK(heard(list, sizeof list / 4)); } while (0)
+
+static u32 callbacks(void) {
+    Net session = WinHttpOpen(W("transmute-fixture"), 1, 0, 0, 0);
+    CHECK(!WinHttpSetStatusCallback(session, on_step, 0xffffffff, 0));
+    CHECK(WinHttpSetStatusCallback(session, on_step, 0xffffffff, 0) == on_step);
+    CHECK(WinHttpSetStatusCallback(0, on_step, 0xffffffff, 0) == (Status)-1 && GetLastError() == 6);
+    Net connection = WinHttpConnect(session, W("127.0.0.1"), port, 0);
+    Net r = step_handle = WinHttpOpenRequest(connection, W("GET"), W("/hello"), 0, 0, 0, 0);
+    HEARD(0x400, 0x400); // derived handles inherit the callback
+    CHECK(r && WinHttpSendRequest(r, 0, 0, 0, 0, 0, 77));
+    HEARD(0x1, 0x2, 0x4, 0x8, 0x10, 0x20);
+    CHECK(WinHttpReceiveResponse(r, 0));
+    HEARD(0x40, 0x80);
+    u32 total;
+    TRY(http_read(r, &total));
+    CHECK(total == 16 && WinHttpCloseHandle(r));
+    HEARD(0x100, 0x200, 0x800);
+    // Only the steps that were asked for, and a redirect on the way.
+    r = step_handle = WinHttpOpenRequest(connection, W("GET"), W("/redirect"), 0, 0, 0, 0);
+    HEARD(0x400);
+    CHECK(r && WinHttpSetStatusCallback(r, on_step, 0x4000 | 0x30, 0) == on_step);
+    CHECK(WinHttpSendRequest(r, 0, 0, 0, 0, 0, 77) && WinHttpReceiveResponse(r, 0));
+    HEARD(0x10, 0x20, 0x4000, 0x10, 0x20);
+    CHECK(WinHttpSetStatusCallback(r, 0, 0xffffffff, 0) == on_step && WinHttpCloseHandle(r));
+    CHECK(!step_count && WinHttpCloseHandle(connection) && WinHttpCloseHandle(session));
+    HEARD(0x800, 0x800);
+    // An asynchronous session does not exist, and has no callback either.
+    CHECK(!WinHttpOpen(W("transmute-fixture"), 1, 0, 0, 0x10000000) && GetLastError() == 50);
+    SAY("winhttp status callback\n");
+    return 0;
+}
+
 static u32 winhttp(void) {
     Net session = WinHttpOpen(W("transmute-fixture"), 1, 0, 0, 0);
     CHECK(session && WinHttpSetTimeouts(session, 0, 5000, 5000, 5000));
@@ -237,7 +297,7 @@ static u32 winhttp(void) {
     CHECK(r && !WinHttpSendRequest(r, 0, 0, 0, 0, 0, 0) && GetLastError() == 12029);
     CHECK(WinHttpCloseHandle(r) && WinHttpCloseHandle(connection) && WinHttpCloseHandle(session));
     SAY("winhttp big see-other no-redirect refused\n");
-    return 0;
+    return callbacks();
 }
 
 // A self-signed loopback certificate: rejected by default, accepted when

@@ -51,6 +51,11 @@ IMPORT int GetMessageA(message*,handle,u32,u32);
 IMPORT u64 DispatchMessageA(const message*);
 IMPORT u64 DispatchMessageW(const message*);
 IMPORT void PostQuitMessage(int);
+IMPORT int GetClassNameW(handle,u16*,int);
+IMPORT handle CreatePopupMenu(void);
+IMPORT int DestroyMenu(handle);
+IMPORT int AppendMenuA(handle,u32,u64,const char*);
+IMPORT int GetMenuStringW(handle,u32,u16*,int,u32);
 
 #define U(msg,w,l) SendMessageW(wide,msg,(u64)(w),(u64)(l))
 #define A(msg,w,l) SendMessageA(wide,msg,(u64)(w),(u64)(l))
@@ -216,6 +221,16 @@ int entry(void) {
     // continuation outside E0's allowed range starts a new malformed part.
     if (!SetWindowTextA(ansi,"\xe0\x80" "B") || GetWindowTextW(ansi,units,64)!=3 ||
         !same_w(units,W("\ufffd\ufffdB"))) return 37;
+    // The same holds for class names, menus and the text of controls: one byte
+    // of a legacy code page must not end the process.
+    cls.proc=ansi_proc; cls.class_name="Caf\xe9";
+    if (!RegisterClassA(&cls)) return 40;
+    handle legacy=CreateWindowExA(0,"Caf\xe9","",0,0,0,210,90,0,0,self,0);
+    if (GetClassNameW(legacy,units,64)!=4 || !same_w(units,W("Caf\ufffd")) || !DestroyWindow(legacy) ||
+        !UnregisterClassA("Caf\xe9",self)) return 41;
+    handle menu=CreatePopupMenu();
+    if (!AppendMenuA(menu,0,5,"\xd6" "ffnen") || GetMenuStringW(menu,5,units,64,0)!=6 ||
+        !same_w(units,W("\ufffd" "ffnen")) || !DestroyMenu(menu)) return 42;
     // A window can be subclassed with a procedure using a different
     // encoding. CallWindowProcA must bridge back to the original WNDPROC.
     saved=SetWindowLongPtrA(wide,-4,(u64)ansi_subclass);

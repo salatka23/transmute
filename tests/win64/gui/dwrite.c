@@ -62,7 +62,7 @@ int entry(void) {
         SLOT(query,factory,0)(factory,&format_id,&other)!=NOSUCH || other) return 2;
     if (DWriteCreateFactory(1,&factory_id,&other) || other==factory || RELEASE(other) ||
         DWriteCreateFactory(0,&factory_id,0)!=0x80004003u ||
-        DWriteCreateFactory(2,&factory_id,&other)!=BAD || other ||
+        DWriteCreateFactory(2,&factory_id,&other) || !other || other==factory || RELEASE(other) || // any other type is isolated
         DWriteCreateFactory(0,(const guid*)1,&other)!=0x80004003u || other) return 19;
     make_format create=SLOT(make_format,factory,15);
     if (create(factory,W("Menlo"),0,400,0,5,-4,W("en-US"),&format)!=BAD || format ||
@@ -71,15 +71,15 @@ int entry(void) {
         SLOT(get_string,format,21)(format,name,6) || name[0]!='M' || name[4]!='o' || name[5] ||
         SLOT(get,format,22)(format)!=400 || SLOT(real,format,25)(format)!=14 ||
         SLOT(get,format,26)(format)!=5 || SLOT(get_string,format,27)(format,name,6) ||
-        name[2]!='-' || name[4]!='S') return 4;
+        name[2]!='-' || name[4]!='s') return 4; // locale names are stored in lower case
     if (SLOT(set,format,3)(format,99)!=BAD || SLOT(set,format,5)(format,1) ||
         SLOT(spacing,format,10)(format,1,24,18)) return 5;
     make_layout make=SLOT(make_layout,factory,18);
     if (make(factory,W("bad"),3,format,-1,50,&layout)!=BAD || layout ||
         make(factory,W("AB  \r\nZ"),7,format,400,120,&layout) || !layout) return 6;
     if (SLOT(query,layout,0)(layout,&layout_id,&other) || other!=layout || RELEASE(other)!=1 ||
-        SLOT(query,layout,0)(layout,&format_id,&other) || other!=layout || RELEASE(other)!=1 ||
-        SLOT(get,layout,1)(layout)!=2 || RELEASE(layout)!=1) return 7;
+        SLOT(query,layout,0)(layout,&format_id,&other) || !other || other==layout || // its format is an interface of its own
+        SLOT(get,other,20)(other)!=5 || SLOT(get,layout,1)(layout)!=3 || RELEASE(other)!=2 || RELEASE(layout)!=1) return 7;
     // The layout captures the original format. Later changes are isolated.
     if (SLOT(spacing,format,10)(format,1,17,13) ||
         SLOT(real,layout,42)(layout)!=400 || SLOT(real,layout,43)(layout)!=120 ||
@@ -96,7 +96,7 @@ int entry(void) {
         lines[1].length!=1 || lines[1].spaces || lines[1].newline || lines[1].trimmed) return 9;
     if (get_clusters(layout,0,0,&count)!=BUFFER || count<6 || count>7 ||
         get_clusters(layout,clusters,16,&count) || clusters[0].length!=1 ||
-        !(clusters[0].width>0) || !(clusters[2].flags&2) || !(clusters[4].flags&4)) return 10;
+        !(clusters[0].width>0) || !(clusters[2].flags&2) || (clusters[4].flags&4) || !(clusters[5].flags&4)) return 10; // of CR LF only LF ends the line
     position locate=SLOT(position,layout,65);
     point pick=SLOT(point,layout,64);
     if (locate(layout,0,0,&x,&y,boxes) || x!=0 || y!=0 || boxes[0].start ||

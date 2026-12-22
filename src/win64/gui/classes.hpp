@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/abi/call.hpp"
+#include "win64/gui/message_acp.hpp"
 #include "win64/runtime/files.hpp"
 
 #include <algorithm>
@@ -127,7 +128,7 @@ inline Text text(Call& c, Va address, bool wide, unsigned limit) {
         auto ch=wide ? Word(c.memory.read<char16_t>(address+2*i)) :
                        Word(c.memory.read<std::uint8_t>(address+i));
         if (!ch) {
-            if (!wide) return utf16(bytes);
+            if (!wide) return acp::decode(bytes);
             (void)utf8(result);
             return result;
         }

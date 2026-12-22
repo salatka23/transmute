@@ -13,3 +13,4 @@ EXPORTS
     WinHttpSetOption
     WinHttpSetTimeouts
     WinHttpCloseHandle
+    WinHttpSetStatusCallback

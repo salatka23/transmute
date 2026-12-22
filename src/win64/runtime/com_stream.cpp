@@ -38,7 +38,7 @@ struct Stat {
 static_assert(sizeof(Stat)==80 && offsetof(Stat,mode)==48);
 
 // https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-createstreamonhglobal
-// The movable guest handle, including all GlobalLock and GlobalReAlloc
+// The guest handle, movable or fixed, including all GlobalLock and GlobalReAlloc
 // bookkeeping, is shared by the stream and clones. No host storage aliases it.
 struct Storage {
     VirtualMemory& vm;
@@ -84,7 +84,7 @@ struct Storage {
         const Va address;
         explicit Access(const Storage& storage)
             : storage(storage), address(storage.borrowed ? storage.borrowed : storage.call("GlobalLock")) {
-            if (!address || address==storage.handle) throw StreamError{bad_handle};
+            if (!address) throw StreamError{bad_handle};
         }
         ~Access() { if (!storage.borrowed) storage.call("GlobalUnlock"); }
     };

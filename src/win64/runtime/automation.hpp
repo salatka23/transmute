@@ -13,6 +13,7 @@ class Call;
 class Files;
 class Registry;
 class VirtualMemory;
+namespace typelib { struct Library; }
 
 class Automation {
 public:
@@ -30,6 +31,8 @@ public:
     // CoTaskMemAlloc and CoTaskMemFree for PROPVARIANT payloads.
     using TaskMemory = std::function<Va(std::string_view,Memory&,std::span<const Va>)>;
     void bind_task_memory(TaskMemory task) { task_memory_=std::move(task); }
+    // A referenced ITypeInfo for a type of a built-in library.
+    Va type_info(Memory& memory,const std::shared_ptr<typelib::Library>& library,std::size_t index);
 private:
     TaskMemory task_memory_;
     unsigned prop_clear(Call& call, Va value);

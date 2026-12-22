@@ -65,7 +65,7 @@ int entry(void) {
     log_brush red = {0, 0x0000ff, 0};
     handle wide = ExtCreatePen(0x10000 | 0x200 | 0x2000, 3, &red, 0, 0); // geometric, flat cap, bevel join
     u32 ext[9];
-    if (!wide || GetObjectType(wide) != 11 || GetObjectW(wide, sizeof(ext), ext) != 32 ||
+    if (!wide || GetObjectType(wide) != 11 || GetObjectW(wide, sizeof(ext), ext) != 28 ||
         ext[0] != (0x10000 | 0x200 | 0x2000) || ext[1] != 3 || ext[3] != 0x0000ff) return 2;
     if (ExtCreatePen(0, 2, &red, 0, 0)) return 3; // cosmetic pens are one pixel wide
     static const u32 dashes[2] = {4, 2};
