@@ -60,7 +60,12 @@ struct GuestThread {
     // or after a service completes, never inside emitted code.
     const std::atomic<bool>* attention{};
     std::function<void(GuestThread&)> attend;
+    // Exceptions and unwinds in progress. A catch that throws again nests two
+    // levels in the one before, so recursion with `throw;` goes deep.
+    static constexpr unsigned exception_limit = 64;
     unsigned exception_depth{};
+    // A page of the thread for the records of the next level.
+    Va exception_page();
     const Cpu* exception_origin{};
     const cxx::ActiveCatch* active_catch{};
     // Guest int counting C++ exceptions thrown but not yet caught on this

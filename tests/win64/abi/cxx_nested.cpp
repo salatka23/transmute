@@ -57,12 +57,34 @@ static NOINLINE int copy() {
     return -1;
 }
 
+// Every level rethrows what it caught, so the catches are inside each other.
+static NOINLINE void descend(unsigned levels) {
+    if (!levels) throw Problem(73);
+    try {
+        descend(levels-1);
+    } catch (...) {
+        selected=selected+1;
+        throw;
+    }
+}
+static NOINLINE int climb() {
+    try {
+        descend(28);
+    } catch (const Problem& p) {
+        return p.code;
+    }
+    return -1;
+}
+
 extern "C" int entry(u64 mode) {
     selected=(unsigned)mode;
     if (mode==2) {
         if (copy()!=73) return 14;
         // The value catch invokes a copy before unwinding the throw site.
         if (trace!=152788) return 15;
+    } else if (mode==3) {
+        if (climb()!=73) return 18;
+        if (selected!=31 || trace!=18) return 19;
     } else {
         const auto result=receive();
         if (result!=(mode ? 74 : 73)) return 16;

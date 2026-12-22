@@ -18,6 +18,7 @@ EXPECTED = {
     "compat_apps": b"application startup services OK\n",
     "extended": b"",
     "unwind": b"",
+    "consolidate": b"",
     "target_context": b"",
     "foreign_unwind": b"foreign unwind records and exit from a termination handler OK\n",
     "compat_display": b"no display driver: D3DKMT, display config and SetupAPI report absence\n",

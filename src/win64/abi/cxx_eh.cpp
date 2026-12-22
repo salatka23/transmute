@@ -468,7 +468,7 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks,bool fh4) {
         // throws, the C++ exception replaces this one from the fault site.
         const auto& translator=t.se_translator;
         if (record.code!=exception_code && translator.handler && translator.pointers && t.exception_depth &&
-            t.exception_depth<=12 && std::ranges::any_of(frame.tries,[&](const TryBlock& b) {
+            t.exception_depth<=t.exception_limit && std::ranges::any_of(frame.tries,[&](const TryBlock& b) {
                 return frame.state>=b.low && frame.state<=b.high; })) {
             const auto pointers=translator.pointers+16*(t.exception_depth-1);
             t.memory.write(pointers,std::array<Va,2>{c.arg(0),c.arg(2)});
@@ -479,14 +479,14 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks,bool fh4) {
     const Thrown exception(t.memory,hooks,record);
     const auto selected=frame.select(exception);
     if (!selected) return 1;
-    if (!t.exception_origin || t.exception_depth>=12) malformed("no active exception frame");
+    if (!t.exception_origin || t.exception_depth>=t.exception_limit) malformed("no active exception frame");
     const auto proc=frame.image.code(selected->handler.proc);
 
     // Stay below the throw site while constructing the catch variable,
     // invoking destruction funclets and running the catch. Its return value
     // names the continuation in the original function, not a C++ result.
     auto next=*t.exception_origin;
-    const auto scratch=t.cpu.gs_base+0x4000+page_size*t.exception_depth++;
+    const auto scratch=t.exception_page();
     struct Restore { unsigned& depth; ~Restore() { --depth; } } restore{t.exception_depth};
     auto owner=next;
     if (active) owner=active->parent;

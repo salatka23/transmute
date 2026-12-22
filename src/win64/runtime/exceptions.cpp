@@ -60,7 +60,7 @@ void Runtime::log_exception(GuestThread& t, const SehException& record) {
 }
 
 bool Runtime::raise(GuestThread& t, const SehException& record) {
-    if (t.exception_depth >= 12) throw std::runtime_error("nested exception limit");
+    if (t.exception_depth >= t.exception_limit) throw std::runtime_error("nested exception limit");
     const auto origin = t.cpu;
     struct Restore {
         GuestThread& thread;
@@ -78,7 +78,7 @@ bool Runtime::raise(GuestThread& t, const SehException& record) {
                      static_cast<unsigned long long>(record.arguments[1]));
     static const bool logged = std::getenv("TRANSMUTE_LOG_EXCEPTIONS") != nullptr;
     if (logged) log_exception(t,record);
-    const auto scratch = t.cpu.gs_base + 0x4000 + page_size * t.exception_depth++;
+    const auto scratch = t.exception_page();
     const auto pointers = scratch + 0x570;
     auto prepare = [&] {
         write_context(memory_,scratch,t.cpu);
@@ -187,7 +187,7 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
 // handler. In the latter case the host callback bridge is absent from the
 // guest unwind tables, so resume the walk at the interrupted guest context.
 [[noreturn]] void Runtime::transfer_context(std::string_view name, Call& c, GuestThread& t) {
-    if (t.exception_depth >= 12) throw std::runtime_error("nested unwind limit");
+    if (t.exception_depth >= t.exception_limit) throw std::runtime_error("nested unwind limit");
     struct Restore {
         unsigned& depth;
         ~Restore() { --depth; }
@@ -195,7 +195,7 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
     if (options_.trace) std::fprintf(stderr,"  %s teb 0x%llx depth %u frame 0x%llx target 0x%llx\n",
         std::string(name).c_str(),static_cast<unsigned long long>(t.cpu.gs_base),t.exception_depth,
         static_cast<unsigned long long>(c.arg(0)),static_cast<unsigned long long>(c.arg(1)));
-    const auto scratch = t.cpu.gs_base + 0x4000 + page_size * t.exception_depth++;
+    const auto scratch = t.exception_page();
     Cpu next = t.cpu;
     next.rip = memory_.read<Va>(next.gpr[Rsp]);
     next.gpr[Rsp] += 8;
@@ -248,7 +248,10 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
             throw std::runtime_error("invalid unwind consolidation callback");
         // Preserve the throw object's storage below the target stack while
         // asking the guest language runtime for its continuation address.
-        next.rip = t.call(record.arguments[0],std::array<Va,1>{record_address});
+        // For an exception thrown there the frames in between are gone:
+        // the callback was called from the target frame, at its target.
+        const Cpu consolidated = next;
+        next.rip = t.call(record.arguments[0],std::array<Va,1>{record_address},true,&consolidated);
         memory_.write(context+0xf8,next.rip);
     } else if (record.code==long_jump) {
         if (record.arguments.empty()) throw std::runtime_error("missing AMD64 jump buffer");
