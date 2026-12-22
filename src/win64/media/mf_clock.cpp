@@ -199,7 +199,8 @@ struct PresentationClock : Object, Clock {
         };
         if (const auto hr = one(source_sink.get()); failed(hr)) return hr;
         std::vector<Ptr> all; // sinks may come and go
-        for (const auto& sink : sinks) all.push_back(Ptr::add(x, sink.get()));
+        for (const auto& sink : sinks)
+            if (sink.get() != source_sink.get()) all.push_back(Ptr::add(x, sink.get()));
         Dword hr{};
         for (const auto& sink : all)
             if (const auto r = one(sink.get()); failed(r) && !failed(hr)) hr = r;

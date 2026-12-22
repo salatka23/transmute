@@ -44,7 +44,7 @@ Va MediaSink::AddStreamSink(Context& x) {
 }
 Va MediaSink::RemoveStreamSink(Context& x) { return down() ? e_shutdown : remove_stream(x, x.u32(1)); }
 Va MediaSink::GetStreamSinkCount(Context& x) {
-    if (down()) return e_shutdown;
+    if (down() && !(pointer_first() && !x.arg(1))) return e_shutdown;
     return x.put(1, Dword(streams.size())) ? s_ok : e_pointer;
 }
 Va MediaSink::GetStreamSinkByIndex(Context& x) {
@@ -62,10 +62,11 @@ Va MediaSink::SetPresentationClock(Context& x) {
     if (down()) return e_shutdown;
     const auto own = pointer(clock_sink_type);
     if (const auto before = std::exchange(clock, Ptr::add(x, x.arg(1)))) x.invoke(before.get(), 12, own); // RemoveClockStateSink
+    if (const auto hr = clock_set(x); failed(hr)) return clock.reset(), hr;
     return clock ? Va{Dword(x.invoke(clock.get(), 11, own))} : Va{s_ok};                                 // AddClockStateSink
 }
 Va MediaSink::GetPresentationClock(Context& x) {
-    if (down()) return e_shutdown;
+    if (down() && !(pointer_first() && !x.arg(1))) return e_shutdown;
     if (!x.arg(1)) return e_pointer;
     x.put(1, Va{});
     if (!clock) return e_no_clock;
@@ -77,10 +78,10 @@ Va MediaSink::Shutdown(Context& x) {
     if (down()) return e_shutdown;
     if (const auto before = std::move(clock)) x.invoke(before.get(), 12, pointer(clock_sink_type));
     shutting(x);
-    shut_down(x);
+    shut_down(x, false);
     for (const auto& s : std::exchange(streams, {})) {
         s->removed = !s->outlives_sink;
-        s->shut_down(x);
+        s->shut_down(x, false);
         x.core.release(x, *s);
     }
     return s_ok;
@@ -88,6 +89,7 @@ Va MediaSink::Shutdown(Context& x) {
 
 Va MediaSink::move(Context& x, ClockState next, Dword event, Time position) {
     if (down()) return e_shutdown;
+    if (const auto hr = permits(next); failed(hr)) return hr;
     const auto before = std::exchange(state, next);
     changed(x, before, position);
     for (const auto list = streams; const auto& s : list) {
@@ -136,8 +138,8 @@ Va StreamSink::GetIdentifier(Context& x) {
     return x.put(1, id) ? s_ok : e_pointer;
 }
 Va StreamSink::GetMediaTypeHandler(Context& x) {
-    if (removed) return e_sink_removed;
     if (!x.arg(1)) return e_pointer;
+    if (removed) return e_sink_removed;
     add_ref();
     x.put(1, Object::pointer(sink_handler_type));
     return s_ok;
@@ -171,8 +173,7 @@ Va StreamSink::SetCurrentMediaType(Context& x) {
     if (removed) return e_sink_removed;
     if (const auto hr = accepts(x, x.arg(1)); failed(hr)) return hr;
     type = Ptr::add(x, x.arg(1));
-    type_set(x);
-    return s_ok;
+    return type_set(x);
 }
 Va StreamSink::GetCurrentMediaType(Context& x) {
     if (!x.arg(1)) return e_pointer;
@@ -255,7 +256,7 @@ struct FileSink : MediaSink {
         const auto s = *it;
         streams.erase(it);
         s->removed = true;
-        s->shut_down(x);
+        s->shut_down(x, false);
         x.core.release(x, *s);
         return s_ok;
     }
@@ -298,7 +299,7 @@ std::vector<const Interface*> FileSink::interfaces() const { return {&finalizabl
 
 struct FileStream : StreamSink {
     int round{}; // samples from before a flush are not written
-    unsigned requests_at_start() const override { return 4; }
+    unsigned requests_at_start() override { return 4; }
 
     std::shared_ptr<FileSink> file() const { return std::static_pointer_cast<FileSink>(sink.lock()); }
     std::shared_ptr<FileStream> self() { return std::static_pointer_cast<FileStream>(shared_from_this()); }

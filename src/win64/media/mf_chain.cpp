@@ -104,7 +104,7 @@ bool satisfies(const Items& type, const Items& wanted) {
     return !a || !b || *a == *b;
 }
 
-std::optional<Stage> make_converter(Context& x, const Items& from, const Items& wanted, bool described) {
+std::optional<Stage> make_converter(Context& x, const Items& from, const Items& wanted, bool described, const Guid* other) {
     const bool sound = from.id(mt_major_type) == major_audio;
     if (is_coded(from) || from.id(mt_major_type) != wanted.id(mt_major_type)) return {};
     const auto type = sound ? converted_sound(from, wanted) : converted_picture(from, wanted, x, described);
@@ -114,20 +114,21 @@ std::optional<Stage> make_converter(Context& x, const Items& from, const Items& 
     s.adapts = true;
     s.hidden = described;
     s.wanted = wanted.copy(x);
-    if (failed(create_transform(x, sound ? class_resampler : class_video_processor, s.transform))) return {};
+    if (failed(create_transform(x, other ? *other : sound ? class_resampler : class_video_processor, s.transform))) return {};
     if (failed(set_input(x, s, from)) || failed(set_output(x, s, *type))) return {};
     return s;
 }
 
-void share_device(Context& x, Va transform, const Device* device) {
-    if (!device || !device->manager) return;
+bool share_device(Context& x, Va transform, const Device* device) {
+    if (!device || !device->manager) return false;
     const Scratch s(x, 24);
     x.memory.write<Va>(s, 0);
-    if (failed(Dword(x.invoke(transform, t_attributes, s)))) return;
+    if (failed(Dword(x.invoke(transform, t_attributes, s)))) return false;
     const auto attributes = Ptr::take(x.memory.read<Va>(s));
-    if (!attributes) return;
+    if (!attributes) return false;
     const auto items = read_items(x, attributes.get());
-    if (items.u32(device->d3d9 ? sa_d3d_aware : sa_d3d11_aware, 0)) x.invoke(transform, t_message, message_manager, device->manager.get());
+    return items.u32(device->d3d9 ? sa_d3d_aware : sa_d3d11_aware, 0) &&
+           !failed(Dword(x.invoke(transform, t_message, message_manager, device->manager.get())));
 }
 
 // ---- Samples through the chain -----------------------------------------
@@ -149,39 +150,44 @@ Dword Chain::push(Context& x, std::size_t k, Va sample, std::deque<Ptr>& out) {
     return failed(hr) ? hr : pull(x, k, out);
 }
 
-Dword Chain::pull(Context& x, std::size_t k, std::deque<Ptr>& out) {
+Dword take_output(Context& x, Stage& stage, Ptr& sample) {
     const Scratch s(x, 64);
+    const auto transform = stage.transform.get(), info = s + 32;
+    x.memory.write(info, std::array<Dword, 4>{});
+    if (const auto hr = Dword(x.invoke(transform, t_output_info, 0, info)); failed(hr)) return hr;
+    const auto [flags, size, alignment] = x.memory.read<std::array<Dword, 3>>(info);
+    if (flags & gives_samples) sample.reset();
+    else if (!sample) {
+        const auto type = stage.out.copy(x);
+        Ptr buffer;
+        if (type.id(mt_major_type) == major_video && !is_coded(type)) {
+            if (const auto hr = make_buffer_for(x, type, 0, size, alignment, buffer); failed(hr)) return hr;
+        } else {
+            // The least a converter of sound needs is a single frame, so
+            // half a second is offered.
+            const auto block = std::max(type.u32(mt_block_align, 1), 1u);
+            const auto room = is_coded(type) ? 0 : type.u32(mt_average_bytes, 0) / 2 / block * block;
+            buffer = Ptr::take(make_buffer(x, std::max({size, room, 1u}), alignment ? alignment - 1 : 0)->pointer(media_buffer_type));
+        }
+        const auto made = x.core.make<Sample>();
+        made->buffers.push_back(std::move(buffer));
+        sample = Ptr::take(made->pointer(sample_type));
+    }
+    // MFT_OUTPUT_DATA_BUFFER, and the status of the call after it.
+    x.memory.write(s, std::array<Va, 4>{0, sample.get(), 0, 0});
+    const auto hr = Dword(x.invoke(transform, t_output, 0, 1, s, info));
+    if (!sample) sample = Ptr::take(x.memory.read<Va>(s + 8));
+    const auto events = Ptr::take(x.memory.read<Va>(s + 24));
+    if (failed(hr)) sample.reset();
+    return hr;
+}
+
+Dword Chain::pull(Context& x, std::size_t k, std::deque<Ptr>& out) {
     unsigned changes = 0;
     while (k < stages.size()) {
-        const auto transform = stages[k].transform.get();
-        const auto info = s + 32;
-        x.memory.write(info, std::array<Dword, 4>{});
-        if (const auto hr = Dword(x.invoke(transform, t_output_info, 0, info)); failed(hr)) return hr;
-        const auto [flags, size, alignment] = x.memory.read<std::array<Dword, 3>>(info);
         Ptr sample;
-        const auto type = stages[k].out.copy(x);
-        const bool picture = type.id(mt_major_type) == major_video && !is_coded(type);
-        if (!(flags & gives_samples) && picture && k + 1 == stages.size()) sample = device_picture(x, stages[k]);
-        if (!(flags & gives_samples) && !sample) {
-            Ptr buffer;
-            if (picture) {
-                if (const auto hr = make_buffer_for(x, type, 0, size, alignment, buffer); failed(hr)) return hr;
-            } else {
-                // The least a converter of sound needs is a single frame, so
-                // half a second is offered.
-                const auto block = std::max(type.u32(mt_block_align, 1), 1u);
-                const auto room = is_coded(type) ? 0 : type.u32(mt_average_bytes, 0) / 2 / block * block;
-                buffer = Ptr::take(make_buffer(x, std::max({size, room, 1u}), alignment ? alignment - 1 : 0)->pointer(media_buffer_type));
-            }
-            const auto made = x.core.make<Sample>();
-            made->buffers.push_back(std::move(buffer));
-            sample = Ptr::take(made->pointer(sample_type));
-        }
-        // MFT_OUTPUT_DATA_BUFFER, and the status of the call after it.
-        x.memory.write(s, std::array<Va, 4>{0, sample.get(), 0, 0});
-        const auto hr = Dword(x.invoke(transform, t_output, 0, 1, s, info));
-        if (!sample) sample = Ptr::take(x.memory.read<Va>(s + 8));
-        const auto events = Ptr::take(x.memory.read<Va>(s + 24));
+        if (k + 1 == stages.size() && stages[k].out.id(mt_major_type) == major_video && !is_coded(stages[k].out)) sample = device_picture(x, stages[k]);
+        const auto hr = take_output(x, stages[k], sample);
         if (hr == e_need_input) return s_ok;
         if (hr == e_stream_change) {
             if (++changes > 16) return e_mf_unexpected;
@@ -217,24 +223,28 @@ Ptr Chain::device_picture(Context& x, Stage& s) {
     return Ptr::take(x.memory.read<Va>(cells)); // none for formats the device has no surfaces in
 }
 
+Dword renew_output(Context& x, Stage& s) {
+    const auto subtype = s.out.id(mt_subtype);
+    const auto types = offered_outputs(x, s.transform.get());
+    if (types.empty()) return e_type_not_set;
+    const auto same = std::ranges::find_if(types, [&](const Items& t) { return t.id(mt_subtype) == subtype; });
+    return set_output(x, s, same == types.end() ? types.front() : *same);
+}
+Dword follow_input(Context& x, Stage& s, const Items& type) {
+    if (const auto hr = set_input(x, s, type); failed(hr)) return hr;
+    if (!s.adapts) return s_ok;
+    const auto next = s.in.id(mt_major_type) == major_audio ? converted_sound(s.in, s.wanted) : converted_picture(s.in, s.wanted, x, s.hidden);
+    return next ? set_output(x, s, *next) : e_media_type;
+}
+
 // Another format comes out of a stage. Those after it follow.
 Dword Chain::change(Context& x, std::size_t k) {
-    const auto subtype = stages[k].out.id(mt_subtype);
-    auto types = offered_outputs(x, stages[k].transform.get());
-    const auto same = std::ranges::find_if(types, [&](const Items& t) { return t.id(mt_subtype) == subtype; });
-    if (types.empty()) return e_type_not_set;
-    if (const auto hr = set_output(x, stages[k], same == types.end() ? types.front() : *same); failed(hr)) return hr;
+    if (const auto hr = renew_output(x, stages[k]); failed(hr)) return hr;
     for (auto n = k + 1; n < stages.size(); ++n) {
-        auto& s = stages[n];
-        if (const auto hr = set_input(x, s, stages[n - 1].out); failed(hr)) return hr;
-        if (s.adapts) {
-            const auto next = s.in.id(mt_major_type) == major_audio ? converted_sound(s.in, s.wanted) : converted_picture(s.in, s.wanted, x, s.hidden);
-            if (!next) return e_media_type;
-            const auto before = s.out.u64(mt_frame_size);
-            if (const auto hr = set_output(x, s, *next); failed(hr)) return hr;
-            // What comes out of the chain may be the same as before.
-            if (before && before == s.out.u64(mt_frame_size)) return s_ok;
-        }
+        const auto before = stages[n].out.u64(mt_frame_size);
+        if (const auto hr = follow_input(x, stages[n], stages[n - 1].out); failed(hr)) return hr;
+        // What comes out of the chain may be the same as before.
+        if (stages[n].adapts && before && before == stages[n].out.u64(mt_frame_size)) return s_ok;
     }
     changed = true;
     return s_ok;

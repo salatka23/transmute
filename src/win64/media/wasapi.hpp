@@ -58,6 +58,9 @@ struct Stream {
     std::uint64_t captured{};
     bool gap{true};
 
+    // For renderers here: runs after every period while it is running.
+    std::function<void(Context&, Stream&, std::uint32_t frames)> played;
+
     bool loopback() const { return flags & 0x20000; }
     std::uint32_t queued() const {
         if (!loopback()) return std::uint32_t(queue.size() / format.align);

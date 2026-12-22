@@ -38,7 +38,7 @@ struct AacDecoder : ByteTransform {
     Dword framing{};          // MF_MT_AAC_PAYLOAD_TYPE; 1: ADTS
     void setup(Context& x) {
         attributes = x.core.make<PlainAttributes>();
-        attributes->items.set(guid(0x53476a11, 0x3f13, 0x49fb, {0xac, 0x42, 0xee, 0x27, 0x33, 0xc9, 0x67, 0x41}), 0); // MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE
+        attributes->items.set(mft_dynamic_change, 0);
     }
     std::vector<const Interface*> interfaces() const override { return {&transform_type}; }
 
@@ -211,7 +211,11 @@ struct Mp3Decoder : ByteTransform, MediaObjectView {
         std::vector<Items> list;
         const auto channels = in->u32(mt_channels, 2), rate = in->u32(mt_rate, 0);
         for (auto n = channels; n; --n)
-            for (const Dword bits : {32, 16, 8}) list.push_back(pcm_type(bits == 32 ? audio_float : audio_pcm, n, rate, bits));
+            for (const Dword bits : {32, 16, 8}) {
+                auto t = pcm_type(bits == 32 ? audio_float : audio_pcm, n, rate, bits);
+                if (bits == 32) t.set(mt_channel_mask, n == 1 ? 4 : 3);
+                list.push_back(std::move(t));
+            }
         return list;
     }
     Dword accept_output(Items& type) override {

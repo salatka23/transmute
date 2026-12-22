@@ -15,6 +15,9 @@ constexpr Guid header_object = guid(0x75b22630, 0x668e, 0x11cf, {0xa6, 0xd9, 0x0
 constexpr Guid data_object = guid(0x75b22636, 0x668e, 0x11cf, {0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c});
 constexpr Guid file_properties = guid(0x8cabdca1, 0xa947, 0x11cf, {0x8e, 0xe4, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65});
 constexpr Guid stream_properties = guid(0xb7dc0791, 0xa9b7, 0x11cf, {0x8e, 0xe6, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65});
+constexpr Guid header_extension = guid(0x5fbf03b5, 0xa92e, 0x11cf, {0x8e, 0xe3, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65});
+constexpr Guid language_list = guid(0x7c4346a9, 0xefe0, 0x4bfc, {0xb2, 0x29, 0x39, 0x3e, 0xde, 0x41, 0x5c, 0x85});
+constexpr Guid more_stream_properties = guid(0x14e6a5cb, 0xc672, 0x4332, {0x83, 0x99, 0xa9, 0x69, 0x52, 0x06, 0x5b, 0x5a});
 constexpr Guid audio_stream = guid(0xf8699e40, 0x5b4d, 0x11cf, {0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c, 0x44, 0x2b});
 constexpr Guid video_stream = guid(0xbc19efc0, 0x5b4d, 0x11cf, {0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c, 0x44, 0x2b});
 
@@ -35,6 +38,7 @@ struct Stream {
     unsigned number{};
     bool video{};
     Items type;
+    std::u16string language;
     std::vector<MediaObject> objects;
     std::size_t next{};
 };
@@ -45,7 +49,11 @@ class AsfFile : public Container {
 public:
     AsfFile(StreamReader in, std::vector<Stream> streams, Time length) : in_(std::move(in)), streams_(std::move(streams)) {
         duration = length;
-        for (auto& s : streams_) tracks.push_back({s.number, std::move(s.type), {}, length});
+        for (auto& s : streams_) {
+            Items about;
+            if (!s.language.empty()) about.set(sd_language, Value::string(s.language));
+            tracks.push_back({s.number, std::move(s.type), std::move(about), length});
+        }
         mime = std::ranges::any_of(streams_, &Stream::video) ? u"video/x-ms-wmv" : u"audio/x-ms-wma";
     }
     bool read(Context& x, std::size_t track, Packet& out) override {
@@ -134,8 +142,10 @@ std::unique_ptr<Container> open_asf(Context& x, StreamReader in) {
     std::vector<Stream> streams;
     Time duration{}, preroll{};
     Dword packet_size{};
+    std::vector<std::u16string> languages;
+    std::map<unsigned, unsigned> spoken; // the language of a stream
     for (std::size_t at = 0; at + 24 <= header.size();) {
-        const auto size = load<Va>(header, at + 16);
+        auto size = load<Va>(header, at + 16);
         if (size < 24 || size > header.size() - at) break;
         const auto id = load<Guid>(header, at);
         const auto body = Bytes(header).subspan(at + 24, std::size_t(size) - 24);
@@ -143,6 +153,16 @@ std::unique_ptr<Container> open_asf(Context& x, StreamReader in) {
             preroll = Time(load<Va>(body, 56)) * 10'000;
             duration = std::max<Time>(0, load<Time>(body, 40) - preroll);
             packet_size = load<Dword>(body, 72);
+        } else if (id == header_extension) {
+            size = 46; // the objects in it follow
+        } else if (id == language_list) {
+            for (std::size_t n = load<Word>(body, 0), p = 2; n-- && p < body.size(); p += 1 + body[p]) {
+                std::u16string name;
+                for (std::size_t c = p + 1; c + 1 < p + 1 + body[p] && load<Word>(body, c); c += 2) name += char16_t(load<Word>(body, c));
+                languages.push_back(std::move(name));
+            }
+        } else if (id == more_stream_properties) {
+            spoken[load<Word>(body, 48)] = load<Word>(body, 50);
         } else if (id == stream_properties && body.size() > 54) {
             Stream s;
             s.number = load<Word>(body, 48) & 127;
@@ -159,6 +179,8 @@ std::unique_ptr<Container> open_asf(Context& x, StreamReader in) {
         }
         at += std::size_t(size);
     }
+    for (auto& s : streams)
+        if (const auto it = spoken.find(s.number); it != spoken.end() && it->second < languages.size()) s.language = languages[it->second];
     const auto data = in.bytes(x, header_size, 50);
     if (streams.empty() || !packet_size || packet_size > 1 << 20 || data.size() < 50 || load<Guid>(data, 0) != data_object) return {};
     for (Va at = header_size + 50, count = load<Va>(data, 40); count-- && at + packet_size <= in.size(); at += packet_size)

@@ -26,7 +26,10 @@ its own MP4 reader finds.
 converters on a tone and a short film. `record.py` runs `record.c`, which
 writes MP4 and WAV files with a sink writer and reads them back with a
 source reader. Both scripts judge the samples by comparing them with what
-went in.
+went in. `play.py` runs `play.c`, which plays a film with sound through a
+topology and the media session, and through the MFPlay player with a window,
+a pause and a seek. Every picture must reach the program's callback and every
+frame of the sound the output, unchanged.
 
 `dsound.py` runs `dsound.c`, which plays known samples through DirectSound
 with other rates, volumes, positions in space and an effect. The script

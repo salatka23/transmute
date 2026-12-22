@@ -122,6 +122,8 @@ public:
     // not zero, and an interface that dropped to zero can be taken up again
     // until then. Everything else has one count.
     virtual int counter(const Interface&) const { return -1; }
+    // The guest dropped a reference and there are others.
+    virtual void released(Context&) {}
     // The last reference is gone, but someone may take the object over: true
     // when they did, together with the one reference it has now.
     virtual bool reclaimed(Context&) { return false; }
@@ -364,6 +366,14 @@ std::span<const Export> mf_stream_exports();
 std::span<const Export> mf_presentation_exports();
 std::span<const Export> mf_source_exports();
 std::span<const Export> mf_clock_exports();
+std::span<const Export> mf_topology_exports();
+std::span<const Export> mf_loader_exports();
+std::span<const Export> mf_grabber_exports();
+std::span<const Export> mf_sequencer_exports();
+std::span<const Export> mf_session_exports();
+std::span<const Export> mf_audio_renderer_exports();
+std::span<const Export> mf_video_renderer_exports();
+std::span<const Export> mfplay_exports();
 std::span<const Export> propsys_exports();
 std::span<const Export> dmo_exports();
 std::span<const Export> dxva2_exports();

@@ -22,6 +22,11 @@ struct MediaSink : Object, Events {
     virtual Dword add_stream(Context&, Dword /*id*/, Va /*type*/, std::shared_ptr<StreamSink>&) { return e_sinks_fixed; }
     virtual Dword remove_stream(Context&, Dword /*id*/) { return e_sinks_fixed; }
     virtual void shutting(Context&) {}
+    // Whether a change of the clock is possible in this state.
+    virtual Dword permits(ClockState /*next*/) const { return s_ok; }
+    // Sinks differ in what they look at first after their shutdown.
+    virtual bool pointer_first() const { return false; }
+    virtual Dword clock_set(Context&) { return s_ok; }
     void closing(Context& x) override;
     void append(const std::shared_ptr<StreamSink>& stream, Dword id, Ptr type);
     StreamSink* stream(Dword id) const;
@@ -42,10 +47,12 @@ struct StreamSink : Object, Events {
     std::vector<const Interface*> interfaces() const override { return {&stream_sink_type, &sink_handler_type}; }
     void closing(Context& x) override { type.reset(); dispose(x); }
 
-    virtual unsigned requests_at_start() const { return 1; }
+    // How many samples it asks for when the clock starts.
+    virtual unsigned requests_at_start() { return 1; }
+    Dword down_error() const override { return removed ? e_sink_removed : e_shutdown; }
     virtual void changed(Context&, ClockState /*before*/, Time /*position*/) {}
     virtual Dword accepts(Context& x, Va media_type);
-    virtual void type_set(Context&) {}
+    virtual Dword type_set(Context&) { return s_ok; }
 
     Va GetMediaSink(Context&), GetIdentifier(Context&), GetMediaTypeHandler(Context&);
     virtual Va ProcessSample(Context&) = 0;
@@ -56,7 +63,7 @@ struct StreamSink : Object, Events {
     virtual Va GetMediaTypeCount(Context&);
     virtual Va GetMediaTypeByIndex(Context&);
     virtual Va SetCurrentMediaType(Context&);
-    Va GetCurrentMediaType(Context&);
+    virtual Va GetCurrentMediaType(Context&);
     virtual Va GetMajorType(Context&);
     // What every method answers when the stream is gone.
     Dword gone() const { return removed ? e_sink_removed : Dword(s_ok); }

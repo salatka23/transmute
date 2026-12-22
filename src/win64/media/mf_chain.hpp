@@ -69,6 +69,13 @@ Ptr activate_transform(Context& x, Activate& activate);
 // Sets a type and reads back what the transform made of it.
 Dword set_input(Context& x, Stage& stage, const Items& type);
 Dword set_output(Context& x, Stage& stage, const Items& type);
+// Asks a transform for one sample, in a buffer made here unless it brings
+// its own or `sample` has one already.
+Dword take_output(Context& x, Stage& stage, Ptr& sample);
+// After a change of its output format, takes the new one of the same kind.
+Dword renew_output(Context& x, Stage& stage);
+// Gives a transform another input type; the output of converters follows.
+Dword follow_input(Context& x, Stage& stage, const Items& type);
 // The types a transform offers for its output, or input.
 std::vector<Items> offered_outputs(Context& x, Va transform), offered_inputs(Context& x, Va transform);
 bool is_coded(const Items& type); // neither uncompressed sound nor uncompressed pictures
@@ -76,8 +83,9 @@ bool is_coded(const Items& type); // neither uncompressed sound nor uncompressed
 bool satisfies(const Items& type, const Items& wanted);
 
 // A converter from an uncompressed type to one that has what `wanted` asks for.
-std::optional<Stage> make_converter(Context& x, const Items& from, const Items& wanted, bool described);
-// Tells a transform about the device, if it can use one.
-void share_device(Context& x, Va transform, const Device* device);
+// It is of the usual class unless another is given.
+std::optional<Stage> make_converter(Context& x, const Items& from, const Items& wanted, bool described, const Guid* other = nullptr);
+// Tells a transform about the device, if it can use one. Whether it took it.
+bool share_device(Context& x, Va transform, const Device* device);
 
 } // namespace transmute::win64::media::mf

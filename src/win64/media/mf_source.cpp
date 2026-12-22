@@ -630,6 +630,9 @@ Va schemes(Context& x) {
 // There are no cameras or microphones.
 Va enum_devices(Context& x) {
     if (!x.arg(0) || !x.arg(1) || !x.arg(2)) return e_invalid_arg;
+    const auto type = read_items(x, x.arg(0)).id(device_source_type);
+    if (!type) return e_no_attribute;
+    if (*type != device_audio_capture && *type != device_video_capture) return e_invalid_arg;
     x.put(1, Va{});
     x.put(2, Dword(0));
     return s_ok;

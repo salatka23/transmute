@@ -24,7 +24,7 @@ struct TypeHandler {
     virtual Va GetMajorType(Context&) = 0;
 
     static Va give_type(Context& x, unsigned out, Va type) {
-        x.add_ref(type);
+        if (type) x.add_ref(type);
         x.put(out, type);
         return s_ok;
     }

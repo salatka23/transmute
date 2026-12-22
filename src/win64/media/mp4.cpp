@@ -72,7 +72,7 @@ struct Stream {
     unsigned length_bytes{};
     std::vector<Byte> header; // those that go before every picture that starts anew
     Items type;
-    std::u16string language;
+    std::u16string language, name;
     // Defaults of fragments.
     Dword default_duration{}, default_size{}, default_flags{};
 };
@@ -389,6 +389,8 @@ std::optional<Stream> read_track(Bytes trak) {
     mdhd.skip(wide_media ? 8 : 4);
     if (const auto packed = mdhd.u16(); packed >= 0x400 && packed != 0x7fff)
         s.language = {char16_t((packed >> 10 & 31) + 0x60), char16_t((packed >> 5 & 31) + 0x60), char16_t((packed & 31) + 0x60)};
+    const auto name = find(trak, box("udta"), box("name"));
+    s.name = widen({reinterpret_cast<const char*>(name.data()), name.size()});
     Fields hdlr(find(media, box("hdlr")));
     hdlr.skip(8);
     s.kind = hdlr.u32();
@@ -415,6 +417,25 @@ std::optional<Stream> read_track(Bytes trak) {
         if (start >= 0) { s.shift = start; break; }
     }
     return s;
+}
+
+// ISO 639-2 codes, each followed by the ISO 639-1 code for the language.
+constexpr std::string_view languages =
+    "aaraaabkabafrafakaakalbsqamhamaraararganarmhyasmasavaavaveaeaymayazeazbakbabambmbaqeubelbebenbnbihbhbisbibodbobosbsbrebr"
+    "bulbgburmycatcacescschachchecechizhchucuchvcvcorkwcoscocrecrcymcyczecsdandadeudedivdvdutnldzodzellelengenepoeoesteteuseu"
+    "eweeefaofofasfafijfjfinfifrafrfrefrfryfyfulffgeokagerdeglagdglegaglgglglvgvgreelgrngngujguhaththauhahebheherhzhinhihmoho"
+    "hrvhrhunhuhyehyiboigiceisidoioiiiiiikuiuileieinaiaindidipkikislisitaitjavjvjpnjakalklkanknkaskskatkakaukrkazkkkhmkmkikki"
+    "kinrwkirkykomkvkonkgkorkokuakjkurkulaololatlalavlvlimlilinlnlitltltzlblubluluglgmacmkmahmhmalmlmaomimarmrmaymsmkdmkmlgmg"
+    "mltmtmonmnmrimimsamsmyamynaunanavnvnblnrndendndongnepnenldnlnnonnnobnbnornonyanyociocojiojoriorormomossospanpaperfaplipi"
+    "polplporptpuspsquequrohrmronrorumrorunrnrusrusagsgsansasinsislksksloskslvslsmesesmosmsnasnsndsdsomsosotstspaessqisqsrdsc"
+    "srpsrsswsssunsuswaswswesvtahtytamtatatttteltetgktgtgltlthathtibbotirtitontotsntntsotstuktkturtrtwitwuigugukrukurduruzbuz"
+    "venvevievivolvowelcywlnwawolwoxhoxhyidyiyoryozhazazhozhzulzu";
+
+// The system knows a language by its short code, and leaves out others.
+std::u16string short_language(const std::u16string& code) {
+    for (std::size_t i = 0; i < languages.size(); i += 5)
+        if (std::ranges::equal(code, languages.substr(i, 3))) return {char16_t(languages[i + 3]), char16_t(languages[i + 4])};
+    return {};
 }
 
 // ---- The file ----------------------------------------------------------
@@ -448,7 +469,8 @@ public:
                 }
                 if (std::ranges::all_of(s.units, &Unit::key)) s.type.set(mt_independent, 1);
             }
-            if (!s.language.empty()) t.about.set(sd_language, Value::string(s.language));
+            if (auto language = short_language(s.language); !language.empty()) t.about.set(sd_language, Value::string(std::move(language)));
+            if (!s.name.empty()) t.about.set(sd_stream_name, Value::string(s.name));
             t.type = std::move(s.type);
             duration = std::max(duration, t.duration);
             tracks.push_back(std::move(t));

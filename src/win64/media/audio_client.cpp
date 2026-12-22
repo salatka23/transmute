@@ -75,13 +75,16 @@ void record(Stream& s, std::span<const float> sound) {
 
 void Engine::pass(Context& x) {
     std::vector<float> mix;
+    std::vector<std::pair<std::shared_ptr<Stream>, std::uint32_t>> told;
     std::ranges::fill(peaks, 0.0f);
     std::vector<Session*> seen;
     const auto now = now_seconds();
     for (const auto& s : streams) {
         if (!s->running || s->loopback()) continue;
+        const auto before = s->taken;
         const auto part = take(*s);
         s->time = now;
+        if (s->played) told.emplace_back(s, std::uint32_t(s->taken - before));
         if (part.size() > mix.size()) mix.resize(part.size());
         auto& session = *s->session;
         if (std::ranges::find(seen, &session) == seen.end()) {
@@ -104,6 +107,7 @@ void Engine::pass(Context& x) {
         for (const auto& s : streams)
             if (s->running && s->loopback()) s->time = now, record(*s, mix);
     }
+    for (const auto& [s, frames] : told) if (s->played) s->played(x, *s, frames);
     std::vector<Va> events;
     for (const auto& s : streams) if (s->begun && s->event) events.push_back(s->event);
     for (const auto e : events) x.set_event(e);

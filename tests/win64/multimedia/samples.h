@@ -31,6 +31,7 @@ static const Guid major_type = {0x48eba18e, 0xf8c9, 0x4687, {0xbf, 0x11, 0x0a, 0
 enum { audio = 0x73647561, video = 0x73646976, pcm = 1, real = 3, aac = 0x1610, nv12 = 0x3231564e, h264 = 0x34363248, rgb32 = 22 };
 enum { most = 256, width = 160, height = 96 };
 
+#define MAYBE_UNUSED __attribute__((unused)) // not every fixture needs all of it
 typedef struct { void** items[most]; u32 count; } Samples;
 
 static u32 make_type(void*** out, u32 major, u32 kind) {
@@ -42,14 +43,14 @@ static u32 make_type(void*** out, u32 major, u32 kind) {
     CHECK(!CALL(*out, 24, &subtype, &id));
     return 0;
 }
-static u32 sound_type(void*** out, u32 kind, u32 n, u32 rate, u32 depth, u32 bytes) {
+static MAYBE_UNUSED u32 sound_type(void*** out, u32 kind, u32 n, u32 rate, u32 depth, u32 bytes) {
     const u32 line = make_type(out, audio, kind);
     if (line) return line;
     CHECK(!CALL(*out, 21, &channels, n) && !CALL(*out, 21, &sample_rate, rate) && !CALL(*out, 21, &bits, depth));
     CHECK(!CALL(*out, 21, &average_bytes, bytes) && (kind == aac || !CALL(*out, 21, &block_align, n * depth / 8)));
     return 0;
 }
-static u32 picture_type(void*** out, u32 kind) {
+static MAYBE_UNUSED u32 picture_type(void*** out, u32 kind) {
     const u32 line = make_type(out, video, kind);
     if (line) return line;
     CHECK(!CALL(*out, 22, &frame_size, (u64)width << 32 | height) && !CALL(*out, 22, &frame_rate, 25ull << 32 | 1) && !CALL(*out, 21, &interlace, 2u));
@@ -63,7 +64,7 @@ static u32 make_sample(void*** out, u32 room) {
     return 0;
 }
 
-static u32 load(const u16* name, u32 size, long long length, Samples* out) {
+static MAYBE_UNUSED u32 load(const u16* name, u32 size, long long length, Samples* out) {
     const handle file = CreateFileW(name, 0x80000000, 1, 0, 3, 0, 0);
     CHECK(file != (handle)-1);
     for (out->count = 0; out->count < most; ++out->count) {
@@ -82,7 +83,7 @@ static u32 load(const u16* name, u32 size, long long length, Samples* out) {
     return out->count && out->count < most ? 0 : __LINE__;
 }
 // The times of samples follow from the lengths of the ones before.
-static u32 save(const u16* name, Samples* in, long long slack) {
+static MAYBE_UNUSED u32 save(const u16* name, Samples* in, long long slack) {
     const handle file = CreateFileW(name, 0x40000000, 0, 0, 2, 0x80, 0);
     CHECK(file != (handle)-1 && in->count);
     long long expected = 0;

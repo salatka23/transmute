@@ -23,12 +23,12 @@ constexpr Dword e_platform = mf_error(0x36b0), e_buffer_small = mf_error(0x36b1)
                 e_no_duration = mf_error(0x36c9), e_stream_data = mf_error(0x36cb), e_rate = mf_error(0x36d0),
                 e_thinning = mf_error(0x36d1), e_reverse = mf_error(0x36d2), e_not_found = mf_error(0x36d5),
                 e_not_available = mf_error(0x36d6), e_no_clock = mf_error(0x36d7), e_multiple_begin = mf_error(0x36d9),
-                e_multiple_subscribers = mf_error(0x36da), e_state_transition = mf_error(0x36dd),
+                e_multiple_subscribers = mf_error(0x36da), e_state_transition = mf_error(0x3e82),
                 e_startup_version = mf_error(0x36e3), e_position = mf_error(0x36e5), e_no_attribute = mf_error(0x36e6),
                 e_work_queue = mf_error(0x36ff), e_no_events = mf_error(0x3e80), e_end_of_stream = mf_error(0x3e84),
                 e_shutdown = mf_error(0x3e85), e_not_started = mf_error(0x3e91), e_sink_removed = mf_error(0x4a38),
                 e_sinks_fixed = mf_error(0x4a3b), e_sink_exists = mf_error(0x4a3c), e_allocator_empty = mf_error(0x4a3e),
-                e_no_streams = mf_error(0x4a42), e_type_not_set = mf_error(0x6d60), e_stream_change = mf_error(0x6d61),
+                e_type_not_set = mf_error(0x6d60), e_stream_change = mf_error(0x6d61),
                 e_need_input = mf_error(0x6d72), e_no_time_source = mf_error(0x9c41), e_clock_state = mf_error(0x9c42);
 constexpr Dword s_multiple_begin = 0x000d36d8, s_clock_stopped = 0x000d9c44;
 constexpr Dword insufficient_buffer = 0x8007007a;
@@ -102,13 +102,24 @@ struct PlainAttributes : Object, Attributes {
     std::vector<const Interface*> interfaces() const override { return {&attributes_type}; }
 };
 
+// Properties by key, as MFCreatePropertyStore keeps them.
+extern const Interface plain_store_type;
+struct PropertyStore : Object {
+    using Key = std::array<Byte, 20>; // PROPERTYKEY
+    std::vector<std::pair<Key, Value>> values;
+    std::vector<const Interface*> interfaces() const override { return {&plain_store_type}; }
+    Va GetCount(Context&), GetAt(Context&), GetValue(Context&), SetValue(Context&);
+};
+
+Ptr make_collection(Context& x, std::vector<Ptr> elements);
+
 // An object that makes another when that is wanted.
 extern const Interface activate_type;
 struct Activate : Object, Attributes {
     std::function<Dword(Context&, Activate&, Ptr&)> create;
     Ptr object;
     std::vector<const Interface*> interfaces() const override { return {&activate_type}; }
-    Va ActivateObject(Context&), ShutdownObject(Context&), DetachObject(Context&);
+    virtual Va ActivateObject(Context&), ShutdownObject(Context&), DetachObject(Context&);
 };
 
 // ---- Media types -------------------------------------------------------
@@ -267,8 +278,10 @@ struct Events {
     Dword queue(Context& x, Dword type, Dword status = 0, Value value = {}, Items items = {}) {
         return queue(x, make_event(x, {type, {}, status, std::move(value)}, std::move(items)));
     }
-    void shut_down(Context& x);
+    // `told`: a subscriber that waits learns of it.
+    void shut_down(Context& x, bool told = true);
     bool down() const { return down_; }
+    virtual Dword down_error() const { return e_shutdown; }
     void dispose(Context& x); // from closing()
 
     Va GetEvent(Context&), BeginGetEvent(Context&), EndGetEvent(Context&), QueueEvent(Context&);

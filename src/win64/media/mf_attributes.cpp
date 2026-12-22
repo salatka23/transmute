@@ -413,40 +413,41 @@ constexpr Method collection_methods[] = {
 constexpr Interface collection_type{"IMFCollection", iid_collection, nullptr, collection_methods};
 std::vector<const Interface*> Collection::interfaces() const { return {&collection_type}; }
 
+} // namespace
+
 // ---- Property stores ---------------------------------------------------
 
-struct PropertyStore : Object {
-    using Key = std::array<Byte, 20>; // PROPERTYKEY
-    std::vector<std::pair<Key, Value>> values;
-    std::vector<const Interface*> interfaces() const override;
-
-    auto find(const Key& key) { return std::ranges::find(values, key, [](const auto& v) -> const Key& { return v.first; }); }
-    Va GetCount(Context& x) { return x.put(1, Dword(values.size())) ? s_ok : e_invalid_arg; }
-    Va GetAt(Context& x) {
-        if (x.u32(1) >= values.size() || !x.arg(2)) return e_invalid_arg;
-        x.put(2, values[x.u32(1)].first);
-        return s_ok;
-    }
-    Va GetValue(Context& x) {
-        if (!x.arg(2)) return e_invalid_arg;
-        if (!x.arg(1)) return s_false;
-        const auto it = find(x.memory.read<Key>(x.arg(1)));
-        if (it == values.end()) return s_false;
-        write_variant(x, x.arg(2), it->second);
-        return s_ok;
-    }
-    Va SetValue(Context& x) {
-        const auto key = x.memory.read<Key>(x.arg(1));
-        auto value = read_variant(x, x.arg(2));
-        if (const auto it = find(key); it != values.end()) it->second = std::move(value);
-        else values.emplace_back(key, std::move(value));
-        return s_ok;
-    }
-};
+namespace {
+auto entry(PropertyStore& s, const PropertyStore::Key& key) {
+    return std::ranges::find(s.values, key, [](const auto& v) -> const PropertyStore::Key& { return v.first; });
+}
+} // namespace
+Va PropertyStore::GetCount(Context& x) { return x.put(1, Dword(values.size())) ? s_ok : e_invalid_arg; }
+Va PropertyStore::GetAt(Context& x) {
+    if (x.u32(1) >= values.size() || !x.arg(2)) return e_invalid_arg;
+    x.put(2, values[x.u32(1)].first);
+    return s_ok;
+}
+Va PropertyStore::GetValue(Context& x) {
+    if (!x.arg(2)) return e_invalid_arg;
+    if (!x.arg(1)) return s_false;
+    const auto it = entry(*this, x.memory.read<Key>(x.arg(1)));
+    if (it == values.end()) return s_false;
+    write_variant(x, x.arg(2), it->second);
+    return s_ok;
+}
+Va PropertyStore::SetValue(Context& x) {
+    const auto key = x.memory.read<Key>(x.arg(1));
+    auto value = read_variant(x, x.arg(2));
+    if (const auto it = entry(*this, key); it != values.end()) it->second = std::move(value);
+    else values.emplace_back(key, std::move(value));
+    return s_ok;
+}
 constexpr Method property_methods[] = {MEDIA_METHOD(PropertyStore, GetCount), MEDIA_METHOD(PropertyStore, GetAt),
                                        MEDIA_METHOD(PropertyStore, GetValue), MEDIA_METHOD(PropertyStore, SetValue), MEDIA_MISSING(Commit)};
-constexpr Interface property_type{"IPropertyStore", iid_property_store, nullptr, property_methods};
-std::vector<const Interface*> PropertyStore::interfaces() const { return {&property_type}; }
+constexpr Interface plain_store_type{"IPropertyStore", iid_property_store, nullptr, property_methods};
+
+namespace {
 
 // ---- Exports -----------------------------------------------------------
 
@@ -460,7 +461,7 @@ Va create_collection(Context& x) {
 }
 Va create_property_store(Context& x) {
     if (!x.arg(0)) return e_invalid_arg;
-    return x.give(x.arg(0), x.core.make<PropertyStore>(), property_type);
+    return x.give(x.arg(0), x.core.make<PropertyStore>(), plain_store_type);
 }
 Va create_media_event(Context& x) {
     if (!x.arg(4)) return e_pointer;
@@ -569,6 +570,12 @@ Ptr make_event(Context& x, EventData data, Items items) {
     event->data = std::move(data);
     event->items = std::move(items);
     return Ptr::take(event->pointer(event_type));
+}
+
+Ptr make_collection(Context& x, std::vector<Ptr> elements) {
+    const auto c = x.core.make<Collection>();
+    c->elements = std::move(elements);
+    return Ptr::take(c->pointer(collection_type));
 }
 
 } // namespace transmute::win64::media::mf

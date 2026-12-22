@@ -424,6 +424,8 @@ Dword put_item(Context& x, Dword queue, Va result, Long priority) {
 }
 
 void complete(Context& x, const std::shared_ptr<AsyncResult>& result, Dword status) {
+    // Whoever holds it may let go while the callback is asked for its queue.
+    const auto held = Ptr::add(x, pointer(*result));
     result->status(x, status);
     const auto queue = wanted_queue(x, callback_of(x, pointer(*result)));
     auto* q = find_queue(platform(x), queue);
@@ -515,18 +517,18 @@ constexpr Interface async_result_type{"IMFAsyncResult", iid_async_result, nullpt
 // ---- Events ------------------------------------------------------------
 
 Dword Events::queue(Context& x, Ptr event) {
-    if (down_) return e_shutdown;
+    if (down_) return down_error();
     waiting_.push_back(std::move(event));
     if (subscriber_) tell(x);
     else if (signal_) x.set_event(signal_);
     return s_ok;
 }
-void Events::shut_down(Context& x) {
+void Events::shut_down(Context& x, bool told) {
     if (std::exchange(down_, true)) return;
     waiting_.clear();
     if (signal_) x.set_event(signal_);
     if (const auto result = std::exchange(subscriber_, nullptr)) {
-        if (!told_) complete(x, result, e_shutdown);
+        if (told && !told_) complete(x, result, e_shutdown);
         x.core.release(x, *result);
     }
 }
@@ -538,7 +540,7 @@ void Events::dispose(Context& x) {
 
 Va Events::GetEvent(Context& x) {
     if (!x.arg(2)) return e_pointer;
-    if (down_) return e_shutdown;
+    if (down_) return down_error();
     if (subscriber_) return e_multiple_subscribers;
     while (waiting_.empty()) {
         if (x.u32(1) & 1) return e_no_events; // MF_EVENT_FLAG_NO_WAIT
@@ -546,7 +548,7 @@ Va Events::GetEvent(Context& x) {
         x.wait(signal_, infinite);
         if (down_) {
             x.set_event(signal_); // for the next waiter
-            return e_shutdown;
+            return down_error();
         }
     }
     x.put(2, waiting_.front().detach());
@@ -555,7 +557,7 @@ Va Events::GetEvent(Context& x) {
 }
 Va Events::BeginGetEvent(Context& x) {
     if (!x.arg(1)) return e_invalid_arg;
-    if (down_) return e_shutdown;
+    if (down_) return down_error();
     if (subscriber_) {
         if (callback_of(x, pointer(*subscriber_)) != x.arg(1)) return e_multiple_subscribers;
         return subscriber_->state.get() == x.arg(2) ? s_multiple_begin : e_multiple_begin;
@@ -571,7 +573,7 @@ void Events::tell(Context& x) {
 }
 Va Events::EndGetEvent(Context& x) {
     if (!x.arg(2)) return e_pointer;
-    if (down_) return e_shutdown;
+    if (down_) return down_error();
     const auto result = x.core.as<AsyncResult>(x.arg(1));
     if (!result || result != subscriber_ || !told_ || waiting_.empty()) return e_fail;
     const auto hr = result->status(x);
