@@ -340,7 +340,7 @@ struct Services {
         constexpr Word focusable = 0x100000, invisible = 0x8000, unavailable = 1;
         info.state[0] = focusable;
         if ((win->style & 0xc00000) == 0xc00000)
-            info.bar = {r.left + edge.left, r.top + edge.top, r.right - edge.right, r.top + edge.top + metric(4)};
+            info.bar = {r.left + edge.left, r.top + edge.top, r.right - edge.right, r.top + edge.top + metric(win->extended & 0x80 ? 51 : 4)};
         else info.state[0] |= invisible;
         const bool buttons = (info.state[0] == focusable) && (win->style & 0x80000), either = win->style & 0x30000;
         info.state[1] = invisible;                                 // reserved

@@ -37,26 +37,31 @@ unsigned metric(int i, Rect bounds = screen, unsigned resolution = dpi) {
     case 0: case 78: return bounds.right;
     case 1: case 79: return bounds.bottom;
     case 2: case 3: case 9: case 10: case 20: case 21: return scaled(17);
-    case 4: return scaled(23);
+    case 4: return scaled(22) + 1;
     case 5: case 6: return std::max(1u, scaled(1));
     case 19: case 75: case 80: case 81: return 1;
-    case 7: case 8: return scaled(3);
+    case 7: case 8: return 3;
     case 11: case 12: case 13: case 14: return scaled(32);
-    case 15: return scaled(19);
+    case 15: return scaled(19) + 1;
     case 16: return area.right;
     case 17: return area.bottom - std::min(unsigned(area.bottom), scaled(23));
-    case 28: case 34: return scaled(112);
+    case 28: case 34: return scaled(136);
     case 29: case 35: return scaled(39);
-    case 30: case 31: return scaled(23);
-    case 32: case 33: case 36: case 37: case 68: case 69: case 92: return scaled(4);
+    case 30: return scaled(36);
+    case 31: return scaled(22);
+    case 32: case 33: return 3 + std::max(1u, scaled(1));
+    case 36: case 37: case 68: case 69: case 92: return scaled(4);
     case 38: case 39: return scaled(75);
     case 43: return 3;
-    case 45: case 46: return scaled(2);
+    case 45: case 46: return 2;
     case 49: case 50: return scaled(16);
-    case 51: case 52: case 53: return scaled(17);
+    case 51: return scaled(22) + 1;
+    case 52: case 53: return scaled(22);
     case 54: case 55: return scaled(19);
-    case 59: case 61: return area.right + scaled(16);
-    case 60: case 62: return area.bottom + scaled(16);
+    case 59: return bounds.right + 4 + 2 * (metric(32, bounds, resolution) + metric(92, bounds, resolution));
+    case 60: return bounds.bottom + 4 + 2 * (metric(33, bounds, resolution) + metric(92, bounds, resolution));
+    case 61: return area.right + 2 * (metric(32, bounds, resolution) + metric(92, bounds, resolution));
+    case 62: return area.bottom + 2 * (metric(33, bounds, resolution) + metric(92, bounds, resolution));
     case 71: case 72: return scaled(15);
     default: return 0;
     }
@@ -72,9 +77,9 @@ struct LogFont {
 template<class Char>
 struct Metrics {
     Word size{};
-    int border{1}, scroll_width{17}, scroll_height{17}, caption_width{23}, caption_height{23};
+    int border{1}, scroll_width{17}, scroll_height{17}, caption_width{36}, caption_height{22};
     LogFont<Char> caption{};
-    int small_width{17}, small_height{17};
+    int small_width{22}, small_height{22};
     LogFont<Char> small{};
     int menu_width{19}, menu_height{19};
     LogFont<Char> menu{}, status{}, message{};
@@ -101,18 +106,20 @@ bool parameters(Call& c, Rect bounds, unsigned resolution = dpi) {
     case 0x30: m.write(dest, work_area(bounds)); return true; // SPI_GETWORKAREA
     case 0x29: { // SPI_GETNONCLIENTMETRICS, including the pre-Vista size
         Metrics<Char> data;
-        if ((size != sizeof(data) && size != sizeof(data) - 4) || m.read<Word>(dest) != size) return false;
+        size = m.read<Word>(dest); // cbSize counts, not uiParam
+        if (size != sizeof(data) && size != sizeof(data) - 4) return false;
         data.size = size;
-        for (auto value : {&data.scroll_width, &data.scroll_height, &data.caption_width, &data.caption_height,
+        for (auto value : {&data.border, &data.scroll_width, &data.scroll_height, &data.caption_width, &data.caption_height,
                            &data.small_width, &data.small_height, &data.menu_width, &data.menu_height, &data.padding})
             *value = int(scale(unsigned(*value), resolution));
         for (auto font : {&data.caption, &data.small, &data.menu, &data.status, &data.message}) fit(*font);
+        if (size != sizeof(data)) data.border += data.padding; // callers that do not know the padding
         m.write(dest, &data, size);
         return true;
     }
     case 0x2d: { // SPI_GETICONMETRICS
         IconMetrics<Char> data;
-        if ((size && size != sizeof(data)) || m.read<Word>(dest) != sizeof(data)) return false;
+        if (m.read<Word>(dest) != sizeof(data)) return false;
         data.size = sizeof(data);
         data.horizontal = int(scale(unsigned(data.horizontal), resolution));
         data.vertical = int(scale(unsigned(data.vertical), resolution));
@@ -237,14 +244,16 @@ Va rectangle(std::string_view name, Call& c) {
 } // namespace
 
 Rect frame(unsigned style, unsigned extended, bool menu, unsigned resolution) {
-    // A sizing border includes the padded border. WS_CAPTION and WS_DLGFRAME
-    // give a fixed frame, WS_BORDER alone a thin line.
-    int inset = (style & 0x40000) ? 8 : (style & 0x400000) || (extended & 1) ? 3 : (style & 0x800000) ? 1 : 0;
-    if (extended & 0x200) inset += 2;              // WS_EX_CLIENTEDGE
-    if ((extended & 0x20001) == 0x20000) inset += 1; // WS_EX_STATICEDGE
-    inset = int(scale(inset, resolution));
+    // From the outside in: a raised edge for WS_THICKFRAME, WS_DLGFRAME and
+    // WS_EX_DLGMODALFRAME or else a thin WS_EX_STATICEDGE, the sizing border
+    // with its padding, a line for any kind of border, and the client edge.
+    int inset = (extended & 0x20001) == 0x20000 ? 1 : (extended & 1) || (style & 0x440000) ? 2 : 0;
+    if (style & 0x40000) inset += int(metric(5, screen, resolution) + metric(92, screen, resolution));
+    if ((style & 0xc00000) || (extended & 1)) inset += 1;
+    if (extended & 0x200) inset += 2;
     Rect edge{inset, inset, inset, inset};
-    if ((style & 0xc00000) == 0xc00000) edge.top += int(metric(4, screen, resolution));
+    // WS_EX_TOOLWINDOW has the small caption.
+    if ((style & 0xc00000) == 0xc00000) edge.top += int(metric(extended & 0x80 ? 51 : 4, screen, resolution));
     if (menu) edge.top += int(metric(15, screen, resolution));
     return edge;
 }

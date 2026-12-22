@@ -896,6 +896,7 @@ struct Gui::Impl {
     Va root(Hwnd win, bool owners = false) {
         for (unsigned depth = 0; depth < 1024; ++depth) { // owners and parents can form a loop
             const auto next = window(owners ? logical_parent(win) : win->parent);
+            if (!next && owners && is_child(win->style) && !win->parent) return desktop::window;
             if (!next) break;
             win = next;
         }
@@ -1074,6 +1075,7 @@ struct Gui::Impl {
             input_send(c, after, 0x86, 1, old);
             if (state->active == top && !after->destroying)
                 input_send(c, after, 6, how | iconic(after), old); // DefWindowProc sets the focus
+            if (foreground == top && !after->destroying) shell_notify(c, 4, after); // HSHELL_WINDOWACTIVATED
         }
         // The focus stays inside the active window.
         if (state->active == top) {
@@ -1238,8 +1240,8 @@ struct Gui::Impl {
 
     // The frame without caption, menu and scroll bars.
     static Rect border(const Hwnd& win) {
-        const bool captioned = (win->style & 0xc00000) == 0xc00000; // WS_DLGFRAME alone has the same width
-        return desktop::frame(captioned ? win->style & ~0x800000u : win->style, win->extended, false);
+        return desktop::frame(win->style & 0xc00000 ? (win->style & ~0xc00000u) | (win->style & 0x400000 ? 0x400000 : 0x800000)
+                                                    : win->style, win->extended, false);
     }
 
     // The sizes WM_GETMINMAXINFO lets a window change: the maximized
@@ -1250,12 +1252,12 @@ struct Gui::Impl {
         const auto monitor = screen_bounds();
         const auto edge = border(win);
         Limits l{};
-        // A window with a maximize box or a caption leaves the taskbar free.
-        auto room = (win->style & 0xc00000) == 0xc00000 ? desktop::work_area(monitor) : monitor;
+        auto room = monitor;
         if (auto parent = window(win->above())) room = parent->area;
         l.size = {room.right - room.left + 2 * edge.left, room.bottom - room.top + 2 * edge.top};
         l.position = {-edge.left, -edge.top};
-        l.least = {int(desktop::system_metric(34, monitor)), int(desktop::system_metric(35, monitor))};
+        if (win->style & 0xc00000) l.least = {int(desktop::system_metric(34, monitor)), int(desktop::system_metric(35, monitor))};
+        else l.least = {2 * edge.left, 2 * edge.top};
         l.most = {int(desktop::system_metric(59, monitor)), int(desktop::system_metric(60, monitor))};
         Scratch page(c.memory);
         c.memory.write(page.address, l);
@@ -1277,7 +1279,17 @@ struct Gui::Impl {
             return {-32000, -32000, -32000 + width, -32000 + height};
         }
         if (state & maximized) {
-            const auto l = limits(c, win);
+            auto l = limits(c, win);
+            // An ordinary window with a maximize box leaves the taskbar
+            // free, unless it chose its size itself.
+            const auto monitor = screen_bounds();
+            const auto edge = border(win);
+            const bool ordinary = (win->style & 0xc00000) == 0xc00000 && !(win->style & 0x80000000u);
+            if (!win->parent && (win->style & 0x10000) && ordinary && l.size.x == monitor.right + 2 * edge.left &&
+                l.size.y == monitor.bottom + 2 * edge.top) {
+                const auto room = desktop::work_area(monitor);
+                l.size = {room.right - room.left + 2 * edge.left, room.bottom - room.top + 2 * edge.top};
+            }
             const Rect r{l.position.x, l.position.y, l.position.x + std::max(0, l.size.x),
                          l.position.y + std::max(0, l.size.y)};
             return valid_size(r.left, r.top, r.right - r.left, r.bottom - r.top) ? r : win->outer;
@@ -1443,7 +1455,7 @@ struct Gui::Impl {
 
     Va position(Call& c, const Hwnd& win, WindowPos p) {
         Scratch page(c.memory);
-        if (!(p.flags & 0x400)) {
+        if (!(p.flags & 0x400) && (win->parent || !win->message_only)) {
             c.memory.write(page.address, p);
             send(c, win, position_changing, 0, page.address);
             if (win->destroying) return 0;
@@ -1453,6 +1465,12 @@ struct Gui::Impl {
         const auto before = win->outer;
         if (p.flags & 1) { p.width = before.right - before.left; p.height = before.bottom - before.top; }
         if (p.flags & 2) { p.x = before.left; p.y = before.top; }
+        if (win->message_only && !win->parent) { // moves without a message
+            if (!valid_size(p.x, p.y, p.width, p.height)) return fail(c, 87);
+            win->outer = {p.x, p.y, p.x + p.width, p.y + p.height};
+            set_client(win, win->outer);
+            return 1;
+        }
         const bool moved = p.x != before.left || p.y != before.top;
         const bool sized = p.width != before.right - before.left || p.height != before.bottom - before.top;
         if (update_lock == win->hwnd && moved) return fail(c, 87);
@@ -2006,8 +2024,12 @@ struct Gui::Impl {
                               units.y(item.y), units.x(item.x), style, 0, item.title, item.klass, item.extended};
         };
         auto menu = parsed.menu ? menus.load(c, module, parsed.menu) : 0;
+        Word dialog_style = (frame.style | 4) & ~visible; // DS_3DLOOK
+        if (!(dialog_style & child_style) || (dialog_style & 0x400)) frame.extended |= 0x10000; // WS_EX_CONTROLPARENT
+        // DS_CONTROL: a page of another dialog, without caption and menu.
+        if (dialog_style & 0x400) dialog_style &= ~0xc80000u;
         // The template gives the client area; the frame goes around it.
-        auto outline = info(frame, owner, menu, frame.style & ~visible);
+        auto outline = info(frame, owner, menu, dialog_style);
         const auto edge = desktop::frame(outline.style, outline.extended, menu != 0);
         outline.width += edge.left + edge.right;
         outline.height += edge.top + edge.bottom;
@@ -2051,10 +2073,14 @@ struct Gui::Impl {
         std::memcpy(win->extra.data() + 8, &proc, sizeof(proc)); // DWLP_DLGPROC
         const auto initial = first_control(win);
         const auto first = initial ? initial->hwnd : 0;
+        // A modal dialog disables the top-level window of its parent, and
+        // enables it at the end even if it was disabled before.
         auto parent = window(owner);
+        if (parent) parent = window(root(parent));
         const auto old_focus = input_of(c).focus;
-        bool disable = modal && parent && !(parent->style & disabled);
-        if (disable) {
+        const bool disable = modal && parent;
+        if (disable) state.disabled_owner = parent->hwnd;
+        if (disable && !(parent->style & disabled)) {
             parent->style |= disabled;
             send(c, parent, 0x0a, 0);
         }
@@ -2070,7 +2096,7 @@ struct Gui::Impl {
         modal_pump(c, win);
         const auto result = state.result.value_or(failure);
         // The owner is enabled first, so that it becomes active again.
-        if (disable && !parent->destroying) {
+        if (disable && state.disabled_owner && !parent->destroying && (parent->style & disabled)) {
             parent->style &= ~disabled;
             send(c, parent, 0x0a, 1);
         }
@@ -2999,6 +3025,7 @@ struct Gui::Impl {
             if (!win->frozen) win->invalidate(win->area, true);
             return 0;
         }
+        if (id == 0x18d && win->list_box) return list_directory(c, win, Word(first), second); // LB_DIR
         if (win->custom) {
             if (auto result = custom_control(c, win, id, first, second)) return *result;
             if (win->destroying && id != destroy && id != nc_destroy) return 0;
@@ -3873,7 +3900,10 @@ struct Gui::Impl {
             focus_to(c, queue_of(win->thread_id).input,
                      parent && !parent->destroying && activation_root(parent) == input_of(win).active ? parent->hwnd : 0);
         }
-        if (!nonclient_only) send(c, win, destroy);
+        if (!nonclient_only) {
+            shell_notify(c, 2, win); // HSHELL_WINDOWDESTROYED
+            send(c, win, destroy);
+        }
         if (auto client = window(win->parent); client && client->mdi && client->mdi->active == win->hwnd) {
             client->mdi->active = 0;
             for (auto id : order)
@@ -4059,9 +4089,12 @@ struct Gui::Impl {
         Constructing building(constructing);
         window_classes::Binding bound;
         std::u16string title;
+        std::optional<Word> ordinal;
         try {
             bound=class_table.bind(c,info.klass,info.instance,wide,common_controls);
-            if (info.title>0xffff) title=window_classes::text(c,info.title,wide,32767);
+            if (info.title>0xffff && wide && c.memory.read<char16_t>(info.title)==0xffff)
+                ordinal=c.memory.read<char16_t>(info.title+2); // a resource of a dialog template
+            else if (info.title>0xffff) title=window_classes::text(c,info.title,wide,32767);
         } catch (const window_classes::Invalid& e) {
             if (e.code==1407 && logs_dialogs())
                 std::fprintf(stderr,"window class not registered: %s\n",info.klass<=0xffff ?
@@ -4087,7 +4120,12 @@ struct Gui::Impl {
             address=copy->address;
         };
         convert(info.klass,bound.entry->name,class_copy);
-        convert(info.title,title,title_copy);
+        if (!ordinal) convert(info.title,title,title_copy);
+        else if (!bound.entry->unicode) {
+            title_copy.emplace(c.memory,4);
+            c.memory.write(title_copy->address,std::array<std::uint8_t,4>{0xff,std::uint8_t(*ordinal),std::uint8_t(*ordinal>>8),0});
+            info.title=title_copy->address;
+        }
         std::optional<Scratch> request;
         if (mdi) {
             auto copy = *mdi;
@@ -4129,12 +4167,13 @@ struct Gui::Impl {
         // A window that is neither a child nor a popup has a caption, and
         // every top-level window clips its siblings.
         const Word kind = info.style & (child_style | 0x80000000u);
-        win->style = info.style | (kind ? 0 : 0xc00000u) | (kind == child_style ? 0 : 0x04000000u);
+        // They are added after the CBT hook, and CREATESTRUCT never shows them.
+        const Word full_style = info.style | (kind ? 0 : 0xc00000u) | (kind == child_style ? 0 : 0x04000000u);
+        const Word full_extended = window_edge(info.extended, full_style) | (kind ? 0 : 0x100u);
         info.extended = window_edge(info.extended, info.style);
-        win->extended = window_edge(info.extended, win->style);
-        const bool show = win->style & visible; // once it is complete
-        info.style = win->style;
-        win->style &= ~visible;
+        const bool show = info.style & visible; // once it is complete
+        win->style = full_style & ~visible;
+        win->extended = full_extended;
         win->instance = info.instance;
         win->menu = info.menu;
         if (child) win->parent = info.parent;
@@ -4167,28 +4206,39 @@ struct Gui::Impl {
             Scratch record(c.memory, 16);
             c.memory.write(record.address, page.address);
             c.memory.write(record.address + 8, Va{0});
+            win->style = info.style & ~visible;
+            win->extended = info.extended & ~0x80000u; // WS_EX_LAYERED comes later too
             if (next_hook(c, {&cbt, std::numeric_limits<Va>::max()}, 3, win->hwnd, record.address)) {
                 remove(c, win, true);
                 return 0;
             }
             if (win->destroying) return 0;
+            win->style = full_style & ~visible;
+            win->extended = full_extended;
+            // The hook may move and size the window.
+            const auto changed = c.memory.read<CreateInfo>(page.address);
+            info.x = changed.x, info.y = changed.y, info.width = changed.width, info.height = changed.height;
+            if (!valid_size(info.x, info.y, info.width, info.height)) { remove(c, win, true); return fail(c, 87); }
+            win->area = {0, 0, info.width, info.height};
+            win->outer = win->screen = {info.x, info.y, info.x + info.width, info.y + info.height};
         }
         order.insert(child && !(win->style & maximized) ? order.end() : order.begin(), win->hwnd);
         const Word state = child ? 0 : win->style & (minimized | maximized);
-        if (sizable(info.style)) {
-            clamp_size(limits(c, win), info.width, info.height);
+        if (sizable(win->style)) {
+            // CREATESTRUCT keeps the size the program asked for.
+            const auto wanted = std::exchange(win->outer, Rect{});
+            int width = info.width, height = info.height;
+            const auto l = limits(c, win);
             if (win->destroying) return 0;
-            if (!valid_size(info.x, info.y, info.width, info.height)) { remove(c, win, true); return fail(c, 87); }
-            win->outer = {info.x, info.y, info.x + info.width, info.y + info.height};
+            clamp_size(l, width, height);
+            win->outer = wanted;
+            if (!valid_size(info.x, info.y, width, height)) { remove(c, win, true); return fail(c, 87); }
+            win->outer = {info.x, info.y, info.x + width, info.y + height};
         }
         if (state) {
             win->normal = win->outer;
             win->outer = state_rect(c, win, state);
             if (win->destroying) return 0;
-            info.x = win->outer.left;
-            info.y = win->outer.top;
-            info.width = win->outer.right - win->outer.left;
-            info.height = win->outer.bottom - win->outer.top;
         }
         set_client(win, win->outer);
         c.memory.write(page.address, info);
@@ -4212,6 +4262,7 @@ struct Gui::Impl {
             send(c, win, wm_show_window, 1);
             show_activates(c, win);
         }
+        if (!win->destroying) shell_notify(c, 1, win); // HSHELL_WINDOWCREATED
         if (!win->destroying && (win->extended & 0x40) && parent && parent->mdi) // WS_EX_MDICHILD
             mdi_activate(c, parent, win->hwnd);
         return win->destroying ? 0 : win->hwnd;
@@ -4991,13 +5042,15 @@ struct Gui::Impl {
             if (bottom) return left ? 16 : right ? 17 : 15;         // HTBOTTOMLEFT, HTBOTTOMRIGHT, HTBOTTOM
             return left ? 10 : 11;                                  // HTLEFT, HTRIGHT
         }
-        const int caption = int(desktop::system_metric(4, screen_bounds()));
+        const bool tool = win->extended & 0x80; // a small caption with only a close button
+        const int caption = int(desktop::system_metric(tool ? 51 : 4, screen_bounds()));
         if ((win->style & 0xc00000) == 0xc00000 && at.y < whole.top + edge.top + caption) {
             if (!(win->style & 0x80000)) return 2;                  // HTCAPTION
-            const int button = int(desktop::system_metric(30, screen_bounds())) * 2;
+            const int button = int(desktop::system_metric(tool ? 52 : 30, screen_bounds()));
             const int from_right = (whole.right - edge.right - 1 - at.x) / button;
-            if (at.x < whole.left + edge.left + button / 2) return 3; // HTSYSMENU
+            if (!tool && at.x < whole.left + edge.left + caption) return 3; // HTSYSMENU
             if (!from_right) return 20;                             // HTCLOSE
+            if (tool) return 2;
             if (from_right == 1 && (win->style & 0x30000)) return 9; // HTMAXBUTTON
             if (from_right == 2 && (win->style & 0x30000)) return 8; // HTMINBUTTON
             return 2;
@@ -5628,7 +5681,7 @@ struct Gui::Impl {
             info.border_y = Word(edge.top);
             info.style = win->style;
             info.extended = win->extended;
-            info.status = root(win) == input_of(win).active ? 1 : 0; // WS_ACTIVECAPTION
+            info.status = win->hwnd == input_of(win).active ? 1 : 0; // WS_ACTIVECAPTION
             info.type = std::uint16_t(win->atom);
             info.version = 0x0400;
             c.memory.write(c.arg(1), &info, 60);
@@ -7105,6 +7158,15 @@ struct Gui::Impl {
             case 0x22: // WM_CHILDACTIVATE
                 mdi_activate(c, client, win->hwnd);
                 return done(0);
+            case 0x24: { // WM_GETMINMAXINFO: the client area fills the MDI client
+                default_proc(c, win, id, first, second, ansi);
+                auto l = c.memory.read<Limits>(second);
+                const auto edge = nonclient(win);
+                l.size = {client->area.right + edge.left + edge.right, client->area.bottom + edge.top + edge.bottom};
+                l.position = {-edge.left, -edge.top};
+                c.memory.write(second, l);
+                return done(0);
+            }
             case 0x07: // WM_SETFOCUS
                 if (client->mdi->active != win->hwnd) mdi_activate(c, client, win->hwnd);
                 break;
@@ -8578,8 +8640,7 @@ struct Gui::Impl {
             if (win->parent || is_child(win->style)) return reparent(c, win, value);
             if (value == desktop::window) value = 0;
             if (const auto next = window(value)) {
-                value = root(next);
-                for (auto w = window(value); w; w = window(w->owner))
+                for (auto w = next; w; w = window(w->owner))
                     if (w == win) return fail(c, 87);
             } else if (value) return fail(c, 1400);
             win->owner = value;
@@ -9519,6 +9580,11 @@ struct Gui::Impl {
         if (name == "EndDialog") {
             if (!win->dialog || !win->dialog->modal || win->destroying) return fail(c, 87);
             win->dialog->result = c.arg(1);
+            if (const auto owner = window(std::exchange(win->dialog->disabled_owner, Va{}));
+                owner && !owner->destroying && (owner->style & disabled)) {
+                owner->style &= ~disabled;
+                send(c, owner, 0x0a, 1);
+            }
             return 1;
         }
         if (name == "MapDialogRect") {
@@ -9533,8 +9599,15 @@ struct Gui::Impl {
         if (name == "IsDialogMessageW" || name == "IsDialogMessageA") return dialog_key(c,win,c.arg(1),name.ends_with('A'));
         if (name == "SetWindowTextW" || name=="SetWindowTextA")
             return send(c,win,set_text,0,c.arg(1),name.ends_with('A'));
-        if (name == "GetWindowTextW" || name=="GetWindowTextA")
+        if (name == "GetWindowTextW" || name=="GetWindowTextA") {
+            // The buffer starts out empty. A bad one gives no text.
+            if (int(c.arg(2)) <= 0) return 0;
+            try {
+                if (name.ends_with('A')) c.memory.write(c.arg(1), std::uint8_t{});
+                else c.memory.write(c.arg(1), char16_t{});
+            } catch (const MemoryFault&) { return fail(c, 998); }
             return send(c,win,get_text,Word(c.arg(2)),c.arg(1),name.ends_with('A'));
+        }
         // The stored caption, without sending WM_GETTEXT to the window.
         if (name == "InternalGetWindowText") return copy_text(c,c.arg(1),int(c.arg(2)),win->title);
         if (name == "GetWindowTextLengthW" || name=="GetWindowTextLengthA")
@@ -9625,7 +9698,7 @@ struct Gui::Impl {
             name == "GetUpdateRect" || name == "GetUpdateRgn") return damage(name, c, win);
         if (name == "InvalidateRect" || name == "ValidateRect") {
             const auto rect = c.arg(1) ? c.memory.read<Rect>(c.arg(1)) : win->area;
-            if (name == "InvalidateRect") win->invalidate(rect, Word(c.arg(2)) != 0);
+            if (name == "InvalidateRect") redraw(c, win, regions::rectangle(rect), Word(c.arg(2)) ? 5 : 1);
             else {
                 subtract(win->dirty, rect);
                 if (win->dirty.empty()) win->erase = false;

@@ -311,8 +311,8 @@ static void dpi(void) {
     CHECK(!SetThreadDpiAwarenessContext(0) && GetThreadDpiAwarenessContext()==(handle)0x6011);
     CHECK(GetSystemMetricsForDpi(11,144)==48 && GetSystemMetricsForDpi(12,192)==64);
     rect r={0,0,100,80};
-    CHECK(AdjustWindowRectExForDpi(&r,0x40000,0,0,192) && box(r,-16,-16,116,96));
-    CHECK(!AdjustWindowRectExForDpi(&r,0x40000,0,0,0) && box(r,-16,-16,116,96));
+    CHECK(AdjustWindowRectExForDpi(&r,0x40000,0,0,192) && box(r,-12,-12,112,92));
+    CHECK(!AdjustWindowRectExForDpi(&r,0x40000,0,0,0) && box(r,-12,-12,112,92));
 }
 
 static void open_desktop(void) {

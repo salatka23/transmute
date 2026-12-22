@@ -1559,8 +1559,8 @@ struct Bitmaps::Impl {
             // WORD-aligned rows; AND 1 with XOR 0 is transparent.
             const bool cursor = name == "CreateCursor";
             const int w = int(c.arg(cursor ? 3 : 1)), h = int(c.arg(cursor ? 4 : 2));
-            const int depth = cursor ? 1 : int(c.arg(4));
-            if (!cursor && Word(c.arg(3)) != 1) throw Invalid{};
+            const int depth = cursor ? 1 : int(c.arg(4) & 0xff); // planes and depth are BYTEs
+            if (!cursor && (c.arg(3) & 0xff) != 1) throw Invalid{};
             if (!valid(w, h) || !c.arg(5) || !c.arg(6)) throw Invalid{};
             auto and_plane = read_image(c.memory, c.arg(5), w, -h, 1, 16);
             auto xor_plane = read_image(c.memory, c.arg(6), w, -h, depth, 16);
