@@ -1704,7 +1704,7 @@ All are in `tests/win64/multimedia` and run under both engines. Each script make
 | `win64_m6_media_web` | byte streams, films, songs and transmissions from a web server that the test starts on the loopback interface |
 | `win64_m6_media_midi`, `win64_midi_tests` | notes, streams, callbacks and MCI on the MIDI output |
 | `win64_m6_media_evr` | a presenter and a mixer of the program in the EVR, as a filter and as a media sink: every picture with its time |
-| `win64_m6_media_amstream` | a film fetched picture by picture into a DirectDraw surface, with the sound played or fetched into memory |
+| `win64_m6_media_amstream` | an AVI and an MPEG-1 film fetched picture by picture into a DirectDraw surface, with the sound played or fetched into memory |
 | `win64_m6_media_dsound`, `xaudio2`, `wasapi` | the checksum of every frame that reaches the output |
 
 ### Programs

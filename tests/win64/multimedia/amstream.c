@@ -52,7 +52,13 @@ static u32 begin(int with_renderer) {
     CHECK(!CALL(streams, 16, W("C:\\film.avi"), with_renderer ? 0u : 4u)); // without a clock when nothing plays
     CHECK(!CALL(streams, 4, &primary_video, &stream) && !CALL(stream, 0, &iid_draw_stream, &video));
     CALL(stream, 2);
-    CHECK(!CALL(video, 9, &d, 0, 0, 0) && d.width == width && d.height == height && d.format[3] == 32);
+    CHECK(!CALL(video, 9, &d, 0, 0, 0) && d.width == width && d.height == height);
+    if (d.format[3] != 32) { // the decoder must agree to other pixels
+        const u32 wanted[8] = {32, 0x40, 0, 32, 0xff0000, 0xff00, 0xff, 0};
+        for (int i = 0; i < 8; ++i) d.format[i] = wanted[i];
+        d.flags = 0x1000;
+        CHECK(!CALL(video, 10, &d, 0) && !CALL(video, 9, &d, 0, 0, 0) && d.width == width && d.height == height && d.format[3] == 32);
+    }
     d.flags |= 1, d.caps = 0x840; // offscreen in system memory
     CHECK(!CALL(draw, 6, &d, &surface, 0) && !CALL(video, 13, surface, 0, 0u, &picture));
     CHECK(!CALL(picture, 8, &back, 0) && back == surface);
@@ -110,7 +116,7 @@ static u32 reader(void) {
     heard = CreateFileW(W("C:\\heard"), 0x40000000, 0, 0, 2, 0x80, 0);
     CHECK(heard != (handle)-1);
     CHECK(!CALL(streams, 4, &primary_audio, &stream) && !CALL(stream, 0, &iid_audio_stream, &audio) && !CALL(audio, 9, &wave));
-    CHECK(wave.tag == 1 && wave.channels == 2 && wave.rate == 44100 && wave.bits == 16);
+    CHECK(wave.tag == 1 && wave.bits == 16);
     CHECK(!CoCreateInstance(&class_audio_data, 0, 1, &iid_audio_data, (void**)&data));
     CHECK(!CALL(data, 3, piece, sound, 0u) && !CALL(data, 7, &wave) && !CALL(audio, 11, data, 0u, &sample));
     CHECK(!CALL(streams, 7, 1u));
