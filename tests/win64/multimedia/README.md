@@ -82,8 +82,8 @@ record exactly what the device played.
 
 ## Device contract
 
-The runtime exposes one offline output, and no capture, MIDI or mixer
-devices. Device 0 and `WAVE_MAPPER` select the same sink. It takes PCM of
+The runtime exposes one offline output and one MIDI output that ends in it,
+and no capture, MIDI input or mixer devices. Device 0 and `WAVE_MAPPER` select the same sink. It takes PCM of
 8 to 32 bits and IEEE float, mono or stereo; `WAVE_MAPPER` also takes what
 the ACM can decode to PCM.
 

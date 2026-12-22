@@ -1640,6 +1640,7 @@ The multimedia DLLs of Windows, written from Microsoft's public documentation an
 |---|---|
 | `core`, `registry`, `guest_file`, `media.hpp` | Exports, COM objects, events, threads and files. New exports go into a table `{library, name, function}` that `core.cpp` lists. They may belong to another DLL, and `Route::Media` finds them |
 | `wave`, `winmm`, `mmio`, `mci`, `player`, `mpeg_clip` | winmm. `wave.hpp` is the one offline output that every API ends in |
+| `midi`, `midi_synth` | One MIDI output with streams and MCI's sequencer: the DLS synthesizer of macOS (AudioToolbox), rendered into the offline output |
 | `vfw`, `drawdib`, `mciwnd`, `capture`, `acm`, `avifile`, `avi`, `video_codecs`, `audio_codecs` | msvfw32, avicap32, msacm32, avifil32 and the codecs Windows installs: MS RLE, Video 1, uncompressed YUV; PCM, ADPCM, G.711, GSM 6.10 |
 | `dinput` | One keyboard and one mouse, fed by the event script, the shown window and the guest's own `SendInput`. Exclusive use hides the pointer and keeps the messages of the device away |
 | `controllers`, `controllers_host.mm`, `xinput`, `dinput_pad`, `joystick` | Game controllers, which XInput, DirectInput and winmm all show as an Xbox 360 pad |
@@ -1679,6 +1680,10 @@ Changes outside `media/`:
 - **COM.** `CoIncrementMTAUsage`, the implicit multithreaded apartment and aggregation errors that are left to the class.
 - **kernel32.** `__C_specific_handler`, `MapViewOfFile` rounding of its size to pages, `GetTempFileName` without a prefix, the debug information of `InitializeCriticalSectionEx`.
 - **Others.** comctl32 ordinal 6, `newdev.dll`, `StringFromGUID2`, `capCreateCaptureWindow`, a null GUID or prefix where Windows allows one. msvcrt's `operator new` comes from the heap and throws `bad_alloc`.
+- **Exceptions.** A callback of an unwind with `STATUS_UNWIND_CONSOLIDATE` runs with the target frame as its caller, so an exception thrown from a catch of a C++ runtime inside the program does not walk the dead frames again (DOSBox-X). An FH4 catch without a frame handler of its own is cleaned up by the function around it (foobar2000). `throw;` may be active in 64 catches at once.
+- **Input of related threads.** Windows of two threads that are parent and child, or owner and owned, share focus, activation and capture as if by `AttachThreadInput` (SDL 1). In event scripts `wait MS` holds the next action back, and a thread that waits for one window gets the actions for it.
+- **Consoles.** `CONIN$` and `CONOUT$` open with any disposition from 1 to 4.
+- **C runtime.** `setvbuf` works on a stream in use (HandBrake).
 - **Windows.** A new child window is linked to its siblings after `WM_NCCREATE`, so that MFC's splitter does not find itself while it is made.
 - `runtime/multimedia.*` and `runtime/media_timers.*` are gone. `media/` replaces it.
 
@@ -1697,6 +1702,7 @@ All are in `tests/win64/multimedia` and run under both engines. Each script make
 | `win64_m6_media_foundation`, `codecs`, `record`, `play` | source resolver, transforms, reader and writer, session and MFPlay |
 | `win64_m6_media_directshow` | playback, still picture, sample grabber, AVI capture |
 | `win64_m6_media_web` | byte streams, films, songs and transmissions from a web server that the test starts on the loopback interface |
+| `win64_m6_media_midi`, `win64_midi_tests` | notes, streams, callbacks and MCI on the MIDI output |
 | `win64_m6_media_evr` | a presenter and a mixer of the program in the EVR, as a filter and as a media sink: every picture with its time |
 | `win64_m6_media_amstream` | a film fetched picture by picture into a DirectDraw surface, with the sound played or fetched into memory |
 | `win64_m6_media_dsound`, `xaudio2`, `wasapi` | the checksum of every frame that reaches the output |
@@ -1711,6 +1717,18 @@ Survey cases (`python3 -B tests/win64/corpus/apps.py build-clr/transmute-win64 P
 | mpg123 1.32.10 `out123`, `out123-wave`, `out123-wasapi` | not run | one second of tone through winmm (44,111 frames) and WASAPI (44,100) |
 | MPC-HC 2.3.7, `mpchc`, `mpchc-play` | not run with a film | plays an AVI file through LAV Filters and DirectShow: about 54,000 frames of sound, 16 presents |
 | OpenMPT 1.31.15, `openmpt`, `openmpt-play` | stopped in `CSplitterWnd` | opens and closes, and opens a module. **Playing needs `WM_CHILDACTIVATE` for the shown MDI child**, which `feat/gui-apps` has; with an equivalent change here it played 732,942 frames |
+| FFmpeg 9.1, `ffmpeg-encode`, `ffmpeg-mf`, `ffplay` | not run; `h264_mf` refused its input type | encodes H.264 and AAC with its own encoders and with Media Foundation's (PSNR 36 dB); ffplay shows and plays the film (15 presents, 44,641 frames) |
+| mpv, `mpv-play`, `mpv-exclusive` | not run; stopped at `ole32!GetErrorInfo` | plays the film through Direct3D 9 and WASAPI, shared (43,659 frames) and exclusive (44,100) |
+| HandBrake CLI, `handbrake-encode` | not run; stopped at `setvbuf` | encodes to MKV with x264 |
+| VLC 3.0.24, `vlc-play` | not run with a film; stopped at `msvcrt!_wfindfirst` | plays the film (14 presents, 27,513 frames). It draws no text on the picture: DirectWrite gives it no stream for a font of the Mac |
+| DOSBox-X, `dosboxx` | not run; an exception at the end | runs a DOS command that writes a file, and ends |
+| ScummVM 2026.4.0 with Lure of the Temptress, `scummvm-lure` | not run | plays the intro: 312 presents, 872,739 frames |
+| Chocolate Doom with Freedoom, `chocolate-doom` | not run; closing the window did nothing | 599 presents, 1,662,129 frames of music and effects |
+| OpenTTD 16.0 with OpenMSX, `openttd` | not run; no music without MIDI | 1,677,832 frames of music |
+| foobar2000 2.26.4, by hand | not run; stopped at `_set_purecall_handler`, later hung at the end of a song | plays WAV, MP3, FLAC and Ogg files, exit 0 |
+| MPC-HC 2.8.7, by hand | not run | plays the film: 101 presents, 182,023 frames |
+| OBS Studio 33.0.3, by hand | not run | does not start here for want of Direct3D 11 parts; starts with the runner of `feat/d3d11-12` |
+| Kodi 21.3 | not run | does not start: `wsdapi.dll`, `CONCRT140`, names of MSVCP140, `pdh`, `IcmpSendEcho`, Direct3D 11 |
 | VLC 3.0.21 with a WAV file, by hand | not run with sound | `--aout` directsound, waveout and mmdevice play all of it |
 | SDL 1.2.15 with its directx driver, by hand | `dinput.dll` was missing | draws, plays through DirectSound and gets key and mouse events |
 
@@ -1754,13 +1772,13 @@ A film in WMV 9 nearly always has WMA sound, so a VC-1 decoder alone gives pictu
 - **DirectShow:** `IAMTimeline`, the ASF reader and writer, more than one stream in the VMR and the EVR, overlays, MPEG-2 files, script interfaces (`IMediaControl::AddSourceFilter`, `get_FilterCollection`). `RenderFile` connects a null renderer that is already in the graph to the undecoded stream.
 - **Media Foundation over HTTP:** `mf_http.cpp` makes requests through WinINet for http, https, httpd, httpsd and mms, keeps what has come in a temporary file without a name, and asks a server that can send parts for the part it needs. It loads nothing ahead of what is read, so `IMFByteStreamBuffering` is not offered. MPEG audio and AAC from a network are indexed as they play: their length comes from the Xing or VBRI header or from the size of the first frame. An ASF file is still read to its end when it is opened, and so is an MP4 file whose `moov` box comes last on a server without ranges. Shoutcast metadata and playlists (HLS, ASX) are not understood.
 - **Media Foundation:** WMV and WMA, third-party byte stream handlers, HEVC in the MP4 writer. The sink writer never slows down its caller. The test programs mf and mfsrcsnk have races of their own, which show under load: mf.c:7633 closes a session and shuts its source down without waiting, and the timed-out wait in mfsrcsnk.c leaves a `BeginGetEvent` behind that can take the first event of the second start (lines 579 to 594). Delays of 30 to 50 ms in the test's favour or against it turn both on and off.
-- **Sound:** exclusive mode and capture in WASAPI, `ISpatialAudioClient`, `IDeviceTopology`; WMA and XMA in XAudio2, its versions before 2.7 and XACT; reverb presets in DirectSound.
-- **Input:** an exclusive keyboard still sends key messages, and an exclusive mouse does not hide the pointer. There is no joystick and no force feedback.
-- **MCI:** no CD, MIDI or recording device.
+- **Sound:** capture in WASAPI other than by loopback, DirectMusic (dmusic, dmime, dmsynth, dmloader), `ISpatialAudioClient`, `IDeviceTopology`; WMA and XMA in XAudio2, its versions before 2.7 and XACT; reverb presets in DirectSound.
+- **Input:** see the list under Design.
+- **MCI:** no CD or recording device. There is no MIDI input.
 
 ## Current blockers and next steps
 
-1. Expand process and thread control. Snapshots currently show this guest, live local threads and known direct children with primary-thread visibility. The suspended child regression first stopped at `CreateProcessW` with flags `0x08000404`. Guest threads now support nested `SuspendThread`/`ResumeThread` (maximum 127, `ERROR_SIGNAL_REFRAINED` beyond it), self-suspension, and `GetThreadContext`/`SetThreadContext` for the control, integer, segment and floating-point groups of the AMD64 `CONTEXT`. A suspended thread stops at a guest instruction boundary or inside a thread-API wait, and edits apply when the last suspension is released. Debug registers read as zero, `CONTEXT_XSTATE` is rejected, and a thread blocked in another native service (for example a pipe read) is reached only when that service returns. Current gaps include `vcruntime140_1.dll!__CxxFrameHandler4`.
+1. Expand process and thread control. Snapshots currently show this guest, live local threads and known direct children with primary-thread visibility. The suspended child regression first stopped at `CreateProcessW` with flags `0x08000404`. Guest threads now support nested `SuspendThread`/`ResumeThread` (maximum 127, `ERROR_SIGNAL_REFRAINED` beyond it), self-suspension, and `GetThreadContext`/`SetThreadContext` for the control, integer, segment and floating-point groups of the AMD64 `CONTEXT`. A suspended thread stops at a guest instruction boundary or inside a thread-API wait, and edits apply when the last suspension is released. Debug registers read as zero, `CONTEXT_XSTATE` is rejected, and a thread blocked in another native service (for example a pipe read) is reached only when that service returns.
 2. Broaden graphics, COM and managed library support. Current CLI support is a subset of IL and BCL with unsigned sibling assemblies. The runtime has no managed finalization or resurrection. The C# collector tests are separate from native x64 JIT tests. File dialogs remain scripted without hooks or custom templates.
 3. Broaden compatibility beyond the survey in `tests/win64/corpus/survey.py`. Add programs to `scripts/win64/fetch-survey.sh` and fix the first failure of each; `--trace` reports failed `GetProcAddress` lookups. Open items: a low-address layout for images without high-entropy ASLR, launching programs from outside the prefix with their real directory, the networking gaps listed above, and interactive console input.
 4. Profile real application throughput. Warm JIT medians were 8.779% for ripgrep, 2.956% for SQLite and 3.182% for Node at `3437a35d`. Flat guest memory then made warm ripgrep 1.85–2.32×, SQLite 1.41× and Node 1.58× faster (see above). Next: inline SIMD memory operands and persist ordered translations. Reduce block dispatch, dynamic-code churn and VM overhead. Verify on older macOS releases and additional Apple Silicon models when available. Only one physical Apple M1 has been exercised.
