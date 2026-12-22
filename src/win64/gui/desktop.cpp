@@ -18,6 +18,7 @@ constexpr std::string_view names[]{
     "IsThemeActive", "IsAppThemed",
     "GetSystemMetrics", "GetSystemMetricsForDpi", "GetDpiForSystem", "GetDoubleClickTime", "GetCaretBlinkTime",
     "GetSysColor", "GetSysColorBrush", "SystemParametersInfoW", "SystemParametersInfoA",
+    "SystemParametersInfoForDpi", "GetAutoRotationState",
     "MonitorFromPoint", "MonitorFromRect", "GetMonitorInfoW", "GetMonitorInfoA",
     "SetRect", "SetRectEmpty", "IsRectEmpty", "CopyRect", "EqualRect", "PtInRect",
     "OffsetRect", "InflateRect", "IntersectRect", "UnionRect", "SubtractRect", "AdjustWindowRectEx",
@@ -82,7 +83,16 @@ struct Metrics {
 static_assert(sizeof(Metrics<char16_t>) == 504 && sizeof(Metrics<char>) == 344);
 
 template<class Char>
-bool parameters(Call& c, Rect bounds) {
+struct IconMetrics {
+    Word size{};
+    int horizontal{75}, vertical{75}, wrap{1};
+    LogFont<Char> font{};
+};
+static_assert(sizeof(IconMetrics<char16_t>) == 108 && sizeof(IconMetrics<char>) == 76);
+
+template<class Char>
+bool parameters(Call& c, Rect bounds, unsigned resolution = dpi) {
+    const auto fit = [&](LogFont<Char>& font) { font.height = -int(scale(unsigned(-font.height), resolution)); };
     auto action = Word(c.arg(0)), size = Word(c.arg(1));
     auto dest = c.arg(2);
     auto& m = c.memory;
@@ -93,11 +103,26 @@ bool parameters(Call& c, Rect bounds) {
         Metrics<Char> data;
         if ((size != sizeof(data) && size != sizeof(data) - 4) || m.read<Word>(dest) != size) return false;
         data.size = size;
+        for (auto value : {&data.scroll_width, &data.scroll_height, &data.caption_width, &data.caption_height,
+                           &data.small_width, &data.small_height, &data.menu_width, &data.menu_height, &data.padding})
+            *value = int(scale(unsigned(*value), resolution));
+        for (auto font : {&data.caption, &data.small, &data.menu, &data.status, &data.message}) fit(*font);
         m.write(dest, &data, size);
+        return true;
+    }
+    case 0x2d: { // SPI_GETICONMETRICS
+        IconMetrics<Char> data;
+        if ((size && size != sizeof(data)) || m.read<Word>(dest) != sizeof(data)) return false;
+        data.size = sizeof(data);
+        data.horizontal = int(scale(unsigned(data.horizontal), resolution));
+        data.vertical = int(scale(unsigned(data.vertical), resolution));
+        fit(data.font);
+        m.write(dest, data);
         return true;
     }
     case 0x1f: { // SPI_GETICONTITLELOGFONT
         LogFont<Char> font;
+        fit(font);
         if (size && size < sizeof(font)) return false;
         m.write(dest, font);
         return true;
@@ -331,6 +356,18 @@ std::optional<Va> dispatch(std::string_view name, Call& c, Rect bounds) {
         if (name.ends_with('W') ? monitor_info<char16_t>(c, bounds) : monitor_info<char>(c, bounds)) return 1;
         c.error(c.arg(0) == monitor ? 87 : 1461);
         return 0;
+    }
+    if (name == "SystemParametersInfoForDpi") { // the three with metrics or fonts
+        const Word action = Word(c.arg(0)), resolution = Word(c.arg(4));
+        if ((action == 0x29 || action == 0x2d || action == 0x1f) && resolution && resolution <= 65535 &&
+            parameters<char16_t>(c, bounds, resolution)) return 1;
+        c.error(87);
+        return 0;
+    }
+    if (name == "GetAutoRotationState") { // AR_NOSENSOR | AR_NOT_SUPPORTED
+        if (!c.arg(0)) { c.error(87); return 0; }
+        c.memory.write(c.arg(0), Word(0x30));
+        return 1;
     }
     if (name.starts_with("SystemParametersInfo")) {
         if (name.ends_with('W') ? parameters<char16_t>(c, bounds) : parameters<char>(c, bounds)) return 1;

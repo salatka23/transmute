@@ -299,16 +299,16 @@ static void snapshot(int width,int height,int saved_width,int saved_height) {
 
 static void dpi(void) {
     CHECK(!IsProcessDPIAware() && GetDpiForSystem()==96);
-    CHECK(GetThreadDpiAwarenessContext()==(handle)-1 && !IsValidDpiAwarenessContext(0));
+    CHECK(GetThreadDpiAwarenessContext()==(handle)0x6010 && !IsValidDpiAwarenessContext(0));
     CHECK(!SetProcessDpiAwarenessContext((handle)-6) && GetLastError()==87);
     CHECK(SetProcessDPIAware() && IsProcessDPIAware());
     CHECK(!SetProcessDpiAwarenessContext((handle)-3) && GetLastError()==5);
-    CHECK(GetThreadDpiAwarenessContext()==(handle)-2 && IsValidDpiAwarenessContext((handle)-5));
+    CHECK(GetThreadDpiAwarenessContext()==(handle)0x6011 && IsValidDpiAwarenessContext((handle)-5));
     CHECK(GetAwarenessFromDpiAwarenessContext((handle)-5)==0 && GetAwarenessFromDpiAwarenessContext((handle)-2)==1);
     CHECK(GetAwarenessFromDpiAwarenessContext((handle)-4)==2 && GetAwarenessFromDpiAwarenessContext(0)==-1);
     CHECK(!AreDpiAwarenessContextsEqual((handle)-3,(handle)-4) &&
           AreDpiAwarenessContextsEqual((handle)-4,(handle)-4));
-    CHECK(!SetThreadDpiAwarenessContext(0) && GetThreadDpiAwarenessContext()==(handle)-2);
+    CHECK(!SetThreadDpiAwarenessContext(0) && GetThreadDpiAwarenessContext()==(handle)0x6011);
     CHECK(GetSystemMetricsForDpi(11,144)==48 && GetSystemMetricsForDpi(12,192)==64);
     rect r={0,0,100,80};
     CHECK(AdjustWindowRectExForDpi(&r,0x40000,0,0,192) && box(r,-16,-16,116,96));
@@ -367,7 +367,7 @@ static void cursor(void) {
 static u64 proc(handle h,u32 id,u64 first,u64 second) {
     if (id==0x7e) { // WM_DISPLAYCHANGE, re-enter USER32 while the mode is live.
         CHECK(h==frame && first==32 && (int)(second&0xffff)==GetSystemMetrics(0));
-        CHECK((int)(second>>16)==GetSystemMetrics(1) && GetThreadDpiAwarenessContext()==(handle)-4);
+        CHECK((int)(second>>16)==GetSystemMetrics(1) && GetThreadDpiAwarenessContext()==(handle)0x22);
         ++notifications;
     }
     return DefWindowProcW(h,id,first,second);
@@ -377,11 +377,11 @@ static void windows(void) {
     cls.instance=GetModuleHandleW(0);
     cls.class_name=W("TransmuteDisplay");
     cls.proc=proc;
-    CHECK(RegisterClassW(&cls) && SetThreadDpiAwarenessContext((handle)-4)==(handle)-2);
+    CHECK(RegisterClassW(&cls) && SetThreadDpiAwarenessContext((handle)-4)==(handle)0x80006011);
     frame=CreateWindowExW(0,cls.class_name,0,0x90000000,100,150,90,60,0,0,cls.instance,0);
     child=CreateWindowExW(0,W("Static"),0,0x50000000,7,8,50,24,frame,(handle)42,cls.instance,0);
-    CHECK(frame && child && SetThreadDpiAwarenessContext((handle)-2)==(handle)-4);
-    CHECK(GetWindowDpiAwarenessContext(frame)==(handle)-4 && !GetWindowDpiAwarenessContext((handle)22));
+    CHECK(frame && child && SetThreadDpiAwarenessContext((handle)-2)==(handle)0x22);
+    CHECK(GetWindowDpiAwarenessContext(frame)==(handle)0x22 && !GetWindowDpiAwarenessContext((handle)22));
     point p={3,4};
     CHECK(MapWindowPoints(child,desktop,&p,1)==(158<<16|107) && at(p,110,162));
     CHECK(MapWindowPoints(desktop,child,&p,1) && at(p,3,4));
@@ -415,7 +415,7 @@ static void changes(void) {
     a.width=1280;
     a.height=720;
     CHECK(!ChangeDisplaySettingsExA(ADAPTER,&a,0,FULLSCREEN,0) && notifications==1);
-    CHECK(GetThreadDpiAwarenessContext()==(handle)-2 && GetCursorPos(&p) && at(p,1279,719));
+    CHECK(GetThreadDpiAwarenessContext()==(handle)0x6011 && GetCursorPos(&p) && at(p,1279,719));
     CHECK(GetClipBox(dc,&r)==2 && box(r,4,5,1280,720) && RestoreDC(dc,-1));
     CHECK(PeekMessageW(&m,child,0x7e,0x7e,1) && m.w==32 && m.l==(720<<16|1280));
     snapshot(1280,720,1920,1080);

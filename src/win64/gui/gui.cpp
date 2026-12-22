@@ -3566,7 +3566,7 @@ struct Gui::Impl {
     }
 
     Va deliver(Call& c, const Hwnd& win, Word id, Va first, Va second,bool ansi=false) {
-        desktop::Awareness::Scope dpi_scope(awareness, win->dpi_context);
+        desktop::Awareness::Scope dpi_scope(awareness, c.thread_id(), win->dpi_context);
         ++stats.messages;
         if (id == paint && std::exchange(win->frame_dirty, false)) {
             send(c, win, 0x85, 1);
@@ -3998,8 +3998,8 @@ struct Gui::Impl {
         if (!child && info.menu && !menus.contains(info.menu)) return fail(c, 1401);
         if (!child && !info.menu && bound.data.menu) info.menu = menus.load(c, info.instance, bound.data.menu);
         auto win = std::make_shared<Window>(c.process_id(),c.thread_id());
-        if (!awareness.process) awareness.process = Va(-1);
-        win->dpi_context = awareness.current();
+        if (!awareness.process) awareness.process = desktop::Awareness::unaware;
+        win->dpi_context = awareness.current(c.thread_id());
         win->registration = bound.entry;
         win->serial = ++created;
         handles::Pending hwnd(table, handles::Kind::user);
@@ -8259,6 +8259,7 @@ struct Gui::Impl {
         case close: remove(c, win); return 0;
         case nc_calc_size: {
             // The first rectangle is the new window; make it the client area.
+            if (!second) return 0;
             auto r = c.memory.read<Rect>(second);
             const auto edge = nonclient(win);
             r = {r.left + edge.left, r.top + edge.top, r.right - edge.right, r.bottom - edge.bottom};
@@ -9080,7 +9081,7 @@ struct Gui::Impl {
             if (name.starts_with("GetWindowLong"))
                 return int(c.arg(1)) == -16 ? 0x96000000 : 0; // WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
             if (name == "GetDpiForWindow") return desktop::dpi;
-            if (name == "GetWindowDpiAwarenessContext") return Va(-2);
+            if (name == "GetWindowDpiAwarenessContext") return desktop::Awareness::system;
             if (name == "MonitorFromWindow") return desktop::monitor;
             if (name == "GetClassNameA") return narrow_text(c, c.arg(1), int(c.arg(2)), u"#32769");
             if (name == "GetClassNameW") return copy_text(c, c.arg(1), int(c.arg(2)), u"#32769");
