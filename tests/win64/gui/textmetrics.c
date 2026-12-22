@@ -121,9 +121,13 @@ int entry(void) {
     if (family_offset < 232 || family_offset >= otm_size || *(u16*)(otm + family_offset) != 'A') return 19;
     if (GetOutlineTextMetricsA(dc, sizeof(otm), otm) == 0 || otm[*(u64*)(otm + 200)] != 'A') return 20;
 
-    // Host font tables never cross into the guest.
-    const u32 head_tag = 'h' | 'e' << 8 | 'a' << 16 | 'd' << 24;
-    if (GetFontData(dc, head_tag, 0, 0, 0) != 0xffffffff || GetFontData(dc, 0, 0, 0, 0) != 0xffffffff) return 21;
+    // A few tables describe a host font. Its outlines and its file never
+    // cross into the guest.
+    const u32 head_tag = 'h' | 'e' << 8 | 'a' << 16 | 'd' << 24, glyf_tag = 'g' | 'l' << 8 | 'y' << 16 | 'f' << 24;
+    u8 head[54] = {0};
+    if (GetFontData(dc, head_tag, 0, 0, 0) != sizeof(head) || GetFontData(dc, head_tag, 0, head, sizeof(head)) != sizeof(head) ||
+        head[12] != 0x5f || head[15] != 0xf5) return 21;
+    if (GetFontData(dc, glyf_tag, 0, 0, 0) != 0xffffffff || GetFontData(dc, 0, 0, 0, 0) != 0xffffffff) return 21;
 
     // Placement: advances add up to the returned width.
     static const u16 word[] = {'W', 'a', 'v', 'e'};

@@ -276,6 +276,19 @@ bool simple(char32_t ch) {
 
 } // namespace
 
+std::uint16_t symbol_glyph(const void* font, unsigned byte) {
+    const auto look = [&](UniChar code) {
+        CGGlyph found{};
+        CTFontGetGlyphsForCharacters(static_cast<CTFontRef>(font), &code, &found, 1);
+        return std::uint16_t(found);
+    };
+    const auto own = look(UniChar(0xf000 + byte));
+    if (own) return own;
+    // The host's Symbol is encoded in Unicode instead.
+    const auto code = symbol_unicode(byte);
+    return code ? look(UniChar(code)) : 0;
+}
+
 Face::~Face() { if (descriptor) CFRelease(descriptor); }
 Realized::~Realized() { if (font) CFRelease(font); }
 

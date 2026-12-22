@@ -16,7 +16,7 @@
 // Font faces by the names Windows programs use: the families installed on
 // the host and the fonts a guest supplies itself. Host files and tables stay
 // inside this module and its callers; only a guest font's own bytes are ever
-// handed back to the guest.
+// handed back to the guest, and descriptions of host faces that are made here.
 namespace transmute::win64::offscreen {
 
 struct PathElement {
@@ -91,6 +91,12 @@ std::shared_ptr<Face> describe_host(const void* descriptor);
 // names alone opens no font.
 std::vector<std::u16string> family_names();
 std::vector<FacePtr> family_faces(const std::u16string& name);
+
+// One of the tables that describe a host face: names, metrics, characters and
+// widths, made from what GDI reports. Empty for every other table.
+std::vector<std::uint8_t> described_table(const FacePtr& face, std::uint32_t tag);
+// The glyph for a byte in the encoding of a symbol font (a CTFontRef).
+std::uint16_t symbol_glyph(const void* font, unsigned byte);
 
 // A face at a size in device pixels.
 struct Realized {

@@ -1367,12 +1367,16 @@ Va query_text(std::string_view name, Call& c, TextTarget& t) {
     if (name.starts_with("GetGlyphOutline")) return glyph_outline(c, font, f, name.ends_with('W'));
     if (name == "GetFontData") {
         // (dc, table or 0, offset, buffer, size). Only a font the guest
-        // supplied itself is available; host files never cross over.
-        if (!face.face || !face.face->file) return fail(c, 50, gdi_error);
-        const auto& bytes = face.face->file->bytes;
+        // supplied itself is available; host files never cross over, and
+        // a few tables describe their faces instead.
         const Word given = Word(c.arg(1)), offset = Word(c.arg(2)), size = Word(c.arg(4));
+        const bool own = face.face && face.face->file;
+        const auto described = own ? std::vector<std::uint8_t>{} : offscreen::fonts::described_table(face.face, __builtin_bswap32(given));
+        if (!own && described.empty()) return fail(c, 50, gdi_error);
+        const auto& bytes = own ? face.face->file->bytes : described;
         sfnt::Bytes data = bytes;
-        if (given == 0x66637474) data = bytes; // "ttcf"
+        if (!own) data = described;
+        else if (given == 0x66637474) data = bytes; // "ttcf"
         else if (given) {
             const auto found = sfnt::table(bytes, face.face->index, __builtin_bswap32(given));
             if (!found) return gdi_error;

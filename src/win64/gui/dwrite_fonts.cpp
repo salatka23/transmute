@@ -575,8 +575,9 @@ Va FontFace::method(Call& c, unsigned facet, unsigned slot) {
         put(c, 4, Va{});
         put(c, 5, Word{});
         const auto name = word(c, 1);
-        if (!d.face->file) return ok; // the host's own fonts keep their tables
-        const auto bytes = d.table(__builtin_bswap32(name));
+        // The host's own fonts keep their tables, and get some descriptive ones.
+        const auto bytes = d.face->file ? d.table(__builtin_bswap32(name))
+                                        : offscreen::fonts::described_table(d.face, __builtin_bswap32(name));
         if (bytes.empty()) return ok;
         auto [it, fresh] = tables.try_emplace(name);
         if (fresh) {
