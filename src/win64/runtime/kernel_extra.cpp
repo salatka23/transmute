@@ -33,7 +33,7 @@ constexpr Name extra_names[]{
     "EnumResourceNamesW","EnumResourceNamesA","EnumResourceNamesExW","EnumResourceNamesExA",
     "EnumResourceLanguagesW","EnumResourceLanguagesA","EnumResourceLanguagesExW","EnumResourceLanguagesExA",
     "SearchPathW","SearchPathA","SetSearchPathMode","NeedCurrentDirectoryForExePathW",
-    "NeedCurrentDirectoryForExePathA","ReadProcessMemory","WriteProcessMemory","VirtualLock",
+    "NeedCurrentDirectoryForExePathA","VirtualLock",
     "GetSystemTimeAdjustment","SetSystemTimeAdjustment","SetSystemTime","SetLocalTime",
     "SetThreadLocale","GetThreadLocale","HeapCompact","HeapQueryInformation","HeapSummary",
     "FoldStringW","FoldStringA",
@@ -346,27 +346,6 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
             const auto exe = text(c.arg(0));
             if (exe.find(u'\\') != Text::npos) return 1;
             return !env_.get(u"NoDefaultCurrentDirectoryInExePath");
-        }
-        if (name == "ReadProcessMemory" || name == "WriteProcessMemory") {
-            if (!self(c.arg(0))) throw Fail{5};
-            const auto size = c.arg(3);
-            const bool write = name.starts_with("Write");
-            const auto from = write ? c.arg(2) : c.arg(1), to = write ? c.arg(1) : c.arg(2);
-            std::vector<std::uint8_t> buffer(4096);
-            Va done = 0;
-            try {
-                while (done < size) {
-                    const auto n = std::min<Va>(buffer.size(),size-done);
-                    m.read(from+done,buffer.data(),n);
-                    m.write(to+done,buffer.data(),n);
-                    done += n;
-                }
-            } catch (const MemoryFault&) {
-                if (c.arg(4)) m.write<Va>(c.arg(4),done);
-                throw Fail{299}; // ERROR_PARTIAL_COPY
-            }
-            if (c.arg(4)) m.write<Va>(c.arg(4),done);
-            return 1;
         }
         if (name == "VirtualLock") {
             // Guest pages are never paged out by the runtime; locking only

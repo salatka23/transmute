@@ -43,6 +43,7 @@ inline Dword status_of(unsigned error) {
     case 998: return nt::access_violation;
     case 1006: return 0xc0000098; // STATUS_FILE_INVALID
     case 1132: return 0xc0000220; // STATUS_MAPPED_ALIGNMENT
+    case 1314: return no_privilege;
     case 1338: return 0xc0000079; // STATUS_INVALID_SECURITY_DESCR
     default: return 0xc0000001;
     }

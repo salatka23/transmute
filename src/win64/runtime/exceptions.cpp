@@ -116,7 +116,7 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
             std::shared_lock lock(addresses_mutex_);
             auto service = services_.find(va);
             return service != services_.end() && !service->second.unavailable &&
-                   service->second.name == "__C_specific_handler";
+                   service->second.name.starts_with("__C_specific_handler");
         },
         [this,&t](Va va, std::span<const Va> args) {
             const auto result = t.call(va,args);
@@ -135,7 +135,17 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
             }
             return result;
         },
-        [&t](Cpu& frame) { return t.unwind_bridge(frame); }
+        [&t](Cpu& frame) { return t.unwind_bridge(frame); },
+        [this](Va va) {
+            std::shared_lock lock(addresses_mutex_);
+            const auto service = services_.find(va);
+            return service != services_.end() && service->second.name == "__C_specific_handler_noexcept";
+        },
+        [this,&t] {
+            Call c(memory_,{});
+            signals_.dispatch("terminate",c,t,streams_);
+            if (t.exited) throw GuestTransfer(t.cpu);
+        }
     };
 }
 

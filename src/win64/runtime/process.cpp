@@ -321,6 +321,7 @@ struct ProcessApi::Impl {
     std::array<std::optional<Dword>,3> standard{inherit,inherit,inherit};
     std::array<Va,3> assigned{0x100,0x101,0x102};
     Va parameters{};
+    std::array<Va,2> narrow_startup{}; // title and desktop, for GetStartupInfoA
 
     Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env, bool wait_children,
          CompletionPorts* ports)
@@ -834,6 +835,31 @@ struct ProcessApi::Impl {
         return 1;
     }
 
+    // The part of a STARTUPINFO that its reader in the child can use. The CRT's
+    // private data (lpReserved2) names handles of this process and stays here.
+    darwin::StartupFields startup_fields(Memory& m, Va startup, bool wide, const std::u16string& image) {
+        darwin::StartupFields fields;
+        const auto text = [&](Va address) {
+            Call call(m,std::span<const Va>{});
+            auto value = wide ? call.wide(address) : utf16(call.narrow(address));
+            if (value.size() > 32766) throw FileError(87,"STARTUPINFO text too long");
+            return value;
+        };
+        m.read(startup+32,fields.values.data(),32);
+        fields.values[8] = m.read<std::uint16_t>(startup+64);
+        const auto title = m.read<Va>(startup+24), desktop = m.read<Va>(startup+16);
+        fields.title = title ? text(title) : image;
+        // Without a name the child uses its parent's desktop.
+        fields.desktop = desktop ? text(desktop) : parameters ? unicode_string(m,parameters+0xc0) : u"";
+        return fields;
+    }
+
+    static std::u16string unicode_string(Memory& m, Va descriptor) {
+        std::u16string text(m.read<std::uint16_t>(descriptor)/2,0);
+        if (!text.empty()) m.read(m.read<Va>(descriptor+8),text.data(),2*text.size());
+        return text;
+    }
+
     Va launch(Call& call, bool wide) {
         auto& m = call.memory;
         auto arg = [&](unsigned i) { return call.arg(i); };
@@ -842,9 +868,11 @@ struct ProcessApi::Impl {
             return wide ? call.wide(arg(i)) : utf16(call.narrow(arg(i)));
         };
         auto application = text(0), command = text(1);
-        if (application.empty()) {
+        if (arg(0) && application.empty()) throw FileError(3, "empty application name");
+        const bool searched = application.empty();
+        if (searched) {
             auto args = split_command_line(command);
-            if (args.empty() || args.front().empty()) throw FileError(87, "empty child command");
+            if (args.empty() || args.front().find_first_not_of(u' ') == std::u16string::npos) throw FileError(87, "empty child command");
             application = std::move(args.front());
             auto last = application.substr(application.find_last_of(u"\\/") + 1);
             if (last.find(u'.') == last.npos) application += u".exe";
@@ -865,12 +893,22 @@ struct ProcessApi::Impl {
         auto process_flags = inheritance(m, arg(2)), thread_flags = inheritance(m, arg(3));
         const auto startup = arg(8), info = arg(9);
         check_buffer(m, info, 24);
+        m.write(info,std::array<Va,3>{});
         // Windows reads the whole STARTUPINFO whatever cb says; only a null pointer fails.
         if (!startup) throw FileError(87, "invalid STARTUPINFO");
         auto cwd = arg(7) ? files.absolute(text(7)) : files.current_directory();
-        if (!(files.info(cwd).attributes & 0x10)) throw FileError(267, "invalid child working directory");
+        bool directory{};
+        try { directory = files.info(cwd).attributes & 0x10; } catch (const FileError&) {}
+        if (!directory) throw FileError(267, "invalid child working directory");
 
-        auto image = files.open(application, 0x80000000u, 1, 3);
+        const auto image = [&] {
+            try { return files.open(application, 0x80000000u, 1, 3); }
+            catch (const FileError& e) {
+                // A command line that names no possible file names no file.
+                if (searched && e.code == 123) throw FileError(2, "invalid program name");
+                throw;
+            }
+        }();
         check_image(*image);
         const auto creation = Dword(arg(5));
         const auto job_list = inherited_jobs(creation, (creation & 0x80000u) && m.read<Dword>(startup) >= 112
@@ -904,7 +942,8 @@ struct ProcessApi::Impl {
             arguments.push_back(route);
         }
         const auto [id,channel] = identifiers.process(files);
-        auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),id,channel,
+        auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),
+                                          startup_fields(m,startup,wide,image_path),id,channel,
                                           suspended || debugged);
         if (!(children.size() & 31)) std::erase_if(children,[](const auto& entry) { return entry.second.process.expired(); });
         Va process{}, thread{};
@@ -1026,11 +1065,19 @@ struct ProcessApi::Impl {
             return 1;
         }
         if (name == "GetStartupInfoA" || name == "GetStartupInfoW") {
-            std::array<Dword, 26> startup{};
-            startup[0] = 104;
-            startup[15] = 0x100;
-            for (Dword i = 0; i < 3; ++i) startup[20 + i * 2] = 0x100 + i;
-            call.memory.write(handle, startup);
+            auto& m = call.memory;
+            const bool wide = name.ends_with('W');
+            if (!parameters) throw FileError(6,"no process parameters");
+            std::array<Va,13> startup{104};
+            const auto text = [&](Va descriptor, Va narrow) {
+                return wide ? m.read<Va>(descriptor+8) : narrow;
+            };
+            startup[2] = text(parameters+0xc0,narrow_startup[1]);
+            startup[3] = text(parameters+0xb0,narrow_startup[0]);
+            m.read(parameters+0x88,&startup[4],32);
+            startup[8] = m.read<std::uint16_t>(parameters+0xa8);
+            m.read(parameters+0x20,&startup[10],24);
+            m.write(handle,startup);
             return 0;
         }
         auto information = [&](Dword& flags) -> std::optional<Va> {
@@ -1243,7 +1290,10 @@ std::optional<Va> ProcessApi::query_process(Call& call) {
     } catch (const MemoryFault&) { return access_violation; }
     return Va{0};
 }
-void ProcessApi::bind_parameters(Va parameters) { impl_->parameters = parameters; }
+void ProcessApi::bind_parameters(Va parameters, std::array<Va,2> narrow) {
+    impl_->parameters = parameters;
+    impl_->narrow_startup = narrow;
+}
 void ProcessApi::set_console_subsystem(bool console) {
     std::lock_guard lock(impl_->mutex);
     impl_->console_subsystem = console;
@@ -1268,6 +1318,15 @@ std::optional<unsigned> ProcessApi::standard_stream(Va handle) const {
     const auto it = impl_->handles.find(handle);
     if (it == impl_->handles.end() || it->second.stream < 0) return std::nullopt;
     return unsigned(it->second.stream);
+}
+
+std::optional<ProcessApi::Remote> ProcessApi::remote(Va handle) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto it = impl_->handles.find(handle);
+    if (it == impl_->handles.end()) return std::nullopt;
+    const auto& object = it->second;
+    if (object.pipe || object.job || object.console || object.stream >= 0) return std::nullopt;
+    return Remote{object.child,object.thread,object.access};
 }
 
 void ProcessApi::bind_names(ObjectNames& names) { impl_->names = &names; }

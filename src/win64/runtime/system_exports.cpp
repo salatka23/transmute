@@ -185,7 +185,7 @@ bool Runtime::system_export(Name library, Name name) {
         (name=="__CxxFrameHandler3" || name=="_CxxThrowException")) return true;
     if (library == "vcruntime140_1.dll") return name == "__CxxFrameHandler4";
     if (library == "vcruntime140.dll") {
-        constexpr Name runtime[]{"__intrinsic_setjmp","_setjmp","_setjmpex","longjmp","memcpy","memmove","memset","memcmp","__C_specific_handler","wcsstr",
+        constexpr Name runtime[]{"__intrinsic_setjmp","_setjmp","_setjmpex","longjmp","memcpy","memmove","memset","memcmp","__C_specific_handler","__C_specific_handler_noexcept","wcsstr",
                                  "memchr","strchr","strrchr","strstr","wcschr","wcsrchr",
                                  "__std_type_info_compare","__std_type_info_name","__std_type_info_destroy_list",
                                  "__std_exception_copy","__std_exception_destroy","__std_terminate","_purecall"};

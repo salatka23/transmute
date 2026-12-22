@@ -1,0 +1,5 @@
+split and joined
+replaced by memory
+replaced by views
+page aligned views
+address requirements

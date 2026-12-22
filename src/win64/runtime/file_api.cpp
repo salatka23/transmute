@@ -18,6 +18,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <variant>
 
 namespace transmute::win64 {
@@ -49,7 +50,7 @@ constexpr std::string_view plain[]{
     "GetFileInformationByHandleEx", "SetFileInformationByHandle", "GetVolumeInformationByHandleW",
     "SetFileTime", "FindClose", "FindFirstStreamW", "FindNextStreamW", "GetLogicalDrives", "DeviceIoControl",
     "MapViewOfFile", "MapViewOfFileEx", "UnmapViewOfFile", "FlushViewOfFile",
-    "NtUnmapViewOfSection", "NtUnmapViewOfSectionEx", "ZwUnmapViewOfSection", "NtQuerySection",
+    "NtUnmapViewOfSection", "ZwUnmapViewOfSection", "NtQuerySection",
     "SetFileApisToOEM", "SetFileApisToANSI", "AreFileApisANSI",
     "FileTimeToSystemTime", "SystemTimeToFileTime", "FileTimeToDosDateTime", "DosDateTimeToFileTime",
     "FileTimeToLocalFileTime", "LocalFileTimeToFileTime", "CompareFileTime", "GetTimeZoneInformation",
@@ -340,13 +341,12 @@ unsigned section_rights(unsigned protection) {
     }
 }
 
+// What FILE_MAP_* asks of the section. Writing includes reading, FILE_MAP_COPY
+// reads the section, and anything else yields a view without access.
+bool copies(unsigned flags) { return (flags & ~0x20u) == 1; }
 unsigned view_rights(unsigned flags) {
-    const auto execute = (flags & 0x20) ? Execute : None;
-    switch (flags & ~0x20u) {
-    case 1: case 4: return Read | execute; // copy-on-write requires read access
-    case 2: case 6: case 0xf001f: return Read | Write | execute;
-    default: throw FileError(87,"invalid view access");
-    }
+    const auto rights = flags & 2 ? Read | Write : (flags & 4) || copies(flags) ? unsigned(Read) : unsigned(None);
+    return rights && (flags & 0x20) ? rights | Execute : rights;
 }
 
 } // namespace
@@ -364,6 +364,7 @@ struct FileApi::Impl {
     ObjectNames own_names;
     ObjectNames* names{&own_names}; // the process's, once bound
     std::map<Va, std::shared_ptr<MemoryView>> views;
+    std::set<Va> placed; // the views that took the place of a placeholder
     Va next_handle{first_handle}, next_view{view_base};
     Dword next_temp{};
     bool ansi{true}; // both virtual code pages use UTF-8
@@ -442,7 +443,7 @@ struct FileApi::Impl {
         }
         request.flags = create ? inherit_flag(r,1) : Dword(r.dword(1) != 0);
         if (create) {
-            request.file = r.arg(0);
+            request.file = r.arg(0) ? r.arg(0) : ~Va{};
             request.size = (Va{r.dword(3)} << 32) | r.dword(4);
             request.protection = r.dword(2);
         } else request.access = view_rights(r.dword(0));
@@ -497,10 +498,7 @@ struct FileApi::Impl {
     Va section(std::string_view op, Request r) {
         auto& m = r.call.memory;
         if (op == "UnmapViewOfFile") {
-            auto it = views.find(r.arg(0));
-            if (it == views.end()) throw FileError(487, "unknown file view");
-            m.unmap(it->first, it->second->bytes().size());
-            views.erase(it);
+            unmap_view(m,r.arg(0));
             return 1;
         }
         if (op == "FlushViewOfFile") {
@@ -513,21 +511,44 @@ struct FileApi::Impl {
             return 1;
         }
         if (op.ends_with("FileMapping")) return section_handle(op == "CreateFileMapping",r);
-        const auto& handle = get<SectionHandle>(r.arg(0));
+        ViewRequest view;
+        view.section = r.arg(0);
+        view.access = r.dword(1);
+        view.offset = (Va{r.dword(2)} << 32) | r.dword(3);
+        view.bytes = r.arg(4);
+        view.address = op == "MapViewOfFileEx" ? r.arg(5) : 0;
+        return map_view(m,view);
+    }
+
+    Va map_view(Memory& m, const ViewRequest& r) {
+        const auto& handle = get<SectionHandle>(r.section);
         auto& object = *handle.section;
-        const auto access = view_rights(r.dword(1));
-        if (access & ~handle.rights) throw FileError(5,"view access denied");
-        const auto offset = (Va{r.dword(2)} << 32) | r.dword(3);
-        if (offset & 65535) throw FileError(1132,"unaligned view offset");
-        if (offset >= object.size() || r.arg(4) > object.size()-offset) throw FileError(87,"invalid view range");
-        const auto bytes = r.arg(4) ? r.arg(4) : object.size()-offset;
+        const auto access = view_rights(r.access);
+        // A view for no access still needs a section that can be read.
+        if ((access ? access : unsigned(Read)) & ~handle.rights) throw FileError(5,"view access denied");
+        const auto alignment = r.replaces ? page_size : Va{65536};
+        const auto offset = r.offset;
+        if ((offset | r.address) & (alignment-1)) throw FileError(1132,"unaligned view");
+        if (offset >= object.size() || r.bytes > object.size()-offset) throw FileError(87,"invalid view range");
+        const auto bytes = r.bytes ? r.bytes : object.size()-offset;
         const auto length = (bytes + page_size - 1) & ~(page_size - 1);
-        auto base = op == "MapViewOfFileEx" ? r.arg(5) : 0;
+        const bool copy = copies(r.access);
+        const auto rights = access | (copy ? Write : None);
+        auto base = r.address;
+        if (r.replaces) {
+            auto view = object.view(offset,bytes,rights,copy);
+            const auto place = [&] { m.map_view(base,rights,view); views.emplace(base,view); };
+            if (!r.replaces->replace_placeholder(base,length,place)) throw FileError(487,"no such placeholder");
+            placed.insert(base);
+            return base;
+        }
         if (base) {
-            if (base & 65535) throw FileError(1132,"unaligned view address");
             if (base >= service_base || length > service_base-base) throw FileError(487,"invalid view address");
             const auto gap = m.region(base);
             if (gap.allocation_base || gap.end-base < length) throw FileError(487,"view address conflict");
+        } else if (r.within) {
+            base = r.within->first->free_range(length,r.within->second);
+            if (!base) throw FileError(8,"no address for the view");
         } else {
             auto find = [&](Va start, Va end) -> Va {
                 while (start < end && length <= end-start) {
@@ -542,14 +563,27 @@ struct FileApi::Impl {
             if (!base) throw FileError(8,"file mapping address space exhausted");
             next_view = (base + length + 65535) & ~Va{65535};
         }
-        const bool copy = (r.dword(1) & ~0x20u) == 1;
-        const auto rights = access | (copy ? Write : None);
         auto view = object.view(offset,bytes,rights,copy);
         try { m.map_view(base,rights,view); }
         catch (const MemoryFault&) { throw FileError(487,"view address conflict"); }
         try { views.emplace(base,std::move(view)); }
         catch (...) { m.unmap(base,length); throw; }
         return base;
+    }
+
+    // With `holder`, a placeholder takes the place of the view.
+    // Any address inside a view names it.
+    void unmap_view(Memory& m, Va address, VirtualMemory* holder = nullptr) {
+        auto it = views.upper_bound(address);
+        if (it == views.begin() || address - (--it)->first >= it->second->bytes().size())
+            throw FileError(487, "unknown file view");
+        const auto base = it->first;
+        if ( (holder && !placed.contains(base))) throw FileError(487, "unknown file view");
+        const auto length = it->second->bytes().size();
+        if (holder) holder->restore_placeholder(base,length,[&] { m.unmap(base,length); });
+        else m.unmap(base,length);
+        placed.erase(base);
+        views.erase(it);
     }
 
     Va search(std::string_view op, Request r) {
@@ -1094,6 +1128,16 @@ std::shared_ptr<void> FileApi::file_identity(Va handle) {
     return std::get<OpenFile>(it->second).state;
 }
 
+Va FileApi::map_view(Memory& memory, const ViewRequest& request) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->map_view(memory,request);
+}
+
+void FileApi::unmap_view(Memory& memory, Va address, VirtualMemory* holder) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->unmap_view(memory,address,holder);
+}
+
 std::optional<FileApi::SectionInfo> FileApi::section_info(Va handle) {
     std::lock_guard lock(impl_->mutex);
     const auto it = impl_->handles.find(handle);
@@ -1183,13 +1227,11 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
             return 1;
         }
         std::unique_lock lock(impl_->mutex);
-        if (op.ends_with("UnmapViewOfSection") || op == "NtUnmapViewOfSectionEx") {
+        if (op.ends_with("UnmapViewOfSection")) {
             // Views of this process only; another process's address space
             // is not visible here (STATUS_NOT_MAPPED_VIEW).
             if (call.arg(0) != UINT64_MAX) return 0xc0000019u;
-            const std::array<Va,1> args{call.arg(1)};
-            Call unmap(call.memory,args);
-            try { impl_->invoke("UnmapViewOfFile", Request{unmap, false}); }
+            try { impl_->unmap_view(call.memory,call.arg(1)); }
             catch (const FileError&) { return 0xc0000019u; }
             return 0;
         }
@@ -1203,7 +1245,9 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
             if (Dword(call.arg(1)) == 1) return 0xc0000049u; // STATUS_SECTION_NOT_IMAGE
             if (Dword(call.arg(1)) != 0) return 0xc0000003u;
             if (Dword(call.arg(3)) < 24) return 0xc0000004u;
-            const std::array<Va,3> basic{0, Va{0x08000000u}, section.size()};
+            const bool file = section.of_file(); // SEC_FILE, or SEC_COMMIT in whole pages
+            const std::array<Va,3> basic{0, file ? 0x800000u : 0x8000000u,
+                                         file ? section.size() : (section.size()+page_size-1) & ~(page_size-1)};
             try {
                 call.memory.write(call.arg(2),basic);
                 if (call.arg(4)) call.memory.write<Va>(call.arg(4),24);

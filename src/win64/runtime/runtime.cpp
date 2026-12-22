@@ -2,6 +2,7 @@
 #include "win64/runtime/service_table.hpp"
 #include "win64/abi/cxx_eh.hpp"
 #include "win64/runtime/text.hpp"
+#include "win64/host/darwin/process.hpp"
 #include "win64/runtime/fallback_services.hpp"
 #include "win64/runtime/nt_io.hpp"
 #include "win64/runtime/urls.hpp"
@@ -123,13 +124,17 @@ Runtime::Runtime(Launch options)
 
 void Runtime::environment() {
     shared_data_ = std::make_unique<SharedUserData>(memory_);
-    memory_.map(peb,0x40000,Read|Write);
+    memory_.map(peb,0x70000,Read|Write);
     memory_.write(peb+0x20,parameters);
     env_.initialize(parameters,options_.environment);
     memory_.write(peb+0x30,VirtualMemory::process_heap);
     memory_.write<unsigned>(peb+0xb8,4);
     memory_.write<unsigned>(peb+0x2c0,1); // SessionId, as ProcessIdToSessionId reports it
     memory_.write<unsigned>(peb+0x118,10);
+    memory_.write<unsigned>(peb+0x124,2); // OSPlatformId: VER_PLATFORM_WIN32_NT
+    memory_.write<std::int64_t>(peb+0xc0,-30ll*24*3600*10000000); // CriticalSectionTimeout: 30 days
+    // Default heap segment reserve and commit, and decommit thresholds.
+    memory_.write(peb+0xc8,std::array<Va,4>{0x100000,0x2000,0x10000,0x1000});
     memory_.write<std::uint16_t>(peb+0x120,19045);
     // External tools get a synthetic drive-root name. Programs installed
     // inside the prefix retain their full guest path, independent of cwd.
@@ -170,7 +175,22 @@ void Runtime::environment() {
     const auto image_ansi = utf8(image_name_);
     memory_.write(process_strings+0x20000,image_ansi.c_str(),image_ansi.size()+1);
     for (unsigned i=0; i<3; ++i) memory_.write<Va>(parameters+0x20+8*i,0x100+i);
-    process_.bind_parameters(parameters);
+    // The window fields of STARTUPINFO, and its strings in both widths.
+    auto startup = darwin::inherited_startup().value_or(
+        darwin::StartupFields{{0,0,0,0,0,0,0,0x100,0},image_name_,u"WinSta0\\Default"});
+    memory_.write(parameters+0x88,startup.values);
+    std::array<Va,2> narrow{};
+    constexpr std::array<std::array<Va,3>,2> places{{{0xb0,0x40000,0x50000},{0xc0,0x68000,0x6a000}}};
+    for (unsigned i=0; i<2; ++i) {
+        auto& text = i ? startup.desktop : startup.title;
+        if (i) text.resize(std::min<std::size_t>(text.size(),0xfff));
+        unicode(parameters+places[i][0],peb+places[i][1],text);
+        auto ansi_text = utf8(text);
+        ansi_text.resize(std::min<std::size_t>(ansi_text.size(),i ? 0x3fff : 0x17fff));
+        narrow[i] = peb+places[i][2];
+        memory_.write(narrow[i],ansi_text.c_str(),ansi_text.size()+1);
+    }
+    process_.bind_parameters(parameters,narrow);
 }
 
 void Runtime::setup_thread(GuestThread& t, unsigned id) {
@@ -193,12 +213,16 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
     t.cpu.tsc_aux = threads_.virtual_processor((slot-1)&7);
     t.cpu.gpr[Rsp] = stack+size;
     t.cpu.rflags = 0x202;
+    t.cpu.x87.control = 0x27f; // the x64 ABI starts programs with 53-bit precision
     memory_.write(teb+8,stack+size);
     memory_.write(teb+0x10,t.stack.guard+page_size);
     memory_.write(teb+0x1478,allocation);
     memory_.write(teb+0x30,teb);
     memory_.write<Va>(teb+0x40,ProcessApi::current_id());
     memory_.write<Va>(teb+0x48,id);
+    memory_.write(teb+0x7d8,std::array<Va,2>{ProcessApi::current_id(),id}); // RealClientId
+    memory_.write<std::uint16_t>(teb+0x125a,2*261); // StaticUnicodeString over StaticUnicodeBuffer
+    memory_.write(teb+0x1260,teb+0x1268);
     memory_.write(teb+0x58,teb+0x3000);
     memory_.write(teb+0x60,peb);
     memory_.write(teb+0x1780,teb+0x12000);
@@ -214,6 +238,18 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
             thread.stack.exhausted=true;
             memory_.write(thread.cpu.gs_base+16,thread.stack.bottom);
             code=0xc00000fd; // STATUS_STACK_OVERFLOW
+        } else if (code==0x80000001 && info.size()==2) {
+            // A stack the program made and named in the TEB grows as on
+            // Windows: the guard page below the limit moves down.
+            const auto teb = thread.cpu.gs_base, guard = info[1] & ~Va{page_size-1};
+            if (guard+page_size==memory_.read<Va>(teb+16) && guard>memory_.read<Va>(teb+0x1478)+page_size) {
+                const std::array<Va,4> next{guard-page_size,page_size,0x1000,0x104}; // MEM_COMMIT, guarded
+                Call commit(memory_,next);
+                if (vm_.dispatch("VirtualAlloc",commit).value_or(0)) {
+                    memory_.write(teb+16,guard);
+                    return true;
+                }
+            }
         }
         return raise(thread,SehException{code,0,address,{info.begin(),info.end()}});
     };
@@ -280,6 +316,7 @@ std::uint32_t Runtime::run() try {
         const auto primary = ProcessApi::current_id()+1;
         setup_thread(main_,primary);
         threads_.attach(main_);
+        const auto context = await_parent();
         load(main_,"ntdll.dll",true);
         const auto base = load(main_,options_.image.filename().string(),true,true);
         auto& exe = modules_.at(base);
@@ -292,7 +329,18 @@ std::uint32_t Runtime::run() try {
         // A CLI-only PE32+ may have no native bootstrap. Enter the same
         // service through the ABI so nested P/Invoke sees a valid guest stack.
         const auto entry = exe.image->entry_rva();
-        value = entry ? main_.call(base+entry,options_.entry_args,false)
+        // A parent may have moved the first thread before it started.
+        const auto* first = context ? service_index_.find(context->rip) : nullptr;
+        if (context && !(first && first->name == "RtlUserThreadStart")) {
+            auto start = main_.cpu;
+            const auto teb = start.gs_base;
+            const auto processor = start.tsc_aux;
+            start = *context;
+            start.gs_base = teb;
+            start.tsc_aux = processor;
+            value = main_.enter(start);
+        } else if (context) value = main_.call(context->gpr[Rcx],std::array<Va,1>{context->gpr[Rdx]},false);
+        else value = entry ? main_.call(base+entry,options_.entry_args,false)
                       : main_.call(register_service("mscoree.dll","_CorExeMain"),{},false);
         if (main_.exited && !stopping_) {
             // An explicit thread exit does not terminate other threads.
@@ -356,7 +404,7 @@ bool Runtime::supports(std::string_view name) {
         "RtlAddVectoredExceptionHandler","RtlRemoveVectoredExceptionHandler",
         "RaiseException","RtlRaiseException","DebugBreak","RtlLookupFunctionEntry","RtlLookupFunctionTable","RtlVirtualUnwind","RtlCaptureContext",
         "RtlUnwind","RtlUnwindEx","RtlRestoreContext",
-        "SetUnhandledExceptionFilter","UnhandledExceptionFilter","__C_specific_handler","TlsAlloc","TlsFree","TlsGetValue",
+        "SetUnhandledExceptionFilter","UnhandledExceptionFilter","__C_specific_handler","__C_specific_handler_noexcept","TlsAlloc","TlsFree","TlsGetValue",
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||

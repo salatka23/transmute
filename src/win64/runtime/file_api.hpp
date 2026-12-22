@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/memory.hpp"
+#include "win64/runtime/vm.hpp"
 #include "win64/runtime/wait_source.hpp"
 
 #include <optional>
@@ -52,6 +53,19 @@ public:
     std::shared_ptr<void> file_identity(Va handle);
     struct SectionInfo { Va size; unsigned protection, rights; std::shared_ptr<void> object; };
     std::optional<SectionInfo> section_info(Va handle);
+    // One view of a section. `access` holds FILE_MAP_* bits. The view takes
+    // the place of a placeholder in `replaces`, or the first free addresses
+    // within the limits of `within`. Throws FileError.
+    struct ViewRequest {
+        Va section{}, offset{}, bytes{}, address{};
+        unsigned access{};
+        VirtualMemory* replaces{};
+        std::optional<std::pair<VirtualMemory*,VirtualMemory::Placement>> within{};
+    };
+    Va map_view(Memory& memory, const ViewRequest& request);
+    // `holder` keeps the addresses as a placeholder; only a view that took
+    // the place of one can become one again.
+    void unmap_view(Memory& memory, Va address, VirtualMemory* holder = nullptr);
     // Guest environment lookup for GetTempPath.
     using Variables = std::function<std::optional<std::u16string>(std::u16string_view)>;
     void bind_environment(Variables variables);

@@ -401,6 +401,21 @@ private:
     Va register_service(std::string_view library, std::string_view name, bool unavailable = false);
     void dispatch(GuestThread& thread);
     std::optional<Va> system_api(std::string_view name, Call& call, GuestThread& thread);
+    Va next_service_ = service_base;
+    void add_service(Va address, std::string_view library, std::string_view name, bool unavailable);
+    void adopt_service(Va address, std::string_view library, std::string_view name, bool unavailable);
+
+    // child_control.cpp: a child answers its parent, and a suspended one
+    // waits for its start. Returns the context the parent gave it, if any.
+    struct Premapped { PeImage image; Va base; };
+    std::optional<Premapped> premapped_;
+    Va map_image(const PeImage& image, const std::string& name);
+    void premap_image();
+    std::optional<Cpu> await_parent();
+    std::vector<std::uint8_t> answer_parent(std::span<const std::uint8_t> request);
+    struct ParentServer;
+    // Last: it stops before anything it answers about goes away.
+    std::shared_ptr<ParentServer> parent_server_;
 };
 
 } // namespace transmute::win64

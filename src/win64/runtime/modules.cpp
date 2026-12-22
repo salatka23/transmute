@@ -200,6 +200,40 @@ void Runtime::notify(GuestThread& t, Module& m, unsigned reason, bool terminatin
     if (!attaching) callbacks();
 }
 
+// Maps an image at its preferred base, or elsewhere when that is taken.
+Va Runtime::map_image(const PeImage& image, const std::string& name) {
+    auto base = image.preferred_base();
+    auto free_at = [&](Va address) {
+        if (address < 0x10000 || address >= service_base || image.size() > service_base - address) return false;
+        const auto region = memory_.region(address);
+        return !region.allocation_base && region.end - address >= image.size();
+    };
+    if (!free_at(base)) {
+        if (!image.relocatable()) throw LoadError(487,"fixed PE base collision for " + name);
+        while (!free_at(next_base_)) {
+            if (next_base_ >= 0x10000000000) throw LoadError(8,"guest module space exhausted");
+            next_base_ += 0x10000;
+        }
+        base = next_base_;
+        next_base_ += (image.size() + Va{0xffff}) & ~Va{0xffff};
+        ++stats_.relocations;
+    }
+    if (options_.trace) std::fprintf(stderr,"  map %s at 0x%llx size 0x%llx\n",name.c_str(),
+        static_cast<unsigned long long>(base),static_cast<unsigned long long>(image.size()));
+    image.map(memory_,base);
+    vm_.register_image(base,image.size());
+    return base;
+}
+
+// The parent of a suspended child finds its image in place, unbound.
+void Runtime::premap_image() {
+    auto image = PeImage::load(child_image_source(options_.image));
+    if (image.is_dll()) throw std::runtime_error("unexpected PE image type");
+    const auto base = map_image(image,options_.image.filename().string());
+    memory_.write(peb+0x10,base);
+    premapped_.emplace(Premapped{std::move(image),base});
+}
+
 Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool main,
                  unsigned search_flags, Module* importer, bool managed_reference) {
     std::lock_guard lock(modules_mutex_);
@@ -244,7 +278,11 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         return base;
     }
 
-    if (main) {
+    if (main && premapped_) {
+        mod.path = image_name_;
+        mod.image.emplace(std::move(premapped_->image));
+        mod.base = premapped_->base;
+    } else if (main) {
         mod.path = image_name_;
         mod.image.emplace(PeImage::load(child_image_source(options_.image)));
     } else if (replaced != options_.d3d_libraries.end()) {
@@ -258,28 +296,9 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         mod.image.emplace(std::move(library->image));
     }
     if (main == mod.image->is_dll()) throw std::runtime_error("unexpected PE image type for " + name);
-    mod.base = mod.image->preferred_base();
-    auto free_at = [&](Va address) {
-        if (address < 0x10000 || address >= service_base || mod.image->size() > service_base - address)
-            return false;
-        const auto region = memory_.region(address);
-        return !region.allocation_base && region.end - address >= mod.image->size();
-    };
-    if (!free_at(mod.base)) {
-        if (!mod.image->relocatable()) throw LoadError(487,"fixed PE base collision for " + name);
-        while (!free_at(next_base_)) {
-            if (next_base_ >= 0x10000000000) throw LoadError(8,"guest module space exhausted");
-            next_base_ += 0x10000;
-        }
-        mod.base = next_base_;
-        next_base_ += (mod.image->size() + Va{0xffff}) & ~Va{0xffff};
-        ++stats_.relocations;
-    }
+    if (!main || !premapped_) mod.base = map_image(*mod.image,name);
+    if (main) premapped_.reset();
     const auto base = mod.base;
-    if (options_.trace) std::fprintf(stderr,"  map %s at 0x%llx size 0x%llx\n",name.c_str(),
-        static_cast<unsigned long long>(base),static_cast<unsigned long long>(mod.image->size()));
-    mod.image->map(memory_,base);
-    vm_.register_image(base,mod.image->size());
     if (main) {
         image_base_ = base;
         version_.set_image(image_name_,memory_,base,mod.image->resource_directory());
@@ -503,14 +522,25 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
 
 Va Runtime::register_service(std::string_view library, std::string_view name, bool unavailable) {
     std::lock_guard lock(addresses_mutex_);
-    if (services_.size() >= (return_pc-service_base)/16)
-        throw std::runtime_error("Win64 service table exhausted");
-    const Va address = service_base + 16 * services_.size();
+    if (next_service_ >= return_pc) throw std::runtime_error("Win32 service table exhausted");
+    const Va address = std::exchange(next_service_,next_service_+16);
+    add_service(address,library,name,unavailable);
+    return address;
+}
+
+void Runtime::add_service(Va address, std::string_view library, std::string_view name, bool unavailable) {
     const auto item = services_.emplace(address,Service{std::string(library),std::string(name),unavailable,
         unavailable || options_.trace ? nullptr : HotServices::find(library,name),
         find_routes(library,name)}).first;
     service_index_.insert(address,&item->second);
-    return address;
+}
+
+// A service at the address it has in the parent process.
+void Runtime::adopt_service(Va address, std::string_view library, std::string_view name, bool unavailable) {
+    std::lock_guard lock(addresses_mutex_);
+    if (address < service_base || address >= return_pc || address % 16 || services_.contains(address)) return;
+    add_service(address,library,name,unavailable);
+    next_service_ = std::max(next_service_,address+16);
 }
 
 namespace {

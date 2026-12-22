@@ -115,6 +115,7 @@ std::optional<Va> Runtime::fiber_api(std::string_view name, Call& c, GuestThread
         fiber.cpu.mxcsr = t.cpu.mxcsr;
         fiber.cpu.x87 = t.cpu.x87;
         fiber.cpu.rflags = 0x202;
+        fiber.cpu.x87.control = 0x27f;
         // Completing SwitchToFiber pops the start address; the routine
         // then sees the exit stub as its return address and 32 home bytes.
         memory_.write<Va>(top - 48, start);

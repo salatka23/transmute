@@ -1,0 +1,3 @@
+memory of a suspended child
+child ran, startup information complete
+replaced entry point returned 77

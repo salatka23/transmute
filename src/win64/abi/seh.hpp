@@ -29,6 +29,10 @@ struct SehCallbacks {
     std::function<bool(Va)> is_c_specific;
     std::function<Va(Va target, std::span<const Va> arguments)> invoke;
     std::function<bool(Cpu& cursor)> unwind_bridge{};
+    // __C_specific_handler_noexcept: the same scope table, but an exception
+    // that no scope of the function handles calls `terminate`.
+    std::function<bool(Va)> is_noexcept{};
+    std::function<void()> terminate{};
 };
 
 struct SehFrame {

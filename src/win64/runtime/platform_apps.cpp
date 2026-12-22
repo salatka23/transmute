@@ -108,10 +108,6 @@ std::span<const CoreOps::Entry> CoreOps::platform_apps() {
             if (needed && x.arg32(3) != needed) return x.fail(24);
             return 1;
         }},
-        {K,"UnmapViewOfFileEx",[](Context& x) -> Va {
-            if (x.arg32(1) & ~3u) return x.fail(87);
-            return invoke(x,K,"UnmapViewOfFile",{x.arg(0)});
-        }},
         {K,"GenerateConsoleCtrlEvent",[](Context& x) -> Va {
             if (x.arg32(0) > 1) return x.fail(87);
             const auto group = x.arg32(1);

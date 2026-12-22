@@ -40,7 +40,7 @@ add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.
     src/win64/runtime/file_api.cpp src/win64/runtime/object_names.cpp src/win64/runtime/completion.cpp src/win64/runtime/nt_file.cpp
     src/win64/runtime/nt_open.cpp src/win64/runtime/file_copy.cpp src/win64/runtime/registry.cpp
     src/win64/runtime/registry_defaults.cpp)
-target_link_libraries(win64_files PUBLIC win64_engine PRIVATE "-framework CoreFoundation")
+target_link_libraries(win64_files PUBLIC win64_engine win64_vm PRIVATE "-framework CoreFoundation")
 target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_language(OBJCXX)
@@ -154,6 +154,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/hot_services.cpp src/win64/runtime/once.cpp
     src/win64/runtime/thread_pool.cpp
     src/win64/runtime/crt_apps.cpp src/win64/runtime/crt_complex.cpp src/win64/runtime/platform_apps.cpp
+    src/win64/runtime/memory_apps.cpp src/win64/runtime/child_control.cpp
     src/win64/runtime/dbghelp.cpp
     src/win64/runtime/service_table.cpp src/win64/runtime/msvcp_memory.cpp src/win64/runtime/kernel_apps.cpp
     src/win64/runtime/dnsapi.cpp src/win64/runtime/accounts.cpp
