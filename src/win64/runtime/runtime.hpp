@@ -195,6 +195,7 @@ private:
     StlSync stl_sync_{memory_,vm_};
     SystemServices system_services_{files_,vm_,memory_,options_.network};
     LibraryPaths library_paths_{files_};
+    LibraryPaths::Beside beside_; // of the load that runs, under modules_mutex_
     VersionApi version_{files_};
     ResourceApi resources_;
     Environment env_{memory_,vm_};

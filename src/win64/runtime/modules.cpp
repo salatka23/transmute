@@ -251,7 +251,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         mod.path = u"C:\\Windows\\System32\\" + utf16(name);
         mod.image.emplace(PeImage::load(replaced->second));
     } else {
-        auto library = library_paths_.load(requested,search_flags);
+        auto library = library_paths_.load(requested,search_flags,importer ? beside_ : LibraryPaths::Beside{});
         if (!library) return 0;
         mod.path = std::move(library->path);
         mod.image.emplace(std::move(library->image));
@@ -326,6 +326,13 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         }
         // Leave delay IAT slots pointing to the image's own thunks. Its
         // helper decides when to load a DLL and how to handle absence.
+        // The flags of the call count for the whole graph it brings in.
+        struct Restore {
+            LibraryPaths::Beside& where;
+            LibraryPaths::Beside before;
+            ~Restore() { where = std::move(before); }
+        } restore{beside_,beside_};
+        if (!importer) beside_ = main ? LibraryPaths::Beside{} : LibraryPaths::beside(requested,current.path,search_flags);
         current.image->bind(memory_,base,[&](std::string_view dll,std::string_view symbol,std::uint16_t ordinal) {
             const auto target = load(t,kernelbase_advapi(dll,symbol) ? "advapi32.dll" : dll,false,false,0,&current);
             const auto result = resolve(t,target,symbol,ordinal,true);
