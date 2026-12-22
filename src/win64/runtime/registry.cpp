@@ -1349,7 +1349,8 @@ std::map<std::u16string,std::u16string> Registry::strings(std::u16string_view ke
         if (found == store.keys.end()) return false;
         for (const auto& [name,value] : found->second.values) {
             const auto& [type,data,display] = value;
-            if (type != 1 || (data.size() & 1) || data.size() > 65536) continue;
+            if ((type != 1 && type != 2) || // REG_SZ, REG_EXPAND_SZ
+                (data.size() & 1) || data.size() > 65536) continue;
             std::u16string text(data.size()/2,0);
             std::memcpy(text.data(),data.data(),data.size());
             result[name] = text.substr(0,text.find(u'\0'));
