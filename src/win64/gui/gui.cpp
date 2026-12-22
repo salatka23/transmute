@@ -8695,7 +8695,11 @@ struct Gui::Impl {
         if (flags & 0xc0) {
             auto at = shapes.find(c.arg(1));
             if (at == shapes.end()) return fail(c, 6);
-            area = regions::combine(area, at->second, flags & 0x80 ? 1 : 4);
+            auto clip = at->second; // in screen coordinates
+            const auto origin = constrained ? Rect{} : screen_rect(win);
+            for (auto& r : clip)
+                r = {r.left - origin.left, r.top - origin.top, r.right - origin.left, r.bottom - origin.top};
+            area = regions::combine(area, clip, flags & 0x80 ? 1 : 4);
         }
         const auto id = gdi_handle();
         auto visible_area = constrained ? regions::combine(area, regions::rectangle(win->area), 1) : std::move(area);

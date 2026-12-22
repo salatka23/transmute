@@ -392,6 +392,13 @@ Va Runtime::Impl::set_level(Call& c, DirectDraw& d, unsigned face, Va window, Dw
         if (!(flags & NoWindowChanges)) hook(c, window);
         cover_screen(c, *self, true);
         if (!was) system(c, "user32.dll", "SetForegroundWindow", {self->focus ? self->focus : window});
+        // Covering the screen activates the window, whose procedure may set
+        // another level. The outer call completes last, so its level counts.
+        if (auto* now = find(draws, block); now && !now->dead && now->level != flags) {
+            now->level = flags;
+            if (!now->own_window) now->window = window;
+            if (!(flags & NoWindowChanges)) hook(c, window);
+        }
     }
     return ok;
 }
