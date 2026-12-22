@@ -4,6 +4,7 @@
 #include "samples.h"
 
 #define APIS(X) \
+    X("kernel32.dll", u64, GetTickCount64, (void)) \
     X("mfplat.dll", u32, MFCreateSourceResolver, (void**)) \
     X("mf.dll", u32, MFCreateTopology, (void**)) \
     X("mf.dll", u32, MFCreateTopologyNode, (u32,void**)) \
@@ -170,7 +171,8 @@ static u32 player(int seeks) {
         // All of it, with a pause.
         CHECK(!CALL(player, 3));
         if ((line = expect(played, 2))) return line;
-        for (int i = 0; i < 20; ++i) rest();
+        // Early enough on a slow host too: the film lasts a second.
+        for (u64 start = GetTickCount64(); GetTickCount64() - start < 150;) rest();
         CHECK(!CALL(player, 4));
         if ((line = expect(paused, 3))) return line;
         CHECK(!CALL(player, 13, &state) && state == 3);
