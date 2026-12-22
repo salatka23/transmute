@@ -119,10 +119,10 @@ static u32 message(void* self, u32 what, u64 data) {
     if (what == new_type) return choose_type() ? 0xc00d36b4 : 0;
     if (what == input) { const u32 line = show_all(); if (line && !trouble) trouble = line; }
     if (what == end_of_stream) {
-        long long now = -1, system = 0;
+        long long now = -10000000, system = 0;
         u32 state = 9;
-        // The clock of the renderer runs.
-        EXPECT(clock && !CALL(clock, 4, 0u, &now, &system) && now >= 0 && system > 0 && !CALL(clock, 6, 0u, &state) && state == 1);
+        // The clock of the renderer runs, though a graph starts it a little before zero.
+        EXPECT(started && clock && !CALL(clock, 4, 0u, &now, &system) && now >= -1000000 && system > 0 && !CALL(clock, 6, 0u, &state) && state == 1);
         ended = shown;
         EXPECT(!CALL(host, 3, 1u, (u64)0, (u64)0)); // EC_COMPLETE
     }

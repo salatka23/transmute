@@ -1,5 +1,6 @@
 #include "win64/media/ds_video_renderer.hpp"
 #include "win64/media/evr.hpp"
+#include <atomic>
 
 // The enhanced video renderer as a filter. Its window belongs to the program,
 // which reaches the controls as services. A mixer or presenter of the program
@@ -20,6 +21,8 @@ struct Evr : TimedRenderer, mf::Display, mf::EvrHost {
     std::optional<VideoFormat> video;
     Picture waiting;
     bool still{}, drawn{}, clocked{}; // clocked: the parts of the program were told of a start
+    std::atomic<bool> playing{}; // and nothing has halted them since
+    std::atomic<unsigned> told{}; // the run in which they learned of the end of the stream
     Dword last_drawn{};
 
     std::vector<const Interface*> interfaces() const override {
@@ -103,9 +106,11 @@ struct Evr : TimedRenderer, mf::Display, mf::EvrHost {
         if (!joined()) return;
         if (std::exchange(clocked, true)) clock_restart(x);
         else clock_start(x, 0);
+        playing = true;
     }
     void halt(Context& x) override {
         TimedRenderer::halt(x);
+        playing = false;
         if (joined()) clock_pause(x);
     }
     void flush(Context& x) override {
@@ -114,6 +119,7 @@ struct Evr : TimedRenderer, mf::Display, mf::EvrHost {
     }
     void end(Context& x) override {
         TimedRenderer::end(x);
+        playing = false;
         if (std::exchange(clocked, false) && joined()) clock_stop(x);
         if (joined()) message(x, mf::mfvp_end);
     }
@@ -132,7 +138,8 @@ struct Evr : TimedRenderer, mf::Display, mf::EvrHost {
     // The presenter says when it has shown the last picture.
     void finish(Context& x) override {
         if (!joined()) return TimedRenderer::finish(x);
-        message(x, mf::mfvp_end_of_stream);
+        // Not before it knows that the clock runs: run() comes here again then.
+        if (playing && told.exchange(runs) != runs) message(x, mf::mfvp_end_of_stream);
     }
 
     bool typed() const override { return video.has_value(); }
