@@ -128,6 +128,7 @@ private:
     struct Service {
         std::string library, name;
         bool unavailable{};
+        bool drawing{};     // a gdi32 export that no other handler could claim
     };
 
     Launch options_;

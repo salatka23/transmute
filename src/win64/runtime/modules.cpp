@@ -494,7 +494,8 @@ Va Runtime::register_service(std::string_view library, std::string_view name, bo
     if (services_.size() >= (return_pc-service_base)/16)
         throw std::runtime_error("Win64 service table exhausted");
     const Va address = service_base + 16 * services_.size();
-    services_.emplace(address,Service{std::string(library),std::string(name),unavailable});
+    services_.emplace(address,Service{std::string(library),std::string(name),unavailable,
+                                      !unavailable && library == "gdi32.dll" && Gui::supports(name)});
     return address;
 }
 

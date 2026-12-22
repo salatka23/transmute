@@ -47,7 +47,8 @@ public:
     Gui& operator=(const Gui&) = delete;
 
     static bool supports(std::string_view name);
-    std::optional<Va> dispatch(std::string_view name, Call& call);
+    // `known` skips the check that this name belongs here.
+    std::optional<Va> dispatch(std::string_view name, Call& call, bool known = false);
     GuiStats statistics() const;
 
     // MsgWaitForMultipleObjects(Ex) for the calling thread. `poll` waits on

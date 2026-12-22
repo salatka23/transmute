@@ -8710,8 +8710,8 @@ bool Gui::supports(std::string_view name) {
            gdi::extras::supports(name);
 }
 
-std::optional<Va> Gui::dispatch(std::string_view name, Call& c) {
-    if (!supports(name)) return std::nullopt;
+std::optional<Va> Gui::dispatch(std::string_view name, Call& c, bool known) {
+    if (!known && !supports(name)) return std::nullopt;
     Impl::Guard guard(impl_->user);
     try {
         if (name.find(window_classes::Procedures::suffix) != name.npos) return impl_->direct(name, c);

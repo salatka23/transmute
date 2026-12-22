@@ -555,6 +555,14 @@ void Runtime::dispatch(GuestThread& t) {
         if (!t.exited) t.complete(*result);
         return;
     }
+    // Drawing calls are frequent, and have one owner.
+    if (service.drawing) {
+        const auto result = gui_.dispatch(name,call,true);
+        if (options_.trace && result) std::fprintf(stderr, "[%llx]   -> %s = %llx (error %u)\n",
+            static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
+            static_cast<unsigned long long>(*result), memory_.read<unsigned>(t.cpu.gs_base + 0x68));
+        if (result) { if (!t.exited) t.complete(*result); return; }
+    }
     // Kernel handle services addressed to a host socket.
     if (HostSockets::handle_service(name) && system_services_.owns_socket(call.arg(0))) {
         const auto result = system_services_.socket_handle(name,call);
