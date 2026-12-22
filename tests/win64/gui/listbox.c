@@ -184,6 +184,7 @@ int entry(void) {
 
     box=create(14,0x2010); // LBS_NODATA | LBS_OWNERDRAWFIXED
     if (!box || measured!=2 || B(39,1000000,0) || B(11,0,0)!=1000000 ||
+        S(box,0x20a,(u64)(u16)-120<<16,0) || B(14,0,0)!=3 || S(box,0x115,6,0) || B(14,0,0) ||
         B(6,999999,0)!=999999 || B(8,0,0)!=999999 || B(39,8,0) ||
         B(8,0,0)!=ERROR || B(11,0,0)!=8 || B(39,-1,0)!=ERROR || B(11,0,0)!=8) return 24;
     if (!DestroyWindow(box) || !(box=create(15,0x420))) return 25;

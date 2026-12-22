@@ -1,9 +1,13 @@
 #include "win64/gui/stations.hpp"
+#include "win64/gui/scratch.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace transmute::win64::stations {
 namespace {
@@ -15,6 +19,8 @@ constexpr std::string_view names[]{
     "GetUserObjectInformationW", "GetUserObjectInformationA", "CloseDesktop", "CloseWindowStation",
     "CreateDesktopW", "CreateDesktopA", "CreateWindowStationW", "CreateWindowStationA", "OpenDesktopW",
     "OpenDesktopA", "OpenInputDesktop", "OpenWindowStationW", "OpenWindowStationA", "SwitchDesktop",
+    "SetUserObjectInformationW", "SetUserObjectInformationA", "EnumDesktopsW", "EnumDesktopsA",
+    "EnumWindowStationsW", "EnumWindowStationsA",
 };
 
 constexpr Va interactive = 0x5fd00, standard = 0x5fd04, first_created = 0x5fd08, last_created = 0x5fdfc;
@@ -23,15 +29,17 @@ struct Object {
     bool station{};
     std::u16string name;
     Va owner{}; // the station of a desktop
+    Word flags{}; // USEROBJECTFLAGS.dwFlags
 };
 
 // Handles name objects; every open or create returns a distinct handle.
 // The predefined handles are the process station and the thread desktop.
 std::mutex lock;
-std::map<Va, Object> objects{{interactive, {true, u"WinSta0", 0}}, {standard, {false, u"Default", interactive}}};
+std::map<Va, Object> objects{{interactive, {true, u"WinSta0", 0, 1}}, {standard, {false, u"Default", interactive}}};
 std::map<Va, Va> handles{{interactive, interactive}, {standard, standard}};
 Va process_station = interactive;
 std::map<Word, Va> thread_desktops;
+std::atomic<bool> timer_suppression{true};
 
 const Object* resolve(Va handle) {
     auto it = handles.find(handle);
@@ -103,7 +111,7 @@ Va information(Call& c, bool wide) {
     };
     switch (index) {
     case 1: { // UOI_FLAGS: USEROBJECTFLAGS { fInherit, fReserved, dwFlags }
-        Word flags[3]{0, 0, object.station ? (object.name == u"WinSta0" ? 1u : 0u) : 0u}; // WSF_VISIBLE
+        Word flags[3]{0, 0, object.flags}; // WSF_VISIBLE 1 on the interactive station
         bytes.assign(reinterpret_cast<const char*>(flags), sizeof(flags));
         break;
     }
@@ -130,7 +138,52 @@ Va information(Call& c, bool wide) {
     return 1;
 }
 
+// SetUserObjectInformation(handle, index, data, bytes)
+Va set_information(Call& c) {
+    const Word index = Word(c.arg(1)), size = Word(c.arg(3));
+    if (index == 7) { // for the process, whichever handle names it
+        if (!c.arg(2) || size != 4) return fail(c, 87);
+        timer_suppression = c.memory.read<Word>(c.arg(2)) != 0;
+        return 1;
+    }
+    if (!resolve(c.arg(0))) return fail(c, 6);
+    if (index != 1 || !c.arg(2) || size < 12) return fail(c, 87);
+    objects.at(handles.at(c.arg(0))).flags = c.memory.read<Word>(c.arg(2) + 8);
+    return 1;
+}
+
+// EnumDesktops(station, callback, data), EnumWindowStations(callback, data).
+// The callback may use any service here, so it runs without the lock.
+Va enumerate(Call& c, bool station, bool wide) {
+    const Va callback = c.arg(station ? 0 : 1), data = c.arg(station ? 1 : 2);
+    if (!callback) return fail(c, 87);
+    std::vector<std::u16string> found;
+    {
+        std::scoped_lock guard(lock);
+        Va owner = 0;
+        if (!station) {
+            const auto handle = c.arg(0) ? c.arg(0) : process_station;
+            const auto object = resolve(handle);
+            if (!object || !object->station) return fail(c, 6);
+            owner = handles.at(handle);
+        }
+        for (const auto& [id, object] : objects)
+            if (object.station == station && object.owner == owner) found.push_back(object.name);
+    }
+    Va result = 1;
+    for (const auto& name : found) {
+        Scratch text(c.memory);
+        if (wide) c.memory.write(text.address, name.c_str(), (name.size() + 1) * 2);
+        else for (std::size_t i = 0; i <= name.size(); ++i) c.memory.write(text.address + i, char(name.c_str()[i]));
+        result = Word(c.callback(callback, std::array<Va, 2>{text.address, data}));
+        if (!result) break;
+    }
+    return result;
+}
+
 } // namespace
+
+bool suppresses_timer_exceptions() { return timer_suppression; }
 
 bool supports(std::string_view name) {
     return std::ranges::find(names, name) != std::end(names);
@@ -138,8 +191,9 @@ bool supports(std::string_view name) {
 
 std::optional<Va> dispatch(std::string_view name, Call& c) {
     if (!supports(name)) return std::nullopt;
-    std::scoped_lock guard(lock);
     const bool wide = name.ends_with('W');
+    if (name.starts_with("Enum")) return enumerate(c, name.starts_with("EnumWindowStations"), wide);
+    std::scoped_lock guard(lock);
     if (name == "GetProcessWindowStation") return process_station;
     if (name == "GetThreadDesktop") {
         // Every thread of this process starts on the Default desktop.
@@ -147,6 +201,7 @@ std::optional<Va> dispatch(std::string_view name, Call& c) {
         return it == thread_desktops.end() ? standard : it->second;
     }
     if (name.starts_with("GetUserObjectInformation")) return information(c, wide);
+    if (name.starts_with("SetUserObjectInformation")) return set_information(c);
     if (name == "SetProcessWindowStation") {
         auto object = resolve(c.arg(0));
         if (!object || !object->station) return fail(c, 6);

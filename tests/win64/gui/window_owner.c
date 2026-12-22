@@ -56,6 +56,6 @@ int entry(void) {
     if (!CloseHandle(worker) || !CloseHandle(resume) || !CloseHandle(ready) ||
         !DestroyWindow(owner) || !stale(owner)) return 7;
     seen=0;
-    if (EnumThreadWindows(tid,visit,0x1020304050607080ull) || seen) return 8;
+    if (!EnumThreadWindows(tid,visit,0x1020304050607080ull) || seen) return 8;
     return PRINT("GUI window ownership OK\n") ? 0 : 9;
 }

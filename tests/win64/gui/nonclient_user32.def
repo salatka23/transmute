@@ -1,0 +1,27 @@
+LIBRARY USER32.dll
+EXPORTS
+    RegisterClassW
+    CreateWindowExW
+    DestroyWindow
+    DefWindowProcW
+    SendMessageW
+    AdjustWindowRectEx
+    GetWindowRect
+    GetClientRect
+    ClientToScreen
+    SetWindowPos
+    MoveWindow
+    ShowWindow
+    IsZoomed
+    IsIconic
+    GetWindowPlacement
+    GetWindowLongPtrW
+    SetWindowLongPtrW
+    CreateMenu
+    AppendMenuW
+    SetMenu
+    ShowScrollBar
+    SetScrollInfo
+    GetSystemMetrics
+    GetWindowDC
+    ReleaseDC

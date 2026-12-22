@@ -192,6 +192,13 @@ int entry(void) {
         cursor=add(cursor,LAST,W("level"),TAG+j,0);
         if (!cursor || cursor==alpha || cursor==root) return 28;
     }
+    T(20,0,cursor);
+    u64 row=NEXT(5,0);
+    SendMessageW(tree,0x20a,120ull<<16,0); // the wheel scrolls three rows
+    for (int j=0;j<3;++j) row=NEXT(7,row);
+    if (!row || NEXT(5,0)!=row) return 33;
+    SendMessageW(tree,0x115,6,0); // SB_TOP
+    if (NEXT(5,0)!=NEXT(0,0)) return 34;
     if (T(5,0,0)!=1024 || !T(1,0,0) || T(5,0,0) || deleted!=1030 ||
         T(1,0,cursor) || error) return 29;
     // During a callback the parent may synchronously remove the requested

@@ -40,6 +40,7 @@ IMPORT int MessageBoxW(handle,const u16*,const u16*,u32);
 IMPORT int MessageBoxA(handle,const char*,const char*,u32);
 IMPORT int MessageBoxExW(handle,const u16*,const u16*,u32,u16);
 IMPORT int MessageBoxIndirectW(const params*);
+IMPORT int MessageBoxTimeoutW(handle,const u16*,const u16*,u32,u16,u32);
 
 static window_class cls;
 static handle owner,dialog;
@@ -77,6 +78,11 @@ static u64 observe(int code,u64 current,u64 address) {
     return CallNextHookEx(0,code,current,address);
 }
 
+// Nobody answers a box that closes itself.
+static int timed_out(void) {
+    return MessageBoxTimeoutW(owner,W("Wait"),W("Timeout"),1,0,60)==32000 && IsWindowEnabled(owner);
+}
+
 int entry(void) {
     cls.instance=GetModuleHandleW(0);
     cls.proc=proc;
@@ -93,7 +99,7 @@ int entry(void) {
     int answer=MessageBoxW(owner,W("Save?"),W("\u03a9"),0x124);
     if (!answer) {
         if (GetLastError()!=1459 || shown || changes || !IsWindowEnabled(owner) ||
-            !UnhookWindowsHookEx(hook) || !DestroyWindow(owner)) return 5;
+            !UnhookWindowsHookEx(hook) || !timed_out() || !DestroyWindow(owner)) return 5;
         return PRINT("GUI dialog requires selection OK\n") ? 0 : 6;
     }
     if (answer!=7 || MessageBoxA(owner,"Continue?",0,1)!=2 ||
@@ -104,6 +110,6 @@ int entry(void) {
     settings.caption=W("Save");
     settings.style=2;
     if (MessageBoxIndirectW(&settings)!=5 || changes!=8 || shown!=4 || clicks!=4 || errors ||
-        !IsWindowEnabled(owner) || !UnhookWindowsHookEx(hook) || !DestroyWindow(owner)) return 8;
+        !IsWindowEnabled(owner) || !UnhookWindowsHookEx(hook) || !timed_out() || !DestroyWindow(owner)) return 8;
     return PRINT("GUI dialog choices OK\n") ? 0 : 9;
 }

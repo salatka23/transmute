@@ -798,8 +798,8 @@ struct GdiPlus::Impl {
         bool rendered = false;
         const bool found = gui.with_dc(g.dc, [&](const gdi::Target& dc, gdi::Bitmaps& bitmaps) {
             const auto area = dc.surface->area();
-            const double dx = dc.mapping.viewport.x - dc.mapping.window.x;
-            const double dy = dc.mapping.viewport.y - dc.mapping.window.y;
+            const double dx = dc.mapping.origin.x + dc.mapping.viewport.x - dc.mapping.window.x;
+            const double dy = dc.mapping.origin.y + dc.mapping.viewport.y - dc.mapping.window.y;
             Rect r = area;
             if (!CGRectIsInfinite(box) && !CGRectIsNull(box)) {
                 const auto b = CGRectInset(CGRectOffset(box, dx, dy), -2, -2);

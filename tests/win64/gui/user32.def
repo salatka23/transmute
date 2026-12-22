@@ -172,6 +172,7 @@ EXPORTS
     MessageBoxA
     MessageBoxExW
     MessageBoxIndirectW
+    MessageBoxTimeoutW
     GetDCEx
     RedrawWindow
     GetUpdateRect

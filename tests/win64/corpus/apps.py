@@ -66,7 +66,7 @@ def add_survey_cases():
         "gzdoom-ddraw": ("survey/gzdoom", "gzdoom.exe", [*doom, "+fullscreen", "0"], 120, False),
         "gzdoom-ddraw-full": ("survey/gzdoom", "gzdoom.exe", [*doom, "+fullscreen", "1"], 120, False),
         "vlc-ddraw": ("census/vlc/vlc-3.0.21", "vlc.exe", ["-I", "dummy", "--dummy-quiet", "--no-audio", "--vout",
-            "directdraw", "--no-video-deco", "--play-and-exit", "C:\\Temp\\bars.y4m", "vlc://quit"], 90, False),
+            "directdraw", "--play-and-exit", "C:\\Temp\\bars.y4m", "vlc://quit"], 90, False),
         "hugo": ("survey/hugo", "hugo.exe", ["version"], 60, False),
         "dot": ("survey/graphviz/Graphviz-12.2.1-win64", "bin/dot.exe", ["-Tsvg", "C:\\Temp\\g.dot"], 60, False),
         "python313": ("survey/python313", "python.exe", ["-c", py], 60, False),
@@ -103,7 +103,7 @@ def prepare(runner, prefix, name):
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
         # APFS clone: cheap, and the guest may write next to its executable.
-        if subprocess.run(["cp", "-cR", str(source), str(dest)]).returncode != 0:
+        if subprocess.run(["cp", "-cR", str(source.resolve()), str(dest)]).returncode != 0:
             shutil.copytree(source, dest, symlinks=True)
     return dest
 
@@ -119,16 +119,17 @@ INPUTS = {
     "cmake-e": {"Temp/in.md": MARKDOWN},
     "dot": {"Temp/g.dot": "digraph G { a -> b; b -> c; a -> c; }\n"},
     "ahk": {"Temp/hello.ahk": 'FileAppend "AutoHotkey " A_AhkVersion " says " (6*7) "`n", "*"\nExitApp 7\n'},
-    # Portable KeePassXC keeps settings beside the executable. The first-run
-    # "check for updates?" question opens on a timer, before or after the
-    # scripted close of the main window, so mark it as answered.
-    "keepassxc": {"Apps/census_keepassxc_KeePassXC-2.7.9-Win64/config/keepassxc.ini":
-                  "[General]\nConfigVersion=2\nUpdateCheckMessageShown=true\n"},
+    # Portable KeePassXC keeps settings beside the executable. Reset them so
+    # every run starts at the first-run "check for updates?" question.
+    "keepassxc": {"Apps/census_keepassxc_KeePassXC-2.7.9-Win64/config/keepassxc.ini": "[General]\nConfigVersion=2\n"},
 }
 
 # Scripted input per GUI case; each line is consumed in order (see
 # --events). The default closes the main window.
 EVENTS = {
+    # First-run question box, which a 500 ms timer opens over the main window.
+    # Naming it keeps a fast start from closing the main window before it.
+    "keepassxc": 'title="Check for updates on startup?" close\nmain close\n',
     # Qt shows the warnings logged during startup in a box after the main
     # window appears. Transmute still triggers two (IDWriteFactory::
     # GetGdiInterop and the NetworkListManager class are missing); when
@@ -146,6 +147,7 @@ FIRST_RUN_EVENTS = {
     # A progress dialog while it looks for plug-ins, then two welcome dialogs
     # over the main window.
     "audacity": 'title="App updates" close\ntitle="Welcome to Audacity!" close\ntitle="Audacity" close\n',
+    "qview": 'title="Welcome" close\ntitle="qView" close\n',
     # "Do you want to check periodically for MPC-HC updates?" has only Yes and
     # No buttons, so closing it does nothing (as on Windows). Answer No (7).
     "mpchc": "class=#32770 command 7\nmain close\n",

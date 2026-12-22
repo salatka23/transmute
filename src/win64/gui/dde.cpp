@@ -1,4 +1,5 @@
 #include "win64/gui/dde.hpp"
+#include "win64/gui/scratch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,7 +26,7 @@ constexpr Word app_owned = 1;
 constexpr std::string_view names[]{
     "DdeInitializeW", "DdeInitializeA", "DdeUninitialize", "DdeCreateStringHandleW", "DdeCreateStringHandleA",
     "DdeFreeStringHandle", "DdeKeepStringHandle", "DdeQueryStringW", "DdeQueryStringA", "DdeCmpStringHandles",
-    "DdeCreateDataHandle", "DdeGetData", "DdeFreeDataHandle", "DdeAddData", "DdeGetLastError", "DdeNameService",
+    "DdeCreateDataHandle", "DdeGetData", "DdeAccessData", "DdeUnaccessData", "DdeFreeDataHandle", "DdeAddData", "DdeGetLastError", "DdeNameService",
     "DdeConnect", "DdeDisconnect", "DdeClientTransaction", "DdePostAdvise", "DdeQueryConvInfo",
     "DdeAbandonTransaction", "DdeEnableCallback", "DdeImpersonateClient", "DdeSetUserHandle",
     "PackDDElParam", "UnpackDDElParam", "ReuseDDElParam", "FreeDDElParam"};
@@ -36,7 +37,9 @@ struct Instance {
     std::vector<Va> services;
 };
 struct Text { std::u16string text; Word references{}; };
-struct Data { std::vector<std::uint8_t> bytes; Va item{}; Word format{}, flags{}; Word owner{}; };
+struct Data { std::vector<std::uint8_t> bytes; Va item{}; Word format{}, flags{}; Word owner{};
+              Staging* view{}; /* DdeAccessData; released explicitly, because these
+              tables outlive the guest memory */ };
 struct Conversation { Word instance{}; Va partner{}, service{}, topic{}; bool client{}; };
 struct Link { Va client_conversation{}, item{}; Word format{}; };
 
@@ -239,7 +242,33 @@ std::optional<Va> dispatch(std::string_view name, Call& c) {
         c.memory.write(c.arg(1), bytes.data() + offset, n);
         return n;
     }
-    if (name == "DdeFreeDataHandle") return datas.erase(c.arg(0)) ? 1 : 0;
+    if (name == "DdeAccessData") { // (data, size*): a view until DdeUnaccessData
+        auto it = datas.find(c.arg(0));
+        if (it == datas.end()) return 0;
+        auto& data = it->second;
+        if (!data.view) {
+            data.view = new Staging(c.memory, data.bytes.size());
+            c.memory.write(data.view->address, data.bytes.data(), data.bytes.size());
+        }
+        if (c.arg(1)) c.memory.write(c.arg(1), Word(data.bytes.size()));
+        return data.view->address;
+    }
+    if (name == "DdeUnaccessData") {
+        auto it = datas.find(c.arg(0));
+        if (it == datas.end()) return 0;
+        if (it->second.view) { // the owner may have written through the view
+            c.memory.read(it->second.view->address, it->second.bytes.data(), it->second.bytes.size());
+            delete std::exchange(it->second.view, nullptr);
+        }
+        return 1;
+    }
+    if (name == "DdeFreeDataHandle") {
+        auto it = datas.find(c.arg(0));
+        if (it == datas.end()) return 0;
+        delete it->second.view;
+        datas.erase(it);
+        return 1;
+    }
     if (name == "DdeEnableCallback" || name == "DdeSetUserHandle" || name == "DdeAbandonTransaction") {
         auto* owner = instance(c.arg(0));
         if (!owner) return 0;

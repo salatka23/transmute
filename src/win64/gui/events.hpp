@@ -24,6 +24,7 @@ struct Scroll {
     static_assert(sizeof(Info) == 28);
     int low{}, high{100}, position{};
     Word page{};
+    bool used{};   // the program set a value
     Word arrows{}; // EnableScrollBar: ESB_DISABLE_LTUP 1, ESB_DISABLE_RTDN 2
 
     void normalize() {

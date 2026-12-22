@@ -29,6 +29,8 @@ struct SehCallbacks {
     std::function<bool(Va)> is_c_specific;
     std::function<Va(Va target, std::span<const Va> arguments)> invoke;
     std::function<bool(Cpu& cursor)> unwind_bridge{};
+    // True at the host's return from a callback that handles every exception.
+    std::function<bool(const Cpu& cursor)> guarded_bridge{};
 };
 
 struct SehFrame {

@@ -138,7 +138,7 @@ static u32 separate_thread(void* address) {
 int entry(void) {
     if (wglGetCurrentContext() || wglGetCurrentDC() || glGetString(0x1f02) ||
         wglGetProcAddress("wglGetExtensionsStringARB") || !wglMakeCurrent(0,0)) return 1;
-    handle window=CreateWindowExW(0,W("STATIC"),W("CGL"),0x10000000,0,0,WIDTH,HEIGHT,0,0,0,0);
+    handle window=CreateWindowExW(0,W("STATIC"),W("CGL"),0x90000000,0,0,WIDTH,HEIGHT,0,0,0,0);
     handle dc=GetDC(window);
     if (!window || !dc || GetPixelFormat(dc) || wglCreateContext(dc) || GetLastError()!=2000) return 2;
     pixel_format p;

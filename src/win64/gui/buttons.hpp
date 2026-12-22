@@ -35,6 +35,7 @@ inline Word dialog_code(Word style) {
 struct State {
     Word check{};
     bool pushed{}, keyboard{};
+    bool tracking{}; // between press and release
 
     Word bits(bool focus) const { return check | (pushed ? 4 : 0) | (focus ? 8 : 0); }
 

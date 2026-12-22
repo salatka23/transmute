@@ -239,6 +239,10 @@ int entry(void) {
     row.mask=3; row.index=999999; row.text=out; row.image=-1;
     if (!LV(75,0,&row) || out[0]!='l' || out[3]!='t' || out[4] || row.image!=7 ||
         requests!=2 || failure) return 31;
+    int page=(int)LV(40,0,0);
+    if (page<1 || SendMessageW(list,0x20a,(u64)(u16)-240<<16,0) || LV(39,0,0)!=6 ||
+        SendMessageW(list,0x115,3,0) || LV(39,0,0)!=6+page || SendMessageW(list,0x115,7,0) ||
+        LV(39,0,0)!=1000000-page || SendMessageW(list,0x115,6,0) || LV(39,0,0)) return 40;
     query.text=W("last");
     if (LV(83,-1,&query)!=999999 || virtual_find!=1 || !LV(11,0xf000,0) ||
         LV(10,0,0)!=0xf000 || LV(44,999999,0xf000)!=0x2000 || virtual_state!=1 || failure)

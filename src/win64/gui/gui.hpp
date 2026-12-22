@@ -114,7 +114,7 @@ public:
 
     // A system DLL that registers window classes (riched20, msftedit,
     // riched32) was loaded.
-    void library_loaded(std::string_view library);
+    void library_loaded(std::string_view library, Va base);
 
     void script(std::vector<GuiCommand> commands);
     std::size_t pending_script() const;

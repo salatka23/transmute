@@ -366,7 +366,7 @@ static int rejected_and_sparse(void) {
 int entry(void) {
     // PIXELFORMATDESCRIPTOR (40 bytes), version 1, RGBA, double-buffered.
     static const u8 format[40]={40,0,1,0,0x25,0,0,0,0,32};
-    handle window=CreateWindowExW(0,W("STATIC"),W("arrays"),0,0,0,WIDTH,HEIGHT,0,0,0,0);
+    handle window=CreateWindowExW(0,W("STATIC"),W("arrays"),0x80000000,0,0,WIDTH,HEIGHT,0,0,0,0);
     handle dc=GetDC(window);
     CHECK(window && dc && ChoosePixelFormat(dc,format)==1 && SetPixelFormat(dc,1,format));
     handle first=wglCreateContext(dc),other=wglCreateContext(dc);

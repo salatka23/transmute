@@ -116,7 +116,7 @@ static int setup(void) {
 int entry(void) {
     width = 64;
     height = 48;
-    hwnd = CreateWindowExW(0, W("STATIC"), W("Vulkan"), 0, 0, 0, (int)width, (int)height, 0, 0, GetModuleHandleW(0), 0);
+    hwnd = CreateWindowExW(0, W("STATIC"), W("Vulkan"), 0x80000000, 0, 0, (int)width, (int)height, 0, 0, GetModuleHandleW(0), 0);
     if (!hwnd || IsWindowVisible(hwnd) || !(dc = GetDC(hwnd))) return 1;
     int status = setup();
     if (status) return 10 + status;
