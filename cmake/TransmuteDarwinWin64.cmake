@@ -146,7 +146,24 @@ target_sources(win64_runtime PRIVATE
     src/win64/media/vfw.cpp src/win64/media/drawdib.cpp src/win64/media/acm.cpp src/win64/media/guest_file.cpp src/win64/media/avi.cpp src/win64/media/avifile.cpp
     src/win64/media/wave.cpp src/win64/media/winmm.cpp src/win64/media/mmio.cpp src/win64/media/player.cpp src/win64/media/mci.cpp src/win64/media/mciwnd.cpp
     src/win64/media/dinput.cpp
-    src/win64/media/xinput.cpp)
+    src/win64/media/xinput.cpp
+    src/win64/media/asf.cpp
+    src/win64/media/container.cpp
+    src/win64/media/mf_attributes.cpp
+    src/win64/media/mf_types.cpp
+    src/win64/media/mf_queue.cpp
+    src/win64/media/mf_buffer.cpp
+    src/win64/media/mf_clock.cpp
+    src/win64/media/mf_picture.cpp
+    src/win64/media/mf_presentation.cpp
+    src/win64/media/mf_source.cpp
+    src/win64/media/mf_stream.cpp
+    src/win64/media/mf_transform.cpp
+    src/win64/media/mp4.cpp
+    src/win64/media/propsys.cpp
+    src/win64/media/registry.cpp
+    src/win64/media/dmo.cpp
+    src/win64/media/dxva2.cpp)
 target_link_libraries(win64_runtime PRIVATE "-framework AudioToolbox")
 # GDI+ flat API: CoreGraphics rendering over the shared imaging codecs.
 target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp)

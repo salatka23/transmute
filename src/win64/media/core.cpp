@@ -52,6 +52,9 @@ struct Locked {
     explicit Locked(std::mutex& m) : mutex(m) { mutex.lock(); }
     ~Locked() { mutex.unlock(); }
 };
+// Ends a service whose thread ended in a callback, as a loop in it would never finish.
+struct Stopped {};
+
 struct Unlocked {
     std::mutex& mutex;
     Context* saved;
@@ -124,7 +127,7 @@ void Core::attach(const std::shared_ptr<Object>& object) {
     auto& o = *object;
     o.faces_ = o.interfaces();
     o.faces_.insert(o.faces_.begin(), &inner_unknown);
-    o.block_ = vm.allocate(8 * o.faces_.size(), true);
+    o.block_ = vm.allocate(8 * o.faces_.size() + o.data_size(), true);
     if (!o.block_) throw std::bad_alloc();
     for (std::size_t i = 0; i < o.faces_.size(); ++i) {
         memory.write(o.block_ + 8 * i, vtable(*o.faces_[i]));
@@ -147,6 +150,8 @@ std::shared_ptr<Object> Core::share(Va pointer) const {
 Dword Core::release(Context& x, Object& object) {
     if (!object.references_) return 0;
     if (--object.references_) return object.references_;
+    object.references_ = 1;
+    if (object.reclaimed(x)) return 0;
     const auto keep = object.shared_from_this();
     // Calls made while closing may take and drop references of their own.
     object.references_ = 0x40000000;
@@ -192,7 +197,19 @@ Va Core::service(Name library, Name name) {
 
 Va Context::guest(Va target, std::span<const Va> args) {
     Unlocked unlocked(core.mutex);
-    return call.callback(target, args);
+    const auto result = call.callback(target, args);
+    if (call.exited()) throw Stopped{};
+    return result;
+}
+
+Va Context::invoke_fp(Va object, unsigned slot, std::initializer_list<Va> args, const CallbackFp& layout) {
+    std::vector<Va> all{object};
+    all.insert(all.end(), args);
+    const auto target = memory.read<Va>(memory.read<Va>(object) + 8 * slot);
+    Unlocked unlocked(core.mutex);
+    const auto result = call.callback_fp(target, all, layout);
+    if (call.exited()) throw Stopped{};
+    return result;
 }
 
 std::u16string Context::text(Va address, bool wide) const {
@@ -216,6 +233,14 @@ void Context::add_ref(Va object) {
 void Context::release(Va object) {
     if (auto* ours = core.find(object); ours && !ours->outer) core.release(*this, *ours);
     else invoke(object, 2);
+}
+
+void Context::settle() {
+    while (!dropped.empty()) {
+        const auto p = dropped.back();
+        dropped.pop_back();
+        release(p);
+    }
 }
 
 Va Context::give(Va out, const std::shared_ptr<Object>& object, const Interface& type) {
@@ -279,11 +304,14 @@ namespace {
 
 std::span<const std::span<const Export>> export_tables() {
     static const std::array tables{vfw_exports(), drawdib_exports(), acm_exports(), avifile_exports(), wave_exports(), winmm_exports(),
-                                   mmio_exports(), mci_exports(), mciwnd_exports(), dinput_exports(), xinput_exports()};
+                                   mmio_exports(), mci_exports(), mciwnd_exports(), dinput_exports(), xinput_exports(),
+                                   mf_attribute_exports(), mf_type_exports(), mf_queue_exports(), mf_buffer_exports(), mf_picture_exports(),
+                                   mf_transform_exports(), mf_stream_exports(), mf_presentation_exports(), mf_source_exports(), mf_clock_exports(), propsys_exports(),
+                                   dmo_exports(), dxva2_exports()};
     return tables;
 }
 std::span<const std::span<const Class>> class_tables() {
-    static const std::array tables{avifile_classes(), dinput_classes()};
+    static const std::array tables{avifile_classes(), dinput_classes(), mf_source_classes()};
     return tables;
 }
 
@@ -317,13 +345,13 @@ struct Media::Impl : Core {
             explicit Scope(Context& c) : saved(std::exchange(active, &c)), pending(std::exchange(dropped, {})) {}
             ~Scope() { active = saved; dropped = std::move(pending); }
         } scope(x);
-        const Va result = body(x);
-        while (!dropped.empty()) {
-            const auto p = dropped.back();
-            dropped.pop_back();
-            x.release(p);
+        try {
+            const Va result = body(x);
+            x.settle();
+            return result;
+        } catch (const Stopped&) {
+            return 0;
         }
-        return result;
     }
 };
 
@@ -345,7 +373,8 @@ AudioStats Media::audio_statistics() const {
 
 bool Media::system_library(Name library) {
     constexpr Name names[] = {"msvfw32.dll", "msacm32.dll", "avifil32.dll", "dinput.dll", "dinput8.dll",
-                              "xinput1_1.dll", "xinput1_2.dll", "xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll"};
+                              "xinput1_1.dll", "xinput1_2.dll", "xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll",
+                              "mfplat.dll", "mf.dll", "rtworkq.dll", "msdmo.dll", "dxva2.dll"};
     return std::ranges::find(names, library) != std::end(names);
 }
 

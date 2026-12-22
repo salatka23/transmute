@@ -114,6 +114,11 @@ public:
     // AVIFile's classes answer an aggregate's QueryInterface with a reference
     // on the inner object, which their users know and correct.
     virtual bool counts_inner() const { return false; }
+    // Guest bytes right after the last interface, for objects whose layout is public.
+    virtual std::size_t data_size() const { return 0; }
+    // The last reference is gone, but someone may take the object over: true
+    // when they did, together with the one reference it has now.
+    virtual bool reclaimed(Context&) { return false; }
     // The last reference is gone. The object still answers calls.
     virtual void closing(Context&) {}
 
@@ -265,10 +270,15 @@ public:
     template<class... A> Va invoke(Va object, unsigned slot, const A&... args) {
         return guest(memory.read<Va>(memory.read<Va>(object) + 8 * slot), {object, Va(args)...});
     }
+    // The same with floating-point arguments, given as their bits. `layout`
+    // counts the object as the first argument.
+    Va invoke_fp(Va object, unsigned slot, std::initializer_list<Va> args, const CallbackFp& layout);
     Dword query(Va object, const Guid& id, Ptr& out);
     Ptr query(Va object, const Guid& id) { Ptr p; query(object, id, p); return p; }
     void add_ref(Va object);
     void release(Va object);
+    // Runs the releases queued so far, for services that go on for long.
+    void settle();
     // Hands the reference make() returned to the guest.
     Va give(Va out, const std::shared_ptr<Object>& object, const Interface& type);
     // The same through QueryInterface, dropping that reference.
@@ -321,7 +331,21 @@ std::span<const Export> mci_exports();
 std::span<const Export> mciwnd_exports();
 std::span<const Export> dinput_exports();
 std::span<const Export> xinput_exports();
+std::span<const Export> mf_attribute_exports();
+std::span<const Export> mf_type_exports();
+std::span<const Export> mf_queue_exports();
+std::span<const Export> mf_buffer_exports();
+std::span<const Export> mf_picture_exports();
+std::span<const Export> mf_transform_exports();
+std::span<const Export> mf_stream_exports();
+std::span<const Export> mf_presentation_exports();
+std::span<const Export> mf_source_exports();
+std::span<const Export> mf_clock_exports();
+std::span<const Export> propsys_exports();
+std::span<const Export> dmo_exports();
+std::span<const Export> dxva2_exports();
 std::span<const Class> avifile_classes();
 std::span<const Class> dinput_classes();
+std::span<const Class> mf_source_classes();
 
 } // namespace transmute::win64::media

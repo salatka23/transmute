@@ -16,6 +16,12 @@ scripted keys and its own `mouse_event` calls through DirectInput 8:
 immediate and buffered data, notification, exclusive access and device
 enumeration. No host input is read or sent.
 
+`foundation.py` runs `foundation.c`, which opens a WAV file and an MP4 file
+made with `afconvert` through the Media Foundation source resolver. It
+takes the samples in callbacks on a work queue and writes them out. The
+script compares them with the PCM data and with the AAC access units that
+its own MP4 reader finds.
+
 ## Device contract
 
 The runtime exposes one offline output, and no capture, MIDI or mixer
