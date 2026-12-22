@@ -86,6 +86,7 @@ bool Com::supports(std::string_view name) {
     if (shlwapi_supports(name) || storage_supports(name)) return true;
     constexpr std::string_view entries[]{
         "OleInitialize","OleUninitialize","CoInitialize","CoInitializeEx","CoUninitialize",
+        "CoIncrementMTAUsage","CoDecrementMTAUsage",
         "OleSetClipboard","OleGetClipboard","OleIsCurrentClipboard","OleFlushClipboard","OleDuplicateData",
         "CoGetApartmentType","CoGetContextToken","CoGetObjectContext","CoCreateInstance","CoCreateInstanceEx","CoGetClassObject","CoCreateGuid",
         "CoFreeUnusedLibraries","CoFreeUnusedLibrariesEx","CLSIDFromString","IIDFromString",
@@ -446,13 +447,32 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
         }
         return 0;
     }
+    if (name == "CoIncrementMTAUsage") {
+        // Keeps the MTA alive without a thread in it, as a member that no
+        // thread has the name of.
+        if (!c.arg(0)) return invalid;
+        if (!mta_) mta_=++next_apartment_;
+        const auto cookie=mta_usage | ++next_mta_usage_;
+        apartments_[cookie]={1,1,0,false,0,mta_};
+        m.write<Va>(c.arg(0),cookie);
+        return ok;
+    }
+    if (name == "CoDecrementMTAUsage") {
+        const auto cookie=c.arg(0);
+        if (!(cookie & mta_usage) || !apartments_.contains(cookie)) return invalid;
+        lock.unlock();
+        thread_exit(cookie,&c);
+        return ok;
+    }
+    // A thread that never entered an apartment is in the MTA while there is one.
+    const bool implicit = it == apartments_.end() && mta_;
     if (name == "CoGetContextToken" || name == "CoGetObjectContext") {
         const bool token = name == "CoGetContextToken";
         const auto out = c.arg(token ? 0 : 1);
         if (!out) return token ? bad_pointer : invalid;
         if (!token) m.write<Va>(out,0);
-        if (it == apartments_.end()) return not_initialized;
-        auto& object = contexts_[it->second.identity];
+        if (it == apartments_.end() && !implicit) return not_initialized;
+        auto& object = contexts_[implicit ? mta_ : it->second.identity];
         if (!object) {
             object = vm_.allocate(8 + 8*context_slots_.size());
             if (!object) return no_memory;
@@ -467,13 +487,13 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
     }
     if (name == "CoGetApartmentType") {
         if (!c.arg(0) || !c.arg(1)) return invalid;
-        if (it == apartments_.end()) return not_initialized;
-        m.write(c.arg(0),it->second.type);
-        m.write<unsigned>(c.arg(1),0);
+        if (it == apartments_.end() && !implicit) return not_initialized;
+        m.write(c.arg(0),implicit ? 1u : it->second.type);
+        m.write<unsigned>(c.arg(1),implicit ? 1u : 0u); // APTTYPEQUALIFIER_IMPLICIT_MTA
         return ok;
     }
     if (name == "CoGetClassObject" || name == "CoCreateInstance" || name == "CoCreateInstanceEx") {
-        const auto apartment=it==apartments_.end() ? std::optional<unsigned>{} : it->second.type;
+        const auto apartment=implicit ? std::optional<unsigned>{1} : it==apartments_.end() ? std::optional<unsigned>{} : it->second.type;
         lock.unlock();
         try { return activate(name,c,modules,thread,apartment); }
         catch (const std::bad_alloc&) { return no_memory; }
