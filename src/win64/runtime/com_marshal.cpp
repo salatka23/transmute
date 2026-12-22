@@ -124,7 +124,7 @@ struct Com::Marshaling {
 
     Identity identity(Va thread) const {
         const auto it=owner.apartments_.find(thread);
-        return it==owner.apartments_.end() ? 0 : it->second.identity;
+        return it==owner.apartments_.end() ? owner.mta_ : it->second.identity;
     }
 
     Word create(Call& c,const Guid& iid,Va out) {

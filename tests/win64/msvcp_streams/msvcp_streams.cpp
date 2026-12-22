@@ -141,6 +141,70 @@ IMPORT void context_capture(P) __asm__("?_Capture@_ContextCallback@details@Concu
 IMPORT void call_in_context(P, P, bool)
     __asm__("?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z");
 
+// The remaining narrow members, and the wchar_t instantiations.
+#define WSB "?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@"
+#define WSBA "?$basic_streambuf@_WU?$char_traits@_W@std@@@"
+#define WIOS "?$basic_ios@_WU?$char_traits@_W@std@@@std@@"
+#define WOS "?$basic_ostream@_WU?$char_traits@_W@std@@@std@@"
+#define WIS "?$basic_istream@_WU?$char_traits@_W@std@@@std@@"
+#define TIME_PUT "?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@"
+extern P* ostream_vtable_slot __asm__("__imp_??_7" OS "6B@");
+extern int* id_count_slot __asm__("__imp_?_Id_cnt@id@locale@std@@0HA");
+IMPORT P is_float(P, float*) __asm__("??5" IS "QEAAAEAV01@AEAM@Z");
+IMPORT P is_bool(P, bool*) __asm__("??5" IS "QEAAAEAV01@AEA_N@Z");
+IMPORT P is_llong(P, I64*) __asm__("??5" IS "QEAAAEAV01@AEA_J@Z");
+IMPORT P is_ushort(P, u16*) __asm__("??5" IS "QEAAAEAV01@AEAG@Z");
+IMPORT P is_ptr(P, P*) __asm__("??5" IS "QEAAAEAV01@AEAPEAX@Z");
+IMPORT P is_getchar(P, char*) __asm__("?get@" IS "QEAAAEAV12@AEAD@Z");
+IMPORT P is_ignore(P, I64, int) __asm__("?ignore@" IS "QEAAAEAV12@_JH@Z");
+IMPORT P is_putback(P, char) __asm__("?putback@" IS "QEAAAEAV12@D@Z");
+IMPORT P is_unget(P) __asm__("?unget@" IS "QEAAAEAV12@XZ");
+IMPORT void is_vbase(P) __asm__("??_D" IS "QEAAXXZ");
+IMPORT P os_buf(P, P) __asm__("??6" OS "QEAAAEAV01@PEAV" SBA "1@@Z");
+IMPORT P os_seekp(P, I64, int) __asm__("?seekp@" OS "QEAAAEAV12@_JH@Z");
+IMPORT void os_swap(P, P) __asm__("?swap@" OS "IEAAXAEAV12@@Z");
+IMPORT void os_vbase(P) __asm__("??_D" OS "QEAAXXZ");
+IMPORT void sb_swap(P, P) __asm__("?swap@" SB "IEAAXAEAV12@@Z");
+IMPORT I64 sb_sgetn(P, char*, I64) __asm__("?sgetn@" SB "QEAA_JPEAD_J@Z");
+IMPORT I64 set_precision(P, I64) __asm__("?precision@ios_base@std@@QEAA_J_J@Z");
+IMPORT int set_flags(P, int) __asm__("?flags@ios_base@std@@QEAAHH@Z");
+IMPORT void set_exceptions(P, int) __asm__("?exceptions@ios_base@std@@QEAAXH@Z");
+IMPORT P copyfmt(P, P) __asm__("?copyfmt@" IOS "QEAAAEAV12@AEBV12@@Z");
+IMPORT long* iword(P, int) __asm__("?iword@ios_base@std@@QEAAAEAJH@Z");
+IMPORT P* pword(P, int) __asm__("?pword@ios_base@std@@QEAAAEAPEAXH@Z");
+IMPORT int xalloc() __asm__("?xalloc@ios_base@std@@SAHXZ");
+struct Imanip { void (*function)(P, int); int argument; };
+IMPORT Imanip* setbase(Imanip*, int) __asm__("?setbase@std@@YA?AU?$_Smanip@H@1@H@Z");
+IMPORT Imanip* setiosflags(Imanip*, int) __asm__("?setiosflags@std@@YA?AU?$_Smanip@H@1@H@Z");
+extern "C" IMPORT short _Exp(double*, double, short);
+extern "C" IMPORT short _FExp(float*, float, short);
+struct Tm { int sec, min, hour, mday, mon, year, wday, yday, isdst; };
+struct Iterator { bool failed; P sb; };
+IMPORT u64 time_put_getcat(P*, P) __asm__("?_Getcat@" TIME_PUT "SA_KPEAPEBVfacet@locale@2@PEBV42@@Z");
+IMPORT Iterator* time_put(P, Iterator*, Iterator*, P, char, const Tm*, const char*, const char*)
+    __asm__("?put@" TIME_PUT "QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBUtm@@PEBD3@Z");
+IMPORT const char** info_lconv(P) __asm__("?_Getlconv@_Locinfo@std@@QEBAPEBUlconv@@XZ");
+
+IMPORT P wsb_ctor(P) __asm__("??0" WSB "IEAA@XZ");
+IMPORT void wsb_dtor(P) __asm__("??1" WSB "UEAA@XZ");
+IMPORT void wsb_setp(P, u16*, u16*) __asm__("?setp@" WSB "IEAAXPEA_W0@Z");
+IMPORT void wsb_setg(P, u16*, u16*, u16*) __asm__("?setg@" WSB "IEAAXPEA_W00@Z");
+IMPORT u16* wsb_pptr(P) __asm__("?pptr@" WSB "IEBAPEA_WXZ");
+IMPORT u16* wsb_epptr(P) __asm__("?epptr@" WSB "IEBAPEA_WXZ");
+IMPORT P wos_ctor(P, P, bool, int) __asm__("??0" WOS "QEAA@PEAV" WSBA "1@_N@Z");
+IMPORT void wos_dtor(P) __asm__("??1" WOS "UEAA@XZ");
+IMPORT void wios_dtor(P) __asm__("??1" WIOS "UEAA@XZ");
+IMPORT P wos_int(P, int) __asm__("??6" WOS "QEAAAEAV01@H@Z");
+IMPORT P wos_double(P, double) __asm__("??6" WOS "QEAAAEAV01@N@Z");
+IMPORT P wos_put(P, u16) __asm__("?put@" WOS "QEAAAEAV12@_W@Z");
+IMPORT P wos_write(P, const u16*, I64) __asm__("?write@" WOS "QEAAAEAV12@PEB_W_J@Z");
+IMPORT u16 wset_fill(P, u16) __asm__("?fill@" WIOS "QEAA_W_W@Z");
+IMPORT P wis_ctor(P, P, bool, int) __asm__("??0" WIS "QEAA@PEAV" WSBA "1@_N@Z");
+IMPORT void wis_vbase(P) __asm__("??_D" WIS "QEAAXXZ");
+IMPORT P wis_int(P, int*) __asm__("??5" WIS "QEAAAEAV01@AEAH@Z");
+IMPORT P wis_getline(P, u16*, I64) __asm__("?getline@" WIS "QEAAAEAV12@PEA_W_J@Z");
+IMPORT u16 wis_get(P) __asm__("?get@" WIS "QEAAGXZ");
+
 // The standard exception classes thrown by the runtime, as MSVCP140 lays them out.
 namespace std {
 class exception {
@@ -489,6 +553,191 @@ static NOINLINE void concurrency() {
     CHECK(called == 1 && deleted == 1 && !function[7]);
 }
 
+static bool close(double a, double b) { const double d = a > b ? a - b : b - a; return d <= 1e-14 * (b < 0 ? -b : b); }
+
+static NOINLINE void more_output() {
+    alignas(16) char sb[0x68], other[0x68], os[0x70], second[0x70];
+    char area[64], spare[64];
+    sb_ctor(sb); sb_ctor(other);
+    sb_setp(sb,area,area+sizeof(area));
+    sb_setp(other,spare,spare+sizeof(spare));
+    os_ctor(os,sb,false,1); os_ctor(second,other,false,1);
+    P ios = at(os,16), ios2 = at(second,16);
+    CHECK(*(P**)ios == ostream_vtable_slot);
+    Imanip manip;
+    setbase(&manip,16)->function(ios,manip.argument);
+    setiosflags(&manip,0x8)->function(ios,manip.argument);
+    CHECK(flags(ios) == (0x1|0x800|0x8));
+    os_int(os,48);
+    CHECK(set_flags(ios,0x201) == (0x1|0x800|0x8) && set_precision(ios,3) == 6);
+    os_double(os,3.14159);
+    CHECK(sb_pptr(sb)-area == 8 && same_bytes(area,"0x303.14",8));
+
+    // copyfmt copies the format, storage and exception mask, not the state.
+    const int index = xalloc();
+    CHECK(xalloc() == index+1);
+    *iword(ios,index) = 77; *pword(ios,index+1) = area;
+    CHECK(*iword(ios,index) == 77 && *pword(ios,index+1) == area && *iword(ios,index+9) == 0);
+    set_fill(ios,'#');
+    copyfmt(ios2,ios);
+    CHECK(precision(ios2) == 3 && *iword(ios2,index) == 77 && *pword(ios2,index+1) == area && rdbuf(ios2) == other);
+    *iword(ios2,index) = 1;
+    CHECK(*iword(ios,index) == 77);
+    set_width(ios2,4); os_int(second,5);
+    CHECK(sb_pptr(other)-spare == 4 && same_bytes(spare,"###5",4));
+
+    // Inserting a stream buffer copies all of it; an empty one sets failbit.
+    char text[] = "copied";
+    sb_setg(other,text,text,text+6);
+    os_buf(os,other);
+    CHECK(good(ios) && same_bytes(area+8,"copied",6));
+    os_buf(os,other);
+    CHECK(fail(ios) && !bad(ios));
+    clear(ios,0,false);
+    os_buf(os,nullptr);
+    CHECK(bad(ios));
+    clear(ios,0,false);
+    os_seekp(os,0,0);                 // the default buffer cannot seek
+    CHECK(fail(ios));
+    clear(ios,0,false);
+
+    // Stream swap exchanges the state but not the buffers.
+    set_precision(ios,9);
+    setstate(ios2,1,false);
+    os_swap(os,second);
+    CHECK(precision(ios) == 3 && precision(ios2) == 9 && eof(ios) && good(ios2) && rdbuf(ios) == sb);
+    clear(ios,0,false);
+    const auto before = sb_pptr(sb);
+    sb_swap(sb,other);
+    CHECK(sb_pptr(other) == before && sb_pptr(sb) == spare+4 && sb_gptr(sb) == text+6);
+
+    // Setting a mask that covers the current state throws at once.
+    setstate(ios,2,false);
+    int caught = 0;
+    try { set_exceptions(ios,2); } catch (std::ios_base::failure&) { caught = 1; }
+    CHECK(caught == 1);
+    set_exceptions(ios,0);
+    os_vbase(os); os_vbase(second);
+    sb_dtor(sb); sb_dtor(other);
+}
+
+static NOINLINE void more_input() {
+    alignas(16) char sb[0x68], is[0x78];
+    char text[] = "1.5 true 0 2 -9000000000 70000 1F2e3d skip;rest";
+    sb_ctor(sb);
+    sb_setg(sb,text,text,text+sizeof(text)-1);
+    is_ctor(is,sb,false,1);
+    P ios = at(is,24);
+    float real = 0; bool flag = false; I64 big = 0; u16 small = 0; P pointer = nullptr;
+    is_float(is,&real);
+    CHECK(good(ios) && real == 1.5f);
+    setf1(ios,0x4000);
+    is_bool(is,&flag);
+    CHECK(good(ios) && flag);
+    unsetf(ios,0x4000);
+    is_bool(is,&flag);
+    CHECK(good(ios) && !flag);
+    is_bool(is,&flag);                // 2 is not a bool: true with failbit
+    CHECK(fail(ios) && flag);
+    clear(ios,0,false);
+    is_llong(is,&big);
+    CHECK(good(ios) && big == -9000000000ll);
+    is_ushort(is,&small);
+    CHECK(fail(ios) && small == 0xffff);
+    clear(ios,0,false);
+    is_ptr(is,&pointer);
+    CHECK(good(ios) && pointer == (P)0x1f2e3d);
+    is_ignore(is,100,';');
+    CHECK(good(ios) && is_gcount(is) == 6);
+    char ch = 0;
+    is_getchar(is,&ch);
+    CHECK(ch == 'r' && is_gcount(is) == 1);
+    is_unget(is);
+    CHECK(good(ios) && is_get(is) == 'r');
+    is_putback(is,'r');
+    CHECK(good(ios) && is_peek(is) == 'r');
+    is_putback(is,'x');               // does not match, and the buffer refuses it
+    CHECK(bad(ios));
+    clear(ios,0,false);
+    char rest[8] = {};
+    CHECK(sb_sgetn(sb,rest,8) == 4 && same(rest,"rest"));
+    is_ignore(is,0x7fffffffffffffffll,-1);
+    CHECK(eof(ios) && !fail(ios) && is_gcount(is) == 0);
+    is_vbase(is);
+    sb_dtor(sb);
+}
+
+static NOINLINE void wide_streams() {
+    alignas(16) char sb[0x68], os[0x70], is[0x78];
+    u16 area[32];
+    wsb_ctor(sb);
+    wsb_setp(sb,area,area+32);
+    CHECK(wsb_epptr(sb) == area+32);
+    wos_ctor(os,sb,false,1);
+    P ios = at(os,16);
+    CHECK(good(ios) && flags(ios) == 0x201);
+    set_width(ios,5);
+    CHECK(wset_fill(ios,0x2603) == ' ');
+    wos_int(os,-42); wos_put(os,0x20ac);
+    wos_double(os,0.25);
+    const u16 word[] = {'o','k'};
+    wos_write(os,word,2);
+    const u16 expected[] = {0x2603,0x2603,'-','4','2',0x20ac,'0','.','2','5','o','k'};
+    CHECK(good(ios) && wsb_pptr(sb) == area+12);
+    for (int i = 0; i < 12; ++i) CHECK(area[i] == expected[i]);
+    wsb_setp(sb,area,area+1);
+    wos_write(os,word,2);
+    CHECK(bad(ios) && area[0] == 'o');
+    wos_dtor(ios); wios_dtor(ios);
+
+    u16 text[] = {0x3000,' ','1','7','\n',0x4e2d,0xffee,'\n'};
+    wsb_setg(sb,text,text,text+8);
+    wis_ctor(is,sb,false,1);
+    ios = at(is,24);
+    int number = 0;
+    wis_int(is,&number);              // skips the ideographic space
+    CHECK(good(ios) && number == 17 && wis_get(is) == '\n');
+    u16 line[8];
+    wis_getline(is,line,8);
+    CHECK(good(ios) && line[0] == 0x4e2d && line[1] == 0xffee && !line[2] && is_gcount(is) == 3);
+    CHECK(wis_get(is) == 0xffff && eof(ios));
+    wis_vbase(is);
+    wsb_dtor(sb);
+}
+
+static NOINLINE void helpers() {
+    alignas(16) char sb[0x68];
+    char area[64];
+    sb_ctor(sb);
+    sb_setp(sb,area,area+sizeof(area));
+    alignas(16) char os[0x70];
+    os_ctor(os,sb,false,1);
+    P facet = nullptr;
+    CHECK(time_put_getcat(&facet,classic()) == 5 && facet);
+    const Tm when = {5,4,3,22,11,126,2,355,0};
+    const char format[] = "<%Y-%m-%d %H:%M:%S %a>%";
+    Iterator from = {false,sb}, to = {true,nullptr};
+    CHECK(time_put(facet,&to,&from,at(os,16),' ',&when,format,format+sizeof(format)-1) == &to);
+    CHECK(!to.failed && to.sb == sb && same_bytes(area,"<2026-12-22 03:04:05 Tue>%",26) && sb_pptr(sb) == area+26);
+    os_vbase(os);
+    sb_dtor(sb);
+
+    double x = 1;
+    CHECK(_Exp(&x,2,3) == -1 && close(x,43.49250925534472));
+    x = 709.9;
+    CHECK(_Exp(&x,0.5,0) == -1 && close(x,1.010701028059782e+308));
+    x = 800;
+    CHECK(_Exp(&x,1,0) == 1 && x > 1.7e308);
+    float f = 0;
+    CHECK(_FExp(&f,3,1) == -1 && f == 6);
+
+    CHECK(*id_count_slot > 0);
+    alignas(16) char info[0x70];
+    info_ctor(info,"C");
+    CHECK(same(info_lconv(info)[0],"."));
+    info_dtor(info);
+}
+
 extern "C" void entry() {
     output();
     input();
@@ -497,6 +746,10 @@ extern "C" void entry() {
     conversions();
     files();
     concurrency();
+    more_output();
+    more_input();
+    wide_streams();
+    helpers();
     standard();
     ExitProcess(0);
 }

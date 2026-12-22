@@ -2,6 +2,7 @@
 // managed runtimes query during startup. The guest topology is the one
 // GetLogicalProcessorInformation and GetSystemInfo already publish: one
 // processor group, one NUMA node and package, eight logical processors.
+#include "win64/runtime/cache_topology.hpp"
 #include "win64/runtime/runtime.hpp"
 
 #include <mach/mach.h>
@@ -103,6 +104,19 @@ std::vector<std::uint8_t> topology(Dword relation) {
         out[body + 22] = 1;
         put_affinity(out,body + 24,processor_mask);
     }
+    // CACHE_RELATIONSHIP: Level, Associativity, LineSize, CacheSize, Type,
+    // Reserved[18], GroupCount, GroupMask
+    if (wanted(2)) for (const auto& cache : cache_levels)
+        for (unsigned i = 0; i < (cache.shared ? 1 : processors); ++i) {
+            const auto body = record(2,56);
+            out[body] = cache.level;
+            out[body + 1] = cache.associativity;
+            std::memcpy(out.data() + body + 2,&cache.line,2);
+            std::memcpy(out.data() + body + 4,&cache.size,4);
+            std::memcpy(out.data() + body + 8,&cache.type,4);
+            out[body + 30] = 1;
+            put_affinity(out,body + 32,cache.shared ? processor_mask : Va{1} << i);
+        }
     if (wanted(3)) {
         const auto body = record(3,48);
         out[body + 22] = 1;

@@ -1,7 +1,7 @@
 #include "win64/runtime/named_pipes.hpp"
 
 #include "win64/abi/call.hpp"
-#include "win64/host/darwin/process.hpp"
+#include "win64/host/darwin/pipe_directory.hpp"
 #include "win64/runtime/completion.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/nt_open.hpp"
@@ -21,6 +21,7 @@ namespace {
 using Pipe = darwin::Pipe;
 using Word = std::uint32_t;
 constexpr Word connected = 535, listening = 536, aborted = 995, incomplete = 996, pending = 997;
+constexpr Word more_data = 234, bad_pipe = 230, status_overflow = 0x80000005;
 constexpr Word status_pending = 0x103, status_cancelled = 0xc0000120, status_broken = 0xc000014b;
 constexpr Word read_access = 0x120089, write_access = 0x120116;
 constexpr Word flag_overlapped = 0x40000000, first_instance = 0x80000;
@@ -28,7 +29,7 @@ constexpr std::string_view operations[]{
     "CreateNamedPipeA","CreateNamedPipeW","ConnectNamedPipe","DisconnectNamedPipe",
     "WaitNamedPipeA","WaitNamedPipeW","CreateFileA","CreateFileW","CancelIoEx","CancelIo",
     "CreateIoCompletionPort","GetOverlappedResult","SetFileCompletionNotificationModes",
-    "FlushFileBuffers","GetNamedPipeClientProcessId","GetNamedPipeServerProcessId","GetNamedPipeInfo",
+    "FlushFileBuffers","TransactNamedPipe","CallNamedPipeA","CallNamedPipeW","GetNamedPipeClientProcessId","GetNamedPipeServerProcessId","GetNamedPipeInfo",
     "NtCreateNamedPipeFile","ZwCreateNamedPipeFile"
 };
 } // namespace
@@ -40,6 +41,12 @@ struct Endpoint {
     Pipe::Ptr waiting;
     bool server{}, closed{};
     Word direction{}, max_instances{}, timeout{}, inbound{}, outbound{}, mode{};
+    Word peer{}; // process at the other end, once connected
+    // A message pipe sends each write as its length and its bytes. Only a
+    // whole message may follow another, so one request writes at a time.
+    bool message{}, whole{}; // PIPE_TYPE_MESSAGE, PIPE_READMODE_MESSAGE
+    Word unread{};           // rest of the message being read
+    const void* writer{};    // the request in the middle of a message
     CompletionPorts::Binding completion;
 };
 using End = std::shared_ptr<Endpoint>;
@@ -53,6 +60,7 @@ struct Handle {
 struct PipeOpen {
     bool server{}, nowait{};
     Word access{}, flags{}, mode{}, direction{}, disposition{}, count{}, timeout{}, inbound{}, outbound{};
+    bool message{}, whole{};
 };
 
 void check(Memory& memory, Va address, Va size, unsigned rights = Write) {
@@ -80,11 +88,13 @@ Word status(Word error) {
     if (!error) return 0;
     if (error == aborted) return status_cancelled;
     if (error == 109) return status_broken;
+    if (error == more_data) return status_overflow;
     return 0xc0000005;
 }
 Word error(Word code) {
     if (code == status_cancelled) return aborted;
     if (code == status_broken) return 109;
+    if (code == status_overflow) return more_data;
     if (code == 0xc0000005) return 998;
     return 31;
 }
@@ -122,7 +132,61 @@ struct NamedPipes::Impl {
     std::thread worker;
     bool stopping{};
 
-    explicit Impl(CompletionPorts* ports) : ports(ports) {}
+    darwin::PipeDirectory directory; // answers under `mutex`: never call it with the lock held
+
+    Impl(CompletionPorts* ports, Files& files)
+        : ports(ports), directory(files,[this](const auto& request) { return answer(request); }) {}
+
+    // A listening instance for another process.
+    darwin::PipeDirectory::Offer answer(const darwin::PipeDirectory::Request& request) {
+        Lock lock(mutex);
+        const auto instances = servers(request.name);
+        if (stopping || instances.empty()) return {};
+        const auto& first = *instances.front();
+        darwin::PipeDirectory::Offer offer{231,first.direction,first.max_instances,first.inbound,first.outbound,
+                                           first.timeout,ProcessApi::current_id(),first.message,{}};
+        for (const auto& server : instances) {
+            if (!server->waiting) continue;
+            offer.error = 0;
+            if (request.kind != darwin::PipeDirectory::open) break;
+            offer.error = denied(*server,request.access);
+            if (offer.error) break;
+            offer.end = std::move(server->waiting);
+            server->peer = request.process;
+            changed.notify_all();
+            break;
+        }
+        return offer;
+    }
+
+    static Word denied(const Endpoint& server, Word access) {
+        return ((access & 1) && !(server.direction & 2)) || ((access & 6) && !(server.direction & 1)) ? 5 : 0;
+    }
+
+    // Open a pipe that another process serves; throws when there is none.
+    Va attach_remote(Lock& lock, const std::u16string& key, const PipeOpen& options,
+                     const std::function<void(Va,Word)>& publish = {}) {
+        lock.unlock();
+        auto offer = directory.ask({key,darwin::PipeDirectory::open,options.access,ProcessApi::current_id()});
+        lock.lock();
+        if (offer.error) throw FileError(offer.error,"pipe of another process");
+        if (stopping || !offer.end) throw FileError(aborted,"process terminating");
+        const auto end = std::make_shared<Endpoint>();
+        end->name = key;
+        end->mode = options.mode;
+        end->completion.overlapped = !(options.mode & 0x30);
+        end->direction = offer.direction;
+        end->message = offer.message != 0;
+        end->max_instances = offer.instances;
+        end->inbound = offer.inbound;
+        end->outbound = offer.outbound;
+        end->peer = offer.process;
+        end->io = std::move(offer.end);
+        const auto token = add({end,options.flags,options.access});
+        try { if (publish) publish(token,1); }
+        catch (...) { handles.erase(token); throw; }
+        return token;
+    }
 
     Handle& get(Va token) {
         const auto it = handles.find(token);
@@ -170,12 +234,14 @@ struct NamedPipes::Impl {
                 const auto& original = *instances.front();
                 if (options.disposition == 2) throw FileError(5,"pipe already exists");
                 if (original.max_instances != options.count || original.direction != options.direction ||
-                    original.timeout != options.timeout) throw FileError(5,"inconsistent pipe configuration");
+                    original.timeout != options.timeout || original.message != options.message) throw FileError(5,"inconsistent pipe configuration");
                 if (instances.size() >= options.count) throw FileError(231,"pipe instance limit");
             }
             end->max_instances = options.count;
             end->timeout = options.timeout;
             end->direction = options.direction;
+            end->message = options.message;
+            end->whole = options.whole;
             end->inbound = options.inbound;
             end->outbound = options.outbound;
             listen(*end);
@@ -187,9 +253,10 @@ struct NamedPipes::Impl {
                 break;
             }
             if (!selected) throw FileError(231,"all pipe instances busy");
-            if (((options.access & 1) && !(selected->direction & 2)) ||
-                ((options.access & 6) && !(selected->direction & 1))) throw FileError(5,"wrong pipe access");
+            if (denied(*selected,options.access)) throw FileError(5,"wrong pipe access");
+            end->peer = ProcessApi::current_id();
             end->direction = selected->direction;
+            end->message = selected->message;
             end->max_instances = selected->max_instances;
             end->inbound = selected->inbound;
             end->outbound = selected->outbound;
@@ -200,12 +267,15 @@ struct NamedPipes::Impl {
         const auto token = add({end,options.flags,options.access});
         try { if (publish) publish(token,instances.empty() ? 2 : 1); }
         catch (...) { handles.erase(token); throw; }
-        if (selected) selected->waiting.reset();
+        if (selected) {
+            selected->waiting.reset();
+            selected->peer = ProcessApi::current_id();
+        }
         changed.notify_all();
         return token;
     }
 
-    std::optional<Va> native_open(std::string_view name, Call& c) {
+    std::optional<Va> native_open(Lock& lock, std::string_view name, Call& c) {
         constexpr Word invalid = 0xc000000d, fault = 0xc0000005, unsupported = 0xc00000bb;
         constexpr Word denied = 0xc0000022, bad_name = 0xc0000033, bad_path = 0xc000003a;
         const bool server = name.ends_with("CreateNamedPipeFile");
@@ -268,7 +338,8 @@ struct NamedPipes::Impl {
                 if (!share || share>3 || !options.count || type>3 || read_mode>1 || completion>1 ||
                     options.disposition<1 || options.disposition>3 || (read_mode && !(type & 1)))
                     return failure(invalid);
-                if (type & 1) return failure(unsupported); // message pipes require message boundaries
+                options.message = type & 1;
+                options.whole = read_mode;
                 options.nowait = completion;
                 options.inbound = Word(c.arg(11));
                 options.outbound = Word(c.arg(12));
@@ -289,10 +360,13 @@ struct NamedPipes::Impl {
                 if (Word(c.arg(10)) || (c.arg(4) && c.memory.read<Va>(c.arg(4)))) return failure(unsupported);
             }
             if (stopping) return failure(status_cancelled);
-            attach(key,options,[&](Va token,Word information) {
+            const auto publish = [&](Va token,Word information) {
                 c.memory.write(io,std::array<Va,2>{0,information});
                 c.memory.write(output,token);
-            });
+            };
+            if (server) publish_name(lock,key,options.disposition == 2);
+            if (!server && servers(key).empty()) attach_remote(lock,key,options,publish);
+            else attach(key,options,publish);
             return 0;
         } catch (const NtObjectError& e) { return failure(e.code); }
           catch (const MemoryFault&) { return failure(fault); }
@@ -309,6 +383,67 @@ struct NamedPipes::Impl {
           }
     }
 
+    // Make this process's pipes reachable, before it creates an instance.
+    void publish_name(Lock& lock, const std::u16string& key, bool exclusive) {
+        lock.unlock();
+        struct Relock { Lock& lock; ~Relock() { lock.lock(); } } relock{lock};
+        directory.serve();
+        if (exclusive && directory.ask({key,darwin::PipeDirectory::probe,0,ProcessApi::current_id()}).error != 2)
+            throw FileError(5,"pipe exists in another process");
+    }
+
+    // WaitNamedPipe for a pipe of another process.
+    Va wait_remote(Lock& lock, const std::u16string& key, Word timeout) {
+        const auto start = std::chrono::steady_clock::now();
+        for (;;) {
+            lock.unlock();
+            const auto offer = directory.ask({key,darwin::PipeDirectory::probe,0,ProcessApi::current_id()});
+            lock.lock();
+            if (stopping) throw FileError(aborted,"process terminating");
+            if (offer.error == 2) throw FileError(2,"pipe not found");
+            if (!offer.error) return 1;
+            const std::chrono::milliseconds limit(timeout ? timeout : offer.timeout);
+            if (timeout != UINT32_MAX && std::chrono::steady_clock::now()-start >= limit)
+                throw FileError(121,"pipe unavailable");
+            changed.wait_for(lock,std::chrono::milliseconds(5));
+        }
+    }
+
+    // (name, request, bytes, reply, bytes, count*, timeout): open, one
+    // transaction and close.
+    Va call_pipe(Lock& lock, const std::u16string& key, Call& c) {
+        constexpr Word nowait = 1;
+        const auto timeout = Word(c.arg(6));
+        PipeOpen options{};
+        options.access = read_access | write_access;
+        options.mode = 0x20;
+        const auto start = std::chrono::steady_clock::now();
+        Va token{};
+        while (!token) {
+            try { token = servers(key).empty() ? attach_remote(lock,key,options) : attach(key,options); }
+            catch (const FileError& e) {
+                if (e.code != 231 || timeout == nowait) throw;
+                const auto instances = servers(key);
+                const std::chrono::milliseconds limit(timeout ? timeout : instances.empty() ? 50 : instances.front()->timeout);
+                if (timeout != UINT32_MAX && std::chrono::steady_clock::now()-start >= limit)
+                    throw FileError(121,"pipe unavailable");
+                changed.wait_for(lock,std::chrono::milliseconds(2));
+                if (stopping) throw FileError(aborted,"process terminating");
+            }
+        }
+        struct Closer {
+            Impl& owner;
+            Va token;
+            ~Closer() { if (owner.handles.contains(token)) owner.close(token); }
+        } closer{*this,token};
+        auto& end = *get(token).end;
+        if (!end.message) throw FileError(bad_pipe,"not a message pipe");
+        end.whole = true;
+        const std::array<Va,7> arguments{token,c.arg(1),c.arg(2),c.arg(3),c.arg(4),c.arg(5),0};
+        Call transaction(c.memory,arguments);
+        return invoke(lock,"TransactNamedPipe",transaction);
+    }
+
     std::optional<Va> open(Lock& lock, std::string_view name, Call& c) {
         const auto arg = c.arg(0);
         const bool client = name.starts_with("CreateFile");
@@ -323,7 +458,7 @@ struct NamedPipes::Impl {
         if (key.size() <= 9 || key.size() > 256) throw FileError(123,"invalid pipe name");
         auto instances = servers(key);
         if (name.starts_with("WaitNamedPipe")) {
-            if (instances.empty()) throw FileError(2,"pipe not found");
+            if (instances.empty()) return wait_remote(lock,key,Word(c.arg(1)));
             auto available = [&] {
                 for (const auto& ep : instances) if (!ep->closed && ep->waiting) return true;
                 return false;
@@ -340,6 +475,7 @@ struct NamedPipes::Impl {
             if (!available()) throw FileError(2,"pipe closed");
             return 1;
         }
+        if (name.starts_with("CallNamedPipe")) return call_pipe(lock,key,c);
         const auto access = Word(c.arg(1));
         PipeOpen options{};
         options.server = !client;
@@ -347,8 +483,10 @@ struct NamedPipes::Impl {
             const auto mode = Word(c.arg(2));
             const auto count = Word(c.arg(3));
             if (!count || count > 255 || !(access & 3)) throw FileError(87,"invalid pipe configuration");
-            if ((mode & ~9u) || (access & ~(0xc00c0003u)))
-                throw FileError(50,"unsupported pipe mode");
+            if ((mode & ~0xfu) || (access & ~(0xc1dc0003u))) throw FileError(87,"invalid pipe mode");
+            if ((mode & 6) == 2) throw FileError(87,"message reads need a message pipe");
+            options.message = mode & 4;
+            options.whole = mode & 2;
             options.direction = access & 3;
             options.disposition = access & first_instance ? 2 : 3;
             options.count = count == 255 ? UINT32_MAX : count;
@@ -365,6 +503,8 @@ struct NamedPipes::Impl {
             options.mode = Word(c.arg(5)) & flag_overlapped ? 0 : 0x20;
             options.flags = attributes(c,3);
         }
+        if (options.server) publish_name(lock,key,options.disposition == 2);
+        if (client && servers(key).empty()) return attach_remote(lock,key,options);
         return attach(key,options);
     }
 
@@ -376,6 +516,8 @@ struct NamedPipes::Impl {
         auto& io = *endpoint.io;
         std::array<std::byte,65536> bytes;
         const auto n = std::min<std::size_t>(bytes.size(),request.length-request.done);
+        if (endpoint.message && request.kind == Kind::Read) return read_message(request);
+        if (endpoint.message && request.kind == Kind::Write) return write_message(request);
         if (request.kind == Kind::Read) {
             const auto received = io.try_read(bytes.data(),n);
             if (!received) {
@@ -392,6 +534,117 @@ struct NamedPipes::Impl {
             return request.done == request.length || io.nowait();
         }
         return true;
+    }
+
+    // The start of the next message; false when none has arrived.
+    static bool next_message(Endpoint& end) {
+        Word size{};
+        const auto [copied,total] = end.io->peek(&size,sizeof size);
+        if (copied < sizeof size) return false;
+        (void)end.io->try_read(&size,sizeof size);
+        end.unread = size;
+        return true;
+    }
+
+    bool read_message(Request& request) {
+        auto& end = *request.end;
+        bool any = false; // message mode ends with one message
+        std::array<std::byte,65536> bytes;
+        for (;;) {
+            if (!end.unread) {
+                if (any && (end.whole || request.done == request.length)) return true;
+                bool started = false;
+                try { started = next_message(end); }
+                catch (const FileError&) { if (!any) throw; }
+                if (!started) {
+                    if (any) return true;
+                    if (end.io->nowait()) throw FileError(232,"no pipe data");
+                    return false;
+                }
+                any = true;
+                if (!end.unread && end.whole) return true;
+                continue;
+            }
+            any = true;
+            const auto n = std::min<std::size_t>({bytes.size(),request.length-request.done,end.unread});
+            if (!n) {
+                if (end.whole) throw FileError(more_data,"message is longer than the buffer");
+                return true;
+            }
+            const auto received = end.io->try_read(bytes.data(),n);
+            if (!received) {
+                // The writer is in the middle of this message.
+                if (request.done && !end.whole) return true;
+                return false;
+            }
+            request.memory->write(request.buffer+request.done,bytes.data(),*received);
+            request.done += Word(*received);
+            end.unread -= Word(*received);
+        }
+    }
+
+    bool write_message(Request& request) {
+        auto& end = *request.end;
+        if (end.writer && end.writer != &request) return false;
+        try {
+            if (!end.writer) {
+                const auto size = request.length;
+                const auto sent = end.io->try_write(&size,sizeof size);
+                if (!sent) return end.io->nowait();
+                // The length is four bytes in an empty part of a socket
+                // buffer; a short write leaves only its tail to send.
+                for (auto part = sent; part < sizeof size;)
+                    part += end.io->try_write(reinterpret_cast<const std::byte*>(&size)+part,sizeof size-part);
+                end.writer = &request;
+            }
+            std::array<std::byte,65536> bytes;
+            while (request.done < request.length) {
+                const auto n = std::min<std::size_t>(bytes.size(),request.length-request.done);
+                request.memory->read(request.buffer+request.done,bytes.data(),n);
+                const auto sent = end.io->try_write(bytes.data(),n);
+                if (!sent) return false;
+                request.done += Word(sent);
+            }
+        } catch (...) {
+            end.writer = nullptr;
+            throw;
+        }
+        end.writer = nullptr;
+        return true;
+    }
+
+    // Payload bytes that wait to be read: all of them, those of the first
+    // message, and a copy of its start (of all of them in byte mode).
+    struct Waiting { Word copied{}, total{}, message{}; };
+    static Waiting waiting(Endpoint& end, std::span<std::byte> output) {
+        Waiting result;
+        if (!end.message) {
+            const auto [copied,total] = end.io->peek(output.data(),output.size());
+            return {Word(copied),Word(total),0};
+        }
+        std::vector<std::byte> raw(end.io->peek(nullptr,0).second);
+        raw.resize(raw.empty() ? 0 : end.io->peek(raw.data(),raw.size()).first);
+        std::size_t at = 0;
+        Word left = end.unread;
+        for (bool first = true;; first = false) {
+            if (!left) {
+                if (raw.size()-at < sizeof left) break;
+                std::memcpy(&left,raw.data()+at,sizeof left);
+                at += sizeof left;
+            }
+            const auto part = std::min<std::size_t>(left,raw.size()-at);
+            if (first) result.message = left;
+            if (first || !end.whole) {
+                const auto copy = std::min(part,output.size()-result.copied);
+                if (copy) std::memcpy(output.data()+result.copied,raw.data()+at,copy);
+                result.copied += Word(copy);
+            }
+            result.total += Word(part);
+            at += part;
+            left = 0;
+        }
+        result.message -= std::min(result.message,result.copied);
+        return result;
     }
 
     bool blocked(const Request& request) const {
@@ -438,6 +691,7 @@ struct NamedPipes::Impl {
         bool any = false;
         for (auto it = requests.begin(); it != requests.end();) {
             if (!match(*it)) { ++it; continue; }
+            if (it->end->writer == &*it) it->end->writer = nullptr;
             publish(*it,aborted,true);
             it = requests.erase(it);
             any = true;
@@ -461,7 +715,13 @@ struct NamedPipes::Impl {
         if (!h.end->completion.overlapped) {
             if (overlap || (!connect && !count)) throw FileError(87,"synchronous pipe request");
             if (connect && h.end->io->nowait()) throw FileError(listening,"waiting for client");
-            while (!advance(request)) changed.wait_for(lock,std::chrono::milliseconds(1));
+            try {
+                while (!advance(request)) changed.wait_for(lock,std::chrono::milliseconds(1));
+            } catch (const FileError& e) {
+                if (e.code == more_data && count) c.memory.write(count,request.done);
+                changed.notify_all();
+                throw;
+            }
             if (count) c.memory.write(count,request.done);
             changed.notify_all();
             return 1;
@@ -477,14 +737,23 @@ struct NamedPipes::Impl {
             if (!event_source || !(request.signal = event_source(handle)))
                 throw FileError(6,"invalid OVERLAPPED event");
         }
-        if (!blocked(request) && advance(request)) {
-            publish(request,0,false);
+        try {
+            if (!blocked(request) && advance(request)) {
+                publish(request,0,false);
+                if (count) c.memory.write(count,request.done);
+                return 1;
+            }
+        } catch (const FileError& e) {
+            // STATUS_BUFFER_OVERFLOW is a warning: the operation completed.
+            if (e.code != more_data) throw;
+            publish(request,more_data,true);
             if (count) c.memory.write(count,request.done);
-            return 1;
+            throw;
         }
         if (requests.size() >= limit-first) throw FileError(1816,"too many pending requests");
         if (!worker.joinable()) worker = std::thread([this] { pump(); });
         requests.push_back(request);
+        if (h.end->writer == &request) h.end->writer = &requests.back();
         try { c.memory.write(overlap,std::array<Va,2>{status_pending,request.done}); }
         catch (...) { requests.pop_back(); throw; }
         changed.notify_all();
@@ -548,7 +817,7 @@ struct NamedPipes::Impl {
         if (name == "GetNamedPipeInfo") {
             if (!(h.access & 1) && !(h.writable() && (h.access & 0x80)))
                 throw FileError(5,"pipe attributes access denied");
-            const std::array<Word,4> values{Word(ep.server),ep.outbound,ep.inbound,
+            const std::array<Word,4> values{Word(ep.server)|(ep.message ? 4u : 0u),ep.outbound,ep.inbound,
                                             std::min(255u,ep.max_instances)};
             for (unsigned i=1;i<=values.size();++i)
                 if (c.arg(i)) m.check_write(c.arg(i),sizeof(Word));
@@ -571,22 +840,22 @@ struct NamedPipes::Impl {
             if (c.arg(2) || c.arg(3)) throw FileError(87,"not a remote pipe");
             if (c.arg(1)) {
                 const auto mode = m.read<Word>(c.arg(1));
-                if (mode & ~1u) throw FileError(87,"byte pipe mode");
-                ep.io->nowait(mode);
+                if ((mode & ~3u) || ((mode & 2) && !ep.message)) throw FileError(87,"invalid pipe mode");
+                ep.whole = mode & 2;
+                ep.io->nowait(mode & 1);
             }
             return 1;
         }
         if (name.starts_with("GetNamedPipeHandleState")) {
             if (c.arg(3) || c.arg(4) || c.arg(5)) throw FileError(87,"not a remote pipe");
-            if (c.arg(1)) m.write(c.arg(1),Word(ep.io->nowait()));
+            if (c.arg(1)) m.write(c.arg(1),Word(ep.io->nowait())|(ep.whole ? 2u : 0u));
             if (c.arg(2)) m.write(c.arg(2),Word(servers(ep.name).size()));
             return 1;
         }
         if (name == "GetNamedPipeClientProcessId" || name == "GetNamedPipeServerProcessId") {
             if (ep.waiting) throw FileError(233,"not connected");
-            // Both named ends originate in this same guest process. The
-            // child inherits an existing end instead of opening a new one.
-            m.write(c.arg(1),ProcessApi::current_id());
+            const bool own = ep.server == (name == "GetNamedPipeServerProcessId");
+            m.write(c.arg(1),own ? ProcessApi::current_id() : ep.peer);
             return 1;
         }
         if (name == "ConnectNamedPipe") return issue(lock,c,h,Kind::Connect);
@@ -595,6 +864,9 @@ struct NamedPipes::Impl {
             if (ep.waiting) throw FileError(233,"pipe not connected");
             auto previous = ep.io;
             listen(ep);
+            ep.unread = 0;
+            ep.writer = nullptr;
+            ep.peer = 0;
             ep.io->nowait(previous->nowait());
             previous->disconnect();
             cancel([&](const Request& r) { return r.end == h.end; });
@@ -603,17 +875,32 @@ struct NamedPipes::Impl {
         }
         if (name == "ReadFile") return issue(lock,c,h,Kind::Read);
         if (name == "WriteFile") return issue(lock,c,h,Kind::Write);
+        if (name == "TransactNamedPipe") {
+            // (pipe, request, bytes, reply, bytes, count*, OVERLAPPED*)
+            if (!ep.whole) throw FileError(bad_pipe,"transactions need message reads");
+            if (!(h.access & 1) || !h.writable()) throw FileError(5,"pipe transaction denied");
+            if (ep.waiting) throw FileError(233,"no process is on the other end");
+            check(m,c.arg(1),Word(c.arg(2)),Read);
+            Request request{h.end,&m,Kind::Write,token,0,c.arg(1),Word(c.arg(2))};
+            while (blocked(request) || !advance(request)) changed.wait_for(lock,std::chrono::milliseconds(1));
+            const std::array<Va,5> read{token,c.arg(3),c.arg(4),c.arg(5),c.arg(6)};
+            Call reply(m,read);
+            const auto done = issue(lock,reply,h,Kind::Read);
+            if (!done) c.error(reply.error());
+            return done;
+        }
         if (name == "PeekNamedPipe") {
             if (!(h.access & 1)) throw FileError(5,"pipe read denied");
             if (ep.waiting) throw FileError(listening,"pipe waiting");
             std::array<std::byte,65536> bytes;
             const auto n = std::min<std::size_t>(bytes.size(),Word(c.arg(2)));
             check(m,c.arg(1),n);
-            const auto [copied,total] = ep.io->peek(bytes.data(),n);
-            if (copied) m.write(c.arg(1),bytes.data(),copied);
-            if (c.arg(3)) m.write(c.arg(3),Word(copied));
-            if (c.arg(4)) m.write(c.arg(4),Word(total));
-            if (c.arg(5)) m.write(c.arg(5),Word{});
+            const auto found = waiting(ep,std::span(bytes).first(n));
+            if (found.copied) m.write(c.arg(1),bytes.data(),found.copied);
+            if (c.arg(3)) m.write(c.arg(3),found.copied);
+            if (c.arg(4)) m.write(c.arg(4),found.total);
+            if (c.arg(5)) m.write(c.arg(5),found.message);
+            if (n && ep.whole && found.message) throw FileError(more_data,"message is longer than the buffer");
             return 1;
         }
         if (name == "GetOverlappedResult") {
@@ -668,6 +955,7 @@ struct NamedPipes::Impl {
             } else if (name == "NtQueryInformationFile" && kind == 8) result[0] = h.access;
             else if (name == "NtQueryInformationFile" && kind == 16) result[0] = ep.mode;
             else if (name == "NtQueryInformationFile" && kind == 23) {
+                result[0] = ep.whole;
                 result[1] = ep.io->nowait();
                 length = 8;
             } else if (name == "NtQueryInformationFile" && kind == 24) {
@@ -678,7 +966,7 @@ struct NamedPipes::Impl {
                 Word state = ep.waiting ? 2 : 3;
                 Word available{};
                 if (!ep.waiting) {
-                    try { available = Word(ep.io->peek(nullptr,0).second); }
+                    try { available = waiting(ep,{}).total; }
                     catch (const FileError& e) {
                         if (e.code != 109) throw;
                         state = 4; // closing, peer has drained and disconnected
@@ -687,7 +975,7 @@ struct NamedPipes::Impl {
                 const auto quota = ep.server ? ep.outbound : ep.inbound;
                 const auto queued = ep.io->queued();
                 const auto remaining = queued < quota ? quota - Word(queued) : 0u;
-                result = {0,ep.direction-1,ep.max_instances,Word(servers(ep.name).size()),
+                result = {Word(ep.message),ep.direction-1,ep.max_instances,Word(servers(ep.name).size()),
                           ep.inbound,available,ep.outbound,remaining,state,Word(ep.server)};
             } else return finish(0xc0000003u);
             if (Word(c.arg(3)) < length) return finish(0xc0000004u);
@@ -698,11 +986,18 @@ struct NamedPipes::Impl {
     }
 };
 
-NamedPipes::NamedPipes(CompletionPorts* ports) : impl_(std::make_unique<Impl>(ports)) {}
+NamedPipes::NamedPipes(CompletionPorts* ports, Files& files) : impl_(std::make_unique<Impl>(ports,files)) {}
 NamedPipes::~NamedPipes() { request_stop(); }
 
 void NamedPipes::bind_events(std::function<std::function<void()>(Va)> events) {
     impl_->event_source = std::move(events);
+}
+
+std::optional<std::u16string> NamedPipes::name(Va token) {
+    std::lock_guard lock(impl_->mutex);
+    const auto it = impl_->handles.find(token);
+    if (it == impl_->handles.end()) return std::nullopt;
+    return it->second.end->name;
 }
 
 void NamedPipes::request_stop() {
@@ -714,6 +1009,7 @@ void NamedPipes::request_stop() {
         impl_->handles.clear();
         impl_->changed.notify_all();
     }
+    impl_->directory.stop();
     if (impl_->worker.joinable()) impl_->worker.join();
 }
 
@@ -733,9 +1029,10 @@ bool NamedPipes::supports(std::string_view name) {
 std::optional<Va> NamedPipes::dispatch(std::string_view name, Call& c) {
     if (nt_open_service(name) || name=="NtCreateNamedPipeFile" || name=="ZwCreateNamedPipeFile") {
         Impl::Lock lock(impl_->mutex);
-        return impl_->native_open(name,c);
+        return impl_->native_open(lock,name,c);
     }
     const bool open = name.starts_with("CreateNamedPipe") || name.starts_with("WaitNamedPipe") ||
+                      name.starts_with("CallNamedPipe") ||
                       name == "CreateFileW" || name == "CreateFileA";
     if (!open && !owns(c.arg(name == "DuplicateHandle" ? 1 : 0))) return std::nullopt;
     const bool native_query = name=="NtQueryInformationFile" || name=="NtQueryVolumeInformationFile";

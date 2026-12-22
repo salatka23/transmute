@@ -72,10 +72,14 @@ public:
 
     PeImage parse() {
         headers();
+        // IMAGE_FILE_RELOCS_STRIPPED means that the fixups were removed and
+        // the image must load at its preferred base. Without the flag an
+        // image that has no relocation directory, or an empty one, simply
+        // contains nothing that depends on the base (a DLL of forwarders or
+        // resources, or purely RIP-relative code) and may load anywhere.
+        // An IL-only image never runs its x86 stub, so it maps anywhere too.
+        image_.relocatable_ = il_only_ || !h_.relocs_stripped();
         relocations();
-        // An IL-only image has no native code whose addresses depend on the
-        // load base (its x86 stub is never run), so it maps anywhere.
-        if (il_only_) image_.relocatable_ = true;
         imports(false);
         imports(true);
         exports();
@@ -329,7 +333,6 @@ void PeReader::relocations() {
     for (std::size_t i = 1; i < actions.size(); ++i)
         if (actions[i - 1].rva + actions[i - 1].width > actions[i].rva)
             fail("overlapping relocation targets");
-    image_.relocatable_ = !actions.empty();
 }
 
 void PeReader::imports(bool delayed) {
@@ -492,7 +495,7 @@ void PeReader::exceptions() {
         return;
     }
     const auto table = bytes(dir.rva, dir.size, "exception directory");
-    Rva prior_end = 0;
+    Rva prior_start = 0, prior_end = 0;
     for (std::size_t i = 0; i < table.size(); i += 12) {
         const auto start = number<Rva>(table, i);
         const auto end = number<Rva>(table, i + 4);
@@ -506,6 +509,9 @@ void PeReader::exceptions() {
         // further on (VLC's libvlccore.dll). They never match a PC, so the
         // lookup's binary search passes over them wherever they sit.
         if (start == end && start >= prior_end) continue;
+        // lld lists a function again when identical functions were folded
+        // (blender.exe). Either entry describes the same code.
+        if (i && start == prior_start && end == prior_end) continue;
         if (start >= end || start < prior_end ||
             !(section_rights(section(start, end - start, "exception function")) & Execute))
             fail("invalid exception function range");
@@ -513,6 +519,7 @@ void PeReader::exceptions() {
         // Windows does not validate unwind data at load time. A few linker
         // outputs contain unaligned entries; they only matter if unwound.
         bytes(unwind & ~1u, unwind & 1 ? 12 : 4, "unwind info");
+        prior_start = start;
         prior_end = end;
     }
     image_.exception_directory_ = {dir.rva, dir.size};

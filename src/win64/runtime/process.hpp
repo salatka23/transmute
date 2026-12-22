@@ -14,8 +14,10 @@ namespace transmute::win64 {
 
 class Call;
 class Files;
+class File;
 class Environment;
 class CompletionPorts;
+class ObjectNames;
 
 // Microsoft CRT parsing rules, including the special program-name field.
 std::vector<std::u16string> split_command_line(std::u16string_view command);
@@ -36,7 +38,8 @@ public:
     ProcessApi& operator=(const ProcessApi&) = delete;
 
     // Children of a `--network host` process use the host network too.
-    void inherit_network(bool host);
+    // `group` names the private network a child joins (unused with host).
+    void inherit_network(bool host, std::function<std::string()> group);
     // Likewise for `--audio instant`.
     void inherit_audio(bool instant);
     void inherit_d3d(std::vector<std::string> routes);
@@ -58,6 +61,18 @@ public:
     void set_console_subsystem(bool console);
     WaitSource wait_source(Va handle, std::function<void()> wake);
     void bind_events(std::function<std::function<void()>(Va)> events);
+    // Finds an inheritable disk or null-device handle for a child's stream.
+    using Streams = std::function<std::shared_ptr<File>(Va token, bool input)>;
+    void bind_files(Streams streams);
+    // The host stream (0 to 2) behind an open standard handle or a duplicate.
+    std::optional<unsigned> standard_stream(Va handle) const;
+    // Job names share the namespace of the other kernel objects.
+    void bind_names(ObjectNames& names);
+    // The NT view of jobs (nt_objects.cpp): a handle to `job`, or to a new
+    // one with this path, and the job behind a handle.
+    Va insert_job(const std::shared_ptr<void>& job, const std::u16string& path, std::uint32_t access, std::uint32_t flags);
+    std::shared_ptr<void> job_object(Va handle) const;
+    std::optional<std::u16string> pipe_name(Va handle);
     void request_stop();
     ChildReport finish_children();
     static bool supports(std::string_view name);

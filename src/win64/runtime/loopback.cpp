@@ -1,18 +1,26 @@
 #include "win64/runtime/loopback.hpp"
+#include "win64/runtime/loopback_group.hpp"
 #include "win64/runtime/host_sockets.hpp"
 #include "win64/abi/call.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <deque>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace transmute::win64 {
 namespace {
@@ -244,6 +252,62 @@ struct Socket {
     Direction& outgoing() const { return accepted ? connection->to_client : connection->to_server; }
 };
 
+// One end of a connection to another process. The other end of `connection`
+// is moved through a nonblocking Unix-domain socket.
+struct Link {
+    HostFd fd;
+    std::shared_ptr<Connection> connection;
+    bool server{}; // this process accepted the connection
+    bool sent_eof{}, stopped_reading{};
+
+    Direction& in() const { return server ? connection->to_server : connection->to_client; }
+    Direction& out() const { return server ? connection->to_client : connection->to_server; }
+    bool wants_input() const {
+        return !in().eof && !in().receive_closed && in().bytes.size() < byte_limit;
+    }
+    bool wants_output() const { return !out().bytes.empty(); }
+
+    // Move what can move now. Returns true if a guest call may proceed.
+    bool pump(std::byte* buffer) {
+        bool moved = false;
+        while (wants_input()) {
+            const auto room = byte_limit - in().bytes.size();
+            const auto n = ::recv(fd.get(),buffer,room,0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EAGAIN) break;
+            if (n > 0) in().bytes.insert(in().bytes.end(),buffer,buffer + n);
+            else if (!n) in().eof = true;
+            else connection->aborted = true;
+            moved = true;
+            if (n < 0) return true;
+        }
+        while (wants_output()) {
+            const auto size = std::min(out().bytes.size(),byte_limit);
+            std::copy_n(out().bytes.begin(),size,buffer);
+            const auto n = ::send(fd.get(),buffer,size,0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == ENOBUFS)) break;
+            if (n < 0) { // the peer has closed; the next send reports a reset
+                out().bytes.clear();
+                out().receive_closed = true;
+            } else out().bytes.erase(out().bytes.begin(),out().bytes.begin() + n);
+            moved = true;
+        }
+        if (out().eof && !wants_output() && !sent_eof) {
+            ::shutdown(fd.get(),SHUT_WR);
+            sent_eof = true;
+        }
+        if (in().receive_closed && !stopped_reading) {
+            ::shutdown(fd.get(),SHUT_RD);
+            stopped_reading = true;
+        }
+        return moved;
+    }
+    bool finished() const {
+        return connection->aborted || (sent_eof && (in().eof || in().receive_closed));
+    }
+};
+
 } // namespace
 
 struct Loopback::Impl {
@@ -259,6 +323,172 @@ struct Loopback::Impl {
     std::function<void(Va)> reset_event;
     std::function<void(Va,Dword,Va,Va)> post_message;
     std::function<Va(std::string_view)> service;
+
+    // Connections with other processes of the guest's process tree. `carrier`
+    // waits on the host descriptors; guest calls move data too. Only the
+    // carrier closes a descriptor, because it may be polling it.
+    std::optional<LoopbackGroup> group;
+    bool shared{}; // a child exists or this process is one: publish listeners
+    struct Published { Va token; Word port; HostFd fd; };
+    std::vector<Published> published;
+    std::vector<Link> links;
+    std::vector<HostFd> arrivals, retired;
+    std::vector<pollfd> watched;
+    std::unique_ptr<std::byte[]> carriage;
+    HostFd wake_read, wake_write;
+    std::thread carrier;
+
+    ~Impl() {
+        stop();
+        if (carrier.joinable()) carrier.join();
+    }
+
+    void wake() {
+        const char byte = 0;
+        (void)::write(wake_write.get(),&byte,1);
+    }
+
+    void start_carrier() {
+        if (carrier.joinable()) return;
+        int ends[2];
+        if (::pipe(ends)) throw Failure{no_buffers};
+        wake_read = HostFd(ends[0]);
+        wake_write = HostFd(ends[1]);
+        for (const int fd : ends) {
+            fcntl(fd,F_SETFD,FD_CLOEXEC);
+            fcntl(fd,F_SETFL,O_NONBLOCK);
+        }
+        carriage = std::make_unique<std::byte[]>(byte_limit);
+        carrier = std::thread([this] { carry(); });
+    }
+
+    void publish(Va token, Word port) {
+        auto fd = group->publish(port);
+        if (!fd) throw Failure{in_use};
+        published.push_back({token,port,std::move(fd)});
+        start_carrier();
+    }
+
+    void withdraw(Va token) {
+        const auto it = std::ranges::find(published,token,&Published::token);
+        if (it == published.end()) return;
+        group->withdraw(it->port);
+        retired.push_back(std::move(it->fd));
+        published.erase(it);
+    }
+
+    std::vector<pollfd> interests() const {
+        std::vector<pollfd> list{{wake_read.get(),POLLIN,0}};
+        if (!stopping) {
+            for (const auto& p : published) list.push_back({p.fd.get(),POLLIN,0});
+            for (const auto& fd : arrivals) list.push_back({fd.get(),POLLIN,0});
+        }
+        for (const auto& l : links) {
+            const short events = short((l.wants_input() && !stopping ? POLLIN : 0) | (l.wants_output() ? POLLOUT : 0));
+            if (events) list.push_back({l.fd.get(),events,0});
+        }
+        return list;
+    }
+
+    bool pump_links() {
+        bool moved = false;
+        for (auto& l : links) {
+            if (l.pump(carriage.get())) moved = true;
+            if (l.finished()) retired.push_back(std::move(l.fd));
+        }
+        std::erase_if(links,[](const Link& l) { return !l.fd; });
+        // receive() copies through the namespace's transfer buffer.
+        if (moved && !transfer) transfer = std::make_unique<std::byte[]>(byte_limit);
+        return moved;
+    }
+
+    // After a guest call: move its data and tell the carrier what changed.
+    void exchange() {
+        if (!carrier.joinable()) return;
+        if (pump_links()) changed.notify_all();
+        const auto now = interests();
+        const auto same = [](const pollfd& a, const pollfd& b) { return a.fd == b.fd && a.events == b.events; };
+        if (!retired.empty() || !std::ranges::equal(now,watched,same)) wake();
+    }
+
+    // A caller sends its port first. Connect it to the listener, or close.
+    void admit(const Published& listener, HostFd& fd, Word source) {
+        const auto it = sockets.find(listener.token);
+        if (it == sockets.end()) return;
+        auto& s = it->second;
+        if (s.pending.size() >= s.backlog || sockets.size() + queued >= endpoint_limit) return;
+        auto connection = std::make_shared<Connection>();
+        connection->client_port = source;
+        connection->server_port = listener.port;
+        if (::send(fd.get(),&LoopbackGroup::accepted,1,0) != 1) return;
+        s.pending.push_back(connection);
+        ++queued;
+        links.push_back({std::move(fd),std::move(connection),true});
+        changed.notify_all();
+    }
+
+    void carry() {
+        Lock lock(mutex);
+        std::vector<Va> waiting; // the listener of each arrival
+        for (;;) {
+            if (pump_links()) changed.notify_all();
+            if (!stopping) update_events();
+            retired.clear();
+            if (stopping && std::ranges::none_of(links,&Link::wants_output)) break;
+            auto list = watched = interests();
+            lock.unlock();
+            const int n = ::poll(list.data(),nfds_t(list.size()),-1);
+            lock.lock();
+            if (n <= 0) continue;
+            if (list[0].revents) for (char bytes[64]; ::read(wake_read.get(),bytes,sizeof bytes) > 0;) {}
+            if (stopping) continue;
+            for (std::size_t i = arrivals.size(); i-- > 0;) {
+                Word source{};
+                const auto got = ::recv(arrivals[i].get(),&source,sizeof source,0);
+                if (got < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+                const auto from = std::ranges::find(published,waiting[i],&Published::token);
+                if (got == sizeof source && from != published.end()) admit(*from,arrivals[i],source);
+                arrivals.erase(arrivals.begin() + std::ptrdiff_t(i));
+                waiting.erase(waiting.begin() + std::ptrdiff_t(i));
+            }
+            for (const auto& p : published) {
+                HostFd fd(::accept(p.fd.get(),nullptr,nullptr));
+                if (!fd) continue;
+                const int on = 1, room = int(byte_limit);
+                fcntl(fd.get(),F_SETFD,FD_CLOEXEC);
+                fcntl(fd.get(),F_SETFL,O_NONBLOCK);
+                setsockopt(fd.get(),SOL_SOCKET,SO_NOSIGPIPE,&on,sizeof on);
+                setsockopt(fd.get(),SOL_SOCKET,SO_SNDBUF,&room,sizeof room);
+                setsockopt(fd.get(),SOL_SOCKET,SO_RCVBUF,&room,sizeof room);
+                arrivals.push_back(std::move(fd));
+                waiting.push_back(p.token);
+            }
+        }
+        flushed = true;
+        changed.notify_all();
+    }
+
+    // Data accepted by send() still reaches other processes when this one
+    // ends, as with a Windows TCP stack, unless the reader has stalled.
+    bool flushed{};
+    void stop() {
+        Lock lock(mutex);
+        if (!stopping) {
+            stopping = true;
+            for (const auto& p : published) group->withdraw(p.port);
+            for (auto& l : links) {
+                l.out().eof = true;
+                l.in().receive_closed = true;
+            }
+            changed.notify_all();
+        }
+        if (!carrier.joinable()) return;
+        wake();
+        if (!changed.wait_for(lock,std::chrono::seconds(2),[&] { return flushed; })) {
+            for (auto& l : links) l.out().bytes.clear();
+            wake();
+        }
+    }
 
     void record(Socket& s, Dword bit, unsigned code = 0) {
         auto& e = s.selection;
@@ -334,16 +564,61 @@ struct Loopback::Impl {
     }
 
     Word choose_port(bool message) {
-        // At most one distinct port per live handle can be occupied.
-        for (std::size_t i = 0; i <= sockets.size(); ++i) {
+        for (unsigned i = 0; i < 65536 - 49152; ++i) {
             const auto candidate = ephemeral++;
             if (!ephemeral) ephemeral = 49152;
-            if (!owner(candidate,message)) return candidate;
+            if (!owner(candidate,message) && (message || !group || !group->taken(candidate))) return candidate;
         }
         throw Failure{no_buffers};
     }
 
-    Va connect(Socket& s, Call& c) {
+    // A connection attempt that nothing answers.
+    Va refuse(Socket& s) {
+        if (!s.nonblocking) throw Failure{refused};
+        // The attempt binds the socket implicitly, as on Windows, so
+        // getsockname succeeds while the failure is reported.
+        if (!s.port) s.port = choose_port(false);
+        s.connection_error = refused;
+        s.connect_pending = true;
+        changed.notify_all();
+        throw Failure{would_block};
+    }
+
+    Va establish(Socket& s, std::shared_ptr<Connection> link) {
+        s.port = link->client_port;
+        s.connection = std::move(link);
+        s.connection_error = 0;
+        s.connect_pending = true;
+        changed.notify_all();
+        // Completion (including failure above) is observable immediately
+        // via select and SO_ERROR, without scheduling a transport worker.
+        if (s.nonblocking) throw Failure{would_block};
+        return 0;
+    }
+
+    // The listener is in another process. That process answers without help
+    // from its guest code, so even a nonblocking caller waits for the answer.
+    Va connect_out(Lock& lock, Va token, Word port) {
+        start_carrier();
+        const auto bound = get(token).port;
+        auto link = std::make_shared<Connection>();
+        link->client_port = bound ? bound : choose_port(false);
+        link->server_port = port;
+        const auto start = generation;
+        const auto shared_group = *group;
+        lock.unlock();
+        auto fd = shared_group.dial(port,link->client_port);
+        lock.lock();
+        if (stopping || start != generation) throw Failure{interrupted};
+        auto& s = get(token);
+        if (s.connection) throw Failure{connected};
+        if (!fd) return refuse(s);
+        links.push_back({std::move(fd),link});
+        return establish(s,std::move(link));
+    }
+
+    Va connect(Lock& lock, Va token, Call& c) {
+        auto& s = get(token);
         if (s.datagrams) {
             const auto port = input_port(c,1,AddressUse::DatagramPeer);
             auto& d = *s.datagrams;
@@ -364,31 +639,15 @@ struct Loopback::Impl {
         if (s.connection) throw Failure{connected};
         const auto port = input_port(c,1,AddressUse::Destination);
         auto* listener = owner(port,false);
-        if (!listener || !listener->backlog || listener->pending.size() >= listener->backlog) {
-            if (!s.nonblocking) throw Failure{refused};
-            // The attempt binds the socket implicitly, as on Windows, so
-            // getsockname succeeds while the failure is reported.
-            if (!s.port) s.port = choose_port(false);
-            s.connection_error = refused;
-            s.connect_pending = true;
-            changed.notify_all();
-            throw Failure{would_block};
-        }
+        if (!listener && group && group->taken(port)) return connect_out(lock,token,port);
+        if (!listener || !listener->backlog || listener->pending.size() >= listener->backlog) return refuse(s);
         if (sockets.size() + queued >= endpoint_limit) throw Failure{no_buffers};
         auto link = std::make_shared<Connection>();
         link->client_port = s.port ? s.port : choose_port(false);
         link->server_port = port;
         listener->pending.push_back(link);
         ++queued;
-        s.port = link->client_port;
-        s.connection = link;
-        s.connection_error = 0;
-        s.connect_pending = true;
-        changed.notify_all();
-        // Completion (including failure above) is observable immediately
-        // via select and SO_ERROR, without scheduling a transport worker.
-        if (s.nonblocking) throw Failure{would_block};
-        return 0;
+        return establish(s,std::move(link));
     }
 
     // Only the namespace mutex is held here. No guest memory lock, pointer
@@ -449,6 +708,7 @@ struct Loopback::Impl {
     }
 
     Va close(Va token, Socket& s) {
+        withdraw(token);
         for (auto& pending : s.pending) pending->aborted = true;
         queued -= s.pending.size();
         if (s.connection) {
@@ -942,7 +1202,10 @@ struct Loopback::Impl {
         // Every state change happens in a call. Post network events after it.
         struct Events {
             Impl& impl;
-            ~Events() { impl.update_events(); }
+            ~Events() {
+                impl.exchange();
+                impl.update_events();
+            }
         } events{*this};
         if (name == "socket" || name == "WSASocketA" || name == "WSASocketW") return create(name,c);
         if (name == "accept" || name == "WSAAccept") {
@@ -976,7 +1239,7 @@ struct Loopback::Impl {
             if (s.port) throw Failure{invalid};
             const auto port = input_port(c,1,AddressUse::Bind);
             const bool message = s.datagrams.has_value();
-            if (port && owner(port,message)) throw Failure{in_use};
+            if (port && (owner(port,message) || (!message && group && group->live(port)))) throw Failure{in_use};
             s.port = port ? port : choose_port(message);
             s.wildcard = !c.memory.read<Dword>(c.arg(1) + 4);
             return 0;
@@ -986,6 +1249,7 @@ struct Loopback::Impl {
             if (s.connection) throw Failure{connected};
             if (!s.port) throw Failure{invalid};
             const auto backlog = Int(c.arg(1));
+            if (shared && !s.backlog) publish(token,s.port);
             s.backlog = backlog < 0 ? endpoint_limit : std::clamp<std::size_t>(backlog,1,endpoint_limit);
             s.connection_error = 0;
             changed.notify_all();
@@ -993,7 +1257,7 @@ struct Loopback::Impl {
         }
         if (name == "connect" || name == "WSAConnect") {
             if (name == "WSAConnect" && (c.arg(3) || c.arg(4))) throw Failure{unsupported};
-            return connect(s,c);
+            return connect(lock,token,c);
         }
         if (name == "setsockopt") return set_option(s,c);
         if (name == "WSAEventSelect") return event_select(s,c);
@@ -1057,20 +1321,43 @@ void Loopback::bind_events(std::function<std::function<void()>(Va)> signal, std:
     impl_->service = std::move(service);
 }
 
-void Loopback::request_stop() {
+void Loopback::join(const std::string& path) {
+    if (path.empty()) return;
     std::lock_guard lock(impl_->mutex);
-    impl_->stopping = true;
-    impl_->changed.notify_all();
+    impl_->group.emplace(path);
+    impl_->shared = true;
+    // Clients of one listener are often told apart by their port.
+    impl_->ephemeral = Word(49152 + unsigned(::getpid()) * 61u % (65536 - 49152));
 }
+
+std::string Loopback::share() {
+    std::lock_guard lock(impl_->mutex);
+    auto& impl = *impl_;
+    if (!impl.group) impl.group.emplace();
+    if (!impl.shared) {
+        impl.shared = true;
+        for (const auto& [token,s] : impl.sockets) {
+            if (!s.backlog) continue;
+            // A new group has a new directory, so no other process has the port.
+            try { impl.publish(token,s.port); } catch (Failure) {}
+        }
+        if (impl.carrier.joinable()) impl.wake();
+    }
+    return impl.group->path();
+}
+
+void Loopback::request_stop() { impl_->stop(); }
 
 void Loopback::reset() {
     std::lock_guard lock(impl_->mutex);
-    ++impl_->generation;
-    impl_->sockets.clear();
-    impl_->transfer.reset();
-    impl_->queued = 0;
-    impl_->ephemeral = 49152;
-    impl_->changed.notify_all();
+    auto& impl = *impl_;
+    ++impl.generation;
+    while (!impl.sockets.empty()) impl.close(impl.sockets.begin()->first,impl.sockets.begin()->second);
+    impl.exchange();
+    impl.transfer.reset();
+    impl.queued = 0;
+    if (!impl.group) impl.ephemeral = 49152;
+    impl.changed.notify_all();
 }
 
 } // namespace transmute::win64

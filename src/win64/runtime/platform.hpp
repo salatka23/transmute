@@ -28,6 +28,13 @@ public:
     // the user consented to elevation: its guest token is elevated and in
     // BUILTIN\Administrators. No host privilege changes.
     void set_elevated(bool elevated) { elevated_ = elevated; }
+    bool token_handle(Va handle) {
+        std::lock_guard lock(mutex_);
+        return tokens_.contains(handle);
+    }
+    // Handlers registered with SetConsoleCtrlHandler, most recent first, or
+    // nothing when a Ctrl+C is ignored.
+    std::optional<std::vector<Va>> console_handlers(unsigned event);
 private:
     std::atomic<bool> elevated_{};
     VirtualMemory& vm_;

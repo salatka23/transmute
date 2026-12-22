@@ -304,7 +304,7 @@ namespace {
 
 std::span<const std::span<const Export>> export_tables() {
     static const std::array tables{vfw_exports(), drawdib_exports(), acm_exports(), avifile_exports(), wave_exports(), winmm_exports(),
-                                   mmio_exports(), mci_exports(), mciwnd_exports(), dinput_exports(), xinput_exports(),
+                                   mmio_exports(), mci_exports(), mciwnd_exports(), capture_exports(), dinput_exports(), xinput_exports(),
                                    mf_attribute_exports(), mf_type_exports(), mf_queue_exports(), mf_buffer_exports(), mf_picture_exports(),
                                    mf_transform_exports(), mf_stream_exports(), mf_presentation_exports(), mf_source_exports(), mf_clock_exports(), propsys_exports(),
                                    dmo_exports(), dxva2_exports()};

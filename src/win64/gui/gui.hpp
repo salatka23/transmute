@@ -24,7 +24,10 @@ namespace presentation { class Endpoint; }
 // Scalar, process-local messages for the offscreen guest queue. Class names
 // are matched at delivery so a script can span creation of new controls.
 struct GuiCommand {
-    enum class Target { Main, Focus, Class };
+    // Class and Title compare `class_name` with a window's class or title.
+    // Tray is the notification area icon; its message is the button released
+    // on it (WM_LBUTTONUP or WM_RBUTTONUP).
+    enum class Target { Main, Focus, Class, Title, Tray };
     Target target;
     std::u16string class_name;
     std::uint32_t message;
@@ -67,6 +70,14 @@ public:
     void bind_threads(std::function<std::size_t()> count);
     void thread_exit(Call& call);
     void thread_released(unsigned thread);
+
+    // Service slots for the window procedures of the built-in classes, so
+    // guest code can call the addresses GetClassInfo reports.
+    void bind_procedures(const std::function<Va(std::string_view library, std::string_view name)>& allocate);
+
+    // Shell_NotifyIconA/W: the notification area icons of this process. They
+    // are not drawn; a script can click them (GuiCommand::Target::Tray).
+    bool notify_icon(Call& c, bool wide);
 
     // File dialogs share the guest process's drive and current directory.
     void bind_files(Files& files);

@@ -6,10 +6,12 @@
   "advapi32_test:cred",
   "advapi32_test:crypt",
   "advapi32_test:crypt_lmhash",
+  "apphelp_test:apphelp",
   "cmd.exe_test:batch",
   "cmd.exe_test:directory",
   "combase_test:string",
   "comctl32_test:button",
+  "comctl32_test:edit",
   "comctl32_test:mru",
   "comctl32_test:syslink",
   "comdlg32_test:finddlg",
@@ -18,22 +20,29 @@
   "concrt140_test:concrt140",
   "conhost.exe_test:tty",
   "crypt32_test:crl",
+  "crypt32_test:ctl",
   "crypt32_test:main",
   "crypt32_test:protectdata",
   "cryptowinrt_test:crypto",
   "cryptui_test:cryptui",
+  "d3d8_test:device",
   "d3d8_test:stateblock",
   "d3d9_test:d3d9ex",
   "d3d9_test:device",
   "d3d9_test:stateblock",
   "dataexchange_test:dataexchange",
   "ddraw_test:d3d",
+  "ddraw_test:ddrawmodes",
   "ddraw_test:dsurface",
   "ddraw_test:refcount",
   "ddrawex_test:ddrawex",
+  "ddrawex_test:surface",
   "directmanipulation_test:manipulation",
   "dmband_test:dmband",
   "dmime_test:dmime",
+  "dnsapi_test:name",
+  "dnsapi_test:query",
+  "dnsapi_test:record",
   "dpnet_test:address",
   "dpnet_test:server",
   "dpvoice_test:voice",
@@ -54,11 +63,14 @@
   "fusion_test:fusion",
   "gameux_test:gameexplorer",
   "gameux_test:gamestatistics",
+  "gdi32_test:brush",
   "gdi32_test:generated",
   "gdi32_test:mapping",
   "gdi32_test:pen",
   "gdiplus_test:graphicspath",
   "gdiplus_test:matrix",
+  "gdiplus_test:pathiterator",
+  "gdiplus_test:pen",
   "gdiplus_test:stringformat",
   "geolocation_test:geolocator",
   "graphicscapture_test:graphicscapture",
@@ -100,6 +112,7 @@
   "msvcp100_test:string",
   "msvcp110_test:msvcp110",
   "msvcp120_test:msvcp120",
+  "msvcp140_1_test:msvcp140_1",
   "msvcp140_2_test:math",
   "msvcp140_atomic_wait_test:msvcp140_atomic_wait",
   "msvcp60_test:ios",
@@ -121,11 +134,16 @@
   "msxml6_test:schema",
   "ndis.sys_test:ndis",
   "net.exe_test:net",
+  "netapi32_test:apibuf",
+  "netapi32_test:ds",
+  "netapi32_test:wksta",
   "netcfgx_test:netcfgx",
   "netprofm_test:list",
   "ntdll_test:generated",
   "ntdll_test:pipe",
+  "ntdll_test:reg",
   "ntdll_test:rtlbitmap",
+  "ole32_test:dragdrop",
   "ole32_test:errorinfo",
   "ole32_test:propvariant",
   "ole32_test:stg_prop",
@@ -151,7 +169,6 @@
   "secur32_test:main",
   "secur32_test:negotiate",
   "secur32_test:ntlm",
-  "services.exe_test:service",
   "shdocvw_test:shortcut",
   "shell32_test:ebrowser",
   "shell32_test:generated",
@@ -159,6 +176,7 @@
   "shlwapi_test:assoc",
   "shlwapi_test:clist",
   "shlwapi_test:generated",
+  "shlwapi_test:shreg",
   "tasklist.exe_test:tasklist",
   "threadpoolwinrt_test:threadpool",
   "timeout.exe_test:timeout",
@@ -172,7 +190,7 @@
   "user32_test:generated",
   "user32_test:resource",
   "user32_test:uitools",
-  "vulkan-1_test:vulkan",
+  "user32_test:wsprintf",
   "windows.applicationmodel_test:model",
   "windows.devices.bluetooth_test:bluetooth",
   "windows.devices.enumeration_test:devices",
@@ -217,7 +235,6 @@
   "activeds_test": "AMD64 PE: unresolved import activeds.dll!ADsBuildVarArrayInt",
   "adsldp_test": "AMD64 PE: unresolved import activeds.dll!ADsGetObject",
   "advpack_test": "AMD64 PE: unresolved import advpack.dll!IsNTAdmin",
-  "amstream_test": "AMD64 PE: unresolved import ddraw.dll!DirectDrawCreate",
   "atl100_test": "AMD64 PE: unresolved import atl100.dll!AtlAdvise",
   "atl110_test": "AMD64 PE: unresolved import atl110.dll!AtlComModuleGetClassObject",
   "atl80_test": "AMD64 PE: unresolved import atl80.dll!AtlAxWinInit",
@@ -234,7 +251,6 @@
   "d3d10_test": "AMD64 PE: unresolved import d3d10.dll!D3D10CompileEffectFromMemory",
   "d3d10core_test": "AMD64 PE: unresolved import d3d10.dll!D3D10CreateDevice",
   "d3d11_test": "AMD64 PE: unresolved import d3dcompiler_47.dll!D3DCompile",
-  "d3d8_test": "AMD64 PE: unresolved import d3d8.dll!Direct3DCreate8",
   "d3dcompiler_42_test": "AMD64 PE: unresolved import d3dcompiler_42.dll!D3DCompile",
   "d3dcompiler_43_test": "AMD64 PE: unresolved import d3dcompiler_43.dll!D3DCompile",
   "d3dcompiler_46_test": "AMD64 PE: unresolved import d3dcompiler_46.dll!D3DCompile",
@@ -257,7 +273,6 @@
   "d3dx9_36_test": "AMD64 PE: unresolved import d3dx9_36.dll!D3DXAssembleShader",
   "d3dx9_42_test": "AMD64 PE: unresolved import d3dx9_42.dll!D3DXAssembleShader",
   "d3dx9_43_test": "AMD64 PE: unresolved import d3dx9_43.dll!D3DXAssembleShader",
-  "ddraw_test": "AMD64 PE: unresolved import ddraw.dll!DirectDrawCreate",
   "devenum_test": "AMD64 PE: unresolved import msdmo.dll!DMOEnum",
   "dhcpcsvc_test": "AMD64 PE: unresolved import dhcpcsvc.dll!DhcpRequestParams",
   "dinput_test": "AMD64 PE: unresolved import dinput.dll!DirectInputCreateA",
@@ -304,7 +319,7 @@
   "prntvpt_test": "AMD64 PE: unresolved import prntvpt.dll!PTCloseProvider",
   "qasf_test": "AMD64 PE: unresolved import msdmo.dll!DMORegister",
   "qcap_test": "AMD64 PE: unresolved import msvfw32.dll!ICInstall",
-  "quartz_test": "AMD64 PE: unresolved import ddraw.dll!DirectDrawCreateEx",
+  "quartz_test": "AMD64 PE: unresolved import msdmo.dll!DMORegister",
   "qwave_test": "AMD64 PE: unresolved import qwave.dll!QOSCloseHandle",
   "rometadata_test": "AMD64 PE: unresolved import rometadata.dll!MetaDataGetDispenser",
   "rtworkq_test": "AMD64 PE: unresolved import rtworkq.dll!RtwqAllocateWorkQueue",
@@ -331,8 +346,8 @@
  },
  "units": {
   "advapi32_test:cred": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 363,
    "failures": 0
   },
   "advapi32_test:crypt": {
@@ -395,6 +410,11 @@
    "executed": 0,
    "failures": 0,
    "service": "advapi32.dll!GetServiceDisplayNameA"
+  },
+  "amstream_test:amstream": {
+   "state": "crash",
+   "executed": 0,
+   "failures": 0
   },
   "apphelp_test:apphelp": {
    "state": "skipped",
@@ -520,7 +540,7 @@
   "comctl32_test:listview": {
    "state": "failed",
    "executed": 2329,
-   "failures": 1591
+   "failures": 1590
   },
   "comctl32_test:misc": {
    "state": "crash",
@@ -564,8 +584,8 @@
   },
   "comctl32_test:status": {
    "state": "failed",
-   "executed": 509,
-   "failures": 81
+   "executed": 519,
+   "failures": 72
   },
   "comctl32_test:subclass": {
    "state": "failed",
@@ -667,12 +687,12 @@
   "crypt32_test:base64": {
    "state": "failed",
    "executed": 3738,
-   "failures": 597
+   "failures": 600
   },
   "crypt32_test:cert": {
-   "state": "failed",
-   "executed": 563,
-   "failures": 135
+   "state": "crash",
+   "executed": 0,
+   "failures": 0
   },
   "crypt32_test:chain": {
    "state": "crash",
@@ -760,6 +780,21 @@
    "failures": 0,
    "service": "d3d12.dll!D3D12CreateDevice"
   },
+  "d3d8_test:device": {
+   "state": "failed",
+   "executed": 56870,
+   "failures": 95
+  },
+  "d3d8_test:stateblock": {
+   "state": "clean",
+   "executed": 9283,
+   "failures": 0
+  },
+  "d3d8_test:visual": {
+   "state": "failed",
+   "executed": 143658,
+   "failures": 22
+  },
   "d3d9_test:d3d9ex": {
    "state": "failed",
    "executed": 2640,
@@ -767,8 +802,8 @@
   },
   "d3d9_test:device": {
    "state": "failed",
-   "executed": 160330,
-   "failures": 644
+   "executed": 160331,
+   "failures": 643
   },
   "d3d9_test:stateblock": {
    "state": "failed",
@@ -800,7 +835,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "dbghelp.dll!SymInitialize"
+   "service": "dbghelp.dll!SymGetSearchPath"
   },
   "dbghelp_test:minidump": {
    "state": "unimplemented",
@@ -813,6 +848,51 @@
    "executed": 0,
    "failures": 0,
    "service": "dbghelp.dll!SymSrvGetFileIndexInfoW"
+  },
+  "ddraw_test:d3d": {
+   "state": "clean",
+   "executed": 252,
+   "failures": 0
+  },
+  "ddraw_test:ddraw1": {
+   "state": "failed",
+   "executed": 6351,
+   "failures": 93
+  },
+  "ddraw_test:ddraw2": {
+   "state": "failed",
+   "executed": 6665,
+   "failures": 102
+  },
+  "ddraw_test:ddraw4": {
+   "state": "failed",
+   "executed": 6910,
+   "failures": 102
+  },
+  "ddraw_test:ddraw7": {
+   "state": "failed",
+   "executed": 34743,
+   "failures": 164
+  },
+  "ddraw_test:ddrawmodes": {
+   "state": "clean",
+   "executed": 496,
+   "failures": 0
+  },
+  "ddraw_test:dsurface": {
+   "state": "failed",
+   "executed": 1209,
+   "failures": 1
+  },
+  "ddraw_test:refcount": {
+   "state": "clean",
+   "executed": 69,
+   "failures": 0
+  },
+  "ddraw_test:visual": {
+   "state": "failed",
+   "executed": 255,
+   "failures": 1
   },
   "ddrawex_test:ddrawex": {
    "state": "failed",
@@ -875,28 +955,24 @@
    "failures": 0
   },
   "dnsapi_test:cache": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "dnsapi.dll!DnsGetCacheDataTable"
+   "state": "failed",
+   "executed": 3,
+   "failures": 1
   },
   "dnsapi_test:name": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "dnsapi.dll!DnsValidateName_A"
+   "state": "clean",
+   "executed": 124,
+   "failures": 0
   },
   "dnsapi_test:query": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "dnsapi.dll!DnsQuery_W"
+   "state": "clean",
+   "executed": 29,
+   "failures": 0
   },
   "dnsapi_test:record": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "dnsapi.dll!DnsRecordCompare"
+   "state": "clean",
+   "executed": 136,
+   "failures": 0
   },
   "dplayx_test:dplayx": {
    "state": "skipped",
@@ -1333,8 +1409,8 @@
   },
   "kernel32_test:change": {
    "state": "failed",
-   "executed": 325,
-   "failures": 34
+   "executed": 327,
+   "failures": 29
   },
   "kernel32_test:codepage": {
    "state": "failed",
@@ -1361,7 +1437,7 @@
   "kernel32_test:directory": {
    "state": "failed",
    "executed": 100,
-   "failures": 13
+   "failures": 15
   },
   "kernel32_test:drive": {
    "state": "failed",
@@ -1379,9 +1455,10 @@
    "failures": 29
   },
   "kernel32_test:file": {
-   "state": "crash",
+   "state": "unimplemented",
    "executed": 0,
-   "failures": 0
+   "failures": 0,
+   "service": "ntdll.dll!NtUnlockFile"
   },
   "kernel32_test:format_msg": {
    "state": "failed",
@@ -1397,7 +1474,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "ntdll.dll!RtlWalkHeap"
+   "service": "kernel32.dll!HeapLock"
   },
   "kernel32_test:loader": {
    "state": "crash",
@@ -1437,9 +1514,9 @@
    "failures": 0
   },
   "kernel32_test:process": {
-   "state": "failed",
-   "executed": 2815,
-   "failures": 709
+   "state": "timeout",
+   "executed": 59,
+   "failures": 0
   },
   "kernel32_test:profile": {
    "state": "unimplemented",
@@ -1460,13 +1537,13 @@
   },
   "kernel32_test:thread": {
    "state": "failed",
-   "executed": 883,
+   "executed": 962,
    "failures": 178
   },
   "kernel32_test:time": {
    "state": "failed",
-   "executed": 2241,
-   "failures": 821
+   "executed": 2247,
+   "failures": 566
   },
   "kernel32_test:timer": {
    "state": "clean",
@@ -1726,8 +1803,8 @@
    "failures": 0
   },
   "msvcp140_1_test:msvcp140_1": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 49,
    "failures": 0
   },
   "msvcp140_2_test:math": {
@@ -1798,8 +1875,8 @@
   },
   "msvcrt_test:file": {
    "state": "unimplemented",
-   "executed": 7,
-   "failures": 6,
+   "executed": 33,
+   "failures": 14,
    "service": "msvcrt.dll!_fstat"
   },
   "msvcrt_test:heap": {
@@ -1916,7 +1993,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "ncrypt.dll!NCryptOpenStorageProvider"
+   "service": "ncrypt.dll!NCryptGetProperty"
   },
   "ndis.sys_test:ndis": {
    "state": "failed",
@@ -1929,28 +2006,24 @@
    "failures": 1
   },
   "netapi32_test:access": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "netapi32.dll!NetUserAdd"
+   "state": "failed",
+   "executed": 139,
+   "failures": 1
   },
   "netapi32_test:apibuf": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "netapi32.dll!NetApiBufferSize"
+   "state": "clean",
+   "executed": 20,
+   "failures": 0
   },
   "netapi32_test:ds": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "netapi32.dll!DsRoleGetPrimaryDomainInformation"
+   "state": "clean",
+   "executed": 7,
+   "failures": 0
   },
   "netapi32_test:wksta": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "netapi32.dll!NetWkstaUserGetInfo"
+   "state": "clean",
+   "executed": 19,
+   "failures": 0
   },
   "netcfgx_test:netcfgx": {
    "state": "failed",
@@ -1974,9 +2047,9 @@
    "failures": 0
   },
   "ntdll_test:directory": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 5362,
+   "failures": 780
   },
   "ntdll_test:env": {
    "state": "crash",
@@ -2046,7 +2119,7 @@
   },
   "ntdll_test:rtlbitmap": {
    "state": "clean",
-   "executed": 1,
+   "executed": 378,
    "failures": 0
   },
   "ntdll_test:rtlstr": {
@@ -2056,8 +2129,8 @@
   },
   "ntdll_test:string": {
    "state": "failed",
-   "executed": 1972903,
-   "failures": 33161
+   "executed": 1973928,
+   "failures": 33929
   },
   "ntdll_test:sync": {
    "state": "crash",
@@ -2072,8 +2145,8 @@
   },
   "ntdll_test:threadpool": {
    "state": "failed",
-   "executed": 153,
-   "failures": 9
+   "executed": 4720,
+   "failures": 12
   },
   "ntdll_test:time": {
    "state": "crash",
@@ -2086,10 +2159,9 @@
    "failures": 84
   },
   "ntdll_test:virtual": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "ntdll.dll!NtMapViewOfSection"
+   "failures": 0
   },
   "ntdll_test:wow64": {
    "state": "crash",
@@ -2229,7 +2301,7 @@
    "service": "kernel32.dll!SetLocaleInfoW"
   },
   "oleaut32_test:vartype": {
-   "state": "timeout",
+   "state": "crash",
    "executed": 0,
    "failures": 0
   },
@@ -2285,7 +2357,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "psapi.dll!GetPerformanceInfo"
+   "service": "psapi.dll!GetMappedFileNameA"
   },
   "pstorec_test:pstorec": {
    "state": "skipped",
@@ -2550,9 +2622,9 @@
    "failures": 0
   },
   "services.exe_test:service": {
-   "state": "failed",
-   "executed": 4,
-   "failures": 3
+   "state": "timeout",
+   "executed": 0,
+   "failures": 0
   },
   "setupapi_test:devinst": {
    "state": "unimplemented",
@@ -2608,7 +2680,7 @@
    "failures": 0
   },
   "shcore_test:shcore": {
-   "state": "skipped",
+   "state": "crash",
    "executed": 0,
    "failures": 0
   },
@@ -2796,8 +2868,8 @@
   },
   "timeout.exe_test:timeout": {
    "state": "failed",
-   "executed": 16,
-   "failures": 8
+   "executed": 24,
+   "failures": 14
   },
   "twain_32_test:dsm": {
    "state": "clean",
@@ -2823,13 +2895,13 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "ucrtbase.dll!_mktemp_s"
+   "service": "ucrtbase.dll!_findfirst32"
   },
   "ucrtbase_test:misc": {
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "ucrtbase.dll!_ltoa_s"
+   "service": "ucrtbase.dll!_o__initialize_onexit_table"
   },
   "ucrtbase_test:printf": {
    "state": "failed",
@@ -2910,9 +2982,9 @@
    "failures": 0
   },
   "user32_test:clipboard": {
-   "state": "crash",
-   "executed": 8,
-   "failures": 4
+   "state": "failed",
+   "executed": 54787,
+   "failures": 903
   },
   "user32_test:combo": {
    "state": "crash",
@@ -3242,7 +3314,7 @@
   },
   "windows.ui_test:uisettings": {
    "state": "clean",
-   "executed": 7,
+   "executed": 69,
    "failures": 0
   },
   "windows.web_test:web": {
@@ -3397,7 +3469,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "netapi32.dll!DsGetDcNameW"
+   "service": "wldap32.dll!ldap_initA"
   },
   "wldp_test:wldp": {
    "state": "skipped",
@@ -3432,7 +3504,7 @@
   "ws2_32_test:afd": {
    "state": "failed",
    "executed": 1324,
-   "failures": 871
+   "failures": 872
   },
   "ws2_32_test:protocol": {
    "state": "crash",
@@ -3455,10 +3527,9 @@
    "failures": 0
   },
   "wtsapi32_test:wtsapi": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "wtsapi32.dll!WTSEnumerateProcessesW"
+   "state": "failed",
+   "executed": 121,
+   "failures": 2
   },
   "xactengine3_7_test:xact3": {
    "state": "clean",
@@ -3479,71 +3550,6 @@
    "state": "failed",
    "executed": 91,
    "failures": 11
-  },
-  "amstream_test:amstream": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
-  },
-  "d3d8_test:device": {
-   "state": "failed",
-   "executed": 56870,
-   "failures": 95
-  },
-  "d3d8_test:stateblock": {
-   "state": "clean",
-   "executed": 9283,
-   "failures": 0
-  },
-  "d3d8_test:visual": {
-   "state": "failed",
-   "executed": 143658,
-   "failures": 22
-  },
-  "ddraw_test:d3d": {
-   "state": "clean",
-   "executed": 252,
-   "failures": 0
-  },
-  "ddraw_test:ddraw1": {
-   "state": "failed",
-   "executed": 6350,
-   "failures": 102
-  },
-  "ddraw_test:ddraw2": {
-   "state": "failed",
-   "executed": 6664,
-   "failures": 111
-  },
-  "ddraw_test:ddraw4": {
-   "state": "failed",
-   "executed": 6908,
-   "failures": 111
-  },
-  "ddraw_test:ddraw7": {
-   "state": "failed",
-   "executed": 34741,
-   "failures": 173
-  },
-  "ddraw_test:ddrawmodes": {
-   "state": "clean",
-   "executed": 496,
-   "failures": 0
-  },
-  "ddraw_test:dsurface": {
-   "state": "failed",
-   "executed": 1209,
-   "failures": 1
-  },
-  "ddraw_test:refcount": {
-   "state": "clean",
-   "executed": 69,
-   "failures": 0
-  },
-  "ddraw_test:visual": {
-   "state": "failed",
-   "executed": 255,
-   "failures": 1
   }
  }
 }

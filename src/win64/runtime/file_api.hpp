@@ -12,6 +12,7 @@ class Call;
 class Files;
 class File;
 class CompletionPorts;
+class ObjectNames;
 struct FileTransfer;
 
 // Native file services. Guest handles are process-local tokens. Calls on
@@ -26,6 +27,9 @@ public:
     // CRT descriptors share the Win32 cursor and object, never a host fd.
     Va add_file(std::shared_ptr<File> file, std::u16string path, unsigned access);
     std::shared_ptr<File> stream_file(Va token, unsigned& access);
+    // The file behind a handle that a child process inherits as a standard
+    // stream; null when the child would not get a usable handle.
+    std::shared_ptr<File> inherited_stream(Va token, bool input);
     Va duplicate_file(Va token, const File& expected);
     void close_file(Va token, const File& expected, bool borrowed = false);
 
@@ -34,6 +38,20 @@ public:
     using Events = std::function<std::function<void()>(Va)>;
     using Apcs = std::function<std::function<void(unsigned,unsigned)>(Va,Va)>;
     void bind_events(Events events, Apcs apcs = {});
+    // Section names share the namespace of the other kernel objects.
+    void bind_names(ObjectNames& names);
+    struct SectionRequest {
+        bool create{}, native{}; // native: `path` was already resolved
+        std::u16string path;
+        Va file{~Va{}}, size{};
+        unsigned protection{}, access{UINT32_MAX}, flags{}; // access: page rights, by default all there are
+    };
+    // Creates or opens a section; `existing` tells which. Throws FileError.
+    Va section_handle(const SectionRequest& request, bool& existing);
+    // Shared by every handle that DuplicateHandle made from one open file.
+    std::shared_ptr<void> file_identity(Va handle);
+    struct SectionInfo { Va size; unsigned protection, rights; std::shared_ptr<void> object; };
+    std::optional<SectionInfo> section_info(Va handle);
     // Guest environment lookup for GetTempPath.
     using Variables = std::function<std::optional<std::u16string>(std::u16string_view)>;
     void bind_environment(Variables variables);
@@ -41,6 +59,9 @@ public:
     WaitSource wait_source(Va handle, std::function<void()> wake);
     void request_stop(); // release any indefinite completion waits before joining guest workers
     static bool supports(std::string_view name);
+    // Disk services on a standard stream that the host redirected to a file.
+    static bool stream_service(std::string_view name);
+    Va stream(std::string_view name, Call& call, unsigned index);
     std::optional<Va> dispatch(std::string_view name, Call& call);
 
 private:

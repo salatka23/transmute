@@ -228,6 +228,13 @@ void gnu_exception_table() {
     put(file, rdata + 0x218, 0x1002u);
     put(file, rdata + 0x21c, 0x1006u);
     reject([&] { PeImage::parse(file); }, "exception");
+    // lld repeats the entry of a function that identical ones were folded into
+    // (blender.exe). A second entry with another end is still an overlap.
+    put(file, rdata + 0x218, 0x1008u);
+    put(file, rdata + 0x21c, 0x1010u);
+    check(PeImage::parse(file).exception_directory().size == 48, "repeated pdata entries");
+    put(file, rdata + 0x21c, 0x100cu);
+    reject([&] { PeImage::parse(file); }, "exception");
     // A packer's stub fills a zero-filled table before unwinding needs it.
     put(file, dirs + 3 * 8, 0x3400u);
     put(file, dirs + 3 * 8 + 4, 24u);
@@ -324,7 +331,19 @@ void invalid_images() {
     Memory memory;
     auto fixed = valid;
     put(fixed, dirs + 5 * 8, Va{0});
+    {
+        // No relocation directory, but not marked as stripped: the image has
+        // no fixups, so it may move and its bytes stay as they are.
+        const auto movable = PeImage::parse(fixed);
+        check(movable.relocatable(), "image without fixups is movable");
+        movable.map(memory, preferred + 0x10000);
+        check(memory.read<Va>(preferred + 0x13000) == preferred + 0x1000, "fixup applied without a table");
+        memory.unmap(preferred + 0x10000, movable.size());
+    }
+    // IMAGE_FILE_RELOCS_STRIPPED: only the preferred base is acceptable.
+    put(fixed, coff + 18, static_cast<std::uint16_t>(fixed[coff + 18] | fixed[coff + 19] << 8 | 1));
     const auto image = PeImage::parse(fixed);
+    check(!image.relocatable(), "stripped image is fixed");
     reject([&] { image.map(memory, preferred + 1); }, "base");
     reject([&] { image.map(memory, preferred + 0x10000); }, "relocat");
     check(!memory.mapped(preferred + 0x10000), "failed map leaked memory");

@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/service_table.hpp"
 #include "win64/abi/cxx_eh.hpp"
 #include "win64/runtime/text.hpp"
 #include "win64/runtime/fallback_services.hpp"
@@ -40,27 +41,18 @@ Runtime::Runtime(Launch options)
     options_.image = std::filesystem::absolute(options_.image);
     // A Windows installation always has these folders. Programs query the
     // profile and temporary directories before writing configuration.
-    if (std::error_code error; options_.new_prefix && std::filesystem::is_directory(options_.prefix,error)) {
-        for (const char* folder : {"Users/Transmute/AppData/Roaming","Users/Transmute/AppData/Local",
-                                   "Users/Transmute/Documents","Users/Transmute/Desktop","Users/Public",
-                                   "ProgramData","Program Files","Temp","Windows/System32"})
-            std::filesystem::create_directories(options_.prefix / folder,error);
-        // The shell's legacy CSIDL folders exist in every profile, so
-        // SHGetSpecialFolderPath succeeds without CSIDL_FLAG_CREATE.
-        for (const auto& location : shell_folders::locations) {
-            if (location.csidl>0xff || !location.path) continue;
-            auto path=location.resolve(shell_folders::current_user);
-            if (!path.starts_with(u"C:\\")) continue;
-            std::ranges::replace(path,u'\\',u'/');
-            std::filesystem::create_directories(options_.prefix / utf8(path.substr(3)),error);
-        }
-    }
+    if (std::error_code error; options_.new_prefix && std::filesystem::is_directory(options_.prefix,error))
+        create_folders(options_.prefix);
     if (!options_.cwd.empty()) files_.set_current_directory(utf16(options_.cwd));
     environment();
     // Inherited launch information is available after environment setup.
     threads_.bind_ids(ProcessApi::current_id()+1,[this] { return process_.allocate_thread_id(); });
     streams_.bind(file_api_,process_,[this] { return crt_data("_iob"); },
                   [this] { return crt_data("_fmode"); });
+    file_api_.bind_names(threads_.object_names());
+    file_api_.completion_ports().bind_alerts([this] { return threads_.apc_pending(); });
+    process_.bind_names(threads_.object_names());
+    process_.bind_files([this](Va token, bool input) { return file_api_.inherited_stream(token,input); });
     process_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     registry_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     file_api_.bind_environment([this](std::u16string_view name) { return env_.get(name); });
@@ -81,7 +73,8 @@ Runtime::Runtime(Launch options)
             Call proxy(memory_,args);
             gui_.dispatch("PostMessageW",proxy);
         }});
-    process_.inherit_network(options_.network == Network::Host);
+    if (options_.network == Network::Private) system_services_.join_network(options_.network_group);
+    process_.inherit_network(options_.network == Network::Host,[this] { return system_services_.share_network(); });
     process_.inherit_audio(options_.instant_audio);
     process_.inherit_d3d(options_.d3d_routes);
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
@@ -91,6 +84,9 @@ Runtime::Runtime(Launch options)
     stats_.events = options_.events.size();
     if (options_.show_window) gui_.show_window(true);
     gui_.bind_files(files_);
+    gui_.bind_procedures([this](std::string_view library, std::string_view name) {
+        return register_service(library,name);
+    });
     gui_.bind_threads([this] { return threads_.live_threads().size(); });
     gui_.script(std::move(options_.events));
     com_.bind_clipboard(clipboard_);
@@ -224,6 +220,30 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
         return raise(thread,SehException{code,0,address,{info.begin(),info.end()}});
     };
     t.service = [this](GuestThread& thread) { dispatch(thread); };
+}
+
+Va Runtime::thread_block(unsigned id) {
+    std::lock_guard lock(tls_mutex_);
+    for (const auto teb : tebs_) if (memory_.read<Va>(teb+0x48) == id) return teb;
+    return 0;
+}
+
+// The folders every Windows installation and user profile has.
+void Runtime::create_folders(const std::filesystem::path& prefix) {
+    std::error_code error;
+    for (const char* folder : {"Users/Transmute/AppData/Roaming","Users/Transmute/AppData/Local",
+                               "Users/Transmute/Documents","Users/Transmute/Desktop","Users/Public",
+                               "ProgramData","Program Files","Temp","Windows/System32"})
+        std::filesystem::create_directories(prefix / folder,error);
+    // The shell's legacy CSIDL folders exist in every profile, so
+    // SHGetSpecialFolderPath succeeds without CSIDL_FLAG_CREATE.
+    for (const auto& location : shell_folders::locations) {
+        if (location.csidl>0xff || !location.path) continue;
+        auto path=location.resolve(shell_folders::current_user);
+        if (!path.starts_with(u"C:\\")) continue;
+        std::ranges::replace(path,u'\\',u'/');
+        std::filesystem::create_directories(prefix / utf8(path.substr(3)),error);
+    }
 }
 
 void Runtime::request_stop() {
@@ -435,14 +455,60 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
     return once_.dispatch(name,c,t.cpu.gs_base);
 }
 
+// Which stages of dispatch() implement a service. Each answer depends on the
+// names only, so it is found once, when the service is registered.
+Runtime::Routes Runtime::find_routes(std::string_view library, std::string_view name) {
+    Routes routes;
+    const auto add = [&](Route route, bool serves) { routes.bits |= std::uint64_t(serves) << unsigned(route); };
+    add(Route::Fibers,fiber_export(library,name));
+    add(Route::Compat,compat_export(library,name));
+    add(Route::Profile,profile_export(library,name));
+    add(Route::Security,security_export(library,name));
+    add(Route::WinRt,winrt_export(library,name));
+    add(Route::NtStrings,nt_string_export(library,name));
+    add(Route::KernelCore,kernel_core_export(library,name));
+    add(Route::ShlwapiText,shlwapi_text_export(library,name));
+    add(Route::KernelExtra,kernel_extra_export(library,name));
+    add(Route::Loader,loader_export(library,name));
+    add(Route::NtThreads,nt_thread_export(library,name));
+    add(Route::ShellExec,shell_exec_export(library,name));
+    add(Route::Gl,library == Gl::owner(name));
+    add(Route::Devices,Devices::owns(library));
+    add(Route::HostSocket,HostSockets::handle_service(name));
+    add(Route::System,SystemServices::supports(name));
+    add(Route::ProcessStatus,psapi_supports(name));
+    add(Route::Environment,Environment::supports(name));
+    add(Route::Resources,ResourceApi::supports(name));
+    add(Route::Version,VersionApi::supports(name));
+    add(Route::Digests,Digests::supports(name));
+    add(Route::Com,(Com::supports(name) || (library=="ole32.dll" && name.starts_with("COM."))));
+    add(Route::Clipboard,Clipboard::supports(name));
+    add(Route::Gui,Gui::supports(name));
+    add(Route::Automation,(Automation::supports(name) || (library=="oleaut32.dll" && name.starts_with("AUTO."))));
+    add(Route::Text,Text::supports(name));
+    add(Route::Toolhelp,(Toolhelp::supports(name) || name=="DuplicateHandle" || name=="SetHandleInformation" || name=="GetHandleInformation"));
+    add(Route::Platform,Platform::supports(name));
+    add(Route::Process,ProcessApi::supports(name));
+    add(Route::Threads,ThreadApi::supports(name));
+    add(Route::Registry,Registry::supports(name));
+    add(Route::Memory,VirtualMemory::supports(name));
+    add(Route::StreamFiles,FileApi::stream_service(name));
+    add(Route::Files,FileApi::supports(name));
+    add(Route::SystemExtra,system_extra_export(library,name));
+    add(Route::Apps,app_export(library,name));
+    add(Route::CrtExtra,crt_extra_export(library,name));
+    add(Route::Core,CoreOps::find(library,name) != nullptr);
+    add(Route::LibraryPaths,LibraryPaths::supports(name));
+    add(Route::Streams,Streams::supports(name));
+    add(Route::Media,library=="media" || Media::exported(library,name)); // see media/
+    return routes;
+}
+
 void Runtime::dispatch(GuestThread& t) {
-    Service service;
-    {
-        std::lock_guard lock(modules_mutex_);
-        auto found = services_.find(t.cpu.rip);
-        if (found == services_.end()) throw MemoryFault(t.cpu.rip,Execute);
-        service = found->second;
-    }
+    const auto* found = service_index_.find(t.cpu.rip);
+    if (!found) throw MemoryFault(t.cpu.rip,Execute);
+    if (found->hot && found->hot(*this,t)) return;
+    auto service = *found;
     const auto& name = service.name;
     if (options_.trace) std::fprintf(stderr, "[%llx] %s!%s (%llx, %llx, %llx, %llx) ret=%llx\n",
         static_cast<unsigned long long>(t.cpu.gs_base >> 20),
@@ -530,6 +596,8 @@ void Runtime::dispatch(GuestThread& t) {
         if (!t.exited) t.complete(result);
         return;
     }
+    // Some services above continue under another name.
+    const auto routes = name == found->name ? service.routes : find_routes(service.library,name);
     // Vulkan frames presented by worker threads reach their windows the
     // next time the GUI thread enters the runtime, e.g. in its message loop.
     if (vulkan_.frames_waiting() && pthread_main_np()) vulkan_.flush_frames();
@@ -543,7 +611,7 @@ void Runtime::dispatch(GuestThread& t) {
         if (!t.exited) t.complete(*result);
         return;
     }
-    if (service.media) {
+    if (routes.has(Route::Media)) {
         const auto result = media_.dispatch(service.library,name,call);
         if (options_.trace) std::fprintf(stderr, "[%llx]   -> %s = %llx\n",
             static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
@@ -552,7 +620,7 @@ void Runtime::dispatch(GuestThread& t) {
         return;
     }
     // Kernel handle services addressed to a host socket.
-    if (HostSockets::handle_service(name) && system_services_.owns_socket(call.arg(0))) {
+    if (routes.has(Route::HostSocket) && system_services_.owns_socket(call.arg(0))) {
         const auto result = system_services_.socket_handle(name,call);
         if (!t.exited) t.complete(result.value_or(0));
         return;
@@ -637,47 +705,48 @@ void Runtime::dispatch(GuestThread& t) {
         }
         return;
     }
+    if (routes.has(Route::Core) && CoreOps::dispatch(*this,service.library,name,call,t)) return;
     std::optional<Va> result;
     if (service.library == "msvcp140.dll") {
         if (StlSync::supports(name))
             result = stl_sync_.dispatch(name,call,threads_,memory_.read<unsigned>(t.cpu.gs_base+0x48));
         else if (msvcp_api(name,call,t)) return; // completes or raises itself
     }
-    if (!result && fiber_export(service.library,name)) result = fiber_api(name,call,t);
-    if (!result && compat_export(service.library,name)) result = compat_api(name,call,t);
-    if (!result && profile_export(service.library,name)) result = profile_api(name,call);
-    if (!result && security_export(service.library,name)) result = security_api(name,call);
-    if (!result && winrt_export(service.library,name)) result = winrt_api(name,call,t);
-    if (!result && nt_string_export(service.library,name)) result = nt_string_api(name,call);
-    if (!result && kernel_core_export(service.library,name)) result = kernel_core_api(name,call,t);
-    if (!result && shlwapi_text_export(service.library,name)) result = shlwapi_text_api(name,call);
-    if (!result && kernel_extra_export(service.library,name)) result = kernel_extra_api(name,call,t);
-    if (!result && loader_export(service.library,name)) result = loader_api(name,call,t);
-    if (!result && nt_thread_export(service.library,name)) result = nt_thread_api(name,call,t);
-    if (!result) result = system_extra_api(service.library,name,call,t);
-    if (!result) result = app_api(service.library,name,call,t);
-    if (!result && shell_exec_export(service.library,name)) result = shell_exec_api(name,call,t);
-    if (!result && service.library == Gl::owner(name)) result = gl_.dispatch(name,call,t.cpu.gs_base);
-    if (!result && Devices::owns(service.library)) result = devices_.dispatch(service.library,name,call);
+    if (!result && routes.has(Route::Fibers)) result = fiber_api(name,call,t);
+    if (!result && routes.has(Route::Compat)) result = compat_api(name,call,t);
+    if (!result && routes.has(Route::Profile)) result = profile_api(name,call);
+    if (!result && routes.has(Route::Security)) result = security_api(name,call);
+    if (!result && routes.has(Route::WinRt)) result = winrt_api(name,call,t);
+    if (!result && routes.has(Route::NtStrings)) result = nt_string_api(name,call);
+    if (!result && routes.has(Route::KernelCore)) result = kernel_core_api(name,call,t);
+    if (!result && routes.has(Route::ShlwapiText)) result = shlwapi_text_api(name,call);
+    if (!result && routes.has(Route::KernelExtra)) result = kernel_extra_api(name,call,t);
+    if (!result && routes.has(Route::Loader)) result = loader_api(name,call,t);
+    if (!result && routes.has(Route::NtThreads)) result = nt_thread_api(name,call,t);
+    if (!result && routes.has(Route::SystemExtra)) result = system_extra_api(service.library,name,call,t);
+    if (!result && routes.has(Route::Apps)) result = app_api(service.library,name,call,t);
+    if (!result && routes.has(Route::ShellExec)) result = shell_exec_api(name,call,t);
+    if (!result && routes.has(Route::Gl)) result = gl_.dispatch(name,call,t.cpu.gs_base);
+    if (!result && routes.has(Route::Devices)) result = devices_.dispatch(service.library,name,call);
     if (!result && name == "NtQueryInformationProcess" && call.arg(0) != ~Va{0}) {
         // A child or another handle to this process (served below as -1).
         result = process_.query_process(call);
         if (!result) t.cpu.gpr[Rcx] = ~Va{0};
     }
-    if (!result && SystemServices::supports(name)) result = system_services_.dispatch(service.library,name,call,t.cpu.gs_base);
+    if (!result && routes.has(Route::System)) result = system_services_.dispatch(service.library,name,call,t.cpu.gs_base);
     if (!result) result = system_api(name,call,t);
     if (!result) result = library_api(name,call,t);
     if (!result) result = exception_api(name,call,t);
-    if (!result && psapi_supports(name)) result = process_status(name,call);
-    if (!result) result = library_paths_.dispatch(name,call);
-    if (!result) result = streams_.dispatch(name,call,t.cpu.gs_base);
+    if (!result && routes.has(Route::ProcessStatus)) result = process_status(name,call);
+    if (!result && routes.has(Route::LibraryPaths)) result = library_paths_.dispatch(name,call);
+    if (!result && routes.has(Route::Streams)) result = streams_.dispatch(name,call,t.cpu.gs_base);
     if (!result) result = crt_api(name,call,t,service.library);
     if (!result) result = tls_api(name,call,t);
     if (!result) result = shell_api(name,call);
-    if (!result && Environment::supports(name)) result = env_.dispatch(name,call);
-    if (!result && ResourceApi::supports(name)) result = resources_.dispatch(name,call);
-    if (!result && VersionApi::supports(name)) result = version_.dispatch(name,call);
-    if (!result && Digests::supports(name)) result = digests_.dispatch(name,call);
+    if (!result && routes.has(Route::Environment)) result = env_.dispatch(name,call);
+    if (!result && routes.has(Route::Resources)) result = resources_.dispatch(name,call);
+    if (!result && routes.has(Route::Version)) result = version_.dispatch(name,call);
+    if (!result && routes.has(Route::Digests)) result = digests_.dispatch(name,call);
     if (!result && (service.library=="wininet.dll" || service.library=="winhttp.dll"))
         result = Urls::dispatch(name,call);
     if (!result && service.library=="d2d1.dll") result = d2d_.dispatch(name,call);
@@ -686,14 +755,13 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && (service.library=="d3d11.dll" || service.library=="dxgi.dll" || service.library=="d3d9.dll" ||
                     service.library=="d3d8.dll" || service.library=="ddraw.dll"))
         result = graphics_.dispatch(name,call);
-    if (!result && (Com::supports(name) ||
-                    (service.library=="ole32.dll" && name.starts_with("COM.")))) {
+    if (!result && routes.has(Route::Com)) {
         result = com_.dispatch(name,call,t.cpu.gs_base,[&](std::string_view op, std::span<const Va> args) -> Va {
             Call nested(memory_,args);
             return library_api(op,nested,t).value_or(0);
         });
     }
-    if (!result && Clipboard::supports(name)) result = clipboard_.dispatch(name,call,t.cpu.gs_base);
+    if (!result && routes.has(Route::Clipboard)) result = clipboard_.dispatch(name,call,t.cpu.gs_base);
     if (!result && (name=="MsgWaitForMultipleObjects" || name=="MsgWaitForMultipleObjectsEx")) {
         // Kernel handles are polled through the ordinary wait on this guest
         // thread, so mutex ownership and the last error stay per thread.
@@ -717,26 +785,36 @@ void Runtime::dispatch(GuestThread& t) {
         else result = gui_.wait_for_input(call, unsigned(count), mask, flags, timeout,
                                           count ? std::function<Va(unsigned)>(poll) : std::function<Va(unsigned)>());
     }
-    if (!result && Gui::supports(name)) result = gui_.dispatch(name,call);
-    if (!result && (Automation::supports(name) ||
-                    (service.library=="oleaut32.dll" && name.starts_with("AUTO."))))
+    if (!result && routes.has(Route::Gui)) result = gui_.dispatch(name,call);
+    if (!result && routes.has(Route::Automation))
         result = automation_.dispatch(name,call,t.cpu.gs_base);
-    if (!result && Text::supports(name)) result = Text::dispatch(name,call);
-    if (!result && (Toolhelp::supports(name) || name=="DuplicateHandle" ||
-                    name=="SetHandleInformation" || name=="GetHandleInformation"))
+    if (!result && routes.has(Route::Text)) result = Text::dispatch(name,call);
+    if (!result && routes.has(Route::Toolhelp))
         result = toolhelp_api(name,call);
-    if (!result && Platform::supports(name)) result = platform_.dispatch(name,call,t.cpu.gs_base);
-    if (!result && ProcessApi::supports(name)) result = process_.dispatch(name,call);
-    if (!result && ThreadApi::supports(name)) {
+    if (!result && routes.has(Route::Platform)) result = platform_.dispatch(name,call,t.cpu.gs_base);
+    if (!result && routes.has(Route::Process)) result = process_.dispatch(name,call);
+    if (!result && routes.has(Route::Threads)) {
         result = threads_.dispatch(name,call);
         if (name.starts_with("SetThread") || name.starts_with("WaitFor"))
             t.cpu.tsc_aux = threads_.virtual_processor(t.cpu.tsc_aux);
     }
-    if (!result && Registry::supports(name)) result = registry_.dispatch(name,call,t.cpu.gs_base);
-    if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,call);
-    if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,call);
+    if (!result && routes.has(Route::Registry)) result = registry_.dispatch(name,call,t.cpu.gs_base);
+    if (!result && routes.has(Route::Memory)) result = vm_.dispatch(name,call);
+    if (!result && routes.has(Route::StreamFiles))
+        if (const auto index = process_.standard_stream(call.arg(0))) result = file_api_.stream(name,call,*index);
+    if (!result && routes.has(Route::Files)) {
+        result = file_api_.dispatch(name,call);
+        // An alerted completion wait runs the queued APCs before it returns.
+        const bool alerted = name == "GetQueuedCompletionStatusEx" ? !*result && call.error() == 192 :
+                             name == "NtRemoveIoCompletionEx" && *result == 0xc0;
+        if (alerted) {
+            const auto error = call.error();
+            threads_.test_alert(call);
+            call.error(error);
+        }
+    }
     // Rarely used CRT services come last: the hot handlers above never scan their tables.
-    if (!result) result = crt_extra_api(name,call,t,service.library);
+    if (!result && routes.has(Route::CrtExtra)) result = crt_extra_api(name,call,t,service.library);
     if (!result && cxx_support_api(name,call,t,service.library)) return; // completes or raises itself
     if (!result) result = fallback_services::dispatch(service.library,name,call);
     // Every handle table declined the handle: report it as invalid.

@@ -329,6 +329,7 @@ std::span<const Export> winmm_exports();
 std::span<const Export> mmio_exports();
 std::span<const Export> mci_exports();
 std::span<const Export> mciwnd_exports();
+std::span<const Export> capture_exports();
 std::span<const Export> dinput_exports();
 std::span<const Export> xinput_exports();
 std::span<const Export> mf_attribute_exports();

@@ -29,17 +29,17 @@ for mode in ("interp", "jit"):
             assert stats["interpreted"] and not stats["jit_instructions"], stats
         print(f"{mode} process+I/O wall_ms={(time.perf_counter() - start) * 1000:.2f}", run.stdout.decode().strip())
 
-        def check_tree(report, count, status):
+        def check_tree(report, count, nonzero, status):
             assert report["count"] == count and report["missing"] == report["fallback"] == 0, report
-            assert report["nonzero"] == 1 and report["first_nonzero"] == status, report
+            assert report["nonzero"] == nonzero and report["first_nonzero"] == status, report
             assert bool(report["jit_instructions"]) == (mode == "jit"), report
             assert bool(report["interpreted"]) == (mode == "interp"), report
 
-        check_tree(stats["children"], 1, 0xBADC0FFE)
+        check_tree(stats["children"], 4, 4, 13)
         app = prefix / "detached.exe"
         shutil.copyfile(detached, app)
         run = subprocess.run([runner, "--engine", mode, "--wait-children", "--stats", "--prefix", prefix, app],
                              stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
         assert not run.returncode and not run.stdout, run
-        check_tree(json.loads(run.stderr)["children"], 2, 0x80000042)
+        check_tree(json.loads(run.stderr)["children"], 2, 1, 0x80000042)
         assert (prefix / "result.txt").read_bytes() == b"grandchild"

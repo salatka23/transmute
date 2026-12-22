@@ -95,12 +95,16 @@ UNIMPL = re.compile(r"(unsupported service|unimplemented|unresolved|failed servi
                     r"GetProcAddress miss|cannot load|rejected|not found|transmute-win64:)", re.I)
 
 
-def prepare(prefix, name):
+def prepare(runner, prefix, name):
     src, exe, *_ = CASES[name]
     source = ART / src
     if not (source / exe).exists():
         return None
     dest = Path(prefix) / "Apps" / src.replace("/", "_")
+    # The programs are copied in before the first run, so the runner does not
+    # see a new prefix. Give it the folders every Windows installation has.
+    if not (Path(prefix) / "Users").exists():
+        subprocess.run([runner, "--prefix", prefix, "--prefix-init"], check=True)
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
         # APFS clone: cheap, and the guest may write next to its executable.
@@ -188,6 +192,21 @@ EVENTS = {
     # GetGdiInterop and the NetworkListManager class are missing); when
     # they are fixed this becomes a single close.
     "sqlitebrowser": "main close\nmain close\n",
+    # Tray programs: closing the window (Everything) leaves them running; the
+    # user leaves through the icon's menu.
+    "everything": "main close\ntray menu\nclass=#32768 command 40006\n",
+    "ditto": "tray menu\nclass=#32768 command 32772\n",
+}
+
+# The first run of a program in a prefix may ask a question that later runs do
+# not: the answer is saved. A marker beside the program records a clean exit.
+FIRST_RUN_EVENTS = {
+    # A progress dialog while it looks for plug-ins, then two welcome dialogs
+    # over the main window.
+    "audacity": 'title="App updates" close\ntitle="Welcome to Audacity!" close\ntitle="Audacity" close\n',
+    # "Do you want to check periodically for MPC-HC updates?" has only Yes and
+    # No buttons, so closing it does nothing (as on Windows). Answer No (7).
+    "mpchc": "class=#32770 command 7\nmain close\n",
 }
 
 
@@ -198,7 +217,7 @@ RUNNER_ARGS = {name: ["--limit", "9000000000"] for name in ("gzdoom-ddraw", "gzd
 
 def run(runner, prefix, name, trace):
     src, exe, args, limit, gui = CASES[name]
-    dest = prepare(prefix, name)
+    dest = prepare(runner, prefix, name)
     if dest is None:
         return {"name": name, "code": "absent"}
     for path, text in INPUTS.get(name, {}).items():
@@ -214,7 +233,11 @@ def run(runner, prefix, name, trace):
     guest_dir = "C:\\Apps\\" + dest.name
     with tempfile.TemporaryDirectory() as scratch:
         events = Path(scratch) / "events"
-        events.write_text(EVENTS.get(name, "main close\n"))
+        settled = dest.with_name(f"{dest.name}.{name}.ran")
+        script = EVENTS.get(name, "main close\n")
+        if not settled.exists():
+            script = FIRST_RUN_EVENTS.get(name, script)
+        events.write_text(script)
         cmd = [runner, "--engine", "jit", "--stats", "--prefix", prefix, "--cwd", guest_dir]
         if gui:
             cmd += ["--events", str(events)]
@@ -230,6 +253,8 @@ def run(runner, prefix, name, trace):
         except subprocess.TimeoutExpired as e:
             code, out, err = "timeout", e.stdout or b"", e.stderr or b""
         elapsed = time.time() - start
+        if code == 0:
+            settled.touch()
     text = err.decode("utf-8", "replace")
     log = Path(prefix) / "logs"
     log.mkdir(exist_ok=True)
