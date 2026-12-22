@@ -3305,6 +3305,43 @@ struct Gui::Impl {
         return result;
     }
 
+    // WM_MOUSEWHEEL and WM_VSCROLL for the lists that scroll by rows.
+    void scroll_rows(Call& c, const Hwnd& win, Word id, Va first) {
+        int top{}, rows{}, height{};
+        if (win->list_box) {
+            top = int(send(c, win, 0x18e));                    // LB_GETTOPINDEX
+            rows = int(send(c, win, 0x18b));                   // LB_GETCOUNT
+            height = int(send(c, win, 0x1a1, Va(top)));        // LB_GETITEMHEIGHT
+        } else if (win->tree) {
+            win->tree->layout();
+            top = win->tree->top;
+            rows = int(win->tree->visible.size());
+            height = win->tree->height;
+        } else {
+            top = win->list->top;
+            rows = win->list->count();
+        }
+        if (win->destroying) return;
+        const int page = std::max(1, win->list ? int(send(c, win, 0x1028)) : height > 0 ? win->area.bottom / height : 1); // LVM_GETCOUNTPERPAGE
+        int next = top;
+        if (id == 0x20a) next -= int(std::int16_t(first >> 16)) * 3 / 120;
+        else switch (first & 0xffff) {
+        case 0: --next; break;
+        case 1: ++next; break;
+        case 2: next -= page; break;
+        case 3: next += page; break;
+        case 4: case 5: next = int((first >> 16) & 0xffff); break; // SB_THUMBPOSITION, SB_THUMBTRACK
+        case 6: next = 0; break;
+        case 7: next = rows; break;
+        default: break;
+        }
+        next = std::clamp(next, 0, std::max(0, rows - page));
+        if (next == top || win->destroying) return;
+        if (win->list_box) { send(c, win, 0x197, Va(next)); return; } // LB_SETTOPINDEX
+        (win->list ? win->list->top : win->tree->top) = next;
+        win->invalidate(win->area, false);
+    }
+
     Va system_control(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         if (win->dialog) return dialog_proc(c, win, id, first, second);
         if (win->mdi) return mdi_message(c, win, id, first, second);
@@ -3316,6 +3353,10 @@ struct Gui::Impl {
             for (auto& [key, dc] : dcs) refresh_lock(dc);
             win->deferred_paint = {};
             if (!win->frozen) win->invalidate(win->area, true);
+            return 0;
+        }
+        if ((id == 0x20a || id == 0x115) && (win->list || win->tree || win->list_box)) {
+            scroll_rows(c, win, id, first);
             return 0;
         }
         if (id == 0x18d && win->list_box) return list_directory(c, win, Word(first), second); // LB_DIR
