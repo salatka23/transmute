@@ -478,15 +478,17 @@ void RegionEmitter::e_call(const PlanInst& pi) {
 // target_k, so the guest's own computation decides the target and the table
 // is only a fast path. Anything else is the ordinary indirect exit. Pins stay
 // in their registers (the dispatch is an internal edge for the dirty-pin
-// dataflow); the register cache was stored by emit_instruction and is empty
-// on every table edge; flags are in the context.
+// dataflow). Whole-function tables retain the scratch cache too. Only their
+// miss edge spills the entire state. Flags are in the context on every edge.
 void RegionEmitter::e_table_branch(const PlanInst& pi) {
     const auto& t = plan_.tables[static_cast<std::size_t>(pi.table)];
     take(Gp::rax);
     take(Gp::rcx);
-    take(Gp::rdx);
-    take(Gp::r8);
-    take(Gp::r9);
+    if (!t.carry) {
+        take(Gp::rdx);
+        take(Gp::r8);
+        take(Gp::r9);
+    }
     if (pi.flags_live_out) {
         // Out-of-region direct exits and generic indirect exits accept raw flags
         // (next entry normalizes via normalize_entry_flags if needed); only an
@@ -501,12 +503,27 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
     flags_ = FlagsState::ctx;
     // A proven index bound says nothing about changes to the table data.
     // Always check the guest's computed target, including for image code.
-    const bool target_pinned = t.by_target && pi.inst.rn < 31 && pinned(pi.inst.rn);
-    if (!target_pinned) load(64, Gp::rcx, val(pi.inst.rn));
+    const bool target_pinned = pi.inst.rn < 31 && pinned(pi.inst.rn);
+    const auto target_host = t.carry ? in_reg(pi.inst.rn) : target_pinned ? pin(pi.inst.rn) : Gp::rcx;
+    if (!t.carry && !target_pinned) load(64, Gp::rcx, val(pi.inst.rn));
     const unsigned index_bits = t.guard_index64 ? 64 : 32;
-    if (!t.by_target) load(index_bits, Gp::rdx, val(t.index_reg));
-    reset_cache(gc_);                            // clean (stored): the context holds every value
-    reset_cache(vc_);
+    const auto idx = t.carry ? Gp::rax : Gp::rdx;
+    // A bytecode switch: the low byte of any index selects an entry, and the
+    // target check below decides whether it is the right one.
+    const bool byte_index = !t.by_target && t.count == 256 && !t.guard_index64;
+    if (byte_index) {
+        const auto index = val(t.index_reg);
+        const auto src = index.is_reg() ? index.r : cached_gpr(index.g);
+        if (src != Gp::none) a_.movzx(32, idx, src, 8);
+        else a_.movzx(32, idx, gmem(index.g), 8);
+    } else if (!t.by_target) {
+        load(index_bits, idx, val(t.index_reg));
+    }
+    const auto state = t.carry ? save_switch_state() : 0;
+    if (!t.carry) {
+        reset_cache(gc_);
+        reset_cache(vc_);
+    }
     forget_vec_zero();
     // The fallback (pins stored, the ordinary indirect exit) is only reached
     // by the checks' jumps: cold with Plan::cold_layout.
@@ -515,15 +532,26 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
     auto& ht = host_tables_.emplace_back();
     ht.label = a_.new_label();
     ht.table = pi.table;
+    ht.absolute = t.carry && !t.by_target;
     // One label per distinct target: in-region blocks (multiway edges), else a linkable direct exit.
     const auto case_label = [&](std::uint32_t k) {
         const auto target = plan_.table_targets[t.first + k];
+        if (t.carry) return switch_case_label(target, state);
         return target >= 0 ? multiway_label(target)
                            : add_stub(Stub::K::direct_exit, FlagsState::ctx, dirty, plan_.table_pcs[t.first + k], -1, -1);
     };
-    const auto generic = cold ? add_stub(Stub::K::indirect_exit, FlagsState::ctx, dirty, 0,
-                                         target_pinned ? static_cast<int>(pi.inst.rn) : -1)
-                              : a_.new_label();
+    const auto generic = cold && !t.carry ? add_stub(Stub::K::indirect_exit, FlagsState::ctx, dirty, 0,
+                                                    target_pinned ? static_cast<int>(pi.inst.rn) : -1)
+                                         : a_.new_label();
+    if (t.carry) defer_cold([this, generic, dirty, state, target_host]() {
+        a_.bind(generic);
+        const auto& ss = switch_states_[state];
+        spill_snap(ss.snap);
+        spill_switch_aliases(ss);
+        a_.mov(64, Gp::rcx, target_host);
+        exit_pins(dirty);
+        emit_indirect_jump();
+    });
     if (t.by_target) {
         // Descending case PCs let us subtract the target directly from the
         // relocated immediate, without copying it. d = hi - xN selects slot
@@ -538,16 +566,17 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
             }
         if (lo <= hi) {   // the plan bounds hi - lo (kMaxTargetSpan)
             fixup_imm64(Gp::rax, hi);
-            a_.sub(64, Gp::rax, target_pinned ? pin(pi.inst.rn) : Gp::rcx);
+            a_.sub(64, Gp::rax, target_host);
             // Move misalignment into the high bits so one unsigned check
             // rejects both out-of-range and non-instruction targets.
             a_.ror(64, Gp::rax, 2);
             a_.cmp(64, Gp::rax, static_cast<std::int32_t>((hi - lo) / 4));
             a_.jcc(Cond::a, generic);
-            a_.lea(64, Gp::r8, x64::rip(ht.label));
-            a_.movsx(64, Gp::r9, ptr(Gp::r8, Gp::rax, 4), 32);
-            a_.add(64, Gp::r9, Gp::r8);
-            a_.jmp(Gp::r9);
+            const auto base = t.carry ? Gp::rcx : Gp::r8;
+            a_.lea(64, base, x64::rip(ht.label));
+            a_.movsx(64, Gp::rax, ptr(base, Gp::rax, 4), 32);
+            a_.add(64, Gp::rax, base);
+            a_.jmp(Gp::rax);
             ht.entries.assign(static_cast<std::size_t>((hi - lo) / 4 + 1), generic);
             for (std::uint32_t k = 0; k < t.count; ++k) {
                 const auto pc = plan_.table_pcs[t.first + k];
@@ -568,32 +597,45 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
         core_counters().tables.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    a_.cmp(index_bits, Gp::rdx, static_cast<std::int32_t>(t.count));
-    a_.jcc(Cond::ae, generic);
-    a_.lea(64, Gp::r8, x64::rip(ht.label));
-    a_.movsx(64, Gp::r9, ptr(Gp::r8, Gp::rdx, 8), 32);
-    fixup_imm64(Gp::rax, plan_.start);
-    a_.add(64, Gp::r9, Gp::rax);
-    a_.cmp(64, Gp::r9, Gp::rcx);
-    a_.jcc(Cond::ne, generic);
-    a_.movsx(64, Gp::r9, ptr(Gp::r8, Gp::rdx, 8, 4), 32);
-    a_.add(64, Gp::r9, Gp::r8);
-    a_.jmp(Gp::r9);
+    if (!byte_index) {
+        a_.cmp(index_bits, idx, static_cast<std::int32_t>(t.count));
+        a_.jcc(Cond::ae, generic);
+    }
+    if (ht.absolute) {
+        // Two scratch registers suffice. The full-width comparison also
+        // guards entry after the index mask, and a table changed at run time.
+        a_.lea(64, Gp::rcx, x64::rip(ht.label));
+        a_.cmp(64, target_host, ptr(Gp::rcx, idx, 8));
+        a_.jcc(Cond::ne, generic);
+        a_.movsx(64, idx, ptr(Gp::rcx, idx, 4, static_cast<std::int32_t>(8 * t.count)), 32);
+        a_.add(64, idx, Gp::rcx);
+        a_.jmp(idx);
+    } else {
+        a_.lea(64, Gp::r8, x64::rip(ht.label));
+        a_.movsx(64, Gp::r9, ptr(Gp::r8, Gp::rdx, 8), 32);
+        fixup_imm64(Gp::rax, plan_.start);
+        a_.add(64, Gp::r9, Gp::rax);
+        a_.cmp(64, Gp::r9, target_host);
+        a_.jcc(Cond::ne, generic);
+        a_.movsx(64, Gp::r9, ptr(Gp::r8, Gp::rdx, 8, 4), 32);
+        a_.add(64, Gp::r9, Gp::r8);
+        a_.jmp(Gp::r9);
+    }
     // Unrepresentable entries take the fallback.
     ht.entries.resize(t.count);
-    ht.guest_rel.resize(t.count);
+    if (!ht.absolute) ht.guest_rel.resize(t.count);
     for (std::uint32_t k = 0; k < t.count; ++k) {
         const auto pc = plan_.table_pcs[t.first + k];
         const auto rel = static_cast<std::int64_t>(pc - plan_.start);
         std::uint32_t same = k;
         for (std::uint32_t j = 0; j < k && same == k; ++j)
             if (plan_.table_pcs[t.first + j] == pc) same = j;
-        if (rel != static_cast<std::int32_t>(rel) || (pc & 3) != 0) {
+        if (!ht.absolute && (rel != static_cast<std::int32_t>(rel) || (pc & 3) != 0)) {
             ht.entries[k] = generic;
             ht.guest_rel[k] = 0;   // the region start: a match takes the fallback, which is exact
             continue;
         }
-        ht.guest_rel[k] = static_cast<std::int32_t>(rel);
+        if (!ht.absolute) ht.guest_rel[k] = static_cast<std::int32_t>(rel);
         if (same != k) {
             ht.entries[k] = ht.entries[same];
             continue;
@@ -602,6 +644,7 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
     }
     if (!cold) {
         a_.bind(generic);
+        if (target_pinned) a_.mov(64, Gp::rcx, pin(pi.inst.rn));
         exit_pins(dirty);
         emit_indirect_jump();   // rcx = target
     }
@@ -624,9 +667,17 @@ x64::Label RegionEmitter::multiway_label(std::int32_t target) {
 void RegionEmitter::emit_host_tables() {
     for (auto& ht : host_tables_) {
         const bool dense = ht.guest_rel.empty();
-        a_.align(dense ? 4 : 8);
+        a_.align(dense && !ht.absolute ? 4 : 8);
         a_.bind(ht.label);
         ht.offset = static_cast<std::uint32_t>(a_.size());
+        if (ht.absolute) {
+            const auto& t = plan_.tables[ht.table];
+            for (std::uint32_t k = 0; k < t.count; ++k) {
+                const auto pc = plan_.table_pcs[t.first + k];
+                out_.fixups.push_back({static_cast<std::uint32_t>(a_.size()), FixupKind::guest_address_imm64, pc});
+                a_.dq(pc);
+            }
+        }
         if (dense) {
             for (std::size_t k = 0; k < ht.entries.size(); ++k) a_.dd(0);   // host offset (patch_host_tables)
             continue;
@@ -640,7 +691,8 @@ void RegionEmitter::emit_host_tables() {
 
 void RegionEmitter::patch_host_tables() {
     for (const auto& ht : host_tables_) {
-        const std::size_t stride = ht.guest_rel.empty() ? 4 : 8, at = ht.guest_rel.empty() ? 0 : 4;
+        const std::size_t stride = ht.guest_rel.empty() ? 4 : 8;
+        const std::size_t at = ht.absolute ? 8 * ht.entries.size() : ht.guest_rel.empty() ? 0 : 4;
         for (std::size_t k = 0; k < ht.entries.size(); ++k) {
             const auto host = static_cast<std::int64_t>(a_.offset_of(ht.entries[k])) - static_cast<std::int64_t>(ht.offset);
             a_.put32(ht.offset + stride * k + at, static_cast<std::uint32_t>(static_cast<std::int32_t>(host)));

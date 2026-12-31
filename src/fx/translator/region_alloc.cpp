@@ -81,7 +81,7 @@ void RegionEmitter::batch_next_use(bool vec, std::uint32_t current_reads) {
 
     constexpr std::int32_t kLookahead = 64;
     const auto end = std::min(static_cast<std::int32_t>(plan_.uses.size()), index_ + kLookahead + 1);
-    const auto carry = loop_invariants(vec);
+    const auto carry = pending & loop_invariants(vec);
     unsigned reload = 2;
     for (auto j = index_ + 1; pending && j < end; ++j) {
         const auto& u = plan_.uses[j];
@@ -96,10 +96,13 @@ void RegionEmitter::batch_next_use(bool vec, std::uint32_t current_reads) {
         pending &= ~(reads | writes);
         if (!(u.bits & kUseStraight)) break;
     }
-    // The next iteration needs these even when straight-line lookahead
-    // stops at a branch. Prefer recycling a temporary with no next read.
-    for (auto m = pending & carry; m; m &= m - 1)
-        score[std::countr_zero(m)] = (2u << 16) | 1u;
+    // A header preload has a use across the latch even if layout lookahead
+    // found a colder read beyond a leader or a write on the exit path.
+    // Rank it above a one-shot dirty temporary, below a local read.
+    for (auto m = carry; m; m &= m - 1) {
+        auto& cost = score[std::countr_zero(m)];
+        cost = std::max(cost, (2u << 16) | (255u - kLookahead - 1u));
+    }
 }
 
 // Loop depth, interrupt checks covered by other headers, and liveness.
@@ -613,11 +616,12 @@ void RegionEmitter::build_presets() {
                 // only: liveness and edge reconciliation still follow the CFG.
                 const auto loop = s_.loop_of[static_cast<std::size_t>(t)];
                 const auto end = loop >= 0 ? s_.loop_end[static_cast<std::size_t>(loop)] + 1 : n;
-                const auto limit = std::min(end, t + (loop >= 0 ? 192 : 32));
+                const bool scan_loop = pt.loop_header && dispatch_.loop_hoist;
+                const auto limit = std::min(end, t + (scan_loop ? 512 : loop >= 0 ? 192 : 32));
                 std::int32_t first_read[32];
                 std::fill(std::begin(first_read), std::end(first_read), 1 << 20);
                 std::uint32_t wr = 0, seen = 0, loaded = 0, fixed = 0, early = 0;
-                bool prefix = pt.loop_header && !pt.entry && dispatch_.loop_hoist;
+                bool prefix = scan_loop && !pt.entry;
                 auto j = t;
                 for (; j < limit; ++j) {
                     const auto& pj = plan_.insts[static_cast<std::size_t>(j)];
@@ -632,10 +636,8 @@ void RegionEmitter::build_presets() {
                         const auto reads = (vec ? pj.vreads : pj.reads) & ~wr;
                         for (auto m = reads & ~seen; m; m &= m - 1) first_read[std::countr_zero(m)] = j - t;
                         seen |= reads;
-                        if (prefix) {
-                            early |= reads;
-                            loaded |= static_cast<std::uint32_t>(s_.scratch_use[j].loads >> shift);
-                        }
+                        if (prefix) early |= reads;
+                        if (scan_loop) loaded |= static_cast<std::uint32_t>(s_.scratch_use[j].loads >> shift);
                     }
                     if (pj.taken >= 0 && pj.taken <= j) prefix = false;
                     wr |= vec ? pj.vwrites : pj.writes;
@@ -643,12 +645,11 @@ void RegionEmitter::build_presets() {
                 }
                 const auto demand = rlive_all & seen;
                 const auto pins = vec ? plan_.vpinned : plan_.pinned;
-                // Require a complete scan even though only the prefix up
-                // to the first back edge contributes loads. A later write
-                // or helper still rules out hoisting.
-                const auto invariant = pt.loop_header && j == end && fixed != ~0u
+                // Require a complete scan: even a write or helper after
+                // the first latch rules out hoisting.
+                const auto invariant = scan_loop && j == end && fixed != ~0u
                     ? demand & ~wr & ~pins & (vec ? ~0u : 0x7fffffffu) : 0u;
-                const auto hoist = invariant & loaded & early;
+                const auto hoist = invariant & loaded;
                 // A folded operand may be absent from every snapshot. For
                 // those speculative preloads keep the unused-host rule.
                 const auto seed = invariant & ~incoming;
@@ -660,8 +661,28 @@ void RegionEmitter::build_presets() {
                 auto candidates = ((live & incoming) | seed) & ~pins;
                 // Don't crowd out the short cycle for a clean value used
                 // only on the long path after its back edge.
-                if (std::popcount(hoist) >= cap)
+                if (std::popcount(hoist & early) >= cap)
                     candidates &= ~(invariant & ~early);
+                // The first pass did not have the header preloads. A merge
+                // selected from its snapshots alone can discard them on
+                // both arms of a diamond, forcing a reload at the latch.
+                // Keep the header placement through same-loop joins.
+                if (in_loop_merge && dispatch_.loop_hoist && s_.preset_of[loop] >= 0 && lent_at(t) == lent_at(loop)) {
+                    const auto& header = s_.presets[s_.preset_of[loop]];
+                    const auto& c = vec ? header.vec : header.gpr;
+                    const auto keep = static_cast<std::uint32_t>(s_.invariants[loop] >> shift);
+                    for (auto m = c.mask & hosts; m && std::popcount(out.mask) < cap; m &= m - 1) {
+                        const auto h = static_cast<unsigned>(std::countr_zero(m));
+                        const auto g = static_cast<unsigned>(c.guest[h]);
+                        const auto bit = 1u << g;
+                        const bool dirty_input = (c.dirty & (1u << h)) && (demand & bit);
+                        if (!(keep & bit) && !dirty_input) continue;
+                        place(out, g, h);
+                        out.dirty |= c.dirty & (1u << h);
+                        hosts &= ~(1u << h);
+                        candidates &= ~bit;
+                    }
+                }
                 std::uint32_t carried = 0;
                 // Greedy bounded matching, at most 16 rounds. A host claimed
                 // by another guest only loses its placement bonus: the next
@@ -672,6 +693,11 @@ void RegionEmitter::build_presets() {
                     for (auto m = candidates; m; m &= m - 1) {
                         const auto x = static_cast<unsigned>(std::countr_zero(m));
                         const auto bit = 1u << x;
+                        // Leave the last slot for a temporary if pass 1
+                        // folded this operand and never loaded a register.
+                        // Otherwise a latch can reload a value that the
+                        // next iteration still reads directly from memory.
+                        if ((seed & ~hoist & bit) && std::popcount(out.mask) + 1 >= cap) continue;
                         const auto available = (seed & bit) ? hosts & ~occupied & (vec ? ~0u : ~fixed) : hosts;
                         if (!available) continue;
                         const bool read = (demand & bit) != 0;
@@ -714,8 +740,9 @@ void RegionEmitter::build_presets() {
                 const auto capacity = cap + (!vec && out.dirty ? 1 : 0);
                 if (!vec) hosts &= ~fixed;
                 while (hosts && extra && std::popcount(out.mask) < capacity) {
-                    auto g = std::countr_zero(extra);
-                    for (auto m = extra; m; m &= m - 1) {
+                    const auto pool = (extra & early) ? extra & early : extra;
+                    auto g = std::countr_zero(pool);
+                    for (auto m = pool; m; m &= m - 1) {
                         const auto x = std::countr_zero(m);
                         if (count[x] > count[g] || (count[x] == count[g] && first_read[x] < first_read[g])) g = x;
                     }
@@ -783,6 +810,121 @@ void RegionEmitter::build_presets() {
 } // namespace transmute::fx::core
 
 namespace transmute::fx::core {
+
+// ---- Whole-function switch edges ----------------------------------------------------------
+std::size_t RegionEmitter::save_switch_state() {
+    // Cache-owned copies must be resolved before taking the snapshot.
+    // A pin, unlike a scratch register, survives the dispatch untouched.
+    for (unsigned h = 0; h < 16; ++h)
+        if (galias_of_[h] && !(plan_.pin_hosts & (1u << h))) galias_drop_host(h);
+    auto& ss = switch_states_.emplace_back();
+    ss.dirty = galias_dirty_;
+    std::copy_n(galias_host_, 32, ss.host);
+    std::fill_n(galias_host_, 32, static_cast<std::int8_t>(-1));
+    std::fill_n(galias_of_, 16, 0u);
+    galias_count_ = galias_dirty_ = 0;
+    ss.snap = push_snap();
+    return switch_states_.size() - 1;
+}
+
+x64::Label RegionEmitter::switch_case_label(std::int32_t target, std::size_t state) {
+    const auto& ss = switch_states_[state];
+    const auto& handler = plan_.insts[target];
+    if (ss.dirty && target > index_ && handler.switch_prefix) {
+        if (switch_edge_at_.empty()) switch_edge_at_.assign(plan_.insts.size(), -1);
+        if (switch_edge_at_[target] < 0) {
+            switch_edge_at_[target] = static_cast<std::int32_t>(switch_edges_.size());
+            switch_edges_.push_back({a_.new_label(), a_.new_label(), target, state});
+            return switch_edges_.back().internal;
+        }
+    }
+    // Secondary entries load the same scratch layout from context.
+    // Other predecessors reconcile into it just like any preset.
+    if (target > index_ && s_.cache_slot[target] < 0 && !handler.loop_header)
+        s_.cache_slot[target] = ss.snap;
+    const auto dst = multiway_label(target);
+    if (!ss.dirty) return dst;
+    // Backward targets, checked headers and other dispatches to an already
+    // specialized handler use its ordinary path.
+    const auto label = a_.new_label();
+    defer_cold([this, label, dst, state]() {
+        a_.bind(label);
+        spill_switch_aliases(switch_states_[state]);
+        a_.jmp(dst);
+    });
+    return label;
+}
+
+void RegionEmitter::spill_switch_aliases(const SwitchState& state) {
+    for (auto m = state.dirty; m; m &= m - 1) {
+        const auto g = static_cast<unsigned>(std::countr_zero(m));
+        a_.mov(64, gmem(g), x64::gp(state.host[g]));
+    }
+}
+
+// With only one internal predecessor, the independent prefix can live in
+// the secondary entry stub itself. Entry zero always keeps its prologue.
+bool RegionEmitter::switch_only_entry(std::int32_t index) const {
+    const auto& pi = plan_.insts[index];
+    return pi.entry_slot > 0 && pi.preds == 1 && !switch_edge_at_.empty() && switch_edge_at_[index] >= 0;
+}
+
+// Only the checked table edge enters the inline prefix with copies of
+// pins still aliased. Other incoming edges go to the ordinary version.
+void RegionEmitter::start_switch_prefix(std::int32_t index) {
+    const auto& edge = switch_edges_[switch_edge_at_[index]];
+    const auto& state = switch_states_[edge.state];
+    if (!switch_only_entry(index)) a_.jmp(edge.ordinary);
+    a_.bind(edge.internal);
+    gc_ = s_.cache_snaps[state.snap].gpr;
+    vc_ = s_.cache_snaps[state.snap].vec;
+    last_dm_valid_ = false;
+    for (auto m = state.dirty; m; m &= m - 1) {
+        const auto g = static_cast<unsigned>(std::countr_zero(m));
+        const auto h = state.host[g];
+        galias_of_[h] |= 1u << g;
+        galias_host_[g] = h;
+        ++galias_count_;
+    }
+    galias_dirty_ = state.dirty;
+    switch_end_ = index + plan_.insts[index].switch_prefix;
+}
+
+// Cold version of the short integer prefix for independent entry values.
+// No flags, control flow, vector operations or helpers (see build_plan).
+// Reuse the normal integer lowering, including fault sites, then reconcile
+// to the same entry state as the fall-through from the internal prefix.
+void RegionEmitter::emit_switch_edges() {
+    for (const auto& edge : switch_edges_) {
+        const auto target = edge.target;
+        const auto join = target + plan_.insts[target].switch_prefix;
+        if (switch_only_entry(target)) {
+            const auto slot = static_cast<std::size_t>(plan_.insts[target].entry_slot);
+            bind_entry(slot);
+            normalize_entry_flags(target);
+            entry_pins(target);
+            load_entry_state(target);
+            s_.entry_inline[slot] = 1;
+        }
+        a_.bind(edge.ordinary);
+        const auto& snap = s_.cache_snaps[s_.cache_slot[target]];
+        gc_ = snap.gpr;
+        vc_ = snap.vec;
+        last_dm_valid_ = false;
+        clear_lit_base();
+        flags_ = FlagsState::ctx;
+        for (auto i = target; i < join;) {
+            begin_instruction(i);
+            const auto consumed = static_cast<std::int32_t>(emit_core(plan_.insts[i]));
+            if (consumed < 1 || i + consumed > join)
+                throw RetryTranslation{pc_, false, RetryTranslation::Resource::aliases};
+            end_instruction();
+            i += consumed;
+        }
+        reconcile(s_.cache_snaps[s_.cache_slot[join]], false, dead_at(join));
+        jmp_label(label_of(join));
+    }
+}
 
 // ---- GPR copy aliases --------------------------------------------------------------------
 // MOV Xd, Xn into an unpinned register, Xn in a cache register or pin: no code
@@ -905,6 +1047,28 @@ void RegionEmitter::galias_resolve() {
     const bool exiting = in_instruction_ && (cur_->flow == Flow::call || cur_->flow == Flow::trap ||
                                             cur_->flow == Flow::svc || cur_->flow == Flow::interpret ||
                                             (cur_->flow == Flow::indirect && cur_->table < 0));
+    // At a fall-through into a preset, a copy of a pin may already
+    // have a destination register waiting for it (e.g. MOV X16,X8 at
+    // the traversal latch). Avoid storing it only to reload it there.
+    if (!in_instruction_ && alloc_pass_ == 2 && galias_dirty_) {
+        const auto next = plan_.insts[after_last_].fall;
+        if (next >= 0 && s_.preset_of[next] >= 0) {
+            const auto& t = s_.presets[s_.preset_of[next]].gpr;
+            for (auto m = t.dirty & free_gpr_ & ~gc_.mask; m; m &= m - 1) {
+                const auto h = static_cast<unsigned>(std::countr_zero(m));
+                const auto g = static_cast<unsigned>(t.guest[h]);
+                if (!(galias_dirty_ & (1u << g))) continue;
+                const auto src = static_cast<unsigned>(galias_host_[g]);
+                a_.mov(64, x64::gp(h), x64::gp(src));
+                galias_of_[src] &= ~(1u << g);
+                galias_host_[g] = -1;
+                galias_dirty_ &= ~(1u << g);
+                --galias_count_;
+                cache_set(gc_, g, h);
+                gc_.dirty |= 1u << h;
+            }
+        }
+    }
     for (unsigned h = 0; h < 16; ++h) {
         if (galias_of_[h] && (gc_.guest[h] < 0 || exiting)) {
             galias_drop_host(h);   // never allocate scratch just to spill a copy

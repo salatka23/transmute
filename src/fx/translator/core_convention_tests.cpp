@@ -169,6 +169,119 @@ FX_TEST(convention_pinned_source_copies) {
     }
 }
 
+// Like pymalloc's CMP / B.cond / CCMP join: the taken edge can know
+// Z=1, while the other merely has subtraction flags. The fault map and
+// CSEL after the join must see the actual producer on either path.
+FX_TEST(convention_flags_at_forward_join) {
+    using namespace a64;
+    DiffRunner r;
+    for (const bool compatible : {true, false}) {
+        const std::vector<std::uint32_t> w{
+            add_imm(true, true, true, 31, 19, 7), bcond(0, 3),
+            add_imm(true, true, true, 31, 20, 1),
+            ccmp(true, compatible, true, 2, 10, 20, 4),  // CCMP or CCMN, GE
+            ldst_uimm(3, 1, 0, 16, 8),
+            add_imm(true, false, false, 9, 8, 1),
+            csel(true, false, 8, 2, 0, 9, 0),          // CS: check carry polarity
+            csel(true, false, 9, 0, 0, 8, 1),          // EQ: check Z
+            add_imm(true, true, true, 31, 0, 1),       // previous NZCV dead
+        };
+        for (unsigned i = 0; i < 5; ++i) {
+            auto ctx = r.context(0xb510 + i);
+            ctx.x[19] = i == 0 ? 7 : 6;
+            ctx.x[20] = i - 1u;
+            FX_REQUIRE(r.run(w, ctx, "flags across forward merge"));
+            FX_REQUIRE(r.last.interprets == 0 && r.machine.regions.size() == 1);
+            const auto& faults = r.machine.regions.front().faults;
+            FX_REQUIRE(faults.size() == 1 && faults.front().guest_pc == r.program_base() + 16);
+            FX_CHECK(faults.front().flags == (compatible ? FlagsLocation::host_sub : FlagsLocation::context));
+        }
+    }
+}
+
+// A region cut immediately after the last consumer. For image code
+// the plan can see that both exit targets overwrite NZCV.
+FX_TEST(convention_dead_flags_at_region_cut) {
+    using namespace a64;
+    DiffRunner r;
+    const std::uint32_t w[]{
+        add_imm(true, true, true, 31, 19, 7), bcond(1, 2),
+        add_imm(true, true, true, 31, 20, 1),
+        add_imm(true, true, true, 31, 21, 2), ret(),
+    };
+    std::memcpy(reinterpret_cast<void*>(r.program_base()), w, sizeof w);
+    BufferCode code(r.code_base(), r.program_base() + sizeof w);
+    TranslateOptions options;
+    options.max_instructions = 2;
+    for (const bool image : {true, false}) {
+        code.image = image;
+        const auto t = translate_region(r.program_base(), code, options);
+        FX_CHECK_EQ(t.stats.guest_instructions, 2u);
+        FX_CHECK_EQ(t.exits.size(), 2u);
+        const bool dead = image && core::codegen_on(core::knob_no_dead_targets);
+        for (const auto& exit : t.exits) FX_CHECK_EQ(exit.skip_rel32_offset == 0, dead);
+    }
+}
+
+FX_TEST(convention_cbnz_preserves_live_arm_flags) {
+    using namespace a64;
+    DiffRunner r;
+    for (const bool wide : {false, true}) {
+        const std::vector<std::uint32_t> w{
+            add_imm(true, true, true, 31, 19, 7),
+            cbz(wide, true, 3, 20),
+            add_imm(true, true, true, 31, 21, 1), b(3),   // overwrite on zero
+            ldst_uimm(3, 1, 0, 16, 8),
+            csel(true, false, 8, 2, 0, 19, 0),
+            ret(),                                        // exact NZCV on both paths
+        };
+        for (const auto value : {0ull, 1ull, 1ull << 32}) {
+            auto ctx = r.context(0xb520);
+            ctx.x[19] = 4;
+            ctx.x[20] = value;
+            FX_REQUIRE(r.run(w, ctx, "CBNZ with live NZCV only on taken edge"));
+            FX_REQUIRE(r.last.interprets == 0 && r.machine.regions.size() == 1);
+            const auto& faults = r.machine.regions.front().faults;
+            FX_REQUIRE(faults.size() == 1);
+            FX_CHECK(faults.front().flags == FlagsLocation::host_sub);
+        }
+    }
+}
+
+// Fill R8..R11, then put a dirty, high-half-only X4 in RCX. CBNZ W4
+// must ignore the high bits without destroying X4. Testing another
+// register instead must preserve the displaced X4 on both edges.
+FX_TEST(convention_cbnz_occupied_rcx) {
+    using namespace a64;
+    DiffRunner r;
+    core::PlanOverrides o{};
+    o.no_pins = o.no_extra_pins = true;
+    for (const unsigned reg : {4u, 20u}) {
+        std::vector<std::uint32_t> w;
+        for (unsigned g = 0; g < 4; ++g) w.push_back(movw(true, 2, 0, 100 + g, g));
+        w.insert(w.end(), {
+            movw(true, 2, 2, 1, 4),
+            add_imm(true, true, true, 31, 19, 7),
+            cbz(false, true, 3, reg),
+            add_imm(true, true, true, 31, 21, 1), b(3),
+            ldst_uimm(3, 1, 0, 16, 8),
+            csel(true, false, 8, 2, 0, 4, 0),
+            ret(),
+        });
+        for (const auto value : {0ull, 1ull}) {
+            auto ctx = r.context(0xb521);
+            ctx.x[20] = value;
+            core::set_overrides_for_testing(&o);
+            const bool ok = r.run(w, ctx, "CBNZ with dirty RCX");
+            core::set_overrides_for_testing(nullptr);
+            FX_REQUIRE(ok && r.last.interprets == 0 && r.machine.regions.size() == 1);
+            const auto& faults = r.machine.regions.front().faults;
+            FX_REQUIRE(faults.size() == 1);
+            FX_CHECK(faults.front().flags == FlagsLocation::host_sub);
+        }
+    }
+}
+
 // Calls and returns between regions that evict different convention
 // registers: linked and unlinked exits, inline lookups on and off, inlining
 // on and off (the default inlines nothing here: f calls g).

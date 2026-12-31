@@ -1968,3 +1968,24 @@ FX_TEST(table_shadow_wide_switch_1024_entries_fill_scrub_and_destroy) {
     for (std::size_t i = 0; i < kHandlers; ++i) set_region_factory(handler_pcs[i], nullptr);
     invalidate_guest_code(code.base(), kBytes);
 }
+
+// Warm/idle exit preparation must complete without stalling, remain idempotent,
+// and keep translated regions and guest execution intact for DLL_PROCESS_DETACH.
+FX_TEST(process_exit_warm_idle_prepare_is_fast_and_preserves_detach) {
+    init();
+    LinkedPair p;
+    const std::uint64_t args[] = {5};
+    FX_CHECK_EQ(call_guest(p.pa, args), 16u);
+    const int stores_before = g_cache_stores.load();
+    const double t0 = now_ns();
+    runtime_prepare_exit();
+    runtime_prepare_exit();   // idempotent when already stopped
+    const double elapsed_ms = (now_ns() - t0) / 1e6;
+    FX_CHECK(elapsed_ms < 50.0);
+    FX_CHECK(runtime_exit_safe());
+    FX_CHECK(rt::region_locks_free());
+    // Cached/installed entries stay runnable for guest DLL_PROCESS_DETACH with zero new stores.
+    FX_CHECK(rt::find_entry(p.pa) != nullptr);
+    FX_CHECK_EQ(call_guest(p.pa, args), 16u);
+    FX_CHECK_EQ(g_cache_stores.load(), stores_before);
+}

@@ -137,6 +137,7 @@ RegionEmitter::RegionEmitter(const Plan& plan, const TranslateOptions& options, 
     : plan_(plan), options_(options), out_(out), s_(scratch()), a_(s_.assembler),
       cold_fns_(s_.cold_fns), rbit_sites_(s_.rbit_sites), loop_counter_fields_(s_.loop_counter_fields),
       inherited_(s_.inherited), labels_(s_.labels), entry_labels_(s_.entry_labels), stubs_(s_.stubs) {
+    vex_moves_ = cpu_features().avx;
     a_.reset(plan.insts.size() * 24 + 256);
     stubs_.clear();
     s_.direct_tails.clear();
@@ -467,16 +468,17 @@ bool RegionEmitter::dirty_crosses_branch(std::int32_t index) const {
     return false;
 }
 
-// Forward edge into a merge point outside loops whose entry state is not
-// decided yet (including tier-2 pass 2 for non-preset blocks): carries dirty
-// entries into the merge instead of flushing them on the hot fall-through.
-// The merge keeps those every predecessor holds in the same host (dirty if
-// dirty in any); other edges reconcile in cold stubs or inline.
+// Forward edges can defer stores to reconciliation at a pending merge.
+// Within a tier-2 loop this also applies to a single-predecessor block
+// (inherits the cache) or a preset (stores only what that edge drops).
 bool RegionEmitter::dirty_into_merge(std::int32_t t) const {
     if (!merge_dirty_ || !carry_ || !write_back_ || !fault_maps_ || t <= index_) return false;
     const auto& s = plan_.insts[static_cast<std::size_t>(t)];
-    return s.leader && !s.inherit_flags && !s.entry && !s.loop_header && s_.loop_of[static_cast<std::size_t>(t)] < 0 &&
-           s_.loop_of[static_cast<std::size_t>(index_)] < 0 && lent_at(t) == lent_ && is_pending_target(t);
+    if (!s.leader || s.entry || s.loop_header || lent_at(t) != lent_) return false;
+    const auto loop = s_.loop_of[t];
+    if (loop != s_.loop_of[index_]) return false;
+    if (loop >= 0) return alloc_pass_ == 2;
+    return !s.inherit_flags && is_pending_target(t);
 }
 
 // True if `target` (-1: outside the region) is outside the innermost loop of `index`.
@@ -1642,6 +1644,17 @@ Label RegionEmitter::label_of(std::int32_t index) {
     return l;
 }
 
+// A forward join can retain EFLAGS if every incoming edge agrees on
+// the producer. Drop edge-specific facts (equality, borrow) on disagreement.
+static FlagsState join_flags(FlagsState a, FlagsState b) {
+    if (a == b) return a;
+    const auto producer = [](FlagsState f) {
+        if (f == FlagsState::host_sub_zero || f == FlagsState::host_sub_borrow) return FlagsState::host_sub;
+        return f == FlagsState::host_logic_zero ? FlagsState::host_logic : f;
+    };
+    return producer(a) == producer(b) ? producer(a) : FlagsState::ctx;
+}
+
 void RegionEmitter::edge_inline(std::int32_t target) {
     const auto& t = plan_.insts[target];
     // Tier 2: entering or leaving a loop whose unused pins lend their hosts.
@@ -1670,10 +1683,15 @@ void RegionEmitter::edge_inline(std::int32_t target) {
         }
         return;
     }
-    edge_cache(target, false);
     if (t.inherit_flags) {
         inherited_[target] = flags_;
-    } else if (needs_edge_materialize(target)) {
+    } else if (s_.pend_head[target] >= 0) {
+        // The fall-through is the final arrival. All other forward edges
+        // voted in pending_edge, including cold paths ignored by merge_entry.
+        inherited_[target] = join_flags(inherited_[target], flags_);
+    }
+    edge_cache(target, false);   // moves and XCHG preserve EFLAGS
+    if (needs_edge_materialize(target) && !is_host(inherited_[target])) {
         materialize(edge_raw(target));   // rax is never in a merge point's entry state
     }
     if (from != to) {
@@ -1736,6 +1754,61 @@ Label RegionEmitter::taken_label(std::int32_t taken, FlagsState state) {
     return label_of(taken);
 }
 
+// CBNZ does not consume NZCV. If only one arm needs it, or a later
+// instruction actually reads it, J(R)CXZ can avoid spilling EFLAGS before
+// TEST. Restrict this to forward transfers with no inline reconciliation
+// before the branch, and never spill a dirty value to make room for RCX.
+bool RegionEmitter::preserve_cbnz_flags(const PlanInst& pi) {
+    const auto& d = pi.inst;
+    if (!d.op || d.rd == 31 || !pi.flags_live_in || !is_host(flags_) || bool_reader_ >= 0 ||
+        !codegen_on(knob_no_flag_save) || pi.fall != index_ + 1 || pi.taken <= pi.fall ||
+        (!pi.leader && (zf_inst_ == index_ - 1 || cset_inst_ == index_ - 1))) return false;
+    const auto& t = plan_.insts[pi.taken];
+    if (!is_pending_target(pi.taken) && !t.inherit_flags) return false;
+    if (t.flags_live_in && plan_.insts[pi.fall].flags_live_in && !flags_read_after()) {
+        // A chain of null checks may reach an overwrite through the next
+        // CBNZ. Otherwise both arms would still pay for an exit store.
+        if (!t.inherit_flags || t.inst.kind != Kind::compare_branch || !t.inst.op ||
+            t.fall < 0 || plan_.insts[t.fall].flags_live_in) return false;
+    }
+    const auto v = val(d.rd);
+    const auto src = v.is_reg() ? v.r : cached_gpr(d.rd);
+    if (src != Gp::rcx) {
+        if (!is_free(Gp::rcx)) return false;
+        const auto h = x64::id(Gp::rcx);
+        if (gc_.dirty & (1u << h)) {
+            // A live pointer often occupies RCX. Move it to an empty
+            // host or replace a clean entry with no nearby read.
+            auto spare = free_gpr_ & ~gc_.mask;
+            if (!spare) {
+                for (auto m = free_gpr_ & ~gc_.dirty; m; m &= m - 1) {
+                    const auto h2 = static_cast<unsigned>(std::countr_zero(m));
+                    const auto g = static_cast<unsigned>(gc_.guest[h2]);
+                    if (x64::gp(h2) == src || (loop_invariants(false) & (1u << g)) || gpr_read_soon(g)) continue;
+                    spare = 1u << h2;
+                    break;
+                }
+            }
+            if (!spare) return false;
+            const auto dst = static_cast<unsigned>(std::countr_zero(spare));
+            a_.mov(64, x64::gp(dst), Gp::rcx);
+            cache_set(gc_, static_cast<unsigned>(gc_.guest[h]), dst);
+            gc_.dirty |= 1u << dst;
+        }
+        take(Gp::rcx);
+        if (src == Gp::none) a_.mov(d.sf ? 64 : 32, Gp::rcx, gmem(d.rd));
+        else a_.mov(d.sf ? 64 : 32, Gp::rcx, src);
+    }
+    const auto dst = taken_label(pi.taken, flags_);
+    const auto zero = a_.new_label();
+    if (!d.sf && src == Gp::rcx) a_.db(0x67);   // JECXZ: ignore bits 63:32 without changing RCX
+    a_.jrcxz_short(zero);
+    a_.jmp(dst);
+    a_.bind(zero);
+    edge_inline(pi.fall);
+    return true;
+}
+
 void RegionEmitter::cond_branch(Cond c, std::int32_t taken, std::uint64_t taken_pc, std::int32_t fall,
                                 std::uint64_t fall_pc) {
     // On the Z=1 edge of an ordinary SUBS (including CMP) the operands
@@ -1758,6 +1831,8 @@ void RegionEmitter::cond_branch(Cond c, std::int32_t taken, std::uint64_t taken_
             (d.kind == Kind::logic_imm || d.kind == Kind::logic_shift))
             equal = FlagsState::host_logic_zero;
     }
+    // The branch itself may read NZCV even when both successors overwrite
+    // it. In particular a region cut can make both of these direct exits.
     const auto state = c == Cond::e ? equal : c == Cond::b ? lower : flags_;
     // Hot loop back-edge needing flag materialization: invert the branch to
     // skip over the inline materialization + jmp to the header instead of
@@ -1775,7 +1850,8 @@ void RegionEmitter::cond_branch(Cond c, std::int32_t taken, std::uint64_t taken_
         a_.bind(fall_skip);
     } else {
     const auto dst = taken >= 0 ? taken_label(taken, state)
-                                : add_stub(Stub::K::direct_exit, state, current_dirty(), taken_pc, -1, dirty_snap());
+                                : add_stub(Stub::K::direct_exit, live_out_ ? state : FlagsState::ctx,
+                                           current_dirty(), taken_pc, -1, dirty_snap());
     emit_branch_compare();
     if (cset_cold_inst_ == index_ && cset_cold_fix_count_ > 0) {
         struct ResolvedFix {
@@ -1842,7 +1918,7 @@ void RegionEmitter::cond_branch(Cond c, std::int32_t taken, std::uint64_t taken_
     if (ccmp_cold_inst_ == index_) {
         const auto lfalse = ccmp_cold_label_;
         const unsigned nz = ccmp_cold_nzcv_;
-        const bool need_flags = taken < 0 || plan_.insts[static_cast<std::size_t>(taken)].flags_live_in;
+        const bool need_flags = taken < 0 ? live_out_ : plan_.insts[static_cast<std::size_t>(taken)].flags_live_in;
         const bool fn = (nz & 8) != 0, fz = (nz & 4) != 0, fc = (nz & 2) != 0, fv = (nz & 1) != 0;
         // state reflects any host_add -> host_sub conversion performed by host_condition (HI/LS).
         const bool cf = (state == FlagsState::host_add) ? fc : !fc;
@@ -1870,7 +1946,7 @@ void RegionEmitter::cond_branch(Cond c, std::int32_t taken, std::uint64_t taken_
         if (fall != index_ + 1) jmp_label(label_of(fall));
     } else {
         flush_dirty(true);
-        emit_direct_exit(fall_pc, current_dirty(), flags_);
+        emit_direct_exit(fall_pc, current_dirty(), live_out_ ? flags_ : FlagsState::ctx);
     }
 }
 
@@ -2047,15 +2123,19 @@ const RegionEmitter::LoopInfo& RegionEmitter::loop_info(std::int32_t header) {
 // to the block itself (the state already fits) or to an edge stub.
 bool RegionEmitter::is_pending_target(std::int32_t target) const {
     const auto& t = plan_.insts[target];
+    // A tier-2 preset may have decided the cache but not the flags.
     return carry_ && t.leader && !t.inherit_flags && target > index_ &&
-           s_.cache_slot[static_cast<std::size_t>(target)] < 0;
+           (s_.cache_slot[target] < 0 || (t.flags_live_in && !t.entry && !t.back_target));
 }
 
 Label RegionEmitter::pending_edge(std::int32_t target, std::int32_t from, FlagsState state) {
     const auto label = a_.new_label();
     const auto snap = push_snap();
-    const bool materialize_flags = needs_edge_materialize(target);
-    s_.pend.push_back({label, snap, from, state, materialize_flags, s_.pend_head[static_cast<std::size_t>(target)]});
+    const auto& t = plan_.insts[target];
+    const auto head = s_.pend_head[target];
+    if (t.flags_live_in && !t.entry && !t.back_target)
+        inherited_[target] = head < 0 ? state : join_flags(inherited_[target], state);
+    s_.pend.push_back({label, snap, from, state, head});
     s_.pend_head[static_cast<std::size_t>(target)] = static_cast<std::int32_t>(s_.pend.size() - 1);
     return label;
 }
@@ -2107,7 +2187,7 @@ void RegionEmitter::merge_entry(std::int32_t target, bool with_current, CacheSna
         reset_cache(e.gpr);
         reset_cache(e.vec);
     }
-    if (plan_.insts[static_cast<std::size_t>(target)].flags_live_in)
+    if (plan_.insts[target].flags_live_in && !is_host(inherited_[target]))
         drop_entry(e.gpr, 0);   // rax (edge flag materialization clobbers it)
     if ((loop >= 0 && carry_clean_) || (loop < 0 && !merge_dirty_)) {
         e.gpr.dirty = 0;
@@ -2224,7 +2304,7 @@ void RegionEmitter::reconcile_class(RegCache& c, const RegCache& t, bool vec, bo
                 if (vec) vmove(x64::xmm(mv[i].dst), ptr(Gp::r15, v_disp(mv[i].g)));
                 else a_.mov(64, x64::gp(mv[i].dst), gmem(mv[i].g));
             } else if (vec) {
-                a_.movaps(x64::xmm(mv[i].dst), x64::xmm(static_cast<unsigned>(mv[i].src)));
+                vmove(x64::xmm(mv[i].dst), x64::xmm(static_cast<unsigned>(mv[i].src)));
             } else {
                 a_.mov(64, x64::gp(mv[i].dst), x64::gp(static_cast<unsigned>(mv[i].src)));
             }
@@ -2259,7 +2339,7 @@ void RegionEmitter::reconcile_class(RegCache& c, const RegCache& t, bool vec, bo
                 const auto spare = free_xmm_ & ~(plan_.vpin_hosts | c.mask | t.mask) & 0xffffu;
                 if (spare) {
                     const auto tmp = static_cast<unsigned>(std::countr_zero(spare));
-                    a_.movaps(x64::xmm(tmp), x64::xmm(src));
+                    vmove(x64::xmm(tmp), x64::xmm(src));
                     mv[i].src = static_cast<std::int8_t>(tmp);
                 } else {
                     if ((c.dirty >> src) & 1u) store(mv[i].g, src);
@@ -2325,7 +2405,8 @@ void RegionEmitter::begin_instruction(std::int32_t index) {
 void RegionEmitter::end_instruction() {
     // A longer fusion must not silently overwrite an owner or alias beyond
     // the lookahead in emit_instruction. Retry with copy aliases disabled.
-    if (galias_count_ && (written_ & ~cur_->writes) && (written_ & galias_touched()))
+    if ((galias_count_ && (written_ & ~cur_->writes) && (written_ & galias_touched())) ||
+        (switch_end_ >= 0 && skip_until_ > switch_end_))
         throw RetryTranslation{pc_, false, RetryTranslation::Resource::aliases};
     branch_alias_pin_ = Gp::none;
     if (flags_saved_) {   // save_flags_around: OF from al (al + 0x7f overflows iff al == 1), SF ZF CF from ah
@@ -2334,6 +2415,16 @@ void RegionEmitter::end_instruction() {
         flags_saved_ = false;
     }
     fault_close();
+    // Keep an overwritten copy available to a fault up to this point.
+    if (switch_end_ >= 0) {
+        for (auto m = written_ & galias_dirty_; m; m &= m - 1) {
+            const auto g = static_cast<unsigned>(std::countr_zero(m));
+            galias_of_[galias_host_[g]] &= ~(1u << g);
+            galias_host_[g] = -1;
+            galias_dirty_ &= ~(1u << g);
+            --galias_count_;
+        }
+    }
     // Write-back: the result stays dirty in its register (stored at the next
     // observation point unless overwritten first). Write-through without it.
     for (unsigned i = 0; i < pending_gpr_count_; ++i) {
@@ -2365,6 +2456,7 @@ void RegionEmitter::end_instruction() {
 }
 
 void RegionEmitter::start_block(std::int32_t index) {
+    switch_end_ = -1;
     clear_lit_base();
     const auto& pi = plan_.insts[index];
     set_lent(lent_at(index));   // tier 2: the code above handled the lending change of its edge
@@ -2375,7 +2467,7 @@ void RegionEmitter::start_block(std::int32_t index) {
     // right after a call, e.g. a timed loop after a clock read, measured up
     // to 1.7x slower unaligned behind an in-line stub).
     if (plan_.cold_layout && plan_.inline_entries && pi.entry && pi.entry_slot > 0 && !pi.loop_header &&
-        no_fall_at_ == a_.size()) {
+        no_fall_at_ == a_.size() && !switch_only_entry(index)) {
         if (s_.cache_slot[static_cast<std::size_t>(index)] < 0) {
             reset_cache(gc_);
             reset_cache(vc_);
@@ -2425,16 +2517,18 @@ void RegionEmitter::start_block(std::int32_t index) {
         for (auto p = s_.pend_head[static_cast<std::size_t>(index)]; p >= 0; p = s_.pend[static_cast<std::size_t>(p)].next) {
             const auto pe = s_.pend[static_cast<std::size_t>(p)];
             const auto from_lent = lent_at(pe.from);
-            if (pe.materialize || from_lent != lent_at(index) ||
+            const bool materialize_edge = pi.flags_live_in && is_host(pe.flags) && !is_host(inherited_[index]);
+            if (materialize_edge || from_lent != lent_at(index) ||
                 reconcile_needs_code(s_.cache_snaps[static_cast<std::size_t>(pe.snap)], e, dead_at(index))) {
-                stubs_.push_back({Stub::K::edge, pe.label, pe.materialize ? pe.flags : FlagsState::ctx, 0, 0, index, pe.snap});
+                stubs_.push_back({Stub::K::edge, pe.label, materialize_edge ? pe.flags : FlagsState::ctx, 0, 0, index, pe.snap});
                 stubs_.back().lent = from_lent;
             } else {
                 a_.bind(pe.label);
             }
         }
     }
-    flags_ = pi.inherit_flags ? inherited_[index] : FlagsState::ctx;
+    flags_ = inherited_[index];   // defaults to ctx for entries and incompatible merges
+    if (!switch_edge_at_.empty() && switch_edge_at_[index] >= 0) start_switch_prefix(index);
     // Tier 2: a header whose cycles all pass another checked header needs no check.
     if (pi.loop_header && options_.interrupt_checks &&
         (s_.no_check.empty() || !s_.no_check[static_cast<std::size_t>(index)])) {
@@ -2574,13 +2668,21 @@ void RegionEmitter::emit_instruction(std::int32_t index) {
     // tier 2: GPR copy aliases. A MOV may become one; anything that writes
     // an alias or its host's owner (also in the next few words: core fusions
     // consume them), control flow and family instructions resolve them first.
-    if (galiasing_ && pi.inst.kind == Kind::logic_shift && emit_gpr_copy(pi)) {
+    if (galiasing_ && switch_end_ < 0 && pi.inst.kind == Kind::logic_shift && emit_gpr_copy(pi)) {
         end_instruction();
         after_last_ = index;
         emit_fallthrough(index, 1);
         return;
     }
-    if (galias_count_ != 0) {
+    const bool switch_carry = pi.table >= 0 && plan_.tables[pi.table].carry;
+    if (galias_count_ != 0 && switch_end_ >= 0) {
+        // A changing owner releases just its own copies. A write to an
+        // unpinned destination retires its alias in end_instruction.
+        for (auto m = pi.writes & plan_.pinned; m; m &= m - 1) {
+            const auto h = plan_.pin_host[std::countr_zero(m)];
+            if (galias_of_[h]) galias_drop_host(h);
+        }
+    } else if (galias_count_ != 0 && !switch_carry) {
         const auto touched = galias_touched();
         bool resolve = pi.flow != Flow::normal || pi.inline_call || pi.inline_ret ||
                        pi.inst.kind == Kind::unknown || pi.conservative_writes ||
@@ -2615,7 +2717,8 @@ void RegionEmitter::emit_instruction(std::int32_t index) {
     // stay in registers across blocks); elsewhere they store it first, which
     // keeps exit paths short (clean entries are still carried). Tier 2's
     // second pass: every edge stores what its target's entry state drops.
-    if (dirty_crosses_branch(index) || (pi.flow == Flow::jump && pi.table < 0 && pi.taken >= 0 && dirty_into_merge(pi.taken))) {
+    if (switch_carry || dirty_crosses_branch(index) ||
+        (pi.flow == Flow::jump && pi.table < 0 && pi.taken >= 0 && dirty_into_merge(pi.taken))) {
         // Both successors take over the cache as it is (single predecessor,
         // or an exit stub that stores the dirty snapshot): no stores here.
     } else if (alloc_pass_ == 2 && !carry_clean_ && (pi.flow == Flow::jump || pi.flow == Flow::cond) && pi.table < 0) {
@@ -2654,7 +2757,8 @@ void RegionEmitter::emit_instruction(std::int32_t index) {
             branch_compare_ = delayed_cmp_;
             delayed_cmp_ = nullptr;
         }
-        const auto consumed = pi.inst.s && delay_branch_compare(pi.inst) ? 1u : emit_core(pi);
+        const auto consumed = ((pi.inst.s && delay_branch_compare(pi.inst)) ||
+                               (pi.inst.kind == Kind::compare_branch && preserve_cbnz_flags(pi))) ? 1u : emit_core(pi);
         if (consumed > 1) skip_until_ = index + static_cast<std::int32_t>(consumed);
         end_instruction();
         after_last_ = index + static_cast<std::int32_t>(consumed) - 1;
@@ -3056,12 +3160,13 @@ void RegionEmitter::run() {
         s_.pass1_fault_flush = fault_flush_;
         return;
     }
-    cur_ = nullptr;
-    written_ = 0;
-    vwritten_ = 0;
     // Everything after this point is the cold section (TranslationStats::hot_bytes).
     const auto hot_bytes = static_cast<std::uint32_t>(a_.size());
     cold_ = true;
+    emit_switch_edges();
+    cur_ = nullptr;
+    written_ = 0;
+    vwritten_ = 0;
     emit_stubs();
     const auto pool_begin = a_.size();
     neon_end_region(a_);     // after the last unconditional jump: never executed
@@ -3242,6 +3347,9 @@ EmitContext::VecSrc RegionEmitter::vsrc(unsigned index) {
     // tier 2: a slot alias is loaded. Its source slot could be overwritten
     // later in this instruction (an eviction of the source's newer value).
     if (vslot_alias_[index] >= 0) return {read_vec(index), {}, false};
+    // A VEX folded operand is still a context load. A loop preset can
+    // supply it from a spare XMM on every iteration of the second pass.
+    if (alloc_pass_ == 1 && vex_moves_) s_.scratch_use[index_].loads |= 1ull << (32 + index);
     return {{}, ptr(Gp::r15, v_disp(index)), true};
 }
 
@@ -4054,8 +4162,8 @@ void RegionEmitter::cond_branch_fcmp(const FcmpCond& fc, std::int32_t taken, std
         cond_branch(fc.c, taken, taken_pc, fall, fall_pc);
         return;
     }
-    const auto state = flags_;
-    const Label target = taken >= 0 ? taken_label(taken, state)
+    const auto state = live_out_ ? flags_ : FlagsState::ctx;
+    const Label target = taken >= 0 ? taken_label(taken, flags_)
                                     : add_stub(Stub::K::direct_exit, state, current_dirty(), taken_pc, -1, dirty_snap());
     if (fc.k == FcmpCond::K::and_np) {   // taken iff c and ordered
         const auto skip = a_.new_label();
@@ -4074,7 +4182,7 @@ void RegionEmitter::cond_branch_fcmp(const FcmpCond& fc, std::int32_t taken, std
         if (fall != index_ + 1) jmp_label(label_of(fall));
     } else {
         flush_dirty(true);
-        emit_direct_exit(fall_pc, current_dirty(), flags_);
+        emit_direct_exit(fall_pc, current_dirty(), state);
     }
 }
 

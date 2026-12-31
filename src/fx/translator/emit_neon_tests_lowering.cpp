@@ -349,3 +349,254 @@ FX_TEST(neon_lowering_srshr_h_matches_oracle) {
     std::printf("    %u words\n", words);
     print_stats("after srshr_h");
 }
+
+namespace {
+
+// Pinned-register EmitContext that keeps guest vectors V0..V11 resident in
+// XMM0..XMM11 across a straight-line sequence (zero spills/loads between
+// instructions, XMM12..XMM15 as scratch temps) so consecutive-instruction
+// lowerings (TBL shared-idx / shared-c70) fire identically to RegionEmitter.
+class PinnedSeqEmitContext final : public EmitContext {
+public:
+    PinnedSeqEmitContext(x64::Assembler& a, std::uint64_t pc) : as_(a), pc_(pc) {}
+    x64::Assembler& as() override { return as_; }
+    [[nodiscard]] std::uint64_t pc() const override { return pc_; }
+    void set_pc(std::uint64_t pc) {
+        pc_ = pc;
+        next_temp_ = 0;
+    }
+    x64::Gp read_gpr(unsigned, bool) override { return x64::Gp::rax; }
+    x64::Gp write_gpr(unsigned, bool) override { return x64::Gp::rax; }
+    x64::Gp copy_gpr(unsigned, bool) override { return x64::Gp::rcx; }
+    x64::Gp temp_gpr() override { return x64::Gp::rdx; }
+    x64::Xmm read_vec(unsigned index) override { return x64::xmm(index % 12); }
+    x64::Xmm write_vec(unsigned index) override { return x64::xmm(index % 12); }
+    x64::Xmm temp_vec() override {
+        ++total_temps_;
+        return x64::xmm(12 + (next_temp_++ % 4));
+    }
+    void clobber_host_flags() override {}
+    void set_flags(FlagsProducer) override {}
+    void set_nzcv(x64::Gp) override {}
+    x64::Gp get_nzcv() override { return x64::Gp::rax; }
+    x64::Cond condition(unsigned) override { return x64::Cond::e; }
+    void mark_may_fault() override {}
+    x64::Gp call_helper(unsigned, std::initializer_list<HelperArg>, HelperEffects) override { return x64::Gp::rax; }
+    [[nodiscard]] unsigned total_temps() const { return total_temps_; }
+
+private:
+    x64::Assembler& as_;
+    std::uint64_t pc_;
+    unsigned next_temp_{};
+    unsigned total_temps_{};
+};
+
+constexpr std::uint32_t encode_tbl(bool q, unsigned len, bool tbx, unsigned rd, unsigned rn, unsigned rm) {
+    return 0x0e000000u | (q ? (1u << 30) : 0u) | (rm << 16) | (len << 13) | (tbx ? (1u << 12) : 0u) | (rn << 5) | rd;
+}
+
+// Counts VEX-encoded VPADDUSB instructions (C5 xx DC ... or C4 x1 xx DC ...)
+// in assembled straight-line x64 body bytes.
+unsigned count_vpaddusb(const std::uint8_t* code, std::size_t size) {
+    unsigned n = 0;
+    for (std::size_t i = 0; i + 3 < size; ++i) {
+        if (code[i] == 0xc5 && (code[i + 1] & 3u) == 1 && code[i + 2] == 0xdc) {
+            ++n;
+            i += (code[i + 3] & 0xc0u) == 0xc0u ? 3 : 7;
+        } else if (i + 4 < size && code[i] == 0xc4 && (code[i + 1] & 0x1fu) == 1 && (code[i + 2] & 3u) == 1 &&
+                   code[i + 3] == 0xdc) {
+            ++n;
+            i += (code[i + 4] & 0xc0u) == 0xc0u ? 4 : 8;
+        }
+    }
+    return n;
+}
+
+// Counts RIP-relative VEX memory loads (ModRM == xx000101 / [rip + disp32])
+// in the emitted body (both VPADDUSB [rip+disp] and VMOVDQA [rip+disp]).
+unsigned count_vex_rip_loads(const std::uint8_t* code, std::size_t size) {
+    unsigned n = 0;
+    for (std::size_t i = 0; i + 7 < size; ++i) {
+        if (code[i] == 0xc5 && (code[i + 2] == 0xdc || code[i + 2] == 0x6f || code[i + 2] == 0xf8) &&
+            (code[i + 3] & 0xc7u) == 0x05u) {
+            ++n;
+            i += 7;
+        }
+    }
+    return n;
+}
+
+bool run_pinned_tbl_sequence(const GuestContext& start, std::span<const std::uint32_t> words, int level,
+                             const std::string& label, unsigned* vpaddusb_out = nullptr,
+                             unsigned* rip_loads_out = nullptr, unsigned* temps_out = nullptr) {
+    GuestContext expected = start;
+    for (const auto w : words) {
+        if (!testing::oracle_step(expected, w)) {
+            testing::report_failure(__FILE__, __LINE__, label + ": oracle lacks word");
+            return false;
+        }
+    }
+    neon_set_feature_level(level);
+    x64::Assembler a;
+    constexpr std::int32_t kFrame = 40 + 160;
+    a.sub(64, x64::Gp::rsp, kFrame);
+    for (unsigned i = 0; i < 10; ++i)
+        a.movdqu(x64::ptr(x64::Gp::rsp, static_cast<std::int32_t>(40 + 16 * i)), x64::xmm(6 + i));
+    for (unsigned r = 0; r < 12; ++r) a.movdqu(x64::xmm(r), x64::ptr(x64::Gp::r15, v_disp(r)));
+    neon_begin_region(a);
+    const std::size_t body_begin = a.size();
+    PinnedSeqEmitContext emit(a, start.pc);
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        emit.set_pc(start.pc + i * 4);
+        if (emit_neon(emit, words.subspan(i, 1)) != 1) {
+            neon_end_region(a);
+            testing::report_failure(__FILE__, __LINE__, label + ": emit_neon declined");
+            return false;
+        }
+    }
+    const std::size_t body_end = a.size();
+    for (unsigned r = 0; r < 12; ++r) a.movdqu(x64::ptr(x64::Gp::r15, v_disp(r)), x64::xmm(r));
+    for (unsigned i = 0; i < 10; ++i)
+        a.movdqu(x64::xmm(6 + i), x64::ptr(x64::Gp::rsp, static_cast<std::int32_t>(40 + 16 * i)));
+    a.add(64, x64::Gp::rsp, kFrame);
+    a.ret();
+    neon_end_region(a);
+    a.finalize();
+    if (vpaddusb_out) *vpaddusb_out = count_vpaddusb(a.data() + body_begin, body_end - body_begin);
+    if (rip_loads_out) *rip_loads_out = count_vex_rip_loads(a.data() + body_begin, body_end - body_begin);
+    if (temps_out) *temps_out = emit.total_temps();
+    GuestContext actual = start;
+    testing::Snippet snippet(a.bytes());
+    snippet.run(actual);
+    actual.pc += words.size() * 4;
+    return testing::compare_contexts(expected, actual, label);
+}
+
+} // namespace
+
+FX_TEST(neon_lowering_tbl_consecutive_shared_idx_and_c70) {
+    struct Restore {
+        ~Restore() {
+            neon::neon_set_knobs_for_testing(-1);
+            neon_set_feature_level(-1);
+        }
+    } restore;
+    std::uint64_t state = 0x7b17b1ull;
+    const auto make_tbl_ctx = [&](unsigned limit) {
+        GuestContext ctx = special_context(rnd(state), 0);
+        for (unsigned r = 0; r < 12; ++r) {
+            auto* b = reinterpret_cast<std::uint8_t*>(ctx.v[r]);
+            for (unsigned i = 0; i < 16; ++i) {
+                switch (rnd(state) % 4) {
+                case 0: b[i] = static_cast<std::uint8_t>(rnd(state)); break;
+                case 1: b[i] = static_cast<std::uint8_t>(limit + rnd(state) % 8); break;
+                default: b[i] = static_cast<std::uint8_t>(rnd(state) % limit); break;
+                }
+            }
+        }
+        return ctx;
+    };
+
+    // Sequences covering every consecutive-TBL redirect/reuse/aliasing edge case:
+    //  1. 4-TBL chain sharing v0 with disjoint dests (redirect chain -> 1 vpaddusb).
+    //  2. First TBL has d == table (surviving adj0 temp) followed by 2 TBLs sharing v0.
+    //  3. Second TBL has d == table (redirect into temp) followed by a 3rd TBL sharing v0.
+    //  4. Second TBL overwrites index v0 (d2 == idx) followed by a 3rd TBL using NEW v0!
+    //  5. First TBL overwrites index v0 (d1 == idx) followed by a 2nd TBL using NEW v0!
+    //  6. Second TBL uses first TBL's dest as its table (table2 == d1) while sharing v0.
+    //  7. Second TBL writes first TBL's table (d2 == table1) -> must NOT corrupt table1.
+    //  8. Mixed .8B and .16B consecutive TBLs sharing v0.
+    //  9. Consecutive TBL with same dest (d2 == d1) sharing v0.
+    // 10. count==3 TBL (hoists splat8(0x70)) followed by count==1 TBL with different idx.
+    // 11. count==4 TBL (hoists splat8(0x70) and splat8(16)) + count==2 TBL with disjoint/aliased dest.
+    const std::vector<std::uint32_t> seqs[] = {
+        {encode_tbl(true, 0, false, 1, 8, 0), encode_tbl(true, 0, false, 2, 9, 0),
+         encode_tbl(true, 0, false, 3, 10, 0), encode_tbl(true, 0, false, 4, 11, 0)},
+        {encode_tbl(true, 0, false, 8, 8, 0), encode_tbl(true, 0, false, 9, 9, 0),
+         encode_tbl(true, 0, false, 2, 10, 0)},
+        {encode_tbl(true, 0, false, 1, 8, 0), encode_tbl(true, 0, false, 9, 9, 0),
+         encode_tbl(true, 0, false, 2, 10, 0)},
+        {encode_tbl(true, 0, false, 1, 8, 0), encode_tbl(true, 0, false, 0, 9, 0),
+         encode_tbl(true, 0, false, 2, 10, 0)},
+        {encode_tbl(true, 0, false, 0, 8, 0), encode_tbl(true, 0, false, 1, 9, 0)},
+        {encode_tbl(true, 0, false, 1, 8, 0), encode_tbl(true, 0, false, 2, 1, 0)},
+        {encode_tbl(true, 0, false, 1, 8, 0), encode_tbl(true, 0, false, 8, 9, 0)},
+        {encode_tbl(false, 0, false, 1, 8, 0), encode_tbl(true, 0, false, 2, 9, 0),
+         encode_tbl(false, 0, false, 3, 10, 0)},
+        {encode_tbl(true, 0, false, 1, 8, 0), encode_tbl(true, 0, false, 1, 9, 0)},
+        {encode_tbl(true, 2, false, 1, 4, 0), encode_tbl(true, 0, false, 2, 9, 3)},
+        {encode_tbl(true, 3, false, 1, 4, 0), encode_tbl(true, 1, false, 2, 8, 3),
+         encode_tbl(true, 1, false, 8, 8, 3), encode_tbl(true, 1, true, 10, 4, 0)},
+    };
+
+    for (const int knob : {0, static_cast<int>(neon::neon_no_tbl_dest)}) {
+        neon::neon_set_knobs_for_testing(knob);
+        for (const int level : levels()) {
+            for (std::size_t si = 0; si < std::size(seqs); ++si) {
+                for (unsigned iter = 0; iter < 4; ++iter) {
+                    const unsigned limit = si >= 9 ? 64u : 16u;
+                    const GuestContext ctx = make_tbl_ctx(limit);
+                    unsigned vpaddusb_cnt = 0, rip_loads = 0, temps = 0;
+                    const std::string label = "tbl_seq[" + std::to_string(si) + "] lvl=" + std::to_string(level) +
+                                              " knob=" + std::to_string(knob);
+                    FX_REQUIRE(run_pinned_tbl_sequence(ctx, seqs[si], level, label, &vpaddusb_cnt, &rip_loads, &temps));
+                    if (level >= 1 && knob == 0 && iter == 0) {
+                        // Seq 0..2, 5, 7: all share v0 without clobbering it -> only 1 vpaddusb!
+                        if (si == 0 || si == 1 || si == 2 || si == 5 || si == 7) FX_CHECK_EQ(vpaddusb_cnt, 1u);
+                        // Seq 3: TBL0+TBL1 share old v0 (1 vpaddusb), TBL2 uses new v0 (1 vpaddusb) -> 2 total!
+                        if (si == 3) FX_CHECK_EQ(vpaddusb_cnt, 2u);
+                        // Seq 9: count==3 hoists splat8(0x70) and count==1 reuses it -> 1 load of 0x70 + 2 of 16 = 3!
+                        if (si == 9) FX_CHECK(rip_loads <= 3u);
+                        // Seq 10: count==4 (2 loads: c70+c16) + count==2x3 (reusing c70 where quiet) -> reduced temps!
+                        if (si == 10) FX_CHECK(temps <= 9u);
+                    }
+                }
+            }
+        }
+    }
+    // Single-instruction count==2 disjoint TBL uses only 1 temp on AVX+ (down from 4).
+    if (cpu_features().avx && cpu_features().os_avx) {
+        neon::neon_set_knobs_for_testing(0);
+        const std::uint32_t tbl2[1] = {encode_tbl(true, 1, false, 1, 4, 0)};
+        unsigned temps = 0;
+        FX_REQUIRE(run_pinned_tbl_sequence(make_tbl_ctx(32), tbl2, 1, "tbl2_temp_count", nullptr, nullptr, &temps));
+        FX_CHECK_EQ(temps, 1u);
+    }
+}
+
+FX_TEST(neon_lowering_perm_copy_pure_vex_on_avx) {
+    // Verify DUP (general), UMOV, SMOV, and INS (element) match the oracle across
+    // all feature levels and emit zero legacy non-VEX 0x66 0x0F SSE encodings on AVX+.
+    const std::uint32_t words[] = {
+        0x4e010c20u, // DUP v0.16b, w1
+        0x4e020c20u, // DUP v0.8h, w1
+        0x4e040c20u, // DUP v0.4s, w1
+        0x4e080c20u, // DUP v0.2d, x1
+        0x0e040c20u, // DUP v0.2s, w1
+        0x0e013c20u, // UMOV w0, v1.b[0]
+        0x0e063c20u, // UMOV w0, v1.h[1]
+        0x0e043c20u, // UMOV w0, v1.s[0]
+        0x0e0c3c20u, // UMOV w0, v1.s[1]
+        0x4e083c20u, // UMOV x0, v1.d[0]
+        0x4e183c20u, // UMOV x0, v1.d[1]
+        0x4e012c20u, // SMOV x0, v1.b[0]
+        0x0e062c20u, // SMOV w0, v1.h[1]
+        0x6e031420u, // INS v0.b[1], v1.b[2]
+    };
+    std::uint64_t state = 0x9e37u;
+    for (const auto w : words) {
+        FX_REQUIRE(run_word(w, special_context(rnd(state), 0), "perm_copy_vex"));
+        if (cpu_features().avx && cpu_features().os_avx) {
+            const auto bytes = emit_bytes(emit_neon, w, 1, true);
+            bool has_legacy_sse = false;
+            for (std::size_t i = 0; i + 2 < bytes.size(); ++i) {
+                if (bytes[i] == 0x66 && bytes[i + 1] == 0x0f &&
+                    (bytes[i + 2] == 0x6e || bytes[i + 2] == 0x7e || bytes[i + 2] == 0xc5 || bytes[i + 2] == 0x3a)) {
+                    has_legacy_sse = true;
+                    break;
+                }
+            }
+            FX_CHECK(!has_legacy_sse);
+        }
+    }
+}

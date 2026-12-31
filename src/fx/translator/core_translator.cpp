@@ -54,7 +54,9 @@ namespace {
 // to 32 bytes instead of 16), noshadows (a BR through a heap table takes
 // the inline lookup, no table shadow), nowideswitch (switches with too many
 // handlers for an in-region host table are ordinary BRs again: no table
-// shadow, inline cache back; on by default), noflagskip (direct exits always store
+// shadow, inline cache back; on by default), nowholeswitch (such a switch
+// never makes its whole function one tier-2 region: Plan::whole_switch),
+// noflagskip (direct exits always store
 // host-form flags: no skip link to entries that write NZCV first), noloopinline
 // (optimized translations inline with the tier-1 rules), rsbcall (BL/BLR push
 // the RSB through the shared helper_rsb_push stub), oldrsb (the masked RSB
@@ -130,6 +132,7 @@ const PlanOverrides& default_overrides() {
             d.align32 = k("align32");
             d.no_shadows = !k("shadows") || k("noshadows");
             d.no_wide_switch = k("nowideswitch");
+            d.no_whole_switch = k("nowholeswitch");
             d.no_flag_skip = k("noflagskip");
             d.no_loop_inline = k("noloopinline");
             d.rsb_call = k("rsbcall");
@@ -166,7 +169,8 @@ std::uint32_t codegen_layout_bits() {
            (o.no_vzero_join ? 16u : 0u) | (o.no_shadows ? 32u : 0u) |
            (o.no_flag_skip ? 64u : 0u) | (o.no_loop_inline ? 128u : 0u) |
            (o.rsb_call ? 256u : 0u) | (o.old_rsb ? 512u : 0u) | (o.no_inline_cache ? 1024u : 0u) |
-           (o.inline_cache_one ? 2048u : 0u) | (o.no_wide_switch ? 4096u : 0u);
+           (o.inline_cache_one ? 2048u : 0u) | (o.no_wide_switch ? 4096u : 0u) |
+           (o.no_whole_switch ? 8192u : 0u);
 }
 
 unsigned codegen_inline_max() { return default_overrides().inline_max; }

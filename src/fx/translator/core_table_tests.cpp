@@ -1324,7 +1324,7 @@ struct WideProgram {
 // default:   add x2, x2, #4000
 // tail:      subs w12, w12, #1; b.ne dispatch; b end
 // table:     entry k is handler k % handlers
-WideProgram make_wide_switch(std::uint64_t program_base, const WideShape& shape, unsigned iterations) {
+WideProgram make_wide_switch(std::uint64_t program_base, const WideShape& shape, unsigned iterations, bool copies = false) {
     using namespace a64;
     WideProgram s;
     s.shape = shape;
@@ -1336,12 +1336,19 @@ WideProgram make_wide_switch(std::uint64_t program_base, const WideShape& shape,
     std::size_t to_default = SIZE_MAX, table_def = w.size(), base_def = 0;
     if (shape.hoisted) w.insert(w.end(), 2, 0);                               // adrp x1; add x1 (patched)
     const auto dispatch = w.size();
+    const auto copy_pins = [&] {
+        if (!copies) return;
+        for (const unsigned g : {26u, 25u, 10u, shape.absolute ? 28u : 27u, 9u, 24u})
+            w.push_back(logic_shift(true, 1, 0, false, (g == 26 || g == 10 || g == 9) ? 20 : 19, 0, 31, g));
+        w.push_back(bitfield(true, 0, 0, 31, 21, 22));                         // sxtw x22, w21
+    };
     if (shape.absolute) {
         w.push_back(add_imm(true, false, false, 5, 5, 7));
         w.push_back(logic_imm(true, 0, 1, 0, 8, 5, 0));                       // and x0, x5, #511
         w.push_back(add_imm(true, true, true, 31, 0, shape.entries - 1));     // cmp x0, #entries-1
         to_default = w.size();
         w.push_back(0);                                                        // b.hi default (patched)
+        copy_pins();
         if (shape.hoisted) {
             w.push_back(logic_imm(true, 3, 1, 0, 0, 5, 31));                   // tst x5, #1: read by the handlers only
         } else {
@@ -1356,6 +1363,7 @@ WideProgram make_wide_switch(std::uint64_t program_base, const WideShape& shape,
     } else {
         w.push_back(add_imm(false, false, false, 23, 23, 3));
         w.push_back(bitfield(false, 2, 0, 7, 23, 23));                        // uxtb w23, w23
+        copy_pins();
         table_def = w.size();
         w.push_back(0);                                                        // adr x11, table (patched)
         s.load = w.size();
@@ -1696,6 +1704,394 @@ FX_TEST(table_dispatch_wide_switch_off) {
         FX_CHECK_EQ(r.last.shadow_misses, 0u);
         if (!knobs.overrides.no_inline_cache) FX_CHECK(r.last.ic_fills > 0u);
     }
+}
+
+// ---- wide switches inside one function (Plan::whole_switch) -----------------------
+
+namespace {
+
+// place(), as a function with .pdata bounds: the program without its BRK.
+BufferCode place_function(DiffRunner& r, const WideProgram& s) {
+    auto code = place(r, s);
+    code.fn_begin = r.program_base();
+    code.fn_end = r.program_base() + 4 * s.words.size();
+    return code;
+}
+
+// No translations, and these options for the machine while in scope.
+struct WholeOptions {
+    DiffRunner& r;
+    WholeOptions(DiffRunner& runner, bool lazy) : r(runner) {
+        r.machine.reset();
+        r.machine.options.optimize = 1;
+        if (!lazy) return;
+        r.machine.options.lazy = true;
+        r.machine.options.lazy_max_instructions = 64;
+        r.machine.options.lazy_split_calls = true;
+        r.machine.options.tier_threshold = 4;
+    }
+    ~WholeOptions() {
+        r.machine.options = TranslateOptions{};
+        r.machine.reset();
+    }
+};
+
+bool has_entry_at(const TranslatedRegion& region, std::uint64_t pc) {
+    for (const auto& e : region.entries)
+        if (e.guest_pc == pc) return true;
+    return false;
+}
+
+// Whatever the tier-2 region starts at, it is the whole function: each
+// instruction once, none of the table's data, the switch as a table inside it,
+// every handler an entry and none an exit.
+void check_whole_region(DiffRunner& r, const WideProgram& s, const core::PlanOverrides& overrides, std::uint64_t start_pc,
+                        const std::string& label) {
+    const auto base = r.program_base();
+    const auto code = place_function(r, s);
+    TranslateOptions options;
+    options.optimize = 1;
+    core::Plan plan;
+    core::build_plan(start_pc, code, options, overrides, plan);
+    FX_CHECK(plan.optimize && plan.whole_switch && !plan.truncated);
+    FX_CHECK(plan.wide_switches.empty());
+    FX_REQUIRE(plan.tables.size() == 1);
+    const auto& t = plan.tables[0];
+    FX_CHECK(t.whole);
+    FX_CHECK_EQ(t.by_target, s.shape.index_dead);
+    FX_CHECK_EQ(t.count, s.shape.entries);
+    const auto* br = find_br(plan, base + 4 * s.br);
+    FX_REQUIRE(br);
+    FX_CHECK(br->table == 0 && br->wide_switch < 0);
+    for (unsigned k = 0; k < t.count; ++k) {
+        const auto target = plan.table_targets[t.first + k];
+        FX_REQUIRE(target >= 0);
+        FX_CHECK_EQ(plan.insts[static_cast<std::size_t>(target)].pc, base + 4 * s.handler_of(k));
+    }
+    std::vector<unsigned> seen(s.words.size());
+    for (const auto& pi : plan.insts) {
+        const auto at = static_cast<std::size_t>((pi.pc - base) / 4);
+        FX_REQUIRE(at < s.table);
+        ++seen[at];
+    }
+    for (const auto n : seen) FX_CHECK(n <= 1);
+    // The handlers' accumulators are used once per iteration: in host registers from handler to handler.
+    for (const unsigned g : {2u, 4u, 12u}) FX_CHECK(plan.pin_host[g] >= 0);
+
+    const auto region = translate_region(start_pc, code, options);
+    FX_CHECK_EQ(region.tier, 1u);
+    FX_CHECK_EQ(region.guest_start, start_pc);
+    FX_CHECK(has_entry_at(region, base));
+    for (const auto at : s.handler_at) FX_CHECK(has_entry_at(region, base + 4 * at));
+    // (Where a call before the table would return to is an exit: the table's address.)
+    for (const auto& e : region.exits) FX_CHECK(e.target_pc < code.fn_begin || e.target_pc >= base + 4 * s.table);
+    // Per handler: its four instructions, the jump to the tail and an entry that moves up to 14 pins; per table entry two offsets.
+    if (const auto limit = 1024 + 160 * s.shape.handlers + 8 * s.shape.entries; region.code.size() > limit)
+        testing::report_failure(__FILE__, __LINE__, label + ": " + std::to_string(region.code.size()) + " bytes of code");
+}
+
+// Translations that start inside the program's function.
+unsigned function_regions(const DiffRunner& r, const BufferCode& code) {
+    unsigned n = 0;
+    for (const auto& region : r.machine.regions) n += region.guest_start >= code.fn_begin && region.guest_start < code.fn_end;
+    return n;
+}
+
+constexpr WideShape kGoFunction{true, 300, 300, 16};
+
+} // namespace
+
+// CPython's eval function in tier 2: one region holds the dispatch and all 182
+// handlers, and all 256 bytecodes run without leaving it.
+FX_TEST(table_dispatch_whole_function_cpython) {
+    auto& r = runner();
+    const WideKnobs knobs;
+    const auto s = make_wide_switch(r.program_base(), kCPython, 600);
+    for (const auto at : {std::size_t{0}, s.load, s.handler_at[0], s.handler_at[91], s.deflt})
+        check_whole_region(r, s, knobs.overrides, r.program_base() + 4 * at, "cpython function from " + std::to_string(at));
+    const WholeOptions options(r, false);
+    const auto code = place_function(r, s);
+    auto start = r.context(0xc312);
+    start.pc = r.program_base();
+    auto res = rerun(r, s, code, start, "cpython function");
+    FX_CHECK_EQ(res.shadow_misses, 0u);
+    FX_CHECK_EQ(res.lookups, 0u);
+    FX_CHECK_EQ(res.ic_fills, 0u);
+    FX_CHECK_EQ(function_regions(r, code), 1u);
+    // Every bytecode first, each in a run of its own, and entered at its handler.
+    const auto one = make_wide_switch(r.program_base(), kCPython, 1);
+    place_function(r, one);
+    r.machine.reset();
+    for (unsigned k = 0; k < one.shape.entries; ++k) {
+        start = r.context(0xc400 + k);
+        start.pc = r.program_base();
+        start.x[23] = k - 3;
+        res = rerun(r, one, code, start, "bytecode " + std::to_string(k));
+        FX_CHECK(res.shadow_misses == 0 && res.lookups == 0 && (k == 0 || res.translations == 0));
+        start.pc = r.program_base() + 4 * one.handler_of(k);
+        start.x[12] = 3;
+        res = rerun(r, one, code, start, "entered at the handler of " + std::to_string(k));
+        FX_CHECK(res.shadow_misses == 0 && res.lookups == 0 && res.translations == 0);
+    }
+    FX_CHECK_EQ(function_regions(r, code), 1u);
+}
+
+// The table rewritten under the translation: each dispatch still goes where
+// the guest computes, to another handler or into the middle of one.
+FX_TEST(table_dispatch_whole_function_changed_table) {
+    auto& r = runner();
+    const WideKnobs knobs;
+    const WholeOptions options(r, false);
+    const auto s = make_wide_switch(r.program_base(), kCPython, 600);
+    const auto code = place_function(r, s);
+    auto start = r.context(0xc313);
+    start.pc = r.program_base();
+    rerun(r, s, code, start, "cpython function");
+    FX_CHECK_EQ(function_regions(r, code), 1u);
+    auto* table = reinterpret_cast<std::int32_t*>(static_cast<std::uintptr_t>(r.program_base())) + s.table;
+    const auto entry = [&](std::size_t at) { return static_cast<std::int32_t>(at) - static_cast<std::int32_t>(s.handler_at[0]); };
+    for (unsigned k = 0; k < s.shape.entries; ++k) table[k] = entry(s.handler_of(k + 1));
+    const auto res = rerun(r, s, code, start, "cpython function, entries moved by one");
+    FX_CHECK_EQ(res.translations, 0u);   // the handlers are entries: the lookup finds them
+    table[7] = entry(s.handler_at[3] + 1);
+    table[9] = entry(s.deflt);
+    rerun(r, s, code, start, "cpython function, an entry into a handler");
+    rerun(r, s, code, start, "cpython function, an entry into a handler again");
+}
+
+// Pin copies are true only on the checked edge. Arbitrary external entries,
+// a second predecessor, and a patched table must retain independent values.
+FX_TEST(table_dispatch_whole_function_carried_copies) {
+    using namespace a64;
+    auto& r = runner();
+    const WideKnobs knobs;
+    const WholeOptions options(r, false);
+    const auto base = r.program_base();
+    auto s = make_wide_switch(base, kCPython, 1, true);
+    const auto h = s.handler_at[1];
+    s.words[h] = add_shift(true, false, false, 0, 22, 0, 24, 2);  // add x2, x24, x22
+    s.words[h + 1] = ldst_uimm(3, 1, 0, 16, 26);                 // kill just one copy
+    s.words[h + 2] = add_imm(true, false, false, 19, 19, 8);    // other copies retain the old owner
+    s.words[s.handler_at[0]] = b(static_cast<std::int32_t>(h - s.handler_at[0]));
+    const auto code = place_function(r, s);
+    core::Plan plan;
+    core::build_plan(base, code, r.machine.options, knobs.overrides, plan);
+    FX_REQUIRE(plan.tables.size() == 1 && plan.tables[0].carry);
+    const auto& handler = plan.insts[plan.table_targets[1]];
+    FX_REQUIRE(handler.entry);
+    FX_REQUIRE(handler.preds == 2);
+    FX_REQUIRE(handler.switch_prefix == 3);
+    for (unsigned k : {0u, 1u, 182u, 255u}) {
+        auto start = r.context(0x6320 + k);
+        start.pc = base;
+        start.x[21] = 0xabc0000080000001ull;
+        start.x[23] = k - 3;
+        const auto res = rerun(r, s, code, start, "internal handler " + std::to_string(k));
+        FX_CHECK_EQ(res.lookups, 0u);
+        start.pc = base + 4 * s.handler_of(k);
+        start.x[12] = 1;
+        FX_CHECK_EQ(rerun(r, s, code, start, "external handler " + std::to_string(k)).translations, 0u);
+    }
+    // Both the alternate handler and a non-entry in its middle see the
+    // dispatched register state, even on a cold miss.
+    auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(base));
+    for (const auto dest : {h, h + 1}) {
+        program[s.table + 7] = static_cast<std::uint32_t>(dest - s.handler_at[0]);
+        auto start = r.context(0x6330 + dest);
+        start.pc = base;
+        start.x[23] = 4;
+        rerun(r, s, code, start, "changed table with dirty copies");
+    }
+    // The first tier may get hot at the handler, making that handler
+    // entry zero. Its first iteration has no switch-established identities.
+    r.machine.reset();
+    place_function(r, s);
+    auto start = r.context(0x6331);
+    start.pc = base + 4 * h;
+    start.x[12] = 2;
+    start.x[23] = 254;
+    rerun(r, s, code, start, "entry zero at a handler");
+    FX_CHECK_EQ(function_regions(r, code), 1u);
+}
+
+FX_TEST(table_dispatch_whole_function_scratch_and_fallback_modes) {
+    auto& r = runner();
+    const auto base = r.program_base();
+    const auto s = make_wide_switch(base, kCPython, 8, true);
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        WideKnobs knobs;
+        const WholeOptions options(r, false);
+        auto& o = knobs.overrides;
+        o.no_pins = mode == 0;
+        o.no_fault_maps = mode == 1;
+        o.no_carry = mode == 2;
+        o.no_write_back = mode == 3;
+        const auto code = place_function(r, s);
+        core::Plan plan;
+        core::build_plan(base, code, r.machine.options, o, plan);
+        FX_REQUIRE(plan.tables.size() == 1);
+        FX_CHECK_EQ(plan.tables[0].carry, mode == 0);
+        auto start = r.context(0x6400 + mode);
+        start.pc = base;
+        start.x[23] = 4;
+        rerun(r, s, code, start, "whole switch configuration " + std::to_string(mode));
+        auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(base));
+        program[s.table + 7] = 1;
+        rerun(r, s, code, start, "whole switch miss configuration " + std::to_string(mode));
+    }
+}
+
+FX_TEST(table_dispatch_whole_function_carried_go_call) {
+    using namespace a64;
+    auto& r = runner();
+    WideKnobs knobs;
+    knobs.overrides.no_inline = true;
+    const auto base = r.program_base();
+    for (const auto shape : {kGoFunction, WideShape{true, 300, 300, 8, 0, true}}) {
+        const WholeOptions options(r, false);
+        auto s = make_wide_switch(base, shape, 1, true);
+        const auto h = s.handler_at[0];
+        s.words[h] = add_imm(true, false, false, 2, 24, 2);
+        s.words[h + 1] = bl(3);
+        s.words[h + 4] = add_shift(true, false, false, 0, 22, 0, 26, 3);
+        s.words[h + 5] = ret();
+        const auto code = place_function(r, s);
+        core::Plan plan;
+        core::build_plan(base, code, r.machine.options, knobs.overrides, plan);
+        FX_REQUIRE(plan.tables.size() == 1 && plan.tables[0].carry);
+        FX_CHECK_EQ(plan.tables[0].by_target, shape.index_dead);
+        FX_CHECK_EQ(plan.insts[plan.table_targets[0]].switch_prefix, 1u);
+        auto start = r.context(0x6560);
+        start.pc = base;
+        start.x[5] = 505;   // (505 + 7) & 511 == 0
+        rerun(r, s, code, start, "absolute table and call");
+        start.pc = base + 4 * h;
+        start.x[12] = 1;
+        FX_CHECK_EQ(rerun(r, s, code, start, "absolute table secondary entry and call").translations, 0u);
+    }
+}
+
+// Entered at the load, past the UXTB or the bound check, with an index that is
+// not the entry's: the handler is the one the guest loads.
+FX_TEST(table_dispatch_whole_function_any_index) {
+    auto& r = runner();
+    const WideKnobs knobs;
+    for (const WideShape& shape : {kCPython, kGoFunction}) {
+        const WholeOptions options(r, false);
+        const auto s = make_wide_switch(r.program_base(), shape, 1);
+        const auto code = place_function(r, s);
+        const auto table = r.program_base() + 4 * s.table;
+        for (const auto index : {std::uint64_t{5}, std::uint64_t{255}, std::uint64_t{256}, std::uint64_t{261}, std::uint64_t{299},
+                                 std::uint64_t{300}, std::uint64_t{0x7fffffff}, std::uint64_t{0xffffffff},
+                                 (std::uint64_t{1} << 32) + 5, (std::uint64_t{1} << 63) + 261, ~std::uint64_t{0}})
+            for (const unsigned entry : {5u, 0u, 181u, shape.entries - 1}) {
+                auto start = r.context(0x9100 + entry);
+                start.pc = r.program_base() + 4 * s.load;
+                start.x[12] = 3;
+                if (shape.absolute) {
+                    start.x[0] = index;
+                    start.x[1] = table + 8 * entry - 8 * index;
+                } else {
+                    start.x[23] = index;
+                    start.x[11] = table + 4 * entry - 4 * (index & 0xffffffff);   // uxtw #2
+                }
+                const auto res = rerun(r, s, code, start, "index " + std::to_string(index) + " entry " + std::to_string(entry));
+                FX_CHECK_EQ(res.lookups, 0u);
+            }
+        FX_CHECK_EQ(function_regions(r, code), 1u);
+    }
+}
+
+// Go's switches, a table of addresses: with the index still there at any
+// distance, without it within a dense table's span. Indices past the table
+// take the default.
+FX_TEST(table_dispatch_whole_function_go) {
+    auto& r = runner();
+    const WideKnobs knobs;
+    for (const WideShape& shape : {kGoFunction, WideShape{true, 300, 300, 5}, WideShape{true, 300, 300, 16, 1000},
+                                   WideShape{true, 300, 300, 5, 0, true}, WideShape{true, 300, 300, 16, 0, false, true}}) {
+        const auto label = "go function " + std::to_string(shape.handler_words) + "+" + std::to_string(shape.gap) +
+                           (shape.index_dead ? " index overwritten" : "") + (shape.hoisted ? " hoisted" : "");
+        const auto s = make_wide_switch(r.program_base(), shape, 600);
+        check_whole_region(r, s, knobs.overrides, r.program_base(), label);
+        check_whole_region(r, s, knobs.overrides, r.program_base() + 4 * s.handler_at[150], label + " from a handler");
+        const WholeOptions options(r, false);
+        const auto code = place_function(r, s);
+        auto start = r.context(0x6061);
+        start.pc = r.program_base();
+        const auto res = rerun(r, s, code, start, label);
+        FX_CHECK_EQ(res.shadow_misses, 0u);
+        FX_CHECK_EQ(res.lookups, 0u);
+        FX_CHECK_EQ(function_regions(r, code), 1u);
+    }
+}
+
+// First tier: the switch stays behind the table shadow, but every region that
+// reaches it is counted. The first hot one brings the whole function in, and
+// that serves the handlers the other regions were made for.
+FX_TEST(table_dispatch_whole_function_tier_up) {
+    auto& r = runner();
+    const WideKnobs knobs;
+    const WholeOptions options(r, true);
+    const auto s = make_wide_switch(r.program_base(), kCPython, 4000);
+    const auto code = place_function(r, s);
+    core::Plan plan;
+    core::build_plan(r.program_base() + 4 * s.handler_at[20], code, r.machine.options, knobs.overrides, plan);
+    FX_CHECK(plan.whole_switch && plan.truncated && !plan.optimize && plan.tables.empty());
+    FX_CHECK_EQ(plan.wide_switches.size(), 1u);
+    FX_CHECK_EQ(translate_region(r.program_base() + 4 * s.handler_at[20], code, r.machine.options).tier, 0u);
+    auto start = r.context(0xc314);
+    start.pc = r.program_base();
+    auto res = rerun(r, s, code, start, "cpython function, tier-up");
+    FX_CHECK_EQ(res.tier_ups, 1u);
+    res = rerun(r, s, code, start, "cpython function, after tier-up");
+    FX_CHECK_EQ(res.tier_ups, 0u);
+    FX_CHECK_EQ(res.shadow_misses, 0u);
+    unsigned whole = 0;
+    for (const auto& region : r.machine.regions) whole += has_entry_at(region, r.program_base() + 4 * s.handler_at[181]) &&
+                                                          has_entry_at(region, r.program_base() + 4 * s.handler_at[0]);
+    FX_CHECK_EQ(whole, 1u);
+}
+
+// CPython's table follows a call that does not return: what the call would
+// return to is data, not part of the function's code.
+FX_TEST(table_dispatch_whole_function_table_after_call) {
+    auto& r = runner();
+    const WideKnobs knobs;
+    auto s = make_wide_switch(r.program_base(), kCPython, 600);
+    const auto to_end = static_cast<std::int32_t>(s.words.size() - (s.table - 1));
+    FX_REQUIRE(s.words[s.table - 1] == a64::b(to_end));
+    s.words[s.table - 1] = a64::bl(to_end);
+    check_whole_region(r, s, knobs.overrides, r.program_base(), "table after a call");
+}
+
+// Where it does not apply the switch stays behind the shadow: no bounds, a
+// function too large, a handler outside it, tier 2 off, nowholeswitch.
+FX_TEST(table_dispatch_whole_function_limits) {
+    auto& r = runner();
+    const WideKnobs knobs;
+    const auto check = [&](const WideShape& shape, bool expect, const char* label, auto&& change) {
+        const auto s = make_wide_switch(r.program_base(), shape, 600);
+        auto code = place_function(r, s);
+        TranslateOptions options;
+        options.optimize = 1;
+        auto overrides = knobs.overrides;
+        change(s, code, options, overrides);
+        core::Plan plan;
+        core::build_plan(r.program_base(), code, options, overrides, plan);
+        if (plan.whole_switch != expect || plan.wide_switches.size() != (expect ? 0u : 1u) || plan.tables.size() != (expect ? 1u : 0u))
+            testing::report_failure(__FILE__, __LINE__, label);
+    };
+    check(kCPython, true, "in bounds", [](auto&, auto&, auto&, auto&) {});
+    check(kCPython, false, "no bounds", [](auto&, auto& code, auto&, auto&) { code.fn_begin = code.fn_end = 0; });
+    check(kCPython, false, "last handler outside",
+          [&](auto& s, auto& code, auto&, auto&) { code.fn_end = r.program_base() + 4 * s.handler_at[181]; });
+    check(kCPython, false, "tier 2 off", [](auto&, auto&, auto& options, auto&) { options.optimize = 0; });
+    check(kCPython, false, "small regions", [](auto&, auto&, auto& options, auto&) { options.max_instructions = 512; });
+    check(kCPython, false, "nowholeswitch", [](auto&, auto&, auto&, auto& overrides) { overrides.no_whole_switch = true; });
+    check(WideShape{false, 256, 182, 43}, true, "just below the limit", [](auto&, auto&, auto&, auto&) {});
+    check(WideShape{false, 256, 182, 44}, false, "over 8192 instructions", [](auto&, auto&, auto&, auto&) {});
+    check(WideShape{true, 300, 300, 16, 0, true}, false, "too far for the target form", [](auto&, auto&, auto&, auto&) {});
 }
 
 // Every DispatchPolicy token that changes the code changes the persistent

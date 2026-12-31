@@ -375,7 +375,7 @@ private:
     void alias_forget_knowledge();                   // vslot_ (no code)
     void slot_stored(unsigned guest, unsigned host); // the guest's slot now holds host's value
     void alias_guard() const;                        // aliases must be resolved here (else retry)
-    // ---- tier 2: GPR copy aliases (block-local) ----------------------------------
+    // ---- tier 2: GPR copy aliases -----------------------------------------------
     // MOV Xd, Xn (ORR Xd, XZR, Xn) into an unpinned register emits nothing
     // when Xn is cached or pinned: Xd becomes another name of that host
     // (dirty: its context slot is older; fault maps list it). Aliases are
@@ -383,7 +383,8 @@ private:
     // stored) before control flow, block ends, family and interpreted
     // instructions, and any instruction that writes Xd or Xn; evicting the
     // host stores them. A pin cannot change owners: its aliases store directly
-    // from the pin. TRANSMUTE_FX_CORE=t2nogalias disables all GPR aliases.
+    // from the pin. A whole switch can instead carry pin copies into a
+    // private handler prefix. TRANSMUTE_FX_CORE=t2nogalias disables all GPR aliases.
     std::int8_t galias_host_[32];
     std::uint32_t galias_of_[16]{};     // host -> alias guests
     std::uint32_t galias_dirty_{};      // alias guests whose slot is stale
@@ -443,6 +444,7 @@ private:
 
     // ---- flags -----------------------------------------------------------------
     [[nodiscard]] bool keep_flags() const;
+    bool preserve_cbnz_flags(const PlanInst& pi);
     bool save_flags_around();
     [[nodiscard]] std::int32_t ccmp_bool_reader() const;
     [[nodiscard]] Gp reusable_gpr(unsigned index) const;
@@ -512,17 +514,22 @@ private:
     // (Plan::cold_layout), else rel32.
     void jcc_label(Cond c, x64::Label l);
     void jmp_label(x64::Label l);
-    // 128-bit moves between a vector register and its context slot (pins,
-    // register cache, spills): movups with Plan::cold_layout, one byte
-    // shorter than movdqu (no REX/prefix difference otherwise); the bits
-    // moved are the same and loads and stores have no domain penalty.
+    // VEX.128 for pins, spills and parallel copies. Only the low 128 bits
+    // belong to the guest. Keep the compact MOVUPS fallback in cold layout.
+    bool vex_moves_{};
     void vmove(x64::Xmm dst, const x64::Mem& src) {
-        if (plan_.cold_layout) a_.movups(dst, src);
+        if (vex_moves_) a_.vex_rm({0, 1, 0x10, false}, false, x64::id(dst), 0, src);
+        else if (plan_.cold_layout) a_.movups(dst, src);
         else a_.movdqu(dst, src);
     }
     void vmove(const x64::Mem& dst, x64::Xmm src) {
-        if (plan_.cold_layout) a_.movups(dst, src);
+        if (vex_moves_) a_.vex_rm({0, 1, 0x11, false}, false, x64::id(src), 0, dst);
+        else if (plan_.cold_layout) a_.movups(dst, src);
         else a_.movdqu(dst, src);
+    }
+    void vmove(x64::Xmm dst, x64::Xmm src) {
+        if (vex_moves_) a_.vex_rr({0, 1, 0x28, false}, false, x64::id(dst), 0, x64::id(src));
+        else a_.movaps(dst, src);
     }
     // Layout: true while emit_stubs() writes the cold section. no_fall_at_ is
     // the code size right after an instruction whose code never falls
@@ -681,21 +688,45 @@ private:
     void e_trap(const PlanInst& pi);
     // ---- switch dispatch (Plan::tables; emit_branch.cpp) ----
     void e_table_branch(const PlanInst& pi);
+    // Only the table path owns these identities. The ordinary entry loads
+    // independent guest values, including for a patched table's miss.
+    struct SwitchState {
+        std::int32_t snap;
+        std::uint32_t dirty;
+        std::int8_t host[32];
+    };
+    struct SwitchEdge {
+        x64::Label internal, ordinary;
+        std::int32_t target;
+        std::size_t state;
+    };
+    std::vector<SwitchState> switch_states_;
+    std::vector<SwitchEdge> switch_edges_;
+    std::vector<std::int32_t> switch_edge_at_;
+    std::int32_t switch_end_{-1};
+    std::size_t save_switch_state();
+    x64::Label switch_case_label(std::int32_t target, std::size_t state);
+    [[nodiscard]] bool switch_only_entry(std::int32_t index) const;
+    void start_switch_prefix(std::int32_t index);
+    void spill_switch_aliases(const SwitchState& state);
+    void emit_switch_edges();
     void e_shadow_branch(const PlanInst& pi);        // BR on a table shadow (PlanInst::shadow_base)
     void emit_shadow_dispatch(const PlanInst& pi);   // shadow probe/jump (rcx=target, rdx=index, r9=base, state flushed)
-    // Label for the multiway edge from the current (empty-cache, flags in
+    // Label for the multiway edge from the current (alias-free, flags in
     // ctx) state into leader `target`: the block, a pending edge, or an edge
     // stub that loads the target's entry state (no inline edge code).
     x64::Label multiway_label(std::int32_t target);
-    // Host jump tables emitted after the stubs: entry k = {int32 guest target
-    // - region start, int32 host label - table}; host offsets are patched
-    // after finalize.
+    // Host jump tables after the stubs. Ordinary indexed tables interleave
+    // guest and host offsets. Whole indexed tables compare relocated guest
+    // addresses and use a separate host offset array. Dense tables need
+    // only the latter. Host offsets are patched after finalize.
     struct HostTable {
         x64::Label label;
         std::int32_t table;              // Plan::tables index
         std::uint32_t offset{};          // code offset of the data
         std::vector<x64::Label> entries;
         std::vector<std::int32_t> guest_rel;
+        bool absolute{};             // full guest targets, then int32 host offsets
     };
     std::vector<HostTable> host_tables_;
     void emit_host_tables();
@@ -881,7 +912,6 @@ private:
             std::int32_t snap;
             std::int32_t from;
             FlagsState flags;
-            bool materialize;
             std::int32_t next;
         };
         std::vector<PendingEdge> pend;

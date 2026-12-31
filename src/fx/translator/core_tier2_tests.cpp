@@ -5,6 +5,7 @@
 // with the real families (vector instructions are translated).
 #include "fx/testing/test.hpp"
 #include "fx/testing/harness.hpp"
+#include "fx/common/cpu_features.hpp"
 #include "fx/translator/core_test_encode.hpp"
 #include "fx/translator/core_test_gen.hpp"
 #include "fx/translator/core_test_machine.hpp"
@@ -491,6 +492,79 @@ FX_TEST(core_tier2_fault_state_differential) {
     FX_CHECK(lent_sites > 0);
 }
 
+// The same faulting load is reached through two different register maps.
+// The table path still owns copies of x19/x20 and the sign-extended value,
+// while the secondary entry has independent values for all of them.
+FX_TEST(core_tier2_whole_switch_fault_state) {
+    using namespace a64;
+    register_families();
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    const auto base = r.program_base();
+    auto* w = reinterpret_cast<std::uint32_t*>(base);
+    constexpr unsigned first = 13, table = first + 256 * 3;
+    w[0] = bitfield(false, 2, 0, 7, 23, 23);
+    w[1] = mov_x(26, 20);
+    w[2] = mov_x(25, 19);
+    w[3] = mov_x(10, 20);
+    w[4] = mov_x(27, 19);
+    w[5] = mov_x(9, 20);
+    w[6] = mov_x(24, 19);
+    w[7] = bitfield(true, 0, 0, 31, 21, 22);
+    w[8] = adr(false, 4 * (table - 8), 11);
+    w[9] = ldst_reg(2, 2, 23, 2, true, 11, 8);
+    w[10] = adr(false, 4 * (first - 10), 11);
+    w[11] = add_shift(true, false, false, 0, 8, 2, 11, 8);
+    w[12] = br(8);
+    for (unsigned k = 0; k < 256; ++k) {
+        const auto h = first + 3 * k;
+        w[h] = ldst_uimm(3, 1, 0, 16, 24);   // fault before overwriting x24
+        w[h + 1] = add_imm(true, false, false, 2, 22, k);
+        w[h + 2] = brk(0xdead);
+        w[table + k] = 3 * k;
+    }
+    BufferCode code(base, base + 4 * (table + 256));
+    code.fn_begin = base;
+    code.fn_end = base + 4 * (table + 256);
+    auto start = r.context(0x6400);
+    start.x[16] = 0;
+    start.x[21] = 0xbeef000080000123ull;
+    start.x[23] = 0x12ff;
+    const auto fault_pc = base + 4 * (first + 3 * 255);
+    r.machine.prepare(start);
+    const auto* host = r.machine.entry_for(base, code);
+    FX_REQUIRE(host && r.machine.regions.size() == 1);
+    const auto& region = r.machine.regions.front();
+    for (const auto pc : {base, fault_pc}) {
+        auto ctx = start;
+        ctx.pc = pc;
+        auto expect = ctx;
+        for (unsigned i = 0; expect.pc != fault_pc && i < first; ++i)
+            FX_REQUIRE(testing::oracle_step(expect, *reinterpret_cast<const std::uint32_t*>(expect.pc)));
+        FX_REQUIRE(expect.pc == fault_pc);
+        const auto* entry = r.machine.entry_for(pc, code);
+        FX_REQUIRE(entry && r.machine.regions.size() == 1);
+        g_capture = {};
+        g_capture.region = &region;
+        g_capture.host = reinterpret_cast<std::uintptr_t>(host) - region.entries[0].offset;
+        g_capture.resume = ctx.stub_dispatch_exit;
+        auto* handler = AddVectoredExceptionHandler(1, capture_fault);
+        r.machine.enter(ctx, entry);
+        RemoveVectoredExceptionHandler(handler);
+        FX_REQUIRE(g_capture.hit);
+        FX_CHECK_EQ(g_capture.guest_pc, fault_pc);
+        for (unsigned g = 0; g < 32; ++g)
+            if ((g_capture.in_host >> g) & 1u) ctx.x[g] = g_capture.x[g];
+        ctx.pc = g_capture.guest_pc;
+        testing::compare_contexts(expect, ctx, pc == base ? "table edge fault" : "external handler fault");
+        if (pc == base) {
+            const auto carried = (1u << 24) | (1u << 25) | (1u << 26) | (1u << 27) | (1u << 22) | (1u << 23);
+            FX_CHECK_EQ(g_capture.in_host & carried, carried);
+        }
+    }
+    g_capture = {};
+}
+
 FX_TEST(core_adjacent_pdata_branch_keeps_whole_function) {
     DiffRunner r;
     constexpr unsigned body = 8239;
@@ -910,6 +984,67 @@ FX_TEST(core_tier2_loop_hoist_under_pressure) {
     }
 }
 
+// The latch and both arms of the diamond run at different cache
+// pressures. The join needs the dirty results and the invariant operands
+// even if the first pass didn't find those operands in either arm.
+FX_TEST(core_tier2_long_loop_scratch_carry) {
+    register_families();
+    using namespace a64;
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    core::PlanOverrides o{};
+    o.no_pins = true;
+    o.vector_pin_limit = 0;
+    std::vector<std::uint32_t> w{
+        movw(false, 2, 0, 6, 5), tbz(false, 0, 4, 5),
+        ldst_uimm(3, 1, 0, 16, 0), ldr_q(0, 16, 16), b(3),
+        ldst_uimm(3, 1, 1, 16, 0), ldr_q(0, 16, 32),
+        sub4s(1, 29, 0), ldst_reg(3, 1, 12, 3, false, 16, 2),
+        add_shift(true, false, false, 0, 2, 0, 0, 3),
+    };
+    w.insert(w.end(), 192, nop());   // force a full scan past the old bound
+    for (unsigned g = 2; g < 23; ++g) w.push_back(add4s(g, 1, 1));
+    for (unsigned g = 6; g < 12; ++g) w.push_back(add_imm(true, false, false, g, 3, g));
+    w.push_back(add_imm(false, true, true, 5, 5, 1));
+    w.push_back(bcond(1, 1 - static_cast<int>(w.size())));
+    w.push_back(nop());
+    auto ctx = r.context(0xb505);
+    ctx.x[12] = 8;
+    std::vector<core::InstructionMapEntry> map;
+    core::set_overrides_for_testing(&o);
+    core::instruction_map_sink() = &map;
+    const bool ok = r.run(w, ctx, "long loop with GPR and vector invariants");
+    core::instruction_map_sink() = nullptr;
+    core::set_overrides_for_testing(nullptr);
+    FX_REQUIRE(ok && r.last.interprets == 0 && r.machine.regions.size() == 1);
+    FX_REQUIRE(map.size() >= 8 && map[1].leader && map[7].leader);
+    const auto& region = r.machine.regions.front();
+    const auto& code = region.code;
+    FX_CHECK_EQ(slot_loads(region, 12, 0, map[1].label), 1u);
+    FX_CHECK_EQ(slot_loads(region, 12, map[1].label, code.size()), 0u);
+    unsigned preloads = 0, stores = 0;
+    for (std::size_t i = 0; i + 8 <= code.size(); ++i) {
+        // (v)movups xmm,[r15+disp32] or its store form, including stubs.
+        const bool vex = code[i] == 0xc4 && (code[i + 1] & 0x7f) == 0x41 && code[i + 2] == 0x78;
+        const bool sse = (code[i] & 0xfb) == 0x41 && code[i + 1] == 0x0f;
+        if (!vex && !sse) continue;
+        const auto op = i + (vex ? 3 : 2);
+        if (op + 6 > code.size() || (code[op] & 0xfe) != 0x10 || (code[op + 1] & 0xc7) != 0x87) continue;
+        std::int32_t disp;
+        std::memcpy(&disp, code.data() + op + 2, 4);
+        FX_CHECK(vex == cpu_features().avx);
+        if (code[op] == 0x11) {
+            ++stores;
+            if (disp == v_disp(0)) FX_CHECK(i >= map[7].label);
+        } else if (disp == v_disp(29)) {
+            FX_CHECK(i < map[1].label);
+            ++preloads;
+        }
+    }
+    FX_CHECK_EQ(preloads, 1u);
+    FX_CHECK(stores > 0);
+}
+
 FX_TEST(core_tier2_vector_diamond_swap) {
     register_families();
     using namespace a64;
@@ -932,15 +1067,20 @@ FX_TEST(core_tier2_vector_diamond_swap) {
     FX_REQUIRE(ok && r.last.interprets == 0 && r.machine.regions.size() == 1);
     const auto& bytes = r.machine.regions.front().code;
     bool swap = false;
-    for (std::size_t i = 0; i + 8 < bytes.size(); ++i) {
-        // movaps tmp,a / movaps a,b / movaps b,tmp (all low XMMs here).
+    const bool avx = cpu_features().avx;
+    const unsigned len = avx ? 4u : 3u;
+    for (std::size_t i = 0; i + 3 * len <= bytes.size(); ++i) {
+        // (v)movaps tmp,a / a,b / b,tmp (all low XMMs here).
         const auto move = [&](unsigned k) {
-            return bytes[i + k] == 0x0f && bytes[i + k + 1] == 0x28 && bytes[i + k + 2] >= 0xc0;
+            const auto* p = bytes.data() + i + k * len;
+            return (avx ? p[0] == 0xc5 && p[1] == 0xf8 : p[0] == 0x0f) &&
+                   p[len - 2] == 0x28 && p[len - 1] >= 0xc0;
         };
-        if (!move(0) || !move(3) || !move(6)) continue;
-        const auto tmp = (bytes[i + 2] >> 3) & 7, a = bytes[i + 2] & 7, b = bytes[i + 5] & 7;
-        swap |= a != b && tmp != a && tmp != b && ((bytes[i + 5] >> 3) & 7) == a &&
-                ((bytes[i + 8] >> 3) & 7) == b && (bytes[i + 8] & 7) == tmp;
+        if (!move(0) || !move(1) || !move(2)) continue;
+        const auto ab = bytes[i + 2 * len - 1], bt = bytes[i + 3 * len - 1];
+        const auto tmp = (bytes[i + len - 1] >> 3) & 7, a = bytes[i + len - 1] & 7, b = ab & 7;
+        swap |= a != b && tmp != a && tmp != b && ((ab >> 3) & 7) == a &&
+                ((bt >> 3) & 7) == b && (bt & 7) == tmp;
     }
     FX_CHECK(swap);
 }

@@ -2,6 +2,8 @@
 // modified-immediate group (MOVI/MVNI/ORR/BIC) (owner: neon).
 #include "fx/translator/emit_neon_internal.hpp"
 
+#include <cstring>
+
 namespace transmute::fx::neon {
 
 namespace {
@@ -40,9 +42,129 @@ void vpinsr(V& v, unsigned size, Xmm d, Xmm src, Gp r, unsigned lane) {
 
 void pextr(V& v, unsigned size, Gp r, Xmm x, unsigned lane) {
     auto& a = v.a;
+    if (v.avx) {
+        if (size == 2 && lane == 0) {
+            a.vex_rr({1, 1, 0x7e, false}, false, x64::id(x), 0, x64::id(r));
+            return;
+        }
+        if (size == 3 && lane == 0) {
+            a.vex_rr({1, 1, 0x7e, true}, false, x64::id(x), 0, x64::id(r));
+            return;
+        }
+        if (size == 1) {
+            a.vex_rr({1, 1, 0xc5, false}, false, x64::id(r), 0, x64::id(x));
+            a.db(static_cast<std::uint8_t>(lane));
+            return;
+        }
+        a.vex_rr({1, 3, static_cast<std::uint8_t>(size == 0 ? 0x14 : 0x16), size == 3}, false, x64::id(x), 0,
+                 x64::id(r));
+        a.db(static_cast<std::uint8_t>(lane));
+        return;
+    }
     if (size == 2 && lane == 0) { a.movd(r, x); return; }
     if (size == 3 && lane == 0) { a.movq(r, x); return; }
     a.pextr(8u << size, r, x, static_cast<std::uint8_t>(lane));
+}
+
+constexpr unsigned kMaxTblChain = 8;
+
+std::uint64_t hash_bytes(const std::uint8_t* p, std::size_t n) noexcept {
+    std::uint64_t h = 0xcbf29ce484222325ULL;
+    for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001b3ULL;
+    return h;
+}
+
+bool can_patch_vpaddusb_dst(const x64::Assembler& a, std::size_t at) noexcept {
+    const std::uint8_t* p = a.data();
+    if (at + 4 <= a.size() && p[at] == 0xc5 && p[at + 2] == 0xdc) return true;
+    if (at + 5 <= a.size() && p[at] == 0xc4 && (p[at + 1] & 0x1fu) == 1 && p[at + 3] == 0xdc) return true;
+    return false;
+}
+
+void patch_vpaddusb_dst(x64::Assembler& a, std::size_t at, Xmm dst) noexcept {
+    const unsigned d = x64::id(dst);
+    const std::uint8_t r_bit = static_cast<std::uint8_t>(((~d >> 3) & 1u) << 7);
+    const std::uint8_t reg_bits = static_cast<std::uint8_t>((d & 7u) << 3);
+    const std::uint8_t* p = a.data();
+    if (p[at] == 0xc5) {
+        std::uint8_t b[4];
+        std::memcpy(b, p + at, 4);
+        b[1] = static_cast<std::uint8_t>((b[1] & 0x7fu) | r_bit);
+        b[3] = static_cast<std::uint8_t>((b[3] & 0xc7u) | reg_bits);
+        std::uint32_t w;
+        std::memcpy(&w, b, 4);
+        a.put32(at, w);
+    } else {
+        std::uint8_t b[4];
+        std::memcpy(b, p + at + 1, 4);
+        b[0] = static_cast<std::uint8_t>((b[0] & 0x7fu) | r_bit);
+        b[3] = static_cast<std::uint8_t>((b[3] & 0xc7u) | reg_bits);
+        std::uint32_t w;
+        std::memcpy(&w, b, 4);
+        a.put32(at + 1, w);
+    }
+}
+
+bool can_patch_vpshufb_idx(const x64::Assembler& a, std::size_t at) noexcept {
+    const std::uint8_t* p = a.data();
+    return at + 5 <= a.size() && p[at] == 0xc4 && (p[at + 1] & 0x1fu) == 2 && p[at + 3] == 0x00 &&
+           (p[at + 4] & 0xc0u) == 0xc0u;
+}
+
+void patch_vpshufb_idx(x64::Assembler& a, std::size_t at, Xmm src) noexcept {
+    const unsigned s = x64::id(src);
+    const std::uint8_t b_bit = static_cast<std::uint8_t>(((~s >> 3) & 1u) << 5);
+    const std::uint8_t rm_bits = static_cast<std::uint8_t>(s & 7u);
+    std::uint8_t b[4];
+    std::memcpy(b, a.data() + at + 1, 4);
+    b[0] = static_cast<std::uint8_t>((b[0] & 0xdfu) | b_bit);
+    b[3] = static_cast<std::uint8_t>((b[3] & 0xf8u) | rm_bits);
+    std::uint32_t w;
+    std::memcpy(&w, b, 4);
+    a.put32(at + 1, w);
+}
+
+// Tracks an immediately preceding AVX TBL in the same straight-line basic
+// block (verified by assembler pointer, pc + 4, unchanged control_flow_count,
+// exact end_offset with zero intervening bytes, and emitted-byte hash) so
+// consecutive TBLs sharing an index register compute vpaddusb(idx, 0x70) once
+// and consecutive multi-table TBLs share splat8(0x70) without extra temps.
+struct LastTbl {
+    const x64::Assembler* as{};
+    std::uint64_t pc{};
+    std::size_t start_offset{};
+    std::size_t end_offset{};
+    std::uint64_t tail_hash{};
+    std::uint32_t cf_count{};
+    unsigned rm{};
+    Xmm idx{};
+    bool has_adj0{};
+    Xmm adj0{};
+    bool can_redirect{};
+    std::size_t paddusb_at{};
+    std::size_t pshufb_at[kMaxTblChain]{};
+    unsigned pshufb_count{};
+    std::uint32_t chain_tables_mask{};
+    std::uint32_t chain_dests_mask{};
+    bool has_c70{};
+    Xmm c70{};
+};
+
+thread_local LastTbl g_last_tbl{};
+
+void record_last_tbl(const x64::Assembler& a, std::uint64_t pc, std::size_t start_offset, LastTbl next) noexcept {
+    const std::size_t end_offset = a.size();
+    if (end_offset <= start_offset) {
+        g_last_tbl = {};
+        return;
+    }
+    next.as = &a;
+    next.pc = pc;
+    next.start_offset = start_offset;
+    next.end_offset = end_offset;
+    next.tail_hash = hash_bytes(a.data() + start_offset, end_offset - start_offset);
+    next.cf_count = a.control_flow_count();
+    g_last_tbl = next;
 }
 
 } // namespace
@@ -142,28 +264,28 @@ unsigned emit_copy(EmitContext& ctx, std::uint32_t w) {
         }
         const Gp r = ctx.read_gpr(rn);
         const Xmm d = ctx.write_vec(rd);
-        const Xmm t = v.temp();
-        if (size == 3) a.movq(t, r);
-        else a.movd(t, r);
+        if (v.avx) {
+            a.vex_rr({1, 1, 0x6e, size == 3}, false, x64::id(d), 0, x64::id(r));
+        } else if (size == 3) {
+            a.movq(d, r);
+        } else {
+            a.movd(d, r);
+        }
         if (q && v.avx2) {
             static constexpr VexOp ops[4] = {vop::vpbroadcastb, vop::vpbroadcastw, vop::vpbroadcastd,
                                              vop::vpbroadcastq};
-            v.vex2(ops[size], d, t);
+            v.vex2(ops[size], d, d);
             if (size == 2 || size == 3) ctx.note_vec_broadcast(rd, size == 2 ? 32u : 64u);
             return 1;
         }
         switch (size) {
-        case 0: v.pshufb(d, t, dup_control(0, 0, q ? 16 : 8)); break;
+        case 0: v.pshufb(d, d, dup_control(0, 0, q ? 16 : 8)); break;
         case 1:
-            if (q) {
-                v.un_imm(op::pshuflw, t, t, 0);
-                v.pshufd(d, t, 0x44);
-            } else {
-                v.un_imm(op::pshuflw, d, t, 0);
-            }
+            v.un_imm(op::pshuflw, d, d, 0);
+            if (q) v.pshufd(d, d, 0x44);
             break;
-        case 2: v.pshufd(d, t, q ? 0x00 : 0x50); break;
-        default: v.op(op::punpcklqdq, d, t, t, true); break;
+        case 2: v.pshufd(d, d, q ? 0x00 : 0x50); break;
+        default: v.op(op::punpcklqdq, d, d, d, true); break;
         }
         if (q && (size == 2 || size == 3)) ctx.note_vec_broadcast(rd, size == 2 ? 32u : 64u);
         return 1;
@@ -426,6 +548,17 @@ unsigned emit_table(EmitContext& ctx, std::uint32_t w) {
     const unsigned rn = bits(w, 9, 5), rd = bits(w, 4, 0);
     const unsigned count = len + 1;
     V v(ctx);
+    auto& a = v.a;
+    const bool opt_tbl = v.avx && neon_on(neon_no_tbl_dest);
+    const bool prev_adjacent =
+        opt_tbl && g_last_tbl.as == &a && g_last_tbl.pc + 4 == ctx.pc() &&
+        g_last_tbl.cf_count == a.control_flow_count() && g_last_tbl.end_offset == a.size() &&
+        g_last_tbl.start_offset < g_last_tbl.end_offset &&
+        hash_bytes(a.data() + g_last_tbl.start_offset, g_last_tbl.end_offset - g_last_tbl.start_offset) ==
+            g_last_tbl.tail_hash;
+    const LastTbl prev = prev_adjacent ? g_last_tbl : LastTbl{};
+    g_last_tbl = {};   // cleared up front so RetryTranslation never leaves stale state
+
     // Tier 2: the adjusted indices precomputed after the index register's
     // definitions (EmitContext::vec_derived; tbl_derive in emit_neon_fusion.cpp).
     if (!tbx && neon_on(neon_no_tbl_derived)) {
@@ -439,32 +572,335 @@ unsigned emit_table(EmitContext& ctx, std::uint32_t w) {
             if (count == 1) {
                 v.op(op::pshufb, d, table[0], slot[0]);
             } else {
-                const Xmm r = v.temp();
+                bool d_disjoint = true;
+                for (unsigned i = 0; i < count; ++i)
+                    if (table[i] == d) d_disjoint = false;
+                const Xmm acc = d_disjoint ? d : v.temp();
                 const Xmm u = v.temp();
-                v.op(op::pshufb, r, table[0], slot[0]);
+                v.op(op::pshufb, acc, table[0], slot[0]);
                 for (unsigned k = 1; k < count; ++k) {
                     v.op(op::pshufb, u, table[k], slot[k]);
-                    v.por(k + 1 == count ? d : r, r, u);
+                    v.por(k + 1 == count ? d : acc, acc, u);
                 }
             }
             v.finish(d, q);
             return 1;
         }
     }
+
+    const std::size_t before_operands = a.size();
     const Xmm idx = ctx.read_vec(rm);
     Xmm table[4];
     for (unsigned i = 0; i < count; ++i) table[i] = ctx.read_vec((rn + i) & 31);
     const Xmm dold = tbx ? ctx.read_vec(rd) : Xmm{};
     const Xmm d = ctx.write_vec(rd);
-    // TBL with one table (AVX): the adjusted indices go into the destination
-    // itself unless it is the table register; no scratch (and no eviction of
-    // a cached register) needed. TRANSMUTE_FX_NEON=notbltemp: always a temp.
-    if (count == 1 && !tbx && v.avx && d != table[0] && neon_on(neon_no_tbl_dest)) {
-        v.op(op::paddusb, d, idx, splat8(0x70));   // bit 7 set for idx >= 16
-        v.pshufb(d, table[0], d);
+
+    const bool quiet = prev_adjacent && a.size() == before_operands && a.control_flow_count() == prev.cf_count;
+    const auto reg_in_tables = [&](Xmm reg) {
+        for (unsigned i = 0; i < count; ++i)
+            if (table[i] == reg) return true;
+        return false;
+    };
+    const bool reuse_c70 =
+        quiet && prev.has_c70 && prev.c70 != idx && !reg_in_tables(prev.c70) && (!tbx || prev.c70 != dold);
+
+    // Consecutive AVX single-table TBLs: reuse adjusted indices (adj0) from the
+    // immediately preceding TBL on the same index register, or redirect the
+    // previous TBL chain's vpaddusb into a surviving register (d or temp).
+    if (count == 1 && !tbx && opt_tbl) {
+        const std::uint32_t d_bit = 1u << x64::id(d);
+        const std::uint32_t idx_bit = 1u << x64::id(idx);
+        const std::uint32_t tbl_bit = 1u << x64::id(table[0]);
+
+        if (quiet && prev.has_adj0 && prev.rm == rm && prev.idx == idx && prev.adj0 != table[0]) {
+            const std::size_t tbl_start = a.size();
+            v.pshufb(d, table[0], prev.adj0);
+            v.finish(d, q);
+            LastTbl next{};
+            if (rd != rm && d != idx && d != prev.adj0) {
+                next.rm = rm;
+                next.idx = idx;
+                next.has_adj0 = true;
+                next.adj0 = prev.adj0;
+            }
+            if (reuse_c70 && d != prev.c70) {
+                next.has_c70 = true;
+                next.c70 = prev.c70;
+            }
+            if (next.has_adj0 || next.has_c70) record_last_tbl(a, ctx.pc(), tbl_start, next);
+            return 1;
+        }
+
+        bool patchable = quiet && prev.can_redirect && prev.rm == rm && prev.idx == idx &&
+                         prev.pshufb_count > 0 && can_patch_vpaddusb_dst(a, prev.paddusb_at);
+        for (unsigned i = 0; patchable && i < prev.pshufb_count; ++i)
+            patchable = can_patch_vpshufb_idx(a, prev.pshufb_at[i]);
+
+        if (patchable) {
+            const std::uint32_t used_mask = prev.chain_tables_mask | prev.chain_dests_mask;
+            // Prefer redirecting into d (zero extra scratch registers).
+            if (d != table[0] && (used_mask & d_bit) == 0 &&
+                (d != idx || (rd == rm && (used_mask & idx_bit) == 0))) {
+                patch_vpaddusb_dst(a, prev.paddusb_at, d);
+                for (unsigned i = 0; i < prev.pshufb_count; ++i) patch_vpshufb_idx(a, prev.pshufb_at[i], d);
+                const std::size_t tbl_start = a.size();
+                const std::size_t pshufb_at = a.size();
+                v.pshufb(d, table[0], d);
+                v.finish(d, q);
+                LastTbl next{};
+                if (rd != rm && d != idx && prev.pshufb_count < kMaxTblChain) {
+                    next.rm = rm;
+                    next.idx = idx;
+                    next.can_redirect = true;
+                    next.paddusb_at = prev.paddusb_at;
+                    for (unsigned i = 0; i < prev.pshufb_count; ++i) next.pshufb_at[i] = prev.pshufb_at[i];
+                    next.pshufb_at[prev.pshufb_count] = pshufb_at;
+                    next.pshufb_count = prev.pshufb_count + 1;
+                    next.chain_tables_mask = prev.chain_tables_mask | tbl_bit;
+                    next.chain_dests_mask = prev.chain_dests_mask | d_bit;
+                }
+                if (reuse_c70 && d != prev.c70) {
+                    next.has_c70 = true;
+                    next.c70 = prev.c70;
+                }
+                if (next.can_redirect || next.has_c70) record_last_tbl(a, ctx.pc(), tbl_start, next);
+                return 1;
+            }
+            // d == table[0] already requires a temp: redirect the chain into that temp.
+            if (d == table[0]) {
+                const Xmm t = v.temp();
+                const bool t_quiet = a.size() == before_operands && a.control_flow_count() == prev.cf_count;
+                const std::uint32_t t_bit = 1u << x64::id(t);
+                if (t_quiet && ((used_mask | idx_bit | tbl_bit | d_bit) & t_bit) == 0) {
+                    patch_vpaddusb_dst(a, prev.paddusb_at, t);
+                    for (unsigned i = 0; i < prev.pshufb_count; ++i) patch_vpshufb_idx(a, prev.pshufb_at[i], t);
+                    const std::size_t tbl_start = a.size();
+                    v.pshufb(d, table[0], t);
+                    v.finish(d, q);
+                    LastTbl next{};
+                    if (rd != rm && d != idx) {
+                        next.rm = rm;
+                        next.idx = idx;
+                        next.has_adj0 = true;
+                        next.adj0 = t;
+                    }
+                    if (reuse_c70 && d != prev.c70 && t != prev.c70) {
+                        next.has_c70 = true;
+                        next.c70 = prev.c70;
+                    }
+                    if (next.has_adj0 || next.has_c70) record_last_tbl(a, ctx.pc(), tbl_start, next);
+                    return 1;
+                }
+                const std::size_t tbl_start = a.size();
+                if (reuse_c70 && t_quiet) v.op(op::paddusb, t, idx, prev.c70, true);
+                else v.op(op::paddusb, t, idx, splat8(0x70));
+                v.pshufb(d, table[0], t);
+                v.finish(d, q);
+                LastTbl next{};
+                if (rd != rm && d != idx && t != d) {
+                    next.rm = rm;
+                    next.idx = idx;
+                    next.has_adj0 = true;
+                    next.adj0 = t;
+                }
+                if (reuse_c70 && t_quiet && d != prev.c70 && t != prev.c70) {
+                    next.has_c70 = true;
+                    next.c70 = prev.c70;
+                }
+                if (next.has_adj0 || next.has_c70) record_last_tbl(a, ctx.pc(), tbl_start, next);
+                return 1;
+            }
+        }
+
+        // TBL with one table (AVX): the adjusted indices go into the destination
+        // itself unless it is the table register; no scratch (and no eviction of
+        // a cached register) needed. TRANSMUTE_FX_NEON=notbltemp: always a temp.
+        if (d != table[0]) {
+            const std::size_t tbl_start = a.size();
+            const std::size_t paddusb_at = a.size();
+            if (reuse_c70) v.op(op::paddusb, d, idx, prev.c70, true);
+            else v.op(op::paddusb, d, idx, splat8(0x70));   // bit 7 set for idx >= 16
+            const std::size_t pshufb_at = a.size();
+            v.pshufb(d, table[0], d);
+            v.finish(d, q);
+            LastTbl next{};
+            if (rd != rm && d != idx) {
+                next.rm = rm;
+                next.idx = idx;
+                next.can_redirect = true;
+                next.paddusb_at = paddusb_at;
+                next.pshufb_at[0] = pshufb_at;
+                next.pshufb_count = 1;
+                next.chain_tables_mask = tbl_bit;
+                next.chain_dests_mask = d_bit;
+            }
+            if (reuse_c70 && d != prev.c70) {
+                next.has_c70 = true;
+                next.c70 = prev.c70;
+            }
+            if (next.can_redirect || next.has_c70) record_last_tbl(a, ctx.pc(), tbl_start, next);
+            return 1;
+        }
+
+        // d == table[0]: compute adjusted indices into a temp; it survives for a following TBL.
+        const Xmm t = v.temp();
+        const bool t_quiet = quiet && a.size() == before_operands && a.control_flow_count() == prev.cf_count;
+        const std::size_t tbl_start = a.size();
+        if (reuse_c70 && t_quiet) v.op(op::paddusb, t, idx, prev.c70, true);
+        else v.op(op::paddusb, t, idx, splat8(0x70));
+        v.pshufb(d, table[0], t);
         v.finish(d, q);
+        LastTbl next{};
+        if (rd != rm && d != idx && t != d) {
+            next.rm = rm;
+            next.idx = idx;
+            next.has_adj0 = true;
+            next.adj0 = t;
+        }
+        if (reuse_c70 && t_quiet && d != prev.c70 && t != prev.c70) {
+            next.has_c70 = true;
+            next.c70 = prev.c70;
+        }
+        if (next.has_adj0 || next.has_c70) record_last_tbl(a, ctx.pc(), tbl_start, next);
         return 1;
     }
+
+    // AVX multi-table TBL/TBX (count == 2..4): reuse `t` instead of a fourth
+    // temp `u` (and accumulate directly into `d` when disjoint), cutting count==2
+    // from 4 temps to 1-2 temps, and hoisting splat8(0x70) (and splat8(16) on
+    // count==4) into registers for count >= 3 so constant loads drop 3x-4x.
+    if (count >= 2 && opt_tbl) {
+        const bool d_disjoint = !tbx && d != idx && !reg_in_tables(d);
+        if (count == 2) {
+            const Xmm t = v.temp();
+            const Xmm acc = d_disjoint ? d : v.temp();
+            const bool t_quiet = quiet && a.size() == before_operands && a.control_flow_count() == prev.cf_count;
+            const bool use_c70 = t_quiet && reuse_c70 && prev.c70 != d && prev.c70 != t && prev.c70 != acc;
+            const bool use_adj0 = t_quiet && prev.has_adj0 && prev.rm == rm && prev.idx == idx &&
+                                  !reg_in_tables(prev.adj0) && (!tbx || prev.adj0 != dold) && prev.adj0 != t &&
+                                  prev.adj0 != acc;
+            const std::size_t tbl_start = a.size();
+            if (use_adj0) {
+                v.pshufb(acc, table[0], prev.adj0);
+            } else {
+                if (use_c70) v.op(op::paddusb, t, idx, prev.c70, true);
+                else v.op(op::paddusb, t, idx, splat8(0x70));
+                v.pshufb(acc, table[0], t);
+            }
+            v.op(op::psubb, t, idx, splat8(16));
+            if (use_c70) v.op(op::paddusb, t, t, prev.c70, true);
+            else v.op(op::paddusb, t, t, splat8(0x70));
+            v.pshufb(t, table[1], t);
+            v.por(tbx ? acc : d, acc, t);
+            if (tbx) {
+                v.op(op::pminub, t, idx, splat8(31));
+                v.op(op::pcmpeqb, t, t, idx, true);
+                v.pandn(t, t, dold);
+                v.por(d, acc, t);
+            }
+            v.finish(d, q);
+            if (use_c70) {
+                LastTbl next{};
+                next.has_c70 = true;
+                next.c70 = prev.c70;
+                record_last_tbl(a, ctx.pc(), tbl_start, next);
+            }
+            return 1;
+        }
+
+        // count == 3 or 4: load splat8(0x70) once into a scratch register.
+        const Xmm t = v.temp();
+        const Xmm ik = v.temp();
+        const Xmm acc = d_disjoint ? d : v.temp();
+        const bool have_c16 = count == 4 && d_disjoint;
+        const Xmm c16 = have_c16 ? v.temp() : Xmm{};
+        const bool pre_c70_quiet = quiet && a.size() == before_operands && a.control_flow_count() == prev.cf_count;
+        const bool use_prev_c70 = pre_c70_quiet && reuse_c70 && prev.c70 != d && prev.c70 != t && prev.c70 != ik &&
+                                  prev.c70 != acc && (!have_c16 || prev.c70 != c16);
+        const Xmm c70 = use_prev_c70 ? prev.c70 : v.temp();
+        const bool all_quiet = pre_c70_quiet && a.size() == before_operands && a.control_flow_count() == prev.cf_count;
+        const bool use_adj0 = all_quiet && prev.has_adj0 && prev.rm == rm && prev.idx == idx &&
+                              !reg_in_tables(prev.adj0) && (!tbx || prev.adj0 != dold) && prev.adj0 != t &&
+                              prev.adj0 != ik && prev.adj0 != acc && prev.adj0 != c70 &&
+                              (!have_c16 || prev.adj0 != c16);
+        const std::size_t tbl_start = a.size();
+        if (!use_prev_c70) v.load_const(c70, splat8(0x70));
+        if (have_c16) v.load_const(c16, splat8(16));
+        if (use_adj0) {
+            v.pshufb(acc, table[0], prev.adj0);
+        } else {
+            v.op(op::paddusb, t, idx, c70, true);
+            v.pshufb(acc, table[0], t);
+        }
+        for (unsigned k = 1; k < count; ++k) {
+            const Xmm src = k == 1 ? idx : ik;
+            if (have_c16) v.op(op::psubb, ik, src, c16);
+            else v.op(op::psubb, ik, src, splat8(16));
+            v.op(op::paddusb, t, ik, c70, true);
+            v.pshufb(t, table[k], t);
+            v.por(k + 1 == count && !tbx ? d : acc, acc, t);
+        }
+        if (tbx) {
+            v.op(op::pminub, t, idx, splat8(static_cast<std::uint8_t>(16 * count - 1)));
+            v.op(op::pcmpeqb, t, t, idx, true);
+            v.pandn(t, t, dold);
+            v.por(d, acc, t);
+        }
+        v.finish(d, q);
+        LastTbl next{};
+        next.has_c70 = true;
+        next.c70 = c70;
+        record_last_tbl(a, ctx.pc(), tbl_start, next);
+        return 1;
+    }
+
+    // Single-table TBX on AVX (may reuse surviving adj0 or c70 from previous TBL).
+    if (count == 1 && tbx && opt_tbl) {
+        const Xmm r = v.temp();
+        const bool r_quiet = quiet && a.size() == before_operands && a.control_flow_count() == prev.cf_count;
+        if (r_quiet && prev.has_adj0 && prev.rm == rm && prev.idx == idx && prev.adj0 != table[0] &&
+            prev.adj0 != dold && prev.adj0 != r) {
+            const std::size_t tbl_start = a.size();
+            v.pshufb(r, table[0], prev.adj0);
+            v.blendv(d, r, dold, prev.adj0);
+            v.finish(d, q);
+            LastTbl next{};
+            if (rd != rm && d != idx && d != prev.adj0) {
+                next.rm = rm;
+                next.idx = idx;
+                next.has_adj0 = true;
+                next.adj0 = prev.adj0;
+            }
+            if (reuse_c70 && d != prev.c70 && r != prev.c70) {
+                next.has_c70 = true;
+                next.c70 = prev.c70;
+            }
+            if (next.has_adj0 || next.has_c70) record_last_tbl(a, ctx.pc(), tbl_start, next);
+            return 1;
+        }
+        const Xmm t = v.temp();
+        const bool t_quiet = r_quiet && a.size() == before_operands && a.control_flow_count() == prev.cf_count;
+        const std::size_t tbl_start = a.size();
+        if (reuse_c70 && t_quiet && prev.c70 != r) v.op(op::paddusb, t, idx, prev.c70, true);
+        else v.op(op::paddusb, t, idx, splat8(0x70));
+        v.pshufb(r, table[0], t);
+        v.blendv(d, r, dold, t);
+        v.finish(d, q);
+        LastTbl next{};
+        if (rd != rm && d != idx && t != d) {
+            next.rm = rm;
+            next.idx = idx;
+            next.has_adj0 = true;
+            next.adj0 = t;
+        }
+        if (reuse_c70 && t_quiet && d != prev.c70 && r != prev.c70 && t != prev.c70) {
+            next.has_c70 = true;
+            next.c70 = prev.c70;
+        }
+        if (next.has_adj0 || next.has_c70) record_last_tbl(a, ctx.pc(), tbl_start, next);
+        return 1;
+    }
+
     const Xmm t = v.temp();
 
     if (count == 1) {

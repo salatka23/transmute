@@ -275,6 +275,9 @@ constexpr unsigned kMaxTableEntries = 1024;
 constexpr std::uint64_t kMaxTargetSpan = 4u * 4096u;
 constexpr std::uint64_t kInlineCaseSpan = 1024;
 constexpr unsigned kMaxWideCaseExits = 64;
+// Largest function, in instructions, that becomes one region for its switch
+// (Plan::whole_switch). CPython 3.11's eval loop has 7,167.
+constexpr std::uint64_t kMaxWholeSwitch = 8192;
 
 struct TableMatch {
     std::uint8_t index_reg;
@@ -1028,6 +1031,67 @@ static void mark_loop_headers(Plan& plan, const std::vector<BackEdge>& edges) {
     }
 }
 
+// Pin weights of an interpreter function (Plan::whole_switch): kSwitchWeight
+// times how often each instruction runs if every handler runs once. Loop
+// depth says nothing there: all handlers are in the dispatch loop, whose code
+// runs once per bytecode and a handler's only once per many. Conditional
+// branches split evenly, or 1:7 where one side is unlikely: a zero 64-bit
+// register (no object, the last reference), else the only side that runs into
+// a call or leaves the region.
+constexpr float kSwitchWeight = 8.0f;
+static void switch_weights(const Plan& plan, std::vector<std::int32_t>& weight) {
+    thread_local std::vector<float> forward, back, back_next;
+    thread_local std::vector<std::uint8_t> calls;   // straight-line code from here runs into a call or an exit
+    const auto n = static_cast<std::int32_t>(plan.insts.size());
+    calls.assign(plan.insts.size(), 0);
+    for (auto i = n - 1; i >= 0; --i) {
+        const auto& pi = plan.insts[i];
+        const auto next = pi.flow == Flow::normal ? pi.fall : pi.flow == Flow::jump && pi.taken > i ? pi.taken : -1;
+        calls[i] = next >= 0 ? calls[next] : pi.flow != Flow::cond && pi.flow != Flow::indirect && (pi.flow != Flow::jump || pi.taken < 0);
+    }
+    weight.assign(plan.insts.size(), 0);
+    back.assign(plan.insts.size(), 0.0f);
+    // Backward edges count in the next pass. A loop that splits evenly at
+    // its latch then runs twice, and one without a way out at most kPasses times.
+    constexpr int kPasses = 8;
+    for (int pass = 0; pass < kPasses; ++pass) {
+        forward.assign(plan.insts.size(), 0.0f);
+        back_next.assign(plan.insts.size(), 0.0f);
+        for (const auto& t : plan.tables) {
+            if (!t.whole) continue;
+            for (std::uint32_t k = 0; k < t.count; ++k)
+                if (const auto s = plan.table_targets[t.first + k]; s >= 0) forward[s] = 1.0f;
+        }
+        for (std::int32_t i = 0; i < n; ++i) {
+            const auto& pi = plan.insts[i];
+            const auto f = forward[i] + back[i];
+            weight[i] = static_cast<std::int32_t>(f * kSwitchWeight + 0.5f);
+            const auto flow_to = [&](std::int32_t s, float share) {
+                if (s >= 0) (s > i ? forward : back_next)[s] += share;
+            };
+            if (pi.flow == Flow::cond) {
+                bool taken_cold = pi.taken < 0 || calls[pi.taken], fall_cold = pi.fall < 0 || calls[pi.fall];
+                if (pi.inst.kind == Kind::compare_branch && pi.inst.sf) {   // op: CBNZ
+                    taken_cold = !pi.inst.op;
+                    fall_cold = pi.inst.op;
+                }
+                const auto taken = taken_cold == fall_cold ? 0.5f : taken_cold ? 0.125f : 0.875f;
+                flow_to(pi.taken, f * taken);
+                flow_to(pi.fall, f * (1.0f - taken));
+            } else if (pi.table >= 0) {
+                const auto& t = plan.tables[pi.table];
+                for (std::uint32_t k = 0; k < t.count && !t.whole; ++k)
+                    flow_to(plan.table_targets[t.first + k], f / static_cast<float>(t.count));
+            } else {
+                flow_to(pi.taken, f);
+                flow_to(pi.fall, f);
+                flow_to(pi.continuation, f);
+            }
+        }
+        back.swap(back_next);
+    }
+}
+
 void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateOptions& options,
                 const PlanOverrides& overrides, Plan& plan) {
     thread_local PcSet visited;
@@ -1385,6 +1449,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         std::int8_t table_reg;
         std::uint64_t table_addr;
         std::uint64_t bound_pc;
+        bool whole;                   // tier 2: Plan::whole_switch, every target followed
     };
     thread_local std::vector<FoundTable> found_tables;
     thread_local std::vector<std::uint64_t> found_pcs;
@@ -1412,6 +1477,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     plan.table_pcs.clear();
     plan.table_targets.clear();
     plan.wide_switches.clear();
+    plan.whole_switch = false;
     constexpr unsigned kTableRegionScale = 4;
     constexpr unsigned kTableRegionMax = 16384;
     std::size_t insn_limit = max_insts;
@@ -1428,6 +1494,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         return std::max<std::size_t>(max_insts, std::min<std::uint64_t>(kTableRegionMax, (bound_end - bound_begin) / 4));
     };
     if (function_bounded && whole_function) insn_limit = function_limit();
+    std::uint64_t switch_table_begin = 0, switch_table_end = 0;   // Plan::whole_switch: the last one's table
 
     stack.push_back(guest_pc);
     while (!stack.empty() && plan.insts.size() < insn_limit) {
@@ -1439,6 +1506,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             const auto slot = visited.find_slot(pc, &seen);   // insert_at below: no insertion in between
             if (seen) break;
             if (pc != guest_pc && ((pc & 3) != 0 || pc < bound_begin || pc >= bound_end)) break;
+            // The code before a whole switch's table often ends in a call that
+            // does not return; what follows it is no code.
+            if (pc >= switch_table_begin && pc < switch_table_end) break;
             if (pc != guest_pc && (item & kCheckEntry) && code.has_entry(pc)) break;
             std::uint32_t word = 0;
             if (!code.read(pc, word)) {
@@ -1663,6 +1733,31 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                         // by_target: the dense host table spans the aligned case pcs.
                         const bool too_far = m.by_target && (uniq_cases.empty() || case_span >= kMaxTargetSpan);
                         const bool shadowed = m.index_live && !overrides.no_wide_switch;
+                        // An interpreter function: one tier-2 region for all of it
+                        // (Plan::whole_switch). The index form has no span limit and,
+                        // as it compares the target too, fits any table whose index
+                        // is still there, scaled or not.
+                        const bool indexed = m.index_live && !m.byte_index;
+                        if (many && inside == m.count && (indexed || !too_far) && tier2 && function_bounded &&
+                            !overrides.no_whole_switch && !overrides.table_exits && !overrides.old_cap &&
+                            full_insts >= 1024 && (bound_end - bound_begin) / 4 <= kMaxWholeSwitch) {
+                            plan.whole_switch = true;
+                            if (trace_tables)
+                                std::fprintf(stderr, "table: br %llx: %zu handlers over %llu bytes: whole function%s\n",
+                                             static_cast<unsigned long long>(pc), uniq_cases.size(),
+                                             static_cast<unsigned long long>(case_span),
+                                             plan.optimize ? "" : " at tier 2");
+                            if (plan.optimize) {
+                                found_tables.push_back({pc, first, m.count, m.index_reg, !indexed, m.straight_bound,
+                                                        m.need_zext32, m.table_reg, m.table, m.bound_pc, true});
+                                switch_table_begin = m.table;
+                                switch_table_end = m.table + (std::uint64_t{m.count} << m.size);
+                                // The start last: calls enter there, whichever handler got hot first.
+                                stack.push_back(bound_begin | kCheckEntry);
+                                for (auto k = uniq_cases.size(); k-- > 0;) stack.push_back(uniq_cases[k] | kCheckEntry);
+                                break;
+                            }
+                        }
                         if (too_far || (many && !overrides.table_exits && (!m.by_target || shadowed))) {
                             if (trace_tables)
                                 std::fprintf(stderr, "table: br %llx: %zu handlers over %llu bytes: %s\n",
@@ -1679,7 +1774,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                             break;
                         }
                         found_tables.push_back({pc, first, m.count, m.index_reg, m.by_target, m.straight_bound,
-                                                m.need_zext32, m.table_reg, m.table, m.bound_pc});
+                                                m.need_zext32, m.table_reg, m.table, m.bound_pc, false});
                         if (overrides.table_exits) break;   // every entry a linkable direct exit (cases are own regions)
                         std::uint64_t max_case_gap = 0;
                         for (std::size_t k = 1; k < uniq_cases.size(); ++k)
@@ -1868,7 +1963,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         auto& pi = plan.insts[static_cast<std::size_t>(br)];
         pi.table = static_cast<std::int32_t>(plan.tables.size());
         plan.tables.push_back({static_cast<std::uint32_t>(plan.table_pcs.size()), ft.count, ft.index_reg, ft.by_target,
-                               ft.straight_bound, false, false, ft.table_reg, ft.table_addr});
+                               ft.straight_bound, false, false, ft.table_reg, ft.table_addr, ft.whole});
         for (std::uint32_t k = 0; k < ft.count; ++k) {
             const auto t = found_pcs[ft.first + k];
             plan.table_pcs.push_back(t);
@@ -1962,6 +2057,17 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             }
         }
     }
+    // Plan::whole_switch: the entries of the first-tier regions this one takes over.
+    const auto switch_slots_begin = static_cast<std::int32_t>(plan.entries.size());
+    for (const auto& ft : found_tables) {
+        if (!ft.whole) continue;
+        auto dispatch = find_index(ft.br_pc);
+        while (!plan.insts[dispatch].leader && dispatch > 0 && plan.insts[dispatch - 1].fall == dispatch) --dispatch;
+        add_entry(dispatch);
+        add_entry(find_index(bound_begin));
+        for (std::uint32_t k = 0; k < ft.count; ++k) add_entry(find_index(found_pcs[ft.first + k]));
+    }
+    const auto switch_slots_end = static_cast<std::int32_t>(plan.entries.size());
     for (std::int32_t i = 0; i < n; ++i) {
         if (plan.insts[i].continuation >= 0) add_entry(plan.insts[i].continuation);
         if (i > 0 && plan.insts[i - 1].fall != i) plan.insts[i].leader = true;
@@ -1978,6 +2084,53 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             if (from > plan.max_back_source) plan.max_back_source = from;
         }
         mark_loop_headers(plan, backward);
+    }
+    // A handler's region usually has no loop to count (the loop is the
+    // interpreter's, through the shadow): count its entries, so that the
+    // hottest one brings the whole function in and replaces the others.
+    if (plan.whole_switch && plan.count_hot &&
+        std::none_of(plan.insts.begin(), plan.insts.end(), [](const PlanInst& pi) { return pi.loop_header; }))
+        plan.truncated = true;
+    // A handler can also be entered with unrelated values in the copy
+    // destinations. Give the table edge its own short, straight-line prefix
+    // and join the ordinary entry at a real block boundary. Never skip an
+    // interrupt check, cross a leader, or duplicate calls, flags or families.
+    if (plan.whole_switch && plan.optimize && plan.carry && plan.reg_cache && plan.write_back &&
+        plan.fault_maps && plan.wb_fault_flush && plan.cold_layout) {
+        for (std::int32_t br = 0; br < n; ++br) {
+            if (plan.insts[br].table < 0) continue;
+            auto& tbl = plan.tables[plan.insts[br].table];
+            if (!tbl.whole) continue;
+            tbl.carry = std::all_of(plan.table_targets.begin() + tbl.first,
+                                    plan.table_targets.begin() + tbl.first + tbl.count,
+                                    [](auto target) { return target >= 0; });
+            if (!tbl.carry || !plan.t2_galias || overrides.no_pins) continue;
+            bool copies = false;
+            for (auto j = br; j > 0 && !plan.insts[j].leader; --j) {
+                const auto& d = plan.insts[j - 1].inst;
+                if (d.kind == Kind::logic_shift && d.sf && d.op == 1 && !d.invert && d.rn == 31 && !d.amount) {
+                    copies = true;
+                    break;
+                }
+            }
+            if (!copies) continue;
+            for (std::uint32_t k = 0; k < tbl.count; ++k) {
+                const auto t = plan.table_targets[tbl.first + k];
+                auto& first = plan.insts[t];
+                if (t <= br || first.loop_header || first.switch_prefix) continue;
+                auto j = t;
+                while (j < n && j - t < 8) {
+                    const auto& p = plan.insts[j];
+                    if ((j != t && p.leader) || p.flow != Flow::normal || p.fall != j + 1 || p.inline_call ||
+                        p.inline_ret || p.reads_flags || p.writes_flags || p.inst.kind == Kind::unknown ||
+                        p.conservative_writes || p.vreads || p.vwrites) break;
+                    ++j;
+                }
+                if (j == t) continue;
+                first.switch_prefix = static_cast<std::uint8_t>(j - t);
+                plan.insts[j].leader = true;
+            }
+        }
     }
     bool has_vec = false;
     for (std::int32_t i = 0; i < n; ++i) {
@@ -2508,6 +2661,10 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             }
         }
         bool recursive = false;
+        thread_local std::vector<std::int32_t> frequency;
+        const bool by_frequency = plan.whole_switch && plan.optimize;
+        std::int32_t exit_cost[32]{}, vexit_cost[32]{};   // by_frequency: instead of the exit classes
+        if (by_frequency) switch_weights(plan, frequency);
         for (std::int32_t i = 0; i < n; ++i) {
             if (has_loops) level += depth[i];
             const auto& pi = plan.insts[i];
@@ -2515,12 +2672,19 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             const bool on_fast = fast_path_boost && level == 0 && fast_path[static_cast<std::size_t>(i)] != 0;
             const bool on_loop_free_fast = has_loops && has_fast_exit && level == 0 && loop_free_fast[static_cast<std::size_t>(i)] != 0;
             const bool off_fast = (fast_path_boost && level == 0 && !on_fast) || (has_loops && level == 0 && !on_loop_free_fast);
-            const auto w = on_fast ? (lw[0] * 2) : off_fast ? 1 : lw[clamped];
+            const auto w = by_frequency ? frequency[i] : on_fast ? (lw[0] * 2) : off_fast ? 1 : lw[clamped];
             const bool cold_cont =
                 level == 0 && pi.entry && pi.entry_slot > 0 && i > 0 &&
                 (plan.insts[static_cast<std::size_t>(i - 1)].flow == Flow::interpret ||
                  is_cold_deopt_call(i - 1));
-            if (pi.entry && !cold_cont)
+            // Taken once per hand-over from a first-tier region, not per iteration.
+            const bool switch_entry = pi.entry_slot >= switch_slots_begin && pi.entry_slot < switch_slots_end;
+            if (by_frequency && pi.entry_slot > 0) {
+                // Entered as often as the call before it returns, though the
+                // code there may also be where the paths around the call meet;
+                // after a partly inlined call, only from the slow arm.
+                if (!switch_entry) entry_sum -= plan.insts[i - 1].continuation == i ? frequency[i - 1] : w / 8;
+            } else if (pi.entry && !cold_cont)
                 entry_sum += pi.entry_slot == 0 ? (on_fast ? -lw[0] * 2 : (has_loops && !has_fast_exit ? -1 : -kPinScale)) : -w;   // the region start runs once per entry
             const auto dirty_out = pi.dirty_in | pi.writes;
             const auto vdirty_out = pi.vdirty_in | pi.vwrites;
@@ -2548,7 +2712,12 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             case Flow::normal: if (pi.fall < 0) exit_class = normal_class; break;
             case Flow::cond: if (pi.taken < 0 || pi.fall < 0) exit_class = off_fast ? 7 : 5; break;
             }
-            if (exit_class >= 0) {
+            if (exit_class >= 0 && by_frequency) {
+                const auto cost = pi.flow == Flow::cond ? w / 8 : w;
+                add_to(exit_cost, dirty_out, cost);
+                add_to(vexit_cost, vdirty_out, cost);
+                exit_sum += cost;
+            } else if (exit_class >= 0) {
                 exits[exit_class].add(dirty_out);
                 vexits[exit_class].add(vdirty_out);
                 exit_sum += exit_weight(exit_class);
@@ -2597,8 +2766,8 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             vexits[c].fold(vbenefit, cw);
         }
         for (unsigned r = 0; r < 32; ++r) {
-            benefit[r] += entry_sum;
-            vbenefit[r] += entry_sum;
+            benefit[r] += entry_sum - exit_cost[r];
+            vbenefit[r] += entry_sum - vexit_cost[r];
         }
         std::int32_t weight[32];
         for (unsigned r = 0; r < 32; ++r) weight[r] = benefit[r];

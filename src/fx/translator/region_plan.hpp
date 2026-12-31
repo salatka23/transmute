@@ -80,6 +80,7 @@ struct PlanInst {
     bool inline_call{};
     bool inline_ret{};
     bool back_target{};               // target of at least one backward CFG edge (to <= from)
+    std::uint8_t switch_prefix{};     // core instructions before a whole-switch handler's shared tail
     // A recognised switch too wide for a JumpTable (index into
     // Plan::wide_switches, else -1). shadow_index >= 0 with shadow_base < 0:
     // dispatched through the table shadow, keyed by WideSwitch::table. Both
@@ -109,6 +110,8 @@ struct JumpTable {
     bool guard_index64{};             // 64-bit LSL/SXTX index guarded by 32-bit CMP: emit `cmp rdx, count; jae generic`
     std::int8_t table_reg{-1};        // >= 0: hoisted table address register guarded against table_addr
     std::uint64_t table_addr{};       // expected immutable table address when table_reg >= 0
+    bool whole{};                     // the switch of an interpreter function (Plan::whole_switch)
+    bool carry{};                     // all destinations internal, scratch and pin copies may cross the BR
 };
 
 // A BR through a recognised jump table with too many handlers, too far apart,
@@ -119,7 +122,8 @@ struct JumpTable {
 // shadow (runtime.hpp) serves them instead: one slot per index, shared by
 // every copy, and the slot's guest pc is compared with the BR's target. So,
 // as for a JumpTable, a wrong match, bound or key only costs speed. No
-// handler becomes an edge or an exit of the region.
+// handler becomes an edge or an exit of the region. (Tier 2 can do better
+// inside one function: Plan::whole_switch.)
 struct WideSwitch {
     std::uint64_t table;              // guest table address: the shadow's key
     std::uint32_t count;              // entries
@@ -242,6 +246,16 @@ struct Plan {
     std::vector<std::uint64_t> table_pcs;
     std::vector<std::int32_t> table_targets;
     std::vector<WideSwitch> wide_switches;   // PlanInst::wide_switch
+    // An interpreter loop: a switch with too many handlers for the rules
+    // above, all of them inside its .pdata function. The tier-2 region of any
+    // part of such a function is the whole function, with the switch as a
+    // JumpTable, so pins live across handlers. Every handler, the dispatch
+    // and the function's start are entries: the region then takes over the
+    // first-tier regions the handlers were reached through.
+    // In a first-tier plan the switch stays a WideSwitch and the flag only
+    // says that tier 2 will do this: the region is counted (tier 0) even if
+    // it has no loops, else its handlers would be final and never taken over.
+    bool whole_switch{};
 
     // Calls fn(successor index) for every internal successor of insts[i]
     // (taken, fall-through, jump-table targets; duplicates possible).
@@ -340,6 +354,9 @@ struct PlanOverrides {
     // ordinary BRs (inline cache, then lookup), not Plan::wide_switches.
     // Independent of no_shadows, which is about tables in the heap.
     bool no_wide_switch{};
+    // TRANSMUTE_FX_CORE=nowholeswitch: a switch too wide for a JumpTable never
+    // makes its whole .pdata function one tier-2 region (Plan::whole_switch).
+    bool no_whole_switch{};
     // TRANSMUTE_FX_CORE=noflagskip: direct exits always store host-form flags
     // (no RegionExit::skip_rel32_offset).
     bool no_flag_skip{};

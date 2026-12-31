@@ -442,7 +442,10 @@ struct State {
     // Regions are freed with their code chunk, by reclaim, once dead and unreachable.
     std::atomic<std::uint64_t> epoch{0};                       // bumped by every invalidation
 };
-State g;
+// Immortal process-lifetime singleton (like cache.cpp's Global): stays alive
+// through host ExitProcess / guest DLL_PROCESS_DETACH and skips freeing
+// FlatMaps and node pools right before the OS reclaims the address space.
+State& g = *new State();
 
 // Tests: called under the exclusive map lock while a region is installed.
 std::atomic<void (*)(std::uint64_t)> g_install_hook{nullptr};
@@ -1613,11 +1616,11 @@ struct Reusable {
     TranslatedRegion region;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> reads;
 };
-std::unordered_map<std::uint64_t, Reusable> g_reusable;
+auto& g_reusable = *new std::unordered_map<std::uint64_t, Reusable>();
 // Secondary page index (4 KiB page -> kept region start pcs) so
 // apply_reusable_drops visits only regions whose pages intersect the dropped
 // ranges instead of scanning all of g_reusable.
-std::map<std::uint64_t, std::vector<std::uint64_t>> g_reusable_by_page;
+auto& g_reusable_by_page = *new std::map<std::uint64_t, std::vector<std::uint64_t>>();
 std::size_t g_reusable_bytes = 0;
 constexpr std::size_t kReusableLimit = std::size_t{64} << 20;
 
@@ -1680,7 +1683,7 @@ bool same_words(const std::vector<std::pair<std::uint64_t, std::uint32_t>>& read
 // translated before it would not stop there). Recorded under a leaf lock and
 // applied by translate_and_install under g.translate.
 std::mutex g_reusable_drops_mutex;
-std::vector<std::pair<std::uint64_t, std::uint64_t>> g_reusable_drops;
+auto& g_reusable_drops = *new std::vector<std::pair<std::uint64_t, std::uint64_t>>();
 bool g_reusable_drop_all = false;
 std::atomic<bool> g_reusable_drops_pending{false};
 // Lock-free summary of g_reusable so unrelated data-buffer unmaps/aliases do
@@ -1818,7 +1821,7 @@ struct InFlight {
     std::vector<std::uint64_t> pcs;
     std::uint32_t waiters{0};
 };
-InFlight g_in_flight;
+InFlight& g_in_flight = *new InFlight();
 
 struct InFlightClaim {
     explicit InFlightClaim(std::uint64_t pc) : pc_(pc) {
@@ -1989,7 +1992,10 @@ const void* translate_and_install(std::uint64_t pc) {
 }
 
 namespace {
+std::atomic<bool> g_tier_up_stop{false};
+
 void tier_up_sync(std::uint64_t pc, bool from_loop, std::uint64_t install_seq = 0) {
+    if (install_seq && g_tier_up_stop.load(std::memory_order_acquire)) return;
     TickScope total{g_counters.translate_ticks};
     InFlightClaim claim(pc);
     const auto pending = [&] {
@@ -2039,6 +2045,7 @@ void tier_up_sync(std::uint64_t pc, bool from_loop, std::uint64_t install_seq = 
         }
     }
     for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        if (install_seq && g_tier_up_stop.load(std::memory_order_acquire)) return;
         if (attempt && !pending()) return;
         thread_local LiveCodeSource source;
         source.reset();
@@ -2052,6 +2059,7 @@ void tier_up_sync(std::uint64_t pc, bool from_loop, std::uint64_t install_seq = 
         } catch (const std::runtime_error&) {
             return;
         }
+        if (install_seq && g_tier_up_stop.load(std::memory_order_acquire)) return;
         if (!region_is_valid(region, pc)) {
             std::fprintf(stderr, "fx runtime: translate_region(0x%llx) returned an invalid region\n",
                          static_cast<unsigned long long>(pc));
@@ -2066,7 +2074,8 @@ void tier_up_sync(std::uint64_t pc, bool from_loop, std::uint64_t install_seq = 
         }
         if (!pending()) {
             count(g_counters.tier_ups);
-            if (cache) store_translation(region, copy, copy_delta);
+            if (cache && !(install_seq && g_tier_up_stop.load(std::memory_order_acquire)))
+                store_translation(region, copy, copy_delta);
             return;
         }
     }
@@ -2086,8 +2095,7 @@ struct AsyncTierUp {
     unsigned busy = 0;
     bool stopping = false;
 };
-AsyncTierUp g_tier_up;
-std::atomic<bool> g_tier_up_stop{false};
+AsyncTierUp& g_tier_up = *new AsyncTierUp();
 constexpr std::size_t kAsyncTierUpMaxQueue = 2048;
 constexpr std::uint32_t kTierUpRetry = 256;
 
@@ -2181,12 +2189,17 @@ bool tier_up_stop(unsigned wait_ms) {
     } else {
         g_tier_up.lock.lock();
     }
+    const bool active = g_tier_up.started_threads != 0 || !g_tier_up.queue.empty() || g_tier_up.busy != 0;
     g_tier_up.stopping = true;
-    g_tier_up.queue.clear();
-    g_tier_up.queued.clear();
-    g_tier_up.wake.notify_all();
-    const std::uint64_t deadline = host::monotonic_ms() + wait_ms;
-    while (g_tier_up.busy != 0 && host::monotonic_ms() < deadline) g_tier_up.wake.wait_for(g_tier_up.lock, 10);
+    if (active) {
+        g_tier_up.queue.clear();
+        g_tier_up.queued.clear();
+        g_tier_up.wake.notify_all();
+    }
+    if (wait_ms != 0 && g_tier_up.busy != 0) {
+        const std::uint64_t deadline = host::monotonic_ms() + wait_ms;
+        while (g_tier_up.busy != 0 && host::monotonic_ms() < deadline) g_tier_up.wake.wait_for(g_tier_up.lock, 10);
+    }
     const bool idle = g_tier_up.busy == 0;
     g_tier_up.lock.unlock();
     return idle;
@@ -2251,7 +2264,7 @@ struct Preload {
     unsigned max_threads = 0;        // 0 = disabled
     bool stopping = false;
 };
-Preload g_preload;
+Preload& g_preload = *new Preload();
 std::atomic<bool> g_preload_stop{false};
 std::atomic<std::uint64_t> g_preload_hint{0};   // last pc a guest thread installed from the cache itself
 std::atomic<std::uint64_t> g_preload_bytes{0};
@@ -2303,6 +2316,10 @@ void preload_chunk(std::uint64_t base, std::uint64_t& cursor, std::uint64_t end,
             if (lookup_probe(pc)) break;
             const auto epoch = g.epoch.load(std::memory_order_acquire);
             if (!cache_lookup(pc, region) || !region_is_valid(region, pc)) break;
+            if (g_preload_stop.load(std::memory_order_relaxed)) {
+                found = 0;
+                return;
+            }
             bool recheck = false;
             if (install(region, pc, epoch, nullptr, &recheck)) {
                 g_preload_bytes.fetch_add(region.code.size(), std::memory_order_relaxed);
@@ -2390,6 +2407,7 @@ std::uint32_t preload_main(void*) {
             bool drained = g_preload.busy == 0;
             for (const auto& m : g_preload.modules) drained = drained && m.ranges.empty();
             if (drained) g_counters.preload_drained_ticks.store(chunk_end, std::memory_order_relaxed);
+            if (g_preload.stopping && g_preload.busy == 0) g_preload.wake.notify_all();
         }
         g_preload.wake.notify_all();
     }
@@ -2465,14 +2483,19 @@ bool preload_stop(unsigned wait_ms) {
     } else {
         g_preload.lock.lock();
     }
+    const bool active = g_preload.threads != 0 || !g_preload.modules.empty() || g_preload.busy != 0;
     g_preload.stopping = true;
-    g_preload.modules.clear();
-    g_preload.wake.notify_all();
+    if (active) {
+        g_preload.modules.clear();
+        g_preload.wake.notify_all();
+    }
     // A preloader stops between two regions; wait (bounded) until none is
     // inside the region map, the arena or a cache lookup, so terminating it
     // (ExitProcess) cannot leave one of their locks held.
-    const std::uint64_t deadline = host::monotonic_ms() + wait_ms;
-    while (g_preload.busy != 0 && host::monotonic_ms() < deadline) g_preload.wake.wait_for(g_preload.lock, 10);
+    if (wait_ms != 0 && g_preload.busy != 0) {
+        const std::uint64_t deadline = host::monotonic_ms() + wait_ms;
+        while (g_preload.busy != 0 && host::monotonic_ms() < deadline) g_preload.wake.wait_for(g_preload.lock, 10);
+    }
     const bool idle = g_preload.busy == 0;
     g_preload.lock.unlock();
     return idle;
@@ -2537,7 +2560,7 @@ struct ReclaimState {
     std::uint64_t passes = 0;  // requests handled
     ReclaimResult last{};
 };
-ReclaimState g_reclaim;
+ReclaimState& g_reclaim = *new ReclaimState();
 std::atomic<bool> g_reclaim_stop{false};
 std::atomic<bool> g_reclaim_requested_ever{false};
 std::mutex g_reclaim_pass;
@@ -2752,6 +2775,7 @@ std::uint32_t reclaim_main(void*) {
             g_reclaim.busy = false;
             g_reclaim.last = result;
             ++g_reclaim.passes;
+            if (g_reclaim.stopping) g_reclaim.done.notify_all();
         }
         g_reclaim.done.notify_all();
     }
@@ -2817,13 +2841,18 @@ bool reclaim_stop(unsigned wait_ms) {
     } else {
         g_reclaim.lock.lock();
     }
+    const bool active = g_reclaim.started || g_reclaim.busy;
     g_reclaim.stopping = true;
-    g_reclaim.wake.notify_all();
-    g_reclaim.done.notify_all();
+    if (active) {
+        g_reclaim.wake.notify_all();
+        g_reclaim.done.notify_all();
+    }
     // A pass holds the map lock and suspends guest threads: let it finish, so
     // terminating the reclaimer (ExitProcess) cannot leave them so.
-    const std::uint64_t deadline = host::monotonic_ms() + wait_ms;
-    while (g_reclaim.busy && host::monotonic_ms() < deadline) g_reclaim.done.wait_for(g_reclaim.lock, 10);
+    if (wait_ms != 0 && g_reclaim.busy) {
+        const std::uint64_t deadline = host::monotonic_ms() + wait_ms;
+        while (g_reclaim.busy && host::monotonic_ms() < deadline) g_reclaim.done.wait_for(g_reclaim.lock, 10);
+    }
     const bool idle = !g_reclaim.busy;
     g_reclaim.lock.unlock();
     return idle;
@@ -2981,8 +3010,8 @@ namespace {
 // translated code reaches them with the convention registers live: they are
 // entered through an adapter that stores them (one per host address; map
 // lock held). Stubs in the stub area handle the convention themselves.
-std::unordered_map<const void*, const void*> g_adapters;
-std::unordered_set<const void*> g_adapter_code;
+auto& g_adapters = *new std::unordered_map<const void*, const void*>();
+auto& g_adapter_code = *new std::unordered_set<const void*>();
 
 const void* host_entry_adapter(const void* host) {
     const auto address = reinterpret_cast<std::uint64_t>(host);

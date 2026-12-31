@@ -1422,14 +1422,48 @@ void cache_flush() {
     Global& g = G();
     std::wstring directory;
     bool force = false;
+    std::uint64_t merge_min = 0;
     {
         Shared lock(g.config_lock);
         if (!g.configured || !g_enabled.load()) return;
         directory = g.directory;
         force = g.config.merge_always;
+        merge_min = g.config.merge_min_bytes;
+    }
+    const bool has_writes = g.records_queued.load(std::memory_order_acquire) != 0 ||
+                            g.cold_promoted.load(std::memory_order_acquire) != 0 ||
+                            g.pending_bytes.load(std::memory_order_acquire) != 0 ||
+                            g.journal_bytes.load(std::memory_order_acquire) != 0;
+    // Fast zero-I/O warm exit: when this process stored zero new/promoted records
+    // and no forced merge is configured, consult the in-memory listing already
+    // collected at module open instead of locking writers, scanning *.fxj, or
+    // rewriting a main file synchronously on exit. Only fall through if a loaded
+    // module already had due journals on disk (>= 8, >= merge_min, or no main yet).
+    if (!force && !has_writes) {
+        bool any_due = false;
+        {
+            Shared lock(g.listing_lock);
+            if (g.listing_valid && g.listing_directory == directory) {
+                for (const auto& [stem, journals] : g.listing_journals) {
+                    if (journals.empty()) continue;
+                    if (journals.size() >= 8 || g.listing_mains.count(stem) == 0) {
+                        any_due = true;
+                        break;
+                    }
+                    std::uint64_t bytes = 0;
+                    for (const JournalFile& j : journals)
+                        bytes += j.size > sizeof(cachefmt::FileHeader) ? j.size - sizeof(cachefmt::FileHeader) : 0;
+                    if (bytes >= merge_min) {
+                        any_due = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!any_due) return;
     }
     // Bounded wait: at process exit another thread may have died holding the lock.
-    if (!drain_all(g, true, 2000)) return;
+    if (has_writes && !drain_all(g, true, 2000)) return;
     // Journals per stem (count, payload bytes, this process's), from one directory listing.
     struct Pending {
         std::size_t journals = 0;
@@ -1464,7 +1498,7 @@ void cache_flush() {
         // and mapping every journal and the main file) keeps a warm exit
         // cheap while small journals wait for more records.
         const bool due = pending.journals >= 8 ||
-                         pending.bytes >= std::max<std::uint64_t>(cache_detail::merge_min_bytes(), main_size / 8);
+                         pending.bytes >= std::max<std::uint64_t>(merge_min, main_size / 8);
         bool settled = false;
         if (!force && has_main && main_size > cache_detail::kSettledRewriteBytes) {
             // A large main file: rewriting it takes seconds (a browser's is
@@ -1484,9 +1518,10 @@ void cache_flush() {
         } else if (!force && has_main && !due) {
             // Journals that earlier processes left (e.g. regions first used
             // by guest DLL_PROCESS_DETACH, see cache_flush_journals) are
-            // folded into a small main file once instead, so the preloader
-            // installs them.
-            settled = pending.journals > pending.mine;
+            // folded into a small main file once only when this process is
+            // already doing write work for its own module (never stall a
+            // zero-store warm exit rewriting a multi-MB main file).
+            settled = has_writes && used.count(stem) != 0 && pending.journals > pending.mine;
             if (!settled) continue;
         }
         if (cache_detail::merge_stem(stem, force, settled)) g.merges.fetch_add(1);
