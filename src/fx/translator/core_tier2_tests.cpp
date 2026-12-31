@@ -780,6 +780,14 @@ FX_TEST(core_tier2_in_loop_diamond_merge) {
         for (unsigned k = 0; k < 6; ++k)
             FX_CHECK(r.run(prog, r.context(0xf400 + k), "tier2 diamond " + std::to_string(optimize) + "/" + std::to_string(k)));
     }
+    // Rebuild the loop and merge presets in reused translator scratch.
+    // The guest PC and options stay fixed, so emission must be deterministic.
+    const BufferCode code(r.code_base(), r.program_base() + (prog.size() + 1) * 4);
+    const auto first = translate_region(r.program_base(), code, r.machine.options);
+    for (unsigned repeat = 0; repeat < 4; ++repeat) {
+        const auto next = translate_region(r.program_base(), code, r.machine.options);
+        FX_CHECK(next.code == first.code);
+    }
     r.machine.options.optimize = -1;
 }
 
@@ -816,6 +824,39 @@ FX_TEST(core_tier2_selective_entry_counter) {
         FX_CHECK(r.run(prog, r.context(0xf500 + optimize), "selective entry counter"));
     }
     r.machine.options.optimize = -1;
+}
+
+FX_TEST(core_tier2_entry_counter_policy_boundary) {
+    register_families();
+    DiffRunner r;
+    auto* program = reinterpret_cast<std::uint32_t*>(r.program_base());
+    for (unsigned n : {47u, 48u}) {
+        for (unsigned i = 0; i + 1 < n; ++i) program[i] = a64::add_imm(true, false, false, 0, 0, 1);
+        program[n - 1] = a64::ret();
+        const BufferCode code(r.code_base(), r.program_base() + 4 * n);
+        for (unsigned threshold : {4u, 64u, 1u << 30}) {
+            TranslateOptions opt;
+            opt.lazy = true;
+            opt.optimize = 1;
+            opt.tier_threshold = threshold;
+            for (const bool fast : {false, true}) {
+                opt.fast_tier0 = fast;
+                const auto reg = translate_region(r.program_base(), code, opt);
+                if (n == 47 && !fast) {
+                    FX_CHECK_EQ(reg.tier, 1u);
+                    FX_CHECK_EQ(reg.tier_counter_slot, 0u);
+                    continue;
+                }
+                FX_REQUIRE(reg.tier == 0 && reg.tier_counter && reg.tier_counter_slot + 8 <= reg.code.size());
+                FX_CHECK_EQ(reg.tier_counter_slot & 3u, 0u);
+                std::uint32_t count, scale;
+                std::memcpy(&count, reg.code.data() + reg.tier_counter_slot, 4);
+                std::memcpy(&scale, reg.code.data() + reg.tier_counter_slot + 4, 4);
+                FX_CHECK_EQ(scale, fast ? 1u : 16u);
+                FX_CHECK_EQ(count, fast ? threshold : threshold > 0x07ffffffu ? 0x7fffffffu : 16u * threshold);
+            }
+        }
+    }
 }
 
 // Fast Tier-0 mode for volatile/non-image JIT code: skips multi-pass liveness,

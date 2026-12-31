@@ -47,6 +47,7 @@ namespace transmute::fx::rt {
 namespace {
 
 constexpr std::uint64_t kPage = 0x1000;
+constexpr std::uint64_t kHwRsbPoison = 1;   // rejected by both hardware return paths
 std::atomic<std::uint64_t> g_install_seq{0};
 
 struct MapEntry {
@@ -629,7 +630,7 @@ void kill_core(Region& r, Kill why, std::vector<std::uint64_t>* batch_pcs,
             }
             if (ctx.hw_rsb_free < kHwRsbEntries)
                 for (auto& gpc : ctx.hw_rsb_guest)
-                    if (gpc != 1) gpc = 1;
+                    if (gpc != kHwRsbPoison) gpc = kHwRsbPoison;
         });
     }
     if (why == Kill::evicted) {
@@ -789,7 +790,7 @@ bool invalidate_locked(std::uint64_t begin, std::uint64_t end, bool restore_prot
             }
             if (ctx.hw_rsb_free < kHwRsbEntries)
                 for (auto& gpc : ctx.hw_rsb_guest)
-                    if (gpc != 1) gpc = 1;
+                    if (gpc != kHwRsbPoison) gpc = kHwRsbPoison;
             if (!ctx.interrupt_pending) ctx.interrupt_pending = 1;
         });
         count(g_counters.invalidation_interrupts);
@@ -931,6 +932,8 @@ bool region_is_valid(const TranslatedRegion& r, std::uint64_t pc) {
     for (const auto& f : r.fixups)
         if (std::uint64_t{f.offset} + 8 > r.code.size()) return false;
     if (r.tier == 0 && r.tier_counter != 0 && std::uint64_t{r.tier_counter} + 4 > r.code.size()) return false;
+    if (r.tier == 0 && r.tier_counter_slot != 0 &&
+        (std::uint64_t{r.tier_counter_slot} + 4 > r.code.size() || (r.tier_counter_slot & 3) != 0)) return false;
     return has_pc;
 }
 
@@ -1055,8 +1058,8 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
                              array_bytes<PinnedRegister>(t.pins.size()) + array_bytes<FaultMap>(t.fault_maps.size()) +
                              array_bytes<PinnedRegister>(t.fault_map_regs.size()) + array_bytes<Range>(t.guest_ranges.size());
     const bool counted = t.tier == 0 && t.tier_counter != 0;
-    const CodeStream stream = source && in_non_image_code_memory(t.guest_start) ? CodeStream::volatile_code
-                                                                                : CodeStream::stable;
+    const bool jit = (source || t.tier == 0) && in_non_image_code_memory(t.guest_start);
+    const CodeStream stream = source && jit ? CodeStream::volatile_code : CodeStream::stable;
     const CodeBlock block = code_allocate(t.code.size(), meta, counted, stream);
     // Released after the map lock below (installed or not): until then
     // reclaim leaves the chunk alone.
@@ -1070,9 +1073,19 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
         if (f.kind == FixupKind::guest_address_imm64) std::memcpy(code + f.offset, &f.value, 8);
     }
     std::uint32_t* counter = nullptr;
+    if (t.tier == 0 && (counted || t.tier_counter_slot != 0)) {
+        // Entry counters move to the chunk's counter page. Loop headers
+        // share their aligned embedded slot. RegionEmitter stores the scale
+        // in the following padding word, independent of the cached count.
+        counter = counted ? block.counter : reinterpret_cast<std::uint32_t*>(code + t.tier_counter_slot);
+        std::uint32_t scale = 1;
+        if (t.tier_counter_slot && std::uint64_t{t.tier_counter_slot} + 8 <= t.code.size())
+            std::memcpy(&scale, code + t.tier_counter_slot + 4, 4);
+        const auto threshold = jit ? tier_config().jit_tier_threshold : tier_config().threshold;
+        *counter = scale == 16 ? static_cast<std::uint32_t>(std::min<std::uint64_t>(16ull * threshold, 0x7fffffffu))
+                               : threshold;
+    }
     if (counted) {
-        counter = block.counter;   // a counter page of the same chunk (never next to code)
-        *counter = stream == CodeStream::volatile_code ? tier_config().jit_tier_threshold : tier_config().threshold;
         const auto next = reinterpret_cast<std::int64_t>(code + t.tier_counter + 4);
         const auto rel = static_cast<std::int32_t>(reinterpret_cast<std::int64_t>(counter) - next);
         std::memcpy(code + t.tier_counter, &rel, 4);
@@ -1222,7 +1235,7 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
                 for (auto& gpc : ctx.hw_rsb_guest) {
                     if (gpc - min_pc > pc_span) continue;
                     for (const auto& rp : replaced)
-                        if (gpc == rp.pc) { gpc = 1; break; }
+                        if (gpc == rp.pc) { gpc = kHwRsbPoison; break; }
                 }
             if (interrupt_on_replace && !ctx.interrupt_pending) ctx.interrupt_pending = 1;
         });
@@ -1747,13 +1760,13 @@ const void* translate_and_install(std::uint64_t pc) {
 }
 
 namespace {
-void tier_up_sync(std::uint64_t pc, bool from_loop) {
+void tier_up_sync(std::uint64_t pc, bool from_loop, std::uint64_t install_seq = 0) {
     TickScope total{g_counters.translate_ticks};
     InFlightClaim claim(pc);
     const auto pending = [&] {
         SharedLock lock(g.map);
         const MapEntry* entry = g.entries.find(pc);
-        return entry && replaceable(*entry, 1);
+        return entry && replaceable(*entry, 1) && (!install_seq || entry->region->install_seq == install_seq);
     };
     if (!pending()) return;   // another thread tiered it up (or it was invalidated)
     TranslateOptions topts = jit_translate_options();
@@ -1830,12 +1843,16 @@ void tier_up_sync(std::uint64_t pc, bool from_loop) {
     }
 }
 
+struct TierUpRequest {
+    std::uint64_t pc, install_seq;
+    bool from_loop;
+};
+
 struct AsyncTierUp {
     host::RwLock lock;
     host::CondVar wake;
-    std::deque<std::pair<std::uint64_t, bool>> queue;
-    std::unordered_set<std::uint64_t> queued;
-    unsigned max_threads = 0;
+    std::deque<TierUpRequest> queue;
+    std::unordered_set<std::uint64_t> queued;   // install sequences, including work in progress
     unsigned started_threads = 0;
     unsigned busy = 0;
     bool stopping = false;
@@ -1843,6 +1860,48 @@ struct AsyncTierUp {
 AsyncTierUp g_tier_up;
 std::atomic<bool> g_tier_up_stop{false};
 constexpr std::size_t kAsyncTierUpMaxQueue = 2048;
+constexpr std::uint32_t kTierUpRetry = 256;
+
+// g.map protects both the identity and the lifetime of the counter slot.
+void set_tier_counter(Region& region, std::uint32_t value) {
+    if (region.counter) std::atomic_ref<std::uint32_t>(*region.counter).store(value, std::memory_order_relaxed);
+}
+
+void rearm_tier_up(const TierUpRequest& request) {
+    const MapEntry* entry = g.entries.find(request.pc);
+    if (entry && replaceable(*entry, 1) && entry->region->install_seq == request.install_seq)
+        set_tier_counter(*entry->region, kTierUpRetry);
+}
+
+// Return true if the caller reserved a worker and must start it outside both locks.
+bool queue_tier_up(AsyncTierUp& state, std::uint64_t pc, bool from_loop, unsigned workers, std::size_t capacity) {
+    SharedLock map_lock(g.map);
+    const MapEntry* entry = g.entries.find(pc);
+    if (!entry || !replaceable(*entry, 1)) return false;
+    auto& region = *entry->region;
+    ExclusiveLock lock(state.lock);
+    if (state.queued.contains(region.install_seq)) return false;
+    if (state.stopping || state.queue.size() >= capacity) {
+        set_tier_counter(region, kTierUpRetry);
+        return false;
+    }
+    state.queue.push_back({pc, region.install_seq, from_loop});
+    state.queued.insert(region.install_seq);
+    set_tier_counter(region, 0x7fff'ffffu);
+    state.wake.notify_one();
+    if (state.started_threads >= workers || state.started_threads >= state.queue.size()) return false;
+    ++state.started_threads;
+    return true;
+}
+
+void tier_up_worker_failed(AsyncTierUp& state) {
+    SharedLock map_lock(g.map);
+    ExclusiveLock lock(state.lock);
+    if (--state.started_threads != 0) return;   // another worker can drain the queue
+    for (const auto& request : state.queue) rearm_tier_up(request);
+    state.queue.clear();
+    state.queued.clear();
+}
 
 unsigned async_tier_up_threads() noexcept {
     static const unsigned threads = [] {
@@ -1862,20 +1921,22 @@ std::uint32_t tier_up_worker_main(void*) {
     t_preloader = true;   // yield g.map when a guest thread spins
     profiler_note_background_thread();
     for (;;) {
-        std::uint64_t pc = 0;
-        bool from_loop = false;
+        TierUpRequest request{};
         {
             ExclusiveLock lock(g_tier_up.lock);
             while (!g_tier_up.stopping && g_tier_up.queue.empty()) g_tier_up.wake.wait_for(g_tier_up.lock, 0xffffffffu);
             if (g_tier_up.stopping) break;
-            std::tie(pc, from_loop) = g_tier_up.queue.front();
+            request = g_tier_up.queue.front();
             g_tier_up.queue.pop_front();
-            g_tier_up.queued.erase(pc);
             ++g_tier_up.busy;
         }
-        if (!g_tier_up_stop.load(std::memory_order_acquire)) tier_up_sync(pc, from_loop);
+        if (!g_tier_up_stop.load(std::memory_order_acquire))
+            tier_up_sync(request.pc, request.from_loop, request.install_seq);
         {
+            SharedLock map_lock(g.map);
             ExclusiveLock lock(g_tier_up.lock);
+            g_tier_up.queued.erase(request.install_seq);
+            rearm_tier_up(request);   // only if translation failed and the original tier 0 is still live
             --g_tier_up.busy;
             if (g_tier_up.stopping && g_tier_up.busy == 0) g_tier_up.wake.notify_all();
         }
@@ -1908,34 +1969,21 @@ void tier_up(std::uint64_t pc, bool from_loop) {
         tier_up_sync(pc, from_loop);
         return;
     }
-    {
-        SharedLock lock(g.map);
-        const MapEntry* entry = g.entries.find(pc);
-        if (!entry || !replaceable(*entry, 1)) return;
-        if (entry->region->counter)
-            std::atomic_ref<std::uint32_t>(*entry->region->counter).store(0x7fff'ffffu, std::memory_order_relaxed);
+    if (!queue_tier_up(g_tier_up, pc, from_loop, workers, kAsyncTierUpMaxQueue)) return;
+    if (host::ThreadHandle h = host::create_thread(tier_up_worker_main, nullptr, 512 * 1024,
+                                                   host::kThreadStackReservation, nullptr)) {
+        host::close_thread(h);
+    } else {
+        tier_up_worker_failed(g_tier_up);
     }
-    unsigned spawn = 0;
-    {
-        ExclusiveLock lock(g_tier_up.lock);
-        if (g_tier_up.stopping) return;
-        if (g_tier_up.queue.size() < kAsyncTierUpMaxQueue && g_tier_up.queued.insert(pc).second) {
-            g_tier_up.queue.emplace_back(pc, from_loop);
-            if (g_tier_up.started_threads < workers && g_tier_up.started_threads < g_tier_up.queue.size()) {
-                ++g_tier_up.started_threads;
-                spawn = 1;
-            }
-            g_tier_up.wake.notify_one();
-        }
-    }
-    if (spawn) {
-        if (host::ThreadHandle h = host::create_thread(tier_up_worker_main, nullptr, 512 * 1024,
-                                                       host::kThreadStackReservation, nullptr)) {
-            host::close_thread(h);
-        } else {
-            ExclusiveLock lock(g_tier_up.lock);
-            --g_tier_up.started_threads;
-        }
+}
+
+// Exercise admission and failed startup without racing the process-wide workers.
+void tier_up_rejection_for_tests(std::uint64_t pc, std::size_t capacity, void (*after_admission)(std::uint64_t)) {
+    AsyncTierUp state;
+    if (queue_tier_up(state, pc, false, 1, capacity)) {
+        if (after_admission) after_admission(pc);
+        tier_up_worker_failed(state);
     }
 }
 
@@ -2996,15 +3044,14 @@ void emit_leaf_return(x64::Assembler& a, int lr_host, x64::Label miss, x64::Labe
     else a.mov(64, x30, ptr(Gp::r15, x_disp(30)));
     a.cmp(32, field(offsetof(GuestContext, interrupt_pending)), 0);   // as host_callback_code
     a.jcc(x64::Cond::ne, interrupt);
-    a.test(64, x30, x30);
-    a.jcc(x64::Cond::z, miss);
     // Hardware RSB hit only when active (hw_rsb_free < kHwRsbEntries). When
     // off (the default), fall straight through into the tight byte-wrapped SW
     // RSB pop with zero taken branches and no redundant host_rsp reload.
-    const x64::Label try_hw_rsb = a.new_label(), sw_rsb = a.new_label(), hw_miss = a.new_label();
+    const x64::Label try_hw_rsb = a.new_label(), hw_miss = a.new_label();
     a.cmp(32, field(offsetof(GuestContext, hw_rsb_free)), static_cast<std::int32_t>(kHwRsbEntries));
     a.jcc(x64::Cond::b, try_hw_rsb);
-    a.bind(sw_rsb);
+    a.test(64, x30, x30);
+    a.jcc(x64::Cond::z, miss);
     a.movzx(32, Gp::rax, field(offsetof(GuestContext, rsb_top)), 8);
     a.alu(x64::Alu::sub, 8, Gp::rax, 1);
     a.lea(32, Gp::rdx, ptr(Gp::rax, Gp::rax, 1));
@@ -3013,6 +3060,10 @@ void emit_leaf_return(x64::Assembler& a, int lr_host, x64::Label miss, x64::Labe
     a.mov(8, field(offsetof(GuestContext, rsb_top)), Gp::rax);
     a.jmp(ptr(Gp::r15, Gp::rdx, 8, rsb + 8));   // the continuation expects the convention registers live
     a.bind(try_hw_rsb);
+    a.test(64, x30, x30);
+    a.jcc_short(x64::Cond::z, hw_miss);
+    a.test(32, x30, 3);   // includes kHwRsbPoison
+    a.jcc_short(x64::Cond::ne, hw_miss);
     a.mov(32, Gp::rax, field(offsetof(GuestContext, hw_rsb_free)));
     a.cmp(64, x30, ptr(Gp::r15, Gp::rax, 8, ctx_disp(offsetof(GuestContext, hw_rsb_guest))));
     a.jcc_short(x64::Cond::ne, hw_miss);
@@ -3022,7 +3073,6 @@ void emit_leaf_return(x64::Assembler& a, int lr_host, x64::Label miss, x64::Labe
     a.bind(hw_miss);
     a.mov(64, Gp::rsp, field(offsetof(GuestContext, host_rsp)));
     a.mov(32, field(offsetof(GuestContext, hw_rsb_free)), static_cast<std::int32_t>(kHwRsbEntries));
-    a.jmp(sw_rsb);
     a.bind(miss);
     a.mov(64, field(offsetof(GuestContext, pc)), x30);
     a.jmp(field(offsetof(GuestContext, stub_indirect_live)));

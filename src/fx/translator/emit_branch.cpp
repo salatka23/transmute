@@ -415,10 +415,12 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
         materialize_state(flags_, false, raw_ok);   // clobbers rax only
     }
     flags_ = FlagsState::ctx;
-    const bool direct_bounded = t.proven_bounded && !t.by_target;
+    // A proven index bound says nothing about changes to the table data.
+    // Always check the guest's computed target, including for image code.
     const bool target_pinned = t.by_target && pi.inst.rn < 31 && pinned(pi.inst.rn);
-    if (!direct_bounded && !target_pinned) load(64, Gp::rcx, val(pi.inst.rn));   // target
-    if (!t.by_target) load(direct_bounded && t.guard_index64 ? 64 : 32, Gp::rdx, val(t.index_reg));   // index
+    if (!target_pinned) load(64, Gp::rcx, val(pi.inst.rn));
+    const unsigned index_bits = t.guard_index64 ? 64 : 32;
+    if (!t.by_target) load(index_bits, Gp::rdx, val(t.index_reg));
     reset_cache(gc_);                            // clean (stored): the context holds every value
     reset_cache(vc_);
     forget_vec_zero();
@@ -435,54 +437,6 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
         return target >= 0 ? multiway_label(target)
                            : add_stub(Stub::K::direct_exit, FlagsState::ctx, dirty, plan_.table_pcs[t.first + k], -1, -1);
     };
-    if (direct_bounded) {
-        // Proven immutable image code + straight-line bound check: dispatch
-        // directly through a dense 4-byte host offset table in parallel with
-        // the guest table load. Guard 64-bit LSL indices whose upper 32 bits
-        // were not statically proven zero (`cmp rdx, count; jae generic`) and
-        // hoisted table pointers (`cmp xT, table_addr; jne generic`).
-        const bool has_guard = t.table_reg >= 0 || t.guard_index64;
-        x64::Label generic{};
-        if (has_guard) {
-            generic = cold ? add_stub(Stub::K::indirect_exit, FlagsState::ctx, dirty, 0,
-                                      static_cast<std::int32_t>(pi.inst.rn))
-                           : a_.new_label();
-        }
-        if (t.guard_index64) {
-            a_.cmp(64, Gp::rdx, static_cast<std::int32_t>(t.count));
-            a_.jcc(Cond::ae, generic);
-        }
-        if (t.table_reg >= 0) {
-            fixup_imm64(Gp::rax, t.table_addr);
-            const auto tv = val(static_cast<unsigned>(t.table_reg));
-            if (tv.is_reg()) a_.cmp(64, tv.r, Gp::rax);
-            else a_.cmp(64, Gp::rax, gmem(tv.g));
-            a_.jcc(Cond::ne, generic);
-        }
-        a_.lea(64, Gp::r8, x64::rip(ht.label));
-        a_.movsx(64, Gp::r9, ptr(Gp::r8, Gp::rdx, 4), 32);
-        a_.add(64, Gp::r9, Gp::r8);
-        a_.jmp(Gp::r9);
-        if (has_guard && !cold) {
-            a_.bind(generic);
-            const auto v = val(pi.inst.rn);
-            if (v.is_reg()) a_.mov(64, Gp::rcx, v.r);
-            else if (v.is_zero()) a_.mov_imm(Gp::rcx, 0);
-            else a_.mov(64, Gp::rcx, gmem(v.g));
-            exit_pins(dirty);
-            emit_indirect_jump();
-        }
-        ht.entries.resize(t.count);
-        for (std::uint32_t k = 0; k < t.count; ++k) {
-            const auto pc = plan_.table_pcs[t.first + k];
-            std::uint32_t same = k;
-            for (std::uint32_t j = 0; j < k && same == k; ++j)
-                if (plan_.table_pcs[t.first + j] == pc) same = j;
-            ht.entries[k] = same != k ? ht.entries[same] : case_label(k);
-        }
-        core_counters().tables.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
     const auto generic = cold ? add_stub(Stub::K::indirect_exit, FlagsState::ctx, dirty, 0,
                                          target_pinned ? static_cast<int>(pi.inst.rn) : -1)
                               : a_.new_label();
@@ -530,7 +484,7 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
         core_counters().tables.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    a_.cmp(32, Gp::rdx, static_cast<std::int32_t>(t.count));
+    a_.cmp(index_bits, Gp::rdx, static_cast<std::int32_t>(t.count));
     a_.jcc(Cond::ae, generic);
     a_.lea(64, Gp::r8, x64::rip(ht.label));
     a_.movsx(64, Gp::r9, ptr(Gp::r8, Gp::rdx, 8), 32);
@@ -736,6 +690,12 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
             a_.mov(32, Gp::rax, free_mem);
             a_.cmp(32, Gp::rax, static_cast<std::int32_t>(kHwRsbEntries));
             a_.jcc(Cond::ae, miss);
+            // Invalidation poisons saved PCs with 1. Never let a guest
+            // return to that value (or any invalid PC) consume a host frame.
+            a_.test(64, target, target);
+            a_.jcc(Cond::z, miss);
+            a_.test(32, target, 3);
+            a_.jcc(Cond::ne, miss);
             a_.cmp(64, target, ptr(Gp::r15, Gp::rax, 8, guest_disp));
             a_.jcc(Cond::ne, miss);
             a_.lea(32, Gp::rdx, ptr(Gp::rax, 1));

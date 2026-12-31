@@ -686,7 +686,7 @@ bool match_table(std::uint64_t br_pc, unsigned rn, const CodeSource& code, Table
     // xN == target_k, so any non-zero upper 32 bits in xI safely take the exact
     // fallback. This keeps wide-span Clang/LLVM switches compact and in-region.
     bool by_target = l.shift != 2 && l.shift != 3;
-    for (int j = ld + 1; j < static_cast<int>(kTableScan); ++j)
+    for (int j = ld; j < static_cast<int>(kTableScan); ++j)
         if (writes_scan(insts[j], fam_writes[j], ri)) by_target = true;
     // The table address: ADR xT (or ADRP+ADD) before the load, xT unchanged in
     // between; or, with no writer in the window, set up further back.
@@ -731,12 +731,10 @@ bool match_table(std::uint64_t br_pc, unsigned rn, const CodeSource& code, Table
                          kTableBoundScan + static_cast<unsigned>(ld - first), ri, &bpc, &b64);
     // Straight-line bound proof: immutable image code, base loaded in this
     // block, bound check found with no intervening branch/write to index/base.
-    // When the table register was hoisted before a loop (tdef < 0), keep
-    // indexed dispatch guarded by `cmp xT, m.table; jne generic` so the host
-    // table load runs in parallel with the guest table load instead of
-    // serializing behind it via by_target.
+    // A hoisted table address must survive the load itself as well as
+    // subsequent instructions. The bound never proves the table data immutable.
     bool rt_live = hoisted_table && rt != ri;
-    for (int j = ld + 1; j < static_cast<int>(kTableScan) && rt_live; ++j)
+    for (int j = ld; j < static_cast<int>(kTableScan) && rt_live; ++j)
         if (writes_scan(insts[j], fam_writes[j], rt)) rt_live = false;
     if (m.count > 0 && m.count <= kMaxTableEntries && bpc != 0 && bdef >= 0 && code.image_code(br_pc) &&
         (!hoisted_table || (!by_target && rt_live))) {
@@ -2027,9 +2025,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                                             : exit_live(plan.table_pcs[tbl.first + k]);
                     }
                     tbl.cases_flags_dead = !cases_live;
-                    out = (tbl.proven_bounded && tbl.table_reg < 0 && !tbl.guard_index64)
-                              ? cases_live
-                              : (strict_flags || cases_live || br_live(i));
+                    // Both dispatch forms in e_table_branch can miss even for
+                    // a proven index bound. The dynamic target may read NZCV.
+                    out = true;
                 } else {
                     out = strict_flags || (pi.inst.kind != Kind::ret && br_live(i));
                 }

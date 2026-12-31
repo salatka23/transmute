@@ -134,6 +134,41 @@ void check_results(const std::vector<coretest::RunResult>& results, const char* 
 
 } // namespace
 
+FX_TEST(real_core_counter_read_ordering) {
+    constexpr std::uint8_t fence[] = {0x0f, 0xae, 0xe8};
+    constexpr std::uint8_t rdtsc[] = {0x0f, 0x31};
+    for (bool inline_counter : {true, false}) {
+        for (const auto reg : {0xd53be020u, 0xd53be040u}) {   // CNTPCT, CNTVCT
+            for (unsigned variant = 0; variant < 3; ++variant) {
+                std::vector<std::uint32_t> words;
+                if (variant == 1) words.push_back(a64::kIsb);
+                const auto read = variant == 2 ? reg | 0x80u : reg;   // self-synchronized form
+                words.push_back(read);
+                words.push_back(read | 1u);
+                CoreProgram program(words);
+                auto ctx = coretest::test_context(6170);
+                system_set_inline_counter(inline_counter);
+                const bool tsc = system_detail::host().invariant_tsc && system_detail::timer_multiplier() != 0;
+                const auto res = program.run(ctx);
+                system_set_inline_counter(true);
+                FX_REQUIRE(res.ok && !res.interprets);
+                FX_CHECK(ctx.x[0] != 0);
+                if (variant == 2) FX_CHECK(ctx.x[1] >= ctx.x[0]);
+                const auto& code = program.machine().regions.front().code;
+                const auto first = std::search(code.begin(), code.end(), std::begin(fence), std::end(fence));
+                const auto tick = std::search(code.begin(), code.end(), std::begin(rdtsc), std::end(rdtsc));
+                FX_CHECK_EQ(tick != code.end(), tsc);
+                FX_CHECK_EQ(first != code.end(), variant != 0);
+                if (variant == 0 || first == code.end()) continue;
+                if (tsc) FX_CHECK(first < tick);
+                const auto second = std::search(first + 3, code.end(), std::begin(fence), std::end(fence));
+                FX_CHECK_EQ(second != code.end(), variant == 2);
+                if (tsc && variant == 2) FX_CHECK(first + 3 == tick);
+            }
+        }
+    }
+}
+
 FX_TEST(real_core_cas_join_barrier) {
     if (system_detail::legacy_ordering()) return;
     for (unsigned variant = 0; variant < 5; ++variant) {

@@ -25,19 +25,13 @@ void cvtt(FpEmit& e, bool dbl, Gp g, Xmm x, unsigned bits) {
     else e.as.cvttss2si(g, x, bits);
 }
 
-// Sets MXCSR.IE (A64 IOC) without changing any register but `scratch`.
-void raise_invalid(FpEmit& e, Xmm scratch) {
-    e.ones(scratch);
-    e.ucomi(false, scratch, scratch, true);
-}
-
 // g = A64 saturating truncation of lane 0 of x (single or double) to an
-// `ibits` integer: NaN -> 0, out of range -> the nearest bound. Branches
-// only off the in-range path. Emits labels: every operand must already be
+// `ibits` integer: NaN -> 0, out of range -> the nearest bound.
+// Emits labels: every operand must already be
 // allocated. Clobbers EFLAGS (the caller has called clobber_host_flags()).
 // When EmitContext::can_defer_cold() is available, the rare NaN/overflow
 // fixup is emitted out-of-line in the cold section so the hot path is 3-4 insns.
-void cvtt_scalar(FpEmit& e, bool dbl, Xmm x, Gp g, unsigned ibits, bool uns, Gp gt, Xmm tc, Xmm tx) {
+void cvtt_scalar(FpEmit& e, bool dbl, Xmm x, Gp g, unsigned ibits, bool uns, Gp gt, Xmm tc) {
     auto& a = e.as;
     const Label done = a.new_label();
     const bool defer = e.ctx.can_defer_cold();
@@ -98,107 +92,64 @@ void cvtt_scalar(FpEmit& e, bool dbl, Xmm x, Gp g, unsigned ibits, bool uns, Gp 
         a.bind(done);
         return;
     }
-    if (ibits == 32) {
-        cvtt(e, dbl, g, x, 64);
-        a.mov(32, gt, g);
-        a.cmp(64, gt, g);
-        if (defer) {
-            const Label cold = a.new_label();
-            a.jcc(Cond::ne, cold);
-            a.bind(done);
-            e.ctx.defer_cold([as, avx, dbl, x, g, gt, tc, cold, done] {
-                as->bind(cold);
-                if (avx) as->vex_rr(vex_of(op::xorps), false, x64::id(tc), x64::id(tc), x64::id(tc));
-                else as->sse_raw(op::xorps, false, x64::id(tc), x64::id(tc));
-                as->sse_raw(dbl ? op::ucomisd : op::ucomiss, false, x64::id(x), x64::id(tc));
-                as->mov_imm(g, 0xffffffffu);
-                as->mov_imm(gt, 0);
-                as->cmov(Cond::be, 32, g, gt);
-                if (avx) as->vex_rr(vex_of(op::pcmpeqd), false, x64::id(tc), x64::id(tc), x64::id(tc));
-                else as->sse_raw(op::pcmpeqd, false, x64::id(tc), x64::id(tc));
-                as->sse_raw(op::comiss, false, x64::id(tc), x64::id(tc));
-                as->jmp(done);
-            });
-            return;
-        }
-        a.jcc_short(Cond::e, done);
-        // Out of [0, 2^32): positive -> UINT32_MAX, negative or NaN -> 0.
-        e.zero(tc);
-        e.ucomi(dbl, x, tc, false);
-        a.mov_imm(g, 0xffffffffu);
-        a.mov_imm(gt, 0);
-        a.cmov(Cond::be, 32, g, gt);
-        raise_invalid(e, tc);
-        a.bind(done);
-        return;
-    }
-    if (defer) {
-        const Label cold = a.new_label();
-        cvtt(e, dbl, g, x, 64);
-        a.test(64, g, g);
-        a.jcc(Cond::s, cold);
-        a.bind(done);
-        e.ctx.defer_cold([as, avx, dbl, x, g, gt, tc, tx, cold, done] {
-            const Label zero_l = as->new_label(), sat_l = as->new_label(), raise_l = as->new_label();
-            as->bind(cold);
-            as->mov_imm(gt, dbl ? 0x43e0000000000000ULL : 0x5f000000ULL);   // 2^63
-            if (dbl) {
-                if (avx) as->vex_rr(VexOp{1, 1, 0x6e, true}, false, x64::id(tc), 0, x64::id(gt));
-                else as->movq(tc, gt);
-            } else {
-                if (avx) as->vex_rr(VexOp{1, 1, 0x6e, false}, false, x64::id(tc), 0, x64::id(gt));
-                else as->movd(tc, gt);
+    // An unsigned comparison of the raw bits admits exactly [0, limit)
+    // (except -0). W results use a signed 64-bit conversion throughout.
+    // For X, subtract 2^63 *only* in [2^63, 2^64), where it is exact.
+    const unsigned es = dbl ? 64 : 32;
+    const auto limit = e.kscalar(es, pow2_bits(es, ibits == 32 ? 32 : 63));
+    const auto minus_one = e.kscalar(es, FpEmit::sign_bits(es) | pow2_bits(es, 0));
+    const auto two64 = ibits == 64 ? e.kscalar(es, pow2_bits(es, 64)) : Mem{};
+    const Label convert = a.new_label();
+    const auto fixup = [=] {
+        const Label zero = as->new_label(), invalid = as->new_label();
+        const auto cmp = dbl ? op::ucomisd : op::ucomiss;
+        as->sse_raw(cmp, false, x64::id(x), minus_one);
+        as->jcc_short(Cond::be, zero);   // x <= -1 or NaN: IOC only
+        as->test(es, gt, gt);
+        as->jcc(Cond::s, convert);       // -1 < x <= -0: let CVTT set IXC
+        if (ibits == 64) {
+            const Label sat = as->new_label();
+            as->sse_raw(cmp, false, x64::id(x), two64);
+            as->jcc_short(Cond::ae, sat);
+            const auto sub = dbl ? op::subsd : op::subss;
+            if (avx) as->vex_rm(vex_of(sub), false, x64::id(tc), x64::id(x), limit);
+            else {
+                as->movaps(tc, x);
+                as->sse(sub, tc, limit);
             }
-            as->sse_raw(dbl ? op::ucomisd : op::ucomiss, false, x64::id(x), x64::id(tc));
-            as->jcc_short(Cond::b, zero_l);   // below 2^63 or unordered
-            if (avx) {
-                as->vex_rr(vex_of(dbl ? op::subsd : op::subss), false, x64::id(tx), x64::id(x), x64::id(tc));
-            } else {
-                if (tx != x) as->movaps(tx, x);
-                as->sse_raw(dbl ? op::subsd : op::subss, false, x64::id(tx), x64::id(tc));
-            }
-            if (dbl) as->cvttsd2si(g, tx, 64);
-            else as->cvttss2si(g, tx, 64);
-            as->test(64, g, g);
-            as->jcc_short(Cond::s, sat_l);
+            if (dbl) as->cvttsd2si(g, tc, 64);
+            else as->cvttss2si(g, tc, 64);
             as->btc(64, g, 63);
             as->jmp(done);
-            as->bind(sat_l);
-            as->mov_imm(g, ~0ULL);
-            as->jmp_short(raise_l);
-            as->bind(zero_l);
-            as->mov_imm(g, 0);
-            as->bind(raise_l);
-            if (avx) as->vex_rr(vex_of(op::pcmpeqd), false, x64::id(tc), x64::id(tc), x64::id(tc));
-            else as->sse_raw(op::pcmpeqd, false, x64::id(tc), x64::id(tc));
-            as->sse_raw(op::comiss, false, x64::id(tc), x64::id(tc));
-            as->jmp(done);
+            as->bind(sat);
+        }
+        as->mov_imm(g, ibits == 64 ? ~0ULL : 0xffffffffu);
+        as->jmp_short(invalid);
+        as->bind(zero);
+        as->mov_imm(g, 0);
+        as->bind(invalid);
+        // COMISS on a quiet NaN raises IE without disturbing other flags.
+        if (avx) as->vex_rr(vex_of(op::pcmpeqd), false, x64::id(tc), x64::id(tc), x64::id(tc));
+        else as->sse_raw(op::pcmpeqd, false, x64::id(tc), x64::id(tc));
+        as->sse_raw(op::comiss, false, x64::id(tc), x64::id(tc));
+        as->jmp(done);
+    };
+    if (dbl) e.movq(gt, x);
+    else e.movd(gt, x);
+    a.cmp(es, gt, limit);
+    if (defer) {
+        const Label cold = a.new_label();
+        a.jcc(Cond::ae, cold);
+        e.ctx.defer_cold([as, cold, fixup] {
+            as->bind(cold);
+            fixup();
         });
-        return;
+    } else {
+        a.jcc(Cond::b, convert);
+        fixup();
     }
-    const Label zero_l = a.new_label(), sat_l = a.new_label(), raise_l = a.new_label();
+    a.bind(convert);
     cvtt(e, dbl, g, x, 64);
-    a.test(64, g, g);
-    a.jcc_short(Cond::ns, done);
-    // NaN, x <= -1 or x >= 2^63.
-    a.mov_imm(gt, dbl ? 0x43e0000000000000ULL : 0x5f000000ULL);   // 2^63
-    if (dbl) e.movq(tc, gt);
-    else e.movd(tc, gt);
-    e.ucomi(dbl, x, tc, false);
-    a.jcc_short(Cond::b, zero_l);   // below 2^63 or unordered
-    e.op(dbl ? op::subsd : op::subss, tx, x, tc);   // exact
-    cvtt(e, dbl, g, tx, 64);
-    a.test(64, g, g);
-    a.jcc_short(Cond::s, sat_l);
-    a.btc(64, g, 63);
-    a.jmp_short(done);
-    a.bind(sat_l);
-    a.mov_imm(g, ~0ULL);
-    a.jmp_short(raise_l);
-    a.bind(zero_l);
-    a.mov_imm(g, 0);
-    a.bind(raise_l);
-    raise_invalid(e, tc);
     a.bind(done);
 }
 
@@ -261,14 +212,18 @@ bool f2i_scalar(FpEmit& e, const Inst& in) {
     auto& a = e.as;
     Shape s = in.sh;
     Xmm x = e.vec(in.rn);
-    const Xmm T[4] = {e.tmp(), e.tmp(), e.tmp(), e.tmp()};
-    e.const_gpr();   // before internal labels
-    if (s.es == 16) {
-        e.cvtph2ps(T[3], x);
-        x = T[3];
-        s.es = 32;
+    // FCVTZS W/X, S/D needs only the source XMM, even in the cold fixup.
+    Xmm T[4]{};
+    if (!in.gpr || in.is_unsigned || in.fbits || in.rnd != Rnd::z || s.es == 16) {
+        for (auto& t : T) t = e.tmp();
+        e.const_gpr();   // before internal labels
+        if (s.es == 16) {
+            e.cvtph2ps(T[3], x);
+            x = T[3];
+            s.es = 32;
+        }
+        x = prepare_f2i(e, in, s, x, T);
     }
-    x = prepare_f2i(e, in, s, x, T);
     const unsigned ibits = in.gpr ? in.ibits : (in.sh.es == 16 ? 32 : in.sh.es);
     const Gp gt = e.gtmp();
     Gp g;
@@ -280,7 +235,7 @@ bool f2i_scalar(FpEmit& e, const Inst& in) {
         d = e.dest(in.rd);
     }
     e.ctx.clobber_host_flags();
-    cvtt_scalar(e, s.dbl(), x, g, ibits, in.is_unsigned, gt, T[0], T[1]);
+    cvtt_scalar(e, s.dbl(), x, g, ibits, in.is_unsigned, gt, T[0]);
     if (in.gpr) return true;
     if (in.sh.es == 16) {   // saturate to 16 bits
         if (in.is_unsigned) {
@@ -324,18 +279,23 @@ void emit_f2i_s32_cold_exact(x64::Assembler* as, Xmm dst, Xmm x, Xmm t0, Xmm t1,
     as->vex_rr(vex_of(op::pand), false, x64::id(dst), x64::id(t0), x64::id(t1));
 }
 
-// Exact AVX unsigned 32-bit float->int conversion (cold fallback for NaN,
-// negative, >= 2^31, or non-RN FPCR.RMode). Leaves `x` untouched unless `dst == x`.
-void emit_f2i_u32_cold_exact(x64::Assembler* as, Xmm dst, Xmm x, Xmm t0, Xmm t1, Xmm t2, const Mem& two31_mem,
-                             bool round_rn) {
+// Keep (-1, 0) for CVTT's inexact flag. Turn x <= -1 into NaN so CVTT
+// raises invalid and produces INT_MIN, which the bias XOR maps to zero.
+// MINPS(2^32, x) preserves NaNs and keeps the bias subtraction exact even
+// on huge inputs. Only the ordered upper bound saturates to UINT32_MAX.
+void emit_f2i_u32_avx(x64::Assembler* as, Xmm dst, Xmm x, Xmm t0, Xmm t1, Xmm t2, const Mem& two31_mem,
+                      const Mem& minus_one, const Mem& two32, bool round_rn) {
     Xmm src = x;
     if (round_rn) {
         as->vex_rr(vex_of(op::roundps), false, x64::id(t2), 0, x64::id(x));
         as->db(0x00);   // RN (ties to even), exact
         src = t2;
     }
-    as->vex_rr(vex_of(op::xorps), false, x64::id(t0), x64::id(t0), x64::id(t0));
-    as->vex_rr(vex_of(op::maxps), false, x64::id(t1), x64::id(src), x64::id(t0));
+    as->vex_rm(vex_of(op::cmpps), false, x64::id(t0), x64::id(src), minus_one, 1);
+    as->db(pred_le);
+    as->vex_rr(vex_of(op::orps), false, x64::id(t0), x64::id(t0), x64::id(src));
+    as->vex_rm(vex_of(op::movups), false, x64::id(t1), 0, two32);
+    as->vex_rr(vex_of(op::minps), false, x64::id(t1), x64::id(t1), x64::id(t0));
     as->vex_rm(vex_of(op::cmpps), false, x64::id(t2), x64::id(t1), two31_mem, 1);
     as->db(pred_nlt);
     as->vex_rm(vex_of(op::andps), false, x64::id(t0), x64::id(t2), two31_mem);
@@ -345,7 +305,7 @@ void emit_f2i_u32_cold_exact(x64::Assembler* as, Xmm dst, Xmm x, Xmm t0, Xmm t1,
     as->db(31);
     as->vex_rr(vex_of(op::pxor), false, x64::id(t0), x64::id(t0), x64::id(t2));
     as->vex_rm(vex_of(op::cmpps), false, x64::id(t1), x64::id(t1), two31_mem, 1);
-    as->db(pred_nlt);
+    as->db(pred_ge_os);
     as->vex_rr(vex_of(op::por), false, x64::id(dst), x64::id(t0), x64::id(t1));
 }
 
@@ -364,6 +324,9 @@ bool f2i_vector(FpEmit& e, const Inst& in) {
         x = T[3];
     }
     constexpr std::uint32_t two31 = 0x4f000000u;
+    const bool u32 = in.is_unsigned && s.es == 32;
+    const Mem minus_one = u32 ? e.ksplat(32, 0xbf800000u) : Mem{};
+    const Mem two32 = u32 ? e.ksplat(32, 0x4f800000u) : Mem{};
     // Signed/unsigned 32-bit FCVTZ[SU] / FCVTN[SU] fast path (AVX, 128-bit
     // result): x86 vcvttps2dq / vcvtps2dq (when FPCR.RMode == RN) are already
     // bit-exact and flag-exact whenever every lane is ordered and < 2^31
@@ -408,9 +371,9 @@ bool f2i_vector(FpEmit& e, const Inst& in) {
         e.as.bind(done);
         auto* const as = &e.as;
         const Xmm t0 = T[0], t1 = T[1], t2 = T[2];
-        e.ctx.defer_cold([as, cold, done, d, x, t0, t1, t2, two31_mem, is_rn, uns]() {
+        e.ctx.defer_cold([=]() {
             as->bind(cold);
-            if (uns) emit_f2i_u32_cold_exact(as, d, x, t0, t1, t2, two31_mem, is_rn);
+            if (uns) emit_f2i_u32_avx(as, d, x, t0, t1, t2, two31_mem, minus_one, two32, is_rn);
             else emit_f2i_s32_cold_exact(as, d, x, t0, t1, t2, two31_mem, is_rn);
             as->jmp(done);
         });
@@ -423,8 +386,8 @@ bool f2i_vector(FpEmit& e, const Inst& in) {
         const Gp g0 = e.gtmp(), g1 = e.gtmp(), gt = e.gtmp();
         const Xmm d = e.dest(in.rd);
         e.ctx.clobber_host_flags();
-        cvtt_scalar(e, true, x, g0, 64, in.is_unsigned, gt, T[0], T[1]);
-        cvtt_scalar(e, true, hi, g1, 64, in.is_unsigned, gt, T[0], T[1]);
+        cvtt_scalar(e, true, x, g0, 64, in.is_unsigned, gt, T[0]);
+        cvtt_scalar(e, true, hi, g1, 64, in.is_unsigned, gt, T[0]);
         e.movq(d, g0);
         if (e.avx()) {
             e.as.vex_rr(VexOp{1, 3, 0x22, true}, false, x64::id(d), x64::id(d), x64::id(g1));
@@ -453,27 +416,20 @@ bool f2i_vector(FpEmit& e, const Inst& in) {
         final_op(e, in.rd, w, op::pand, T[0], T[1], true);
         return true;
     }
-    // Unsigned: clamp below at 0 (NaN -> 0), bias values >= 2^31.
     const Xmm A = T[1], C = T[0], B = T[2], R = T[3];
-    if (e.avx()) {   // the 2^31 constant folded from the pool
-        const Opnd k31 = Opnd::at(e.ksplat(32, two31));
-        e.zero(C);
-        e.op(op::maxps, A, x, C);
-        e.op_i(op::cmpps, B, A, k31, pred_nlt);   // big lanes (A is not NaN)
-        e.op(op::andps, C, B, k31);
-        e.op(op::subps, A, A, C);
-        e.un(op::cvttps2dq, R, A);
-        e.pslld(B, B, 31);
-        e.op(op::pxor, R, R, B);
-        e.op_i(op::cmpps, C, A, k31, pred_nlt);   // >= 2^32 -> UINT32_MAX
-        final_op(e, in.rd, w, op::por, R, C, true);
+    if (e.avx()) {
+        emit_f2i_u32_avx(&e.as, R, x, C, A, B, e.ksplat(32, two31), minus_one, two32, false);
+        e.commit(in.rd, R, w);
         return true;
     }
-    e.zero(C);
-    e.op(op::maxps, A, x, C);                 // x dead from here
-    e.splat(32, C, two31);
-    e.op_i(op::cmpps, B, C, A, pred_le);      // big lanes
-    e.op(op::andps, C, C, B);
+    // Same classification as emit_f2i_u32_avx, with SSE predicates.
+    const auto k31 = Opnd::at(e.ksplat(32, two31));
+    e.op_i(op::cmpps, C, x, Opnd::at(minus_one), pred_le);
+    e.op(op::orps, C, C, x);
+    e.un(op::movups, A, Opnd::at(two32));
+    e.op(op::minps, A, A, C);
+    e.op_i(op::cmpps, B, A, k31, pred_nlt);
+    e.op(op::andps, C, B, k31);
     e.op(op::subps, A, A, C);
     e.un(op::cvttps2dq, R, A);
     e.pslld(B, B, 31);

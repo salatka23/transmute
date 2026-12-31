@@ -6,6 +6,7 @@
 // the exact architectural FPSR in ctx.fpsr, and its changes to ctx.fpsr and
 // ctx.fpcr must be what the guest sees next.
 
+#include "fx/runtime/fp_boundary.hpp"
 #include "fx/runtime/tests/test_support.hpp"
 #include "fx/testing/test.hpp"
 
@@ -439,6 +440,42 @@ FX_TEST(fp_boundary_host_entry) {
     Boundary boundary;
     run_scenarios(pc, boundary);
     unregister_host_entry(callee);
+    set_region_factory(pc, nullptr);
+}
+
+FX_TEST(fp_boundary_emitted_restore_preserves_de) {
+    init();
+    GuestCode code({});
+    const auto pc = code.at(0);
+    set_region_factory(pc, [&](std::uint64_t) {
+        RegionBuilder b(pc);
+        b.entry(pc);
+        auto& a = b.as();
+        const auto scratch = ptr(Gp::r15, x_disp(6));
+        rt::emit_fp_state_to_context(a, scratch);
+        // Model a host that changed FPCR and left unrelated flags in MXCSR.
+        a.mov(32, ptr(Gp::r15, d_fpcr), kFpcrRz | kFpcrFz);
+        a.ldmxcsr(ptr(Gp::r15, x_disp(5)));
+        rt::emit_fp_state_from_context(a, scratch);
+        a.stmxcsr(ptr(Gp::r15, x_disp(1)));
+        emit_mrs_fpsr(a, 2);
+        b.return_via_x30();
+        return b.finish();
+    });
+    GuestContext& ctx = ensure_thread_context();
+    const unsigned saved = _mm_getcsr();
+    for (unsigned de : {0u, 2u}) {
+        ctx.fpcr = 0;
+        ctx.fpsr = kIdc | kIxc | kDzc | 0x08000000u;
+        ctx.x[1] = 0;
+        ctx.x[5] = 0x1f80u | de | 0x09u;   // host IE and OE must be discarded
+        call_guest_prepared(ctx, pc);
+        FX_CHECK_EQ(ctx.x[1], 0x1f80u | (3u << 13) | 0x8040u | de | 0x24u);
+        FX_CHECK_EQ(ctx.x[2], kIdc | kIxc | kDzc | 0x08000000u);
+        FX_CHECK_EQ(ctx.fp_mxcsr_live, 0u);
+        FX_CHECK_EQ(_mm_getcsr(), saved);
+    }
+    ctx.fpcr = ctx.fpsr = 0;
     set_region_factory(pc, nullptr);
 }
 

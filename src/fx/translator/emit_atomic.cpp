@@ -677,6 +677,12 @@ unsigned emit_store_exclusive(EmitContext& ctx, const Excl& e) {
     return 1;
 }
 
+// Zero-extends the old value LOCK XADD left in r. The 32-bit form writes the
+// whole register, so only the byte and halfword forms need an instruction.
+void zero_extend_xadd(x64::Assembler& a, unsigned bytes, Gp r) {
+    if (bytes < 4) zero_extend(a, bytes, r);
+}
+
 // ---- fused LL/SC loops -------------------------------------------------------------
 
 // ldxr; <alu>; stxr; cbnz [; mov]* [; dmb]
@@ -707,7 +713,7 @@ unsigned fuse_alu(EmitContext& ctx, const Excl& ld, const AluDecode& alu, const 
         ctx.mark_may_fault();
         a.lock();
         a.xadd(bits_of(bytes), mem_at(address), old);
-        zero_extend(a, bytes, old);
+        zero_extend_xadd(a, bytes, old);
         a.add(width, operand, old);   // operand := new value
         clear_reservation_if_set(a);
         emit_flags_op(ctx, apply_trailing(ctx, tr, finals, copies));
@@ -784,7 +790,7 @@ unsigned fuse_alu_flags(EmitContext& ctx, const Excl& ld, const AluDecode& alu, 
     ctx.mark_may_fault();
     a.lock();
     a.xadd(bits_of(bytes), mem_at(address), old);
-    zero_extend(a, bytes, old);
+    zero_extend_xadd(a, bytes, old);
     clear_reservation_if_set(a);
     if (need_old) a.mov(64, fresh, old);
     const Alu op = sub ? Alu::sub : Alu::add;
@@ -817,11 +823,12 @@ unsigned fuse_exchange(EmitContext& ctx, const Excl& ld, const Excl& st, Trailin
         ctx.mark_may_fault();
         a.lock();
         a.xadd(bits_of(bytes), mem_at(address), old);
+        zero_extend_xadd(a, bytes, old);
     } else {
         ctx.mark_may_fault();
         a.xchg(bits_of(bytes), mem_at(address), old);
+        zero_extend(a, bytes, old);
     }
-    zero_extend(a, bytes, old);
     clear_reservation_if_set(a);
     emit_flags_op(ctx, apply_trailing(ctx, tr, finals, copies));
     finals.emit(ctx);
@@ -1234,7 +1241,7 @@ unsigned emit_lse_rmw(EmitContext& ctx, std::span<const std::uint32_t> words, un
             return tail.finish(ctx);
         }
         a.xadd(bits, mem_at(address), value);
-        zero_extend(a, bytes, value);
+        zero_extend_xadd(a, bytes, value);
         return tail.finish(ctx);
     }
     if (rt == 31 && opc <= 3) {   // STCLR / STEOR / STSET

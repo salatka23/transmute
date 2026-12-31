@@ -269,12 +269,12 @@ private:
     // entries. Reads that hit "borrow" the register (read-only, not free) for
     // the rest of the instruction.
     struct RegCache {
-        std::int8_t host[32];      // guest -> host register id, or -1
-        std::int8_t guest[16];     // host register id -> guest, or -1
-        std::uint32_t used[16];    // LRU stamps
-        std::uint32_t mask;        // hosts holding an entry
-        std::uint32_t dirty;       // hosts whose value is not yet stored to the context (write-back)
-        std::uint32_t gen;         // incremented only when host->guest mapping changes
+        std::int8_t host[32]{};      // guest -> host register id, or -1
+        std::int8_t guest[16]{};     // host register id -> guest, or -1
+        std::uint32_t used[16]{};    // LRU stamps
+        std::uint32_t mask{};        // hosts holding an entry
+        std::uint32_t dirty{};       // hosts whose value is not yet stored to the context (write-back)
+        std::uint32_t gen = 0;       // incremented only when host->guest mapping changes
     };
     void cache_clear();
     // Write-back: destinations stay dirty in their register until a point where

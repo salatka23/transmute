@@ -1337,12 +1337,16 @@ FX_TEST(process_exit_detects_a_lock_left_by_a_terminated_thread) {
 }
 
 // ---- tiering -------------------------------------------------------------------------------
+namespace transmute::fx::rt {
+void tier_up_rejection_for_tests(std::uint64_t pc, std::size_t capacity, void (*after_admission)(std::uint64_t));
+}
+
 namespace {
 
 // A tier-0 region at pc: counts entries (dec [rip+counter]; jz -> tier_up
 // exit), then x0 += add; ret through the RSB. The counter's rel32 initially
 // addresses a slot at the end of the code (the runtime repoints it).
-TranslatedRegion tier0_region(std::uint64_t pc, std::int32_t add) {
+TranslatedRegion tier0_region(std::uint64_t pc, std::int32_t add, unsigned scale = 1) {
     RegionBuilder b(pc);
     b.entry(pc);
     auto& a = b.as();
@@ -1360,7 +1364,8 @@ TranslatedRegion tier0_region(std::uint64_t pc, std::int32_t add) {
     a.jmp(ptr(Gp::r15, d_stub_exit));
     a.align(4);
     const auto slot = static_cast<std::uint32_t>(a.size());
-    a.dd(3);
+    a.dd(3);   // a stale initial value, ignored on installation
+    a.dd(scale);
     b.cover(pc, pc + 8);
     TranslatedRegion r = b.finish();
     const auto rel = static_cast<std::int32_t>(slot) - static_cast<std::int32_t>(counter + 4);
@@ -1381,6 +1386,68 @@ TranslatedRegion tier1_region(std::uint64_t pc, std::int32_t add) {
 }
 
 } // namespace
+
+FX_TEST(tier_up_installs_current_counter_policy) {
+    init();
+    GuestCode code({});
+    GuestModule module{};
+    module.base = module.text_begin = code.base();
+    module.size = 0x1000;
+    module.text_end = module.base + module.size;
+    set_fake_module(&module);
+    const auto threshold = rt::jit_translate_options().tier_threshold;
+    unsigned index = 0;
+    for (const bool cached : {false, true}) {
+        for (const bool loop : {false, true}) {
+            for (const unsigned scale : {1u, 16u}) {
+                const auto pc = code.at(4 * index++);
+                auto region = tier0_region(pc, 1, scale);
+                const auto field = region.tier_counter;
+                if (loop) region.tier_counter = 0;   // leave the decrement pointing at the embedded slot
+                const auto factory = [region](std::uint64_t) { return region; };
+                if (cached) set_cached_region(pc, factory);
+                else set_region_factory(pc, factory);
+                const auto* host = rt::translate_and_install(pc);
+                set_cached_region(pc, nullptr);
+                set_region_factory(pc, nullptr);
+                FX_CHECK(host != nullptr);
+                if (!host) continue;
+                const auto* counter = static_cast<const std::uint32_t*>(rel32_target(host, field));
+                const auto expected = scale == 16 && threshold > 0x07ffffffu ? 0x7fffffffu : scale * threshold;
+                FX_CHECK_EQ(*counter, expected);
+                FX_CHECK_EQ(counter == reinterpret_cast<const std::uint32_t*>(
+                    static_cast<const std::uint8_t*>(host) + region.tier_counter_slot), loop);
+                rt::tier_up_rejection_for_tests(pc, 0, nullptr);   // queue full
+                FX_CHECK_EQ(*counter, 256u);
+                rt::tier_up_rejection_for_tests(pc, 1, nullptr);   // only worker failed to start
+                FX_CHECK_EQ(*counter, 256u);
+            }
+        }
+    }
+    set_fake_module(nullptr);
+}
+
+FX_TEST(tier_up_failed_worker_leaves_replacement_counter_alone) {
+    init();
+    GuestCode code({});
+    const auto pc = code.base();
+    set_region_factory(pc, [](std::uint64_t at) { return tier0_region(at, 1, 16); });
+    const auto field = tier0_region(pc, 1).tier_counter;
+    const auto* original = rt::translate_and_install(pc);
+    FX_REQUIRE(original != nullptr);
+    const auto initial = *static_cast<const std::uint32_t*>(rel32_target(original, field));
+    rt::tier_up_rejection_for_tests(pc, 1, [](std::uint64_t at) {
+        const auto* host = rt::find_entry(at);
+        FX_REQUIRE(host != nullptr);
+        FX_CHECK_EQ(*static_cast<const std::uint32_t*>(rel32_target(host, tier0_region(at, 1).tier_counter)), 0x7fffffffu);
+        invalidate_guest_code(at, 4);
+        FX_CHECK(rt::translate_and_install(at) != nullptr);
+    });
+    set_region_factory(pc, nullptr);
+    const auto* replacement = rt::find_entry(pc);
+    FX_REQUIRE(replacement != nullptr && replacement != original);
+    FX_CHECK_EQ(*static_cast<const std::uint32_t*>(rel32_target(replacement, field)), initial);
+}
 
 FX_TEST(tier_up_replaces_entries_links_lookup_and_rsb) {
     init();

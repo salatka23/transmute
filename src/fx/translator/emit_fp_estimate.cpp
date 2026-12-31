@@ -31,19 +31,47 @@ bool emit_step(FpEmit& e, const Inst& in) {
     const Shape s = in.sh;
     const bool dbl = s.dbl();
     const bool rsqrt = in.k == K::frsqrts;
-    const Xmm a = e.vec(in.rn), b = e.vec(in.rm);
-    const Xmm t = e.tmp(), c = e.tmp(), un = e.tmp(), nn = e.tmp();
-    load_const(e, s, t, rsqrt ? 3.0 : 2.0);
-    e.fma(FmaKind::fnmadd, FmaForm::f231, dbl, s.scalar, t, a, b);
-    if (rsqrt) {
-        load_const(e, s, c, 0.5);
-        e.op(s.pick(fops::mul), t, t, c);
+    Xmm a = e.vec(in.rn), b = e.vec(in.rm);
+    const Xmm x = e.tmp(), y = e.tmp(), t = e.tmp(), mask = e.tmp();
+    if (!s.scalar && !s.q) {
+        e.movq(x, a);
+        e.movq(y, b);
+        a = x;
+        b = y;
     }
-    e.op_i(s.pick(fops::cmp), un, t, t, pred_unord);
-    e.op_i(s.pick(fops::cmp), nn, a, b, pred_unord);
-    e.op(s.pick(fops::andn), nn, nn, un);           // NaN from inf * 0
-    load_const(e, s, c, rsqrt ? 1.5 : 2.0);
-    e.blend(dbl, t, t, c, nn, un);
+    // Replace both factors by zero for ordered zero products, including
+    // DAZ inputs. Fixing up inf * 0 after the FMA would leave IOC set.
+    const auto cmp = s.pick(fops::cmp);
+    e.zero(t);
+    e.op_i(cmp, mask, a, t, pred_eq);
+    e.op_i(cmp, t, b, t, pred_eq);
+    e.op(op::orps, mask, mask, t);
+    e.op_i(cmp, t, a, b, pred_unord);
+    e.op(op::andnps, mask, t, mask);
+    e.op(op::andnps, x, mask, a);
+    e.op(op::andnps, y, mask, b);
+    if (rsqrt) {
+        // For |x| >= 1, halve x exactly before the FMA to avoid overflow.
+        // For |x| < 1, 3 - x*y cannot overflow, and cancellation near 3
+        // cannot yield a nonzero subnormal. Halving afterwards is exact
+        // and avoids rounding or flushing a tiny input before the FMA.
+        const auto one = e.ksplat(s.es, fconst(s.es, 1.0));
+        const auto half = e.ksplat(s.es, fconst(s.es, 0.5));
+        const auto blend = dbl ? vop::vblendvpd : vop::vblendvps;
+        e.op(op::andps, mask, x, Opnd::at(e.ksplat(s.es, FpEmit::abs_bits(s.es))));
+        e.op_i(cmp, mask, mask, Opnd::at(one), pred_nlt_uq);
+        e.un(op::movups, t, Opnd::at(one));
+        e.as.vex_is4(blend, t, t, half, mask);
+        e.op(s.pick(fops::mul), x, x, t);
+        e.op(s.pick(fops::mul), t, t, Opnd::at(e.ksplat(s.es, fconst(s.es, 3.0))));
+        e.fma(FmaKind::fnmadd, FmaForm::f231, dbl, s.scalar, t, x, y);
+        e.un(op::movups, x, Opnd::at(half));
+        e.as.vex_is4(blend, mask, x, one, mask);
+        e.op(s.pick(fops::mul), t, t, mask);
+    } else {
+        load_const(e, s, t, 2.0);
+        e.fma(FmaKind::fnmadd, FmaForm::f231, dbl, s.scalar, t, x, y);
+    }
     e.commit(in.rd, t, s.width());
     return true;
 }

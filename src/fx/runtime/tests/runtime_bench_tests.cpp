@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 #include <vector>
 
 using namespace rtt;
@@ -58,6 +59,41 @@ TranslatedRegion loop_region(std::uint64_t pc, bool indirect) {
 DWORD WINAPI empty_thread(void*) { return 0; }
 
 } // namespace
+
+// What the numbers below were measured with: the CPUs this process may run on
+// and every TRANSMUTE_FX* setting it inherited.
+FX_TEST(bench_configuration) {
+    ULONG length = 0;
+    GetSystemCpuSetInformation(nullptr, 0, &length, GetCurrentProcess(), 0);
+    std::vector<std::uint8_t> buffer(length);
+    FX_REQUIRE(GetSystemCpuSetInformation(reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(buffer.data()), length, &length,
+                                          GetCurrentProcess(), 0));
+    unsigned logical = 0, per_class[256] = {};
+    for (ULONG at = 0; at < length;) {
+        const auto& info = *reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + at);
+        if (info.Type == CpuSetInformation) {
+            ++logical;
+            ++per_class[info.CpuSet.EfficiencyClass];
+        }
+        at += info.Size;
+    }
+    DWORD_PTR process = 0, system = 0;
+    FX_REQUIRE(GetProcessAffinityMask(GetCurrentProcess(), &process, &system));
+    std::printf("  bench configuration: %u logical CPUs (", logical);
+    const char* separator = "";
+    for (unsigned c = 256; c-- > 0;)
+        if (per_class[c]) {
+            std::printf("%s%u of efficiency class %u", separator, per_class[c], c);
+            separator = ", ";
+        }
+    std::printf("), affinity 0x%llx of 0x%llx\n", static_cast<unsigned long long>(process),
+                static_cast<unsigned long long>(system));
+    wchar_t* const environment = GetEnvironmentStringsW();
+    FX_REQUIRE(environment);
+    for (const wchar_t* v = environment; *v; v += std::wcslen(v) + 1)
+        if (std::wcsncmp(v, L"TRANSMUTE_FX", 12) == 0) std::printf("    %ls\n", v);
+    FreeEnvironmentStringsW(environment);
+}
 
 FX_TEST(bench_lookup_stub_hit_and_linked_jump) {
     init();

@@ -108,7 +108,9 @@ unsigned emit_barrier(EmitContext& ctx, std::span<const std::uint32_t> words) {
         if (!legacy_ordering() && reaches_full_barrier(words, 1)) return 1;
         full_barrier(ctx);
         return 1;
-    case 6:   // ISB: the code cache keeps translations coherent.
+    case 6:   // ISB: order execution, including a following ordinary counter read.
+        ctx.as().lfence();
+        return 1;
     case 7:   // SB
         return 1;
     default:
@@ -205,9 +207,10 @@ unsigned emit_sys(EmitContext& ctx, std::uint32_t w) {
     return 0;
 }
 
-void emit_counter(EmitContext& ctx, unsigned rt) {
+void emit_counter(EmitContext& ctx, unsigned rt, bool synchronized) {
     auto& a = ctx.as();
     if (!host().invariant_tsc || timer_multiplier() == 0) {
+        if (synchronized) a.lfence();
         const Gp r = ctx.call_helper(helper_system_counter, {}, HelperEffects::pure);
         const Gp d = ctx.write_gpr(rt);
         a.mov(64, d, r);
@@ -217,6 +220,7 @@ void emit_counter(EmitContext& ctx, unsigned rt) {
     const Gp scale = fx.temp(), result = fx.temp();
     ctx.clobber_host_flags();
     fx.save({});
+    if (synchronized) a.lfence();   // CNT{P,V}CTSS includes the effect of a preceding ISB
     a.rdtsc();
     a.shl(64, Gp::rdx, 32);
     a.or_(64, Gp::rax, Gp::rdx);
@@ -304,9 +308,11 @@ unsigned emit_mrs(EmitContext& ctx, std::uint32_t w) {
         return 1;
     case 0xd53be020u:     // CNTPCT_EL0
     case 0xd53be040u:     // CNTVCT_EL0
+        emit_counter(ctx, rt, false);
+        return 1;
     case 0xd53be0a0u:     // CNTPCTSS_EL0
     case 0xd53be0c0u:     // CNTVCTSS_EL0
-        emit_counter(ctx, rt);
+        emit_counter(ctx, rt, true);
         return 1;
     case 0xd53b2400u:     // RNDR
     case 0xd53b2420u:     // RNDRRS

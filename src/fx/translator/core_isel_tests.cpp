@@ -2027,6 +2027,75 @@ FX_TEST(core_shifted_self_arithmetic) {
     }
 }
 
+// ADRP Xt; ADD Xd, Xt, #lo: one relocatable constant in Xd when Xt is dead
+// after the ADD. Otherwise the page stays in Xt.
+FX_TEST(core_adrp_add_other_destination) {
+    using namespace a64;
+    auto& r = runner();
+    const auto add = [](unsigned rd, unsigned rn, unsigned imm, bool sh = false) {
+        return add_imm(true, false, false, rd, rn, imm, sh);
+    };
+    const auto page = (r.program_base() & ~0xfffULL) + 3 * 4096;
+    const auto adrp = adr(true, 3, 8);
+    const auto kill = movw(true, 2, 0, 7, 8);   // mov x8, #7
+    struct Case {
+        const char* label;
+        std::vector<std::uint32_t> words;
+        std::uint64_t folded;   // the constant of the folded pair, 0: it must not fold
+    };
+    std::vector<Case> cases = {
+        {"next page (blender.exe)", {adrp, add(10, 8, 0x164), adr(true, 5, 8), add(8, 8, 0x1d8)}, page + 0x164},
+        {"mov kills", {adrp, add(10, 8, 0x164), kill}, page + 0x164},
+        {"lsl #12", {adrp, add(10, 8, 5, true), kill}, page + 0x5000},
+        {"adr", {adr(false, 64, 8), add(10, 8, 1), kill}, r.program_base() + 65},
+        {"dirty destination", {add(10, 10, 1), adrp, add(10, 8, 0x164), add(1, 10, 1), kill}, page + 0x164},
+        {"dirty page register", {add(8, 8, 1), adrp, add(10, 8, 0x164), kill, add(1, 8, 1)}, page + 0x164},
+        {"page read later", {adrp, add(10, 8, 0x164), add(1, 8, 1), kill}, 0},
+        {"page live out", {adrp, add(10, 8, 0x164)}, 0},
+        {"load before the kill", {adrp, add(10, 8, 0x164), ldst_uimm(3, 1, 1, 16, 5), kill}, 0},
+        {"branch before the kill", {adrp, add(10, 8, 0x164), cbz(true, false, 2, 1), kill, add(2, 8, 1)}, 0},
+        {"add is a branch target", {add(8, 16, 0), cbz(true, false, 2, 1), adrp, add(10, 8, 0x164), kill}, 0},
+        {"sub", {adrp, add_imm(true, true, false, 10, 8, 4), kill}, 0},
+        {"adds", {adrp, add_imm(true, false, true, 10, 8, 4), kill}, 0},
+        {"w add", {adrp, add_imm(false, false, false, 10, 8, 4), kill}, 0},
+        {"add to sp", {adrp, add(31, 8, 0x160), kill}, 0},
+        {"xzr is not sp", {adr(true, 3, 31), add(10, 31, 0x160), kill}, 0},
+    };
+    // x8 and x10 hot enough to be pinned.
+    std::vector<std::uint32_t> hot;
+    for (unsigned k = 0; k < 6; ++k) hot.insert(hot.end(), {add(8, 8, 1), add(10, 10, 1)});
+    hot.insert(hot.end(), {adrp, add(10, 8, 0x164), kill, add(8, 8, 1), add(10, 10, 1)});
+    cases.push_back({"pinned", hot, page + 0x164});
+
+    const auto saved_opt = r.machine.options.optimize;
+    for (const auto& c : cases) {
+        for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+            r.machine.options.optimize = opt;
+            for (unsigned k = 0; k < 2; ++k) {   // both ways of the branches
+                auto ctx = r.context(0x16200 + k);
+                ctx.x[1] = k;
+                FX_CHECK(r.run(c.words, ctx, std::string("adrp + add, ") + c.label));
+            }
+        }
+        const auto region = translate_words(c.words, false);
+        const auto has = [&](std::uint64_t value) {
+            return std::any_of(region.fixups.begin(), region.fixups.end(), [&](const auto& f) {
+                return f.kind == FixupKind::guest_address_imm64 && f.value == value;
+            });
+        };
+        const bool fold = c.folded != 0 && core::isel_on(core::isel_no_fold);
+        const auto unfolded = std::strcmp(c.label, "adr") == 0 ? r.program_base() + 64 : page;
+        if (has(unfolded) == fold || (c.folded != 0 && has(c.folded) != fold))
+            testing::report_failure(__FILE__, __LINE__, std::string("adrp + add, wrong constants: ") + c.label);
+    }
+    r.machine.options.optimize = saved_opt;
+
+    // Exact state where a later load faults: Xt already overwritten (folded),
+    // and Xt still holding the page (kept).
+    check_fold_fault({adrp, add(12, 8, 0x164), kill, ldst_uimm(3, 1, 0, 9, 0)}, 2, "fault after a folded adrp + add", false);
+    check_fold_fault({adrp, add(12, 8, 0x164), ldst_uimm(3, 1, 0, 9, 0), kill}, 1, "fault with the page register live", false);
+}
+
 FX_TEST(core_bitfield_insert_masked_destination) {
     using namespace a64;
     auto& r = runner();

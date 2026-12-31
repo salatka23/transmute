@@ -806,6 +806,73 @@ FX_TEST(table_dispatch_cases_outside_region) {
     r.machine.options.max_instructions = saved;
 }
 
+// A load can destroy its own index or a hoisted base. Both original cases
+// overwrite NZCV, but a rewrite can send the BR into the gap between them.
+FX_TEST(table_dispatch_load_alias_and_live_fallback) {
+    using namespace a64;
+    auto& r = runner();
+    const auto base = r.program_base();
+    auto* program = reinterpret_cast<std::uint32_t*>(base);
+    for (const unsigned dest : {0u, 8u, 9u}) {
+        for (const unsigned extend : {2u, 3u}) {   // W0, UXTW and X0, LSL
+            const unsigned pad = dest == 9 ? 16 : 0;   // hoist ADR beyond the BR scan
+            std::vector<std::uint32_t> words{
+                adr(false, static_cast<int>(4 * (13 + pad)), 9),
+            };
+            words.insert(words.end(), pad, nop());
+            words.insert(words.end(), {
+                logic_imm(false, 0, 0, 0, 0, 0, 0),             // and w0, w0, #1
+                adr(false, 5 * 4, 10),                           // adr x10, cases
+                ldst_reg(0, 1, 0, extend, false, 9, dest),       // ldrb wD, [x9, w0, uxtw] or [x9, x0]
+                add_imm(false, true, true, 31, 2, 0),            // cmp w2, #0
+                add_shift(true, false, false, 0, dest, 2, 10, 11),
+                br(11),
+                add_imm(false, true, true, 31, 3, 0), brk(10),   // cases + 0
+                csel(true, false, 4, 0, 0, 3, 5), brk(11),       // cases + 8: csel x5, x3, x4, eq
+                add_imm(false, true, true, 31, 4, 0), brk(12),   // cases + 16
+                4u,                                               // offsets {4, 0}, outside the index range
+            });
+            std::memcpy(program, words.data(), words.size() * 4);
+            const BufferCode code(r.code_base(), base + words.size() * 4);
+            if (tables_enabled()) {
+                core::Plan plan;
+                core::build_plan(base, code, {}, {}, plan);
+                FX_REQUIRE(plan.tables.size() == 1);
+                const auto& t = plan.tables.front();
+                FX_CHECK_EQ(t.by_target, dest != 8);
+                FX_CHECK(t.table_reg < 0);
+                if (dest != 9) FX_CHECK(t.proven_bounded);
+                for (const auto& pi : plan.insts)
+                    if (pi.table >= 0) FX_CHECK(pi.flags_live_out);
+            }
+            r.machine.reset();
+            const auto run = [&](unsigned index, unsigned cmp, unsigned stop, bool at_load = false) {
+                auto ctx = r.context(7700 + dest);
+                ctx.pc = at_load ? base + 4 * (3 + pad) : base;
+                ctx.x[9] = base + 4 * (13 + pad);
+                ctx.x[10] = base + 4 * (7 + pad);
+                ctx.x[0] = index;
+                ctx.x[2] = cmp;
+                ctx.x[3] = 33;
+                ctx.x[4] = 44;
+                ctx.nzcv = cmp ? 0x40000000u : 0u;   // stale Z would select the wrong arm
+                const auto result = r.machine.run(ctx, code, kReturnToHostPc);
+                FX_CHECK(result.ok && result.reason == ExitReason::brk);
+                FX_CHECK_EQ(result.arg, stop);
+                if (stop == 11) FX_CHECK_EQ(ctx.x[5], cmp ? 44u : 33u);
+            };
+            run(0, 0, 12);
+            run(1, 1, 10);
+            program[words.size() - 1] = 0x00020002;   // keep the original translation
+            run(0, 0, 11);
+            run(0, 1, 11);
+            run(2, 0, 11, true);   // enter at LDRB, bypassing the index mask
+            r.machine.reset();               // rebuild from the changed table
+            run(0, 0, 11);
+        }
+    }
+}
+
 // The run-time check: a table rewritten after translation (no retranslation)
 // still sends the BR where the guest's own computation points.
 FX_TEST(table_dispatch_changed_table) {
@@ -1141,7 +1208,7 @@ FX_TEST(table_dispatch_interleaved_shadow_explicit) {
     if (tables_enabled()) FX_CHECK_EQ(r.last.lookups, 0u);
 }
 
-// Wave T2a: Hoisted immutable table pointer guarded by `cmp xT, table_addr; jne generic`.
+// Wave T2a: Hoisted table pointer with dynamic target verification.
 // Verifies 0 lookups on the fast path AND exact fallback when xT is switched to a
 // different table dynamically at runtime.
 FX_TEST(table_dispatch_hoisted_guarded) {
@@ -1181,7 +1248,7 @@ FX_TEST(table_dispatch_hoisted_guarded) {
     const auto def_at = w.size();
     w.push_back(add_imm(true, false, false, 0, 0, 99));
     const auto tail = w.size();
-    // If x15 != 0 and w12 == 12, swap x8 to table2 to exercise the table_reg guard fallback!
+    // If x15 != 0 and w12 == 12, swap x8 to table2 to exercise the computed-target fallback.
     w.push_back(add_imm(false, true, true, 31, 12, 12));            // cmp w12, #12
     w.push_back(csel(true, false, 8, 0, 0, 13, 14));                // csel x14, x13, x8, eq (rn=13, rm=8)
     w.push_back(add_imm(true, true, true, 31, 15, 0));              // cmp x15, #0
@@ -1223,7 +1290,7 @@ FX_TEST(table_dispatch_hoisted_guarded) {
 
 // Wave U2: 32-bit `CMP wI, #3; B.HI` guarding 64-bit `LDRSW xO, [xT, xI, LSL #2]`
 // when xI is NOT proven zero-extended in the region (Cycles Blender+0x2e48e0c):
-// dense 4-byte host offset table with `cmp rdx, count; jae generic` guard.
+// indexed host table with `cmp rdx, count; jae generic` guard.
 // Tests both non-hoisted and hoisted table pointers, fast path (upper 32 bits == 0
 // -> 0 lookups) AND non-zero upper 32 bits ((0x40000000ULL << 32) | k -> LSL #2
 // wraps identically to 4*k while tripping `cmp rdx, 4; jae generic` -> exact fallback).

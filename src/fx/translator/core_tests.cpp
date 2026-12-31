@@ -431,6 +431,47 @@ FX_TEST(core_return_cache_empty_keys_reject_null_and_misaligned) {
     }
 }
 
+// Warm the callee so BLR reaches it without leaving translated code.
+// A guest store simulates invalidation of the active hardware frame.
+FX_TEST(core_return_cache_rejects_poisoned_active_frame) {
+    using namespace a64;
+    core::PlanOverrides overrides{};
+    overrides.no_inline_cache = true;   // avoid a BLR link exit that would reset the stack
+    core::set_overrides_for_testing(&overrides);
+    core::set_p2_knobs_for_testing(core::codegen_p2_knob_bits() | core::knob_hw_rsb);
+    struct Guard {
+        ~Guard() {
+            core::set_overrides_for_testing(nullptr);
+            core::set_p2_knobs_for_testing(~0u);
+        }
+    } guard;
+    auto& r = runner();
+    const auto base = r.program_base();
+    auto* program = reinterpret_cast<std::uint32_t*>(base);
+    program[0] = blr(12);
+    program[1] = brk(0xbad);   // a false hardware hit returns here
+    program[2] = ldst_uimm(2, 1, 0, 3, 6);   // ldr w6, [x3]: depth before the return
+    program[3] = ldst_uimm(3, 0, 0, 1, 2);   // str x2, [x1]
+    program[4] = ret(0);
+    const BufferCode code(r.code_base(), base + 20);
+    r.machine.reset();
+    FX_REQUIRE(r.machine.entry_for(base + 8, code) != nullptr);
+    for (const std::uint64_t target : {0ull, 1ull, 5ull, 0x1000ull}) {
+        auto ctx = r.context(97000 + target);
+        ctx.pc = base;
+        ctx.x[0] = target;
+        ctx.x[1] = reinterpret_cast<std::uint64_t>(&ctx.hw_rsb_guest[kHwRsbEntries - 1]);
+        ctx.x[2] = target == 0x1000 ? 1 : target;
+        ctx.x[3] = reinterpret_cast<std::uint64_t>(&ctx.hw_rsb_free);
+        ctx.x[12] = base + 8;
+        const auto res = r.machine.run(ctx, code, target);
+        FX_CHECK(res.ok && res.reason == ExitReason::return_to_host);
+        FX_CHECK_EQ(ctx.pc, target);
+        FX_CHECK_EQ(ctx.x[6], kHwRsbEntries - 1);
+        FX_CHECK_EQ(ctx.hw_rsb_free, kHwRsbEntries);
+    }
+}
+
 // Loop-invariant non-global pin spills hoisted to loop entry + inline back-edge
 // flag materialization + return-cache hit fast path across repeated BLRs.
 FX_TEST(core_loop_invariant_pin_hoisted_across_calls) {

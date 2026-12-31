@@ -4,7 +4,9 @@
 // sequence computes (rdtsc * multiplier) >> 32, reading the multiplier through
 // GuestContext::helpers[helper_system_timer_data] so translated bytes stay
 // machine-independent within a process. Without one, helper_counter scales
-// the host tick counter (host::ticks) to the same nominal rate.
+// the host tick counter (host::ticks) to the same nominal rate. emit_counter
+// emits the fence for self-synchronized reads before either RDTSC or the
+// helper call, independent of how the host implements ticks().
 #include "fx/translator/emit_system_internal.hpp"
 #include "fx/host/time.hpp"
 

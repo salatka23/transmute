@@ -2988,29 +2988,18 @@ void RegionEmitter::run() {
     emit_host_tables();      // switch dispatch data (never executed)
     emit_inline_cache_slots();   // BLR inline caches' targets (data)
     std::uint32_t counter_slot = 0;
-    if (entry_counter) {
-        // A cache line of its own: 64 bytes on either side hold no code (the
-        // region's start is only 16-byte aligned), so the counter's stores
-        // never invalidate fetched code (SMC machine clears).
+    if (tier0) {
+        // Isolate the counter from fetched code and align it for atomic
+        // rearming. The next word carries the multiplier through the cache:
+        // install reapplies it to the current threshold, even for loop slots.
+        const std::uint32_t scale = !options_.fast_tier0 && (selective_entry_counter || loop_counting_) ? 16u : 1u;
+        const auto init = std::min<std::uint64_t>(0x7fffffffu, std::uint64_t{scale} * std::max(1u, options_.tier_threshold));
+        a_.align(4);
         for (unsigned k = 0; k < 16; ++k) a_.dd(0);
         counter_slot = static_cast<std::uint32_t>(a_.size());
-        const auto init = (selective_entry_counter && !options_.fast_tier0)
-            ? static_cast<std::uint32_t>(std::clamp<std::uint64_t>(16ull * std::max(1u, options_.tier_threshold), 1, 0x7fffffffu))
-            : std::max(1u, options_.tier_threshold);
-        a_.dd(init);
-        for (unsigned k = 0; k < 15; ++k) a_.dd(0);
-    } else if (loop_counting_) {
-        // A cache line of its own: 64 bytes on either side hold no code (the
-        // region's start is only 16-byte aligned), so the counter's stores
-        // never invalidate fetched code. Iterations: 16x the entry threshold
-        // (1x for fast_tier0 volatile JIT code so hot JIT loops tier up promptly).
-        for (unsigned k = 0; k < 16; ++k) a_.dd(0);
-        counter_slot = static_cast<std::uint32_t>(a_.size());
-        const auto loop_init = options_.fast_tier0
-            ? std::max(1u, options_.tier_threshold)
-            : static_cast<std::uint32_t>(std::clamp<std::uint64_t>(16ull * std::max(1u, options_.tier_threshold), 1, 0x7fffffffu));
-        a_.dd(loop_init);
-        for (unsigned k = 0; k < 15; ++k) a_.dd(0);
+        a_.dd(static_cast<std::uint32_t>(init));
+        a_.dd(scale);
+        for (unsigned k = 0; k < 14; ++k) a_.dd(0);
     }
     a_.finalize();
     patch_host_tables();

@@ -4,6 +4,7 @@
 
 #include "fx/testing/test.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 
@@ -268,6 +269,65 @@ FX_TEST(atomic_lse_rmw_all_ops_sizes_orders) {
                                      " rs=" + std::to_string(r.rs) + " rt=" + std::to_string(rt));
                     }
                 }
+            }
+        }
+    }
+}
+
+// LOCK XADD r32 zeroes bits 63..32 of the old value itself: no mov r32, r32
+// follows it, while the byte and halfword forms keep their MOVZX.
+FX_TEST(atomic_xadd_zero_extension) {
+    struct Form { const char* name; std::vector<std::uint32_t> (*make)(unsigned bytes); };
+    const Form forms[] = {
+        {"ldadd", [](unsigned bytes) { return std::vector<std::uint32_t>{a64::lse(0, bytes, true, true, 2, 8, 0)}; }},
+        {"ldxr; add; stxr", [](unsigned bytes) {
+            return std::vector<std::uint32_t>{a64::ldxr(bytes, 8, 0), a64::add_imm(false, 10, 8, 1),
+                                              a64::stxr(bytes, 9, 10, 0), a64::cbnz(false, 9, -3)}; }},
+        {"ldxr; subs; stxr", [](unsigned bytes) {
+            return std::vector<std::uint32_t>{a64::ldxr(bytes, 8, 0), a64::subs_imm(false, 10, 8, 1),
+                                              a64::stxr(bytes, 9, 10, 0), a64::cbnz(false, 9, -3)}; }},
+        {"ldxr; stxr", [](unsigned bytes) {
+            return std::vector<std::uint32_t>{a64::ldxr(bytes, 8, 0), a64::stxr(bytes, 9, 8, 0),
+                                              a64::cbnz(false, 9, -2)}; }},
+    };
+    Buffer buffer(1 << 16);
+    ProgramMode core_like;
+    core_like.core_like = true;
+    core_like.name = "core-like";
+    for (const auto& form : forms) {
+        for (unsigned bytes : {1u, 2u, 4u}) {
+            const auto words = form.make(bytes);
+            const auto label = std::string(form.name) + " bytes=" + std::to_string(bytes);
+            x64::Assembler a;
+            testing::MemoryEmitContext e(a, 0x1000);
+            FX_REQUIRE(emit_system(e, words) == words.size());
+            e.end_instruction();
+            a.finalize();
+            const auto& code = a.bytes();
+            // xadd [mem], old: 0f c0/c1 after an optional REX prefix.
+            std::size_t at = 0;
+            while (at + 8 < code.size() && !(code[at] == 0x0f && (code[at + 1] & 0xfe) == 0xc0)) ++at;
+            FX_REQUIRE(at != 0 && at + 8 < code.size());
+            const std::uint8_t rex = (code[at - 1] & 0xf0) == 0x40 ? code[at - 1] : 0, modrm = code[at + 2];
+            const auto old = x64::gp(((modrm >> 3) & 7u) | ((rex & 4u) << 1));
+            const std::size_t next = at + 3 + ((modrm & 7) == 4 ? 1 : 0) + (modrm >> 6 == 1 ? 1 : modrm >> 6 == 2 ? 4 : 0);
+            x64::Assembler extend;
+            if (bytes == 4) extend.mov(32, old, old);
+            else extend.movzx(32, old, old, bytes * 8);
+            const std::vector<std::uint8_t> want(extend.bytes().begin(), extend.bytes().end());
+            FX_REQUIRE(next + want.size() <= code.size());
+            const bool extended = std::equal(want.begin(), want.end(), code.begin() + static_cast<std::ptrdiff_t>(next));
+            if (extended != (bytes < 4)) testing::report_failure(__FILE__, __LINE__, label + ": wrong extension after xadd");
+            for (const auto& mode : {ProgramMode{}, core_like}) {
+                ProgramModeScope scope(mode);
+                fill_random(buffer, 61);
+                std::memset(buffer.data() + 64, 0xff, 8);
+                auto ctx = context_for(61, 0, buffer.address() + 64);
+                ctx.x[2] = 0xfedcba9800000001ULL;   // bits above the access must not reach the result
+                ctx.x[8] = ~0ULL;
+                GuestContext actual;
+                differential(words, ctx, buffer, label + " " + mode.name, 4096, &actual);
+                FX_CHECK_EQ(actual.x[8], (1ULL << (bytes * 8)) - 1);
             }
         }
     }

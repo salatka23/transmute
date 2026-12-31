@@ -3,10 +3,18 @@
 # happens before timing and uses the same executables. Use a separate -OutDir
 # per affinity mask. Native throughput in percent is 100 / ratio. Values of
 # baseline_cycle_ratio below 1 mean fewer cycles than the supplied baseline.
+#
+# TRANSMUTE_FX* variables of the calling shell never reach the runs. Name the
+# settings of an experiment with -FxEnv (candidate) and -BaselineEnv, as
+# NAME=VALUE entries separated by commas or semicolons:
+#   fx_pattern_bench.ps1 -FxEnv TRANSMUTE_FX_FP=a,TRANSMUTE_FX_NEON=b -BaselineEnv TRANSMUTE_FX_CORE=nofold
+# Without -BaselineFx, -BaselineEnv and -BaselineCore compare against -Fx itself.
 [CmdletBinding()]
 param(
     [string]$Fx = "$PSScriptRoot/../build/Release/transmute-fx.exe",
     [string]$BaselineFx = '',
+    [string[]]$FxEnv = @(),
+    [string[]]$BaselineEnv = @(),
     [string]$Core = '',
     [string]$BaselineCore = '',    # TRANSMUTE_FX_CORE for the baseline mode (same-binary A/B, e.g. notier2)
     [string]$Neon = '',
@@ -39,6 +47,90 @@ if (-not $NoBuild) {
     }
 }
 if ($BuildOnly) { Write-Host "Built ARM64 and x64 patterns in $OutDir"; return }
+
+# The TRANSMUTE_FX* variables of one mode: the harness's own, then the
+# settings of the experiment ($named: from -Core, -Neon, ...).
+function Get-ModeEnvironment([string]$mode, [hashtable]$named, [string[]]$entries) {
+    $harness = @{ TRANSMUTE_FX_CACHE_DIR = "$OutDir/cache-$mode" }
+    if ($Kernel) { $harness['TRANSMUTE_FX_PATTERN_KERNEL'] = $Kernel }
+    $given = @{}
+    foreach ($name in $named.Keys) { if ($named[$name]) { $given[$name] = $named[$name] } }
+    # powershell -File passes a,b as one string.
+    foreach ($entry in @($entries | ForEach-Object { $_ -split ';|,(?=\s*TRANSMUTE_FX)' } | Where-Object { $_.Trim() })) {
+        if ($entry -cnotmatch '^\s*(TRANSMUTE_FX_[A-Z0-9_]+)=(.*?)\s*$') { throw "Expected TRANSMUTE_FX_<NAME>=<VALUE> for $mode, got '$entry'" }
+        $name = $Matches[1]
+        if ($name -in 'TRANSMUTE_FX_CACHE_DIR', 'TRANSMUTE_FX_PATTERN_KERNEL') { throw "$name is set by the harness (-OutDir, -Kernel)" }
+        if ($given.ContainsKey($name)) { throw "$name is given twice for $mode" }
+        $given[$name] = $Matches[2]
+    }
+    if (-not $given.ContainsKey('TRANSMUTE_FX_BACKGROUND_AOT')) { $given['TRANSMUTE_FX_BACKGROUND_AOT'] = '0' }
+    return $harness + $given
+}
+if (-not $BaselineFx -and ($BaselineCore -or $BaselineEnv)) { $BaselineFx = $Fx }
+$environments = @{
+    native = Get-ModeEnvironment native @{} @()
+    fx = Get-ModeEnvironment fx @{ TRANSMUTE_FX_CORE = $Core; TRANSMUTE_FX_NEON = $Neon; TRANSMUTE_FX_TIER_THRESHOLD = $TierThreshold } $FxEnv
+}
+if ($BaselineFx) { $environments['baseline'] = Get-ModeEnvironment baseline @{ TRANSMUTE_FX_CORE = $BaselineCore } $BaselineEnv }
+
+# The same type as in fx_bench.ps1.
+if (-not ('FxCpuSets' -as [type])) {
+    Add-Type @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class FxCpuSets {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetSystemCpuSetInformation(IntPtr info, uint length, out uint returned, IntPtr process, uint flags);
+    // Each row: logical index, core index, efficiency class, group, flags.
+    public static int[][] Query() {
+        uint length;
+        GetSystemCpuSetInformation(IntPtr.Zero, 0, out length, IntPtr.Zero, 0);
+        IntPtr buffer = Marshal.AllocHGlobal((int)length);
+        try {
+            if (!GetSystemCpuSetInformation(buffer, length, out length, IntPtr.Zero, 0))
+                throw new System.ComponentModel.Win32Exception();
+            var rows = new List<int[]>();
+            for (int offset = 0; offset < length; offset += Marshal.ReadInt32(buffer, offset)) {
+                if (Marshal.ReadInt32(buffer, offset + 4) != 0) continue;
+                rows.Add(new int[] {
+                    Marshal.ReadByte(buffer, offset + 14), Marshal.ReadByte(buffer, offset + 15),
+                    Marshal.ReadByte(buffer, offset + 18), Marshal.ReadInt16(buffer, offset + 12),
+                    Marshal.ReadByte(buffer, offset + 19) });
+            }
+            return rows.ToArray();
+        } finally {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+}
+'@
+}
+$cpuRows = @([FxCpuSets]::Query() | ForEach-Object { [pscustomobject]@{ logical=$_[0]; core=$_[1]; efficiency=$_[2]; group=$_[3] } })
+$topClass = ($cpuRows | Measure-Object efficiency -Maximum).Maximum
+$hybrid = ($cpuRows | Measure-Object efficiency -Minimum).Minimum -ne $topClass
+$topology = [ordered]@{
+    cpu = @(Get-CimInstance Win32_Processor)[0].Name.Trim()
+    logical = $cpuRows.Count
+    cores = @($cpuRows | Group-Object group, core).Count
+    hybrid = $hybrid
+    p_cpus = @($cpuRows | Where-Object efficiency -eq $topClass | ForEach-Object logical)
+    e_cpus = @($cpuRows | Where-Object efficiency -ne $topClass | ForEach-Object logical)
+}
+$pinned = @($cpuRows | Where-Object { $_.group -eq 0 -and ($Affinity -band ([long]1 -shl $_.logical)) } | ForEach-Object {
+    "CPU $($_.logical) (core $($_.core)$(if ($hybrid) { if ($_.efficiency -eq $topClass) { ', P-core' } else { ', E-core' } }))" })
+Write-Host "CPU: $($topology.cpu), $($topology.cores) cores, $($topology.logical) logical CPUs"
+if ($hybrid) { Write-Host "  P-core CPUs: $($topology.p_cpus -join ','); E-core CPUs: $($topology.e_cpus -join ',')" }
+else { Write-Host '  not hybrid: every CPU has the same efficiency class' }
+Write-Host ('Affinity 0x{0:x}: {1}' -f $Affinity, ($pinned -join ', '))
+Write-Host "Runs: $Runs after one warm-up, QoS and priority high$(if ($Kernel) { ", kernel $Kernel" })"
+foreach ($mode in @('native', 'baseline', 'fx') | Where-Object { $environments.ContainsKey($_) }) {
+    $exe = if ($mode -eq 'native') { "$OutDir/x64.exe" } elseif ($mode -eq 'baseline') { $BaselineFx } else { $Fx }
+    Write-Host "${mode}: $((Resolve-Path $exe).Path) (sha256 $((Get-FileHash $exe).Hash.Substring(0, 16)))"
+    if ($mode -ne 'native') { foreach ($name in $environments[$mode].Keys | Sort-Object) { Write-Host "  $name=$($environments[$mode][$name])" } }
+}
+$inherited = @(Get-ChildItem Env: | Where-Object Name -like 'TRANSMUTE_FX*' | ForEach-Object { "$($_.Name)=$($_.Value)" })
+if ($inherited) { Write-Warning "Not passed on from this shell (use -FxEnv or -BaselineEnv): $($inherited -join '; ')" }
 $rows = @()
 $self = [Diagnostics.Process]::GetCurrentProcess()
 $oldAffinity = $self.ProcessorAffinity
@@ -53,15 +145,7 @@ try {
             $psi.FileName = if ($mode -eq 'native') { "$OutDir/x64.exe" } elseif ($mode -eq 'baseline') { $BaselineFx } else { $Fx }
             if ($mode -ne 'native') { $psi.Arguments = '"' + "$OutDir/arm64.exe" + '"' }
             foreach ($key in @($psi.EnvironmentVariables.Keys | Where-Object { $_ -like 'TRANSMUTE_FX*' })) { $psi.EnvironmentVariables.Remove($key) }
-            $psi.EnvironmentVariables['TRANSMUTE_FX_CACHE_DIR'] = "$OutDir/cache-$mode"
-            $psi.EnvironmentVariables['TRANSMUTE_FX_BACKGROUND_AOT'] = '0'
-            if ($Kernel) { $psi.EnvironmentVariables['TRANSMUTE_FX_PATTERN_KERNEL'] = $Kernel }
-            if ($mode -eq 'baseline' -and $BaselineCore) { $psi.EnvironmentVariables['TRANSMUTE_FX_CORE'] = $BaselineCore }
-            if ($mode -eq 'fx') {
-                if ($Core) { $psi.EnvironmentVariables['TRANSMUTE_FX_CORE'] = $Core }
-                if ($Neon) { $psi.EnvironmentVariables['TRANSMUTE_FX_NEON'] = $Neon }
-                if ($TierThreshold) { $psi.EnvironmentVariables['TRANSMUTE_FX_TIER_THRESHOLD'] = $TierThreshold }
-            }
+            foreach ($name in $environments[$mode].Keys) { $psi.EnvironmentVariables[$name] = $environments[$mode][$name] }
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
             $psi.RedirectStandardOutput = $true
@@ -116,6 +200,7 @@ ConvertTo-Json -InputObject @($summary) | Set-Content "$OutDir/summary.json"
 @{ affinity=$Affinity; runs=$Runs; qos='high'; priority='high'; fx=(Resolve-Path $Fx).Path; fx_sha256=(Get-FileHash $Fx).Hash;
     baseline=$BaselineFx; baseline_sha256=$(if ($BaselineFx) { (Get-FileHash $BaselineFx).Hash });
     kernel=$Kernel; arm64_sha256=(Get-FileHash "$OutDir/arm64.exe").Hash; x64_sha256=(Get-FileHash "$OutDir/x64.exe").Hash;
-    source_sha256=(Get-FileHash $source).Hash; core=$Core; baseline_core=$BaselineCore; neon=$Neon } | ConvertTo-Json -Depth 4 | Set-Content "$OutDir/conditions.json"
+    source_sha256=(Get-FileHash $source).Hash; core=$Core; baseline_core=$BaselineCore; neon=$Neon;
+    environments=$environments; topology=$topology } | ConvertTo-Json -Depth 4 | Set-Content "$OutDir/conditions.json"
 $summary | Format-Table name,native_ns,fx_ns,ratio,cycle_ratio,baseline_cycle_ratio -AutoSize
 if ($MaxRatio -gt 0 -and @($summary | Where-Object ratio -gt $MaxRatio).Count) { exit 2 }

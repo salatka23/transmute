@@ -153,6 +153,79 @@ FX_TEST(fp_special_triples_fused) {
     }
 }
 
+FX_TEST(fp_special_frinta_flags) {
+    auto opt = exact_opt();
+    opt.compare_fpsr = true;
+    for (unsigned ft : {0u, 1u}) {
+        const unsigned es = ft ? 64 : 32;
+        const auto sign = 1ULL << (es - 1);
+        const auto inf = ft ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+        const auto quiet = ft ? 1ULL << 51 : 1ULL << 22;
+        const auto half = ft ? 0x3fe0000000000000ULL : 0x3f000000ULL;
+        for (auto fpcr : fpcr_modes()) {
+            for (auto v : {0ULL, sign, half, sign | half, half - 1, inf, sign | inf, inf | quiet | 7, inf | 3}) {
+                GuestContext ctx = testing::random_context(v + fpcr);
+                ctx.fpcr = fpcr;
+                ctx.v[1][0] = v;
+                ctx.v[1][1] = 0;
+                const auto scalar = enc::fp1(12, ft, 1, 1);
+                const auto packed = enc::v2(1, 1, ft, 0x18, 1, 1);
+                FX_REQUIRE(check_word(scalar, ctx, opt, "frinta scalar"));
+                FX_REQUIRE(check_word(packed, ctx, opt, "frinta packed"));
+                if (!ft) {
+                    ctx.v[1][1] = 0x7f8000017f800001ULL;
+                    FX_REQUIRE(check_word(enc::v2(0, 1, 0, 0x18, 1, 1), ctx, opt, "frinta 2s"));
+                }
+                FeatureScope scope(sse_only());
+                FX_REQUIRE(check_word(scalar, ctx, opt, "frinta scalar SSE"));
+                FX_REQUIRE(check_word(packed, ctx, opt, "frinta packed SSE"));
+            }
+        }
+    }
+}
+
+FX_TEST(fp_special_reciprocal_step_flags) {
+    if (!fp_host_features().fma) return;
+    auto opt = exact_opt();
+    opt.compare_fpsr = true;
+    for (unsigned ft : {0u, 1u}) {
+        const unsigned es = ft ? 64 : 32;
+        const auto sign = 1ULL << (es - 1);
+        const auto inf = ft ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+        const auto quiet = ft ? 1ULL << 51 : 1ULL << 22;
+        const auto one = ft ? d2b(1.0) : f2b(1.0f);
+        const auto two = ft ? d2b(2.0) : f2b(2.0f);
+        const auto three = ft ? d2b(3.0) : f2b(3.0f);
+        const std::uint64_t cases[][2] = {
+            {inf - 1, two}, {sign | (inf - 1), two}, {inf - 1, two + 1}, {inf - 1, three},
+            {1, inf - 1}, {1ULL << (ft ? 52 : 23), inf - 1}, {one, three}, {one - 1, three},
+            {0, inf}, {sign, sign | inf}, {1, inf}, {0, inf | quiet | 7}, {inf | 3, 0},
+        };
+        for (auto fpcr : fpcr_modes()) {
+            for (const auto& pair : cases) {
+                GuestContext ctx = testing::random_context(fpcr + pair[0]);
+                ctx.fpcr = fpcr;
+                ctx.v[1][0] = pair[0];
+                ctx.v[2][0] = pair[1];
+                ctx.v[1][1] = ctx.v[2][1] = 0;
+                for (unsigned size : {ft, ft + 2}) {
+                    for (unsigned n : {1u, 2u}) {
+                        const auto scalar = enc::s3(0, size, 0x1f, 1, n, 3 - n);
+                        const auto packed = enc::v3(1, 0, size, 0x1f, 1, n, 3 - n);
+                        FX_REQUIRE(check_word(scalar, ctx, opt, "reciprocal step scalar"));
+                        FX_REQUIRE(check_word(packed, ctx, opt, "reciprocal step packed"));
+                        if (!ft) {
+                            ctx.v[1][1] = 0x7f8000017f800001ULL;
+                            FX_REQUIRE(check_word(enc::v3(0, 0, size, 0x1f, 1, n, 3 - n), ctx, opt, "step 2s"));
+                            ctx.v[1][1] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 FX_TEST(fp_special_unary_vector) {
     struct U { const char* name; unsigned u, a, opc; bool fp_result; };
     static const U ops[] = {

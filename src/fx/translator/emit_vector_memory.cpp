@@ -495,6 +495,21 @@ unsigned multiple(EmitContext& ctx, std::uint32_t w) {
                     mv.store(16, offset(m, static_cast<std::int32_t>(16 * i)), c[i]);
                 }
             }
+        } else if (size == 2 && q && neon_on(neon_old_struct)) {
+            // ST3.4S: six shuffles and 3 temps beside the 3 sources r, g, b.
+            // No destination is the second operand (that takes another temp
+            // without AVX), so the last chunk is built before the middle one;
+            // the stores stay in address order.
+            const Xmm s = v.temp(), t = v.temp(), c = v.temp();
+            v.op_imm(op::shufps, s, x[0], x[1], 0x88);   // r0 r2 g0 g2
+            v.op_imm(op::shufps, t, x[2], x[0], 0xd8);   // b0 b2 r1 r3
+            v.op_imm(op::shufps, c, s, t, 0x88);         // r0 g0 b0 r1
+            mv.store(16, m, c);
+            v.op_imm(op::shufps, c, x[1], x[2], 0xdd);   // g1 g3 b1 b3
+            v.op_imm(op::shufps, t, t, c, 0xdd);         // b2 r3 g3 b3
+            v.op_imm(op::shufps, c, c, s, 0xd8);         // g1 b1 r2 g2
+            mv.store(16, offset(m, 16), c);
+            mv.store(16, offset(m, 32), t);
         } else if (size < 3 && neon_on(neon_old_struct)) {
             // ST3: each chunk is built and stored before the next, 2 temps
             // beside the 3 sources (5 XMM registers; 7 before). Stores may be
@@ -560,7 +575,7 @@ unsigned multiple(EmitContext& ctx, std::uint32_t w) {
             // then the ones in between, which can no longer fault, straight
             // into the destinations; the shuffles then work in place.
             const Xmm t = ctx.temp_vec(), u = ctx.temp_vec();
-            const Xmm w3 = structure == 3 ? ctx.temp_vec() : Xmm{};
+            const Xmm w3 = structure == 3 && size != 2 ? ctx.temp_vec() : Xmm{};
             const unsigned nchunks = total / 16;   // 4 (LD4 Q), 2 (LD4 D), 3 (LD3 Q)
             mv.load(16, t, offset(m, static_cast<std::int32_t>(16 * (nchunks - 1))), Gp::none);
             for (unsigned i = 0; i < regs; ++i) d[i] = ctx.write_vec(reg(i));
@@ -593,6 +608,14 @@ unsigned multiple(EmitContext& ctx, std::uint32_t w) {
                 v.psrldq(d[1], t, 8);
                 v.movq(d[2], u);
                 v.psrldq(d[3], u, 8);
+            } else if (size == 2) {
+                // LD3.4S: five shuffles of d[0] = r0 g0 b0 r1, d[1] = g1 b1 r2 g2,
+                // t = b2 r3 g3 b3; no temp beyond t and u with AVX.
+                v.op_imm(op::shufps, u, d[0], d[1], 0x49);      // g0 b0 g1 b1
+                v.op_imm(op::shufps, d[1], d[1], t, 0x9e);      // r2 g2 r3 g3
+                v.op_imm(op::shufps, d[0], d[0], d[1], 0x8c);   // r0 r1 r2 r3
+                v.op_imm(op::shufps, d[2], u, t, 0xcd);         // b0 b1 b2 b3
+                v.op_imm(op::shufps, d[1], u, d[1], 0xd8);      // g0 g1 g2 g3
             } else {   // LD3 Q: chunks d[0], d[1], t; outputs 2, 1 (into u), then 0
                 const unsigned esize = 1u << size;
                 const Xmm chunk[3] = {d[0], d[1], t};

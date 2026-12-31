@@ -518,7 +518,7 @@ void RegionEmitter::build_presets() {
         if (need) {
             std::uint32_t total = 0;
             for (auto k = a; k < b; ++k) total += weight(recs[k].from);
-            CacheSnapshot e;
+            CacheSnapshot e{};
             reset_cache(e.gpr);
             reset_cache(e.vec);
             for (const bool vec : {false, true}) {

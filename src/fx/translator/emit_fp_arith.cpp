@@ -1060,22 +1060,20 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         if (is_vec128_mm(chain[i]) && !sz_dead[i]) ++non_sz_dead;
     }
     // Drop inputs proven non-NaN (from SCVTF/UCVTF, FMAXNM/FMINNM, or a non-NaN constant).
-    // Also check which inputs can skip a zero-free guard: any non-NaN constant
-    // other than -0.0 (and +0.0 is also safe when the chain contains no FNEG)
-    // cannot introduce -0.0 into any pair.
-    const std::uint64_t sign_bit = dbl ? 0x8000000000000000ull : 0x80000000ull;
+    // FZ is dynamic. Any exponent-zero constant can act as a signed zero
+    // under DAZ. Positive zeros alone are safe unless FNEG can flip the sign.
+    const std::uint64_t sign_bit = FpEmit::sign_bits(es);
+    const std::uint64_t exponent = dbl ? 0x7ff0000000000000ull : 0x7f800000u;
     bool can_zero_guard = e.avx() && non_sz_dead >= 2;
     std::uint32_t zero_check_mask = 0;
     for (std::uint32_t m = orig_nan_inputs; m; m &= m - 1) {
         const auto g = static_cast<unsigned>(std::countr_zero(m));
         std::uint64_t cbits = 0;
         if (e.ctx.vec_fp_const(g, es, 128, cbits, first_mm_use[g])) {
-            const bool is_nan =
-                dbl ? ((cbits & 0x7ff0000000000000ull) == 0x7ff0000000000000ull && (cbits & 0x000fffffffffffffull) != 0)
-                    : ((cbits & 0x7f800000u) == 0x7f800000u && (cbits & 0x007fffffu) != 0);
+            const bool is_nan = (cbits & FpEmit::abs_bits(es)) > exponent;
             if (!is_nan) {
                 nan_inputs &= ~(1u << g);
-                if (cbits == sign_bit || (cbits == 0 && has_fneg)) can_zero_guard = false;
+                if (!(cbits & exponent) && ((cbits & sign_bit) || has_fneg)) can_zero_guard = false;
                 continue;
             }
             can_zero_guard = false;
@@ -1556,12 +1554,17 @@ void emit_round_away(FpEmit& e, Shape s, Xmm out, Xmm x, bool exact, const Xmm (
     e.op(s.pick(fops::and_), a, x, m);
     e.op(s.pick(fops::andn), m, m, x);            // m = sign(x)
     e.round(s, t, a, exact ? 0x03 : 0x0b);
-    e.op(s.pick(fops::sub), d, a, t);
-    e.op(s.pick(fops::add), d, d, d);
-    e.zero(a);
-    e.op(s.pick(fops::max), d, d, a);             // inf - inf = NaN -> 0
-    e.round(s, d, d, 0x0b);
-    e.op(s.pick(fops::add), t, t, d);
+    // Subtract zero on infinite lanes. The remaining arithmetic preserves
+    // infinity and propagates quiet NaNs without raising invalid.
+    const auto inf = e.ksplat(es, s.dbl() ? 0x7ff0000000000000ULL : 0x7f800000u);
+    e.op_i(s.pick(fops::cmp), d, t, Opnd::at(inf), pred_eq);
+    e.op(s.pick(fops::andn), d, d, t);
+    e.op(s.pick(fops::sub), a, a, d);
+    e.op(s.pick(fops::add), a, a, a);
+    e.round(s, a, a, 0x0b);
+    e.op(s.pick(fops::add), t, t, a);
+    // Under round-down even +0 - +0 can produce -0.
+    e.op(s.pick(fops::and_), t, t, Opnd::at(e.ksplat(es, abs_bits(es))));
     e.op(s.pick(fops::or_), out, t, m);
 }
 
@@ -2288,9 +2291,13 @@ bool emit_unary(FpEmit& e, const Inst& in) {
     case K::fsqrt: case K::frint: {
         const bool sqrt = in.k == K::fsqrt;
         if (!sqrt && in.rnd == Rnd::a) {
-            const Xmm n = e.vec(in.rn);
+            Xmm n = e.vec(in.rn);
             const Xmm T[4] = {e.tmp(), e.tmp(), e.tmp(), e.tmp()};
             const Xmm out = e.dest(in.rd);
+            if (!s.scalar && !s.q) {
+                e.movq(T[3], n);   // inactive lanes must not signal
+                n = T[3];
+            }
             emit_round_away(e, s, out, n, false, T);
             e.zero_upper(out, w);
             return true;

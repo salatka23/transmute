@@ -1186,17 +1186,21 @@ unsigned RegionEmitter::e_move_wide(const PlanInst& pi) {
 unsigned RegionEmitter::e_adr(const PlanInst& pi) {
     const auto& d = pi.inst;
     auto value = static_cast<std::uint64_t>(d.imm);
-    unsigned consumed = 1;
-    // ADRP xd; ADD xd, xd, #lo12  ->  one relocatable constant.
+    unsigned consumed = 1, rd = d.rd;
+    // ADRP xt; ADD xd, xt, #lo12  ->  one relocatable constant, when xd is xt
+    // or xt is overwritten before anything can observe it.
     if (index_ + 1 < static_cast<std::int32_t>(plan_.insts.size())) {
         const auto& next = plan_.insts[index_ + 1];
-        if (!next.leader && next.pc == pi.pc + 4 && next.inst.kind == Kind::add_sub_imm && next.inst.op == 0 &&
-            !next.inst.s && next.inst.sf && next.inst.rd == d.rd && next.inst.rn == d.rd && d.rd != 31) {
-            value += static_cast<std::uint64_t>(next.inst.imm);
+        const auto& b = next.inst;
+        if (!next.leader && next.pc == pi.pc + 4 && b.kind == Kind::add_sub_imm && b.op == 0 && !b.s && b.sf &&
+            b.rn == d.rd && d.rd != 31 && b.rd != 31 &&
+            (b.rd == d.rd || (isel_on(isel_no_fold) && dead_after(plan_, index_ + 1, d.rd)))) {
+            value += static_cast<std::uint64_t>(b.imm);
+            rd = b.rd;
             consumed = 2;
         }
     }
-    const auto t = dst(d.rd);
+    const auto t = dst(rd);
     fixup_imm64(t, value);
     return consumed;
 }

@@ -3,8 +3,12 @@
 #include "fx/translator/emit_neon_internal.hpp"
 #include "fx/translator/emit_neon_test_util.hpp"
 
+#include <windows.h>
+
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 using namespace transmute::fx;
 using namespace transmute::fx::neon_test;
@@ -177,6 +181,139 @@ FX_TEST(vector_ld_st_multiple) {
                     }
     }
     print_stats("after ld_st_multiple");
+}
+
+// LD3/ST3 {Vt.4S-Vt+2.4S}, [Xn]{, #48 | Xm}; post: 0 none, 1 immediate, 2 x7.
+namespace {
+std::uint32_t struct3s(bool load, unsigned rt, unsigned rn, unsigned post = 0) {
+    std::uint32_t word = 0x4c004800u | (load ? 1u << 22 : 0u) | (rn << 5) | rt;
+    if (post) word |= 0x00800000u | ((post == 1 ? 31u : 7u) << 16);
+    return word;
+}
+
+struct RestoreNeonKnobs { ~RestoreNeonKnobs() { neon::neon_set_knobs_for_testing(-1); } };
+
+// An access that touches a no-access page once: the handler records what the
+// code had done by then, opens the page and resumes the access.
+struct StructFault {
+    std::uint8_t* pages{};       // two pages
+    unsigned closed{};           // the no-access one
+    const GuestContext* live{};
+    GuestContext start{};
+    unsigned hits{};
+    bool registers_kept{};
+    std::vector<std::uint8_t> open;   // contents of the other page at the fault
+} g_struct_fault;
+
+LONG CALLBACK struct_fault_handler(EXCEPTION_POINTERS* info) {
+    auto& f = g_struct_fault;
+    const auto& record = *info->ExceptionRecord;
+    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !f.pages) return EXCEPTION_CONTINUE_SEARCH;
+    auto* page = f.pages + 4096 * f.closed;
+    if (record.ExceptionInformation[1] - reinterpret_cast<ULONG_PTR>(page) >= 4096) return EXCEPTION_CONTINUE_SEARCH;
+    ++f.hits;
+    f.registers_kept = std::memcmp(f.live->x, f.start.x, sizeof f.start.x) == 0 &&
+                       std::memcmp(f.live->v, f.start.v, sizeof f.start.v) == 0;
+    const auto* other = f.pages + 4096 * (1 - f.closed);
+    std::memcpy(f.open.data(), other, 4096);
+    DWORD old = 0;
+    return VirtualProtect(page, 4096, PAGE_READWRITE, &old) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+} // namespace
+
+// Every first register (30 and 31 wrap to v0/v1), base form and post-index,
+// aligned and not, in both lowerings.
+FX_TEST(vector_ld3_st3_4s_registers_and_writeback) {
+    fill_buffer(61);
+    RestoreNeonKnobs restore;
+    for (const int knobs : {0, static_cast<int>(neon::neon_old_struct)}) {
+        neon::neon_set_knobs_for_testing(knobs);
+        for (const bool load : {true, false})
+            for (unsigned rt = 0; rt < 32; ++rt)
+                for (unsigned post = 0; post < 3; ++post) {
+                    const unsigned rn = rt % 3 == 0 ? 31 : rt % 7;   // SP, x0-x6
+                    auto ctx = memory_context(6100 + rt * 3 + post, rn, rt % 5);
+                    ctx.x[7] = static_cast<std::uint64_t>(std::int64_t{-96});
+                    run_one(struct3s(load, rt, rn, post), ctx, load ? "ld3.4s" : "st3.4s");
+                }
+    }
+}
+
+// Five shuffles for LD3.4S, six for ST3.4S, no PSHUFB; the old lowering has
+// nine PSHUFBs either way.
+FX_TEST(vector_ld3_st3_4s_shuffle_count) {
+    RestoreNeonKnobs restore;
+    for (const int level : levels()) {
+        if (level == 0) continue;   // counts VEX encodings
+        for (const bool load : {true, false}) {
+            const auto count = [&](int knobs) {
+                neon::neon_set_knobs_for_testing(knobs);
+                const auto code = emit_bytes(emit_vector_memory, struct3s(load, 0, 1), level, true);
+                struct { unsigned shufps, pshufb; std::size_t bytes; } n{0, 0, code.size()};
+                for (std::size_t k = 0; k + 4 < code.size(); ++k) {
+                    if (code[k] == 0xc5) n.shufps += (code[k + 1] & 3) == 0 && code[k + 2] == 0xc6;
+                    if (code[k] != 0xc4) continue;
+                    n.shufps += (code[k + 1] & 31) == 1 && (code[k + 2] & 3) == 0 && code[k + 3] == 0xc6;
+                    n.pshufb += (code[k + 1] & 31) == 2 && (code[k + 2] & 3) == 1 && code[k + 3] == 0x00;
+                }
+                return n;
+            };
+            const auto now = count(0), before = count(static_cast<int>(neon::neon_old_struct));
+            FX_CHECK_EQ(now.shufps, load ? 5u : 6u);
+            FX_CHECK_EQ(now.pshufb, 0u);
+            FX_CHECK_EQ(before.pshufb, 9u);
+            FX_CHECK(now.bytes < before.bytes);
+        }
+    }
+}
+
+// The 48 bytes cross into (or start in) a no-access page at every offset: no
+// guest register changes before the fault, the stores before it were done in
+// address order, and the resumed access completes like the reference.
+FX_TEST(vector_ld3_st3_4s_faulting_chunks) {
+    auto* pages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    FX_REQUIRE(pages);
+    const auto fill = [&] { for (unsigned k = 0; k < 8192; ++k) pages[k] = static_cast<std::uint8_t>(k * 37 + (k >> 8) + 11); };
+    struct RestoreLevel { ~RestoreLevel() { neon_set_feature_level(-1); } } restore;
+    auto* handler = AddVectoredExceptionHandler(1, struct_fault_handler);
+    unsigned failures = 0;
+    for (const int level : levels()) {
+        neon_set_feature_level(level);
+        for (const bool load : {true, false})
+            for (const unsigned closed : {0u, 1u})
+                for (unsigned before = 1; before < 48 && failures < 4; ++before) {   // bytes on the first page
+                    const auto word = struct3s(load, 30, 1, before % 2);
+                    auto start = special_context(6200 + before, 2);
+                    start.x[1] = reinterpret_cast<std::uint64_t>(pages) + 4096 - before;
+                    fill();
+                    const std::vector<std::uint8_t> initial(pages, pages + 8192);
+                    auto expected = start;
+                    FX_REQUIRE(testing::oracle_step(expected, word));
+                    const std::vector<std::uint8_t> after(pages, pages + 8192);
+                    fill();
+                    auto actual = start;
+                    g_struct_fault = {pages, closed, &actual, start, 0, false, std::vector<std::uint8_t>(4096)};
+                    DWORD old = 0;
+                    FX_REQUIRE(VirtualProtect(pages + 4096 * closed, 4096, PAGE_NOACCESS, &old));
+                    const bool ran = run(actual, emit_vector_memory, std::span<const std::uint32_t>(&word, 1));
+                    g_struct_fault.pages = nullptr;
+                    auto open = initial;   // the other page at the fault: whole chunks stored before it
+                    if (!load && closed == 1)
+                        std::copy_n(after.begin() + 4096 - before, before / 16 * 16, open.begin() + 4096 - before);
+                    const bool ok = ran && g_struct_fault.hits == 1 && g_struct_fault.registers_kept &&
+                                    std::memcmp(g_struct_fault.open.data(), open.data() + 4096 * (1 - closed), 4096) == 0 &&
+                                    std::memcmp(pages, after.data(), 8192) == 0 &&
+                                    testing::compare_contexts(expected, actual, load ? "ld3.4s fault" : "st3.4s fault");
+                    if (ok) continue;
+                    ++failures;
+                    char text[128];
+                    std::snprintf(text, sizeof text, "%s.4s, level %d, page %u closed, %u bytes on the first: %u faults",
+                                  load ? "ld3" : "st3", level, closed, before, g_struct_fault.hits);
+                    testing::report_failure(__FILE__, __LINE__, text);
+                }
+    }
+    RemoveVectoredExceptionHandler(handler);
+    VirtualFree(pages, 0, MEM_RELEASE);
 }
 
 FX_TEST(vector_ld_st_single_and_replicate) {

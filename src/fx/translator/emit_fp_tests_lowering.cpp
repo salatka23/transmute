@@ -103,7 +103,178 @@ CheckOptions with_fpsr(CheckOptions o) {
     return o;
 }
 
+// Exercise the region-only guards and cold stubs with the family harness.
+// The min/max tests supply V1 and V2 as known splats, leaving V3 dynamic.
+struct DeferredFp final : EmitContext {
+    using Gp = x64::Gp;
+    using Xmm = x64::Xmm;
+    testing::MemoryEmitContext mem;
+    const GuestContext& input;
+    std::vector<std::function<void()>> cold;
+    unsigned temps = 0;
+
+    DeferredFp(x64::Assembler& a, const GuestContext& c) : mem(a, c.pc), input(c) {}
+    x64::Assembler& as() override { return mem.as(); }
+    std::uint64_t pc() const override { return mem.pc(); }
+    Gp read_gpr(unsigned i, bool sp) override { return mem.read_gpr(i, sp); }
+    Gp write_gpr(unsigned i, bool sp) override { return mem.write_gpr(i, sp); }
+    Gp copy_gpr(unsigned i, bool sp) override { return mem.copy_gpr(i, sp); }
+    Gp temp_gpr() override { return mem.temp_gpr(); }
+    Gp temp_gpr_prefer(Gp preferred) override {
+        // The chain has no other GPR operands. Let it keep EFLAGS live.
+        return preferred == Gp::rcx ? preferred : Gp::none;
+    }
+    Xmm read_vec(unsigned i) override { return mem.read_vec(i); }
+    Xmm write_vec(unsigned i) override { return mem.write_vec(i); }
+    Xmm temp_vec() override { ++temps; return mem.temp_vec(); }
+    void clobber_host_flags() override { mem.clobber_host_flags(); }
+    void set_flags(FlagsProducer p) override { mem.set_flags(p); }
+    void set_nzcv(Gp g) override { mem.set_nzcv(g); }
+    Gp get_nzcv() override { return mem.get_nzcv(); }
+    x64::Cond condition(unsigned c) override { return mem.condition(c); }
+    void mark_may_fault() override { mem.mark_may_fault(); }
+    Gp call_helper(unsigned id, std::initializer_list<HelperArg> args, HelperEffects effects) override {
+        return mem.call_helper(id, args, effects);
+    }
+    bool can_defer_cold() const override { return true; }
+    void defer_cold(std::function<void()> fn) override { cold.push_back(std::move(fn)); }
+    unsigned vec_scratch_avail() const override { return 16; }
+    bool vec_fp_const(unsigned i, unsigned es, unsigned width, std::uint64_t& bits, unsigned) override {
+        if (width != 128 || (i != 1 && i != 2)) return false;
+        if (input.v[i][0] != input.v[i][1]) return false;
+        if (es == 32 && (input.v[i][0] >> 32) != static_cast<std::uint32_t>(input.v[i][0])) return false;
+        bits = input.v[i][0] & (es == 64 ? ~0ULL : 0xffffffffu);
+        return true;
+    }
+};
+
+void check_deferred(const std::vector<std::uint32_t>& words, GuestContext ctx, const char* label,
+                    bool no_vec_temps = false) {
+    const auto opt = with_fpsr(exact_opt());
+    ctx.fpsr = 0x08000002u;   // QC in the context, sticky DZC in MXCSR
+    GuestContext expected = ctx;
+    for (auto w : words) FX_REQUIRE(testing::oracle_step(expected, w));
+    constexpr std::uint32_t mrs = 0xd53b443cu;   // mrs x28, fpsr
+    FX_REQUIRE(testing::oracle_step(expected, mrs));
+    x64::Assembler a;
+    DeferredFp emit(a, ctx);
+    a.sub(64, x64::Gp::rsp, 40);
+    if (words.size() > 1) a.cmp(32, x64::Gp::rax, x64::Gp::rax);
+    FX_REQUIRE(fp_emit(emit, words) == words.size());   // the whole chain must fuse
+    if (no_vec_temps) FX_CHECK_EQ(emit.temps, 0u);
+    if (words.size() > 1) {
+        const auto result = emit.mem.write_gpr(27);
+        a.mov_imm(result, 0);
+        a.setcc(x64::Cond::e, result);
+        expected.x[27] = 1;   // CMP's ZF survives the fast path and cold stub
+    }
+    emit.mem.end_instruction();
+    emit.mem.begin_instruction(ctx.pc + words.size() * 4);
+    FX_REQUIRE(fp_emit(emit.mem, std::span(&mrs, 1)) == 1);
+    emit.mem.end_instruction();
+    a.add(64, x64::Gp::rsp, 40);
+    a.ret();
+    for (auto& fn : emit.cold) fn();
+    a.finalize();
+    const auto mxcsr = fp_mxcsr_for_state(ctx.fpcr, ctx.fpsr);
+    ctx.fpsr &= ~0x1fu;
+    testing::Snippet(a.bytes()).run(ctx, mxcsr);
+    ctx.pc += (words.size() + 1) * 4;
+    // IDC is not mirrored by MXCSR.
+    expected.x[28] &= ~0x80ULL;
+    FX_CHECK(compare_fp(expected, ctx, opt, ctx.fpcr, label));
+}
+
 } // namespace
+
+FX_TEST(fp_lowering_minmax_chain_constant_subnormals) {
+    if (!fp_host_features().avx || !fpx::fp_on(fpx::fp_old_minmax) || fpx::fp_tiny_before_on()) return;
+    for (unsigned ft : {0u, 1u}) {
+        const unsigned es = ft ? 64 : 32;
+        const auto sign = 1ULL << (es - 1);
+        const auto inf = ft ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+        const auto quiet = ft ? 1ULL << 51 : 1ULL << 22;
+        for (auto fpcr : fpcr_modes()) {
+            GuestContext ctx = testing::random_context(fpcr + es);
+            ctx.fpcr = fpcr;
+            for (auto a : {0ULL, 1ULL, sign, sign | 1}) {
+                for (auto b : {0ULL, 1ULL, sign, sign | 1}) {
+                    for (unsigned i = 0; i < 128 / es; ++i) {
+                        set_lane(ctx, 1, es, i, a);
+                        set_lane(ctx, 2, es, i, b);
+                        set_lane(ctx, 3, es, i, inf | ((a & 1) && !(i & 1) ? 0 : quiet) | 3);
+                    }
+                    for (unsigned op : {0x18u, 0x1eu}) {
+                        // Keep both constant orders and both signed-zero results live.
+                        check_deferred({enc::v3(1, 0, ft, op, 4, 1, 2), enc::v3(1, 0, ft, op, 5, 2, 1),
+                                        enc::v3(1, 0, ft + 2, op, 6, 1, 2), enc::v3(1, 0, ft + 2, op, 7, 2, 1)},
+                                       ctx, "minmax constant zero ties");
+                        if (b == 0) {
+                            check_deferred({enc::v3(1, 0, ft, op, 4, 1, 2), enc::v2(1, 1, ft + 2, 0x0f, 5, 1),
+                                            enc::v3(1, 0, ft + 2, op, 6, 3, 1), enc::v3(1, 0, ft, op, 7, 1, 3)},
+                                           ctx, "minmax FNEG and NaNs");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+FX_TEST(fp_lowering_fcvtz_range_and_flags) {
+    const auto opt = with_fpsr(exact_opt());
+    for (unsigned ft : {0u, 1u}) {
+        const unsigned es = ft ? 64 : 32;
+        const auto sign = 1ULL << (es - 1);
+        const auto inf = ft ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+        const auto bits = [ft](double x) { return ft ? d2b(x) : f2b(static_cast<float>(x)); };
+        std::vector<std::uint64_t> inputs = {0, sign, 1, sign | 1, bits(-0.5), bits(-1.5), bits(1.5),
+                                             inf - 1, inf, sign | inf, inf | 1, inf | (ft ? 1ULL << 51 : 1ULL << 22)};
+        for (double x : {-1.0, -0x1p31, 0x1p31, 0x1p32, -0x1p63, 0x1p63, 0x1p64}) {
+            inputs.push_back(bits(x) - 1);
+            inputs.push_back(bits(x));
+            inputs.push_back(bits(x) + 1);
+        }
+        for (auto fpcr : fpcr_modes()) {
+            GuestContext mixed = testing::random_context(fpcr);
+            mixed.fpcr = fpcr;
+            set_lane(mixed, 1, es, 0, bits(-0.5));
+            set_lane(mixed, 1, es, 1, bits(ft ? 0x1p63 : 0x1p31));
+            if (!ft) {
+                set_lane(mixed, 1, es, 2, bits(-1.0));
+                set_lane(mixed, 1, es, 3, bits(0x1p32));
+            }
+            check_deferred({enc::v2(1, 1, ft + 2, 0x1b, 1, 1)}, mixed, "fcvtzu mixed lanes");
+            for (auto v : inputs) {
+                GuestContext ctx = testing::random_context(v + fpcr);
+                ctx.fpcr = fpcr;
+                // Other active lanes are exact, so they cannot hide a missing exception.
+                ctx.v[1][0] = v;
+                ctx.v[1][1] = 0;
+                for (unsigned sf : {0u, 1u}) {
+                    const auto uns = enc::fpint(sf, ft, 3, 1, 0, 1);
+                    const auto sig = enc::fpint(sf, ft, 3, 0, 0, 1);
+                    FX_REQUIRE(check_word(uns, ctx, opt, "fcvtzu GPR"));
+                    FX_REQUIRE(check_word(sig, ctx, opt, "fcvtzs GPR"));
+                    check_deferred({uns}, ctx, "fcvtzu GPR deferred");
+                    check_deferred({sig}, ctx, "fcvtzs GPR deferred", true);
+                }
+                const auto packed = enc::v2(1, 1, ft + 2, 0x1b, 1, 1);
+                check_deferred({packed}, ctx, "fcvtzu packed deferred");
+                FX_REQUIRE(check_word(packed, ctx, opt, "fcvtzu packed"));
+                FX_REQUIRE(check_word(enc::s2(1, ft + 2, 0x1b, 1, 1), ctx, opt, "fcvtzu SIMD scalar"));
+                if (!ft) {
+                    ctx.v[1][1] = 0x7f8000017f800001ULL;
+                    FX_REQUIRE(check_word(enc::v2(0, 1, 2, 0x1b, 1, 1), ctx, opt, "fcvtzu 2s"));
+                    ctx.v[1][1] = 0;
+                }
+                FeatureScope scope(sse_only());
+                FX_REQUIRE(check_word(packed, ctx, opt, "fcvtzu packed SSE"));
+                FX_REQUIRE(check_word(enc::fpint(1, ft, 3, 1, 0, 1), ctx, opt, "fcvtzu X SSE"));
+            }
+        }
+    }
+}
 
 FX_TEST(fp_lowering_fmov_immediates_all_values) {
     std::vector<GuestContext> ctxs;

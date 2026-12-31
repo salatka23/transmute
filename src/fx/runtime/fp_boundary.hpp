@@ -72,6 +72,8 @@ inline void emit_fp_state_from_context(x64::Assembler& a, const x64::Mem& scratc
     using x64::Gp;
     const x64::Mem fpcr = x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, fpcr)));
     const x64::Mem fpsr = x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, fpsr)));
+    // Let the store complete while the integer code reconstructs guest MXCSR.
+    a.stmxcsr(scratch);
     // Control: RMode (23:22) -> RC (14:13) with the two bits swapped,
     // FZ (24) -> FTZ | DAZ, all exceptions masked (fp_mxcsr_for_fpcr).
     a.mov(32, Gp::rax, fpcr);
@@ -103,7 +105,6 @@ inline void emit_fp_state_from_context(x64::Assembler& a, const x64::Mem& scratc
     a.and_(32, Gp::rax, ~0x1f);
     a.mov(32, fpsr, Gp::rax);
     // DE stays as it is (no FPSR bit; keeping it saves an ldmxcsr).
-    a.stmxcsr(scratch);
     a.mov(32, Gp::rax, scratch);
     a.and_(32, Gp::rax, 0x02);
     a.or_(32, Gp::rcx, Gp::rax);
