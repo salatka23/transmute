@@ -184,7 +184,9 @@ JitArena::~JitArena() {
     delete[] base_;
 }
 
-const void* JitArena::publish(std::span<const std::uint32_t> words) {
+// Only for the trampolines. Blocks run at an address inside ReferenceEngine.
+const void* JitArena::publish(std::span<const std::uint32_t> words, std::span<const host::GuardFaultSite> faults) {
+    if (!faults.empty()) throw std::logic_error("a trampoline with guarded accesses");
     std::lock_guard<std::mutex> lock(mutex_);
     const std::size_t bytes = words.size() * sizeof(std::uint32_t);
     const std::size_t off = (used_.load(std::memory_order_relaxed) + 15u) & ~std::size_t{15u};
@@ -685,6 +687,7 @@ struct DiffResult {
     ExecStatus status{ExecStatus::Skipped};
     std::uint64_t jit_retired{};
     std::uint64_t a64_steps{};
+    std::uint64_t guard_faults{};
     HelperCounts dyn_helpers{};
     std::string detail;
 };
@@ -1121,13 +1124,21 @@ std::string compare_state(const Cpu& ref, const Cpu& got, const Memory& mem_ref,
 // in an empty table and leave.
 enum class Entered { Standalone, Linked, Guarded };
 
+// The alias at jit::guard_window for code lowered with jit::Guard::On. Open, it
+// allows every access of the corpus. Closed, all of them fault and continue
+// where the host would send them.
+enum class Alias { None, Open, Closed };
+
 DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t> all_words,
-                            bool force_checked, Entered entered = Entered::Standalone) {
+                            bool force_checked, Entered entered = Entered::Standalone,
+                            Alias alias = Alias::None) {
     DiffResult res{};
     const bool linked = entered != Entered::Standalone;
     std::vector<std::uint32_t> words(all_words.begin(), all_words.end());
+    std::vector<host::GuardFaultSite> fault_sites;
     if (linked) {
         const auto block = jit::linked_block(all_words);
+        fault_sites = block.faults;
         words.assign(block.code.begin(), block.code.end());
         const std::size_t to = entered == Entered::Guarded ? 0 : jit::guard_words * 4;
         words[jit::guard_index_word] |= 1u << 5; // direct_revisions[1]
@@ -1218,6 +1229,29 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
     engine.map_external_memory(kA64FlatMemVa, reinterpret_cast<std::uint8_t*>(fv.base), kFlatBytes, true);
     native.frame.flat_table = reinterpret_cast<const std::uint8_t*>(kA64FlatTabVa);
     native.frame.flat_base = reinterpret_cast<std::byte*>(kA64FlatMemVa);
+    real_frame.flat_table = tab_ptr;
+
+    if (alias == Alias::Open) {
+        const auto open = [&](Va base, std::size_t size, bool writable) {
+            engine.map_external_memory(jit::guard_window + base,
+                                       reinterpret_cast<std::uint8_t*>(fv.base) + base, size, writable);
+        };
+        open(kGuestCodeBase, 0x4000, false);
+        open(kGuestStackBase, kGuestStackSize, true);
+        open(kGuestDataBase, kGuestDataSize, true);
+    }
+    struct FaultSites {
+        bool added{};
+        ~FaultSites() { if (added) host::remove_slab(kA64CodeVa); }
+    } registered;
+    if (!fault_sites.empty()) {
+        registered.added = host::add_slab(kA64CodeVa, code_buf.size(), fault_sites);
+        if (!registered.added) {
+            res.status = ExecStatus::RuntimeError;
+            res.detail = "the guarded accesses were not registered";
+            return res;
+        }
+    }
 
     engine.map_external_memory(kA64ArenaVa, reinterpret_cast<std::uint8_t*>(arena_host_base), arena_cap, false);
     engine.set_memory_access(kA64ArenaVa, true, false, true);
@@ -1252,8 +1286,10 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
     // A C++ function may change x0..x17, v0..v7, v16..v31, the upper halves of
     // v8..v15 and NZCV. Trash all of them except its results, so that generated
     // code that relies on one of them fails here.
+    using HelperCall = std::function<void(transmute::CpuState&, transmute::GuestMemory&)>;
+    std::map<std::uint64_t, HelperCall> helper_calls;
     const auto helper = [&](auto body, unsigned results = 0) {
-        return engine.register_guest_call(
+        const HelperCall call =
             [&res, body, results](transmute::CpuState& s, transmute::GuestMemory& memory) {
                 body(s, memory);
                 if (s.sp & 15) throw std::runtime_error("misaligned stack in a helper call");
@@ -1264,7 +1300,10 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
                     s.v[v][1] = trash + 0x200 + v;
                 }
                 s.nzcv = ~s.nzcv & 0xf0000000u;
-            });
+            };
+        const auto address = engine.register_guest_call(call);
+        helper_calls.emplace(address, call);
+        return address;
     };
 
     const auto load_cb = helper(
@@ -1368,6 +1407,12 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
             sync_from_real();
         });
 
+    const auto repeat_cb = helper(
+        [&](transmute::CpuState& s, transmute::GuestMemory&) {
+            ++res.dyn_helpers.other;
+            s.x[0] = jit::repeat_string(&real_frame, s.x[1], s.x[2], s.x[3], static_cast<unsigned>(s.x[4]),
+                                        static_cast<unsigned>(s.x[5]));
+        }, 1);
     const auto settle_cb = helper(
         [&](transmute::CpuState&, transmute::GuestMemory&) {
             ++res.dyn_helpers.other;
@@ -1405,6 +1450,7 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
     native.frame.compare_exchange = reinterpret_cast<decltype(jit::Frame::compare_exchange)>(compare_pair_cb);
     native.frame.check_stack = reinterpret_cast<decltype(jit::Frame::check_stack)>(probe_stack_cb);
 
+    native.frame.repeat = reinterpret_cast<decltype(jit::Frame::repeat)>(repeat_cb);
     native.frame.settle = reinterpret_cast<decltype(jit::Frame::settle)>(settle_cb);
 
     engine.set_initial_register(0, kA64CpuVa);
@@ -1413,16 +1459,50 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
     const auto saved_value = [](unsigned r) { return 0x5afe0000c0de0000ULL + r; };
     for (unsigned r = 18; r < 30; ++r) engine.set_initial_register(r, saved_value(r));
 
+    // What run() does, with the host's part in a guarded access that faults.
+    const auto run_with_alias = [&] {
+        transmute::CpuState s = engine.state();
+        const auto done = s.x[30];
+        for (; s.pc != done; ++res.a64_steps) {
+            if (res.a64_steps == 2'000'000) throw std::runtime_error("too many A64 instructions");
+            if (const auto call = helper_calls.find(s.pc); call != helper_calls.end()) {
+                call->second(s, engine);
+                s.pc = s.x[30];
+                continue;
+            }
+            const auto word = engine.read32(s.pc);
+            const auto next = host::lookup_fault_redirect(s.pc);
+            try {
+                engine.step_external(s, word);
+            } catch (const std::exception&) {
+                if (!next) throw;
+                s.pc = next;
+                ++res.guard_faults;
+            }
+        }
+        if (alias == Alias::Open && res.guard_faults) throw std::runtime_error("the open alias refused an access");
+        if (alias == Alias::Closed && !fault_sites.empty() && !res.guard_faults)
+            throw std::runtime_error("no guarded access faulted");
+        return s;
+    };
+
     try {
-        const auto run_res = engine.run(2'000'000);
-        res.a64_steps = run_res.instructions;
-        res.jit_retired = linked ? tc.budget - (native.chain.budget >> jit::regs::budget_shift)
-                                 : engine.state().x[0];
+        transmute::CpuState end;
+        if (alias == Alias::None) {
+            res.a64_steps = engine.run(2'000'000).instructions;
+            end = engine.state();
+        } else {
+            end = run_with_alias();
+        }
+        const auto& chain = native.chain;
+        res.jit_retired = linked ? tc.budget - (chain.budget >> jit::regs::budget_shift) - chain.withheld : end.x[0];
         for (unsigned r = 18; r < 30; ++r) {
-            if (engine.state().x[r] == saved_value(r)) continue;
+            if (end.x[r] == saved_value(r)) continue;
             throw std::runtime_error("x" + std::to_string(r) + " not preserved");
         }
-        if (engine.state().fpcr) throw std::runtime_error("FPCR not restored");
+        if (end.fpcr) throw std::runtime_error("FPCR not restored");
+        if (chain.guard_fault != (res.guard_faults ? kGuestCodeBase : 0))
+            throw std::runtime_error("a faulted access was not reported");
     } catch (const std::exception& e) {
         const std::string msg = e.what();
         if (msg.find("unsupported ARM64") != std::string::npos ||
@@ -1898,6 +1978,7 @@ struct Options {
     bool force_checked{false};
     bool verbose{false};
     bool show_linked{false};
+    bool guard{false};
     std::string mode{"both"}; // plain | ordered | both
     std::string filter;
     std::string hex_input;
@@ -1916,6 +1997,8 @@ void print_usage() {
         << "  --objdump <path>             Path to llvm-objdump.exe\n"
         << "  --linked                     Include linked=true word counts in table\n"
         << "  --checked                    Zero flat_table (force all flat accesses to slow path)\n"
+        << "  --guard                      Lower plain linked code for the guarded alias, and run it with\n"
+        << "                               the alias open and with every access to it faulting\n"
         << "  --no-exec                    Skip ReferenceEngine differential execution\n"
         << "  --verbose                    Print decoded x64 ops and failure diagnostics\n"
         << "  --help                       Show this help message\n";
@@ -1926,7 +2009,9 @@ ModeReport analyze_mode(const CorpusCase& tc, std::span<const Decoded> decoded,
     ModeReport rep{};
     rep.ordered = ordered;
     rep.words = jit::lower(decoded, /*linked=*/false, /*ordered=*/ordered);
-    rep.linked_words = jit::lower(decoded, /*linked=*/true, /*ordered=*/ordered);
+    const bool guard = opt.guard && !ordered;
+    rep.linked_words = jit::lower(decoded, /*linked=*/true, /*ordered=*/ordered, /*guest=*/false,
+                                  guard ? jit::Guard::On : jit::Guard::Off);
 
     const auto [hot, cold] = split_hot_cold(rep.words);
     const auto [lhot, lcold] = split_hot_cold(rep.linked_words);
@@ -1947,9 +2032,15 @@ ModeReport analyze_mode(const CorpusCase& tc, std::span<const Decoded> decoded,
     if (!opt.no_exec) {
         rep.diff = run_differential(tc, rep.words, opt.force_checked);
         if (jit::has_chain_meta(rep.linked_words)) {
-            rep.linked_diff = run_differential(tc, rep.linked_words, opt.force_checked, Entered::Guarded);
-            if (rep.linked_diff.status == ExecStatus::Pass)
-                rep.linked_diff = run_differential(tc, rep.linked_words, opt.force_checked, Entered::Linked);
+            // The last of these runs is the one in the table.
+            using Run = std::pair<Entered, Alias>;
+            const auto runs = guard ? std::vector<Run>{{Entered::Guarded, Alias::Closed}, {Entered::Linked, Alias::Closed},
+                                                       {Entered::Guarded, Alias::Open}, {Entered::Linked, Alias::Open}}
+                                    : std::vector<Run>{{Entered::Guarded, Alias::None}, {Entered::Linked, Alias::None}};
+            for (const auto& [entered, alias] : runs) {
+                rep.linked_diff = run_differential(tc, rep.linked_words, opt.force_checked, entered, alias);
+                if (rep.linked_diff.status != ExecStatus::Pass) break;
+            }
         }
     }
     return rep;
@@ -2195,6 +2286,7 @@ int main(int argc, char** argv) {
         else if (arg == "--checked") opt.force_checked = true;
         else if (arg == "--verbose") opt.verbose = true;
         else if (arg == "--linked") opt.show_linked = true;
+        else if (arg == "--guard") opt.guard = opt.show_linked = true;
         else if (arg == "--help" || arg == "-h") {
             print_usage();
             return 0;

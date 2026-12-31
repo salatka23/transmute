@@ -35,6 +35,9 @@ public:
     // The file, or a record that was looked up, was damaged or of another runner.
     bool rejected() const { return rejected_; }
     void save();
+    // After save and worker shutdown, leave the private per-block
+    // allocations to _exit. The cache itself still wipes its key.
+    void prepare_process_exit() noexcept;
 
 private:
     using Identity = std::array<std::byte,16>;

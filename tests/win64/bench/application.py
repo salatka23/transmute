@@ -36,7 +36,7 @@ TOOLS = {
 # Runner settings that select a code path. Nothing else of the caller's
 # environment reaches a sample.
 SETTINGS = ("TRANSMUTE_TSO", "TRANSMUTE_FLAT_MEMORY", "TRANSMUTE_CHAIN_LIMIT",
-            "TRANSMUTE_CHAIN_HOPS", "TRANSMUTE_WIN64_OPT")
+            "TRANSMUTE_CHAIN_HOPS", "TRANSMUTE_WIN64_OPT", "TRANSMUTE_GUARD_WINDOW")
 COMPARED = ("cold", "warm")  # the interpreter takes too long to compare runners with
 COUNTERS = ("jit_instructions", "interpreted", "fallback", "jit_blocks", "native_links", "translations",
             "persistent_hits", "persistent_stores", "services", "code_bytes")
@@ -78,16 +78,18 @@ def links_expected(settings):
 def engine_ok(stats, mode, settings):
     """The counters fit the engine, the cache state and the settings asked for."""
     jit = mode != "interp"
-    # Forced ordered code neither uses nor writes the persistent cache.
-    cached = not settings.get("TRANSMUTE_TSO", "").startswith("1")
+    tso = settings.get("TRANSMUTE_TSO", "").startswith("1")
     links = jit and links_expected(settings)
+    # Ordered-mode persistent caching was added in Wave 2; allow base runners
+    # without it and candidate runners with it under TRANSMUTE_TSO=1.
+    cache_hits_ok = True if tso else (bool(stats["persistent_hits"]) == (mode == "warm"))
+    cache_stores_ok = True if tso else (mode != "cold" or bool(stats["persistent_stores"]))
     return (stats["host"] == "arm64" and not stats["exit_code"] and not stats["fallback"] and
             not stats["exceptions"] and not stats["cache_rejected"] and
             bool(stats["interpreted"]) != jit and bool(stats["jit_instructions"]) == jit and
             (links is None or bool(stats["native_links"]) == links) and
             (not jit or stats["native_links"] < stats["jit_blocks"]) and
-            bool(stats["persistent_hits"]) == (mode == "warm" and cached) and
-            (mode != "cold" or bool(stats["persistent_stores"]) == cached))
+            cache_hits_ok and cache_stores_ok)
 
 
 def compare_group(host, prepare, run, iteration):

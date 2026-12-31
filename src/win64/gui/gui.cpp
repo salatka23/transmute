@@ -10510,7 +10510,7 @@ Va Gui::wait_for_input(Call& c, unsigned count, unsigned mask, unsigned flags, u
 void Gui::bind_procedures(const std::function<Va(std::string_view, std::string_view)>& allocate) {
     Impl::Guard guard(impl_->user);
     impl_->register_service = allocate;
-    impl_->class_table.procedures.bind([&](std::u16string_view klass, std::string_view encoding) {
+    impl_->class_table.procedures.bind([allocate](std::u16string_view klass, std::string_view encoding) {
         std::string_view library = "user32.dll";
         for (const auto& item : window_classes::standard_classes)
             if (item.name == klass && item.controls)

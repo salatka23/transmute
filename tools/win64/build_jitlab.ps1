@@ -72,6 +72,7 @@ $Sources = @(
     'src/win64/jit/calls.cpp',
     'src/win64/jit/chain.cpp',
     'src/win64/jit/helpers.cpp',
+    'src/win64/host/darwin/guard_faults.cpp',
     # win64 x64 decoder & reference interpreter
     'src/win64/x64/decode.cpp',
     'src/win64/x64/interpret.cpp',

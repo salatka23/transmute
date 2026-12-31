@@ -9,6 +9,8 @@
 #include <cstring>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 namespace transmute::win64 {
 namespace {
@@ -70,22 +72,28 @@ CodeMapping& mapping() {
 } // namespace
 
 JitArena::JitArena(std::size_t capacity) : base_(mapping().allocate(capacity)), capacity_(capacity) {}
-JitArena::~JitArena() { mapping().release(base_, capacity_); }
+JitArena::~JitArena() {
+    if (guarded_) host::remove_slab(reinterpret_cast<std::uintptr_t>(base_));
+    mapping().release(base_, capacity_);
+}
 
 void JitArena::reset() {
     std::lock_guard lock(mutex_);
+    if (std::exchange(guarded_, false)) host::remove_slab(reinterpret_cast<std::uintptr_t>(base_));
     used_.store(0,std::memory_order_relaxed);
 }
 
-const void* JitArena::publish(std::span<const std::uint32_t> words) {
+const void* JitArena::publish(std::span<const std::uint32_t> words, std::span<const host::GuardFaultSite> faults) {
     const void* entry{};
-    publish_batch({&words, 1}, {&entry, 1});
+    publish_batch({&words, 1}, {&entry, 1}, {&faults, 1});
     return entry;
 }
 
 void JitArena::publish_batch(std::span<const std::span<const std::uint32_t>> blocks,
-                             std::span<const void*> entries) {
-    if (blocks.size() != entries.size()) throw std::logic_error("JIT batch without its entries");
+                             std::span<const void*> entries,
+                             std::span<const std::span<const host::GuardFaultSite>> faults) {
+    if (blocks.size() != entries.size() || (!faults.empty() && faults.size() != blocks.size()))
+        throw std::logic_error("JIT batch without its entries");
     if (blocks.empty()) return;
     std::lock_guard lock(mutex_);
     const auto align = [](std::size_t at) { return (at + 15) & ~std::size_t{15}; };
@@ -98,6 +106,16 @@ void JitArena::publish_batch(std::span<const std::span<const std::uint32_t>> blo
             throw std::runtime_error("empty or oversized JIT publication");
         entries[i] = base_ + offset;
         end = offset + words.size_bytes();
+    }
+    std::vector<host::GuardFaultSite> sites; // by their offsets in this arena
+    for (std::size_t i = 0; i < faults.size(); ++i) {
+        const auto start = static_cast<std::uint32_t>(static_cast<const std::byte*>(entries[i]) - base_);
+        for (const auto [at, slow] : faults[i]) sites.push_back({start + at, start + slow});
+    }
+    if (!sites.empty()) {
+        if (!host::add_slab(reinterpret_cast<std::uintptr_t>(base_), capacity_, sites))
+            throw std::runtime_error("JIT fault site registration");
+        guarded_ = true;
     }
     // No calls to guest code, allocation or throwing operations while writable.
     pthread_jit_write_protect_np(0);

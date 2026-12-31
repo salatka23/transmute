@@ -110,6 +110,9 @@ class Memory {
 public:
     Memory();
     ~Memory();
+    // Permanently retire the process-wide window instead of recycling it.
+    // Only valid for the last owner, immediately before _exit.
+    void prepare_process_exit() noexcept;
     Memory(const Memory&) = delete;
     Memory& operator=(const Memory&) = delete;
 
@@ -256,6 +259,10 @@ public:
     bool guard_contains(Va address, std::size_t size) const noexcept;
 
 private:
+    friend class VirtualMemory;
+    // Reserve room for a trailing operand crossing the low VA limit.
+    // Plain Memory users keep their original, sparse chunk semantics.
+    void reserve_low_guard() noexcept;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

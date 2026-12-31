@@ -11,6 +11,9 @@
 #include <mutex>
 #include <string>
 
+#include "win64/runtime/network_framework.hpp"
+#include "win64/runtime/security_framework.hpp"
+
 namespace transmute::win64::tls {
 
 struct Stream::State {

@@ -79,6 +79,10 @@ struct ChainContext {
     Va tlb_tag_hi{};
     SlowLoadFn slow_load{};
     SlowStoreFn slow_store{};
+    // The PC of the last block with a guarded access that faulted, or zero.
+    // The budget is then in `withheld`, so that no other block is entered.
+    Va guard_fault{};
+    Va withheld{}; // instructions
 };
 static_assert(sizeof(ChainContext::returns) == 256); // return_top wraps as a byte
 
@@ -115,6 +119,9 @@ struct ArenaStubs {
     const void* settle{};     // apply Frame::state to Cpu::rflags. Keeps all.
     const void* fp_sync{};    // FPCR, FPSR and fp_allowed from MXCSR. Changes x9, x10.
     const void* fp_inexact{}; // set MXCSR.PE and allow IXC from now on. Changes x9, x10.
+    // A guarded access of the block whose PC is in x17 faulted. Makes the next
+    // block entry leave. Keeps x0 and x1 too.
+    const void* guard_miss{};
 };
 
 const ArenaStubs& chain_stubs();

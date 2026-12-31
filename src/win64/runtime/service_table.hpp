@@ -1,9 +1,8 @@
 #pragma once
 
 // A keyed table of native services. Each source file contributes one span of
-// entries; a service is found by one hash lookup on its library and name, and
-// an entry is both the export declaration and the implementation. Two entries
-// for the same export are a programming error and stop the runtime at start.
+// entries. An entry is both the export declaration and the implementation.
+// Duplicate exports are a programming error detected on first use of a DLL.
 #include "win64/runtime/runtime.hpp"
 
 #include <span>

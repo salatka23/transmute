@@ -153,6 +153,10 @@ PersistentCache::PersistentCache(Files& files,const std::filesystem::path& prefi
     open(state.directory.value);
 }
 
+void PersistentCache::prepare_process_exit() noexcept {
+    for (auto& view : views_) view.release();
+}
+
 PersistentCache::~PersistentCache() {
     unmap();
     std::fill_n(static_cast<volatile std::byte*>(key_.data()),key_.size(),std::byte{});

@@ -186,6 +186,7 @@ jobs:
             cmake --build "$tree/build" --target transmute-win64 -j "$(sysctl -n hw.ncpu)"
           done
           ccache --show-stats
+          echo "HEAD_BUILT=1" >> "$GITHUB_ENV"
 
       - name: Save compiler cache
         if: github.event_name != 'pull_request'
@@ -197,14 +198,26 @@ jobs:
       # The head's scripts measure both runners. Nothing else runs meanwhile.
       - name: Measure
         run: |
+          failed=0
+          run_bench() {
+            label=$1; shift
+            echo "== $label"
+            out=$("$@" 2>&1) || {
+              rc=$?
+              msg=$(printf '%s' "$out" | tail -c 450 | tr '\n' ' ')
+              echo "::error title=Bench failed ($label, exit $rc)::$msg"
+              echo "$out"
+              failed=1
+              return 0
+            }
+            echo "$out"
+          }
           rg() { # report, base runner, lines
-            echo "== $1"
-            python3 -B tests/win64/bench/ripgrep.py "$HEAD_BIN" --native artifacts/win64/bench/rg \
+            run_bench "$1" python3 -B tests/win64/bench/ripgrep.py "$HEAD_BIN" --native artifacts/win64/bench/rg \
               --base "$2" --lines "$3" --pairs "$PAIRS" --json "$RESULTS/$1.json"
           }
           app() { # report, base runner, program
-            echo "== $1"
-            python3 -B tests/win64/bench/application.py "$HEAD_BIN" "$3" \
+            run_bench "$1" python3 -B tests/win64/bench/application.py "$HEAD_BIN" "$3" \
               --base "$2" --pairs "$PAIRS" --json "$RESULTS/$1.json"
           }
           rg aa-ripgrep-2048 "$HEAD_BIN" 2048
@@ -216,28 +229,33 @@ jobs:
             rg aa-ripgrep-65536 "$HEAD_BIN" 65536
             app aa-node "$HEAD_BIN" node
             app ab-node "$BASE_BIN" node
-            # The same comparison without chained blocks, and with ordered memory accesses.
-            for setting in TRANSMUTE_CHAIN_HOPS TRANSMUTE_TSO; do
+            # The same comparison with guarded VA window, without chained blocks, and with ordered memory accesses.
+            for setting in TRANSMUTE_GUARD_WINDOW TRANSMUTE_CHAIN_HOPS TRANSMUTE_TSO; do
               export "$setting=1"
               rg "ab-ripgrep-2048-$setting" "$BASE_BIN" 2048
+              if test "$setting" = TRANSMUTE_GUARD_WINDOW; then
+                rg "ab-ripgrep-65536-$setting" "$BASE_BIN" 65536
+              fi
               app "ab-sqlite-$setting" "$BASE_BIN" sqlite
               unset "$setting"
             done
           fi
+          exit $failed
 
       - name: Profile the head (untimed)
+        if: always() && env.HEAD_BUILT == '1'
         run: |
           python3 -B tests/win64/bench/ripgrep.py "$HEAD_BIN" --native artifacts/win64/bench/rg \
-            --base "$HEAD_BIN" --check --profile "$RESULTS/profile"
+            --base "$HEAD_BIN" --check --profile "$RESULTS/profile" || true
           programs=sqlite
           test "$MODE" != full || programs="sqlite node"
           for program in $programs; do
             python3 -B tests/win64/bench/application.py "$HEAD_BIN" "$program" \
-              --base "$HEAD_BIN" --check --profile "$RESULTS/profile"
+              --base "$HEAD_BIN" --check --profile "$RESULTS/profile" || true
           done
 
       - name: Cache diverse corpus programs
-        if: env.MODE == 'full'
+        if: always() && env.HEAD_BUILT == '1' && env.MODE == 'full'
         uses: actions/cache@v4
         with:
           path: |
@@ -247,7 +265,7 @@ jobs:
           key: win64-perf-corpus-v1-${{ hashFiles('scripts/win64/fetch-7zip.sh', 'scripts/win64/profile-corpus.py') }}
 
       - name: Fetch and profile diverse Windows x64 corpus (untimed)
-        if: env.MODE == 'full'
+        if: always() && env.HEAD_BUILT == '1' && env.MODE == 'full'
         run: |
           ./scripts/win64/fetch-7zip.sh
           fetch_pinned() { # dest url sha256 kind [exe_name]
@@ -376,14 +394,22 @@ jobs:
               for i in range(0, len(perf_rows), 4):
                   print(f"::notice title=Win64 Perf {i//4+1}::" + " | ".join(perf_rows[i:i+4]))
           if profiles:
-              prof_rows = [
-                  f"{name}: wall={p['wall_ns']/1e6:.1f}ms load={p['phases']['load_ns']/1e6:.1f} "
-                  f"dll={p['phases']['dll_init_ns']/1e6:.1f} run={p['phases']['run_ns']/1e6:.1f} "
-                  f"vIO={p['helpers']['vector_io_calls']} cFP={p['helpers']['commit_fp_calls']} "
-                  f"sMem={p['helpers']['slow_mem_calls']}"
-                  for name, p in profiles.items()
-              ]
-              print("::notice title=Win64 Head Profiles::" + " | ".join(prof_rows))
+              prof_rows = []
+              for name, p in profiles.items():
+                  ph = p["phases"]
+                  h = p["helpers"]
+                  t = p["totals"]
+                  ex = sorted(((k[5:], v) for k, v in p["hub_exits"].items() if v), key=lambda x: -x[1])[:3]
+                  top_ex = ",".join(f"{k}:{v}" for k, v in ex)
+                  prof_rows.append(
+                      f"{name}: wall={p['wall_ns']/1e6:.1f}ms ctor={ph['runtime_ctor_ns']/1e6:.1f} "
+                      f"load={ph['load_ns']/1e6:.1f} dll={ph['dll_init_ns']/1e6:.1f} "
+                      f"cL={ph['cache_load_ns']/1e6:.1f} run={ph['run_ns']/1e6:.1f} "
+                      f"td={ph['teardown_ns']/1e6:.1f} vIO={h['vector_io_calls']} "
+                      f"cFP={h['commit_fp_calls']} sMm={h['slow_mem_calls']} ex=[{top_ex}]"
+                  )
+              for i in range(0, len(prof_rows), 2):
+                  print(f"::notice title=Win64 Head Profiles {i//2+1}::" + " | ".join(prof_rows[i:i+2]))
           corpus_json = root / "corpus" / "corpus-summary.json"
           if corpus_json.exists():
               crows = json.loads(corpus_json.read_text())

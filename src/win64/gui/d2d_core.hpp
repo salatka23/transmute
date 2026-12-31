@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include "win64/gui/core_graphics.hpp"
+
 // Shared by gui/d2d*.cpp. Direct2D objects are reference-counted native
 // objects behind guest pointers; everything is drawn in software, into the
 // pixels of a bitmap that may stand for a window, a DC, a WIC bitmap or a

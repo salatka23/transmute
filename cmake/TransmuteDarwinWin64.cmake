@@ -61,7 +61,7 @@ add_library(win64_gui src/win64/gui/gui.cpp src/win64/gui/desktop.cpp src/win64/
 set_target_properties(win64_gui PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
 target_compile_options(win64_gui PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE win64_files win64_vm
-    "-framework AppKit" "-framework CoreGraphics" "-framework CoreText" "-framework ImageIO" "-framework Foundation" -licucore)
+    "-framework Foundation" -licucore)
 
 add_library(win64_graphics src/win64/graphics/graphics.cpp src/win64/graphics/dxbc.cpp
     src/win64/graphics/d3d9.cpp src/win64/graphics/d3d9_shader.cpp src/win64/graphics/d3d8.cpp
@@ -72,8 +72,7 @@ add_library(win64_graphics src/win64/graphics/graphics.cpp src/win64/graphics/dx
     src/win64/graphics/vulkan.cpp src/win64/graphics/vulkan_layer.mm)
 set_target_properties(win64_graphics PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
 target_compile_options(win64_graphics PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
-target_link_libraries(win64_graphics PUBLIC win64_engine win64_vm PRIVATE win64_gui "-framework OpenGL" "-framework Metal"
-    "-framework QuartzCore" "-framework Foundation")
+target_link_libraries(win64_graphics PUBLIC win64_engine win64_vm PRIVATE win64_gui "-framework Foundation")
 # vulkan-1.dll loads MoltenVK at run time (scripts/win64/fetch-moltenvk.sh).
 set(TRANSMUTE_MOLTENVK "${PROJECT_SOURCE_DIR}/artifacts/tools/moltenvk/current/libMoltenVK.dylib"
     CACHE FILEPATH "Default host Vulkan driver for the guest vulkan-1.dll")
@@ -174,7 +173,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/desktop_apps.cpp src/win64/runtime/winrt_classes.cpp
     src/win64/runtime/pool_apps.cpp src/win64/runtime/icu.cpp)
 target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2
-    "-framework Network" "-framework Security" "-framework CoreFoundation" resolv icucore)
+    "-framework CoreFoundation" resolv icucore)
 # Video for Windows, the audio compression manager and the other media DLLs.
 target_sources(win64_runtime PRIVATE
     src/win64/media/core.cpp src/win64/media/dib.cpp src/win64/media/video_codecs.cpp src/win64/media/audio_codecs.cpp
@@ -260,8 +259,6 @@ target_sources(win64_runtime PRIVATE
     src/win64/media/dsound.cpp src/win64/media/dsound_effects.cpp src/win64/media/dsound_mixer.cpp
     src/win64/media/xaudio2.cpp src/win64/media/xapo.cpp src/win64/media/x3daudio.cpp src/win64/media/mmdevice.cpp src/win64/media/audio_session.cpp
     src/win64/media/audio_client.cpp src/win64/media/dxva2.cpp)
-target_link_libraries(win64_runtime PRIVATE "-framework AudioToolbox" "-framework VideoToolbox" "-framework CoreMedia"
-    "-framework CoreVideo" "-framework GameController")
 # GDI+ flat API: the objects and their drawing, then the functions by topic.
 target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp
     src/win64/gui/gdiplus_path.cpp src/win64/gui/gdiplus_brush.cpp src/win64/gui/gdiplus_image.cpp
@@ -273,6 +270,10 @@ target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_managed w
 target_compile_options(win64_runtime PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 add_executable(transmute-win64 src/win64/main.cpp)
 target_link_libraries(transmute-win64 PRIVATE win64_runtime)
+# Keep optional GUI, graphics, network and codec frameworks out of the
+# launch dependencies. Their SDK-typed imports live in the executable.
+target_link_options(transmute-win64 PRIVATE "LINKER:-dead_strip")
+target_compile_options(transmute-win64 PRIVATE -Wall -Wextra -Wpedantic)
 
 if(BUILD_TESTING)
     add_test(NAME win64_deployment COMMAND "${Python3_EXECUTABLE}" -B
@@ -287,7 +288,8 @@ if(BUILD_TESTING)
     win64_test(seh_tests abi/seh_tests.cpp win64_seh)
     win64_test(graphics_tests graphics/graphics_tests.cpp win64_graphics)
     win64_test(metal_probe graphics/metal_probe.cpp win64_graphics)
-    win64_test(gl_probe graphics/gl_probe.cpp win64_graphics)
+    # The standalone probe also calls CGL directly.
+    win64_test(gl_probe graphics/gl_probe.cpp win64_graphics "-framework OpenGL")
     set_tests_properties(win64_gl_probe PROPERTIES SKIP_RETURN_CODE 77)
     win64_test(service_tests runtime/service_tests.cpp win64_runtime)
     win64_test(managed_io_tests runtime/managed_io_tests.cpp win64_runtime)
@@ -303,6 +305,11 @@ if(BUILD_TESTING)
     win64_test(threads_tests runtime/threads_tests.cpp win64_runtime)
     win64_test(registry_tests runtime/registry_tests.cpp win64_files)
     win64_test(vm_tests runtime/vm_tests.cpp win64_vm)
+    # Exercise heap growth, VirtualAlloc, decommit and SMC with the
+    # alternate placement policy as well as the default address space.
+    add_test(NAME win64_guarded_vm_tests COMMAND win64_vm_tests)
+    set_tests_properties(win64_guarded_vm_tests PROPERTIES
+        ENVIRONMENT "TRANSMUTE_GUARD_WINDOW=1" TIMEOUT 30)
     win64_test(file_api_tests runtime/file_api_tests.cpp win64_files)
     win64_test(files_tests runtime/files_tests.cpp win64_files)
     win64_test(loops jit/loops.cpp win64_engine)
@@ -316,6 +323,7 @@ if(BUILD_TESTING)
     win64_test(sequences jit/sequences.cpp win64_engine)
     win64_test(chain_flags jit/chain_flags.cpp win64_engine)
     win64_test(arena jit/arena.cpp win64_engine)
+    win64_test(interplay jit/interplay.cpp win64_engine)
     win64_test(atomic_jit_tests x64/atomic_jit_tests.cpp win64_engine)
     win64_test(string_jit_tests x64/string_jit_tests.cpp win64_engine)
     add_executable(win64_jit_stress tests/win64/x64/jit_stress.cpp)

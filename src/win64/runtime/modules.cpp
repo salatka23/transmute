@@ -1,6 +1,5 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/runtime/hot_services.hpp"
-#include "win64/runtime/assembly.hpp"
 #include "win64/runtime/automation_ordinals.hpp"
 #include "win64/runtime/modules.hpp"
 
@@ -346,8 +345,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         }
         resources_.set_image(base,current.image->resource_directory(),main);
         if (main) {
-            library_paths_.manifest(memory_,base,current.image->resource_directory());
-            platform_.set_elevated(assembly::requests_elevation(memory_,base,current.image->resource_directory()));
+            platform_.set_elevated(library_paths_.manifest(memory_,base,current.image->resource_directory()));
         }
         if (const auto& tls = current.image->tls()) {
             const auto free = std::find(static_tls_.begin(),static_tls_.end(),false);

@@ -200,11 +200,11 @@ void LibraryPaths::initialize(std::u16string_view image_name, const std::filesys
     }
 }
 
-void LibraryPaths::manifest(const Memory& memory, Va base, PeDirectory resources) {
+bool LibraryPaths::manifest(const Memory& memory, Va base, PeDirectory resources) {
     std::lock_guard lock(impl_->mutex);
-    impl_->redirects.clear();
-    if (impl_->application)
-        impl_->redirects = assembly::discover(*impl_->application, memory, base, resources);
+    bool elevated{};
+    impl_->redirects = assembly::discover(impl_->application.get(),memory,base,resources,elevated);
+    return elevated;
 }
 
 bool LibraryPaths::supports(std::string_view name) {

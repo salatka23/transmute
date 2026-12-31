@@ -445,12 +445,12 @@ bool Runtime::shell_supports(std::string_view name) {
 
 std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
     if (!shell_supports(name)) return std::nullopt;
-    if (Com::shell_supports(name)) return com_.shell(name,c);
+    if (Com::shell_supports(name)) return com().shell(name,c);
     if (shell_strings::supports(name))
         return shell_strings::dispatch(name,c,[&](Va block) {
             const std::array<Va,1> args{block};
             Call proxy(memory_,args);
-            com_.dispatch("CoTaskMemFree",proxy,0);
+            com().dispatch("CoTaskMemFree",proxy,0);
         });
     auto write = [&](Va dst,const String& text) {
         memory_.write(dst,text.c_str(),2*(text.size()+1));

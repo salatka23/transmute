@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <string_view>
 #include <vector>
 
@@ -128,7 +129,10 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
     const auto audio = runtime.audio_statistics();
     const auto c = runtime.counters();
     const auto& cpu = thread.cpu;
-    std::cerr << "{\"host\":\"arm64\",\"exit_code\":" << (code ? std::to_string(*code) : "null")
+    // cerr is unit-buffered. Serialize once instead of flushing every
+    // field and every hexadecimal digit to the parent process's pipe.
+    std::ostringstream report;
+    report << "{\"host\":\"arm64\",\"exit_code\":" << (code ? std::to_string(*code) : "null")
               << ",\"native_links\":" << c.native_links
               << ",\"jit_blocks\":" << c.jit_blocks << ",\"jit_instructions\":" << c.jit_instructions
               << ",\"guest_jit_blocks\":" << c.guest_jit_blocks
@@ -184,24 +188,32 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
               << ",\"cpu\":{\"rip\":" << cpu.rip << ",\"rflags\":" << cpu.rflags
               << ",\"gs_base\":" << cpu.gs_base << ",\"fs_base\":" << cpu.fs_base
               << ",\"tsc_aux\":" << cpu.tsc_aux << ",\"gpr\":[";
-    for (unsigned i = 0; i < 16; ++i) std::cerr << (i ? "," : "") << cpu.gpr[i];
-    std::cerr << "],\"mxcsr\":" << cpu.mxcsr << ",\"xmm\":\"";
+    for (unsigned i = 0; i < 16; ++i) report << (i ? "," : "") << cpu.gpr[i];
+    report << "],\"mxcsr\":" << cpu.mxcsr << ",\"xmm\":\"";
     constexpr char hex[] = "0123456789abcdef";
     auto vector_bytes = [&](const auto& bank) {
-        for (const auto& reg : bank)
-            for (auto v : reg) std::cerr << hex[v >> 4] << hex[v & 15];
+        for (const auto& reg : bank) {
+            char encoded[2 * sizeof reg];
+            auto* next = encoded;
+            for (auto v : reg) {
+                *next++ = hex[v >> 4];
+                *next++ = hex[v & 15];
+            }
+            report.write(encoded,next - encoded);
+        }
     };
     vector_bytes(cpu.xmm);
-    std::cerr << "\",\"ymm_hi\":\"";
+    report << "\",\"ymm_hi\":\"";
     vector_bytes(cpu.ymm_hi);
-    std::cerr << "\",\"x87\":{\"control\":" << cpu.x87.control << ",\"status\":" << cpu.x87.status
+    report << "\",\"x87\":{\"control\":" << cpu.x87.control << ",\"status\":" << cpu.x87.status
               << ",\"tags\":" << cpu.x87.tags << ",\"opcode\":" << cpu.x87.opcode
               << ",\"ip\":" << cpu.x87.ip << ",\"dp\":" << cpu.x87.dp << ",\"registers\":[";
     for (unsigned i = 0; i < 8; ++i) {
         const auto& reg = cpu.x87.regs[i];
-        std::cerr << (i ? ",[" : "[") << reg.sign_exponent << ',' << reg.significand << ']';
+        report << (i ? ",[" : "[") << reg.sign_exponent << ',' << reg.significand << ']';
     }
-    std::cerr << "]}}}\n";
+    report << "]}}}\n";
+    std::cerr << std::move(report).str();
 }
 
 // PE import names are byte strings. Escape high bytes too, so even a
@@ -284,7 +296,7 @@ public:
         out << ",\"environment\":{";
         const char* separator = "";
         for (const char* name : {"TRANSMUTE_TSO", "TRANSMUTE_FLAT_MEMORY", "TRANSMUTE_CHAIN_LIMIT",
-                                 "TRANSMUTE_CHAIN_HOPS", "TRANSMUTE_WIN64_OPT"}) {
+                                 "TRANSMUTE_CHAIN_HOPS", "TRANSMUTE_WIN64_OPT", "TRANSMUTE_GUARD_WINDOW"}) {
             const char* value = std::getenv(name);
             if (!value) continue;
             out << std::exchange(separator,",") << '"' << name << "\":";
@@ -505,7 +517,6 @@ int run(int argc, char** argv) {
         return result.failed ? 1 : 0;
     }
     if (options.image.empty()) throw std::runtime_error("expected a Windows AMD64 executable");
-    if (std::error_code error; !std::filesystem::exists(options.prefix,error) && !error) options.new_prefix = true;
     darwin::begin_launch_tree(process_id);
     // Declared in this order, the last span times the Runtime's destructor
     // and the report follows it.
@@ -530,9 +541,9 @@ int run(int argc, char** argv) {
         tree.append(runtime.statistics().children);
         runtime.leave(code);
         report_child_exit(code,tree);
-        // The Runtime ends normally: open files, pipes, sections and sockets
-        // clean up after themselves. Then nothing is left but the static
-        // objects of this program and the system's frameworks.
+        // Preserve observable cleanup. Let the kernel reclaim private
+        // translations and the flat address space at process exit.
+        runtime.prepare_process_exit();
         owned.reset();
         teardown.reset();
         profile.reset();

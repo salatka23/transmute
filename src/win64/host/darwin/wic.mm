@@ -9,6 +9,9 @@
 #include <cmath>
 #include <cstring>
 
+#include "win64/gui/core_graphics.hpp"
+#include "win64/gui/image_io.hpp"
+
 namespace transmute::win64::imaging {
 namespace {
 using Byte=std::uint8_t;

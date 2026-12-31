@@ -19,12 +19,53 @@ Va readable(Va address, Va limit) { return std::min<Va>(limit,page_size - addres
 
 constexpr std::size_t block_bytes = 256, copy_bytes = 4096;
 
+// A second guest thread permanently switches the VM to ordered accesses.
+// Keep the original load/store rules then. In plain mode check the entire
+// span before using any host pointer, including the last partial page.
+FlatView direct(GuestThread& t) {
+    return t.memory.ordered() ? FlatView{} : t.memory.flat();
+}
+
+std::byte* accessible(FlatView view, Va start, Va bytes, std::uint8_t permission) {
+    if (!view.base || !bytes || start >= flat_span || bytes > flat_span - start) return nullptr;
+    const auto last = (start + bytes - 1) / page_size;
+    for (auto page = start / page_size; page <= last; ++page)
+        if (!(__atomic_load_n(&view.table[page],__ATOMIC_RELAXED) & permission)) return nullptr;
+    return view.base + start;
+}
+
+template<class Unit> Unit unit(const std::byte* data, Va index) {
+    Unit value;
+    std::memcpy(&value,data + index * sizeof(Unit),sizeof(Unit));
+    return value;
+}
+
 template<class Unit> bool length(Runtime&, GuestThread& t) {
     const auto start = t.argument(0);
     if (start % sizeof(Unit)) return false;
+    const auto view = direct(t);
+    Va at = start;
+    for (;;) {
+        const auto bytes = readable(at,page_size);
+        const auto* data = accessible(view,at,bytes,fast_read);
+        if (!data) break;
+        if constexpr (sizeof(Unit) == 1) {
+            if (const auto* end = static_cast<const std::byte*>(std::memchr(data,0,bytes))) {
+                t.complete(at - start + Va(end - data));
+                return true;
+            }
+        } else {
+            for (Va i = 0; i < bytes / sizeof(Unit); ++i)
+                if (!unit<Unit>(data,i)) {
+                    t.complete((at - start) / sizeof(Unit) + i);
+                    return true;
+                }
+        }
+        at += bytes;
+    }
     std::array<Unit,block_bytes / sizeof(Unit)> block;
     // The first read is short because most strings are.
-    for (Va at = start, step = 32;; step = block_bytes) {
+    for (Va step = 32;; step = block_bytes) {
         const auto bytes = readable(at,step);
         t.memory.read(at,block.data(),bytes);
         const auto end = block.begin() + bytes / sizeof(Unit);
@@ -41,22 +82,31 @@ template<class Unit, bool Counted> bool compare(Runtime&, GuestThread& t) {
     Va a = t.argument(0), b = t.argument(1);
     if ((a | b) % sizeof(Unit)) return false;
     Va left = Counted ? t.argument(2) : ~Va{};
-    std::array<Unit,block_bytes / sizeof(Unit)> first, second;
+    const auto view = direct(t);
+    std::array<std::byte,block_bytes> first, second;
     for (Va step = 32; left; step = block_bytes) {
-        auto bytes = readable(b,readable(a,step));
+        auto bytes = readable(b,readable(a,page_size));
         if (left < bytes / sizeof(Unit)) bytes = left * sizeof(Unit);
-        t.memory.read(a,first.data(),bytes);
-        t.memory.read(b,second.data(),bytes);
+        const auto* lhs = accessible(view,a,bytes,fast_read);
+        const auto* rhs = accessible(view,b,bytes,fast_read);
+        if (!lhs || !rhs) {
+            bytes = std::min(bytes,step);
+            t.memory.read(a,first.data(),bytes);
+            t.memory.read(b,second.data(),bytes);
+            lhs = first.data();
+            rhs = second.data();
+        }
         const auto count = bytes / sizeof(Unit);
         for (std::size_t i = 0; i < count; ++i) {
-            if (first[i] != second[i]) {
+            const auto x = unit<Unit>(lhs,i), y = unit<Unit>(rhs,i);
+            if (x != y) {
                 // As in Windows and in crt::strings: wcsncmp returns the
                 // difference of the units, the others only the order.
-                if (Counted && sizeof(Unit) == 2) t.complete(unsigned(first[i]) - unsigned(second[i]));
-                else t.complete(first[i] < second[i] ? 0xffffffffu : 1u);
+                if (Counted && sizeof(Unit) == 2) t.complete(unsigned(x) - unsigned(y));
+                else t.complete(x < y ? 0xffffffffu : 1u);
                 return true;
             }
-            if (!first[i]) { t.complete(0); return true; }
+            if (!x) { t.complete(0); return true; }
         }
         a += bytes;
         b += bytes;
@@ -69,8 +119,12 @@ template<class Unit, bool Counted> bool compare(Runtime&, GuestThread& t) {
 // The whole source is read before the first store, so ranges may overlap.
 bool copy(Runtime&, GuestThread& t) {
     const auto to = t.argument(0), from = t.argument(1), bytes = t.argument(2);
-    if (bytes > copy_bytes) return false;
-    if (bytes) {
+    const auto view = direct(t);
+    const auto* src = accessible(view,from,bytes,fast_read);
+    auto* dst = accessible(view,to,bytes,fast_write);
+    if (src && dst) std::memmove(dst,src,bytes);
+    else if (bytes) {
+        if (bytes > copy_bytes) return false;
         std::array<std::byte,copy_bytes> data;
         t.memory.read(from,data.data(),bytes);
         t.memory.write(to,data.data(),bytes);
@@ -80,8 +134,10 @@ bool copy(Runtime&, GuestThread& t) {
 }
 bool fill(Runtime&, GuestThread& t) {
     const auto to = t.argument(0), bytes = t.argument(2);
-    if (bytes > copy_bytes) return false;
-    if (bytes) {
+    if (auto* dst = accessible(direct(t),to,bytes,fast_write))
+        std::memset(dst,int(t.argument(1)),bytes);
+    else if (bytes) {
+        if (bytes > copy_bytes) return false;
         std::array<std::byte,copy_bytes> data;
         std::memset(data.data(),int(t.argument(1)),bytes);
         t.memory.write(to,data.data(),bytes);
@@ -91,6 +147,13 @@ bool fill(Runtime&, GuestThread& t) {
 }
 bool compare_bytes(Runtime&, GuestThread& t) {
     const auto a = t.argument(0), b = t.argument(1), bytes = t.argument(2);
+    const auto view = direct(t);
+    const auto* lhs = accessible(view,a,bytes,fast_read);
+    const auto* rhs = accessible(view,b,bytes,fast_read);
+    if (lhs && rhs) {
+        t.complete(std::uint32_t(std::memcmp(lhs,rhs,bytes)));
+        return true;
+    }
     if (bytes > copy_bytes) return false;
     std::array<std::byte,copy_bytes> first, second;
     if (bytes) {

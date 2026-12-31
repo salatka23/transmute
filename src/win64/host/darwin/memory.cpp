@@ -59,12 +59,12 @@ inline void copy_operand(void* dst, const void* src, std::size_t n) noexcept {
 //
 // Darwin charges reservation and teardown linearly in the reserved span
 // (about 60 ms to map and 90 ms to unmap 2^46 bytes on an M1), so the window
-// is claimed in 64 GiB chunks only where the guest maps memory. A chunk is
+// is claimed in 4 GiB chunks only where the guest maps memory. A chunk is
 // taken with VM_FLAGS_FIXED, never overwriting a host mapping. If a chunk is
 // unavailable, guest memory there simply stays on the checked path.
 struct FlatSpace {
     static constexpr Va window = Va{1} << 45; // host address of guest VA 0
-    static constexpr Va chunk = Va{1} << 36;
+    static constexpr Va chunk = Va{1} << 32;
     std::byte* base{};
     std::uint8_t* table{};
     std::atomic<bool> owned{false};
@@ -125,11 +125,14 @@ struct FlatSpace {
 // we already own. Neither the margins nor the holes grant guest access.
 struct GuardSpace {
     static constexpr Va window = Va{1} << 44, span = Va{1} << 43;
-    static constexpr Va chunk = FlatSpace::chunk, margin = 65536;
+    // A guarded translation can hoist the base for a full 36-bit VA.
+    // Claim that range as a unit on the first low mapping, independently
+    // of the smaller reservations used for the flat permission table.
+    static constexpr Va chunk = Va{1} << 36, margin = 65536;
     static_assert(window + span + margin <= FlatSpace::window);
     std::bitset<span / chunk> claimed;
     std::atomic<bool> enabled{};
-    bool margins{};
+    bool margins{}, low_margin{};
 
     static bool blank(Va address, Va size, bool replace = false) noexcept {
         auto target = static_cast<mach_vm_address_t>(address);
@@ -149,8 +152,19 @@ struct GuardSpace {
         margins = true;
         enabled.store(host::install_signal_handlers());
     }
+    // A check on the start of an operand alone needs a little room
+    // above 2^36. Claim that trailing margin in the same Mach call as
+    // the low chunk. A collision simply leaves the usual sparse policy.
+    void reserve_low() noexcept {
+        if (!enabled.load(std::memory_order_relaxed) || claimed[0] || claimed[1]) return;
+        if (blank(window, chunk + margin)) {
+            claimed[0] = true;
+            low_margin = true;
+        }
+    }
     ~GuardSpace() {
         if (!margins) return;
+        if (low_margin) mach_vm_deallocate(mach_task_self(), window + chunk, margin);
         for (Va c = 0; c < claimed.size(); ++c)
             if (claimed[c]) mach_vm_deallocate(mach_task_self(), window + c * chunk, chunk);
         mach_vm_deallocate(mach_task_self(), window + span, margin);
@@ -170,10 +184,14 @@ struct GuardSpace {
     bool reserve(Va lo, Va hi) noexcept {
         for (Va c = lo / chunk; c <= (hi - 1) / chunk; ++c) {
             if (claimed[c]) continue;
-            if (!blank(window + c * chunk, chunk)) {
+            // The first margin bytes of the second chunk may already
+            // belong to us. Only reserve its tail, without overwriting.
+            const Va skip = c == 1 && low_margin ? margin : 0;
+            if (!blank(window + c * chunk + skip, chunk - skip)) {
                 disable();
                 return false;
             }
+            if (skip) low_margin = false;
             claimed[c] = true;
         }
         return true;
@@ -378,8 +396,16 @@ struct Memory::Impl {
         return table;
     }
 
+    bool exiting{};
     Impl() = default;
     ~Impl() {
+        // Only a subsequent Memory owner needs clean flat pages. At
+        // process exit still drop the segment references (shared views
+        // can own files), but never recycle this flat or guard window.
+        if (exiting) {
+            guard.margins = false;
+            return;
+        }
         if (!flat) return;
         try {
             for (auto& [base, segment] : segments)
@@ -706,6 +732,7 @@ struct Memory::Impl {
 
 Memory::Memory() : impl_(std::make_unique<Impl>()) {}
 Memory::~Memory() = default;
+void Memory::prepare_process_exit() noexcept { impl_->exiting = true; }
 
 void Memory::map(Va base, std::size_t size, unsigned rights, MappingOrigin origin) {
     require_range(base, size, rights);
@@ -1175,6 +1202,11 @@ FlatView Memory::flat() const {
     return {impl_->flat->base, impl_->flat->table};
 }
 
+void Memory::reserve_low_guard() noexcept {
+    if (!guard_window_enabled()) return;
+    std::lock_guard lock(impl_->mutex);
+    impl_->guard.reserve_low();
+}
 bool Memory::guard_window_enabled() const noexcept { return impl_->guard.enabled.load(std::memory_order_acquire); }
 std::byte* Memory::guard_base() const noexcept {
     return guard_window_enabled() ? reinterpret_cast<std::byte*>(GuardSpace::window) : nullptr;
@@ -1184,6 +1216,7 @@ bool Memory::guard_contains(Va address, std::size_t size) const noexcept {
     if (!size || address >= GuardSpace::span || size > GuardSpace::span - address) return false;
     std::lock_guard lock(impl_->mutex);
     if (!guard_window_enabled()) return false;
+    if (impl_->guard.low_margin && address + size <= GuardSpace::chunk + GuardSpace::margin) return true;
     for (Va c = address / GuardSpace::chunk; c <= (address + size - 1) / GuardSpace::chunk; ++c)
         if (!impl_->guard.claimed[c]) return false;
     return true;

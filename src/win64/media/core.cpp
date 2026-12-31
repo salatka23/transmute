@@ -1,3 +1,4 @@
+#include "win64/runtime/export_index.hpp"
 #include "win64/media/core.hpp"
 #include "win64/media/media.hpp"
 #include "win64/media/wave.hpp"
@@ -395,14 +396,10 @@ std::span<const std::span<const Class>> class_tables() {
 }
 
 const Export* find_export(Name library, Name name) {
-    static const auto index = [] {
-        std::unordered_map<std::string, const Export*> map;
-        for (const auto table : export_tables())
-            for (const auto& e : table) map.emplace(std::string(e.library) + '!' + std::string(e.name), &e);
-        return map;
-    }();
-    const auto it = index.find(std::string(library) + '!' + std::string(name));
-    return it == index.end() ? nullptr : it->second;
+    if (!Media::system_library(library)) return nullptr;
+    static const ExportIndex<Export> index(export_tables());
+    // Some DLLs share exports across tables. As before, the first wins.
+    return index.find(library,name,[](const Export&, bool) {});
 }
 
 } // namespace
@@ -453,7 +450,7 @@ AudioStats Media::audio_statistics() const {
 }
 
 bool Media::system_library(Name library) {
-    constexpr Name names[] = {"msvfw32.dll", "msacm32.dll", "avifil32.dll", "dinput.dll", "dinput8.dll",
+    constexpr Name names[] = {"winmm.dll", "avicap32.dll", "propsys.dll", "msvfw32.dll", "msacm32.dll", "avifil32.dll", "dinput.dll", "dinput8.dll",
                               "xinput1_1.dll", "xinput1_2.dll", "xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll",
                               "mfplat.dll", "mf.dll", "evr.dll", "mfreadwrite.dll", "mfplay.dll", "mfsrcsnk.dll", "rtworkq.dll", "msdmo.dll", "dxva2.dll", "dsound.dll",
                               "mmdevapi.dll", "quartz.dll", "amstream.dll", "devenum.dll", "qedit.dll", "qcap.dll", "xaudio2_7.dll", "xaudio2_8.dll", "xaudio2_9.dll", "xapofx1_1.dll", "xapofx1_2.dll", "xapofx1_3.dll",
@@ -465,6 +462,7 @@ bool Media::system_library(Name library) {
 bool Media::exported(Name library, Name name) { return find_export(library, name); }
 
 Name Media::ordinal(Name library, unsigned number) {
+    if (!system_library(library)) return {};
     for (const auto table : export_tables())
         for (const auto& e : table)
             if (e.ordinal == number && e.library == library) return e.name;

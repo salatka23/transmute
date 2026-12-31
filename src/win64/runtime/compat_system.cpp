@@ -377,7 +377,7 @@ std::optional<Va> Runtime::compat_system_api(std::string_view name, Call& c, Gue
         if (enter && type > 1) return 0x80070057; // E_INVALIDARG
         const std::array<Va,2> args{0,type == 1 ? 0u : 2u};
         Call proxy(memory_,args);
-        const auto result = com_.dispatch(enter ? "CoInitializeEx" : "CoUninitialize",proxy,t.cpu.gs_base).value_or(0);
+        const auto result = com().dispatch(enter ? "CoInitializeEx" : "CoUninitialize",proxy,t.cpu.gs_base).value_or(0);
         return enter ? result : 0;
     }
     if (name == "GetEnabledXStateFeatures") return xstate_enabled;

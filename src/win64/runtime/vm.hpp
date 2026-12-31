@@ -20,6 +20,8 @@ public:
 
     explicit VirtualMemory(Memory& memory);
     ~VirtualMemory();
+    // Only on the final path to _exit, after all guest threads have stopped.
+    void prepare_process_exit() noexcept;
     VirtualMemory(const VirtualMemory&) = delete;
     VirtualMemory& operator=(const VirtualMemory&) = delete;
 

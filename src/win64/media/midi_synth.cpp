@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "win64/media/audio_toolbox.hpp"
+
 namespace transmute::win64::media {
 namespace {
 

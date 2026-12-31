@@ -11,6 +11,8 @@
 #include <cstring>
 #include <utility>
 
+#include "win64/runtime/security_framework.hpp"
+
 namespace transmute::win64::crypto {
 
 void wipe(Bytes& bytes) {

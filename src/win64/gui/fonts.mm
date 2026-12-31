@@ -12,6 +12,9 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "win64/gui/core_graphics.hpp"
+#include "win64/gui/core_text.hpp"
+
 namespace transmute::win64::offscreen::fonts {
 namespace {
 

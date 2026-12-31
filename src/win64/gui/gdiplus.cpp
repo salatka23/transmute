@@ -306,7 +306,10 @@ GdiPlus::GdiPlus(Memory& memory, VirtualMemory& vm, Gui& gui, Files& files)
 GdiPlus::~GdiPlus() = default;
 
 void GdiPlus::bind(RegisterService service) { impl_->service = std::move(service); }
-bool GdiPlus::supports(std::string_view name) { return gdip::calls().contains(name); }
+bool GdiPlus::supports(std::string_view name) {
+    // Import classification also asks about names from unrelated DLLs.
+    return name.starts_with("Gdip") && gdip::calls().contains(name);
+}
 
 Va GdiPlus::live_objects() const {
     gdip::Engine::Guard guard(impl_->lock);

@@ -97,6 +97,7 @@ public:
         std::uint64_t allocation{};
     };
     explicit Files(const std::filesystem::path& prefix);
+    bool created_prefix() const;
     ~Files();
     Files(const Files&) = delete;
     Files& operator=(const Files&) = delete;

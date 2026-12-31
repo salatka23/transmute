@@ -4,6 +4,8 @@
 #include <CommonCrypto/CommonCryptor.h>
 #include <Security/Security.h>
 
+#include "win64/runtime/security_framework.hpp"
+
 namespace transmute::win64 {
 
 std::vector<std::uint8_t> digest(unsigned alg_id, std::span<const std::uint8_t> data) {

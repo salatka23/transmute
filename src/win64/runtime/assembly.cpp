@@ -138,20 +138,8 @@ void add_files(Redirects& files, xmlNode* root, const Identity& expected) {
     }
 }
 
-} // namespace
-
-bool requests_elevation(const Memory& memory, Va base, PeDirectory resources) {
-    if (!resources.size || base > std::numeric_limits<Va>::max() - resources.rva - resources.size) return false;
+bool requests_elevation(const Document& app) {
     try {
-        auto read = [&](unsigned offset, unsigned length) {
-            Bytes data(length);
-            memory.read(base + resources.rva + offset, data.data(), data.size());
-            return data;
-        };
-        auto leaf = find_resource(resources, read, 24, 1); // RT_MANIFEST, CREATEPROCESS_MANIFEST_RESOURCE_ID
-        if (!leaf || !leaf->size || leaf->size > max_document) return false;
-        auto app = parse(read(leaf->offset, leaf->size));
-        if (!app) return false;
         // trustInfo is published in the asm.v2 and asm.v3 namespaces: match
         // the element path by local name below the assembly root.
         auto named = [](const xmlNode* node, const char* name) {
@@ -178,7 +166,10 @@ bool requests_elevation(const Memory& memory, Va base, PeDirectory resources) {
     }
 }
 
-Redirects discover(Files& application, const Memory& memory, Va base, PeDirectory resources) {
+} // namespace
+
+Redirects discover(Files* application, const Memory& memory, Va base, PeDirectory resources, bool& elevated) {
+    elevated = false;
     if (!resources.size || base > std::numeric_limits<Va>::max() - resources.rva - resources.size) return {};
     try {
         auto read = [&](unsigned offset, unsigned length) {
@@ -190,6 +181,8 @@ Redirects discover(Files& application, const Memory& memory, Va base, PeDirector
         if (!leaf || !leaf->size || leaf->size>max_document) return {};
         auto app = parse(read(leaf->offset,leaf->size));
         if (!app) return {};
+        elevated = requests_elevation(app);
+        if (!application) return {};
         Redirects result;
         std::size_t budget = max_external;
         unsigned count{};
@@ -201,7 +194,7 @@ Redirects discover(Files& application, const Memory& memory, Va base, PeDirector
                 auto requested = identity(child);
                 if (!requested) continue;
                 try {
-                    auto doc = parse(sidecar(application, requested->name, budget));
+                    auto doc = parse(sidecar(*application, requested->name, budget));
                     if (doc) add_files(result, xmlDocGetRootElement(doc.get()), *requested);
                 } catch (const FileError&) {
                     // This may be a system assembly. It grants no private

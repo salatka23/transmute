@@ -14,11 +14,9 @@ namespace assembly {
 // DLL basename. Values are relative to the pinned application directory.
 using Redirects = std::map<std::u16string, std::u16string>;
 
-Redirects discover(Files& application, const Memory& memory, Va base, PeDirectory resources);
-
-// True when the image's RT_MANIFEST asks for requireAdministrator or
-// highestAvailable in trustInfo/security/requestedPrivileges.
-bool requests_elevation(const Memory& memory, Va base, PeDirectory resources);
+// Read the executable manifest once. Even without a pinned application
+// directory it can request requireAdministrator or highestAvailable.
+Redirects discover(Files* application, const Memory& memory, Va base, PeDirectory resources, bool& elevated);
 
 } // namespace assembly
 } // namespace transmute::win64

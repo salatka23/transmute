@@ -4,6 +4,8 @@
 
 // Only programs that ask for controllers get here, and only when the runner
 // was told to use those of the host.
+#include "win64/runtime/darwin_framework.hpp"
+
 namespace transmute::win64::media {
 namespace {
 
@@ -22,11 +24,11 @@ void read_host_controllers(std::array<Controllers::Slot, Controllers::slots>& ou
         if (!queue) {
             queue = dispatch_queue_create("transmute.controllers", DISPATCH_QUEUE_SERIAL);
             // The guest's windows need not be those of this process.
-            if (@available(macOS 11.3, *)) GCController.shouldMonitorBackgroundEvents = YES;
+            if (@available(macOS 11.3, *)) [TM_CLASS(GameController, GCController) setShouldMonitorBackgroundEvents:YES];
         }
         if (now >= next) {
             next = now + std::chrono::seconds(1);
-            NSArray<GCController*>* all = [GCController controllers];
+            NSArray<GCController*>* all = [TM_CLASS(GameController, GCController) controllers];
             for (auto& c : known) if (c && ![all containsObject:c]) c = nil;
             for (GCController* c in all) {
                 if (!c.extendedGamepad || std::ranges::find(known, c) != known.end()) continue;

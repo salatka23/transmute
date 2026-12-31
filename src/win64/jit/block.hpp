@@ -1,5 +1,6 @@
 #pragma once
 
+#include "win64/host/darwin/guard_faults.hpp"
 #include "win64/x64/x64.hpp"
 
 #include <array>
@@ -24,6 +25,10 @@ void flush_line(Frame*, Va address) noexcept;
 void probe_stack(Frame*, Va address) noexcept;
 Memory::Pair compare_pair(Frame*, Va address, unsigned bytes, Va low, Va high,
                           Va new_low, Va new_high, Va rip) noexcept;
+// Up to `count` ascending iterations of REP MOVS, or of REP STOS if `fill`,
+// where `from` is the value. Returns how many it did, which is as many as the
+// access table allows without a check, and zero if the first one needs one.
+Va repeat_string(Frame*, Va to, Va from, Va count, unsigned bytes, unsigned fill) noexcept;
 void settle_flags(Frame*, Cpu*) noexcept;
 using Entry = std::uint64_t (*)(Cpu*, Frame*);
 using FlagFn = Va (*)(Va, unsigned, Va, Va, Va);
@@ -74,6 +79,7 @@ struct Frame {
     decltype(&compare_pair) compare_exchange{compare_pair};
     std::byte* call_slot{};
     decltype(&probe_stack) check_stack{probe_stack};
+    decltype(&repeat_string) repeat{repeat_string};
     Memory::Batch* batch{};
     // Inline flat-memory sites. A null base never matters: its table is all
     // zero, so every site takes the checked path through a trampoline.
@@ -87,7 +93,7 @@ struct Frame {
     // Host FPSR bits that native guest arithmetic may leave set: IXC once
     // MXCSR.PE is set. See emit_fp_direct.
     Va fp_allowed{};
-    Va saved[6]{}; // x11..x15 and NZCV while a block runs vector code again
+    Va saved[4]{}; // x11..x13 and NZCV while a block runs vector code again
 
     // Only the two operand operations below can retain a lock. All
     // other helpers must go through ordinary() to allow VM reentry.
@@ -118,19 +124,34 @@ inline constexpr std::uint32_t chain_meta_magic = 0x54e10000u;
 inline constexpr std::uint32_t chain_meta_direct = 1u;
 inline constexpr std::uint32_t chain_meta_site_lookup = 2u;
 inline constexpr std::uint32_t chain_meta_returns = 4u;
-inline constexpr std::uint32_t chain_meta_options = 7u;
+inline constexpr std::uint32_t chain_meta_guard_shift = 3u; // two bits, a Guard
+inline constexpr std::uint32_t chain_meta_traces = 32u;
+inline constexpr std::uint32_t chain_meta_options = 63u;
 inline constexpr std::uint32_t chain_meta_exit_shift = 8u; // eight bits, the number of direct exits
+
+// Linked code with plain accesses may use guest memory without a look at the
+// access table, through the alias at guard_window. The caller has to prove the
+// range below 1 << guard_bits and the page after it, see
+// Memory::guard_contains(). An access that the table might refuse faults there.
+inline constexpr Va guard_window = Va{1} << 44, guard_margin = 65536;
+inline constexpr unsigned guard_bits = 36;
+enum class Guard : unsigned {
+    Off,
+    On,
+    Avoid, // the alias is there, but an access of this block faulted
+};
 
 // How linked blocks reach each other without the shared dispatcher. The
 // environment turns each off for measurement, separated by commas:
-// TRANSMUTE_WIN64_OPT=nodirect,nositeic,noras
+// TRANSMUTE_WIN64_OPT=nodirect,nositeic,noras,notrace
 struct LinkOptions {
     bool direct{true};      // patched branches for constant JMP, Jcc and CALL targets
     bool site_lookup{true}; // a link table lookup at each indirect JMP, CALL and RET
     bool returns{true};     // RET takes the host address that the matching CALL left
+    bool traces{true};      // blocks go on after a forward JMP or Jcc, see continues()
     std::uint32_t meta() const {
         return (direct ? chain_meta_direct : 0u) | (site_lookup ? chain_meta_site_lookup : 0u) |
-               (returns ? chain_meta_returns : 0u);
+               (returns ? chain_meta_returns : 0u) | (traces ? chain_meta_traces : 0u);
     }
 };
 const LinkOptions& link_options() noexcept;
@@ -156,25 +177,32 @@ struct DirectExit {
 // guest-generated code always through its guard.
 inline constexpr std::size_t guard_words = 8, guard_index_word = 0;
 
-// The parts of linked words. Exits follow the code and are never published.
+// The parts of linked words. Only the code is published. The guarded accesses
+// follow it, in ascending order, with where each continues after a fault. They
+// must be registered with the host before the code can run. The exits are last.
 struct LinkedBlock {
     std::span<const std::uint32_t> code;
     std::vector<DirectExit> exits;
+    std::vector<host::GuardFaultSite> faults;
 };
 bool has_chain_meta(std::span<const std::uint32_t> words) noexcept;
 LinkedBlock linked_block(std::span<const std::uint32_t> words);
-// False for persistent words lowered under other link options.
-bool matches_link_options(std::span<const std::uint32_t> words) noexcept;
+// False for persistent words lowered under other link options or without a
+// use of the alias that `guard` allows.
+bool matches_link_options(std::span<const std::uint32_t> words, Guard guard = Guard::Off) noexcept;
 
 bool supported(const Decoded& d);
 bool ends_block(const Decoded& d);
 bool ends_block(const Decoded& d, bool private_rx);
+// Whether linked code may go on after this end of a block: at the target of a
+// JMP, and after a Jcc, which then leaves from the middle if it is taken.
+bool continues(const Decoded& d);
 // `ordered` emits TSO-preserving LDAPR/STLR for guest memory accesses.
 // `guest` marks code from guest allocations. Direct entries and lookups never
 // cross between it and image code, which are counted apart.
 std::vector<std::uint32_t> lower(std::span<const Decoded> block, bool linked=false, bool ordered=false,
-                                 bool guest=false);
+                                 bool guest=false, Guard guard=Guard::Off);
 void lower_into(std::span<const Decoded> block, std::vector<std::uint32_t>& out,
-                bool linked=false, bool ordered=false, bool guest=false);
+                bool linked=false, bool ordered=false, bool guest=false, Guard guard=Guard::Off);
 
 } // namespace transmute::win64::jit

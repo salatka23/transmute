@@ -5,13 +5,15 @@
 #import <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
 
+#include "win64/runtime/darwin_framework.hpp"
+
 namespace transmute::win64::vulkan_metal {
 
 void* create_layer(unsigned width, unsigned height) {
     @autoreleasepool {
-        CAMetalLayer* layer = [CAMetalLayer layer];
+        CAMetalLayer* layer = [TM_CLASS(QuartzCore, CAMetalLayer) layer];
         if (!layer) return nullptr;
-        layer.device = MTLCreateSystemDefaultDevice();
+        layer.device = TM_SYMBOL(Metal, MTLCreateSystemDefaultDevice)();
         layer.contentsScale = 1.0;
         layer.bounds = CGRectMake(0, 0, width, height);
         layer.drawableSize = CGSizeMake(width, height);
@@ -24,11 +26,11 @@ void resize_layer(void* object, unsigned width, unsigned height) {
     if (!object) return;
     @autoreleasepool {
         CAMetalLayer* layer = (__bridge CAMetalLayer*)object;
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
+        [TM_CLASS(QuartzCore, CATransaction) begin];
+        [TM_CLASS(QuartzCore, CATransaction) setDisableActions:YES];
         layer.bounds = CGRectMake(0, 0, width, height);
         layer.drawableSize = CGSizeMake(width, height);
-        [CATransaction commit];
+        [TM_CLASS(QuartzCore, CATransaction) commit];
     }
 }
 

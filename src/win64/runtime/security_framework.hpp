@@ -1,0 +1,31 @@
+#pragma once
+
+#include "win64/runtime/darwin_framework.hpp"
+
+namespace transmute::win64 {
+
+#define kSecAttrIsPermanent TM_SYMBOL(Security, kSecAttrIsPermanent)
+#define kSecAttrKeyClass TM_SYMBOL(Security, kSecAttrKeyClass)
+#define kSecAttrKeyClassPrivate TM_SYMBOL(Security, kSecAttrKeyClassPrivate)
+#define kSecAttrKeyClassPublic TM_SYMBOL(Security, kSecAttrKeyClassPublic)
+#define kSecAttrKeySizeInBits TM_SYMBOL(Security, kSecAttrKeySizeInBits)
+#define kSecAttrKeyType TM_SYMBOL(Security, kSecAttrKeyType)
+#define kSecAttrKeyTypeECSECPrimeRandom TM_SYMBOL(Security, kSecAttrKeyTypeECSECPrimeRandom)
+#define kSecAttrKeyTypeRSA TM_SYMBOL(Security, kSecAttrKeyTypeRSA)
+#define kSecKeyAlgorithmECDHKeyExchangeStandard TM_SYMBOL(Security, kSecKeyAlgorithmECDHKeyExchangeStandard)
+#define kSecKeyAlgorithmECDSASignatureDigestX962 TM_SYMBOL(Security, kSecKeyAlgorithmECDSASignatureDigestX962)
+#define kSecKeyAlgorithmRSAEncryptionRaw TM_SYMBOL(Security, kSecKeyAlgorithmRSAEncryptionRaw)
+#define kSecKeyAlgorithmRSASignatureDigestPKCS1v15Raw TM_SYMBOL(Security, kSecKeyAlgorithmRSASignatureDigestPKCS1v15Raw)
+#define kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA1 TM_SYMBOL(Security, kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA1)
+#define kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA256 TM_SYMBOL(Security, kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA256)
+#define kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA384 TM_SYMBOL(Security, kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA384)
+#define kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA512 TM_SYMBOL(Security, kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA512)
+#define TM_BIND(name) TM_FUNCTION(Security, name);
+TM_BIND(SecKeyCopyExternalRepresentation) TM_BIND(SecKeyCopyKeyExchangeResult)
+TM_BIND(SecKeyCreateDecryptedData) TM_BIND(SecKeyCreateRandomKey) TM_BIND(SecKeyCreateSignature)
+TM_BIND(SecKeyCreateWithData) TM_BIND(SecKeyVerifySignature) TM_BIND(SecPolicyCreateSSL)
+TM_BIND(SecTrustEvaluateWithError) TM_BIND(SecTrustSetPolicies) TM_BIND(sec_protocol_options_set_verify_block)
+TM_BIND(sec_release) TM_BIND(sec_trust_copy_ref)
+#undef TM_BIND
+
+} // namespace transmute::win64

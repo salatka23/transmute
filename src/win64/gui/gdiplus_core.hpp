@@ -19,6 +19,9 @@
 #include <utility>
 #include <vector>
 
+#include "win64/gui/core_graphics.hpp"
+#include "win64/gui/core_text.hpp"
+
 namespace transmute::win64 { class Gui; }
 
 // The objects behind the GDI+ flat API and the drawing they share.

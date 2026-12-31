@@ -16,6 +16,8 @@
 #include <mutex>
 #include <stdexcept>
 
+#include "win64/runtime/darwin_framework.hpp"
+
 namespace transmute::win64::metal {
 
 class Texture {
@@ -550,7 +552,7 @@ fragment float4 tm_clear_pixel(constant float4& color [[buffer(0)]]) { return co
 id<MTLRenderPipelineState> Queue::Impl::pipeline(const PipelineKey& key) {
     std::lock_guard lock(state_mutex);
     return pipelines.get(key,[&]() -> id<MTLRenderPipelineState> {
-        auto* desc = [[MTLRenderPipelineDescriptor alloc] init];
+        MTLRenderPipelineDescriptor* desc = [[TM_CLASS(Metal, MTLRenderPipelineDescriptor) alloc] init];
         if (key.vertex) {
             desc.vertexFunction = key.vertex->object;
             desc.fragmentFunction = key.pixel->object;
@@ -566,7 +568,7 @@ id<MTLRenderPipelineState> Queue::Impl::pipeline(const PipelineKey& key) {
         }
         // Referenced streams occupy consecutive Metal indices starting at 9.
         if (key.layouts[9].stride) {
-            auto* inputs = [MTLVertexDescriptor vertexDescriptor];
+            MTLVertexDescriptor* inputs = [TM_CLASS(Metal, MTLVertexDescriptor) vertexDescriptor];
             for (unsigned i = 9; i < key.layouts.size() && key.layouts[i].stride; ++i) {
                 auto* layout = inputs.layouts[i];
                 layout.stride = key.layouts[i].stride;
@@ -598,12 +600,12 @@ id<MTLRenderPipelineState> Queue::Impl::pipeline(const PipelineKey& key) {
 id<MTLDepthStencilState> Queue::Impl::depth_state(const DepthKey& key) {
     std::lock_guard lock(state_mutex);
     return depth_states.get(key,[&]() -> id<MTLDepthStencilState> {
-        auto* desc = [[MTLDepthStencilDescriptor alloc] init];
+        MTLDepthStencilDescriptor* desc = [[TM_CLASS(Metal, MTLDepthStencilDescriptor) alloc] init];
         desc.depthCompareFunction = comparison(key.compare);
         desc.depthWriteEnabled = key.write;
         if (key.stencil) {
             auto face = [&](const StencilFace& f) {
-                auto* d = [[MTLStencilDescriptor alloc] init];
+                MTLStencilDescriptor* d = [[TM_CLASS(Metal, MTLStencilDescriptor) alloc] init];
                 d.stencilCompareFunction = comparison(f.compare);
                 d.stencilFailureOperation = stencil_operation(f.fail);
                 d.depthFailureOperation = stencil_operation(f.depth_fail);
@@ -625,7 +627,7 @@ Queue::Queue(GraphicsStats* stats) : impl_(std::make_unique<Impl>()) {
     impl_->stats = stats;
     impl_->batch = stats && !disabled("nometalbatch");
     @autoreleasepool {
-        impl_->device = MTLCreateSystemDefaultDevice();
+        impl_->device = TM_SYMBOL(Metal, MTLCreateSystemDefaultDevice)();
         if (!impl_->device) throw std::runtime_error("macOS did not provide a Metal device");
         if (!impl_->device.hasUnifiedMemory) throw std::runtime_error("Metal device lacks unified memory");
         impl_->commands = [impl_->device newCommandQueue];
@@ -667,7 +669,7 @@ Image Queue::texture(unsigned width, unsigned height, Format format, bool render
         throw std::invalid_argument("invalid Metal block-compressed texture");
     @autoreleasepool {
         const auto encoding = pixel_format(format);
-        auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:encoding
+        MTLTextureDescriptor* desc = [TM_CLASS(Metal, MTLTextureDescriptor) texture2DDescriptorWithPixelFormat:encoding
                                                                      width:width height:height mipmapped:levels>1];
         desc.textureType = layers == 1 ? MTLTextureType2D : MTLTextureType2DArray;
         desc.mipmapLevelCount = levels;
@@ -742,7 +744,7 @@ std::uint64_t Queue::generate_mips(const Image& image) {
 std::uint64_t Queue::clear(const Image& image, const std::array<float, 4>& rgba) {
     if (!image || !image->render_target) throw std::invalid_argument("not a render target");
     @autoreleasepool {
-        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        MTLRenderPassDescriptor* pass = [TM_CLASS(Metal, MTLRenderPassDescriptor) renderPassDescriptor];
         auto* color = pass.colorAttachments[0];
         color.texture = image->object;
         color.loadAction = MTLLoadActionClear;
@@ -762,7 +764,7 @@ std::uint64_t Queue::clear_depth(const Image& image, float value) {
     if (!image || (image->object.pixelFormat != MTLPixelFormatDepth32Float && !stencil) || !(value >= 0 && value <= 1))
         throw std::invalid_argument("invalid Metal depth clear");
     @autoreleasepool {
-        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        MTLRenderPassDescriptor* pass = [TM_CLASS(Metal, MTLRenderPassDescriptor) renderPassDescriptor];
         pass.depthAttachment.texture = image->object;
         pass.depthAttachment.loadAction = MTLLoadActionClear;
         pass.depthAttachment.storeAction = MTLStoreActionStore;
@@ -796,7 +798,7 @@ std::uint64_t Queue::clear_rect(const Image& color, const Image& depth, unsigned
     @autoreleasepool {
         PipelineKey key;
         key.samples = target->object.sampleCount;
-        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        MTLRenderPassDescriptor* pass = [TM_CLASS(Metal, MTLRenderPassDescriptor) renderPassDescriptor];
         if (color) {
             key.colors[0].format = color->object.pixelFormat;
             key.colors[0].blend.write_mask = clear_color ? 15 : 0;
@@ -881,7 +883,7 @@ Image Queue::volume(unsigned width, unsigned height, unsigned depth, Format form
         format == Format::Depth32 || format == Format::Depth32Stencil8)
         throw std::invalid_argument("invalid Metal volume texture");
     @autoreleasepool {
-        auto* desc = [[MTLTextureDescriptor alloc] init];
+        MTLTextureDescriptor* desc = [[TM_CLASS(Metal, MTLTextureDescriptor) alloc] init];
         desc.textureType = MTLTextureType3D;
         desc.pixelFormat = pixel_format(format);
         desc.width = width;
@@ -1028,7 +1030,7 @@ Shader Queue::compile(std::string_view source, Stage stage) {
         if (!text) throw std::invalid_argument("invalid generated MSL");
         NSError* error = nil;
         // DXBC observes NaNs, signed zero, and separate instructions.
-        auto options = [[MTLCompileOptions alloc] init];
+        MTLCompileOptions* options = [[TM_CLASS(Metal, MTLCompileOptions) alloc] init];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
         else
@@ -1095,7 +1097,7 @@ Sampling Queue::sampler(bool min_linear, bool mag_linear, Address u, Address v, 
         throw std::invalid_argument("invalid texture address mode");
     };
     @autoreleasepool {
-        auto* desc = [[MTLSamplerDescriptor alloc] init];
+        MTLSamplerDescriptor* desc = [[TM_CLASS(Metal, MTLSamplerDescriptor) alloc] init];
         desc.normalizedCoordinates = YES;
         desc.compareFunction = comparison(compare);
         desc.sAddressMode = mode(u);
@@ -1371,7 +1373,7 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             depth_state = impl_->depth_state(ds);
         }
         auto pipeline = impl_->pipeline(key);
-        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        MTLRenderPassDescriptor* pass = [TM_CLASS(Metal, MTLRenderPassDescriptor) renderPassDescriptor];
         id<MTLBuffer> visibility = nil;
         if (passed_samples && !empty) {
             if (!supports_visibility()) throw std::runtime_error("Metal visibility counting unsupported");

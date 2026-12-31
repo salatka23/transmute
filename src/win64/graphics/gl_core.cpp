@@ -22,6 +22,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "win64/graphics/gl_core_imports.hpp"
+
 namespace transmute::win64::glcore {
 
 // Per share group: buffer objects and sync objects are shared names.

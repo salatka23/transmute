@@ -31,6 +31,8 @@
 #include <utility>
 #include <vector>
 
+#include "win64/graphics/gl_imports.hpp"
+
 namespace transmute::win64 {
 namespace {
 
@@ -967,7 +969,6 @@ bool Gl::exported(Name library, Name name) {
 }
 
 void Gl::bind(std::function<Va(Name)> register_service) {
-    for (auto name : extensions) impl_->procedures.emplace(std::string(name),register_service(name));
     impl_->register_service=std::move(register_service);
 }
 

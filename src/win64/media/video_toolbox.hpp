@@ -1,0 +1,44 @@
+#pragma once
+
+#include "win64/runtime/darwin_framework.hpp"
+
+namespace transmute::win64 {
+
+#define kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms TM_SYMBOL(CoreMedia, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms)
+#define kCMSampleAttachmentKey_NotSync TM_SYMBOL(CoreMedia, kCMSampleAttachmentKey_NotSync)
+#define kCMTimeInvalid TM_SYMBOL(CoreMedia, kCMTimeInvalid)
+#define TM_BIND(name) TM_FUNCTION(CoreMedia, name);
+TM_BIND(CMBlockBufferCopyDataBytes) TM_BIND(CMBlockBufferCreateWithMemoryBlock)
+TM_BIND(CMBlockBufferGetDataLength) TM_BIND(CMBlockBufferReplaceDataBytes) TM_BIND(CMSampleBufferCreateReady)
+TM_BIND(CMSampleBufferGetDataBuffer) TM_BIND(CMSampleBufferGetDecodeTimeStamp)
+TM_BIND(CMSampleBufferGetDuration) TM_BIND(CMSampleBufferGetFormatDescription)
+TM_BIND(CMSampleBufferGetPresentationTimeStamp) TM_BIND(CMSampleBufferGetSampleAttachmentsArray)
+TM_BIND(CMTimeConvertScale) TM_BIND(CMTimeMake) TM_BIND(CMVideoFormatDescriptionCreate)
+TM_BIND(CMVideoFormatDescriptionGetH264ParameterSetAtIndex)
+#undef TM_BIND
+
+#define kCVPixelBufferPixelFormatTypeKey TM_SYMBOL(CoreVideo, kCVPixelBufferPixelFormatTypeKey)
+#define TM_BIND(name) TM_FUNCTION(CoreVideo, name);
+TM_BIND(CVPixelBufferCreate) TM_BIND(CVPixelBufferGetBaseAddressOfPlane)
+TM_BIND(CVPixelBufferGetBytesPerRowOfPlane) TM_BIND(CVPixelBufferGetHeight) TM_BIND(CVPixelBufferGetPlaneCount)
+TM_BIND(CVPixelBufferGetWidth) TM_BIND(CVPixelBufferLockBaseAddress) TM_BIND(CVPixelBufferUnlockBaseAddress)
+#undef TM_BIND
+
+#define kVTCompressionPropertyKey_AllowFrameReordering TM_SYMBOL(VideoToolbox, kVTCompressionPropertyKey_AllowFrameReordering)
+#define kVTCompressionPropertyKey_AverageBitRate TM_SYMBOL(VideoToolbox, kVTCompressionPropertyKey_AverageBitRate)
+#define kVTCompressionPropertyKey_ExpectedFrameRate TM_SYMBOL(VideoToolbox, kVTCompressionPropertyKey_ExpectedFrameRate)
+#define kVTCompressionPropertyKey_MaxKeyFrameInterval TM_SYMBOL(VideoToolbox, kVTCompressionPropertyKey_MaxKeyFrameInterval)
+#define kVTCompressionPropertyKey_ProfileLevel TM_SYMBOL(VideoToolbox, kVTCompressionPropertyKey_ProfileLevel)
+#define kVTCompressionPropertyKey_RealTime TM_SYMBOL(VideoToolbox, kVTCompressionPropertyKey_RealTime)
+#define kVTProfileLevel_H264_Baseline_AutoLevel TM_SYMBOL(VideoToolbox, kVTProfileLevel_H264_Baseline_AutoLevel)
+#define kVTProfileLevel_H264_High_AutoLevel TM_SYMBOL(VideoToolbox, kVTProfileLevel_H264_High_AutoLevel)
+#define kVTProfileLevel_H264_Main_AutoLevel TM_SYMBOL(VideoToolbox, kVTProfileLevel_H264_Main_AutoLevel)
+#define TM_BIND(name) TM_FUNCTION(VideoToolbox, name);
+TM_BIND(VTCompressionSessionCompleteFrames) TM_BIND(VTCompressionSessionCreate)
+TM_BIND(VTCompressionSessionEncodeFrame) TM_BIND(VTCompressionSessionInvalidate)
+TM_BIND(VTDecompressionSessionCanAcceptFormatDescription) TM_BIND(VTDecompressionSessionCreate)
+TM_BIND(VTDecompressionSessionDecodeFrame) TM_BIND(VTDecompressionSessionInvalidate)
+TM_BIND(VTDecompressionSessionWaitForAsynchronousFrames) TM_BIND(VTSessionSetProperty)
+#undef TM_BIND
+
+} // namespace transmute::win64

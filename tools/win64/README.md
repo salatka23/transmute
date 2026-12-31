@@ -44,6 +44,10 @@ Override the compiler path via `-ClangPath <path>` or `$env:CLANGXX` (defaults t
 # Force every inline flat memory access through the slow checked trampoline
 .\build-jitlab\jitlab.exe --checked
 
+# Lower linked blocks for the guarded alias, and run them with every guarded
+# access succeeding and with every one faulting
+.\build-jitlab\jitlab.exe --guard
+
 # Lower & analyze only (skip ReferenceEngine execution)
 .\build-jitlab\jitlab.exe --no-exec
 ```

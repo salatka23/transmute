@@ -109,7 +109,7 @@ void Com::bind_classes(const RegisterService& service) {
 }
 
 void Com::add_class(const Guid& clsid,Constructor creator) {
-    // All registrations are complete before the first guest instruction.
+    // The runtime finishes registration before publishing the class table.
     builtins_->classes.emplace(clsid,BuiltinClasses::Entry{
         [creator=std::move(creator)](Call& c,const Guid& iid,Va,Va out) { return creator(c,iid,out); }});
 }

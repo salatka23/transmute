@@ -42,7 +42,7 @@ public:
     std::optional<Va> dispatch(std::string_view name, Call& call, Va thread, const Modules& modules = {});
     void thread_exit(Va thread, Call* cleanup = nullptr);
 
-    // A class other built-in DLLs serve. Added before the first guest instruction.
+    // A class other built-in DLLs serve. Added before the first COM call.
     using Constructor = std::function<unsigned(Call&,const std::array<std::uint8_t,16>&,Va)>;
     void add_class(const std::array<std::uint8_t,16>& clsid, Constructor creator);
     // The same for a class that can be part of an aggregate. The third

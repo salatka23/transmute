@@ -6,6 +6,8 @@
 #include <bit>
 #include <cmath>
 
+#include "win64/media/audio_toolbox.hpp"
+
 namespace transmute::win64::media {
 
 Wave Wave::parse(std::span<const Byte> data) {

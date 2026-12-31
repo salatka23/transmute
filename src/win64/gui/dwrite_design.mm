@@ -9,6 +9,9 @@
 #include <algorithm>
 #include <numeric>
 
+#include "win64/gui/core_graphics.hpp"
+#include "win64/gui/core_text.hpp"
+
 namespace transmute::win64::dwrite {
 namespace {
 
@@ -569,11 +572,11 @@ std::vector<FacePtr> interface_faces(std::u16string_view family) {
     if (!fresh) return it->second;
     @autoreleasepool {
         for (const unsigned traits : {0u, 1u, 2u, 3u}) { // bold, italic
-            const auto weight = traits & 1 ? NSFontWeightBold : NSFontWeightRegular;
-            NSFont* font = fixed ? [NSFont monospacedSystemFontOfSize:16 weight:weight] : [NSFont systemFontOfSize:16 weight:weight];
+            const auto weight = traits & 1 ? TM_SYMBOL(AppKit, NSFontWeightBold) : TM_SYMBOL(AppKit, NSFontWeightRegular);
+            NSFont* font = fixed ? [TM_CLASS(AppKit, NSFont) monospacedSystemFontOfSize:16 weight:weight] : [TM_CLASS(AppKit, NSFont) systemFontOfSize:16 weight:weight];
             if (traits & 2) {
                 auto slanted = [font.fontDescriptor fontDescriptorWithSymbolicTraits:font.fontDescriptor.symbolicTraits | NSFontDescriptorTraitItalic];
-                if (auto made_font = [NSFont fontWithDescriptor:slanted size:16]) font = made_font;
+                if (auto made_font = [TM_CLASS(AppKit, NSFont) fontWithDescriptor:slanted size:16]) font = made_font;
             }
             auto face = offscreen::fonts::describe_host((__bridge CTFontDescriptorRef)font.fontDescriptor);
             if (!face) continue;

@@ -16,6 +16,10 @@
 #include <stdexcept>
 #include <string>
 
+#include "win64/gui/core_graphics.hpp"
+#include "win64/gui/core_text.hpp"
+#include "win64/gui/image_io.hpp"
+
 namespace transmute::win64::offscreen {
 namespace {
 
@@ -36,7 +40,7 @@ void check_hidden(NSPanel* panel) {
 }
 
 NSPanel* hidden_panel(int width, int height) {
-    auto app = [NSApplication sharedApplication];
+    NSApplication* app = [TM_CLASS(AppKit, NSApplication) sharedApplication];
     // On a busy machine macOS can refuse the request for a while. The first
     // attempt normally succeeds; no window is ever created without the policy.
     const auto start = CFAbsoluteTimeGetCurrent();
@@ -53,7 +57,7 @@ NSPanel* hidden_panel(int width, int height) {
     }
     // Even a guest ShowWindow call only changes Win32 state. The panel
     // stays unordered, non-activating and outside the desktop bounds.
-    auto panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(-32768, -32768, width, height)
+    NSPanel* panel = [[TM_CLASS(AppKit, NSPanel) alloc] initWithContentRect:NSMakeRect(-32768, -32768, width, height)
                   styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                   backing:NSBackingStoreBuffered defer:YES];
     panel.releasedWhenClosed = NO;
@@ -80,9 +84,9 @@ bool main_thread() { return pthread_main_np() != 0; }
 
 void signal() {
     @autoreleasepool {
-        auto event = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint
+        auto event = [TM_CLASS(AppKit, NSEvent) otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint
                      modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:wake_tag data1:0 data2:0];
-        [NSApp postEvent:event atStart:NO];
+        [TM_SYMBOL(AppKit, NSApp) postEvent:event atStart:NO];
     }
 }
 
@@ -94,7 +98,7 @@ unsigned receive(bool wait, unsigned timeout_ms) {
         NSDate* deadline = timeout_ms == ~0u ? [NSDate distantFuture] :
             [NSDate dateWithTimeIntervalSinceNow:timeout_ms / 1000.0];
         for (;;) {
-            auto event = [NSApp nextEventMatchingMask:NSEventMaskApplicationDefined
+            auto event = [TM_SYMBOL(AppKit, NSApp) nextEventMatchingMask:NSEventMaskApplicationDefined
                            untilDate:wait ? deadline : [NSDate distantPast]
                            inMode:NSDefaultRunLoopMode dequeue:YES];
             if (!event) return count;
@@ -151,7 +155,7 @@ Surface::Surface(int width, int height, Surface* parent, int x, int y, bool bitm
             return;
         }
         if (parent) {
-            impl_->view = [NSImageView new];
+            impl_->view = [TM_CLASS(AppKit, NSImageView) new];
             impl_->child = true;
             auto view = parent->impl_->view;
             impl_->panel = parent->impl_->panel;
@@ -160,7 +164,7 @@ Surface::Surface(int width, int height, Surface* parent, int x, int y, bool bitm
         } else {
             auto panel = hidden_panel(width, height);
             impl_->panel = panel;
-            impl_->view = [NSImageView new];
+            impl_->view = [TM_CLASS(AppKit, NSImageView) new];
             panel.contentView = impl_->view;
         }
         check_hidden(impl_->panel);
@@ -418,7 +422,7 @@ void Surface::present() {
     @autoreleasepool {
         auto snapshot = CGBitmapContextCreateImage(impl_->context);
         if (!snapshot) throw std::runtime_error("CoreGraphics snapshot failed");
-        impl_->view.image = [[NSImage alloc] initWithCGImage:snapshot size:impl_->view.bounds.size];
+        impl_->view.image = [[TM_CLASS(AppKit, NSImage) alloc] initWithCGImage:snapshot size:impl_->view.bounds.size];
         CGImageRelease(snapshot);
         check_hidden(impl_->panel);
     }
@@ -431,8 +435,9 @@ void Surface::present() {
 using GuestInput = transmute::win64::presentation::Input;
 using InputKind = transmute::win64::presentation::Kind;
 
-@interface TMGuestCanvas : NSImageView <NSWindowDelegate> {
+@interface TMGuestCanvas : NSObject <NSWindowDelegate> {
 @public
+    __weak NSImageView* view;
     std::uint64_t guest;
     unsigned pixel_width, pixel_height;
     std::vector<GuestInput> pending;
@@ -454,14 +459,14 @@ using InputKind = transmute::win64::presentation::Kind;
 // Only over this view, and only while the guest hides its own.
 - (void)resetCursorRects {
     if (!pointer_hidden) return;
-    static NSCursor* const none = [[NSCursor alloc] initWithImage:[[NSImage alloc] initWithSize:NSMakeSize(1, 1)] hotSpot:NSZeroPoint];
-    [self addCursorRect:self.bounds cursor:none];
+    static NSCursor* const none = [[TM_CLASS(AppKit, NSCursor) alloc] initWithImage:[[TM_CLASS(AppKit, NSImage) alloc] initWithSize:NSMakeSize(1, 1)] hotSpot:NSZeroPoint];
+    [view addCursorRect:view.bounds cursor:none];
 }
 - (void)pointer:(NSEvent*)event action:(InputKind)kind {
-    const auto size = self.bounds.size;
+    const auto size = view.bounds.size;
     if (size.width <= 0 || size.height <= 0) return;
-    auto point = [self convertPoint:event.locationInWindow fromView:nil];
-    if (!self.isFlipped) point.y = size.height - point.y;
+    auto point = [view convertPoint:event.locationInWindow fromView:nil];
+    if (!view.isFlipped) point.y = size.height - point.y;
     auto coordinate = [](CGFloat v) { return int(std::clamp(std::floor(v), -32768., 32767.)); };
     unsigned flags = (event.modifierFlags & NSEventModifierFlagShift ? 4u : 0u) |
                      (event.modifierFlags & NSEventModifierFlagControl ? 8u : 0u);
@@ -484,7 +489,7 @@ using InputKind = transmute::win64::presentation::Kind;
     } else pending.push_back(input);
 }
 - (void)mouseDown:(NSEvent*)event {
-    [self.window makeFirstResponder:self];
+    [view.window makeFirstResponder:view];
     [self pointer:event action:InputKind::Down];
 }
 - (void)rightMouseDown:(NSEvent*)event { [self pointer:event action:InputKind::Down]; }
@@ -565,9 +570,57 @@ namespace transmute::win64::presentation {
 namespace {
 std::uint64_t orders{};
 
+// A compiled NSImageView subclass would require its superclass and
+// metaclass before main. Install just the responder overrides on first
+// presentation. AppKit supplies each method encoding; Clang supplies the
+// typed block trampolines. The view owns the delegate, which holds it weakly.
+const char canvas_key{};
+TMGuestCanvas* delegate(NSImageView* view) {
+    return objc_getAssociatedObject(view, &canvas_key);
+}
+
+Class canvas_class() {
+    static Class const type = []() -> Class {
+        Class base = TM_CLASS(AppKit, NSImageView);
+        Class result = objc_allocateClassPair(base, "TMGuestImageView", 0);
+        if (!result) throw std::runtime_error("cannot create AppKit mirror class");
+        auto override_method = [&](SEL selector, id body) {
+            Method method = class_getInstanceMethod(base, selector);
+            if (!method || !class_addMethod(result, selector, imp_implementationWithBlock(body),
+                                            method_getTypeEncoding(method)))
+                throw std::runtime_error("cannot install AppKit mirror method");
+        };
+        override_method(@selector(acceptsFirstResponder), ^BOOL(NSImageView* v) { return [delegate(v) acceptsFirstResponder]; });
+        override_method(@selector(mouseDownCanMoveWindow), ^BOOL(NSImageView* v) { return [delegate(v) mouseDownCanMoveWindow]; });
+        override_method(@selector(needsPanelToBecomeKey), ^BOOL(NSImageView* v) { return [delegate(v) needsPanelToBecomeKey]; });
+        override_method(@selector(acceptsFirstMouse:), ^BOOL(NSImageView* v, NSEvent* e) { return [delegate(v) acceptsFirstMouse:e]; });
+        override_method(@selector(resetCursorRects), ^(NSImageView* v) { [delegate(v) resetCursorRects]; });
+#define TM_EVENT(method) override_method(@selector(method:), ^(NSImageView* v, NSEvent* e) { [delegate(v) method:e]; })
+        TM_EVENT(mouseDown);
+        TM_EVENT(rightMouseDown);
+        TM_EVENT(otherMouseDown);
+        TM_EVENT(mouseUp);
+        TM_EVENT(rightMouseUp);
+        TM_EVENT(otherMouseUp);
+        TM_EVENT(mouseMoved);
+        TM_EVENT(mouseDragged);
+        TM_EVENT(rightMouseDragged);
+        TM_EVENT(otherMouseDragged);
+        TM_EVENT(scrollWheel);
+        TM_EVENT(flagsChanged);
+        TM_EVENT(keyDown);
+        TM_EVENT(keyUp);
+#undef TM_EVENT
+        objc_registerClassPair(result);
+        return result;
+    }();
+    return type;
+}
+
 class NativePanel final : public Endpoint {
     NSPanel* panel_{};
     TMGuestCanvas* canvas_{};
+    NSImageView* view_{};
 
     // Diagnostics: TRANSMUTE_CAPTURE_DIR keeps the last picture of each window
     // as PPM. macOS needs no screen recording permission for that.
@@ -586,7 +639,7 @@ class NativePanel final : public Endpoint {
     void create_panel() {
         // Do not call NSApplication.run or activate the hosting process.
         // A click in this specific panel may request keyboard focus.
-        panel_ = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,1,1)
+        panel_ = [[TM_CLASS(AppKit, NSPanel) alloc] initWithContentRect:NSMakeRect(0,0,1,1)
                   styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                             NSWindowStyleMaskNonactivatingPanel
                   backing:NSBackingStoreBuffered defer:YES];
@@ -600,9 +653,12 @@ class NativePanel final : public Endpoint {
         panel_.acceptsMouseMovedEvents = YES;
         panel_.animationBehavior = NSWindowAnimationBehaviorNone;
         canvas_ = [TMGuestCanvas new];
-        canvas_.imageScaling = NSImageScaleAxesIndependently;
-        canvas_.imageFrameStyle = NSImageFrameNone;
-        panel_.contentView = canvas_;
+        view_ = [canvas_class() new];
+        canvas_->view = view_;
+        objc_setAssociatedObject(view_, &canvas_key, canvas_, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        view_.imageScaling = NSImageScaleAxesIndependently;
+        view_.imageFrameStyle = NSImageFrameNone;
+        panel_.contentView = view_;
         panel_.delegate = canvas_;
     }
 
@@ -621,7 +677,7 @@ public:
                 if (canvas_) {
                     canvas_->pending.clear();
                     canvas_->guest = 0;
-                    canvas_.image = nil;
+                    view_.image = nil;
                 }
                 return;
             }
@@ -634,14 +690,14 @@ public:
                 canvas_->guest = frame.window;
                 canvas_->pixel_width = frame.width;
                 canvas_->pixel_height = frame.height;
-                const auto available = NSScreen.mainScreen.visibleFrame.size;
+                const auto available = [TM_CLASS(AppKit, NSScreen) mainScreen].visibleFrame.size;
                 const auto scale = std::min({1., .9*available.width/frame.width, .85*available.height/frame.height});
                 [panel_ setContentSize:NSMakeSize(std::max(1., frame.width*scale),
                                                  std::max(1., frame.height*scale))];
                 if (!panel_.isVisible) [panel_ center];
             }
             if (std::exchange(canvas_->pointer_hidden, !frame.pointer) == frame.pointer)
-                [panel_ invalidateCursorRectsForView:canvas_];
+                [panel_ invalidateCursorRectsForView:view_];
             auto title = [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar*>(frame.title.data())
                                                       length:frame.title.size()];
             panel_.title = title.length ? [@"Transmute — " stringByAppendingString:title] : @"Transmute";
@@ -656,7 +712,7 @@ public:
             CGColorSpaceRelease(space);
             CGDataProviderRelease(provider);
             if (!snapshot) throw std::runtime_error("AppKit mirror snapshot failed");
-            canvas_.image = [[NSImage alloc] initWithCGImage:snapshot size:canvas_.bounds.size];
+            view_.image = [[TM_CLASS(AppKit, NSImage) alloc] initWithCGImage:snapshot size:view_.bounds.size];
             CGImageRelease(snapshot);
             if (!panel_.isVisible) {
                 ++orders;
@@ -675,7 +731,7 @@ public:
             // Receive events only from this process. Never use global event
             // monitors or send Cocoa events to any other window.
             for (unsigned i=0; i<64 && canvas_->pending.empty(); ++i) {
-                auto event = [NSApp nextEventMatchingMask:NSEventMaskAny
+                auto event = [TM_SYMBOL(AppKit, NSApp) nextEventMatchingMask:NSEventMaskAny
                               untilDate:wait ? deadline : [NSDate distantPast]
                               inMode:NSDefaultRunLoopMode dequeue:YES];
                 if (!event) break;

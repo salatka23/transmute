@@ -15,6 +15,7 @@
 #include <thread>
 #include <utility>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace transmute::win64 {
@@ -133,6 +134,9 @@ class Engine::Translator {
     // Blocks without a guard have been validated for this state of the image.
     Va image_revision{};
     bool image_ordered{};
+    // PCs of blocks with an access that the guarded alias refused.
+    std::unordered_set<Va> unguarded;
+    bool guard_proven{};
     jit::CodeCache* persistent{};
     const bool profile{profiler.enabled};
     const jit::FlagFn plain_flags{frame.flags};
@@ -146,6 +150,14 @@ class Engine::Translator {
             write_tlb.fill({});
         }
         return tlb_gen << 36;
+    }
+
+    // How linked code with plain accesses at this PC may use the alias. What
+    // is claimed stays reserved, and faults once the alias is off.
+    jit::Guard guard(Va pc) {
+        if (!frame.flat_base || !memory.guard_window_enabled()) return jit::Guard::Off;
+        if (!guard_proven) guard_proven = memory.guard_contains(0,(Va{1} << jit::guard_bits) + page_size);
+        return !guard_proven ? jit::Guard::Off : unguarded.contains(pc) ? jit::Guard::Avoid : jit::Guard::On;
     }
 
     static Va link_key(Va pc, const Block& b) { return b.guest_allocation ? pc | jit::link_guest : pc; }
@@ -377,7 +389,7 @@ class Engine::Translator {
                 indexed_words[jit::guard_index_word] |= std::uint32_t{block.direct_index} << 5;
                 words = indexed_words;
             }
-            block.code = static_cast<std::uint32_t*>(const_cast<void*>(arena.publish(words)));
+            block.code = static_cast<std::uint32_t*>(const_cast<void*>(arena.publish(words,linked.faults)));
             if (block.direct_index) block.target = block.code;
             else if (!guarded && !block.budget_prefix) block.target = block.code + jit::guard_words;
             // Nothing links to or from a block that only fits this one budget.
@@ -394,9 +406,14 @@ class Engine::Translator {
         return block;
     }
 
+    // Jcc in the middle of a trace. The persistent cache has room for eight
+    // exits, and the last instruction can have two.
+    static constexpr unsigned trace_exits = 6;
+
     // nullopt means that a writer invalidated our snapshot. A stable,
-    // unsupported opcode is the only normal empty block.
-    std::optional<Block> translate(Va pc, Va remaining) {
+    // unsupported opcode is the only normal empty block. A caller without a
+    // service limit gets one basic block.
+    std::optional<Block> translate(Va pc, Va remaining, Va service_limit) {
         // Never speculate across a page boundary. An individual instruction
         // may straddle two pages, so both generations become dependencies.
         std::array<Decoded, 64> decoded;
@@ -413,12 +430,16 @@ class Engine::Translator {
         std::array<std::uint8_t,64*15> source;
         const bool private_rx = !block.shared && (block.rights & (Execute|Write|Guard)) == Execute;
         const bool cacheable = persistent && !block.guest_allocation && private_rx;
+        const auto alias = block.ordered ? jit::Guard::Off : guard(pc);
+        // run() found a current block, longer than the budget, that stays.
+        const auto known = cache.find(pc);
+        block.budget_prefix = known != cache.end() && !known->second.budget_prefix;
         if (cacheable) {
             const auto* hit=persistent->lookup(pc,block.ordered);
             // Never fetch beyond the current executable page or skip a
             // prefix-only budget. A changed instruction forces translation.
             if (hit && hit->length<=remaining && hit->source.size()<=source.size() &&
-                hit->source.size()<=limit-pc && jit::matches_link_options(hit->words)) {
+                hit->source.size()<=limit-pc && jit::matches_link_options(hit->words,alias)) {
                 memory.fetch(pc,source.data(),hit->source.size());
                 if (std::equal(hit->source.begin(),hit->source.end(),source.begin()) && valid(block,pc)) {
                     block.length=hit->length;
@@ -432,37 +453,41 @@ class Engine::Translator {
             }
         }
         auto at = pc;
-        while (block.length < std::min<Va>(decoded.size(), remaining)) {
-            if (block.length && (at >= limit || limit - at < 15)) break;
-            auto& d = decoded[block.length];
-            try {
-                d = decode(memory, at);
-            } catch (const MemoryFault&) {
-                // In particular, never retry a consumed one-shot guard.
-                if (!block.length) throw;
-                break;
-            } catch (const std::runtime_error&) {
-                if (!block.length && !valid(block,pc)) return std::nullopt;
-                if (!block.length) throw;
-                break; // retire the valid prefix before reporting a decode fault
+        // Decode to the end of a basic block. False if a writer interfered.
+        const auto extend = [&] {
+            while (block.length < std::min<Va>(decoded.size(), remaining)) {
+                if (block.length && (at >= limit || limit - at < 15)) break;
+                auto& d = decoded[block.length];
+                try {
+                    d = decode(memory, at);
+                } catch (const MemoryFault&) {
+                    // In particular, never retry a consumed one-shot guard.
+                    if (!block.length) throw;
+                    break;
+                } catch (const std::runtime_error&) {
+                    if (!block.length && !valid(block,pc)) return false;
+                    if (!block.length) throw;
+                    break; // retire the valid prefix before reporting a decode fault
+                }
+                if (!jit::supported(d)) break;
+                ++block.length;
+                at = d.next;
+                if (at > limit) {
+                    block.last = limit;
+                    block.shared |= tail.origin == MappingOrigin::MappedView;
+                }
+                if (jit::ends_block(d,private_rx)) break;
             }
-            if (!jit::supported(d)) break;
-            ++block.length;
-            at = d.next;
-            if (at > limit) {
-                block.last = limit;
-                block.shared |= tail.origin == MappingOrigin::MappedView;
-            }
-            if (jit::ends_block(d,private_rx)) break;
-        }
+            return true;
+        };
+        if (!extend()) return std::nullopt;
         if (block.guest_allocation && !block.shared) {
             block.source.resize(at-pc);
             memory.fetch(pc,block.source.data(),at-pc);
         }
         if (!valid(block, pc)) return std::nullopt;
         if (!block.length) return Block{};
-        const auto instructions = std::span(decoded.data(),block.length);
-        block.budget_prefix = block.length == remaining && !jit::ends_block(instructions.back(),private_rx);
+        auto instructions = std::span(decoded.data(),block.length);
         // Keep a checked general path in the same arena allocation. It
         // handles unaligned ranges, guards and inaccessible pages exactly at
         // the responsible instruction. Neither entry embeds a host pointer.
@@ -476,7 +501,30 @@ class Engine::Translator {
         // Special loop exits fall back to a normal AAPCS64 entry. Give
         // ordinary private blocks just the compact native chain body.
         const bool linked = fast.empty() && !block.shared;
-        auto words = jit::lower(instructions,linked,block.ordered,block.guest_allocation);
+        if (linked && private_rx && !block.guest_allocation && !block.last &&
+            remaining >= decoded.size() && jit::link_options().traces) {
+            // Go on along the likely path: forward only, as a taken backward
+            // Jcc is a loop, and neither into code that has its own block nor
+            // to a service call. The cache keeps all bytes up to the last
+            // instruction, and at most 15 for each.
+            for (unsigned exits = 0; block.length < decoded.size();) {
+                const auto& d = decoded[block.length-1];
+                const bool side = d.op == Op::Jcc;
+                if (!jit::continues(d) || (side && (exits == trace_exits || d.dst.imm <= d.rip))) break;
+                const auto next = side ? d.next : d.dst.imm, length = Va{block.length};
+                if (next < d.next || next >= std::min(limit,service_limit) || next - pc > 15 * length ||
+                    cache.contains(next)) break;
+                at = next;
+                extend();
+                if (block.length == length) break;
+                exits += side;
+            }
+            if (!valid(block,pc)) return std::nullopt;
+            instructions = std::span(decoded.data(),block.length);
+            at = instructions.back().next;
+        }
+        block.budget_prefix |= block.length == remaining && !jit::ends_block(instructions.back(),private_rx);
+        auto words = jit::lower(instructions,linked,block.ordered,block.guest_allocation,linked ? alias : jit::Guard::Off);
         if (!fast.empty()) {
             if (!valid(block,pc)) return std::nullopt;
             while (words.size() % 4) words.push_back(0xd503201f);
@@ -571,7 +619,7 @@ public:
             // publication, before the entry can be cached or executed.
             for (unsigned attempt=0;;++attempt) {
                 const auto start = profile ? Profiler::now() : 0, published = counters.publish_ns;
-                auto result = translate(cpu.rip,attempt < 8 ? remaining : 1);
+                auto result = translate(cpu.rip,attempt < 8 ? remaining : 1,service_limit);
                 if (profile) counters.decode_lower_ns += Profiler::now() - start - (counters.publish_ns - published);
                 if (result && !result->entry && !result->code) return false;
                 if (result && current(*result,cpu.rip)) {
@@ -613,7 +661,9 @@ private:
         const auto insns_before = instructions_left(), blocks_before = blocks_entered();
         frame.load = stubs.fast_load;
         frame.store = stubs.fast_store;
+        chain.guard_fault = chain.withheld = 0;
         stubs.chain_runner(&cpu, &native);
+        chain.budget += chain.withheld << jit::regs::budget_shift;
         const bool lock_was_released = frame.load != stubs.fast_load;
         frame.reset_fast_io();
         if (lock_was_released) chain.tlb_tag_hi = next_tlb_tag_hi();
@@ -624,6 +674,11 @@ private:
         counters.cache_hits += blocks - 1;
         counters.native_links += blocks - 1;
         if (profile) ++exit_reason(cpu);
+        if (chain.guard_fault) { // `first` may be gone from here on
+            unguarded.insert(chain.guard_fault);
+            if (const auto found = cache.find(chain.guard_fault); found != cache.end()) retire(found);
+            apply_patches();
+        }
         if (failure) {
             frame.failed = 0;
             std::rethrow_exception(std::exchange(failure, {}));

@@ -51,24 +51,26 @@ public:
     struct Entry { Word atom; bool ansi; };
     static constexpr std::string_view suffix = ".WindowProc"; // then W or A
 
-    Procedures() {
-        // Without a guest program (native tests) nothing can call them.
-        Va address = 0xffff0000;
-        bind([&](View, std::string_view) { return address += 16; });
-    }
-    void bind(const std::function<Va(View, std::string_view)>& allocate) {
-        entries_.clear();
-        for (const auto& item : standard_classes)
-            for (const bool ansi : {false, true})
-                entries_.emplace(allocate(item.name, ansi ? "A" : "W"), Entry{item.atom, ansi});
-    }
+    using Allocate = std::function<Va(View,std::string_view)>;
+    void bind(Allocate allocate) { allocate_ = std::move(allocate); }
     const Entry* find(Va address) const {
-        auto at = entries_.find(address);
+        std::scoped_lock guard(lock_);
+        const auto at = entries_.find(address);
+        // Nodes are only added. A published entry never changes.
         return at == entries_.end() ? nullptr : &at->second;
     }
     Va address(Word atom, bool ansi) const {
+        std::scoped_lock guard(lock_);
         for (const auto& [address, entry] : entries_)
             if (entry.atom == atom && entry.ansi == ansi) return address;
+        for (const auto& item : standard_classes) {
+            if (item.atom != atom) continue;
+            // Native tests without a runtime use synthetic addresses.
+            const Va address = allocate_ ? allocate_(item.name, ansi ? "A" : "W")
+                                         : 0xffff0000 + 16 * (entries_.size() + 1);
+            entries_.emplace(address,Entry{atom,ansi});
+            return address;
+        }
         throw std::logic_error("window class without a procedure");
     }
     // GetClassInfoA and GetWindowLongPtrA report the ANSI procedure of a
@@ -104,7 +106,8 @@ public:
 
 private:
     static constexpr Va first_handle = 0xffff1000;
-    std::map<Va, Entry> entries_;
+    Allocate allocate_;
+    mutable std::map<Va, Entry> entries_;
     mutable std::mutex lock_;
     std::vector<Target> targets_;
 };

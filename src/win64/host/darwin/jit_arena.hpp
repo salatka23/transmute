@@ -1,5 +1,7 @@
 #pragma once
 
+#include "win64/host/darwin/guard_faults.hpp"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -22,12 +24,16 @@ public:
     JitArena(const JitArena&) = delete;
     JitArena& operator=(const JitArena&) = delete;
 
-    const void* publish(std::span<const std::uint32_t> words);
+    // `faults` are the instructions that may fault on a guarded access and
+    // where they continue, as byte offsets from the start of the words. They
+    // stay registered with the host until reset().
+    const void* publish(std::span<const std::uint32_t> words, std::span<const host::GuardFaultSite> faults = {});
     // Publish several blocks under one write window and one I-cache range.
     // entries[i] receives the 16-byte aligned entry of blocks[i]. Nothing is
-    // written unless all blocks fit.
+    // written unless all blocks fit. `faults` has one element per block, or none.
     void publish_batch(std::span<const std::span<const std::uint32_t>> blocks,
-                       std::span<const void*> entries);
+                       std::span<const void*> entries,
+                       std::span<const std::span<const host::GuardFaultSite>> faults = {});
 
     // Replace single instructions in published code. Only the thread that
     // executes the arena may patch it, and never from inside generated code.
@@ -49,6 +55,7 @@ private:
     std::byte* base_;
     std::size_t capacity_;
     std::atomic<std::size_t> used_{0};
+    bool guarded_{}; // host::remove_slab() is due
     std::mutex mutex_;
 };
 

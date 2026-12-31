@@ -1,4 +1,5 @@
 #include "win64/runtime/vm.hpp"
+#include "win64/runtime/guard_layout.hpp"
 #include "win64/runtime/small_heap.hpp"
 
 #include "win64/abi/call.hpp"
@@ -113,6 +114,8 @@ Va free_address(const Memory& memory, const VirtualMemory::Placement& where, Va 
         return 0;
     };
     // Prefer the ranges that hold other allocations, away from images.
+    if (memory.guard_window_enabled())
+        if (const auto at = search(std::max(low, guard_layout::allocations), std::min(high, guard_layout::stacks))) return at;
     if (const auto at = search(std::max(low, vm_start), std::min(high, vm_end))) return at;
     if (const auto at = search(std::max(low, large_start), std::min(high, large_end))) return at;
     return search(low, high);
@@ -272,6 +275,7 @@ struct Heap {
         Va size, capacity, chunk;
     };
     bool fixed{}, serialized{true};
+    Va header = 64;
     unsigned rights{};
     CommitBudget* budget{};
     std::map<Va, Va> chunks;
@@ -310,14 +314,22 @@ struct Heap {
         }
     }
 
-    Va grow(Memory& memory, Va size, bool first) {
-        const auto base = free_address(memory, heap_start, vm_start, size);
+    Va grow(Memory& memory, Va size, bool first, bool process = false) {
+        // Preserve the public process heap handle and its backing page.
+        // In guarded mode dedicate its first granule to the header so
+        // actual blocks, even the first one, come from the low arena.
+        Va base{};
+        if (memory.guard_window_enabled()) {
+            if (process) header = size;
+            else base = free_address(memory, guard_layout::heap, guard_layout::allocations, size);
+        }
+        if (!base) base = free_address(memory, heap_start, vm_start, size);
         if (!base || !budget->take(size)) return 0;
         memory.map(base, size, rights);
         chunks.emplace(base, size);
         // Keep the handle distinct from every guest allocation.
-        const Va header = first ? 64 : 0;
-        insert(base + header, size - header, base);
+        const Va offset = first ? header : 0;
+        insert(base + offset, size - offset, base);
         return base;
     }
 
@@ -433,6 +445,8 @@ struct VirtualMemory::Impl {
     std::map<Va, Movable> movable; // by handle
     std::unordered_map<Va, Va> handles; // by address
     Va vm_hint = vm_start;
+    Va low_hint = guard_layout::allocations;
+    bool exiting{};
     // Locks nest in this order only: `mutex`, then an arena of `small`.
     SmallHeap small;
     static constexpr Va run_growth = 1u << 20;
@@ -448,7 +462,9 @@ struct VirtualMemory::Impl {
         if (!budget.take(size)) throw Failure{commitment_limit};
     }
 
-    explicit Impl(Memory& memory) : memory(memory), small(memory, heap_start, vm_start) {
+    explicit Impl(Memory& memory)
+        : memory(memory), small(memory, memory.guard_window_enabled() ? guard_layout::heap : heap_start, vm_start) {
+        memory.reserve_low_guard();
         if (create_heap(0, 0, 0) != process_heap) throw std::runtime_error("process heap address unavailable");
     }
 
@@ -470,7 +486,7 @@ struct VirtualMemory::Impl {
         if (flags & 0x40000) heap.rights |= Execute;
         heap.budget = &budget;
         const auto size = maximum ? up(maximum) : up(std::max<Va>(initial, granule), granule);
-        const auto handle = heap.grow(memory, size, true);
+        const auto handle = heap.grow(memory, size, true, heaps.empty());
         if (!handle) throw Failure{no_memory};
         heaps.emplace(handle, std::move(heap));
         return handle;
@@ -593,12 +609,14 @@ struct VirtualMemory::Impl {
             begin = free_address(memory, *where, size, bool(type & top_down));
             if (!begin) throw Failure{no_memory};
         } else {
-            if (type & top_down) {
-                begin = free_address(memory, vm_start, vm_end, size, true);
-            } else {
-                begin = free_address(memory, vm_hint, vm_end, size);
-                if (!begin && vm_hint != vm_start) begin = free_address(memory, vm_start, vm_end, size);
-            }
+            auto choose = [&](Va first, Va end, Va hint) {
+                if (type & top_down) return free_address(memory, first, end, size, true);
+                auto at = free_address(memory, hint, end, size);
+                if (!at && hint != first) at = free_address(memory, first, end, size);
+                return at;
+            };
+            if (memory.guard_window_enabled()) begin = choose(guard_layout::allocations, guard_layout::stacks, low_hint);
+            if (!begin) begin = choose(vm_start, vm_end, vm_hint);
             if (!begin) begin = free_address(memory, large_start, large_end, size, bool(type & top_down));
             if (!begin) throw Failure{no_memory};
         }
@@ -614,7 +632,10 @@ struct VirtualMemory::Impl {
             memory.unmap(begin, size);
             throw;
         }
-        if (!address && !where && !(type & top_down)) vm_hint = up(begin + size, granule);
+        if (!address && !where && !(type & top_down)) {
+            if (begin < vm_start) low_hint = up(begin + size, granule);
+            else if (begin < vm_end) vm_hint = up(begin + size, granule);
+        }
         return begin;
     }
 
@@ -661,6 +682,7 @@ struct VirtualMemory::Impl {
             cut(begin);
             memory.unmap(begin, stop - begin);
             reservations.erase(begin);
+            if (begin >= guard_layout::allocations && begin < low_hint) low_hint = begin;
             if (begin >= vm_start && begin < vm_hint) vm_hint = begin;
         } else {
             if (stop > it->second.end) return status_unable;
@@ -995,15 +1017,23 @@ struct VirtualMemory::Impl {
         return key;
     }
 
+    // The process heap leads both GetProcessHeaps and Toolhelp snapshots
+    // even if a private heap was placed at a lower address.
+    template<class Visit> void each_heap(Visit visit) const {
+        visit(process_heap);
+        for (const auto& [handle, _] : heaps)
+            if (handle != process_heap) visit(handle);
+    }
+
     Va heap_api(string_view name, Call& call) {
         if (name == "GetProcessHeap" || name == "_get_heap_handle") return process_heap;
         if (name == "GetProcessHeaps") {
             if (call.arg(0) >= heaps.size()) {
                 Va out = call.arg(1);
-                for (const auto& [handle, _] : heaps) {
+                each_heap([&](Va handle) {
                     memory.write(out, handle);
                     out += 8;
-                }
+                });
             }
             return heaps.size();
         }
@@ -1120,7 +1150,12 @@ struct VirtualMemory::Impl {
 };
 
 VirtualMemory::VirtualMemory(Memory& memory) : impl_(std::make_unique<Impl>(memory)) {}
-VirtualMemory::~VirtualMemory() = default;
+VirtualMemory::~VirtualMemory() {
+    // All users have now been destroyed. This leaves only process-private
+    // heap metadata and reservations. Memory still drops any shared views.
+    if (impl_->exiting) impl_.release();
+}
+void VirtualMemory::prepare_process_exit() noexcept { impl_->exiting = true; }
 
 bool VirtualMemory::supports(string_view name) {
     static constexpr string_view names[] = {
@@ -1311,7 +1346,7 @@ std::vector<Va> VirtualMemory::heap_handles() const {
     std::lock_guard lock(impl_->mutex);
     std::vector<Va> result;
     result.reserve(impl_->heaps.size());
-    for (const auto& [handle,heap] : impl_->heaps) result.push_back(handle);
+    impl_->each_heap([&](Va handle) { result.push_back(handle); });
     return result;
 }
 
@@ -1323,7 +1358,7 @@ std::optional<std::vector<VirtualMemory::HeapItem>> VirtualMemory::heap_items(Va
     std::vector<HeapItem> items;
     unsigned region = 0;
     for (const auto& [base,size] : heap.chunks) {
-        const Va header = base == handle ? 64 : 0;
+        const Va header = base == handle ? heap.header : 0;
         items.push_back({HeapItem::Region,base,header,0,region,base+header,base+size});
         auto block = heap.blocks.lower_bound(base);
         auto free = heap.free.lower_bound(base);

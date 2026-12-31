@@ -1,4 +1,5 @@
 #include "win64/engine.hpp"
+#include "win64/host/darwin/jit_arena.hpp"
 
 #include <array>
 #include <chrono>
@@ -80,6 +81,39 @@ void rotate(Memory& memory) {
     std::printf("blocks=%u JIT=%llu bytes=%llu ",n,counters.jit_instructions,counters.code_bytes);
 }
 
+// Blocks published together keep their own guarded accesses, by the address
+// that each block got, until the arena is reset or gone.
+void batch() {
+    constexpr std::array<std::uint32_t,3> words{0xd503201f,0xd503201f,0xd65f03c0}; // NOP, NOP, RET
+    const std::array<std::span<const std::uint32_t>,3> blocks{words,std::span(words).last(2),words};
+    constexpr std::array<host::GuardFaultSite,2> first{{{0,8},{4,8}}};
+    constexpr std::array<host::GuardFaultSite,1> last{{{4,0}}};
+    const std::array<std::span<const host::GuardFaultSite>,3> faults{first,{},last};
+    std::array<const void*,3> entries{};
+    const auto redirect=[&](unsigned block, unsigned offset) {
+        const auto start=reinterpret_cast<std::uintptr_t>(entries[block]);
+        const auto to=host::lookup_fault_redirect(start+offset);
+        return to ? static_cast<int>(to-start) : -1;
+    };
+    JitArena arena(65536);
+    for (unsigned round=0;round<2;++round) {
+        arena.publish_batch(blocks,entries,faults);
+        check(redirect(0,0)==8 && redirect(0,4)==8 && redirect(0,8)<0 && redirect(1,0)<0 &&
+              redirect(1,4)<0 && redirect(2,0)<0 && redirect(2,4)==0,"fault sites of a batch");
+        const auto* more=arena.publish(words,last);
+        std::swap(entries[1],more);
+        check(redirect(1,4)==0 && redirect(0,0)==8,"fault sites after a batch");
+        arena.reset();
+        check(redirect(0,0)<0 && redirect(1,4)<0 && redirect(2,4)<0,"fault sites after a reset");
+    }
+    {
+        JitArena other(65536);
+        entries[0]=other.publish(words,first);
+        check(redirect(0,4)==8,"fault sites of another arena");
+    }
+    check(redirect(0,4)<0,"fault sites after their arena");
+}
+
 }
 
 int main() try {
@@ -88,6 +122,7 @@ int main() try {
     fill(memory);
     idle(memory);
     rotate(memory);
+    batch();
     std::printf("engines=96 elapsed_ms=%.2f\n",
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
     return 0;

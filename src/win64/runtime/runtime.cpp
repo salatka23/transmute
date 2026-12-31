@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/guard_layout.hpp"
 #include "win64/runtime/locale.hpp"
 #include "win64/runtime/user_formats.hpp"
 #include "win64/gui/richedit_com.hpp"
@@ -43,12 +44,11 @@ std::u16string quote(std::u16string_view value) {
 
 Runtime::Runtime(Launch options)
     : options_(std::move(options)), files_(options_.prefix),
-      main_(memory_,options_.mode,options_.limit) {
+      primary_(std::make_unique<GuestThread>(memory_,options_.mode,options_.limit)), main_(*primary_) {
     options_.image = std::filesystem::absolute(options_.image);
     // A Windows installation always has these folders. Programs query the
     // profile and temporary directories before writing configuration.
-    if (std::error_code error; options_.new_prefix && std::filesystem::is_directory(options_.prefix,error))
-        create_folders(options_.prefix);
+    if (files_.created_prefix()) create_folders(options_.prefix);
     system_tools::install(options_.prefix);
     if (!options_.cwd.empty()) files_.set_current_directory(utf16(options_.cwd));
     environment();
@@ -142,13 +142,8 @@ Runtime::Runtime(Launch options)
     richedit::Hooks rich;
     rich.service = [this](std::string_view name) { return register_service("riched20.dll",name); };
     rich.system = [this](Call& c, std::string_view name, std::span<const Va> args) { return nested_service(c,name,args); };
-    rich.type_info = [this](Call& c, unsigned type) { return automation_.type_info(c.memory,richedit::tom_library(),type); };
+    rich.type_info = [this](Call& c, unsigned type) { return automation().type_info(c.memory,richedit::tom_library(),type); };
     gui_.bind_richedit(std::move(rich));
-    com_.bind_clipboard(clipboard_);
-    com_.bind_drag([this](std::string_view name) { return register_service("user32.dll",name); });
-    com_.bind([this](std::string_view name) { return register_service("ole32.dll",name); });
-    automation_.bind([this](std::string_view name) { return register_service("oleaut32.dll",name); });
-
     d2d_.bind([this](std::string_view name) { return register_service("d2d1.dll",name); });
     gdiplus_.bind([this](std::string_view name) { return register_service("gdiplus.dll",name); });
     dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); },
@@ -160,10 +155,7 @@ Runtime::Runtime(Launch options)
     });
     gl_.bind([this](std::string_view name) { return register_service("opengl32.dll",name); });
     graphics_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
-    for (const auto& id : Graphics::classes())
-        com_.add_class(id,[this,id](Call&, const Graphics::ClassId& iid, Va out) { return graphics_.create(id,iid,out); });
     media_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
-    media_.add_classes(com_);
     media_.bind_input_signal([this](Va event) {
         const std::array<Va,1> args{event};
         Call proxy(memory_,args);
@@ -171,6 +163,40 @@ Runtime::Runtime(Launch options)
     });
     media_.bind_input_claim([this](bool mouse, Va window) { gui_.claim_input(mouse,window); });
     gui_.observe_input([this](const InputEvent& event) { media_.input(event); });
+    vulkan_.bind([this](std::string_view name) { return register_service("vulkan-1.dll",name); });
+    vulkan_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
+                                std::span<const std::byte> data) {
+        return gui_.present_window(window,width,height,bgra,data);
+    });
+}
+
+// These are private callback/vtable slots, separate from the named exports
+// that resolve() creates one at a time. Bind on first dispatch so a probe,
+// an unused import or a thread exiting without COM allocates no slots.
+// Nested services and shell entry points use the same initialization.
+Automation& Runtime::automation() {
+    std::call_once(automation_once_,[this] {
+        automation_.bind([this](std::string_view name) { return register_service("oleaut32.dll",name); });
+        automation_ready_.store(true,std::memory_order_release);
+    });
+    return automation_;
+}
+
+Com& Runtime::com() {
+    std::call_once(com_once_,[this] {
+        bind_com();
+        com_ready_.store(true,std::memory_order_release);
+    });
+    return com_;
+}
+
+void Runtime::bind_com() {
+    com_.bind_clipboard(clipboard_);
+    com_.bind_drag([this](std::string_view name) { return register_service("user32.dll",name); });
+    com_.bind([this](std::string_view name) { return register_service("ole32.dll",name); });
+    for (const auto& id : Graphics::classes())
+        com_.add_class(id,[this,id](Call&, const Graphics::ClassId& iid, Va out) { return graphics_.create(id,iid,out); });
+    media_.add_classes(com_);
     // Classes made of CoreOps services take the two halves of the IID, the
     // place of the result and, for monikers, the number of the class.
     const auto native_class = [this](std::uint32_t number, bool standard_class, std::string_view library, std::string_view name) {
@@ -190,21 +216,16 @@ Runtime::Runtime(Launch options)
     native_class(0x0be35203,true,"ole.pictures","new.font");
     native_class(0x0be35204,true,"ole.pictures","new.picture");
     for (const std::uint32_t number : {0x303,0x304,0x305,0x306,0x309,0x31a}) native_class(number,false,"ole.monikers","new");
-    vulkan_.bind([this](std::string_view name) { return register_service("vulkan-1.dll",name); });
-    vulkan_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
-                                std::span<const std::byte> data) {
-        return gui_.present_window(window,width,height,bgra,data);
-    });
 }
 
 Va Runtime::nested_service(Call& c, std::string_view name, std::span<const Va> args) {
     Call nested(c,args);
     std::optional<Va> result;
-    if (Com::supports(name)) result = com_.dispatch(name,nested,c.teb());
+    if (Com::supports(name)) result = com().dispatch(name,nested,c.teb());
     if (!result && ResourceApi::supports(name)) result = resources_.dispatch(name,nested);
     if (!result && Clipboard::supports(name)) result = clipboard_.dispatch(name,nested,c.teb());
     if (!result && Gui::supports(name)) result = gui_.dispatch(name,nested);
-    if (!result && Automation::supports(name)) result = automation_.dispatch(name,nested,c.teb());
+    if (!result && Automation::supports(name)) result = automation().dispatch(name,nested,c.teb());
     if (!result && ProcessApi::supports(name)) result = process_.dispatch(name,nested);
     if (!result && ThreadApi::supports(name)) result = threads_.dispatch(name,nested);
     if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,nested);
@@ -246,7 +267,7 @@ void Runtime::environment() {
     });
     automation_.bind_task_memory([this](std::string_view op,Memory& memory,std::span<const Va> args) -> Va {
         Call nested(memory,args);
-        return com_.dispatch(op,nested,0).value_or(0);
+        return com().dispatch(op,nested,0).value_or(0);
     });
     std::u16string command = quote(image_name_);
     if (!options_.command_line.empty()) command = utf16(options_.command_line);
@@ -298,7 +319,13 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
     // A public thread ID is unique across descendants. Only a local
     // stack slot participates in virtual address and CPU placement.
     const auto slot = ++next_stack_slot_;
-    const Va allocation = 0x50000000000ull + slot * 0x10000000ull;
+    constexpr Va stride = 0x10000000;
+    Va allocation = 0x50000000000ull + slot * stride;
+    if (memory_.guard_window_enabled() && slot <= (guard_layout::end - guard_layout::stacks) / stride) {
+        const auto candidate = guard_layout::stacks + (slot - 1) * stride;
+        const auto region = memory_.region(candidate);
+        if (!region.allocation_base && region.end >= candidate + stride) allocation = candidate;
+    }
     const Va stack = allocation + page_size;
     const Va size = 4 << 20;
     const Va teb = allocation + 0xff00000;
@@ -416,6 +443,17 @@ void Runtime::leave(std::uint32_t code) noexcept {
     if (shared_) shared_->silence();
     parent_server_.reset();
     if (shared_) shared_->leave(code);
+}
+
+void Runtime::prepare_process_exit() noexcept {
+    // All workers, callbacks and reports are finished. The main engine
+    // contains only process-private code and translation bookkeeping.
+    // Leave those allocations to _exit, but still destroy files, IPC,
+    // cache keys and shared views in normal member order.
+    primary_.release();
+    if (cache_) cache_->prepare_process_exit();
+    vm_.prepare_process_exit();
+    memory_.prepare_process_exit();
 }
 
 std::uint32_t Runtime::run() try {
@@ -981,7 +1019,7 @@ void Runtime::dispatch(GuestThread& t) {
                     service.library=="d3d8.dll" || service.library=="ddraw.dll"))
         result = graphics_.dispatch(name,call);
     if (!result && routes.has(Route::Com)) {
-        result = com_.dispatch(name,call,t.cpu.gs_base,[&](std::string_view op, std::span<const Va> args) -> Va {
+        result = com().dispatch(name,call,t.cpu.gs_base,[&](std::string_view op, std::span<const Va> args) -> Va {
             Call nested(memory_,args);
             return library_api(op,nested,t).value_or(0);
         });
@@ -1012,7 +1050,7 @@ void Runtime::dispatch(GuestThread& t) {
     }
     if (!result && routes.has(Route::Gui)) result = gui_.dispatch(name,call,true);
     if (!result && routes.has(Route::Automation))
-        result = automation_.dispatch(name,call,t.cpu.gs_base);
+        result = automation().dispatch(name,call,t.cpu.gs_base);
     if (!result && routes.has(Route::Text)) result = Text::dispatch(name,call);
     if (!result && routes.has(Route::Toolhelp))
         result = toolhelp_api(name,call);

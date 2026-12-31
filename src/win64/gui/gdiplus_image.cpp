@@ -9,6 +9,8 @@
 #include <map>
 #include <numeric>
 
+#include "win64/gui/image_io.hpp"
+
 // Pixel formats, bitmaps, and the files GDI+ reads and writes.
 //
 // Formats: PNG (https://www.w3.org/TR/png-3/), GIF89a

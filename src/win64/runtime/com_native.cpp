@@ -15,8 +15,8 @@ constexpr std::string_view allocator_prefix="COM.Malloc.";
 } // namespace
 
 void Com::bind(const RegisterService& service) {
-    // Bind before starting guest threads. No loader callbacks are needed
-    // under an object lock, and no private method is an exported DLL name.
+    // Called once before the runtime publishes COM to guest threads.
+    // No loader callbacks are needed under an object lock.
     for (unsigned i=0;i<allocator_slots_.size();++i)
         allocator_slots_[i]=service(std::string(allocator_prefix)+std::to_string(i));
     bind_streams(service);

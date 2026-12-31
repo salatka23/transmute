@@ -487,10 +487,15 @@ struct Files::Impl {
 
     explicit Impl(Descriptor root) : drive(std::move(root)), device(details(drive.get()).st_dev) {}
 
+    bool created{};
     explicit Impl(const std::filesystem::path& prefix) : drive(-1) {
         if (prefix.empty()) throw FileError(3, "missing prefix");
-        if (mkdir(prefix.c_str(), 0700) && errno != EEXIST) fail("create prefix");
         drive = Descriptor(::open(prefix.c_str(), safe_open | O_DIRECTORY));
+        if (drive.get() < 0 && errno == ENOENT) {
+            created = mkdir(prefix.c_str(), 0700) == 0;
+            if (!created && errno != EEXIST) fail("create prefix");
+            drive = Descriptor(::open(prefix.c_str(), safe_open | O_DIRECTORY));
+        }
         if (drive.get() < 0) fail("open prefix");
         device = details(drive.get()).st_dev;
     }
@@ -579,6 +584,7 @@ struct Files::Impl {
 };
 
 Files::Files(const std::filesystem::path& prefix) : impl_(std::make_unique<Impl>(prefix)) {}
+bool Files::created_prefix() const { return impl_->created; }
 Files::~Files() = default;
 
 std::shared_ptr<File> Files::section_file(const File& file, bool write) {
@@ -1227,8 +1233,15 @@ int Files::section_descriptor(const File& file, bool writable, std::uint64_t& le
 
 int Files::state_directory() const {
     const auto drive = impl_->drive.get();
-    if (mkdirat(drive, ".transmute", 0700) && errno != EEXIST) fail("create prefix metadata");
-    auto location = lookup(drive, u".transmute", impl_->device);
+    // Metadata always has the exact spelling even on case-sensitive APFS.
+    Leaf location{".transmute"};
+    if (!fstatat(drive, location.name.c_str(), &location.status, AT_SYMLINK_NOFOLLOW)) {
+        location.exists = safe_node(location.status, impl_->device);
+    } else {
+        if (errno != ENOENT) fail("lookup prefix metadata");
+        if (mkdirat(drive, ".transmute", 0700) && errno != EEXIST) fail("create prefix metadata");
+        location = lookup(drive, u".transmute", impl_->device);
+    }
     if (!location.exists || !S_ISDIR(location.status.st_mode)) throw FileError(5, "invalid prefix metadata");
     auto dir = checked(drive, location.name.c_str(), location.status, O_DIRECTORY);
     return dir.release();

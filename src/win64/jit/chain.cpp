@@ -320,6 +320,22 @@ const void* emit_fp_inexact(JitArena& arena) {
     return arena.publish(c.words);
 }
 
+const void* emit_guard_miss(JitArena& arena) {
+    a64::Code c;
+    c.store(17, frame, chain_at(offsetof(ChainContext, guard_fault)));
+    c.lsr(16, budget, regs::budget_shift);
+    c.load(17, frame, chain_at(offsetof(ChainContext, withheld)));
+    c.add(17, 17, 16);
+    c.store(17, frame, chain_at(offsetof(ChainContext, withheld)));
+    // The subtotal of the running kind must not include them.
+    c.load(17, frame, chain_at(offsetof(ChainContext, guest_start)));
+    c.rr(0x4b000000 | (regs::budget_shift << 10), 17, 17, 16);
+    c.store(17, frame, chain_at(offsetof(ChainContext, guest_start)));
+    c.and_mask(budget, budget, regs::budget_shift);
+    c.ret();
+    return arena.publish(c.words);
+}
+
 // Out-of-line checked access for an inline flat-memory site, see ArenaStubs.
 // The site may only have failed a test that was too strict for this access,
 // so repeat the exact one before calling C++.
@@ -486,6 +502,7 @@ const ArenaStubs& chain_stubs() {
         s.settle = emit_settle(arena);
         s.fp_sync = emit_fp_sync(arena);
         s.fp_inexact = emit_fp_inexact(arena);
+        s.guard_miss = emit_guard_miss(arena);
         return s;
     }();
     return stubs;

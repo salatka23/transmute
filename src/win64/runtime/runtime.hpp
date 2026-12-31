@@ -79,9 +79,6 @@ struct Launch {
     std::string controllers;
     // Set by a parent process: the private TCP ports this child shares.
     std::string network_group;
-    // Set when this launch creates the prefix directory. A new prefix gets
-    // the standard Windows folders; an existing prefix is never changed.
-    bool new_prefix{};
 };
 
 struct ProcessStats {
@@ -109,6 +106,8 @@ public:
     std::uint32_t run();
     // The last step: other processes see the exit code from now on.
     void leave(std::uint32_t code) noexcept;
+    // Only for the runner immediately before destruction followed by _exit.
+    void prepare_process_exit() noexcept;
     Counters counters() const;
     const GuestThread& main_thread() const { return main_; }
     AudioStats audio_statistics() const { return media_.audio_statistics(); }
@@ -248,11 +247,17 @@ private:
     GdiPlus gdiplus_{memory_,vm_,gui_,files_};
     Clipboard clipboard_{vm_,gui_};
     Com com_{vm_,gui_,&registry_,&files_};
+    std::once_flag com_once_, automation_once_;
+    std::atomic<bool> com_ready_{}, automation_ready_{};
+    Com& com();
+    void bind_com();
+    Automation& automation();
     Graphics graphics_{memory_,vm_};
     Vulkan vulkan_{memory_,vm_};
     Media media_{memory_,vm_,options_.instant_audio,options_.controllers};
     std::unique_ptr<PersistentCache> cache_;
-    GuestThread main_;
+    std::unique_ptr<GuestThread> primary_;
+    GuestThread& main_;
     ProcessStats stats_;
     std::recursive_mutex modules_mutex_;
     // RaiseException's own return instruction. A raise reports this

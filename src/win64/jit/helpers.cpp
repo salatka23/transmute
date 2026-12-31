@@ -1,7 +1,10 @@
 #include "win64/jit/block.hpp"
 #include "win64/jit/chain.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <bit>
+#include <cstring>
 
 namespace transmute::win64::jit {
 namespace {
@@ -145,6 +148,38 @@ void settle_flags(Frame* f, Cpu* cpu) noexcept {
     if (s.tag & flag_based) cpu->rflags = apply(cpu->rflags,s.base_tag,s.base_lhs,s.base_rhs,s.base_carry);
     cpu->rflags = apply(cpu->rflags,s.tag,s.lhs,s.rhs,s.base_lhs);
     s.tag = 0;
+}
+
+Va repeat_string(Frame* f, Va to, Va from, Va count, unsigned bytes, unsigned fill) noexcept {
+    // Bytes from `at` on whose pages all have the bit, at most n.
+    const auto run = [f](Va at, Va n, std::uint8_t bit) {
+        if (at >= flat_span) return Va{0};
+        n = std::min(n,flat_span - at);
+        Va done = 0;
+        while (done < n && (__atomic_load_n(&f->flat_table[(at + done) / page_size],__ATOMIC_RELAXED) & bit))
+            done += page_size - ((at + done) & (page_size - 1));
+        return std::min(done,n);
+    };
+    auto n = run(to,count * bytes,fast_write);
+    if (!fill) {
+        n = run(from,n,fast_read);
+        // Ascending iterations read what earlier ones wrote. Stop before that.
+        if (to > from) n = std::min(n,to - from);
+    }
+    const auto done = n / bytes;
+    if (!done) return 0;
+    auto* out = f->flat_base + to;
+    // x64 orders a string instruction as a whole with the accesses around it.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!fill) {
+        std::memmove(out,f->flat_base + from,done * bytes);
+        std::atomic_thread_fence(std::memory_order_acquire);
+    } else if (bytes == 1 || from == std::rotr(from,8)) {
+        std::memset(out,static_cast<int>(from & 255),done * bytes);
+    } else {
+        for (Va i = 0; i < done; ++i) std::memcpy(out + i * bytes,&from,bytes);
+    }
+    return done;
 }
 
 void Frame::reset_fast_io() noexcept {
