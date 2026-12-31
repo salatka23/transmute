@@ -13,13 +13,15 @@
 name: macOS Win64 perf
 
 on:
+  push:
+    branches: ['perf/**']
   workflow_dispatch:
     inputs:
       base:
         description: Branch, tag or commit to compare with
         default: main
       mode:
-        description: smoke is ripgrep and SQLite; full adds Node.js and engine settings
+        description: smoke is ripgrep and SQLite; full adds Node.js, diverse corpus profiles and engine settings
         type: choice
         options: [smoke, full]
         default: smoke
@@ -34,7 +36,7 @@ permissions:
 
 concurrency:
   # The label is part of the group, so that adding another one does not cancel a run.
-  group: macos-win64-perf-${{ github.ref }}-${{ github.event.label.name }}
+  group: macos-win64-perf-${{ github.ref }}-${{ github.event.label.name || github.event_name }}
   cancel-in-progress: true
 
 defaults:
@@ -44,14 +46,14 @@ defaults:
 jobs:
   perf:
     name: Apple silicon (base against head)
-    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'perf'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.label.name == 'perf'
     runs-on: macos-15
     timeout-minutes: 120
     env:
       # Inputs reach the scripts as variables only, never as script text.
-      BASE_REF: ${{ inputs.base }}
+      BASE_REF: ${{ inputs.base || 'ci/app-compat' }}
       PR_BASE: ${{ github.event.pull_request.base.sha }}
-      MODE: ${{ inputs.mode || 'smoke' }}
+      MODE: ${{ inputs.mode || (github.event_name == 'push' && 'full' || 'smoke') }}
       PAIRS: ${{ inputs.pairs || '9' }}
     steps:
       - uses: actions/checkout@v5
@@ -66,7 +68,8 @@ jobs:
             base=$(git merge-base HEAD "$PR_BASE")
           else
             base=$(git rev-parse --verify --quiet "origin/$BASE_REF^{commit}" ||
-                   git rev-parse --verify "$BASE_REF^{commit}")
+                   git rev-parse --verify --quiet "$BASE_REF^{commit}" ||
+                   git rev-parse --verify "origin/main^{commit}")
           fi
           git worktree add --detach "$RUNNER_TEMP/base" "$base"
           mkdir "$RUNNER_TEMP/results"
@@ -223,6 +226,64 @@ jobs:
               --base "$HEAD_BIN" --check --profile "$RESULTS/profile"
           done
 
+      - name: Cache diverse corpus programs
+        if: env.MODE == 'full'
+        uses: actions/cache@v4
+        with:
+          path: |
+            artifacts/win64/7zip
+            artifacts/win64/survey
+            artifacts/win64/compilers
+          key: win64-perf-corpus-v1-${{ hashFiles('scripts/win64/fetch-7zip.sh', 'scripts/win64/profile-corpus.py') }}
+
+      - name: Fetch and profile diverse Windows x64 corpus (untimed)
+        if: env.MODE == 'full'
+        run: |
+          ./scripts/win64/fetch-7zip.sh
+          fetch_pinned() { # dest url sha256 kind [exe_name]
+            dest=$1 url=$2 sha=$3 kind=$4
+            if test -f "$dest/.complete"; then return; fi
+            mkdir -p "$(dirname "$dest")"
+            stage=$(mktemp -d "${RUNNER_TEMP}/corpus.XXXXXX")
+            curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "$url" -o "$stage/payload"
+            echo "$sha  $stage/payload" | shasum -a 256 -c - >/dev/null
+            rm -rf "$dest"
+            mkdir -p "$stage/out"
+            case $kind in
+              zip) tar -xf "$stage/payload" -C "$stage/out" ;;
+              exe) mv "$stage/payload" "$stage/out/$5" ;;
+            esac
+            mv "$stage/out" "$dest"
+            rm -rf "$stage"
+            touch "$dest/.complete"
+          }
+          gh=https://github.com
+          fetch_pinned artifacts/win64/survey/jq "$gh/jqlang/jq/releases/download/jq-1.7.1/jq-windows-amd64.exe" \
+            7451fbbf37feffb9bf262bd97c54f0da558c63f0748e64152dd87b0a07b6d6ab exe jq.exe
+          fetch_pinned artifacts/win64/survey/fd "$gh/sharkdp/fd/releases/download/v10.2.0/fd-v10.2.0-x86_64-pc-windows-msvc.zip" \
+            92ac9e6b0a0c6ecdab638ffe210dc786403fff4c66373604cf70df27be45e4fe zip
+          fetch_pinned artifacts/win64/survey/busybox https://frippery.org/files/busybox/busybox-w64-FRP-6354-g5f09fb446.exe \
+            95343c871869cc0ab57ecec26b2f9af0370eb9c954f7e5ddd017163e4e0d09a0 exe busybox64.exe
+          fetch_pinned artifacts/win64/survey/yq "$gh/mikefarah/yq/releases/download/v4.44.6/yq_windows_amd64.zip" \
+            e50fe9915736528ed555ff91d1e2a62d447d3044f0b7ebdcccd6822d4a9d2f72 zip
+          fetch_pinned artifacts/win64/survey/python312 https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip \
+            8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb zip
+          fetch_pinned artifacts/win64/survey/tcc https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27-win64-bin.zip \
+            34a721949a2583fdff725312da092fa0f5f1f284b702e6f811c6954714faabb2 zip
+          fetch_pinned artifacts/win64/survey/zstd "$gh/facebook/zstd/releases/download/v1.5.6/zstd-v1.5.6-win64.zip" \
+            7b4eff6719990e38aca93a4844c2e86a1935090625c4611f7e89675e999c56cc zip
+          fetch_pinned artifacts/win64/survey/delta "$gh/dandavison/delta/releases/download/0.18.2/delta-0.18.2-x86_64-pc-windows-msvc.zip" \
+            6ea59864091b4cfca89d9ee38388ff1a3ccdc8244b6e1cdd5201259de89b0b06 zip
+          fetch_pinned artifacts/win64/survey/pandoc "$gh/jgm/pandoc/releases/download/3.6/pandoc-3.6-windows-x86_64.zip" \
+            06732b7b96d3b99f711ba1bf24f289fcb5bc9561192bdc1bd9514c17c8aa2c20 zip
+          fetch_pinned artifacts/win64/survey/cmake "$gh/Kitware/CMake/releases/download/v3.31.2/cmake-3.31.2-windows-x86_64.zip" \
+            109c29a744d648863d3637b4963c90088045c8d92799c68c9b9d8713407776c8 zip
+          fetch_pinned artifacts/win64/compilers/go https://go.dev/dl/go1.24.2.windows-amd64.zip \
+            29c553aabee0743e2ffa3e9fa0cda00ef3b3cc4ff0bc92007f31f80fd69892e1 zip
+          fetch_pinned artifacts/win64/compilers/clang "$gh/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-x86_64.zip" \
+            3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797 zip
+          python3 -B scripts/win64/profile-corpus.py "$HEAD_BIN" --out "$RESULTS/corpus"
+
       - name: Summarize
         if: always() && env.RESULTS != ''
         run: |
@@ -281,6 +342,10 @@ jobs:
                   exits = sorted(p["hub_exits"].items(), key=lambda item: -item[1])
                   lines.append(f"| {name} | " + ", ".join(f"{k[5:]} {v}" for k, v in exits if v) + " |")
 
+          corpus_md = root / "corpus" / "corpus-summary.md"
+          if corpus_md.exists():
+              lines += ["", corpus_md.read_text().rstrip()]
+
           runner = root / "runner.txt"
           if runner.exists():
               lines += ["", "<details><summary>Runner</summary>", "", "```", runner.read_text().rstrip(), "```", "", "</details>"]
@@ -300,6 +365,7 @@ jobs:
           name: win64-perf
           path: |
             ${{ env.RESULTS }}/**/*.json
+            ${{ env.RESULTS }}/**/*.md
             ${{ env.RESULTS }}/*.md
             ${{ env.RESULTS }}/*.txt
           retention-days: 30
