@@ -23,6 +23,7 @@ name: CI
 
 on:
   push:
+    branches-ignore: ['perf/**']
   pull_request:
   workflow_dispatch:
     inputs:

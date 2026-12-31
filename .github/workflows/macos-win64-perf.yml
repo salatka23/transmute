@@ -147,12 +147,22 @@ jobs:
 
       - name: Fetch benchmark programs (official releases, pinned SHA-256)
         run: |
-          ./scripts/win64/fetch-ripgrep.sh
-          ./scripts/win64/fetch-sqlite.sh
-          ./scripts/win64/fetch-node.sh
-          ./scripts/win64/fetch-benchmarks.sh
+          run_fetch() {
+            echo ">> $*"
+            out=$("$@" 2>&1) || {
+              msg=$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)
+              echo "::error title=Fetch failed ($1)::$msg"
+              echo "$out"
+              exit 1
+            }
+          }
+          run_fetch ./scripts/win64/fetch-ripgrep.sh
+          run_fetch ./scripts/win64/fetch-sqlite.sh
+          run_fetch ./scripts/win64/fetch-node.sh
+          run_fetch ./scripts/win64/fetch-benchmarks.sh
           # The ARM64 build of the same ripgrep release.
           if test ! -x artifacts/win64/bench/rg; then
+            mkdir -p artifacts/win64/bench
             name=ripgrep-16.0.0-aarch64-apple-darwin
             curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' \
               "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/$name.tar.gz" -o "$RUNNER_TEMP/rg.tar.gz"
@@ -356,6 +366,39 @@ jobs:
                "results": results}, indent=2) + "\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
               out.write(text)
+          # Emit compact check-run notices so key metrics are visible in run annotations.
+          if results:
+              perf_rows = [
+                  f"{r['program']}({r['mode']}): base={r['base']['ms']:.1f}ms head={r['candidate']['ms']:.1f}ms "
+                  f"native={r['native_ms']:.1f}ms ({100*r['native_ms']/r['candidate']['ms']:.1f}% native, {r['speedup']:.3f}x)"
+                  for r in results if r['candidate']['ms'] > 0
+              ]
+              for i in range(0, len(perf_rows), 4):
+                  print(f"::notice title=Win64 Perf {i//4+1}::" + " | ".join(perf_rows[i:i+4]))
+          if profiles:
+              prof_rows = [
+                  f"{name}: wall={p['wall_ns']/1e6:.1f}ms load={p['phases']['load_ns']/1e6:.1f} "
+                  f"dll={p['phases']['dll_init_ns']/1e6:.1f} run={p['phases']['run_ns']/1e6:.1f} "
+                  f"vIO={p['helpers']['vector_io_calls']} cFP={p['helpers']['commit_fp_calls']} "
+                  f"sMem={p['helpers']['slow_mem_calls']}"
+                  for name, p in profiles.items()
+              ]
+              print("::notice title=Win64 Head Profiles::" + " | ".join(prof_rows))
+          corpus_json = root / "corpus" / "corpus-summary.json"
+          if corpus_json.exists():
+              crows = json.loads(corpus_json.read_text())
+              cparts = []
+              for r in crows:
+                  p = r.get("profile") or {}
+                  t = p.get("totals") or {}
+                  h = p.get("helpers") or {}
+                  cparts.append(
+                      f"{r['name']}({r['status']}):{r['wall_ms']:.0f}ms "
+                      f"insns={t.get('jit_instructions',0)//1000}k vIO={h.get('vector_io_calls',0)} "
+                      f"cFP={h.get('commit_fp_calls',0)} sMm={h.get('slow_mem_calls',0)}"
+                  )
+              for i in range(0, len(cparts), 5):
+                  print(f"::notice title=Win64 Corpus {i//5+1}::" + " | ".join(cparts[i:i+5]))
           PY
 
       - name: Upload reports
