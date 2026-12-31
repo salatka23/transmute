@@ -9,6 +9,7 @@
 #include "fx/translator/core_test_encode.hpp"
 #include "fx/translator/core_test_gen.hpp"
 #include "fx/translator/core_test_machine.hpp"
+#include "fx/translator/region_emitter.hpp"
 #include "fx/translator/translator.hpp"
 
 #include <windows.h>
@@ -498,6 +499,109 @@ TranslatedRegion translate_words(const std::vector<std::uint32_t>& words, bool a
     return translate_region(r.program_base(), code, options);
 }
 } // namespace
+
+FX_TEST(core_dispatch_site_width_and_table_policy) {
+    using namespace a64;
+    auto& r = runner();
+    const auto count = [](const TranslatedRegion& region) {
+        unsigned slots = 0;
+        for (const auto& e : region.exits) {
+            if (!e.ic_offset) continue;
+            FX_CHECK_EQ(e.rel32_offset % 4, 0u);
+            FX_CHECK_EQ(e.ic_offset % 8, 0u);
+            ++slots;
+        }
+        return slots;
+    };
+    const auto& overrides = core::default_plan_overrides();
+    const unsigned limit = overrides.no_inline_cache ? 0u : overrides.inline_cache_one ? 1u : 2u;
+    for (unsigned width = 0; width <= 2; ++width) {
+        char knobs[96];
+        std::snprintf(knobs, sizeof knobs, "ic%u@0x%llx,ic0@xyz", width,
+                      static_cast<unsigned long long>(r.program_base() + 4));
+        const core::ScopedDispatchPolicyForTesting policy(knobs);
+        const std::vector<std::uint32_t> prog{adr(false, 12, 9), br(9), brk(1), nop()};
+        const auto entries = std::min(limit, width);
+        FX_CHECK_EQ(count(translate_words(prog, false)), entries);
+        FX_CHECK_EQ(count(translate_words({nop(), blr(9), ret()}, false)), entries);
+        FX_CHECK_EQ(count(translate_words({br(9)}, false)), limit);   // another PC
+        FX_CHECK(r.run(prog, r.context(4711 + width), "per-site BR width"));
+        FX_CHECK_EQ(r.last.ic_fills, entries ? 1u : 0u);
+    }
+    const core::ScopedDispatchPolicyForTesting policy("adaptiveic");
+    const auto table = translate_words({ldst_reg(3, 1, 10, 3, true, 16, 9), br(9)}, false);
+    FX_CHECK_EQ(count(table), 0u);
+    FX_REQUIRE(!table.faults.empty());
+    FX_CHECK_EQ(table.faults[0].guest_pc, r.program_base());
+    FX_CHECK_EQ(count(translate_words({ldst_uimm(3, 1, 2, 16, 9), blr(9), ret()}, false)), limit);
+}
+
+FX_TEST(core_inline_miss_passes_live_index) {
+    // RET x9 bypasses both the PIC and the software return cache. Inspect
+    // the real-runtime ABI without executing it in the standalone machine.
+    const auto emit = [](std::string_view knobs) {
+        const core::ScopedDispatchPolicyForTesting policy(knobs, true);
+        return translate_words({a64::ret(9)}, false);
+    };
+    const auto live = emit("");
+    const auto legacy = emit("noliverefill");
+    x64::Assembler jump;
+    jump.jmp(x64::ptr(x64::Gp::r15, ctx_disp(offsetof(GuestContext, stub_reserved))));
+    FX_CHECK(contains(live, jump.bytes()));
+    FX_CHECK(!contains(legacy, jump.bytes()));
+    FX_CHECK_EQ(legacy.code.size(), live.code.size() + 7);   // removed mov [ctx.pc], rcx
+}
+
+FX_TEST(core_delayed_compare_adjacent_to_jcc) {
+    using namespace a64;
+    auto& r = runner();
+    const core::ScopedDispatchPolicyForTesting policy("");
+    for (const bool tst : {false, true}) {
+        const auto producer = tst ? logic_shift(true, 3, 0, false, 20, 0, 19, 31)
+                                  : add_shift(true, true, true, 0, 20, 0, 19, 31);
+        // The unrelated ADD and its eventual spill must precede CMP/TEST.
+        const std::vector<std::uint32_t> prog{
+            producer, add_imm(true, false, false, 4, 4, 7), bcond(0, 2), movw(true, 2, 0, 42, 3),
+            csel(true, false, 6, 2, 0, 5, 7)};
+        const auto region = translate_words(prog, false);
+        x64::Gp lhs = x64::Gp::none, rhs = x64::Gp::none;
+        for (const auto& p : region.pins) {
+            if (!p.vector && p.guest == 19) lhs = x64::gp(p.host);
+            if (!p.vector && p.guest == 20) rhs = x64::gp(p.host);
+        }
+        if (core::default_plan_overrides().tier2 && core::isel_on(core::isel_no_fold) &&
+            lhs != x64::Gp::none && rhs != x64::Gp::none) {
+            x64::Assembler expected;
+            if (tst) expected.test(64, lhs, rhs);
+            else expected.cmp(64, lhs, rhs);
+            expected.db(0x0f);
+            expected.db(0x84);   // forward JE rel32
+            FX_CHECK(contains(region, expected.bytes()));
+            const core::ScopedDispatchPolicyForTesting baseline("noedgecmp");
+            FX_CHECK(!contains(translate_words(prog, false), expected.bytes()));
+        }
+        for (const auto value : {0ull, 1ull, 0x8000000000000000ull, ~0ull}) {
+            auto ctx = r.context(911);
+            ctx.x[19] = value;
+            ctx.x[20] = 1;
+            FX_CHECK(r.run(prog, ctx, "delayed register compare"));
+            auto changed = prog;
+            changed[1] = add_imm(true, false, false, 20, 20, 1);   // RHS clobbered
+            FX_CHECK(r.run(changed, ctx, "cannot delay across source write"));
+            changed[1] = ldst_uimm(3, 1, 0, 16, 4);   // must preserve NZCV at the load
+            FX_CHECK(r.run(changed, ctx, "cannot delay across guest access"));
+        }
+        // The loop header reads incoming flags. Exercise edge_cache before
+        // the inverted Jcc and the materialization on the taken path.
+        auto loop = r.context(912);
+        loop.x[19] = 4;
+        loop.x[20] = tst ? ~0ull : 0;
+        FX_CHECK(r.run({csel(true, false, 6, 2, 0, 5, 7),
+                        add_imm(true, true, false, 19, 19, 1), producer,
+                        add_imm(true, false, false, 4, 4, 7), bcond(1, -4)},
+                       loop, "delayed compare on flags-live backedge"));
+    }
+}
 
 // TranslateOptions::abi_flags: NZCV is dead at BL/BLR and RET, so flags a
 // compare left in EFLAGS are not converted into the context there; strict

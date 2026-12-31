@@ -12,8 +12,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <fstream>
+#include <optional>
 #include <random>
 #include <thread>
 #include <vector>
@@ -1296,6 +1298,141 @@ FX_TEST(cache_cold_file_written_later_is_mapped_by_load_cold_files) {
     FX_CHECK_EQ(check_all(a, aot, 6), static_cast<unsigned>(entry_count(a, aot, 6)));
     cache_load_cold_files();                                // idempotent
     FX_CHECK_EQ(cache_stats().cold_files, std::uint64_t{1});
+    cache_detail::testing_reset(false);
+}
+
+namespace {
+struct ScopedEnv {
+    const wchar_t* name;
+    ScopedEnv(const wchar_t* n, const wchar_t* value) : name(n) { SetEnvironmentVariableW(n, value); }
+    ~ScopedEnv() { SetEnvironmentVariableW(name, nullptr); }
+};
+} // namespace
+
+// Cold AOT files: the lookup tables and the first windows are prefetched when
+// the file is opened, later windows as the guest reaches them, each once and
+// never past the budget. Turned off, nothing is prefetched; either way every
+// lookup gives the same region and the file is untouched.
+FX_TEST(cache_cold_prefetch_is_bounded_and_can_be_turned_off) {
+    using cache_detail::kPrefetchInitialWindows;
+    using cache_detail::kPrefetchMaxWindows;
+    using cache_detail::kPrefetchWindow;
+    FakeModule a(6u << 20, 23);
+    const GuestModule info = a.info(kImageHash);
+    // ~16.8 KiB of code each: more windows than the budget allows.
+    std::vector<Planned> aot;
+    for (std::uint32_t i = 0; i < 1100; ++i) aot.push_back({0x1000 + i * 0x1400, 1040});
+    const auto total = static_cast<unsigned>(entry_count(a, aot, 7));
+
+    struct Mode {
+        const wchar_t* name;    // variable set for the session (null: none)
+        const wchar_t* value;
+        bool prefetch, cache;
+    };
+    const Mode modes[] = {
+        {nullptr, nullptr, true, true},
+        {L"TRANSMUTE_FX_PREFETCH", L"1", true, true},
+        {L"TRANSMUTE_FX_PRELOAD", L"2", true, true},
+        {L"TRANSMUTE_FX_PREFETCH", L"0", false, true},
+        {L"TRANSMUTE_FX_PREFETCH", L"off", false, true},
+        {L"TRANSMUTE_FX_PRELOAD", L"0", false, true},
+        {L"TRANSMUTE_FX_CACHE", L"0", false, false},
+    };
+    std::vector<std::uint8_t> before;
+    std::wstring name;
+    {
+        TempDir dir(L"prefetch");
+        start_session(dir, false);
+        const std::wstring path = write_cold_file(a, info, aot, 7);
+        before = read_file(path);
+        name = cache_detail::file_name_of(path);
+        cache_detail::testing_reset(false);
+    }
+    for (const Mode& mode : modes) {
+        TempDir dir(L"prefetch");   // its own: a journal of an earlier mode would answer the lookups
+        const std::wstring path = dir.path() + L"\\" + name;
+        write_file(path, before);
+        fmt::FileHeader header{};
+        FX_REQUIRE(fmt::parse_header(before.data(), before.size(), fmt::kKindMain, header));
+        FX_REQUIRE(header.records_size > (kPrefetchMaxWindows + 1) * kPrefetchWindow);
+
+        std::optional<ScopedEnv> scope;
+        if (mode.name) scope.emplace(mode.name, mode.value);
+        start_session(dir, false);
+        cache_module_loaded(info);
+        TranslatedRegion got;
+        if (!mode.cache) {
+            FX_CHECK(!cache_lookup(a.base() + aot[0].rva, got));
+            FX_CHECK_EQ(cache_stats().cold_files, std::uint64_t{0});
+        } else {
+            FX_CHECK(cache_lookup(a.base() + aot[0].rva, got));
+            const auto opened = cache_detail::prefetch_stats();
+            FX_CHECK_EQ(opened.index_ranges, std::uint64_t{mode.prefetch ? 2u : 0u});
+            FX_CHECK_EQ(opened.payload_windows, std::uint64_t{mode.prefetch ? kPrefetchInitialWindows : 0u});
+            // A record in a window not prefetched yet brings that window in, once.
+            const Planned& far_away = aot[600];
+            for (int i = 0; i < 2; ++i) FX_CHECK(cache_lookup(a.base() + far_away.rva, got));
+            FX_CHECK_EQ(cache_detail::prefetch_stats().payload_windows,
+                        std::uint64_t{mode.prefetch ? kPrefetchInitialWindows + 1 : 0u});
+            FX_CHECK_EQ(check_all(a, aot, 7), total);
+        }
+        const auto after = cache_detail::prefetch_stats();
+        FX_CHECK_EQ(after.payload_windows, std::uint64_t{mode.prefetch ? kPrefetchMaxWindows : 0u});
+        const std::uint64_t tables = std::uint64_t{header.index_count} * sizeof(fmt::IndexEntry) +
+                                     (std::uint64_t{header.bucket_count} + 1) * sizeof(std::uint32_t);
+        FX_CHECK(after.bytes <= (mode.prefetch ? tables + kPrefetchMaxWindows * kPrefetchWindow : 0));
+        FX_CHECK_EQ(cache_stats().records_rejected, std::uint64_t{0});
+        FX_CHECK(read_file(path) == before);
+        cache_detail::testing_reset(false);
+    }
+}
+
+// The preload cursor reads record headers only: a record that is damaged
+// inside is still listed, its lookup is refused, and the records after it are
+// neither lost to the cursor nor to lookups.
+FX_TEST(cache_region_starts_leave_validation_to_the_lookup) {
+    TempDir dir(L"peek");
+    FakeModule a(4u << 20, 24);
+    const GuestModule info = a.info(kImageHash);
+    const auto regions = plan(20, 0x1000, 0x2000);
+    start_session(dir, true);
+    cache_module_loaded(info);
+    store_all(a, regions, 8);
+    cache_flush();
+    cache_detail::testing_reset(false);
+
+    const std::wstring path = cache_file_path(info);
+    auto bytes = read_file(path);
+    fmt::FileHeader header{};
+    FX_REQUIRE(fmt::parse_header(bytes.data(), bytes.size(), fmt::kKindMain, header));
+    constexpr std::size_t kDamaged = 7;
+    std::size_t at = static_cast<std::size_t>(header.records_offset);
+    for (std::size_t i = 0;; ++i) {
+        const fmt::RecordHeader* h = fmt::peek_record(bytes.data() + at, bytes.size() - at);
+        FX_REQUIRE(h != nullptr);
+        FX_CHECK(fmt::peek_record(bytes.data() + at, h->size - 1) == nullptr);   // cut short
+        if (i == kDamaged) break;
+        at += h->size;
+    }
+    bytes[at + sizeof(fmt::RecordHeader) + offsetof(fmt::DiskEntry, reserved)] ^= 1;
+    fmt::RecordView view;
+    FX_CHECK(!fmt::decode_record(bytes.data() + at, bytes.size() - at, false, view));
+    write_file(path, bytes);
+
+    start_session(dir, true);
+    cache_module_loaded(info);
+    TranslatedRegion got;
+    for (std::size_t i = 0; i < regions.size(); ++i) {
+        const bool hit = cache_lookup(a.base() + regions[i].rva, got);
+        FX_CHECK_EQ(hit, i != kDamaged);
+        if (hit) FX_CHECK(regions_equal(got, make_region(a.base(), regions[i].rva, regions[i].instructions, 8)));
+    }
+    std::vector<std::uint64_t> starts;
+    std::uint64_t cursor = 0, chunk[8];
+    while (const std::size_t n = cache_region_starts(a.base(), cursor, kCacheCursorEnd, chunk, std::size(chunk)))
+        starts.insert(starts.end(), chunk, chunk + n);
+    FX_REQUIRE(starts.size() == regions.size());
+    for (std::size_t i = 0; i < regions.size(); ++i) FX_CHECK_EQ(starts[i], a.base() + regions[i].rva);
     cache_detail::testing_reset(false);
 }
 

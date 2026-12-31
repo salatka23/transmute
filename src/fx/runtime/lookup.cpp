@@ -18,6 +18,11 @@ namespace {
 
 std::uint64_t* g_table{};
 
+// Both generated probes index from the low dword and the full shifted tag.
+// The live probe rejects zero as a whole word before checking the tag, so
+// only encode() may publish a nonempty entry, always at a nonzero offset.
+static_assert(kLookupIndexBits + 2 <= 32 && kArenaReserve <= (1ull << 32));
+
 bool encode(std::uint64_t pc, const void* host, std::uint64_t& value) noexcept {
     const auto tag = pc >> kLookupTagShift;
     const auto offset = reinterpret_cast<std::uint64_t>(host) - reinterpret_cast<std::uint64_t>(arena_base());
@@ -51,8 +56,8 @@ void lookup_remove_noscrub(std::uint64_t pc, const void* host) noexcept {
     if (encode(pc, host, value)) {
         auto s = slot(pc);
         std::uint64_t expected = value;
-        // Full fence so concurrent stub_indirect fast_lookup fills either get
-        // scrubbed below or observe the cleared g_table slot on their re-check.
+        // Full fence so both refill_live and indirect fills either get
+        // scrubbed by the caller or observe the removal on their re-check.
         s.compare_exchange_strong(expected, 0, std::memory_order_seq_cst, std::memory_order_relaxed);
     }
 }

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,7 +29,57 @@ namespace transmute::fx {
 } // namespace transmute::fx
 #endif
 
+// As for the optional NEON hooks above, keep standalone translator clients
+// independent of the runtime. They link by field and may have no arena.
+extern "C" bool fx_runtime_dispatch_stubs() noexcept;
+#if defined(_MSC_VER)
+extern "C" bool fx_no_runtime_dispatch_stubs() noexcept { return false; }
+#pragma comment(linker, "/alternatename:fx_runtime_dispatch_stubs=fx_no_runtime_dispatch_stubs")
+#else
+extern "C" [[gnu::weak]] bool fx_runtime_dispatch_stubs() noexcept { return false; }
+#endif
+
 namespace transmute::fx::core {
+
+DispatchPolicy::DispatchPolicy(std::string_view knobs, bool runtime)
+    : live_refill(runtime), shared_tail(runtime) {
+    while (!knobs.empty()) {
+        const auto end = knobs.find(',');
+        const auto token = knobs.substr(0, end);
+        if (token == "nosharedtail") shared_tail = false;
+        else if (token == "noliverefill") live_refill = false;
+        else if (token == "noedgecmp") fuse_compare = false;
+        else if (token == "adaptiveic") adaptive_ic = true;
+        else if (token.size() > 4 && token.starts_with("ic") && token[2] >= '0' && token[2] <= '2' && token[3] == '@') {
+            // External profiles can supply e.g. ic0@140001234,ic1@140002abc.
+            auto address = token.substr(4);
+            if (address.starts_with("0x")) address.remove_prefix(2);
+            std::uint64_t pc{};
+            const auto last = address.data() + address.size();
+            const auto result = std::from_chars(address.data(), last, pc, 16);
+            if (result.ec == std::errc{} && result.ptr == last && !(pc & 3))
+                sites.emplace_back(pc, static_cast<unsigned>(token[2] - '0'));
+        }
+        if (end == knobs.npos) break;
+        knobs.remove_prefix(end + 1);
+    }
+}
+
+static thread_local const DispatchPolicy* test_dispatch_policy{};
+
+ScopedDispatchPolicyForTesting::ScopedDispatchPolicyForTesting(std::string_view knobs, bool runtime)
+    : policy_(knobs, runtime), old_(test_dispatch_policy) { test_dispatch_policy = &policy_; }
+
+ScopedDispatchPolicyForTesting::~ScopedDispatchPolicyForTesting() { test_dispatch_policy = old_; }
+
+const DispatchPolicy& dispatch_policy() {
+    if (test_dispatch_policy) return *test_dispatch_policy;
+    static const DispatchPolicy policy = [] {
+        const auto* env = std::getenv("TRANSMUTE_FX_CORE");
+        return DispatchPolicy(env ? env : "", fx_runtime_dispatch_stubs());
+    }();
+    return policy;
+}
 
 bool neon_region_hooks_linked() {
     return reinterpret_cast<const void*>(&neon_begin_region) != reinterpret_cast<const void*>(&neon_region_hook_absent);
@@ -88,6 +139,7 @@ RegionEmitter::RegionEmitter(const Plan& plan, const TranslateOptions& options, 
       inherited_(s_.inherited), labels_(s_.labels), entry_labels_(s_.entry_labels), stubs_(s_.stubs) {
     a_.reset(plan.insts.size() * 24 + 256);
     stubs_.clear();
+    s_.direct_tails.clear();
     cold_fns_.clear();
     rbit_sites_.clear();
     loop_counter_fields_.clear();
@@ -1302,7 +1354,7 @@ bool RegionEmitter::follows_locked_access() const {
 }
 
 void RegionEmitter::mark_may_fault() {
-    if (delayed_cmp_) throw RetryTranslation{pc_, false};
+    if (delayed_cmp_ || branch_compare_) throw RetryTranslation{pc_, false};
     if (slot_alias_count_ != 0)   // tier 2: materialized before instructions that may fault
         throw RetryTranslation{pc_, false, RetryTranslation::Resource::aliases};
     fault_close();
@@ -1457,6 +1509,16 @@ void RegionEmitter::emit_direct_exit(std::uint64_t target, std::uint64_t dirty, 
 // The patchable jmp (or call for HW RSB BL) of a direct exit (4-byte aligned
 // rel32) and its unlinked tail; skip_field: the exit's jmp/call A.
 void RegionEmitter::emit_exit_jump(std::uint64_t target, std::uint32_t skip_field, bool is_call) {
+    if (dispatch_.shared_tail && plan_.cold_layout) {
+        // All flags, snapshots and pin restores are site-specific and have
+        // already run. Keep both patch fields unique, even for equal PCs.
+        const auto tail = a_.new_label();
+        const auto field = static_cast<std::uint32_t>(is_call ? a_.call(tail) : a_.jmp(tail));
+        out_.exits.push_back({field, target, skip_field});
+        s_.direct_tails.emplace_back(target, tail);
+        if (!cold_) no_fall_at_ = a_.size();
+        return;
+    }
     if (plan_.cold_layout && !cold_) {
         // In the body only the patchable jmp/call: its unlinked tail (dead once
         // linked) is cold. The runtime records the initial rel32 at install and
@@ -1478,6 +1540,21 @@ void RegionEmitter::emit_exit_jump(std::uint64_t target, std::uint32_t skip_fiel
     a_.lea(64, Gp::rax, x64::rip(field));
     a_.jmp(ctx_mem(offsetof(GuestContext, stub_link)));
     out_.exits.push_back({field_offset, target, skip_field});
+}
+
+void RegionEmitter::emit_shared_tails() {
+    // Bind all labels in a group at one immutable 17-byte tail. Each rel32
+    // still has its own original displacement for unlink/replacement.
+    auto& tails = s_.direct_tails;
+    std::sort(tails.begin(), tails.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (std::size_t i = 0; i < tails.size();) {
+        const auto target = tails[i].first;
+        do {
+            a_.bind(tails[i++].second);
+        } while (i < tails.size() && tails[i].first == target);
+        fixup_imm64(Gp::rcx, target);
+        a_.jmp(ctx_mem(offsetof(GuestContext, arena_base)));   // runtime miss at arena offset zero
+    }
 }
 
 void RegionEmitter::emit_reason_exit(std::uint64_t dirty, std::uint64_t pc, ExitReason reason, std::uint64_t arg,
@@ -1673,6 +1750,7 @@ void RegionEmitter::cond_branch(Cond c, std::int32_t taken, std::uint64_t taken_
         needs_edge_materialize(taken)) {
         if (plan_.insts[static_cast<std::size_t>(taken)].leader) edge_cache(taken, true);
         const auto fall_skip = a_.new_label();
+        emit_branch_compare();
         a_.jcc_short(x64::invert(c), fall_skip);
         materialize_state(state, false, edge_raw(taken));
         jmp_label(label_of(taken));
@@ -1680,6 +1758,7 @@ void RegionEmitter::cond_branch(Cond c, std::int32_t taken, std::uint64_t taken_
     } else {
     const auto dst = taken >= 0 ? taken_label(taken, state)
                                 : add_stub(Stub::K::direct_exit, state, current_dirty(), taken_pc, -1, dirty_snap());
+    emit_branch_compare();
     if (cset_cold_inst_ == index_ && cset_cold_fix_count_ > 0) {
         struct ResolvedFix {
             std::uint8_t guest;
@@ -2525,7 +2604,13 @@ void RegionEmitter::emit_instruction(std::int32_t index) {
         flush_dirty();
     }
     if (pi.inst.kind != Kind::unknown) {
-        const auto consumed = emit_core(pi);
+        // Take over the existing delayed CMP/ANDS at its reader, before
+        // emit_core's finish_compare would separate it from the Jcc.
+        if (delayed_cmp_ && dispatch_.fuse_compare && pi.inst.kind == Kind::branch_cond && pi.inst.cond < 14) {
+            branch_compare_ = delayed_cmp_;
+            delayed_cmp_ = nullptr;
+        }
+        const auto consumed = pi.inst.s && delay_branch_compare(pi.inst) ? 1u : emit_core(pi);
         if (consumed > 1) skip_until_ = index + static_cast<std::int32_t>(consumed);
         end_instruction();
         after_last_ = index + static_cast<std::int32_t>(consumed) - 1;
@@ -2678,6 +2763,7 @@ void RegionEmitter::emit_stubs() {
         a_.jmp(label_of(plan_.entries[k].index));
     }
     for (auto& fn : cold_fns_) fn();
+    emit_shared_tails();
 }
 
 void RegionEmitter::run() {
@@ -2757,6 +2843,7 @@ void RegionEmitter::run() {
     cache_on_ = plan_.reg_cache;
     bool_reader_ = -1;       // e_ccmp fusion
     delayed_cmp_ = nullptr;
+    branch_compare_ = nullptr;
     bool_in_slot_ = false;
     flags_saved_ = false;    // save_flags_around
     write_back_ = cache_on_ && plan_.write_back;

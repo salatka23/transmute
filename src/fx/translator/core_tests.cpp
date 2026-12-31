@@ -539,6 +539,56 @@ FX_TEST(core_traps) {
     FX_CHECK_EQ(ctx.pc, r.program_base() + 8);
 }
 
+FX_TEST(core_shared_direct_tail_size_and_faults) {
+    using namespace a64;
+    auto& r = runner();
+    const auto base = r.program_base();
+    auto* program = reinterpret_cast<std::uint32_t*>(base);
+    program[0] = ldst_uimm(3, 1, 0, 16, 8);
+    program[1] = cbz(true, false, 7, 19);
+    program[2] = b(6);   // both edges exit to word 8
+    const BufferCode code(base, base + 12);
+    TranslateOptions options;
+    options.interrupt_checks = false;
+    const auto emit = [&](std::string_view knobs) {
+        const core::ScopedDispatchPolicyForTesting policy(knobs, true);
+        return translate_region(base, code, options);
+    };
+    const auto old = emit("nosharedtail");
+    const auto shared = emit("");
+    FX_REQUIRE(old.exits.size() == 2 && shared.exits.size() == 2);
+    FX_CHECK_EQ(old.stats.hot_bytes, shared.stats.hot_bytes);
+    FX_REQUIRE(old.faults.size() == 1 && shared.faults.size() == 1);
+    FX_CHECK_EQ(old.faults[0].host_begin, shared.faults[0].host_begin);
+    FX_CHECK_EQ(old.faults[0].host_end, shared.faults[0].host_end);
+    FX_CHECK_EQ(old.faults[0].map, shared.faults[0].map);
+    FX_CHECK_EQ(shared.faults[0].guest_pc, base);
+    if (core::codegen_knob_bits() & (1u << 30)) return;   // oldlayout
+    const auto tail = [](const TranslatedRegion& region, unsigned i) {
+        const auto field = region.exits[i].rel32_offset;
+        std::int32_t disp;
+        std::memcpy(&disp, region.code.data() + field, 4);
+        return static_cast<std::int64_t>(field) + 4 + disp;
+    };
+    FX_CHECK(tail(old, 0) != tail(old, 1));
+    FX_CHECK_EQ(tail(shared, 0), tail(shared, 1));
+    FX_CHECK(shared.exits[0].rel32_offset != shared.exits[1].rel32_offset);
+    for (const auto& e : shared.exits) {
+        FX_CHECK_EQ(e.rel32_offset % 4, 0u);
+        FX_CHECK_EQ(e.target_pc, base + 32);
+    }
+    FX_REQUIRE(shared.fixups.size() == 1 && old.fixups.size() == 2);
+    FX_CHECK_EQ(shared.fixups[0].offset, tail(shared, 0) + 2);
+    FX_CHECK_EQ(shared.fixups[0].value, base + 32);
+    // No pool or alignment after the two tails in this fixture.
+    FX_CHECK_EQ(old.code.size() - shared.code.size(), 2u * 31u - 17u);
+    program[2] = b(7);   // different destinations must stay independent
+    const auto different = emit("");
+    FX_REQUIRE(different.exits.size() == 2);
+    FX_CHECK(tail(different, 0) != tail(different, 1));
+    FX_CHECK_EQ(different.code.size(), shared.code.size() + 17);
+}
+
 FX_TEST(core_region_metadata) {
     auto& r = runner();
     using namespace a64;

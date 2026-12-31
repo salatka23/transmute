@@ -2,6 +2,7 @@
 //
 //   offset 0  miss            ctx->pc = rcx; exit_reason = lookup_miss (empty slots of inline lookups decode here)
 //             indirect        inline lookup of ctx->pc; hit -> jmp entry, miss -> miss
+//             refill_live     RCX = pc, R9 = fast_lookup, EAX = slot * 4, globals live
 //             link            rax = &rel32, ctx->pc = target -> exit(link, exit_arg = rax)
 //             dispatch_exit   restore the C++ frame saved by enter and return
 //             enter           C++ -> translated code (Win64 function)
@@ -174,16 +175,57 @@ void generate_stubs() {
     const Label indirect = a.new_label();
     const Label miss = a.new_label();   // flushed state (no stores)
 
-    // ---- miss (offset 0): entered from translated inline lookups ------------
-    // An empty slot "hits" here (tag 0: a target below 4 MiB). Inline lookups
-    // store ctx->pc only on their own miss path, so the target (rcx) is
-    // stored here. Only inline lookups come here: `indirect` checks for empty
-    // slots and takes `miss`.
+    // ---- miss (offset 0): inline lookups and shared static exit tails ------
+    // RCX is still the target. Flushed-state callers take `miss` below.
     a.mov(64, ptr(Gp::r15, kPc), Gp::rcx);
     store_globals(a);
     a.bind(miss);
     a.mov(32, ptr(Gp::r15, kExitReason), static_cast<std::int32_t>(ExitReason::lookup_miss));
     a.jmp(dispatch_exit);
+
+    // Both refill paths publish only after poisoning the old key. Pair the
+    // locked XCHG with lookup_remove_noscrub's CAS and discard a stale fill.
+    // R10 = shared slot, R11 = observed value, R9 = L1 slot, RCX = guest PC.
+    const auto publish = [&](Gp empty, Gp host, Label done) {
+        a.mov(64, ptr(Gp::r9), empty);
+        a.mov(64, ptr(Gp::r9, 8), host);
+        a.xchg(64, ptr(Gp::r9), Gp::rcx);
+        a.cmp(64, Gp::r11, ptr(Gp::r10));
+        a.jcc_short(Cond::e, done);
+        a.mov(64, ptr(Gp::r9), empty);
+        a.bind(done);
+    };
+
+    // ---- refill_live: only the inline L1 probe supplies this contract ------
+    // 28 instructions on a stable shared hit, plus 8 through the inline miss.
+    // Never touch the convention hosts. True misses reach offset zero with
+    // the original PC, even for an unaligned target or an oversized tag.
+    a.align(16);
+    const Label refill_live = a.bound_label();
+    a.test(8, Gp::rcx, 3);
+    a.jcc(Cond::ne, start);
+    a.mov(64, Gp::rdx, Gp::rcx);
+    a.shr(64, Gp::rdx, static_cast<std::uint8_t>(kLookupTagShift));
+    a.mov(32, Gp::r8, Gp::rcx);
+    a.shr(32, Gp::r8, 2);
+    a.xor_(32, Gp::r8, Gp::rdx);
+    a.and_(32, Gp::r8, static_cast<std::int32_t>(kLookupMask));
+    a.mov(64, Gp::r10, ptr(Gp::r15, kLookupTable));
+    a.lea(64, Gp::r10, ptr(Gp::r10, Gp::r8, 8));
+    a.mov(64, Gp::r11, ptr(Gp::r10));
+    a.test(64, Gp::r11, Gp::r11);
+    a.jcc(Cond::e, start);
+    a.mov(64, Gp::r8, Gp::r11);
+    a.shr(64, Gp::r8, 32);
+    a.cmp(64, Gp::rdx, Gp::r8);
+    a.jcc(Cond::ne, start);
+    a.lea(64, Gp::r9, ptr(Gp::r9, Gp::rax, 4));
+    a.xor_(32, Gp::rax, kEmptyKeyXor);
+    a.mov(32, Gp::rdx, Gp::r11);
+    a.lea(64, Gp::r8, x64::rip(start));
+    a.add(64, Gp::rdx, Gp::r8);
+    publish(Gp::rax, Gp::rdx, a.new_label());
+    a.jmp(Gp::rdx);
 
     // ---- indirect ----------------------------------------------------------
     a.align(16);
@@ -223,14 +265,8 @@ void generate_stubs() {
         a.lea(64, Gp::r9, ptr(Gp::r9, Gp::rcx, 4));
         a.mov(32, Gp::rdx, Gp::rcx);
         a.xor_(32, Gp::rdx, kEmptyKeyXor);                                 // fast_lookup_empty(slot)
-        a.mov(64, ptr(Gp::r9), Gp::rdx);
-        a.mov(64, ptr(Gp::r9, 8), Gp::rax);
         a.mov(64, Gp::rcx, Gp::r8);
-        a.xchg(64, ptr(Gp::r9), Gp::rcx);                                 // seq_cst publish guest_pc
-        a.cmp(64, Gp::r11, ptr(Gp::r10));                                 // re-verify g_table slot unchanged
-        a.jcc_short(Cond::e, done_fill);
-        a.mov(64, ptr(Gp::r9), Gp::rdx);
-        a.bind(done_fill);
+        publish(Gp::rdx, Gp::rax, done_fill);
     }
     load_globals(a);   // rax is not a convention host
     a.jmp(Gp::rax);
@@ -383,6 +419,10 @@ void generate_stubs() {
         a.bind(same);
     }
     a.lea(64, Gp::r15, ptr(Gp::rcx, kContextBias));
+    // Install reserved[0] for every entrance, including RepeatedGuestCall
+    // and direct enter users. stub_indirect_live retains its ctx->pc ABI.
+    a.lea(64, Gp::rax, x64::rip(refill_live));
+    a.mov(64, ptr(Gp::r15, ctx_disp(offsetof(GuestContext, stub_reserved))), Gp::rax);
     a.mov(64, Gp::rax, ptr(Gp::r15, kHostRsp));
     a.mov(64, ptr(Gp::rsp, kOldHostRsp), Gp::rax);
     a.mov(64, ptr(Gp::r15, kHostRsp), Gp::rsp);

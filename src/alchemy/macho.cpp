@@ -1405,7 +1405,7 @@ void MachOImage::bind(transmute::GuestMemory& memory, std::uint64_t load_base,
                                            " from library ordinal " + std::to_string(import.library_ordinal));
         resolved.push_back(value);
     }
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+    std::vector<transmute::GuestScalarWrite> writes;
     writes.reserve(fixups_.size());
     for (const auto& fixup : fixups_) {
         std::uint64_t value;
@@ -1435,9 +1435,9 @@ void MachOImage::bind(transmute::GuestMemory& memory, std::uint64_t load_base,
         if (!region || !region->writable || !fits(location - region->base, 8, region->size)) {
             invalid("fixup destination is not writable mapped memory");
         }
-        writes.emplace_back(location, value);
+        writes.push_back(transmute::GuestScalarWrite{location, value, 8});
     }
-    for (const auto& [location, value] : writes) memory.write64(location, value);
+    memory.write_scalar_fields(writes);
     bound_ = true;
     std::vector<Fixup>().swap(fixups_);
 }

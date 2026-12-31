@@ -10,7 +10,28 @@
 #include <string>
 #include <vector>
 
+namespace transmute::fx::cachefmt {
+
+// The header of the record at `data` if its magic, limits and size are
+// consistent, else null. Reads the header only: enough to step over records
+// that decode_record validates before they are used.
+const RecordHeader* peek_record(const std::uint8_t* data, std::size_t avail) noexcept;
+
+} // namespace transmute::fx::cachefmt
+
 namespace transmute::fx::cache_detail {
+
+// Prefetching of cold AOT files (cache.cpp, warm_window), this process.
+struct PrefetchStats {
+    std::uint64_t index_ranges;      // index and bucket tables prefetched
+    std::uint64_t payload_windows;   // record windows prefetched
+    std::uint64_t bytes;             // of both
+};
+inline constexpr std::uint64_t kPrefetchWindow = 256u << 10;
+inline constexpr std::uint32_t kPrefetchInitialWindows = 4;   // per file, when it is opened
+inline constexpr std::uint32_t kPrefetchMaxWindows = 64;      // per file, the initial ones included
+inline constexpr std::uint64_t kPrefetchMaxIndexBytes = 16u << 20;   // per table (a 700 MiB file's index: ~11 MiB)
+PrefetchStats prefetch_stats() noexcept;
 
 cachefmt::Key make_key(std::uint64_t image_hash, std::uint64_t file_size, const TranslateOptions& options);
 // Hash of the translator, emitter, cache-format and translated-code-ABI

@@ -21,6 +21,10 @@
 
 namespace transmute::fx {
 
+// Translator-only clients can have neither a live refill entry nor pending
+// link lists. Advertise the pair only when linked to this dispatcher.
+extern "C" bool fx_runtime_dispatch_stubs() noexcept { return true; }
+
 // One source of truth for the FPCR/FPSR <-> MXCSR protocol: emit_fp.hpp.
 std::uint32_t mxcsr_for_guest(std::uint32_t fpcr, std::uint32_t fpsr) noexcept {
     return fp_mxcsr_for_state(fpcr, fpsr);
@@ -434,6 +438,9 @@ const void* handle_exit(GuestContext& ctx, ThreadState& ts, std::uint32_t reason
         return code;
     }
     case ExitReason::lookup_miss:
+        // Also the arena-zero path from a shared direct tail. Installing
+        // the destination drains its pending list (including skip links).
+        // Only legacy tails and PIC fills identify a field via handle_link.
     case ExitReason::redispatch:
         return code_for_pc(ctx);
     case ExitReason::tier_up:

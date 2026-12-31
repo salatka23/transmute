@@ -16,10 +16,8 @@ using x64::ptr;
 
 // Indirect branch to the guest address in rcx with the state flushed: the
 // runtime's stub_indirect lookup inlined (fx/runtime/runtime.hpp), so every
-// BR/BLR/RET-miss site has its own predicted `jmp`. Misses and misaligned
-// targets store ctx->pc and take stub_indirect_live. Empty slots cannot
-// match even an unaligned target. The table has the runtime's fixed size
-// (ctx->lookup_mask is not read). Clobbers rax, rdx, r9 and EFLAGS.
+// BR/BLR/RET-miss site has its own predicted `jmp`. Empty slots cannot
+// match even an unaligned target. The hit clobbers RAX, R9 and EFLAGS.
 void RegionEmitter::emit_indirect_jump() {
     const auto stub = a_.new_label();
     a_.mov(64, Gp::r9, ctx_mem(offsetof(GuestContext, fast_lookup)));
@@ -31,8 +29,40 @@ void RegionEmitter::emit_indirect_jump() {
     a_.jcc_short(Cond::ne, stub);
     a_.jmp(ptr(Gp::r9, Gp::rax, 4, 8));
     a_.bind(stub);
+    if (dispatch_.live_refill) {
+        // Runtime enter installs refill_live in reserved[0]. Preserve RCX,
+        // R9 and the already computed scaled index in EAX across this jump.
+        a_.jmp(ctx_mem(offsetof(GuestContext, stub_reserved)));
+        return;
+    }
     a_.mov(64, ctx_mem(offsetof(GuestContext, pc)), Gp::rcx);       // the miss path reads it
     a_.jmp(ctx_mem(offsetof(GuestContext, stub_indirect_live)));   // convention registers live
+}
+
+unsigned RegionEmitter::inline_cache_entries(const PlanInst& pi) const {
+    // Keep noinlinecache and ic1 as hard upper bounds. Select a layout
+    // once per translation, never rewrite a published key/target pair.
+    const unsigned limit = plan_.inline_cache_entries;
+    if (!limit) return 0;
+    for (const auto& [pc, entries] : dispatch_.sites)
+        if (pc == pi.pc) return std::min(limit, entries);
+    if (!dispatch_.adaptive_ic) return limit;
+    // An inlined import veneer usually has one target. For a register-
+    // indexed pointer table, favour the L1 directly. Keep ordinary virtual
+    // calls (constant vtable offset) and unknown sites at their usual width.
+    if (pi.segment && pi.inst.kind == Kind::branch_reg) return 1;
+    for (auto i = index_; i > 0 && i > index_ - 8; --i) {
+        if (plan_.insts[i].leader) break;
+        const auto& prev = plan_.insts[i - 1];
+        if (prev.flow != Flow::normal || prev.conservative_writes || prev.segment != pi.segment) break;
+        if (!(prev.writes & (1u << pi.inst.rn))) continue;
+        const auto& d = prev.inst;
+        if (d.kind == Kind::load_store && d.mem == MemOp::load && d.mode == AddrMode::reg &&
+            d.rd == pi.inst.rn && d.size == 3 && d.amount == 3 && d.rm != 31)
+            return 0;
+        break;
+    }
+    return limit;
 }
 
 // A BLR's inline cache (RegionExit::ic_offset), target in rcx, state flushed.
@@ -45,13 +75,13 @@ void RegionEmitter::emit_indirect_jump() {
 // filled (exit(link, its je's field)), the first one first; with both full,
 // the lookup. The miss and the lookup are cold with Plan::cold_layout.
 // Clobbers rax, rdx, r9 and EFLAGS.
-void RegionEmitter::emit_inline_cache() {
+void RegionEmitter::emit_inline_cache(unsigned entries) {
+    if (!entries) return emit_indirect_jump();
     const bool cold = plan_.cold_layout && !cold_;
     Stub s{Stub::K::ic_miss, a_.new_label(), FlagsState::ctx, 0, 0, -1};
-    s.two_entries = plan_.inline_cache_entries > 1;
+    s.two_entries = entries > 1;
     s.lookup = a_.new_label();
     s.slots = a_.new_label();
-    const unsigned entries = s.two_entries ? 2u : 1u;
     ic_slots_.push_back({s.slots, static_cast<std::uint32_t>(out_.exits.size()), entries});
     for (unsigned entry = 0; entry < entries; ++entry) {
         // cmp rcx, [rip + d] is 7 bytes and je's opcode 2.
@@ -116,12 +146,66 @@ void RegionEmitter::e_branch(const PlanInst& pi) {
     jump_to(pi.taken, static_cast<std::uint64_t>(pi.inst.imm));
 }
 
+// Only fixed pins survive both the branch's dirty flush and arbitrary
+// register-cache reconciliation. No scratch allocation is allowed once the
+// edge snapshots are taken. Leave shifted operands and wide masks in isel.
+bool RegionEmitter::delay_branch_compare(const Inst& d) {
+    if (!dispatch_.fuse_compare || !plan_.optimize || !d.s || d.rd != 31 || !d.op ||
+        bool_reader_ >= 0 || flags_saved_ || !isel_on(isel_no_fold)) return false;
+    const bool reg = d.kind == Kind::add_sub_shift || d.kind == Kind::logic_shift;
+    if (!reg && d.kind != Kind::add_sub_imm && d.kind != Kind::logic_imm) return false;
+    if (reg && (d.amount || d.invert || d.rm == 31 || !pinned(d.rm))) return false;
+    if ((d.rn == 31 && d.kind != Kind::add_sub_imm) || !pinned(d.rn)) return false;
+    if (d.kind == Kind::logic_imm && d.sf && d.imm != static_cast<std::int32_t>(d.imm)) return false;
+    const auto inputs = (1u << d.rn) | (reg ? 1u << d.rm : 0u);
+    if (galias_count_ && (galias_touched() & inputs)) return false;
+    // Longer CMP-immediate spans already use delay_compare in emit_integer.
+    const auto limit = index_ + (d.kind == Kind::add_sub_imm ? 1 : 16);
+    for (auto i = index_ + 1; i <= limit && i < static_cast<std::int32_t>(plan_.insts.size()); ++i) {
+        const auto& p = plan_.insts[i];
+        if (p.leader || p.entry || p.segment != cur_->segment || p.pc != pc_ + 4ull * (i - index_) ||
+            p.conservative_writes || lent_at(i) != lent_) break;
+        if (p.inst.kind == Kind::branch_cond && p.inst.cond < 14 && p.flow == Flow::cond) {
+            branch_compare_ = &d;
+            flags_ = FlagsState::ctx;   // NZCV is unobservable until the branch
+            return true;
+        }
+        if (p.flow != Flow::normal || p.may_fault || p.reads_flags || p.writes_flags ||
+            p.inst.kind == Kind::unknown || p.inline_call || p.inline_ret || (p.writes & inputs)) break;
+    }
+    return false;
+}
+
+void RegionEmitter::emit_branch_compare() {
+    if (!branch_compare_) return;
+    const auto& d = *branch_compare_;
+    branch_compare_ = nullptr;
+    const unsigned bits = d.sf ? 64 : 32;
+    if (d.rd != 31) {   // delayed ANDS/BICS: TEST the pinned result
+        a_.test(bits, pin(d.rd), pin(d.rd));
+    } else if (d.kind == Kind::add_sub_imm) {
+        e_add_sub_imm(d);
+    } else if (d.kind == Kind::logic_imm) {
+        e_logic_imm(d);
+    } else if (d.kind == Kind::add_sub_shift) {
+        a_.cmp(bits, pin(d.rn), pin(d.rm));
+    } else {
+        a_.test(bits, pin(d.rn), pin(d.rm));
+    }
+}
+
 void RegionEmitter::e_branch_cond(const PlanInst& pi) {
     const auto& d = pi.inst;
     const auto target = static_cast<std::uint64_t>(d.imm);
     if (d.cond >= 14) {
         jump_to(pi.taken, target);
         return;
+    }
+    // Decide the condition and both edge contracts now. Emit the producer
+    // only after taken_label/edge_cache, immediately before the actual Jcc.
+    if (branch_compare_) {
+        const auto k = branch_compare_->kind;
+        flags_ = k == Kind::add_sub_imm || k == Kind::add_sub_shift ? FlagsState::host_sub : FlagsState::host_logic;
     }
     if (is_fcmp(flags_)) {   // fused FCMP: one or two jcc on the raw compare flags
         cond_branch_fcmp(fcmp_cond(d.cond), pi.taken, target, pi.fall, pi.pc + 4);
@@ -292,14 +376,13 @@ void RegionEmitter::e_call(const PlanInst& pi) {
             a_.mov(64, ptr(Gp::r15, Gp::rax, 8, guest_disp), ret_reg);
             a_.call(do_blr);
             if (!cont_follows) a_.jmp(cont_host());
-            defer_cold([this, full, do_store, do_blr]() {
+            defer_cold([this, full, do_store, do_blr, entries = inline_cache_entries(pi)]() {
                 a_.bind(full);
                 a_.mov(64, Gp::rsp, ctx_mem(offsetof(GuestContext, host_rsp)));
                 a_.mov_imm(Gp::rax, kHwRsbEntries - 1);
                 a_.jmp(do_store);
                 a_.bind(do_blr);
-                if (plan_.inline_cache_entries) emit_inline_cache();
-                else emit_indirect_jump();
+                emit_inline_cache(entries);
             });
             return;
         }
@@ -369,10 +452,8 @@ void RegionEmitter::e_call(const PlanInst& pi) {
             load_after_exit(Gp::r9, static_cast<unsigned>(pi.shadow_base));
             if (pi.shadow_index32) a_.mov(32, Gp::rdx, Gp::rdx);
             emit_shadow_dispatch(pi);
-        } else if (plan_.inline_cache_entries) {
-            emit_inline_cache();
         } else {
-            emit_indirect_jump();
+            emit_inline_cache(inline_cache_entries(pi));
         }
         return;
     }
@@ -678,8 +759,7 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
         const auto lr = pinned_lr ? x64::gp(static_cast<unsigned>(conv.host[30])) : Gp::rdx;
         if (!pinned_lr) a_.mov(64, lr, gmem(30));
         rsb_push(pi.link_pc, pi.continuation, lr, false);
-        if (plan_.inline_cache_entries) emit_inline_cache();
-        else emit_indirect_jump();
+        emit_inline_cache(inline_cache_entries(pi));
         return;
     }
     if (d.kind == Kind::ret) {
@@ -761,7 +841,7 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
         if (cold) return;
         a_.bind(miss);
     }
-    if (d.kind == Kind::branch_reg && plan_.inline_cache_entries) emit_inline_cache();
+    if (d.kind == Kind::branch_reg) emit_inline_cache(inline_cache_entries(pi));
     else emit_indirect_jump();
 }
 

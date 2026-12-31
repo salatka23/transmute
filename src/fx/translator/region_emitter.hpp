@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace transmute::fx::core {
@@ -78,6 +79,25 @@ struct InstructionMapEntry {
     bool leader;
 };
 std::vector<InstructionMapEntry>*& instruction_map_sink();
+
+// Code generation policy, fixed for the process except for scoped test
+// overrides. A site override is a complete guest branch PC, never a hash.
+struct DispatchPolicy {
+    bool live_refill{}, shared_tail{}, adaptive_ic{}, fuse_compare{true};
+    std::vector<std::pair<std::uint64_t, unsigned>> sites;
+    DispatchPolicy(std::string_view knobs, bool runtime);
+};
+const DispatchPolicy& dispatch_policy();
+class ScopedDispatchPolicyForTesting {
+public:
+    explicit ScopedDispatchPolicyForTesting(std::string_view knobs, bool runtime = false);
+    ~ScopedDispatchPolicyForTesting();
+    ScopedDispatchPolicyForTesting(const ScopedDispatchPolicyForTesting&) = delete;
+    ScopedDispatchPolicyForTesting& operator=(const ScopedDispatchPolicyForTesting&) = delete;
+private:
+    DispatchPolicy policy_;
+    const DispatchPolicy* old_;
+};
 
 class RegionEmitter final : public EmitContext {
 public:
@@ -462,6 +482,8 @@ private:
     void emit_direct_exit(std::uint64_t target, std::uint64_t dirty, FlagsState flags, bool restore = true,
                           bool is_call = false);
     void emit_exit_jump(std::uint64_t target, std::uint32_t skip_field, bool is_call = false);   // emit_direct_exit's jmp/call B and tail
+    const DispatchPolicy& dispatch_ = dispatch_policy();
+    void emit_shared_tails();
     [[nodiscard]] bool use_hw_rsb() const {
         return !codegen_on(knob_hw_rsb) && plan_.cold_layout && plan_.rsb_push == Plan::RsbPush::inline_flag_free;
     }
@@ -514,6 +536,9 @@ private:
     bool delay_compare(const Inst& d);
     void finish_compare();
     const Inst* delayed_cmp_{};
+    bool delay_branch_compare(const Inst& d);
+    void emit_branch_compare();
+    const Inst* branch_compare_{};
     bool already_narrow(unsigned g, unsigned bits) const;
     void e_logic_imm(const Inst& d);
     unsigned e_move_wide(const PlanInst& pi);
@@ -640,7 +665,8 @@ private:
     void e_call(const PlanInst& pi);
     void e_indirect(const PlanInst& pi);
     void emit_indirect_jump();   // target in rcx, state flushed
-    void emit_inline_cache();    // a BLR's (RegionExit::ic_offset): target in rcx, state flushed
+    unsigned inline_cache_entries(const PlanInst& pi) const;
+    void emit_inline_cache(unsigned entries);    // BR/BLR: target in rcx, state flushed
     void emit_inline_cache_miss(const Stub& s);
     void e_trap(const PlanInst& pi);
     // ---- switch dispatch (Plan::tables; emit_branch.cpp) ----
@@ -826,6 +852,7 @@ private:
         std::vector<x64::Label> labels;
         std::vector<x64::Label> entry_labels;
         std::vector<Stub> stubs;
+        std::vector<std::pair<std::uint64_t, x64::Label>> direct_tails;
         std::vector<std::uint8_t> entry_inline;   // entry slot -> its stub was laid out in the body
         // Entry state of each leader (index -> snapshot slot, -1 = undecided)
         // and other snapshots (stubs).

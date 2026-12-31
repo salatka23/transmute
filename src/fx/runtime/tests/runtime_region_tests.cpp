@@ -104,6 +104,133 @@ FX_TEST(direct_branch_links_on_first_exit) {
     FX_CHECK_EQ(d2.exits[kReturn], 1u);
 }
 
+FX_TEST(shared_direct_tail_links_and_restores_both_fields) {
+    init();
+    LinkedPair p;
+    std::uint32_t first{}, second{}, skip{};
+    bool dead = false;
+    set_region_factory(p.pa, [&](std::uint64_t pc) {
+        RegionBuilder b(pc);
+        b.entry(pc);
+        auto& a = b.as();
+        const auto tail = a.new_label(), other = a.new_label(), save = a.new_label();
+        a.cmp(64, ptr(Gp::r15, x_disp(0)), 0);
+        a.jcc(x64::Cond::ne, other);
+        a.align_rel32_after(1);
+        skip = static_cast<std::uint32_t>(a.jmp(save));
+        a.bind(save);
+        a.mov(64, ptr(Gp::r15, ctx_disp(offsetof(GuestContext, nzcv))), 0x40000000);
+        a.align_rel32_after(1);
+        first = static_cast<std::uint32_t>(a.jmp(tail));
+        a.bind(other);
+        a.align_rel32_after(1);
+        second = static_cast<std::uint32_t>(a.jmp(tail));
+        a.bind(tail);
+        const auto fixup = a.mov_imm64(Gp::rcx, p.pb);
+        a.jmp(ptr(Gp::r15, ctx_disp(offsetof(GuestContext, arena_base))));
+        auto t = b.finish();
+        t.fixups.push_back({static_cast<std::uint32_t>(fixup), FixupKind::guest_address_imm64, p.pb});
+        t.exits.push_back({first, p.pb, skip});
+        t.exits.push_back({second, p.pb});
+        return t;
+    });
+    set_region_factory(p.pb, [&](std::uint64_t pc) {
+        RegionBuilder b(pc);
+        b.entry(pc);
+        if (dead) b.as().mov(64, ptr(Gp::r15, ctx_disp(offsetof(GuestContext, nzcv))), 0);
+        add_x0(b, 10);
+        b.return_via_x30();
+        auto t = b.finish();
+        t.entries[0].flags_dead = dead;
+        return t;
+    });
+    const void* a = rt::translate_and_install(p.pa);
+    FX_REQUIRE(a);
+    const auto* tail = rel32_target(a, first);
+    const auto* save = rel32_target(a, skip);
+    FX_CHECK(tail == rel32_target(a, second));
+    for (const auto arg : {0ull, 1ull}) {
+        dead = arg != 0;
+        const auto before = runtime_stats();
+        const std::uint64_t args[] = {arg};
+        FX_CHECK_EQ(call_guest(p.pa, args), 10 + arg);
+        const auto d = delta(before, runtime_stats());
+        FX_CHECK_EQ(d.links, 2u);
+        FX_CHECK_EQ(d.exits[kLink], 0u);
+        FX_CHECK_EQ(d.exits[kMiss], 1u);
+        const auto* target = rt::find_entry(p.pb);
+        FX_REQUIRE(target);
+        FX_CHECK(rel32_target(a, second) == target);
+        FX_CHECK(rel32_target(a, first) == (dead ? tail : target));
+        FX_CHECK(rel32_target(a, skip) == (dead ? target : save));
+        invalidate_guest_code(p.pb, 4);
+        FX_CHECK(rel32_target(a, first) == tail && rel32_target(a, second) == tail);
+        FX_CHECK(rel32_target(a, skip) == save);
+    }
+}
+
+FX_TEST(live_refill_preserves_registers_and_rejects_aliases) {
+    init();
+    LinkedPair p;
+    // The test translator has no convention. Seed all seven possible
+    // convention hosts explicitly, then observe them in the destination.
+    constexpr Gp hosts[] = {Gp::rbx, Gp::rsi, Gp::rdi, Gp::rbp, Gp::r13, Gp::r12, Gp::r14};
+    set_region_factory(p.pa, [&](std::uint64_t pc) {
+        RegionBuilder b(pc);
+        b.entry(pc);
+        auto& a = b.as();
+        for (unsigned i = 0; i < 7; ++i) a.mov_imm(hosts[i], 100 + i);
+        a.mov(64, Gp::rcx, ptr(Gp::r15, x_disp(0)));
+        a.mov(64, Gp::r9, ptr(Gp::r15, ctx_disp(offsetof(GuestContext, fast_lookup))));
+        a.mov(32, Gp::rax, Gp::rcx);
+        a.shr(32, Gp::rax, kFastLookupBits);
+        a.xor_(32, Gp::rax, Gp::rcx);
+        a.and_(32, Gp::rax, kFastLookupMask4);
+        a.jmp(ptr(Gp::r15, ctx_disp(offsetof(GuestContext, stub_reserved))));
+        return b.finish();
+    });
+    set_region_factory(p.pb, [&](std::uint64_t pc) {
+        RegionBuilder b(pc);
+        b.entry(pc);
+        auto& a = b.as();
+        for (unsigned i = 0; i < 7; ++i) a.mov(64, ptr(Gp::r15, x_disp(i + 1)), hosts[i]);
+        a.mov(32, ptr(Gp::r15, d_exit_reason), static_cast<std::int32_t>(ExitReason::return_to_host));
+        a.jmp(ptr(Gp::r15, d_stub_exit));
+        return b.finish();
+    });
+    const auto* probe = rt::translate_and_install(p.pa);
+    const auto* target = rt::translate_and_install(p.pb);
+    FX_REQUIRE(probe && target);
+    auto& ctx = ensure_thread_context();
+    const auto run = [&](std::uint64_t pc) {
+        auto* const ts = rt::current_thread_state();
+        if (ts) ts->guest_inactive_seq.exchange(UINT64_MAX, std::memory_order_seq_cst);
+        ctx.x[0] = pc;
+        ctx.pc = p.pa;
+        ctx.exit_reason = 0;
+        rt::g_stubs.enter(&ctx, probe, mxcsr_for_guest(ctx.fpcr, ctx.fpsr));
+        if (ts) ts->guest_inactive_seq.store(rt::current_install_seq(), std::memory_order_release);
+        return ctx.exit_reason;
+    };
+    const auto slot = fast_lookup_index(p.pb);
+    FX_CHECK_EQ(run(p.pb), kReturn);
+    FX_CHECK_EQ(ctx.pc, p.pa);   // no round-trip via GuestContext::pc
+    for (unsigned i = 0; i < 7; ++i) FX_CHECK_EQ(ctx.x[i + 1], 100u + i);
+    FX_CHECK_EQ(ctx.fast_lookup[2 * slot], p.pb);
+    FX_CHECK_EQ(ctx.fast_lookup[2 * slot + 1], reinterpret_cast<std::uint64_t>(target));
+    for (const auto pc : {p.pb + 1, p.pb ^ (1ull << 54), p.pb ^ (1ull << kLookupTagShift) ^ 4ull}) {
+        FX_CHECK_EQ(rt::lookup_index(pc), rt::lookup_index(p.pb));
+        FX_CHECK_EQ(run(pc), kMiss);
+        FX_CHECK_EQ(ctx.pc, pc);
+        FX_CHECK_EQ(ctx.fast_lookup[2 * slot], p.pb);
+    }
+    invalidate_guest_code(p.pb, 4);
+    FX_CHECK_EQ(ctx.fast_lookup[2 * slot], fast_lookup_empty(slot));
+    FX_CHECK_EQ(run(p.pb), kMiss);
+    FX_CHECK_EQ(ctx.pc, p.pb);
+    FX_CHECK_EQ(ctx.fast_lookup[2 * slot], fast_lookup_empty(slot));
+}
+
 FX_TEST(adjacent_inline_caches_link_independently) {
     init();
     LinkedPair p;

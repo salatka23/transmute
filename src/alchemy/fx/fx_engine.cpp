@@ -4322,6 +4322,37 @@ void FxEngine::write64(std::uint64_t address, std::uint64_t value) {
     if (!guarded_move(host(address), &value, 8)) memory_fault("write", address);
 }
 
+void FxEngine::write_scalar_fields(std::span<const GuestScalarWrite> fields) {
+    // A field of a supported width that does not cross a page.
+    const auto groupable = [](const GuestScalarWrite& field) {
+        return (field.width == 1 || field.width == 2 || field.width == 4 || field.width == 8) &&
+               (field.address & (kPage - 1)) <= kPage - field.width;
+    };
+    while (!fields.empty()) {
+        std::size_t count = 1;
+        if (groupable(fields[0])) {
+            const auto page = align_down(fields[0].address, kPage);
+            while (count < fields.size() && groupable(fields[count]) && align_down(fields[count].address, kPage) == page)
+                ++count;
+        }
+        const auto group = fields.first(count);
+        const auto store = [group] {
+            for (const auto& field : group) {
+                switch (field.width) {
+                case 1: std::memcpy(host(field.address), &field.value, 1); break;
+                case 2: std::memcpy(host(field.address), &field.value, 2); break;
+                case 4: std::memcpy(host(field.address), &field.value, 4); break;
+                default: std::memcpy(host(field.address), &field.value, 8); break;
+                }
+            }
+        };
+        // A faulting group is written again field by field: the same values up
+        // to the field that faults, which reports its own address.
+        if (count == 1 || !fx::host::call_guarded_memory(store)) GuestMemory::write_scalar_fields(group);
+        fields = fields.subspan(count);
+    }
+}
+
 void FxEngine::read_bytes(std::uint64_t address, std::span<std::uint8_t> bytes) const {
     if (!bytes.empty() && !guarded_move(bytes.data(), host(address), bytes.size())) memory_fault("read", address);
 }

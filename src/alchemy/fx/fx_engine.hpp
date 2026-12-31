@@ -154,6 +154,10 @@ public:
     [[nodiscard]] std::uint64_t read64(std::uint64_t address) const override;
     void write32(std::uint64_t address, std::uint32_t value) override;
     void write64(std::uint64_t address, std::uint64_t value) override;
+    // Consecutive fields on one 4 KiB page are stored under one guarded access
+    // (a Mach-O image's pointer fixups). Order, widths and faults are those of
+    // the scalar writes.
+    void write_scalar_fields(std::span<const GuestScalarWrite> fields) override;
     void read_bytes(std::uint64_t address, std::span<std::uint8_t> bytes) const override;
     void write_bytes(std::uint64_t address, std::span<const std::uint8_t> bytes) override;
     void fill_bytes(std::uint64_t address, std::uint8_t value, std::uint64_t count) override;

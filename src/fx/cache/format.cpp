@@ -1,5 +1,7 @@
 #include "fx/cache/format.hpp"
 
+#include "fx/cache/cache_internal.hpp"
+
 #include <algorithm>
 #include <cstdlib>
 #include <limits>
@@ -309,20 +311,25 @@ std::int64_t unrecorded_address(const TranslatedRegion& region, std::uint64_t ba
     return -1;
 }
 
-bool decode_record(const std::uint8_t* data, std::size_t avail, bool verify_checksum, RecordView& out) {
-    if (avail < sizeof(RecordHeader) || (reinterpret_cast<std::uintptr_t>(data) & 7) != 0) return false;
+const RecordHeader* peek_record(const std::uint8_t* data, std::size_t avail) noexcept {
+    if (avail < sizeof(RecordHeader) || (reinterpret_cast<std::uintptr_t>(data) & 7) != 0) return nullptr;
     const auto* h = reinterpret_cast<const RecordHeader*>(data);
     if (h->magic != kRecordMagic || h->size < sizeof(RecordHeader) || (h->size & 7) != 0 || h->size > avail)
-        return false;
-    if (h->code_size == 0 || h->code_size > kMaxCodeSize) return false;
+        return nullptr;
+    if (h->code_size == 0 || h->code_size > kMaxCodeSize) return nullptr;
     const std::uint32_t counts[] = {h->n_entries, h->n_exits, h->n_fixups, h->n_faults,
                                     h->n_pins, h->n_ranges, h->n_maps, h->n_map_regs};
     for (std::uint32_t c : counts)
-        if (c > kMaxItems) return false;
-    if (h->n_entries == 0) return false;
+        if (c > kMaxItems) return nullptr;
+    if (h->n_entries == 0) return nullptr;
     const std::uint64_t payload = record_payload_size(h->n_entries, h->n_exits, h->n_fixups, h->n_faults,
                                                       h->n_pins, h->n_ranges, h->n_maps, h->n_map_regs, h->code_size);
-    if (align8(payload) != h->size) return false;
+    return align8(payload) == h->size ? h : nullptr;
+}
+
+bool decode_record(const std::uint8_t* data, std::size_t avail, bool verify_checksum, RecordView& out) {
+    const RecordHeader* const h = peek_record(data, avail);
+    if (!h) return false;
     if (verify_checksum && hash64(data + 16, h->size - 16) != h->checksum) return false;
 
     std::size_t pos = sizeof(RecordHeader);
@@ -401,7 +408,8 @@ void rebuild_region(const RecordView& record, std::uint64_t base, TranslatedRegi
         const DiskFixup& d = record.fixups[i];
         const bool literal = d.kind == static_cast<std::uint32_t>(FixupKind::literal_imm64);
         const std::uint64_t value = literal ? d.rva : base + d.rva;
-        std::memcpy(out.code.data() + d.offset, &value, 8);
+        // A literal's slot already holds its constant (encode_record).
+        if (!literal) std::memcpy(out.code.data() + d.offset, &value, 8);
         out.fixups[i] = {d.offset, literal ? FixupKind::literal_imm64 : FixupKind::guest_address_imm64, value};
     }
     out.faults.resize(h.n_faults);

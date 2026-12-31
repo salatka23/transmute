@@ -26,6 +26,12 @@
 // runtime's preloader (cache_set_module_ready_handler, cache_region_starts)
 // walks the records in file order -- first-execution order -- and installs
 // them before the guest asks.
+//
+// Cold AOT files (.fxa) hold every function of a module and a run touches few
+// of them, so only bounded parts are prefetched: the index and the first
+// records when the file is opened, then the window that follows each record
+// the guest uses (warm_window). TRANSMUTE_FX_PREFETCH=0 turns that off, and
+// so does TRANSMUTE_FX_PRELOAD=0 (a process that asked not to read ahead).
 
 #include "fx/cache/cache.hpp"
 
@@ -180,6 +186,10 @@ inline std::uint64_t stored_key(std::uint32_t start_rva, bool tier0) noexcept {
 struct ColdFile {
     pe::MappedFile file;
     MainView view{};
+    // Record windows already prefetched (one bit per kPrefetchWindow bytes)
+    // and how many were asked for. Null: prefetching is off.
+    std::unique_ptr<std::atomic<std::uint64_t>[]> warmed;
+    mutable std::atomic<std::uint32_t> windows{0};
 };
 
 // What a module's key resolved to. Immutable once built, except `cold`,
@@ -285,7 +295,8 @@ struct Global {
     // Statistics.
     std::atomic<std::uint64_t> modules_loaded{}, modules_with_cache{}, files_rejected{}, lookups{}, hits{},
         records_rejected{}, guest_mismatches{}, stores{}, stores_ignored{}, stores_unrelocatable{}, pinned_mismatches{}, records_queued{},
-        journal_bytes{}, merges{}, cold_files{}, cold_hits{}, cold_promoted{};
+        journal_bytes{}, merges{}, cold_files{}, cold_hits{}, cold_promoted{}, prefetch_index_ranges{},
+        prefetch_windows{}, prefetch_bytes{};
 };
 
 Global& G() {
@@ -295,16 +306,21 @@ Global& G() {
 
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_verify{true};
+std::atomic<bool> g_prefetch{true};   // cold AOT files (warm_window)
 std::atomic<CacheModuleReadyHandler> g_ready_handler{nullptr};
 std::atomic<std::uint64_t> g_load_sequence{0};
+
+bool switched_off(const wchar_t* name) {
+    const std::wstring value = lower(env(name));
+    return value == L"0" || value == L"off" || value == L"false";
+}
 
 void apply_config(Global& g, const CacheConfig& config) {
     g.config = config;
     g.directory = config.directory.empty() ? default_directory() : strip_separators(config.directory);
-    const std::wstring switch_value = lower(env(L"TRANSMUTE_FX_CACHE"));
-    const bool env_off = switch_value == L"0" || switch_value == L"off" || switch_value == L"false";
-    g_enabled.store(config.enabled && !env_off);
+    g_enabled.store(config.enabled && !switched_off(L"TRANSMUTE_FX_CACHE"));
     g_verify.store(config.verify_guest_code);
+    g_prefetch.store(!switched_off(L"TRANSMUTE_FX_PREFETCH") && !switched_off(L"TRANSMUTE_FX_PRELOAD"));
     g.writer_interval_ms.store(config.writer_interval_ms ? config.writer_interval_ms : 500);
     g.configured = true;
     Exclusive listing(g.listing_lock);
@@ -455,6 +471,49 @@ void ensure_listing(Global& g, const std::wstring& directory, const std::wstring
     }
 }
 
+// Prefetches the window of `cold` holding the record byte `offset` (relative
+// to the record area), once, while the file's budget lasts and the process is
+// not exiting. The caller keeps the mapping alive (it owns the file, or reads
+// it under a ReadGuard). Most calls end at the first test or the bit test.
+void warm_window(Global& g, const ColdFile& cold, std::uint64_t offset) {
+    if (!cold.warmed || offset >= cold.view.records_size) return;
+    const std::uint64_t window = offset / cache_detail::kPrefetchWindow;
+    std::atomic<std::uint64_t>& word = cold.warmed[static_cast<std::size_t>(window / 64)];
+    const std::uint64_t bit = std::uint64_t{1} << (window % 64);
+    if ((word.load(std::memory_order_relaxed) & bit) != 0 ||
+        cold.windows.load(std::memory_order_relaxed) >= cache_detail::kPrefetchMaxWindows ||
+        cache_detail::background_aot_stopping())
+        return;
+    if ((word.fetch_or(bit, std::memory_order_relaxed) & bit) != 0 ||
+        cold.windows.fetch_add(1, std::memory_order_relaxed) >= cache_detail::kPrefetchMaxWindows)
+        return;
+    const std::uint64_t begin = window * cache_detail::kPrefetchWindow;
+    const std::uint64_t size = std::min(cache_detail::kPrefetchWindow, cold.view.records_size - begin);
+    host::vm::prefetch(cold.view.data + cold.view.records_offset + begin, static_cast<std::size_t>(size));
+    g.prefetch_windows.fetch_add(1, std::memory_order_relaxed);
+    g.prefetch_bytes.fetch_add(size, std::memory_order_relaxed);
+}
+
+// A cold file was just mapped: its lookup tables, which every miss searches,
+// and its first records.
+void warm_opened(Global& g, ColdFile& cold) {
+    if (!g_prefetch.load(std::memory_order_relaxed)) return;
+    const MainView& view = cold.view;
+    const std::uint64_t windows = (view.records_size + cache_detail::kPrefetchWindow - 1) / cache_detail::kPrefetchWindow;
+    cold.warmed = std::make_unique<std::atomic<std::uint64_t>[]>(static_cast<std::size_t>((windows + 63) / 64));
+    const auto table = [&](const void* data, std::uint64_t size) {
+        size = std::min(size, cache_detail::kPrefetchMaxIndexBytes);
+        if (size == 0) return;
+        host::vm::prefetch(data, static_cast<std::size_t>(size));
+        g.prefetch_index_ranges.fetch_add(1, std::memory_order_relaxed);
+        g.prefetch_bytes.fetch_add(size, std::memory_order_relaxed);
+    };
+    table(view.index, std::uint64_t{view.index_count} * sizeof(cachefmt::IndexEntry));
+    table(view.buckets, (std::uint64_t{view.bucket_count} + 1) * sizeof(std::uint32_t));
+    for (std::uint32_t i = 0; i < cache_detail::kPrefetchInitialWindows; ++i)
+        warm_window(g, cold, i * cache_detail::kPrefetchWindow);
+}
+
 // Maps <stem>.fxa if it holds a valid main-format file for `key`.
 ColdFile* open_cold(Global& g, const std::wstring& stem, const Key& key) {
     auto cold = std::make_unique<ColdFile>();
@@ -464,6 +523,7 @@ ColdFile* open_cold(Global& g, const std::wstring& stem, const Key& key) {
         return nullptr;
     }
     g.cold_files.fetch_add(1);
+    warm_opened(g, *cold);
     return cold.release();
 }
 
@@ -752,6 +812,8 @@ bool lookup_files(Global& g, const CacheModule& m, const ModuleFiles& f, std::ui
             RecordView used;
             if (try_record(g, m, cold->view.data + offsets[i], cold->view.size - offsets[i], rva, out, &used)) {
                 g.cold_hits.fetch_add(1, std::memory_order_relaxed);
+                // The records after this one hold the code next to it, which the guest is likely to reach soon.
+                warm_window(g, *cold, offsets[i] - cold->view.records_offset + used.header->size);
                 promote_cold(g, f, used);
                 return true;
             }
@@ -1143,8 +1205,14 @@ void testing_reset(bool flush) {
     }
     for (auto* counter : {&g.modules_loaded, &g.modules_with_cache, &g.files_rejected, &g.lookups, &g.hits,
                           &g.records_rejected, &g.guest_mismatches, &g.stores, &g.stores_ignored, &g.stores_unrelocatable, &g.pinned_mismatches, &g.records_queued,
-                          &g.journal_bytes, &g.merges, &g.cold_files, &g.cold_hits, &g.cold_promoted})
+                          &g.journal_bytes, &g.merges, &g.cold_files, &g.cold_hits, &g.cold_promoted,
+                          &g.prefetch_index_ranges, &g.prefetch_windows, &g.prefetch_bytes})
         counter->store(0);
+}
+
+PrefetchStats prefetch_stats() noexcept {
+    const Global& g = G();
+    return {g.prefetch_index_ranges.load(), g.prefetch_windows.load(), g.prefetch_bytes.load()};
 }
 
 } // namespace cache_detail
@@ -1508,15 +1576,15 @@ std::size_t cache_region_starts(std::uint64_t base, std::uint64_t& cursor, std::
     std::uint64_t offset = view.records_offset + cursor;
     std::size_t n = 0;
     while (n < max && offset < end && view.records_offset + view.records_size - offset >= sizeof(cachefmt::RecordHeader)) {
-        RecordView record;
-        // Structure only: every returned pc is fully validated by cache_lookup.
+        // The header only: cache_lookup decodes and validates every returned pc's record.
         const std::uint64_t avail = view.records_offset + view.records_size - offset;
-        if (!cachefmt::decode_record(view.data + offset, static_cast<std::size_t>(avail), false, record)) {
+        const auto* record = cachefmt::peek_record(view.data + offset, static_cast<std::size_t>(avail));
+        if (!record) {
             offset = view.records_offset + view.records_size;
             break;
         }
-        if (cachefmt::usable_at(*record.header, m->base)) out[n++] = m->base + record.header->start_rva;
-        offset += record.header->size;
+        if (cachefmt::usable_at(*record, m->base)) out[n++] = m->base + record->start_rva;
+        offset += record->size;
     }
     cursor = offset - view.records_offset;
     return n;
