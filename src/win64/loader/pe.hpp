@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -55,6 +56,7 @@ class PeImage {
 public:
     static PeImage load(const std::filesystem::path& path);
     static PeImage parse(std::span<const std::uint8_t> file);
+    static PeImage parse(std::vector<std::uint8_t>&& file); // keeps the buffer instead of a copy
 
     Va preferred_base() const noexcept { return preferred_base_; }
     std::uint32_t size() const noexcept { return size_; } // page-rounded mapping extent
@@ -78,6 +80,8 @@ public:
     // Leave delay thunks to the guest's helper unless eager binding is requested
     // by supplying a module-handle resolver.
     void map(Memory& memory, Va base) const;
+    // Frees the file contents, which only map() uses. It cannot run again.
+    void release_file() noexcept { segments_.clear(); file_.reset(); }
     void bind(Memory& memory, Va base, const ImportResolver& resolve,
               const ModuleResolver& eager_delay = {}) const;
     void bind_imports(Memory& memory, Va base, const std::function<Va(const PeImport&)>& resolve,
@@ -87,7 +91,7 @@ private:
     friend class PeReader;
     struct Segment {
         std::uint32_t rva;
-        std::vector<std::uint8_t> data;
+        std::span<const std::uint8_t> data; // in file_
     };
     struct Relocation {
         std::uint32_t rva;
@@ -97,6 +101,7 @@ private:
     std::uint32_t size_{}, entry_rva_{};
     bool is_dll_{}, relocatable_{};
     PeDirectory exception_directory_, resource_directory_, cli_directory_;
+    std::shared_ptr<const void> file_;
     std::vector<Segment> segments_;
     std::vector<std::uint8_t> page_rights_;
     std::vector<Relocation> relocations_;

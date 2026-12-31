@@ -1,14 +1,18 @@
 #include "win64/runtime/cache.hpp"
+#include "win64/host/darwin/state_file.hpp"
 #include "win64/loader/pe.hpp"
 #include "win64/runtime/files.hpp"
 
 #include <CommonCrypto/CommonHMAC.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 
@@ -18,10 +22,57 @@ using Bytes = std::vector<std::byte>;
 using Id = std::array<std::byte,16>;
 constexpr std::size_t max_file = 32u << 20;
 constexpr std::size_t max_records = 65536;
+// A lookup searches the segments one after the other. The save that finds
+// this many writes all their records into a single one.
+constexpr std::size_t max_segments = 8;
 // Keep the prefix state name stable for upgrades. The authenticated format
 // and runner UUID reject older emitters, layouts and chain metadata.
-constexpr unsigned version = 2;
-constexpr std::size_t overhead = 2*sizeof(unsigned)+sizeof(Id)+32;
+constexpr char file_name[] = "blocks-v1";
+constexpr unsigned version = 3;
+
+struct Header {
+    unsigned version, count;
+    Id runner;
+    std::uint64_t size; // of the segment, with this header
+    std::array<std::byte,32> mac; // of the fields above and the index
+};
+static_assert(sizeof(Header) == 64);
+
+struct Fd {
+    int value{-1};
+    explicit Fd(int fd) : value(fd) {}
+    ~Fd() { if (value >= 0) close(value); }
+    Fd(const Fd&) = delete;
+    Fd& operator=(const Fd&) = delete;
+};
+
+struct stat checked(int fd, int directory, const char* reason) {
+    struct stat file{}, home{};
+    if (fd < 0 || fstat(fd,&file) || fstat(directory,&home) || !S_ISREG(file.st_mode) ||
+        file.st_nlink != 1 || file.st_dev != home.st_dev) throw FileError(5,reason);
+    return file;
+}
+
+// The state directory of a prefix with the lock that Files::update_state takes.
+struct LockedState {
+    Fd directory, lock;
+    explicit LockedState(int opened) : directory(opened), lock(darwin::open_state_file(opened,"lock")) {
+        checked(lock.value,opened,"unsafe prefix lock");
+        while (flock(lock.value,LOCK_EX))
+            if (errno != EINTR) throw FileError(33,"acquire prefix lock");
+    }
+};
+
+bool write_at(int fd, std::span<const std::byte> bytes, off_t offset) {
+    while (!bytes.empty()) {
+        const auto n = pwrite(fd,bytes.data(),bytes.size(),offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        bytes = bytes.subspan(static_cast<std::size_t>(n));
+        offset += n;
+    }
+    return true;
+}
 
 // The linker UUID changes with the executable, including the layout of its
 // CPU state, helper table and generated-code assumptions.
@@ -66,24 +117,16 @@ template<class T> void append(Bytes& out, const T& obj) {
     out.insert(out.end(),start,start+sizeof(T));
 }
 
-struct Reader {
-    std::span<const std::byte> data;
-    bool read(void* output,std::size_t size) {
-        if (size>data.size()) return false;
-        std::memcpy(output,data.data(),size);
-        data=data.subspan(size);
-        return true;
-    }
-    template<class T> bool read(T& object) { return read(&object,sizeof(T)); }
-};
+constexpr std::size_t entry_size = 64;
 
-std::size_t charge(std::size_t bytes,std::size_t words) {
-    return sizeof(Id)+sizeof(Va)+5*sizeof(std::uint32_t)+bytes+words*sizeof(std::uint32_t);
+std::size_t charge(std::size_t bytes, std::size_t words) {
+    return entry_size+bytes+words*sizeof(std::uint32_t);
 }
 
+// Up to 128 guest instructions, and room for the code of eight exits.
 bool valid(Va pc, unsigned length, std::size_t bytes, std::size_t words) {
-    return length && length<=64 && bytes>=length && bytes<=15*length &&
-           bytes<=page_size-(pc%page_size) && words && words<=16384;
+    return length && length<=128 && bytes>=length && bytes<=15*length &&
+           bytes<=page_size-(pc%page_size) && words && words<=32768;
 }
 }
 
@@ -106,31 +149,32 @@ PersistentCache::PersistentCache(Files& files,const std::filesystem::path& prefi
         if (lstat(file.c_str(),&st) || st.st_uid!=geteuid() || (st.st_mode&0077) || S_ISLNK(st.st_mode))
             throw std::runtime_error("insecure installation cache metadata");
     }
-    try {
-        files_.update_state("blocks-v1",max_file,[&](Bytes& bytes) {
-            if (!bytes.empty() && !load(bytes,snapshot_)) {
-                snapshot_.clear();
-                rejected_=true;
-            }
-            return false;
-        });
-    } catch (const FileError& e) {
-        if (e.code!=1009) throw;
-        rejected_=true;
-        // An invalid-sized file cannot be safely loaded or updated in place.
-        // Leave that directory entry alone and use memory-only translation.
-        disabled_=true;
-    }
+    const LockedState state(files_.state_directory());
+    open(state.directory.value);
 }
 
 PersistentCache::~PersistentCache() {
+    unmap();
     std::fill_n(static_cast<volatile std::byte*>(key_.data()),key_.size(),std::byte{});
 }
 
-std::array<std::byte,32> PersistentCache::mac(std::span<const std::byte> bytes) const {
+std::array<std::byte,32> PersistentCache::mac(std::initializer_list<std::span<const std::byte>> parts) const {
     std::array<std::byte,32> tag{};
-    CCHmac(kCCHmacAlgSHA256,key_.data(),key_.size(),bytes.data(),bytes.size(),tag.data());
+    CCHmacContext context;
+    CCHmacInit(&context,kCCHmacAlgSHA256,key_.data(),key_.size());
+    for (const auto part : parts) CCHmacUpdate(&context,part.data(),part.size());
+    CCHmacFinal(&context,tag.data());
     return tag;
+}
+
+std::array<std::byte,16> PersistentCache::digest(const Entry& entry, std::span<const std::byte> source,
+                                                 std::span<const std::byte> words) const {
+    std::array<std::byte,16> result{};
+    // The offset changes when segments are joined.
+    const auto fields = std::as_bytes(std::span(&entry,1)).first(offsetof(Entry,offset));
+    const auto tag = mac({fields,source,words});
+    std::copy_n(tag.begin(),result.size(),result.begin());
+    return result;
 }
 
 void PersistentCache::register_image(Va base, std::u16string_view path, const PeImage& image) {
@@ -142,9 +186,9 @@ void PersistentCache::register_image(Va base, std::u16string_view path, const Pe
     append(description,image.preferred_base());
     append(description,image.size());
     append(description,image.entry_rva());
-    const auto digest = mac(description);
+    const auto tag = mac({description});
     Module module{{},image.size()};
-    std::copy_n(digest.begin(),module.identity.size(),module.identity.begin());
+    std::copy_n(tag.begin(),module.identity.size(),module.identity.begin());
     std::unique_lock lock(modules_mutex_);
     modules_.insert_or_assign(base,module);
 }
@@ -172,40 +216,103 @@ jit::CodeCache& PersistentCache::new_view() {
     return *views_.emplace_back(std::make_unique<View>(*this));
 }
 
-bool PersistentCache::load(std::span<const std::byte> bytes, Records& records) const {
-    if (bytes.size()<overhead || bytes.size()>max_file) return false;
-    const auto body=bytes.first(bytes.size()-32);
-    const auto tag=mac(body);
-    if (timingsafe_bcmp(tag.data(),bytes.last(32).data(),tag.size())) return false;
-    Reader r{body};
-    unsigned format, count;
-    Id id;
-    if (!r.read(format) || format!=version || !r.read(id) || id!=executable_id() ||
-        !r.read(count) || count>max_records) return false;
-    for (unsigned i=0;i<count;++i) {
-        Key key{};
-        unsigned mode, length, source_size, word_count;
-        if (!r.read(key.identity) || !r.read(key.base) || !r.read(key.rva) ||
-            !r.read(mode) || mode>1 || !r.read(length) || !r.read(source_size) ||
-            !r.read(word_count) || key.base>UINT64_MAX-key.rva ||
-            !valid(key.base+key.rva,length,source_size,word_count)) return false;
-        key.ordered = mode!=0;
-        jit::CachedBlock entry{length,{},{},true};
-        entry.source.resize(source_size);
-        entry.words.resize(word_count);
-        if (!r.read(entry.source.data(),source_size) || !r.read(entry.words.data(),word_count*4)) return false;
-        if (!records.emplace(key,std::move(entry)).second) return false;
+void PersistentCache::unmap() {
+    segments_.clear();
+    if (mapped_.data()) munmap(const_cast<std::byte*>(mapped_.data()),mapped_.size());
+    mapped_ = {};
+}
+
+void PersistentCache::open(int directory) {
+    struct stat st{};
+    if (fstatat(directory,file_name,&st,AT_SYMLINK_NOFOLLOW)) {
+        if (errno != ENOENT) throw FileError(5,"find translation cache");
+        return unmap();
     }
-    return r.data.empty();
+    // Other processes only append to the file or put another in its place.
+    if (mapped_.data() && st.st_ino == inode_ && static_cast<std::uint64_t>(st.st_size) == mapped_.size()) return;
+    unmap();
+    // Leave alone what cannot be a cache, and use memory-only translation.
+    disabled_ = !S_ISREG(st.st_mode) || st.st_size > static_cast<off_t>(max_file);
+    // A power loss can leave an empty file, which the next save replaces.
+    if (disabled_ || !st.st_size) { rejected_ = true; return; }
+    const Fd file(openat(directory,file_name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK));
+    st = checked(file.value,directory,"unsafe translation cache");
+    const auto size = static_cast<std::size_t>(st.st_size);
+    const auto* memory = mmap(nullptr,size,PROT_READ,MAP_PRIVATE,file.value,0);
+    if (memory == MAP_FAILED) throw FileError(8,"map translation cache");
+    mapped_ = {static_cast<const std::byte*>(memory),size};
+    inode_ = st.st_ino;
+    if (!read_segments()) {
+        unmap();
+        rejected_ = true;
+    }
+}
+
+bool PersistentCache::read_segments() {
+    const auto runner = executable_id();
+    std::size_t records = 0;
+    for (auto rest = mapped_; !rest.empty();) {
+        Header header;
+        if (rest.size() < sizeof header) return false;
+        std::memcpy(&header,rest.data(),sizeof header);
+        if (header.version != version || header.runner != runner || header.count > max_records-records ||
+            header.size > rest.size() || header.size < sizeof header + header.count*sizeof(Entry)) return false;
+        records += header.count;
+        // Authenticate a private copy. The mapping still shows changes that
+        // somebody else makes to the file.
+        auto& segment = segments_.emplace_back();
+        segment.index.resize(header.count);
+        const auto index = rest.subspan(sizeof header,header.count*sizeof(Entry));
+        std::memcpy(segment.index.data(),index.data(),index.size());
+        const auto tag = mac({std::as_bytes(std::span(&header,1)).first(offsetof(Header,mac)),
+                              std::as_bytes(std::span(segment.index))});
+        if (timingsafe_bcmp(tag.data(),header.mac.data(),tag.size())) return false;
+        const auto start = sizeof header + index.size();
+        segment.payload = rest.subspan(start,header.size-start);
+        rest = rest.subspan(header.size);
+    }
+    return true;
+}
+
+const PersistentCache::Entry* PersistentCache::Segment::find(const Key& key) const {
+    const auto it = std::ranges::lower_bound(index,key,{},&Entry::key);
+    return it != index.end() && it->key() == key ? &*it : nullptr;
+}
+
+std::span<const std::byte> PersistentCache::Segment::record(const Entry& entry) const {
+    if (!valid(entry.base+entry.rva,entry.length,entry.source_size,entry.word_count)) return {};
+    const auto size = entry.source_size + std::size_t{entry.word_count}*sizeof(std::uint32_t);
+    if (entry.offset > payload.size() || size > payload.size()-entry.offset) return {};
+    return payload.subspan(entry.offset,size);
+}
+
+std::optional<jit::CachedBlock> PersistentCache::restore(const Key& key) {
+    for (auto segment = segments_.rbegin(); segment != segments_.rend(); ++segment) {
+        const auto* entry = segment->find(key);
+        if (!entry) continue;
+        if (const auto record = segment->record(*entry); !record.empty()) {
+            // Check the copy, which is what will run.
+            jit::CachedBlock block{entry->length,std::vector<std::uint8_t>(entry->source_size),
+                                   std::vector<std::uint32_t>(entry->word_count),true};
+            std::memcpy(block.source.data(),record.data(),entry->source_size);
+            std::memcpy(block.words.data(),record.data()+entry->source_size,record.size()-entry->source_size);
+            const auto tag = digest(*entry,std::as_bytes(std::span(block.source)),std::as_bytes(std::span(block.words)));
+            if (!timingsafe_bcmp(tag.data(),entry->digest.data(),tag.size())) return block;
+        }
+        // The engine translates the code again, and save() appends that.
+        rejected_ = true;
+        break;
+    }
+    return {};
 }
 
 const jit::CachedBlock* PersistentCache::View::lookup(Va pc, bool ordered) const {
     const auto key = owner.key(pc,ordered,1);
     if (!key) return nullptr;
     if (auto local=journal.find(*key); local!=journal.end()) return &local->second;
-    const auto& snapshot = owner.snapshot_;
-    auto found = snapshot.find(*key);
-    return found==snapshot.end() ? nullptr : &found->second;
+    if (auto found=restored.find(*key); found!=restored.end()) return &found->second;
+    auto block = owner.restore(*key);
+    return block ? &restored.emplace(*key,std::move(*block)).first->second : nullptr;
 }
 
 bool PersistentCache::View::remember(Va pc, unsigned length, std::span<const std::uint8_t> source,
@@ -221,7 +328,7 @@ bool PersistentCache::View::remember(Va pc, unsigned length, std::span<const std
         // Bound the sum of all private journals, independent of thread count.
         std::lock_guard lock(owner.journals_mutex_);
         const auto total = owner.journal_bytes_-previous+bytes;
-        if (total+overhead>max_file || (!previous && owner.journal_records_>=max_records)) return false;
+        if (total+sizeof(Header)>max_file || (!previous && owner.journal_records_>=max_records)) return false;
         owner.journal_bytes_=total;
         if (!previous) ++owner.journal_records_;
     }
@@ -234,43 +341,86 @@ bool PersistentCache::View::remember(Va pc, unsigned length, std::span<const std
 
 void PersistentCache::save() {
     if (!journal_records_) return;
-    // All engines have stopped. Prefer this run's translations at capacity.
-    // Re-read under the prefix lock to retain other processes' additions.
-    Records merged;
-    for (auto& view : views_) merged.merge(view->journal);
-    snapshot_.clear();
-    files_.update_state("blocks-v1",max_file,[&](Bytes& data) {
-        if (!data.empty() && !load(data,snapshot_)) snapshot_.clear();
-        std::size_t size = overhead;
-        for (const auto& [key,record] : merged)
-            size+=charge(record.source.size(),record.words.size());
-        for (auto it=snapshot_.begin(); it!=snapshot_.end() && merged.size()<max_records;) {
-            auto current = it++;
-            const auto& record = current->second;
-            const auto bytes = charge(record.source.size(),record.words.size());
-            if (size+bytes<=max_file && merged.insert(snapshot_.extract(current)).inserted) size+=bytes;
+    // All engines have stopped. Look at the file again under the prefix
+    // lock, to keep what other processes have added since.
+    const LockedState state(files_.state_directory());
+    const auto directory = state.directory.value;
+    open(directory);
+    if (disabled_) return;
+    static_assert(sizeof(Entry) == entry_size);
+    struct Item { Entry entry; std::span<const std::byte> source, words; };
+    std::map<Key,Item> items;
+    std::size_t size = sizeof(Header);
+    for (const auto& view : views_) {
+        for (const auto& [key,record] : view->journal) {
+            Item item{{key.identity,key.base,key.rva,key.ordered,record.length,
+                       static_cast<std::uint32_t>(record.source.size()),
+                       static_cast<std::uint32_t>(record.words.size()),0,{}},
+                      std::as_bytes(std::span(record.source)),std::as_bytes(std::span(record.words))};
+            item.entry.digest = digest(item.entry,item.source,item.words);
+            // Another process can have translated the same code. A damaged
+            // record still has the right digest in the index, so compare the
+            // bytes too: this translation then takes its place.
+            const Entry* stored = nullptr;
+            std::span<const std::byte> bytes;
+            for (auto at = segments_.rbegin(); !stored && at != segments_.rend(); ++at)
+                if ((stored = at->find(key))) bytes = at->record(*stored);
+            if (!bytes.empty() && stored->digest == item.entry.digest &&
+                std::ranges::equal(bytes.first(stored->source_size),item.source) &&
+                std::ranges::equal(bytes.subspan(stored->source_size),item.words)) continue;
+            if (items.emplace(key,item).second) size += charge(record.source.size(),record.words.size());
         }
-        data.clear();
-        data.reserve(size);
-        append(data,version);
-        append(data,executable_id());
-        append(data,static_cast<unsigned>(merged.size()));
-        for (const auto& [key,record] : merged) {
-            append(data,key.identity);
-            append(data,key.base);
-            append(data,key.rva);
-            append(data,static_cast<unsigned>(key.ordered));
-            append(data,record.length);
-            append(data,static_cast<unsigned>(record.source.size()));
-            append(data,static_cast<unsigned>(record.words.size()));
-            const auto source=std::as_bytes(std::span(record.source));
-            const auto code=std::as_bytes(std::span(record.words));
-            data.insert(data.end(),source.begin(),source.end());
-            data.insert(data.end(),code.begin(),code.end());
+    }
+    if (items.empty()) return;
+    // Append, or write a file with a single segment. That one prefers this
+    // run's translations at capacity, and then the newest ones.
+    std::size_t count = items.size();
+    for (const auto& segment : segments_) count += segment.index.size();
+    const bool whole = segments_.empty() || segments_.size() >= max_segments || count > max_records ||
+                       mapped_.size()+size > max_file;
+    for (auto segment = segments_.rbegin(); whole && segment != segments_.rend(); ++segment) {
+        for (const auto& entry : segment->index) {
+            const auto record = segment->record(entry);
+            const auto bytes = charge(entry.source_size,entry.word_count);
+            if (record.empty() || items.size() >= max_records || size+bytes > max_file) continue;
+            const Item item{entry,record.first(entry.source_size),record.subspan(entry.source_size)};
+            if (items.emplace(entry.key(),item).second) size += bytes;
         }
-        append(data,mac(data));
-        return true;
-    });
+    }
+    Bytes data(size);
+    const auto index = std::span(data).subspan(sizeof(Header),items.size()*sizeof(Entry));
+    const auto payload = std::span(data).subspan(sizeof(Header)+index.size());
+    std::size_t number = 0, offset = 0;
+    for (auto& [key,item] : items) {
+        item.entry.offset = static_cast<std::uint32_t>(offset);
+        std::memcpy(index.data()+number++*sizeof(Entry),&item.entry,sizeof(Entry));
+        for (const auto part : {item.source,item.words}) {
+            std::ranges::copy(part,payload.begin()+static_cast<std::ptrdiff_t>(offset));
+            offset += part.size();
+        }
+    }
+    Header header{version,static_cast<unsigned>(items.size()),executable_id(),size,{}};
+    header.mac = mac({std::as_bytes(std::span(&header,1)).first(offsetof(Header,mac)),index});
+    std::memcpy(data.data(),&header,sizeof header);
+    // The cache can be made again, so nothing here waits for the disk. What
+    // a power loss leaves incomplete does not pass the authentication.
+    if (whole) {
+        const auto draft = std::string(file_name)+"."+std::to_string(arc4random());
+        const Fd file(openat(directory,draft.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600));
+        if (file.value < 0) throw FileError(5,"create translation cache");
+        if (!write_at(file.value,data,0) || renameat(directory,draft.c_str(),directory,file_name)) {
+            unlinkat(directory,draft.c_str(),0);
+            throw FileError(112,"replace translation cache");
+        }
+    } else {
+        const Fd file(openat(directory,file_name,O_WRONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK));
+        checked(file.value,directory,"unsafe translation cache");
+        const auto end = static_cast<off_t>(mapped_.size());
+        if (!write_at(file.value,data,end)) {
+            ftruncate(file.value,end); // what was there stays valid
+            throw FileError(112,"extend translation cache");
+        }
+    }
     journal_records_=journal_bytes_=0;
 }
 

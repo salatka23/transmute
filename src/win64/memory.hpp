@@ -17,7 +17,29 @@ namespace transmute::win64 {
 
 using Va = std::uint64_t;
 inline constexpr Va page_size = 4096;
-enum Access : unsigned { None = 0, Read = 1, Write = 2, Execute = 4, Guard = 8 };
+// WriteWatch keeps the page on checked paths without consuming a one-shot Guard.
+enum Access : unsigned { None = 0, Read = 1, Write = 2, Execute = 4, Guard = 8, WriteWatch = 16 };
+
+namespace host {
+
+// Missing subpages have rights None. A host mapping never grants execute
+// permission, and a write-only guest page cannot safely grant host reads.
+struct GuardPage {
+    unsigned rights{};
+    bool translated{};
+};
+constexpr unsigned guard_protection(const std::array<GuardPage, 4>& pages) noexcept {
+    const unsigned rights = pages[0].rights;
+    if (!(rights & Read) || (rights & (Guard | WriteWatch))) return None;
+    unsigned protection = rights & (Read | Write);
+    for (const auto& page : pages) {
+        if (page.rights != rights) return None;
+        if (page.translated) protection = Read;
+    }
+    return protection;
+}
+
+} // namespace host
 
 // Guest VA [0, flat_span) may be backed at host address base + VA. One
 // table byte per 4 KiB guest page grants direct access without the VM
@@ -164,6 +186,10 @@ public:
     // long as the revision does. This cannot cover shared aliases. Revalidate
     // those on every entry.
     const std::atomic<Va>& code_revision() const noexcept;
+    // Only translated Internal pages (the engine's private image code).
+    // Check ordered() separately. Guest JIT code and shared aliases cannot
+    // use this counter to validate their translations.
+    const std::atomic<Va>* image_revision() const noexcept;
 
     // x86 TSO for direct accesses. A single guest thread may use plain host
     // loads and stores. Before a second guest thread can run, the runtime
@@ -218,6 +244,16 @@ public:
     FlatView flat() const;
     // A view whose table is all zero: every access takes the checked path.
     static FlatView checked();
+
+    // Opt-in plain-mode alias. guard_limit() is the address envelope, NOT
+    // a reservation. Prove the whole operand is in a range previously
+    // checked by guard_contains() before using a hoisted base. Claimed
+    // chunks stay reserved until destruction, even after fallback. Split
+    // stores and read-for-update checks still require the checked path.
+    bool guard_window_enabled() const noexcept;
+    std::byte* guard_base() const noexcept;
+    Va guard_limit() const noexcept;
+    bool guard_contains(Va address, std::size_t size) const noexcept;
 
 private:
     struct Impl;

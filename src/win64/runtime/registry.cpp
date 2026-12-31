@@ -16,6 +16,7 @@
 #include <set>
 #include <span>
 #include <thread>
+#include <utility>
 
 #include <sys/sysctl.h>
 
@@ -702,12 +703,21 @@ struct Registry::Impl {
     // discard every partial mutation, even when the file is unchanged.
     Files::StateGeneration generation;
     std::optional<Store> parsed;
+    bool absent{};   // parsed holds the defaults, as there is no file
+    bool outdated{}; // or it comes from a file of an older format
+    bool unused{};   // prepare() was called, and no program has used the store since
 
     bool access(bool read_only, auto&& operation) {
         bool committed = false;
         try {
             files.update_state("registry-v1",state_limit,generation,[&](Bytes& bytes,bool unchanged) {
-                if (!unchanged) parsed.emplace(bytes);
+                // The bytes are empty if there is no file. Until there is
+                // one, the defaults stay as they were made.
+                if (!unchanged && !(bytes.empty() && parsed && absent)) {
+                    parsed.emplace(bytes);
+                    absent = bytes.empty();
+                    outdated = absent || Reader{bytes}.scalar<Dword>() != format;
+                }
                 const auto before = parsed->next_id;
                 if (!operation(*parsed)) {
                     // A redirected query can materialize WOW6432Node in
@@ -721,6 +731,7 @@ struct Registry::Impl {
                 parsed->publish(bytes);
                 // Match Store's per-machine overlay on a subsequent reload.
                 parsed->enter_zone();
+                absent = outdated = false;
                 committed = true;
                 return true;
             });
@@ -732,6 +743,14 @@ struct Registry::Impl {
             throw;
         }
         return committed;
+    }
+    // Some defaults are random, and all processes of the prefix must see the
+    // same ones. Write them before a program can read the first. Most
+    // programs never do, and leave the prefix without a registry file.
+    void keep_defaults() {
+        if (!std::exchange(unused,false)) return;
+        try { access(false,[&](const Store&) { return outdated; }); }
+        catch (const FileError&) {} // the operation that follows reports it
     }
     static bool reads_only(std::string_view op, const Call& call) {
         constexpr std::string_view names[]{"RegOpenKey","RegQueryValueEx","RegEnumKey","RegEnumKeyEx",
@@ -851,6 +870,7 @@ struct Registry::Impl {
         std::unique_lock lock(mutex);
         if (stopping) throw FileError(995,"registry stopping");
         if (pending.size()>=4096) throw FileError(8,"registry notification limit");
+        keep_defaults();
         // Arm before taking the snapshot. A concurrent prefix writer either
         // contributes to the baseline or wakes the monitor after the commit.
         auto first = watcher ? nullptr : std::make_unique<Files::StateWatch>(files);
@@ -979,6 +999,7 @@ struct Registry::Impl {
             deliver(ready);
             return;
         }
+        keep_defaults();
         auto& m = call.memory;
         auto arg = [&](unsigned i) { return call.arg(i); };
         auto dword = [&](unsigned i) { return static_cast<Dword>(call.arg(i)); };
@@ -1320,13 +1341,7 @@ PendingMoves Files::apply_pending_moves() {
 
 Registry::Registry(Files& files, Expand expand) : impl_(std::make_unique<Impl>(files,std::move(expand))) {}
 
-void Registry::prepare() {
-    impl_->files.update_state("registry-v1",state_limit,[&](Bytes& bytes) {
-        if (!bytes.empty() && Reader{bytes}.scalar<Dword>() == format) return false;
-        Store(bytes).publish(bytes);
-        return true;
-    });
-}
+void Registry::prepare() { impl_->unused = true; }
 Registry::~Registry() = default;
 
 std::optional<std::u16string> Registry::class_string(
@@ -1381,6 +1396,7 @@ std::map<std::u16string,std::u16string> Registry::strings(std::u16string_view ke
 
 std::u16string Registry::key_path(Va handle) const {
     std::lock_guard lock(impl_->mutex);
+    impl_->keep_defaults();
     std::u16string result;
     impl_->access(true,[&](const Store& store) {
         const auto key = impl_->lookup(store,handle);

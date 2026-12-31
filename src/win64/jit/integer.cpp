@@ -1,4 +1,5 @@
 #include "win64/jit/integer.hpp"
+#include "win64/jit/chain.hpp"
 #include "win64/x64/descriptors.hpp"
 #include "win64/x64/features.hpp"
 
@@ -38,15 +39,34 @@ Memory::Pair compare_pair(Frame* frame, Va address, unsigned bytes, Va low, Va h
     }
 }
 
+void IntegerCode::trampoline(std::size_t stub) {
+    load(17,frame,offsetof(Frame,stubs));
+    load(17,17,static_cast<U>(stub));
+    call(17);
+}
+
+void IntegerCode::pure_call(std::size_t function) {
+    load(16,frame,static_cast<U>(function));
+    trampoline(offsetof(ArenaStubs,pure_call));
+}
+
+void IntegerCode::cpu_call(std::size_t function) {
+    load(16,frame,static_cast<U>(function));
+    call_cpu();
+}
+
+// The trampoline stores and reloads every pin.
+void IntegerCode::call_cpu() {
+    pins_read = pins_written = (1u << regs::pinned_count) - 1;
+    trampoline(offsetof(ArenaStubs,cpu_call));
+}
+
 void IntegerCode::write_part(U index, U bits, U value) {
-    if (bits < 32) {
-        load(9,cpu,reg(index));
-        insert(9,value,bits,0);
-        store(9,cpu,reg(index));
-    } else {
-        if (bits == 32) mov(value,value,false);
-        store(value,cpu,reg(index));
-    }
+    const U target = bits < 32 ? guest_reg(index,9) : regs::pinned(index) ? regs::pin(index) : value;
+    if (bits < 32) insert(target,value,bits,0);
+    else mov(target,value,bits == 64);
+    if (regs::pinned(index)) pins_written |= 1u << index;
+    else store(target,cpu,reg(index));
 }
 
 void IntegerCode::write_pair(U bits) {
@@ -77,7 +97,7 @@ void IntegerCode::bit_manipulation(const Decoded& d) {
         return;
     }
     case Op::Mulx:
-        load(lhs,cpu,reg(Rdx));
+        guest_load(lhs,Rdx);
         if (!wide) mov(lhs,lhs,false);
         emit(0x9b167eb7); // MUL x23,x21,x22
         if (wide) emit(0x9bd67eb8); // UMULH x24,x21,x22
@@ -175,14 +195,14 @@ void IntegerCode::rotate_carry(const Decoded& d) {
     const bool left = d.op == Op::Rcl;
     load(aux,cpu,flags_at);
     mov(result,lhs);
-    extract(14,rhs,bits == 64 ? 6 : 5);
+    extract(16,rhs,bits == 64 ? 6 : 5);
     // The byte and word forms reduce the masked count modulo 9 or 17.
     // The dword and qword counts are already smaller than the ring.
     if (bits < 32) {
         imm(12,bits + 1);
-        rr(0x1ac00800,13,14,12,false); // UDIV
-        rr(0x1b008000 | (14 << 10),9,13,12,false); // MSUB w9,w13,w12,w14
-    } else mov(9,14);
+        rr(0x1ac00800,13,16,12,false); // UDIV
+        rr(0x1b008000 | (16 << 10),9,13,12,false); // MSUB w9,w13,w12,w16
+    } else mov(9,16);
     const auto skip = mark();
     emit(0xb4000009); // CBZ x9,skip
     imm(10,bits);
@@ -205,7 +225,7 @@ void IntegerCode::rotate_carry(const Decoded& d) {
     }
     rr(0x2a000000,result,result,12);
     insert(aux,13,1,0);
-    emit(0xf10005df); // CMP x14,#1
+    emit(0xf100061f); // CMP x16,#1
     const auto preserve_of = mark();
     emit(0x54000001); // B.NE
     if (!left) extract(13,result,1,bits-2);
@@ -293,7 +313,7 @@ void IntegerCode::scan(const Decoded& d) {
 void IntegerCode::wide_product(const Decoded& d) {
     const auto bits = d.src.width;
     const bool sign = d.op == Op::Imul;
-    load(lhs,cpu,reg(Rax));
+    guest_load(lhs,Rax);
     extract(lhs,lhs,bits,0,sign);
     if (sign) extract(rhs,rhs,bits,0,true);
     emit(0x9b167eb7); // MUL x23,x21,x22
@@ -318,11 +338,11 @@ void IntegerCode::division(const Decoded& d) {
     auto edge = [&](U branch) { slow.push_back(mark()); emit(branch); };
     edge(0xb4000000 | rhs); // CBZ divisor
     if (sign) extract(rhs,rhs,bits,0,true);
-    load(lhs,cpu,reg(Rax));
+    guest_load(lhs,Rax);
     if (bits == 8) {
         extract(lhs,lhs,16,0,sign); // AX
     } else {
-        load(aux,cpu,reg(Rdx));
+        guest_load(aux,Rdx);
         if (bits == 64) {
             // The common CQO or zero-extended dividend fits one ARM register.
             if (sign) {
@@ -348,12 +368,9 @@ void IntegerCode::division(const Decoded& d) {
     const auto done = mark();
     emit(0x14000000); // B done
     for (auto at : slow) fix19(at,mark());
-    mov(0,frame);
-    mov(1,cpu);
-    imm(2,bits | (sign ? 0x100 : 0));
-    mov(3,rhs);
-    load(16,frame,offsetof(Frame,divide));
-    call(16);
+    imm(9,bits | (sign ? 0x100 : 0));
+    mov(10,rhs);
+    cpu_call(offsetof(Frame,divide));
     words[done] |= static_cast<U>(mark() - done);
 }
 
@@ -389,11 +406,11 @@ void divide_wide(Frame* frame, Cpu* cpu, unsigned tag, Va divisor) noexcept {
 void IntegerCode::status_transfer(const Decoded& d) {
     load(9,cpu,flags_at);
     if (d.op == Op::Lahf) {
-        load(10,cpu,reg(Rax));
+        guest_load(10,Rax);
         imm(11,0xd7);
         rr(0x0a000000,9,9,11);
         insert(10,9,8,8);
-        store(10,cpu,reg(Rax));
+        guest_store(10,Rax);
         return;
     }
     if (d.op == Op::Clc || d.op == Op::Stc || d.op == Op::Cmc) {
@@ -402,7 +419,7 @@ void IntegerCode::status_transfer(const Decoded& d) {
         rr(d.op == Op::Clc ? 0x0a200000 : d.op == Op::Stc ? 0x2a000000 : 0x4a000000,9,9,10);
     } else {
         if (d.op == Op::Sahf) {
-            load(result,cpu,reg(Rax));
+            guest_load(result,Rax);
             extract(result,result,8,8);
             imm(10,0xd5);
         } else {
@@ -419,7 +436,7 @@ void IntegerCode::status_transfer(const Decoded& d) {
 // Keep the updated count in x9 until the branch target has been
 // validated. CMP leaves NE for a taken LOOP and EQ for a taken JECXZ/JRCXZ.
 void IntegerCode::count_test(const Decoded& d) {
-    load(9,cpu,reg(Rcx));
+    guest_load(9,Rcx);
     if (d.op == Op::Loop) offset(9,9,-1);
     if (d.addr32) mov(9,9,false);
     if (d.op == Op::Loop && d.cc != 2) {
@@ -475,9 +492,9 @@ void IntegerCode::descriptor_query(const Decoded& d) {
 void IntegerCode::cpuid() {
     // Leaf data is compiled into MOV immediates. No host capabilities or
     // feature addresses are exposed to the guest.
-    load(9,cpu,reg(Rax));
+    guest_load(9,Rax);
     mov(9,9,false);
-    load(15,cpu,reg(Rcx));
+    guest_load(15,Rcx);
     rr(0x2a000000 | (32u << 10),15,9,15); // ORR x15,x9,x15,LSL #32 (ECX:EAX)
     for (U r = 10; r <= 13; ++r) mov(r,zr);
     for (const auto& leaf : feature_leaves) {
@@ -489,10 +506,10 @@ void IntegerCode::cpuid() {
             emit(0x9a800000 | ((10+i) << 16) | (14 << 5) | (10+i)); // CSEL ...,x14,old,EQ
         }
     }
-    store(10,cpu,reg(Rax));
-    store(11,cpu,reg(Rbx));
-    store(12,cpu,reg(Rcx));
-    store(13,cpu,reg(Rdx));
+    guest_store(10,Rax);
+    guest_store(11,Rbx);
+    guest_store(12,Rcx);
+    guest_store(13,Rdx);
 }
 
 // The VM serializes the read and update against every other guest memory

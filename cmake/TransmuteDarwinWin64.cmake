@@ -5,6 +5,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_compile_options(-Werror=unguarded-availability)
 endif()
 add_library(win64_host
+    src/win64/host/darwin/guard_faults.cpp
     src/win64/host/darwin/jit_arena.cpp
     src/win64/host/darwin/memory.cpp)
 target_include_directories(win64_host PUBLIC src)

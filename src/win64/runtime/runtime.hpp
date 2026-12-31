@@ -143,7 +143,11 @@ private:
         Va ldr_entry{}; // LDR_DATA_TABLE_ENTRY in guest memory
         std::vector<Va> dependencies;
         std::map<Va,Va> tls_storage; // TEB -> original allocation, before alignment
+        // The services of a built-in library, by their own names and by
+        // the names that were asked for.
         std::map<std::string,Va,std::less<>> symbols;
+        struct Resolved { Va address; bool available; };
+        std::map<std::string,Resolved,std::less<>> resolved;
     };
     // Runs a frequent service without the search in dispatch(). False: the
     // call has had no effect and takes the ordinary way.
@@ -455,7 +459,7 @@ private:
     // waits for its start. Returns the context the parent gave it, if any.
     struct Premapped { PeImage image; Va base; };
     std::optional<Premapped> premapped_;
-    Va map_image(const PeImage& image, const std::string& name);
+    Va map_image(PeImage& image, const std::string& name);
     void premap_image();
     std::optional<Cpu> await_parent();
     // A process of the prefix asks the same way, over this one's station.

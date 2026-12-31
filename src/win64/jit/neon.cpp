@@ -2,6 +2,7 @@
 
 #include "win64/jit/a64.hpp"
 #include "win64/jit/block.hpp"
+#include "win64/jit/regs.hpp"
 #include "win64/x64/simd.hpp"
 
 #include <algorithm>
@@ -23,6 +24,7 @@ constexpr U vector_at(unsigned reg, unsigned half) {
 }
 
 void load_vector(Code& a, U v, U base, U offset, U bits = 128) {
+    if (a.vectors && a.vectors->load(v, base, offset)) return;
     if (bits == 8) a.mem(0x3d400000, v, base, offset, 1);
     else if (bits == 16) a.mem(0x7d400000, v, base, offset, 2);
     else if (bits == 32) a.mem(0xbd400000, v, base, offset, 4);
@@ -31,11 +33,22 @@ void load_vector(Code& a, U v, U base, U offset, U bits = 128) {
 }
 
 void store_vector(Code& a, U v, U base, U offset, U bits = 128) {
+    if (a.vectors && a.vectors->store(v, base, offset)) return;
     if (bits == 8) a.mem(0x3d000000, v, base, offset, 1);
     else if (bits == 16) a.mem(0x7d000000, v, base, offset, 2);
     else if (bits == 32) a.mem(0xbd000000, v, base, offset, 4);
     else if (bits == 64) a.mem(0xfd000000, v, base, offset, 8);
     else a.mem(0x3d800000, v, base, offset, 16);
+}
+
+// Guest GPR operands are in their pins, except R10..R15.
+void load_gpr(Code& a, U v, U cpu, U guest, U bits) {
+    if (regs::pinned(guest)) a.fmov_to_vector(v, regs::pin(guest), bits == 64);
+    else load_vector(a, v, cpu, offsetof(Cpu,gpr) + 8*guest, bits);
+}
+void store_gpr(Code& a, U rs, U cpu, U guest) {
+    if (regs::pinned(guest)) a.mov(regs::pin(guest), rs);
+    else a.store(rs, cpu, offsetof(Cpu,gpr) + 8*guest);
 }
 
 // Each half of a 256-bit operation uses v0 = first source, v1 = second
@@ -269,7 +282,7 @@ bool packed_strings(const Decoded& d) {
 // Keep the pattern and text in v4/v5, lengths in x13/x14 and validity
 // masks in v6/v7. x11 is the capacity in elements. Explicit lengths use
 // unsigned magnitudes so even INT_MIN clamps to a full vector.
-void string_lengths(Code& a, const Decoded& d, U cpu, bool words) {
+void string_lengths(Code& a, const Decoded& d, [[maybe_unused]] U cpu, bool words) {
     a.imm(11,words ? 8 : 16);
     for (U i = 0; i < 2; ++i) {
         const U length = 13 + i;
@@ -282,7 +295,7 @@ void string_lengths(Code& a, const Decoded& d, U cpu, bool words) {
             a.emit(0xdac01120 | length); // CLZ
             if (words) a.extract(length,length,5,1);
         } else {
-            a.load(length,cpu,offsetof(Cpu,gpr) + 8*(i ? Rdx : Rax));
+            a.mov(length,regs::pin(i ? Rdx : Rax));
             if (!d.rex_w) a.extract(length,length,32,0,true);
             a.emit(0xf100001f | (length << 5)); // CMP length,#0
             a.emit(0xda805400 | (length << 16) | (length << 5) | length); // CNEG length,length,MI
@@ -388,7 +401,7 @@ void string_comparison(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t&
             a.emit(0xdac01129); // CLZ x9,x9
         }
         a.emit(0x9a8b1129); // CSEL x9,x9,x11,NE from the mask test
-        a.store(9,cpu,offsetof(Cpu,gpr)+8*Rcx);
+        store_gpr(a,9,cpu,Rcx);
     } else {
         if (!(control & 64)) {
             a.emit(0x9e670180); // FMOV d0,x12
@@ -557,8 +570,9 @@ U prepare_count(Code& a, const Decoded& d) {
 }
 
 void count_shift(Code& a, const Decoded& d, U cpu, U frame) {
-    if (d.src.kind == Kind::Mem) a.load(9,frame,scratch);
-    else a.load(9,cpu,vector_at(d.src.reg,0));
+    if (d.src.kind == Kind::Mem) load_vector(a,1,frame,scratch);
+    else load_vector(a,1,cpu,vector_at(d.src.reg,0));
+    a.fmov_from_vector(9,1);
     const auto instruction = prepare_count(a,d);
     for (U half = 0; half < d.vector_bits/128u; ++half) {
         load_vector(a,0,cpu,vector_at(d.vex ? d.vvvv : d.dst.reg,half));
@@ -800,7 +814,7 @@ void mmx(Code& a, const Decoded& d, U cpu, U frame) {
     const auto& dst = d.dst;
     if (src.kind == Kind::Mmx) load_vector(a,1,cpu,mm_at(src.reg),64);
     else if (src.kind == Kind::Xmm) load_vector(a,1,cpu,vector_at(src.reg,0),64);
-    else if (src.kind == Kind::Reg) load_vector(a,1,cpu,offsetof(Cpu,gpr) + 8*src.reg,src.width);
+    else if (src.kind == Kind::Reg) load_gpr(a,1,cpu,src.reg,src.width);
     else load_vector(a,1,frame,scratch,src.width);
     if (dst.kind == Kind::Mmx) {
         U value = 1;
@@ -818,12 +832,12 @@ void mmx(Code& a, const Decoded& d, U cpu, U frame) {
     else if (dst.kind == Kind::Reg) {
         if (d.variant == 0xd7) {
             movemask(a,0);
-            a.store(12,cpu,offsetof(Cpu,gpr) + 8*dst.reg);
+            store_gpr(a,12,cpu,dst.reg);
             return;
         }
         if (d.variant == 0xc5) a.emit(0x0e023c29 | (U(d.aux.imm & 3) << 18)); // UMOV w9,v1.H[i]
         else a.emit(dst.width == 64 ? 0x9e660029 : 0x1e260029); // FMOV x9,d1 or w9,s1
-        a.store(9,cpu,offsetof(Cpu,gpr) + 8*dst.reg);
+        store_gpr(a,9,cpu,dst.reg);
     } else store_vector(a,1,frame,scratch,dst.width);
 }
 
@@ -859,7 +873,7 @@ bool neon_supported(const Decoded& d) {
     }
 }
 
-// x2 is the transfer descriptor. Read the full mask before a load can
+// x0 is the transfer descriptor. Read the full mask before a load can
 // overwrite it, including VPMASKMOVD ymm0,ymm0,[base+index].
 void emit_vector_mask(Code& a, const Decoded& d, U cpu) {
     const auto width = masked_lane_bytes(d);
@@ -873,7 +887,7 @@ void emit_vector_mask(Code& a, const Decoded& d, U cpu) {
         if (width == 1) movemask(a,half);
         else floating_mask(a,width == 8,half);
     }
-    a.rr(0x2a000000 | (mask_shift << 10),2,2,12); // ORR x2,x2,x12,LSL #16
+    a.rr(0x2a000000 | (mask_shift << 10),0,0,12); // ORR x0,x0,x12,LSL #16
 }
 
 unsigned vector_access(const Decoded& d, const Operand& m) {
@@ -929,6 +943,15 @@ void vector_memory(Frame* frame, Va address, unsigned access, Va rip) noexcept {
         *frame->error = std::current_exception();
         frame->failed = 1;
     }
+}
+
+U vector_word(const Decoded& d) {
+    return d.mmx() || saturating(d) ? 0 : binary_word(d);
+}
+
+bool keeps_vectors(const Decoded& d) {
+    return !d.mmx() && !neon_fp(d) && !packed_strings(d) && !masked_lane_bytes(d) &&
+        !(d.simd_map == 1 && (d.variant == 0xae || d.variant == 0x77));
 }
 
 bool simd_touches_flags(const Decoded& d) {
@@ -1010,7 +1033,7 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_
             load_vector(a,0,cpu,vector_at(first,half));
         }
         if (src.kind == Kind::Xmm) load_vector(a,1,cpu,vector_at(src.reg,half));
-        else if (src.kind == Kind::Reg) load_vector(a,1,cpu,offsetof(Cpu,gpr) + 8*src.reg,src.width);
+        else if (src.kind == Kind::Reg) load_gpr(a,1,cpu,src.reg,src.width);
         else load_vector(a,1,frame,scratch + 16 * half,src.width);
 
         if (mask) {
@@ -1023,11 +1046,11 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_
         if (dst.kind == Kind::Xmm) store_vector(a,0,cpu,vector_at(dst.reg,half));
         else if (dst.kind == Kind::Reg) {
             a.emit(dst.width == 64 ? 0x9e660009 : 0x1e260009); // FMOV x9,d0 or w9,s0
-            a.store(9,cpu,offsetof(Cpu,gpr) + 8*dst.reg);
+            store_gpr(a,9,cpu,dst.reg);
         } else store_vector(a,0,frame,scratch + 16 * half,dst.width);
     }
     if (saturating(d)) a.emit(0xd51b442b); // MSR FPSR,x11
-    if (mask) a.store(12,cpu,offsetof(Cpu,gpr) + 8*dst.reg);
+    if (mask) store_gpr(a,12,cpu,dst.reg);
     if (dst.kind == Kind::Xmm) {
         if (d.vector_bits == 256) ymm_hi_zero &= ~static_cast<std::uint16_t>(1u << dst.reg);
         else if (d.vex && d.vector_bits == 128) zero_ymm_hi(a, cpu, dst.reg, ymm_hi_zero);

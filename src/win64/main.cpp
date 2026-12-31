@@ -3,11 +3,14 @@
 #include "win64/host/darwin/time_zone.hpp"
 
 #include <charconv>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <optional>
 #include <string_view>
 #include <vector>
+
+#include <unistd.h>
 
 namespace {
 using namespace transmute::win64;
@@ -527,7 +530,16 @@ int run(int argc, char** argv) {
         tree.append(runtime.statistics().children);
         runtime.leave(code);
         report_child_exit(code,tree);
-        return static_cast<int>(code & 255);
+        // The Runtime ends normally: open files, pipes, sections and sockets
+        // clean up after themselves. Then nothing is left but the static
+        // objects of this program and the system's frameworks.
+        owned.reset();
+        teardown.reset();
+        profile.reset();
+        std::cout.flush();
+        std::cerr.flush();
+        std::fflush(nullptr);
+        _exit(static_cast<int>(code & 255));
     } catch (const std::exception& error) {
         teardown.emplace(profiler.teardown);
         if (profile) profile->collect(runtime,std::nullopt);

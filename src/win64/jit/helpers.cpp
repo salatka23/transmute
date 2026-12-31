@@ -96,7 +96,56 @@ Va flags(Va old, unsigned tag, Va a, Va b, Va result) {
     return (old & ~changed) | (next & changed);
 }
 
+Va apply(Va old, Va tag, Va lhs, Va rhs, Va carry) {
+    if (tag & flag_immediate) rhs = static_cast<Va>(static_cast<std::int32_t>(tag >> 16));
+    const auto op = static_cast<Op>((tag >> flag_op) & 255);
+    const unsigned bits = 8u << (tag & flag_width), form = tag & flag_form;
+    const unsigned call = (static_cast<unsigned>(op) << 8) | bits;
+    const Va mask = bits == 64 ? ~Va{0} : (Va{1} << bits) - 1;
+    switch (op) {
+    case Op::Simd: { // an FCMP: less, equal, greater or unordered
+        const auto nzcv = lhs >> 28;
+        return (old & ~Va{0x8d5}) | (nzcv & 1 ? 0x45 : nzcv & 4 ? 0x40 : nzcv & 8 ? 1 : 0);
+    }
+    case Op::Inc: case Op::Dec: return flags(old,call,op == Op::Inc ? lhs - 1 : lhs + 1,1,lhs);
+    case Op::Mul: return (old & ~(cf | of)) | (lhs & mask ? cf | of : 0); // the high half
+    case Op::Bt: return (old & ~cf) | (lhs & cf);
+    case Op::Add: case Op::Sub: case Op::Cmp: case Op::Neg: {
+        rhs &= mask;
+        const bool plus = op == Op::Add;
+        if (form == flag_result) return flags(old,call,plus ? lhs - rhs : lhs + rhs,rhs,lhs);
+        return flags(old,call,lhs,rhs,plus ? lhs + rhs : lhs - rhs);
+    }
+    case Op::Adc: case Op::Sbb:
+        old = (old & ~cf) | carry;
+        rhs &= mask;
+        return flags(old,call,op == Op::Adc ? lhs - rhs - carry : lhs + rhs + carry,rhs,lhs);
+    case Op::Imul: return flags(old,call,lhs,rhs & mask,lhs * rhs);
+    case Op::Rol: case Op::Ror: return flags(old,call,0,rhs,lhs);
+    case Op::Shl: case Op::Shr: case Op::Sar: {
+        const auto a = lhs & mask;
+        rhs &= bits == 64 ? 63 : 31;
+        const auto value = op == Op::Shl ? a << rhs : op == Op::Shr ? a >> rhs :
+            static_cast<Va>(std::bit_cast<std::int64_t>(a << (64 - bits)) >> (64 - bits) >> rhs);
+        return flags(old,call,a,rhs,value);
+    }
+    default: return flags(old,call,0,0,lhs); // logic
+    }
+}
+
 } // namespace
+
+// The block can hold a flag operation in registers until something reads the
+// flags or leaves. Most are overwritten before that and never get here.
+void settle_flags(Frame* f, Cpu* cpu) noexcept {
+    auto& s = f->state;
+    if (!s.tag) return;
+    // ADC and SBB replace every flag. As the only operation they have their
+    // incoming carry in base_lhs, below another one in base_carry.
+    if (s.tag & flag_based) cpu->rflags = apply(cpu->rflags,s.base_tag,s.base_lhs,s.base_rhs,s.base_carry);
+    cpu->rflags = apply(cpu->rflags,s.tag,s.lhs,s.rhs,s.base_lhs);
+    s.tag = 0;
+}
 
 void Frame::reset_fast_io() noexcept {
     load = transmute::win64::jit::load;
@@ -108,7 +157,7 @@ Frame frame(Memory& memory, std::exception_ptr& error, Va budget) {
     const auto flat = memory.flat();
     f.flat_base = flat.base;
     f.flat_table = flat.table;
-    f.flat_slow = chain_stubs().flat_slow;
+    f.stubs = &chain_stubs();
     return f;
 }
 

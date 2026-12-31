@@ -53,6 +53,12 @@ std::string key(std::string_view name) {
     return result;
 }
 
+// KernelBase, or kernel32 in the place of a core API set.
+bool core_host(std::string_view dll, std::string_view library) {
+    return library == "kernelbase.dll" ||
+        (library == "kernel32.dll" && lower(dll).starts_with("api-ms-win-core-"));
+}
+
 bool system_library(std::string_view name) {
     constexpr std::string_view native[]{
         "kernel32.dll", "kernelbase.dll", "ntdll.dll", "msvcrt.dll", "ucrtbase.dll",
@@ -94,11 +100,9 @@ std::string automation_ordinal(unsigned ordinal) {
 // api-ms-win-core-processthreads, for example). kernel32 itself keeps its
 // own, smaller export table.
 bool Runtime::kernelbase_advapi(std::string_view dll, std::string_view name) {
+    if (name.empty()) return false;
     const auto library = key(dll);
-    const bool host = library == "kernelbase.dll" ||
-        (library == "kernel32.dll" && lower(dll).starts_with("api-ms-win-core-"));
-    return host && !name.empty() && !system_export(library,name) &&
-           system_export("advapi32.dll",name);
+    return core_host(dll,library) && !system_export(library,name) && system_export("advapi32.dll",name);
 }
 
 // ntdll, kernel32 and KernelBase are mapped into every Windows process,
@@ -218,7 +222,7 @@ void Runtime::notify(GuestThread& t, Module& m, unsigned reason, bool terminatin
 }
 
 // Maps an image at its preferred base, or elsewhere when that is taken.
-Va Runtime::map_image(const PeImage& image, const std::string& name) {
+Va Runtime::map_image(PeImage& image, const std::string& name) {
     auto base = image.preferred_base();
     auto free_at = [&](Va address) {
         if (address < 0x10000 || address >= service_base || image.size() > service_base - address) return false;
@@ -238,6 +242,7 @@ Va Runtime::map_image(const PeImage& image, const std::string& name) {
     if (options_.trace) std::fprintf(stderr,"  map %s at 0x%llx size 0x%llx\n",name.c_str(),
         static_cast<unsigned long long>(base),static_cast<unsigned long long>(image.size()));
     image.map(memory_,base);
+    image.release_file();
     vm_.register_image(base,image.size());
     return base;
 }
@@ -370,11 +375,17 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
             ~Restore() { where = std::move(before); }
         } restore{beside_,beside_};
         if (!importer) beside_ = main ? LibraryPaths::Beside{} : LibraryPaths::beside(requested,current.path,search_flags);
+        // The imports of one library follow each other. No guest code runs
+        // before all are bound, so the library that was found stays.
+        struct { std::string_view dll; Va base{}; bool core{}; } library;
         current.image->bind_imports(memory_,base,[&](const PeImport& entry) {
             const auto& dll = entry.dll;
             const auto& symbol = entry.symbol;
             const auto ordinal = entry.ordinal;
-            const auto target = load(t,kernelbase_advapi(dll,symbol) ? "advapi32.dll" : dll,false,false,0,&current);
+            if (library.dll != dll) library = {dll,0,core_host(dll,key(dll))};
+            const bool advapi = library.core && kernelbase_advapi(dll,symbol);
+            if (!advapi && !library.base) library.base = load(t,dll,false,false,0,&current);
+            const auto target = advapi ? load(t,"advapi32.dll",false,false,0,&current) : library.base;
             const auto result = resolve(t,target,symbol,ordinal,true,0,entry.hint);
             if (!result) {
                 const auto item = symbol.empty() ? "#" + std::to_string(ordinal) : std::string(symbol);
@@ -561,6 +572,10 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
         }
         return resolve(t,target,name,number,binding,depth+1);
     }
+    // Many modules import the same names, and the classification searches
+    // the tables of every service.
+    if (const auto known = mod.resolved.find(symbol); known != mod.resolved.end())
+        return binding || known->second.available ? known->second.address : 0;
     const auto entry = classify_import(mod.name,symbol,ordinal);
     const auto& name = entry.target;
     if (entry.kind == ImportBinding::Data)
@@ -571,12 +586,14 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     // publish that slot as an export to a dynamic caller.
     const bool available = entry.kind == ImportBinding::Service;
     if (!binding && !available) return 0;
-    if (auto existing = mod.symbols.find(name); existing != mod.symbols.end()) return existing->second;
+    auto existing = mod.symbols.find(name);
     // The guest can only reach a named native service through a registered
     // slot. Unimplemented static imports fail at first use with the full name.
-    const Va address = register_service(entry.library,name,!available);
-    mod.symbols.emplace(name,address);
-    return address;
+    if (existing == mod.symbols.end())
+        existing = mod.symbols.emplace(name,register_service(entry.library,name,!available)).first;
+    // Every ordinal has the same, empty name.
+    if (!symbol.empty()) mod.resolved.emplace(symbol,Module::Resolved{existing->second,available});
+    return existing->second;
 }
 
 Va Runtime::register_service(std::string_view library, std::string_view name, bool unavailable) {

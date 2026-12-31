@@ -1,7 +1,7 @@
 #include "win64/jit/neon.hpp"
 
 #include "win64/jit/a64.hpp"
-#include "win64/jit/block.hpp"
+#include "win64/jit/chain.hpp"
 #include "win64/x64/simd.hpp"
 
 #include <bit>
@@ -214,6 +214,16 @@ void packed_convert(Code& a, U tag, U half) {
     }
 }
 
+// fp_status(Frame, Cpu, tag, x10, sp + result) with the guest registers in Cpu.
+void call_status(Code& a, U tag, U result, U frame) {
+    a.imm(9,tag);
+    a.offset(11,31,result);
+    a.load(16,frame,offsetof(Frame,fp_status));
+    a.load(17,frame,offsetof(Frame,stubs));
+    a.load(17,17,offsetof(ArenaStubs,cpu_call));
+    a.call(17);
+}
+
 // The dot-product temporary contains results, products, first pair sums
 // (32 bytes each) and an immediate. Nothing is visible before commit_fp.
 constexpr unsigned product_at = 32, pairs_at = 64, mask_at = 96;
@@ -228,7 +238,7 @@ void dot_multiply(Code& a, const Decoded& d, bool wide, U half) {
     a.emit(wide ? 0x6e61dc00 : 0x6e21dc00); // FMUL v0,v0,v1
     a.mem(0x3d800000,0,31,product_at+half*16,16);
 }
-void dot_add(Code& a, U tag, U cpu, U frame) {
+void dot_add(Code& a, U tag, U frame) {
     const bool wide = tag & binary64;
     const auto intermediate = [&] {
         const auto skip = a.mark();
@@ -249,13 +259,8 @@ void dot_add(Code& a, U tag, U cpu, U frame) {
     a.store(15,31,32);
     a.emit(0xd51b440a); // MSR FPCR,x10
     a.emit(0xd51b442b); // MSR FPSR,x11
-    a.mov(0,frame);
-    a.mov(1,cpu);
-    a.imm(2,tag | fused); // private pre-addition phase
-    a.mov(3,16);
-    a.offset(4,31,48);
-    a.load(16,frame,offsetof(Frame,fp_status));
-    a.call(16);
+    a.mov(10,16);
+    call_status(a,tag | fused,48,frame); // private pre-addition phase
     a.load(15,31,32);
     a.emit(0xa94143ec); // LDP x12,x16,[sp,#16]
     a.emit(0xa8c32fea); // LDP x10,x11,[sp],#48
@@ -683,597 +688,166 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result, bool un
     return raised;
 }
 
-// Small local A64 encoding helpers for the Default-MXCSR FP fast path.
-constexpr U enc_b() { return 0x14000000u; }
-constexpr U enc_cbz(U rt, bool wide = true) { return (wide ? 0xb4000000u : 0x34000000u) | rt; }
-constexpr U enc_cbnz(U rt, bool wide = true) { return (wide ? 0xb5000000u : 0x35000000u) | rt; }
-constexpr U enc_tbnz(U rt, U bit) { return ((bit >> 5) << 31) | 0x37000000u | ((bit & 31u) << 19) | rt; }
-constexpr U enc_b_cond(U cc) { return 0x54000000u | (cc & 15u); }
-constexpr U enc_movi_zero(U vd) { return 0x6f00e400u | vd; } // MOVI Vd.2D, #0
-constexpr U enc_mvni_zero(U vd) { return 0x6f000400u | vd; } // MVNI Vd.4S, #0 (all ones = -1)
-constexpr U enc_shl_1(U vd, U vn, bool wide, bool quad) {
-    return (quad ? 0x4f005400u : 0x0f005400u) | (wide ? 0x00410000u : 0x00210000u) | (vn << 5) | vd;
-}
-constexpr U enc_ushr_exp(U vd, U vn, bool wide, bool quad) {
-    return (quad ? 0x6f000400u : 0x2f000400u) | (wide ? 0x004b0000u : 0x00280000u) | (vn << 5) | vd;
-}
-constexpr U enc_cmeq_zero(U vd, U vn, bool wide, bool quad) {
-    return (quad ? 0x4ea09800u : 0x0ea09800u) | (wide ? 0x00400000u : 0u) | (vn << 5) | vd;
-}
-constexpr U enc_cmhi(U vd, U vn, U vm, bool wide, bool quad) {
-    return (quad ? 0x6ea03400u : 0x2ea03400u) | (wide ? 0x00400000u : 0u) | (vm << 16) | (vn << 5) | vd;
-}
-constexpr U enc_vadd_4s(U vd, U vn, U vm) { return 0x4ea08400u | (vm << 16) | (vn << 5) | vd; }
-constexpr U enc_vumin_4s(U vd, U vn, U vm) { return 0x6ea06c00u | (vm << 16) | (vn << 5) | vd; }
-constexpr U enc_vuminv_4s(U sd, U vn) { return 0x6eb1a800u | (vn << 5) | sd; }
-constexpr U enc_vumaxv_4s(U sd, U vn) { return 0x6eb0a800u | (vn << 5) | sd; }
-constexpr U enc_vand(U vd, U vn, U vm, bool quad) {
-    return (quad ? 0x4e201c00u : 0x0e201c00u) | (vm << 16) | (vn << 5) | vd;
-}
-constexpr U enc_vorr(U vd, U vn, U vm, bool quad) {
-    return (quad ? 0x4ea01c00u : 0x0ea01c00u) | (vm << 16) | (vn << 5) | vd;
-}
-constexpr U enc_vorn(U vd, U vn, U vm, bool quad) {
-    return (quad ? 0x4ee01c00u : 0x0ee01c00u) | (vm << 16) | (vn << 5) | vd;
-}
-constexpr U enc_vmov(U vd, U vn) { return enc_vorr(vd, vn, vn, true); }
-constexpr U enc_fcmeq(U vd, U vn, U vm, bool wide, bool quad) {
-    return (quad ? 0x4e20e400u : 0x0e20e400u) | (wide ? 0x00400000u : 0u) | (vm << 16) | (vn << 5) | vd;
-}
-constexpr U enc_zip1(U vd, U vn, U vm, bool wide, bool quad) {
-    return (quad ? 0x4e803800u : 0x0e803800u) | (wide ? 0x00400000u : 0u) | (vm << 16) | (vn << 5) | vd;
-}
-constexpr U enc_ins_elem0(U vd, U dst_lane, U vn, bool wide) {
-    const U imm5 = (dst_lane << (wide ? 4u : 3u)) | (wide ? 8u : 4u);
-    return 0x6e000400u | (imm5 << 16) | (vn << 5) | vd;
-}
-constexpr U enc_fmov_w_s(U rd, U sn) { return 0x1e260000u | (sn << 5) | rd; }
-constexpr U enc_fmov_x_d(U rd, U dn) { return 0x9e660000u | (dn << 5) | rd; }
-constexpr U enc_dup_2d(U vd, U rn) { return 0x4e080c00u | (rn << 5) | vd; }
-constexpr U enc_and_w_0f(U rd, U rn) { return 0x12000c00u | (rn << 5) | rd; } // AND Wd, Wn, #0x0f
-constexpr U enc_orr_w_20(U rd, U rn) { return 0x321b0000u | (rn << 5) | rd; } // ORR Wd, Wn, #0x20
-constexpr U enc_movn_w_00ffffff(U rd) { return 0x12bfe000u | rd; } // MOVN Wd, #0xff00, LSL #16
-constexpr U enc_cmp_w(U rn, U rm) { return 0x6b00001fu | (rm << 16) | (rn << 5); }
-constexpr U enc_csel_w(U rd, U rn, U rm, U cc) { return 0x1a800000u | (rm << 16) | (cc << 12) | (rn << 5) | rd; }
-constexpr U enc_csinc_w(U rd, U rn, U rm, U cc) { return 0x1a800400u | (rm << 16) | (cc << 12) | (rn << 5) | rd; }
-constexpr U enc_bic_x(U rd, U rn, U rm) { return 0x8a200000u | (rm << 16) | (rn << 5) | rd; }
+} // namespace
 
-bool fast_path_eligible(const Decoded& d, U tag) {
-    if (d.mmx()) return false;
-    if ((tag & dot_product) == dot_product) return false;
-    if ((tag & binary16) == binary16) return false;
-    if ((tag & round_integral) && !(d.aux.imm & 4) && (d.aux.imm & 3)) return false;
+bool fp_direct(const Decoded& d) {
+    if (!neon_fp(d) || d.mmx() || vector_half(d)) return false;
+    const auto op = d.variant & 255;
+    if (d.simd_map == 2) return (d.variant & 15) >= 8; // no alternating signs
+    if (d.simd_map == 3) {
+        if (d.variant == 0x6640 || d.variant == 0x6641) return false;
+        // FRINTM, P and Z ignore FPCR but cannot report precision.
+        return (d.aux.imm & 4) || !(d.aux.imm & 3) || (d.aux.imm & 8);
+    }
+    if (op == 0xd0) return false;
+    if (op == 0xc2) {
+        // FCMEQ stays quiet for a quiet NaN, where some VEX predicates signal.
+        // The constant predicates 11 and 15 compare nothing.
+        const auto predicate = d.aux.imm & (d.vex ? 31 : 7);
+        if ((predicate & 11) == 11) return false;
+        const bool equality = !(predicate & 8) && ((predicate & 3) == 0 || (predicate & 3) == 3);
+        return !(equality && (descriptor(d) & signal_quiet_nan));
+    }
     return true;
 }
 
-struct FastPatch {
-    std::vector<std::size_t> slow19, slow14, done26, done19, done14;
-};
-
-void emit_zero_ymm_hi(Code& a, U cpu, U dest) {
-    a.emit(enc_movi_zero(4));
-    a.mem(0x3d800000u, 4, cpu, vector_at(dest, 1), 16);
+FpShape fp_shape(const Decoded& d) {
+    const auto tag = descriptor(d);
+    FpShape s;
+    s.scalar = tag & scalar;
+    s.wide = tag & binary64;
+    s.wide_result = tag & change_precision ? !s.wide : s.wide;
+    s.fused = tag & fused;
+    s.compares = tag & compare;
+    s.reads_first = !(tag & (square_root | to_integer | from_integer | change_precision |
+                             round_integral | packed_integer));
+    s.to_gpr = tag & to_integer;
+    s.from_gpr = (tag & from_integer) && s.scalar && d.src.kind != Kind::Mem;
+    s.gpr64 = tag & integer64;
+    s.half_source = d.variant == 0x005a || d.variant == 0xf3e6;
+    s.half_result = !s.scalar && s.wide && (tag & (packed_integer | change_precision));
+    s.never_raises = d.variant == 0xf3e6 || ((tag & from_integer) && s.scalar && s.wide && !s.gpr64);
+    s.checks_nan = s.fused;
+    return s;
 }
 
-void emit_commit_scalar(Code& a, U tag, U cpu, U dest, U merge, bool out_wide) {
-    if (!(tag & vex) || dest == merge) {
-        a.mem(out_wide ? 0xfd000000u : 0xbd000000u, 2, cpu, vector_at(dest, 0), out_wide ? 8 : 4);
-    } else {
-        a.mem(0x3dc00000u, 4, cpu, vector_at(merge, 0), 16);
-        a.emit(enc_ins_elem0(4, 0, 2, out_wide));
-        a.mem(0x3d800000u, 4, cpu, vector_at(dest, 0), 16);
+void emit_fp_direct(Code& a, const Decoded& d, const FpOperands& v) {
+    const auto tag = descriptor(d);
+    const auto op = d.variant & 255;
+    const bool one = tag & scalar, wide = tag & binary64;
+    const U type = wide ? 1u << 22 : 0;
+    const auto unary = [&](U word, U rd, U rn) { a.emit(word | type | (rn << 5) | rd); };
+    const auto binary = [&](U word, U rd, U rn, U rm) { a.emit(word | type | (rm << 16) | (rn << 5) | rd); };
+    // Temporaries that no cached value occupies.
+    constexpr U t0 = 16, t1 = 17;
+
+    if (tag & fused) {
+        const U x = tag & order_132 ? v.third : v.first;
+        const U y = tag & order_213 ? v.third : v.second;
+        const U z = tag & order_132 ? v.first : tag & order_213 ? v.second : v.third;
+        const bool minus_product = (d.variant & 15) >= 12, minus_addend = d.variant & 2;
+        if (one) { // FMADD, FMSUB (z - xy), FNMADD (-z - xy) or FNMSUB (xy - z)
+            const U word = 0x1f000000 | (minus_addend ? 1u << 21 : 0) |
+                (minus_product != minus_addend ? 1u << 15 : 0);
+            return binary(word | (z << 10), v.rd, x, y);
+        }
+        if (minus_addend) unary(0x6ea0f800,v.rd,z); // FNEG
+        else a.mov_v(v.rd,z);
+        return binary(minus_product ? 0x4ea0cc00 : 0x4e20cc00,v.rd,x,y); // FMLS or FMLA
     }
-    if (tag & vex) emit_zero_ymm_hi(a, cpu, dest);
-}
-
-// Fast-path exit when x3 holds FPSR with (x3 & 0x0f) == 0 (either 0 or IXC=0x10).
-// Preserves host FPSR == 0 without MSR when exact, and updates MXCSR.PE when IXC.
-void emit_inexact_tail(Code& a, U cpu, FastPatch& p) {
-    p.done19.push_back(a.mark());
-    a.emit(enc_cbz(3)); // CBZ x3, done (exact: 0 MSR, 0 MXCSR write)
-    a.emit(0xd51b443fu); // MSR FPSR, xzr (restore host FPSR = 0)
-    p.done14.push_back(a.mark());
-    a.emit(enc_tbnz(13, 5)); // TBNZ w13, #5, done (MXCSR.PE already set)
-    a.emit(enc_orr_w_20(13, 13)); // ORR w13, w13, #0x20
-    a.mem(0xb9000000u, 13, cpu, offsetof(Cpu, mxcsr), 4);
-    p.done26.push_back(a.mark());
-    a.emit(enc_b());
-}
-
-// Default-MXCSR (0x1f80 | flags) + host FPCR==0 + host FPSR==0 fast path.
-// Preserves x10 (FPCR), x11 (FPSR), w13 (mxcsr) and leaves Cpu/Frame unmodified
-// until every input/NaN/FPSR guard passes; any special case branches to slow_path.
-void emit_fast_fp(Code& a, const Decoded& d, U tag, U word, U cpu, U frame, FastPatch& p) {
-    const U dest = tag & 15u;
-    const U first = (tag >> 4) & 15u;
-    const bool wide = (tag & binary64) != 0;
-    const bool is_scalar = (tag & scalar) != 0;
-    const bool is_ymm = (tag & ymm) != 0;
-    const bool memory = (tag & memory_operand) != 0;
-    const U source = memory ? frame : cpu;
-    const U halves = is_ymm ? 2u : 1u;
-
-    // 1. Scalar flag compare: UCOMISS/UCOMISD/COMISS/COMISD
-    if (tag & compare) {
-        a.mem(wide ? 0xfd400000u : 0xbd400000u, 0, cpu, vector_at(first, 0), wide ? 8 : 4);
-        const U off = memory ? offsetof(Frame, vector_scratch) : vector_at(d.src.reg, 0);
-        a.mem(wide ? 0xfd400000u : 0xbd400000u, 1, source, off, wide ? 8 : 4);
-        // Check both scalar inputs for subnormal (x86 DE).
-        a.emit(enc_zip1(4, 0, 1, wide, wide));
-        a.emit(enc_shl_1(16, 4, wide, wide));
-        a.emit(enc_ushr_exp(17, 16, wide, wide));
-        a.emit(enc_cmeq_zero(17, 17, wide, wide));
-        a.emit(enc_vand(6, 16, 17, wide));
-        if (!wide) {
-            a.emit(enc_fmov_x_d(9, 6));
-            p.slow19.push_back(a.mark());
-            a.emit(enc_cbnz(9));
-        } else {
-            a.emit(enc_vumaxv_4s(16, 6));
-            a.emit(enc_fmov_w_s(9, 16));
-            p.slow19.push_back(a.mark());
-            a.emit(enc_cbnz(9, false));
-        }
-        a.emit(word); // FCMP / FCMPE
-        p.slow19.push_back(a.mark());
-        a.emit(enc_b_cond(6)); // B.VS slow_path (unordered / NaN)
-        // Ordered result: Z -> 0x40, N -> 0x01, else 0x00. FPSR untouched (still 0).
-        a.imm(9, 0x40);
-        a.emit(enc_csel_w(9, 9, 31, 0));  // EQ -> 0x40, else 0
-        a.emit(enc_csinc_w(9, 9, 9, 5));  // !PL (MI) -> +1
-        a.load(12, cpu, offsetof(Cpu, rflags));
-        a.imm(14, 0x8d5);
-        a.emit(enc_bic_x(12, 12, 14));
-        a.rr(0x2a000000u, 12, 12, 9);
-        a.store(12, cpu, offsetof(Cpu, rflags));
-        p.done26.push_back(a.mark());
-        a.emit(enc_b());
-        return;
-    }
-
-    // 2. Scalar FP -> GPR integer: CVTTSS2SI/CVTTSD2SI/CVTSS2SI/CVTSD2SI
-    if (tag & to_integer) {
-        const U off = memory ? offsetof(Frame, vector_scratch) : vector_at(d.src.reg, 0);
-        a.mem(wide ? 0xfd400000u : 0xbd400000u, 1, source, off, wide ? 8 : 4);
-        if ((d.variant & 255) == 0x2d) a.emit(wide ? 0x1e674021u : 0x1e274021u); // FRINTX
-        a.emit(word); // FCVTZS w9/x9, s1/d1
-        a.emit(0xd53b4423u); // MRS x3, FPSR
-        p.slow14.push_back(a.mark());
-        a.emit(enc_tbnz(3, 0)); // IOC -> indefinite & suppress PE on slow path
-        a.store(9, cpu, offsetof(Cpu, gpr) + 8 * dest);
-        emit_inexact_tail(a, cpu, p);
-        return;
-    }
-
-    // 3. Packed FP -> int32: CVTTPS2DQ/CVTPS2DQ/CVTTPD2DQ/CVTPD2DQ
-    if (tag & packed_integer) {
-        const bool truncate = (tag & truncate_packed) != 0;
-        for (U half = 0; half < halves; ++half) {
-            const U off = memory ? offsetof(Frame, vector_scratch) + 16 * half : vector_at(d.src.reg, half);
-            a.mem(0x3dc00000u, 1, source, off, 16);
-            if (!wide) {
-                const U out_v = (halves == 2 && half == 0) ? 7u : 0u;
-                if (!truncate) a.emit(0x6e219821u); // FRINTX v1.4S, v1.4S
-                a.emit(0x4ea1b820u | out_v); // FCVTZS v<out_v>.4S, v1.4S
-            } else {
-                const U out_v = half == 0 ? 7u : 2u;
-                if (!truncate) a.emit(0x6e619821u); // FRINTX v1.2D, v1.2D
-                a.emit(0x4ee1b820u); // FCVTZS v0.2D, v1.2D
-                a.emit(0x0ea12800u | out_v); // XTN v<out_v>.2S, v0.2D (zeros upper 64 bits)
-                a.emit(0x0f20a403u | (out_v << 5)); // SXTL v3.2D, v<out_v>.2S
-                if (half == 0) {
-                    a.emit(0x6ee08c65u); // CMEQ v5.2D, v3.2D, v0.2D
-                } else {
-                    a.emit(0x6ee08c63u); // CMEQ v3.2D, v3.2D, v0.2D
-                    a.emit(0x4e231ca5u); // AND v5.16B, v5.16B, v3.16B
-                }
-            }
-        }
-        a.emit(0xd53b4423u); // MRS x3, FPSR
-        if (wide) {
-            a.emit(0x6eb1a8a3u); // UMINV s3, v5.4S
-            a.emit(0x1e260069u); // FMOV w9, s3
-            a.add_imm(9, 9, 1, false);
-            a.rr(0x2a000000u, 12, 3, 9, false);
-            p.slow14.push_back(a.mark());
-            a.emit(enc_tbnz(12, 0));
-            if (is_ymm) {
-                a.emit(enc_zip1(7, 7, 2, true, true)); // pack both 64-bit int32 pairs into q7
-                a.mem(0x3d800000u, 7, cpu, vector_at(dest, 0), 16);
-                emit_zero_ymm_hi(a, cpu, dest);
-            } else {
-                a.mem(0x3d800000u, 7, cpu, vector_at(dest, 0), 16);
-                if (tag & vex) emit_zero_ymm_hi(a, cpu, dest);
-            }
-        } else {
-            p.slow14.push_back(a.mark());
-            a.emit(enc_tbnz(3, 0));
-            if (is_ymm) {
-                a.mem(0x3d800000u, 7, cpu, vector_at(dest, 0), 16);
-                a.mem(0x3d800000u, 0, cpu, vector_at(dest, 1), 16);
-            } else {
-                a.mem(0x3d800000u, 0, cpu, vector_at(dest, 0), 16);
-                if (tag & vex) emit_zero_ymm_hi(a, cpu, dest);
-            }
-        }
-        emit_inexact_tail(a, cpu, p);
-        return;
-    }
-
-    // 4. Integer -> FP: CVTSI2SS/SD, CVTDQ2PS/PD (never raises DE/IOC/OFC/UFC)
-    if (tag & from_integer) {
-        if (is_scalar) {
-            const U off = memory ? offsetof(Frame, vector_scratch) : offsetof(Cpu, gpr) + 8 * d.src.reg;
-            if (tag & integer64) a.load(9, source, off);
-            else a.mem(0xb9400000u, 9, source, off, 4);
-            a.emit(word); // SCVTF s2/d2, w9/x9
-            emit_commit_scalar(a, tag, cpu, dest, first, wide);
-            a.emit(0xd53b4423u); // MRS x3, FPSR
-            emit_inexact_tail(a, cpu, p);
-            return;
-        }
-        const bool widen = d.variant == 0xf3e6; // CVTDQ2PD (exact for all int32)
-        for (U half = 0; half < halves; ++half) {
-            const U off = memory ? offsetof(Frame, vector_scratch) + half * (widen ? 8u : 16u)
-                                 : (widen ? vector_at(d.src.reg, 0) + 8 * half : vector_at(d.src.reg, half));
-            a.mem(widen ? 0xfd400000u : 0x3dc00000u, 1, source, off, widen ? 8 : 16);
-            if (widen) a.emit(0x0f20a421u); // SSHLL v1.2D, v1.2S, #0
-            const U out_v = (halves == 2 && half == 0) ? 7u : 0u;
-            a.emit(word | out_v); // SCVTF v<out_v>.4S/2D, v1
-        }
-        if (is_ymm) {
-            a.mem(0x3d800000u, 7, cpu, vector_at(dest, 0), 16);
-            a.mem(0x3d800000u, 0, cpu, vector_at(dest, 1), 16);
-        } else {
-            a.mem(0x3d800000u, 0, cpu, vector_at(dest, 0), 16);
-            if (tag & vex) emit_zero_ymm_hi(a, cpu, dest);
-        }
-        if (widen) {
-            p.done26.push_back(a.mark());
-            a.emit(enc_b());
-        } else {
-            a.emit(0xd53b4423u); // MRS x3, FPSR
-            emit_inexact_tail(a, cpu, p);
-        }
-        return;
-    }
-
-    // 5. Integral rounding (RN / MXCSR mode): ROUNDSS/SD/PS/PD (no DE, no NaN rewrite)
     if (tag & round_integral) {
-        if (is_scalar) {
-            const U off = memory ? offsetof(Frame, vector_scratch) : vector_at(d.src.reg, 0);
-            a.mem(wide ? 0xfd400000u : 0xbd400000u, 1, source, off, wide ? 8 : 4);
-            a.emit(word); // FRINTI/FRINTX s2/d2, s1/d1
-            a.emit(0xd53b4423u); // MRS x3, FPSR
-            p.slow14.push_back(a.mark());
-            a.emit(enc_tbnz(3, 0)); // IOC (SNaN) -> slow path
-            emit_commit_scalar(a, tag, cpu, dest, first, wide);
-        } else {
-            for (U half = 0; half < halves; ++half) {
-                const U off = memory ? offsetof(Frame, vector_scratch) + 16 * half : vector_at(d.src.reg, half);
-                a.mem(0x3dc00000u, 1, source, off, 16);
-                const U out_v = (halves == 2 && half == 0) ? 7u : 0u;
-                a.emit(word | out_v);
-            }
-            a.emit(0xd53b4423u); // MRS x3, FPSR
-            p.slow14.push_back(a.mark());
-            a.emit(enc_tbnz(3, 0));
-            if (is_ymm) {
-                a.mem(0x3d800000u, 7, cpu, vector_at(dest, 0), 16);
-                a.mem(0x3d800000u, 0, cpu, vector_at(dest, 1), 16);
-            } else {
-                a.mem(0x3d800000u, 0, cpu, vector_at(dest, 0), 16);
-                if (tag & vex) emit_zero_ymm_hi(a, cpu, dest);
-            }
+        constexpr U scalars[]{0x1e244000,0x1e254000,0x1e24c000,0x1e25c000}; // FRINTN, M, P, Z
+        constexpr U vectors[]{0x4e218800,0x4e219800,0x4ea18800,0x4ea19800};
+        const bool quiet = d.aux.imm & 8, nearest = (d.aux.imm & 4) || !(d.aux.imm & 3);
+        if (!quiet) return unary(one ? 0x1e274000 : 0x6e219800,v.rd,v.second); // FRINTX
+        return unary((one ? scalars : vectors)[nearest ? 0 : d.aux.imm & 3],v.rd,v.second);
+    }
+    if (tag & lane_compare) {
+        constexpr U eq = 0x4e20e400, ge = 0x6e20e400, gt = 0x6ea0e400;
+        const U form = one ? 1u << 28 : 0;
+        const U predicate = d.aux.imm & (d.vex ? 15 : 7);
+        const U x = v.first, y = v.second;
+        switch (predicate) {
+        case 0: case 4: binary(eq | form,v.rd,x,y); break;
+        case 1: case 5: binary(gt | form,v.rd,y,x); break;
+        case 2: case 6: binary(ge | form,v.rd,y,x); break;
+        case 3: case 7:
+            binary(eq | form,t0,x,x);
+            binary(eq | form,t1,y,y);
+            a.emit(0x4e201c00 | (t1 << 16) | (t0 << 5) | v.rd); // AND, both ordered
+            break;
+        case 8: case 12:
+            binary(gt | form,t0,x,y);
+            binary(gt | form,t1,y,x);
+            a.emit(0x4ea01c00 | (t1 << 16) | (t0 << 5) | v.rd); // ORR, ordered and unequal
+            break;
+        case 9: case 13: binary(ge | form,v.rd,x,y); break;
+        default: binary(gt | form,v.rd,x,y); break; // 10, 14
         }
-        if (d.aux.imm & 8) { // FRINTI suppresses precision -> FPSR is still 0
-            p.done26.push_back(a.mark());
-            a.emit(enc_b());
-        } else {
-            emit_inexact_tail(a, cpu, p);
-        }
+        if ((predicate >= 3 && predicate <= 6) || (predicate >= 8 && predicate <= 10))
+            a.emit(0x6e205800 | (v.rd << 5) | v.rd); // MVN
         return;
     }
-
-    // 6. Precision change: CVTSS2SD, CVTSD2SS, CVTPS2PD, CVTPD2PS
+    if (tag & minmax) { // BSL selects the second source on equality
+        const bool minimum = op == 0x5d;
+        binary(0x6ea0e400 | (one ? 1u << 28 : 0),v.rd,minimum ? v.second : v.first,minimum ? v.first : v.second);
+        a.emit(0x6e601c00 | (v.second << 16) | (v.first << 5) | v.rd);
+        return;
+    }
+    if (tag & compare) return binary(op == 0x2f ? 0x1e202010 : 0x1e202000,0,v.first,v.second);
+    if (tag & to_integer) {
+        U source = v.second;
+        if (op == 0x2d) {
+            unary(0x1e274000,t0,source); // FRINTX rounds and reports precision
+            source = t0;
+        }
+        return unary(0x1e380000 | (tag & integer64 ? 1u << 31 : 0),v.rd,source); // FCVTZS
+    }
+    if (tag & from_integer) {
+        if (one && d.src.kind != Kind::Mem)
+            return unary(0x1e220000 | (tag & integer64 ? 1u << 31 : 0),v.rd,v.second); // SCVTF from a GPR
+        if (one) { // an integer from memory, already in the vector register
+            if (bool(tag & integer64) == wide) return unary(0x5e21d800,v.rd,v.second);
+            a.fmov_from_vector(9,v.second,tag & integer64);
+            return unary(0x1e220000 | (tag & integer64 ? 1u << 31 : 0),v.rd,9);
+        }
+        U source = v.second;
+        if (d.variant == 0xf3e6) { // SSHLL or SSHLL2
+            a.emit((v.half ? 0x4f20a400 : 0x0f20a400) | (source << 5) | v.rd);
+            source = v.rd;
+        }
+        return unary(0x4e21d800,v.rd,source);
+    }
+    if (tag & packed_integer) {
+        U source = v.second;
+        if (!(tag & truncate_packed)) {
+            unary(0x6e219800,t0,source); // FRINTX
+            source = t0;
+        }
+        unary(0x4ea1b800,v.rd,source); // FCVTZS
+        // SQXTN reports a doubleword that does not fit through FPSR.QC.
+        if (wide) a.emit(0x0ea14800 | (v.rd << 5) | v.rd);
+        return;
+    }
     if (tag & change_precision) {
-        if (is_scalar) {
-            const U off = memory ? offsetof(Frame, vector_scratch) : vector_at(d.src.reg, 0);
-            a.mem(wide ? 0xfd400000u : 0xbd400000u, 1, source, off, wide ? 8 : 4);
-            a.emit(enc_shl_1(16, 1, wide, wide));
-            a.emit(enc_ushr_exp(17, 16, wide, wide));
-            a.emit(enc_cmeq_zero(17, 17, wide, wide));
-            a.emit(enc_vand(6, 16, 17, wide));
-            a.emit(word); // FCVT d2,s1 or s2,d1
-            a.emit(0xd53b4423u); // MRS x3, FPSR
-            if (!wide) {
-                a.emit(enc_fmov_x_d(9, 6));
-                a.emit(enc_and_w_0f(12, 3));
-                a.rr(0x2a000000u, 9, 9, 12);
-                p.slow19.push_back(a.mark());
-                a.emit(enc_cbnz(9));
-            } else {
-                a.emit(enc_vumaxv_4s(16, 6));
-                a.emit(enc_fmov_w_s(9, 16));
-                a.emit(enc_and_w_0f(12, 3));
-                a.rr(0x2a000000u, 9, 9, 12, false);
-                p.slow19.push_back(a.mark());
-                a.emit(enc_cbnz(9, false));
-            }
-            emit_commit_scalar(a, tag, cpu, dest, first, !wide);
-            if (wide) emit_inexact_tail(a, cpu, p);
-            else {
-                p.done26.push_back(a.mark());
-                a.emit(enc_b());
-            }
-            return;
-        }
-        const bool widen = !wide; // 0x005a: CVTPS2PD; 0x665a: CVTPD2PS
-        for (U half = 0; half < halves; ++half) {
-            const U off = memory ? offsetof(Frame, vector_scratch) + half * (widen ? 8u : 16u)
-                                 : (widen ? vector_at(d.src.reg, 0) + 8 * half : vector_at(d.src.reg, half));
-            a.mem(widen ? 0xfd400000u : 0x3dc00000u, 1, source, off, widen ? 8 : 16);
-            a.emit(enc_shl_1(16, 1, wide, wide));
-            a.emit(enc_ushr_exp(17, 16, wide, wide));
-            a.emit(enc_cmeq_zero(17, 17, wide, wide));
-            a.emit(enc_vand(half == 0 ? 6u : 16u, 16, 17, wide));
-            if (half == 1) a.emit(enc_vorr(6, 6, 16, wide));
-            const U out_v = (halves == 2 && half == 0) ? 7u : 0u;
-            a.emit(word | out_v); // FCVTL .2D or FCVTN .2S
-        }
-        a.emit(0xd53b4423u); // MRS x3, FPSR
-        if (!wide) {
-            a.emit(enc_fmov_x_d(9, 6));
-            a.emit(enc_and_w_0f(12, 3));
-            a.rr(0x2a000000u, 9, 9, 12);
-            p.slow19.push_back(a.mark());
-            a.emit(enc_cbnz(9));
-        } else {
-            a.emit(enc_vumaxv_4s(16, 6));
-            a.emit(enc_fmov_w_s(9, 16));
-            a.emit(enc_and_w_0f(12, 3));
-            a.rr(0x2a000000u, 9, 9, 12, false);
-            p.slow19.push_back(a.mark());
-            a.emit(enc_cbnz(9, false));
-        }
-        if (widen) {
-            if (is_ymm) {
-                a.mem(0x3d800000u, 7, cpu, vector_at(dest, 0), 16);
-                a.mem(0x3d800000u, 0, cpu, vector_at(dest, 1), 16);
-            } else {
-                a.mem(0x3d800000u, 0, cpu, vector_at(dest, 0), 16);
-                if (tag & vex) emit_zero_ymm_hi(a, cpu, dest);
-            }
-            p.done26.push_back(a.mark());
-            a.emit(enc_b());
-        } else {
-            if (is_ymm) {
-                a.emit(enc_zip1(7, 7, 0, true, true));
-                a.mem(0x3d800000u, 7, cpu, vector_at(dest, 0), 16);
-                emit_zero_ymm_hi(a, cpu, dest);
-            } else {
-                a.mem(0x3d800000u, 0, cpu, vector_at(dest, 0), 16);
-                if (tag & vex) emit_zero_ymm_hi(a, cpu, dest);
-            }
-            emit_inexact_tail(a, cpu, p);
-        }
-        return;
+        if (one) return a.emit((wide ? 0x1e624000 : 0x1e22c000) | (v.second << 5) | v.rd); // FCVT
+        if (wide) return a.emit(0x0e616800 | (v.second << 5) | v.rd); // FCVTN
+        return a.emit((v.half ? 0x4e617800 : 0x0e617800) | (v.second << 5) | v.rd); // FCVTL or FCVTL2
     }
-
-    // 7. Standard FP arithmetic, SQRT, FMA, HADD/HSUB/ADDSUB, MIN/MAX, CMP
-    const bool select = (tag & (minmax | lane_compare)) != 0;
-    const bool is_fused = (tag & fused) != 0;
-    const bool is_sqrt = (tag & square_root) != 0;
-    const bool binary = !is_sqrt;
-
-    if (is_scalar) {
-        if (binary) a.mem(wide ? 0xfd400000u : 0xbd400000u, 0, cpu, vector_at(first, 0), wide ? 8 : 4);
-        if (is_fused) a.mem(wide ? 0xfd400000u : 0xbd400000u, 3, cpu, vector_at(dest, 0), wide ? 8 : 4);
-        const U off = memory ? offsetof(Frame, vector_scratch) : vector_at(d.src.reg, 0);
-        a.mem(wide ? 0xfd400000u : 0xbd400000u, 1, source, off, wide ? 8 : 4);
-
-        const bool v6_quad = wide || is_fused;
-        if (is_sqrt) {
-            a.emit(enc_shl_1(16, 1, wide, v6_quad));
-            a.emit(enc_ushr_exp(17, 16, wide, v6_quad));
-            a.emit(enc_cmeq_zero(17, 17, wide, v6_quad));
-            a.emit(enc_vand(6, 16, 17, v6_quad));
-        } else if (!is_fused) {
-            a.emit(enc_zip1(4, 0, 1, wide, wide));
-            a.emit(enc_shl_1(16, 4, wide, wide));
-            a.emit(enc_ushr_exp(17, 16, wide, wide));
-            a.emit(enc_cmeq_zero(17, 17, wide, wide));
-            a.emit(enc_vand(6, 16, 17, wide));
-            if (select) {
-                a.emit(enc_fcmeq(17, 4, 4, wide, wide));
-                a.emit(enc_vorn(6, 6, 17, wide));
-            }
-        } else if (!wide) {
-            a.emit(enc_zip1(4, 0, 1, false, false)); // [s0, s1, 0, 0]
-            a.emit(enc_ins_elem0(4, 2, 3, false));   // [s0, s1, s3, 0]
-            a.emit(enc_shl_1(16, 4, false, true));
-            a.emit(enc_ushr_exp(17, 16, false, true));
-            a.emit(enc_cmeq_zero(17, 17, false, true));
-            a.emit(enc_vand(6, 16, 17, true));
-        } else {
-            a.emit(enc_zip1(4, 0, 1, true, true)); // [d0, d1]
-            a.emit(enc_shl_1(16, 4, true, true));
-            a.emit(enc_ushr_exp(17, 16, true, true));
-            a.emit(enc_cmeq_zero(17, 17, true, true));
-            a.emit(enc_vand(6, 16, 17, true));
-            a.emit(enc_shl_1(16, 3, true, true));
-            a.emit(enc_ushr_exp(17, 16, true, true));
-            a.emit(enc_cmeq_zero(17, 17, true, true));
-            a.emit(enc_vand(16, 16, 17, true));
-            a.emit(enc_vorr(6, 6, 16, true));
-        }
-
-        if (is_fused) multiply_add(a, d, tag);
-        else if (select) select_lanes(a, d, tag);
-        else a.emit(word);
-
-        if (select) {
-            if (!wide) {
-                a.emit(enc_fmov_x_d(9, 6));
-                p.slow19.push_back(a.mark());
-                a.emit(enc_cbnz(9));
-            } else {
-                a.emit(enc_vumaxv_4s(16, 6));
-                a.emit(enc_fmov_w_s(9, 16));
-                p.slow19.push_back(a.mark());
-                a.emit(enc_cbnz(9, false));
-            }
-            emit_commit_scalar(a, tag, cpu, dest, first, wide);
-            p.done26.push_back(a.mark());
-            a.emit(enc_b());
-            return;
-        }
-
-        a.emit(enc_fcmeq(17, 2, 2, wide, v6_quad));
-        a.emit(enc_vorn(6, 6, 17, v6_quad));
-        a.emit(0xd53b4423u); // MRS x3, FPSR
-        if (!v6_quad) {
-            a.emit(enc_fmov_x_d(9, 6));
-            a.emit(enc_and_w_0f(12, 3));
-            a.rr(0x2a000000u, 9, 9, 12);
-            p.slow19.push_back(a.mark());
-            a.emit(enc_cbnz(9));
-        } else {
-            a.emit(enc_vumaxv_4s(16, 6));
-            a.emit(enc_fmov_w_s(9, 16));
-            a.emit(enc_and_w_0f(12, 3));
-            a.rr(0x2a000000u, 9, 9, 12, false);
-            p.slow19.push_back(a.mark());
-            a.emit(enc_cbnz(9, false));
-        }
-        emit_commit_scalar(a, tag, cpu, dest, is_fused ? dest : first, wide);
-        emit_inexact_tail(a, cpu, p);
-        return;
+    if (tag & square_root) return unary(one ? 0x1e21c000 : 0x6ea1f800,v.rd,v.second);
+    if (tag & horizontal) {
+        binary(0x4e801800,t0,v.first,v.second); // UZP1, even elements
+        binary(0x4e805800,t1,v.first,v.second); // UZP2
+        return binary(op == 0x7c ? 0x4e20d400 : 0x4ea0d400,v.rd,t0,t1); // FADD or FSUB
     }
-
-    // Packed arithmetic / SQRT / FMA / HADD / HSUB / ADDSUB / MIN / MAX / CMP
-    bool v6_init = false;
-    if (!wide) {
-        // For binary32 (.4S): u = (v << 1) + (-1) wraps +-0 to 0xffffffff,
-        // maps subnormals strictly below 0x00ffffff, and maps normal/Inf/NaN >= 0x00ffffff.
-        // UMIN folds all operands, halves, and FCMEQ (0 on NaN) into one UMINV check.
-        a.emit(enc_mvni_zero(18)); // v18.4S = 0xffffffff (-1)
-    } else {
-        a.imm(9, 0x0020000000000000ULL);
-        a.emit(enc_dup_2d(18, 9)); // v18.2D = min_normal << 1
-    }
-    const auto check_subnormal = [&](U vn) {
-        if (!wide) {
-            a.emit(enc_shl_1(16, vn, false, true));
-            if (!v6_init) {
-                a.emit(enc_vadd_4s(6, 16, 18));
-                v6_init = true;
-            } else {
-                a.emit(enc_vadd_4s(16, 16, 18));
-                a.emit(enc_vumin_4s(6, 6, 16));
-            }
-        } else {
-            a.emit(enc_shl_1(16, vn, true, true));
-            a.emit(enc_cmhi(17, 18, 16, true, true));
-            if (!v6_init) {
-                a.emit(enc_vand(6, 16, 17, true));
-                v6_init = true;
-            } else {
-                a.emit(enc_vand(16, 16, 17, true));
-                a.emit(enc_vorr(6, 6, 16, true));
-            }
-        }
-    };
-    const auto check_nan = [&](U vn) {
-        a.emit(enc_fcmeq(17, vn, vn, wide, true));
-        if (!wide) a.emit(enc_vumin_4s(6, 6, 17));
-        else a.emit(enc_vorn(6, 6, 17, true));
-    };
-
-    for (U half = 0; half < halves; ++half) {
-        if (binary) a.mem(0x3dc00000u, 0, cpu, vector_at(first, half), 16);
-        if (is_fused) a.mem(0x3dc00000u, 3, cpu, vector_at(dest, half), 16);
-        const U off = memory ? offsetof(Frame, vector_scratch) + 16 * half : vector_at(d.src.reg, half);
-        a.mem(0x3dc00000u, 1, source, off, 16);
-
-        if (binary) check_subnormal(0);
-        if (is_fused) check_subnormal(3);
-        check_subnormal(1);
-        if (select) {
-            check_nan(0);
-            check_nan(1);
-        }
-
-        if (tag & horizontal) {
-            const U format = wide ? 1u << 22 : 0;
-            a.emit(0x4e811802u | format); // UZP1 v2,v0,v1
-            a.emit(0x4e815801u | format); // UZP2 v1,v0,v1
-        } else if ((d.variant & 255) == 0xd0) {
-            a.imm(9, Va{1} << (wide ? 63 : 31));
-            a.emit(wide ? 0x9e670122u : 0x4e080d22u);
-            a.emit(0x6e221c21u);
-        }
-
-        U res_v;
-        if (is_fused) {
-            multiply_add(a, d, tag);
-            res_v = 2;
-        } else if (select) {
-            select_lanes(a, d, tag);
-            res_v = 2;
-        } else {
-            res_v = (halves == 2 && half == 0) ? 7u : 0u;
-            a.emit(word | res_v);
-        }
-        if (!select) check_nan(res_v);
-        if (halves == 2 && half == 0 && res_v != 7) a.emit(enc_vmov(7, res_v));
-    }
-
-    if (!wide) {
-        a.emit(enc_vuminv_4s(16, 6));
-        a.emit(enc_fmov_w_s(9, 16));
-        a.emit(enc_movn_w_00ffffff(14));
-        a.emit(enc_cmp_w(9, 14));
-        p.slow19.push_back(a.mark());
-        a.emit(enc_b_cond(3)); // B.LO slow_path
-        if (!select) {
-            a.emit(0xd53b4423u); // MRS x3, FPSR
-            a.emit(enc_and_w_0f(12, 3));
-            p.slow19.push_back(a.mark());
-            a.emit(enc_cbnz(12, false));
-        }
-    } else {
-        a.emit(enc_vumaxv_4s(16, 6));
-        a.emit(enc_fmov_w_s(9, 16));
-        if (select) {
-            p.slow19.push_back(a.mark());
-            a.emit(enc_cbnz(9, false));
-        } else {
-            a.emit(0xd53b4423u); // MRS x3, FPSR
-            a.emit(enc_and_w_0f(12, 3));
-            a.rr(0x2a000000u, 9, 9, 12, false);
-            p.slow19.push_back(a.mark());
-            a.emit(enc_cbnz(9, false));
-        }
-    }
-
-    const U last_v = (select || is_fused) ? 2u : 0u;
-    if (is_ymm) {
-        a.mem(0x3d800000u, 7, cpu, vector_at(dest, 0), 16);
-        a.mem(0x3d800000u, last_v, cpu, vector_at(dest, 1), 16);
-    } else {
-        a.mem(0x3d800000u, last_v, cpu, vector_at(dest, 0), 16);
-        if (tag & vex) emit_zero_ymm_hi(a, cpu, dest);
-    }
-    if (select) {
-        p.done26.push_back(a.mark());
-        a.emit(enc_b());
-    } else {
-        emit_inexact_tail(a, cpu, p);
+    switch (op) {
+    case 0x58: return binary(one ? 0x1e202800 : 0x4e20d400,v.rd,v.first,v.second);
+    case 0x59: return binary(one ? 0x1e200800 : 0x6e20dc00,v.rd,v.first,v.second);
+    case 0x5c: return binary(one ? 0x1e203800 : 0x4ea0d400,v.rd,v.first,v.second);
+    case 0x5e: return binary(one ? 0x1e201800 : 0x6e20fc00,v.rd,v.first,v.second);
+    default: throw std::logic_error("unhandled direct FP operation");
     }
 }
-
-} // namespace
 
 bool neon_fp(const Decoded& d) {
     if (vector_half(d)) return true;
@@ -1306,22 +880,6 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
     a.mem(0xb9400000,13,cpu,offsetof(Cpu,mxcsr),4);
     a.emit(0xd53b440a); // MRS x10,FPCR
     a.emit(0xd53b442b); // MRS x11,FPSR
-    FastPatch patch;
-    const bool has_fast = fast_path_eligible(d, tag);
-    if (has_fast) {
-        // Default MXCSR: (mxcsr >> 6) == 0x7e (RN, DAZ=0, FTZ=0, all 6 exceptions masked),
-        // AND host FPCR == 0 AND host FPSR == 0.
-        a.lsr(12, 13, 6, false);
-        a.sub_imm(12, 12, 0x7e, false);
-        a.rr(0x2a000000u, 12, 12, 10);
-        a.rr(0x2a000000u, 12, 12, 11);
-        patch.slow19.push_back(a.mark());
-        a.emit(enc_cbnz(12));
-        emit_fast_fp(a, d, tag, word, cpu, frame, patch);
-        const auto slow = a.mark();
-        for (auto at : patch.slow19) a.fix19(at, slow);
-        for (auto at : patch.slow14) a.fix14(at, slow);
-    }
     a.offset(31,31,-temporary); // 16-byte aligned, independent of the guest stack.
     if ((tag & round_integral) && !(d.aux.imm & 4)) {
         const auto mode = d.aux.imm;
@@ -1347,7 +905,8 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
         const U source = memory ? frame : cpu;
         if ((tag & from_integer) && (tag & scalar)) {
             const U offset = memory ? offsetof(Frame,vector_scratch) : offsetof(Cpu,gpr) + 8*d.src.reg;
-            if (tag & integer64) a.load(9,source,offset);
+            if (!memory && regs::pinned(d.src.reg)) a.mov(9,regs::pin(d.src.reg),tag & integer64);
+            else if (tag & integer64) a.load(9,source,offset);
             else a.mem(0xb9400000,9,source,offset,4);
             a.emit(word);
             a.mem(0x3d800000,2,31,0,16);
@@ -1403,30 +962,20 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
         else if (narrow || d.variant == 0x665a) a.mem(0xfd000000,0,31,8 * half,8);
         else a.mem(0x3d800000,select || (tag & (scalar | fused)) ? 2 : 0,31,16 * half,16);
     }
-    if (is_dot) dot_add(a,tag,cpu,frame);
-    a.emit(0xd53b4423); // MRS x3,FPSR
+    if (is_dot) dot_add(a,tag,frame);
+    a.emit(0xd53b4431); // MRS x17,FPSR
     if ((tag & packed_integer) && (tag & binary64)) {
         // Set bit 0 (IOC) if any double lane overflowed int32 range.
         a.emit(0x6eb1a8a3u); // UMINV s3, v5.4S
         a.emit(0x1e260069u); // FMOV  w9, s3
         a.add_imm(9, 9, 1, false); // w9 = 0 if all fit (0xffffffff+1), else 1
-        a.rr(0x2a000000u, 3, 3, 9); // ORR x3, x3, x9
+        a.rr(0x2a000000u, 17, 17, 9); // ORR x17, x17, x9
     }
     a.emit(0xd51b440a); // MSR FPCR,x10
     a.emit(0xd51b442b); // MSR FPSR,x11
-    a.mov(0,frame);
-    a.mov(1,cpu);
-    a.imm(2,tag);
-    a.offset(4,31,0);
-    a.load(16,frame,offsetof(Frame,fp_status));
-    a.call(16);
+    a.mov(10,17);
+    call_status(a,tag,0,frame);
     a.offset(31,31,temporary);
-    if (has_fast) {
-        const auto done = a.mark();
-        for (auto at : patch.done26) a.fix26(at, done);
-        for (auto at : patch.done19) a.fix19(at, done);
-        for (auto at : patch.done14) a.fix14(at, done);
-    }
 }
 
 void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) noexcept {

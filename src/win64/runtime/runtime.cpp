@@ -82,8 +82,7 @@ Runtime::Runtime(Launch options)
     process_.bind_names(threads_.object_names());
     process_.bind_files([this](Va token, bool input) { return file_api_.inherited_stream(token,input); });
     process_.bind_events([this](Va handle) { return threads_.io_event(handle); });
-    try { registry_.prepare(); }
-    catch (const FileError&) {} // no prefix to write to: the first real access reports it
+    registry_.prepare(); // reads and writes nothing before the first use
     Locale::bind([this] { return registry_.strings(u"hkcu\\"+fold_case(user_formats_key)); });
     registry_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     file_api_.bind_environment([this](std::u16string_view name) { return env_.get(name); });
@@ -505,6 +504,7 @@ std::uint32_t Runtime::run() try {
     if (cache_) {
         const Profiler::Span writing(profiler.cache_save);
         cache_->save();
+        stats_.cache_rejected = cache_->rejected(); // now with the records that were looked up
     }
     if (gui_.pending_script()) throw std::runtime_error(std::to_string(gui_.pending_script()) +
         " unconsumed event script messages, guest exit " + std::to_string(code));

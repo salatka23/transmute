@@ -5,8 +5,8 @@
 #include <algorithm>
 #include <bit>
 #include <charconv>
+#include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <map>
 #include <utility>
 
@@ -68,7 +68,7 @@ void check_base(Va base, Rva size) {
 // Layouts follow https://learn.microsoft.com/windows/win32/debug/pe-format
 class PeReader {
 public:
-    explicit PeReader(Bytes file) : file_(file) {}
+    PeReader(Bytes file, std::shared_ptr<const void> owner) : file_(file) { image_.file_ = std::move(owner); }
 
     PeImage parse() {
         headers();
@@ -245,7 +245,7 @@ void PeReader::headers() {
     auto& pages = image_.page_rights_;
     pages.resize(image_.size_ / page_size);
     std::fill_n(pages.begin(), (h_.size_of_headers + page_size - 1) / page_size, Read);
-    image_.segments_.push_back({0, {file_.begin(), file_.begin() + h_.size_of_headers}});
+    image_.segments_.push_back({0, file_.first(h_.size_of_headers)});
 
     std::erase_if(h_.sections, [](const auto& s) { return !extent(s); });
     std::sort(h_.sections.begin(), h_.sections.end(),
@@ -261,8 +261,7 @@ void PeReader::headers() {
                 (h_.section_alignment < page_size && s.raw_offset != s.rva) ||
                 !contains(file_.size(), s.raw_offset, s.raw_size))
                 fail("invalid section raw data");
-            const auto raw = file_.subspan(s.raw_offset, s.raw_size);
-            image_.segments_.push_back({s.rva, {raw.begin(), raw.end()}});
+            image_.segments_.push_back({s.rva, file_.subspan(s.raw_offset, s.raw_size)});
         }
         // Low-alignment images can have several sections on one guest page.
         for (auto page = s.rva / page_size; page <= (prior_end - 1) / page_size; ++page)
@@ -539,18 +538,27 @@ void PeReader::exceptions() {
 }
 
 PeImage PeImage::parse(Bytes file) {
-    return PeReader(file).parse();
+    return parse(std::vector<std::uint8_t>(file.begin(), file.end()));
+}
+
+PeImage PeImage::parse(std::vector<std::uint8_t>&& file) {
+    const auto owner = std::make_shared<const std::vector<std::uint8_t>>(std::move(file));
+    return PeReader(*owner, owner).parse();
 }
 
 PeImage PeImage::load(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    const std::unique_ptr<std::FILE, int (*)(std::FILE*)> input(std::fopen(path.string().c_str(), "rb"), std::fclose);
     if (!input) fail("cannot open " + path.string());
-    const auto length = input.tellg();
+    // Without a stream buffer, one read fills the memory that the image
+    // keeps. A mapping of the file would fault when another process cuts it.
+    std::setvbuf(input.get(), nullptr, _IONBF, 0);
+    const auto length = std::fseek(input.get(), 0, SEEK_END) ? -1 : std::ftell(input.get());
     if (length <= 0 || static_cast<Va>(length) > max_image) fail("invalid file size for " + path.string());
-    std::vector<std::uint8_t> file(static_cast<std::size_t>(length));
-    input.seekg(0);
-    if (!input.read(reinterpret_cast<char*>(file.data()), length)) fail("cannot read " + path.string());
-    return parse(file);
+    const auto size = static_cast<std::size_t>(length);
+    const std::shared_ptr<std::uint8_t[]> file(new std::uint8_t[size]);
+    std::rewind(input.get());
+    if (std::fread(file.get(), 1, size, input.get()) != size) fail("cannot read " + path.string());
+    return PeReader({file.get(), size}, file).parse();
 }
 
 const PeExport* PeImage::find_export(string_view name, Ordinal ordinal, std::optional<Ordinal> hint) const {
@@ -577,12 +585,25 @@ void PeImage::map(Memory& memory, Va base) const {
     try {
         for (const auto& segment : segments_)
             memory.write(base + segment.rva, segment.data.data(), segment.data.size());
-        if (delta) {
-            for (const auto& [rva, width] : relocations_) {
-                const auto at = base + rva;
-                if (width == 8) memory.write(at, memory.read<Va>(at) + delta);
-                else memory.write(at, memory.read<Rva>(at) + static_cast<Rva>(delta));
+        // The targets are sorted and do not overlap. Patch neighbors in one
+        // block instead of locking the memory twice for each of them.
+        std::vector<std::uint8_t> block;
+        for (std::size_t next = 0; delta && next < relocations_.size();) {
+            const auto start = relocations_[next].rva;
+            auto end = next + 1;
+            while (end < relocations_.size() && relocations_[end].rva - relocations_[end - 1].rva < page_size &&
+                   relocations_[end].rva - start < 65536) ++end;
+            block.resize(relocations_[end - 1].rva + relocations_[end - 1].width - start);
+            memory.read(base + start, block.data(), block.size());
+            for (; next < end; ++next) {
+                Va value{};
+                auto* const at = block.data() + (relocations_[next].rva - start);
+                const auto width = relocations_[next].width;
+                std::memcpy(&value, at, width);
+                value += delta; // the low half is all that a 32-bit target takes
+                std::memcpy(at, &value, width);
             }
+            memory.write(base + start, block.data(), block.size());
         }
         // Coalesce equal permissions across 4 KiB guest pages. Gaps remain
         // reserved and inaccessible even within one native 16 KiB page.

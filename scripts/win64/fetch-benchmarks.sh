@@ -31,7 +31,7 @@ if hashlib.new(sys.argv[2], Path(sys.argv[1]).read_bytes()).hexdigest() != sys.a
 PY
     /usr/bin/tar -xOf "$source" "$member" > "$stage/$output"
     echo "$digest  $stage/$output" | shasum -a 256 -c -
-    /usr/bin/lipo -verify_arch arm64 "$stage/$output"
+    /usr/bin/lipo "$stage/$output" -verify_arch arm64
     if test -f "$dir/$output"; then
         cmp "$stage/$output" "$dir/$output"
     else

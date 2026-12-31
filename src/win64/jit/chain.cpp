@@ -51,11 +51,10 @@ void slow_store_fill(Frame* f, Va address, Va value, unsigned bytes, ChainContex
 namespace {
 
 // Shared position-independent A64 fast-path load stub.
-// Entry: x0=Frame*, x1=Va addr, x2=unsigned bytes, x28=ChainContext*.
+// Entry: x0=Frame*, x1=Va addr, x2=unsigned bytes, x20=NativeFrame*.
 FastLoadFn emit_fast_load(JitArena& arena) {
     a64::Code c;
     using U = a64::Code::U;
-    constexpr U ctx = 28;
     std::vector<std::size_t> slow19, slow14;
 
     // Reject load_for_update (bit 8) so Write permissions are validated.
@@ -77,8 +76,8 @@ FastLoadFn emit_fast_load(JitArena& arena) {
     // Probe read_tlb[vpn & (read_tlb_size - 1)]
     c.lsr(10, 1, 12);
     c.and_mask(11, 10, static_cast<U>(read_tlb_bits));
-    c.load(12, ctx, offsetof(ChainContext, read_tlb));
-    c.load(13, ctx, offsetof(ChainContext, tlb_tag_hi));
+    c.load(12, 20, chain_at(offsetof(ChainContext, read_tlb)));
+    c.load(13, 20, chain_at(offsetof(ChainContext, tlb_tag_hi)));
     c.rr(0x2a000000, 10, 10, 13); // orr x10, x10, x13
     c.add(12, 12, 11, 4);         // &read_tlb[idx] (sizeof == 16)
     c.ldp(14, 15, 12, 0);         // x14 = tag, x15 = host_page
@@ -118,19 +117,18 @@ FastLoadFn emit_fast_load(JitArena& arena) {
     const auto slow = c.mark();
     for (auto at : slow19) c.fix19(at, slow);
     for (auto at : slow14) c.fix14(at, slow);
-    c.mov(3, ctx);
-    c.load(16, ctx, offsetof(ChainContext, slow_load));
+    c.add_imm(3, 20, chain_at(0));
+    c.load(16, 20, chain_at(offsetof(ChainContext, slow_load)));
     c.emit(0xd61f0200); // br x16 (tail call)
     return std::bit_cast<FastLoadFn>(arena.publish(c.words));
 }
 
 // Shared position-independent A64 fast-path store stub for private non-executable
 // writable pages (RWX, Guard, RO, MappedView and split stores go to slow_store).
-// Entry: x0=Frame*, x1=Va addr, x2=Va value, x3=unsigned bytes, x28=ChainContext*.
+// Entry: x0=Frame*, x1=Va addr, x2=Va value, x3=unsigned bytes, x20=NativeFrame*.
 FastStoreFn emit_fast_store(JitArena& arena) {
     a64::Code c;
     using U = a64::Code::U;
-    constexpr U ctx = 28;
     std::vector<std::size_t> slow19;
 
     c.and_mask(9, 1, 12);
@@ -145,8 +143,8 @@ FastStoreFn emit_fast_store(JitArena& arena) {
 
     c.lsr(10, 1, 12);
     c.and_mask(11, 10, static_cast<U>(write_tlb_bits));
-    c.load(12, ctx, offsetof(ChainContext, write_tlb));
-    c.load(13, ctx, offsetof(ChainContext, tlb_tag_hi));
+    c.load(12, 20, chain_at(offsetof(ChainContext, write_tlb)));
+    c.load(13, 20, chain_at(offsetof(ChainContext, tlb_tag_hi)));
     c.rr(0x2a000000, 10, 10, 13);
     c.add(12, 12, 11, 4);
     c.ldp(14, 15, 12, 0);
@@ -184,183 +182,31 @@ FastStoreFn emit_fast_store(JitArena& arena) {
 
     const auto slow = c.mark();
     for (auto at : slow19) c.fix19(at, slow);
-    c.mov(4, ctx);
-    c.load(16, ctx, offsetof(ChainContext, slow_store));
+    c.add_imm(4, 20, chain_at(0));
+    c.load(16, 20, chain_at(offsetof(ChainContext, slow_store)));
     c.emit(0xd61f0200); // br x16 (tail call)
     return std::bit_cast<FastStoreFn>(arena.publish(c.words));
 }
 
-ChainRunner emit_chain_runner(JitArena& arena) {
-    a64::Code c;
-    using U = a64::Code::U;
-    constexpr U cpu = 19, frame = 20, ctx = 28;
-    std::vector<std::size_t> exits19;
-    std::vector<std::size_t> exits14;
+constexpr unsigned cpu = regs::cpu, frame = regs::frame, budget = regs::budget;
 
-    c.emit(0xa9ba7bfd);          // stp x29, x30, [sp, #-96]!
-    c.emit(0x910003fd);          // mov x29, sp
-    c.stp(19, 20, 31, 16);
-    c.stp(21, 22, 31, 32);
-    c.stp(23, 24, 31, 48);
-    c.stp(25, 26, 31, 64);
-    c.stp(27, 28, 31, 80);
-
-    c.mov(cpu, 0);
-    c.mov(frame, 1);
-    c.mov(ctx, 2);
-
-    c.load(16, ctx, offsetof(ChainContext, first_entry));
-    c.mem(0xb9400000, 15, ctx, offsetof(ChainContext, first_flags), 4);
-    const auto to_dispatch = c.mark();
-    c.emit(0x14000000); // b dispatch_entry
-
-    const auto after_block = c.mark();
-    // Account for the block before any exit. One that retired more than its
-    // budget wraps `remaining`, and the engine rejects the difference.
-    c.ldp(9, 10, ctx, offsetof(ChainContext, remaining));
-    c.rr(0x6b000000, 9, 9, 0); // subs x9, x9, x0
-    c.sub_imm(10, 10, 1);
-    c.stp(9, 10, ctx, offsetof(ChainContext, remaining));
-    exits19.push_back(c.mark());
-    c.emit(0x54000003); // b.lo exit_chain
-
-    c.load(11, frame, offsetof(Frame, failed));
-    exits19.push_back(c.mark());
-    c.emit(0xb500000b); // cbnz x11, exit_chain
-
-    exits19.push_back(c.mark());
-    c.emit(0xb4000000); // cbz x0, exit_chain
-    exits19.push_back(c.mark());
-    c.emit(0xb400000a); // cbz x10, exit_chain
-
-    c.load(11, cpu, offsetof(Cpu, rflags));
-    exits14.push_back(c.mark());
-    c.emit(0x3740000b); // tbnz w11, #8, exit_chain
-
-    c.load(11, cpu, offsetof(Cpu, rip));
-    c.load(12, ctx, offsetof(ChainContext, service_limit));
-    c.rr(0x6b000000, a64::Code::zr, 11, 12);
-    exits19.push_back(c.mark());
-    c.emit(0x54000002); // b.hs exit_chain
-
-    c.rr(0x4a400000 | (11u << 10), 12, 11, 11);
-    c.and_mask(12, 12, static_cast<U>(fast_table_bits));
-    c.load(13, ctx, offsetof(ChainContext, table));
-    c.add(13, 13, 12, 5);
-    c.ldp(14, 16, 13, 0);
-    c.rr(0x6b000000, a64::Code::zr, 14, 11);
-    exits19.push_back(c.mark());
-    c.emit(0x54000001); // b.ne exit_chain
-
-    c.ldp(14, 15, 13, 16);
-    exits19.push_back(c.mark());
-    c.emit(0xb400000e); // cbz x14, exit_chain
-
-    c.extract(12, 15, 32);
-    c.rr(0x6b000000, a64::Code::zr, 12, 9);
-    exits19.push_back(c.mark());
-    c.emit(0x54000008); // b.hi exit_chain
-
-    // A plain load is enough in both memory modes. This thread always sees its
-    // own code writes. A guest that learns of another thread's patch does so
-    // by a load, and an ordered guest load is already an acquire that keeps
-    // this one after it. An acquire here would only order what follows, and
-    // the link and the block it selects belong to this thread.
-    c.load(12, ctx, offsetof(ChainContext, rev));
-    c.load(12, 12, 0);
-    c.rr(0x6b000000, a64::Code::zr, 14, 12);
-    exits19.push_back(c.mark());
-    c.emit(0x54000001); // b.ne exit_chain
-
-    c.lsr(15, 15, 32);
-
-    const auto dispatch_entry = c.mark();
-    c.fix26(to_dispatch, dispatch_entry);
-
-    const auto skip_tbz = c.mark();
-    c.emit(0x3600000f); // tbz w15, #0, call_block
-    c.load(1, ctx, offsetof(ChainState, flag_tag));
-    const auto skip_cbz = c.mark();
-    c.emit(0xb4000001); // cbz x1, call_block
-    c.mov(21, 16);
-    c.mov(22, 15);
-    c.load(0, cpu, offsetof(Cpu, rflags));
-    c.load(2, ctx, offsetof(ChainState, flag_lhs));
-    c.ldp(3, 4, ctx, offsetof(ChainState, flag_rhs));
-    c.store(a64::Code::zr, ctx, offsetof(ChainState, flag_tag));
-    c.load(16, frame, offsetof(Frame, flags));
-    c.call(16);
-    c.store(0, cpu, offsetof(Cpu, rflags));
-    c.mov(16, 21);
-    c.mov(15, 22);
-
-    const auto call_block = c.mark();
-    c.fix14(skip_tbz, call_block);
-    c.fix19(skip_cbz, call_block);
-    static_assert(link_needs_rflags == 1 && link_guest_code == 2);
-    const auto to_guest = c.mark();
-    c.emit(0x3708000f); // tbnz w15, #1, call_guest
-    c.call(16);
-    const auto loop_back = c.mark();
-    c.emit(0x14000000);
-    c.fix26(loop_back, after_block);
-
-    // The return address remembers the kind of block, so image code pays
-    // just the untaken branch above for this subtotal. Direct entries never
-    // change the kind, so all blocks up to this return belong to it. The last
-    // one is still in x0.
-    c.fix14(to_guest, c.mark());
-    c.load(9, ctx, offsetof(ChainContext, remaining));
-    c.store(9, ctx, offsetof(ChainContext, guest_start));
-    c.call(16);
-    c.ldp(9, 10, ctx, offsetof(ChainContext, guest_insns));
-    c.load(11, ctx, offsetof(ChainContext, remaining));
-    c.add(9, 9, 10);
-    c.rr(0x4b000000, 9, 9, 11); // sub x9, x9, x11
-    c.add(9, 9, 0);
-    c.store(9, ctx, offsetof(ChainContext, guest_insns));
-    const auto guest_back = c.mark();
-    c.emit(0x14000000);
-    c.fix26(guest_back, after_block);
-
-    const auto exit_chain = c.mark();
-    for (auto at : exits19) c.fix19(at, exit_chain);
-    for (auto at : exits14) c.fix14(at, exit_chain);
-
-    c.load(1, ctx, offsetof(ChainState, flag_tag));
-    const auto done_branch = c.mark();
-    c.emit(0xb4000001); // cbz x1, done
-    c.load(0, cpu, offsetof(Cpu, rflags));
-    c.load(2, ctx, offsetof(ChainState, flag_lhs));
-    c.ldp(3, 4, ctx, offsetof(ChainState, flag_rhs));
-    c.store(a64::Code::zr, ctx, offsetof(ChainState, flag_tag));
-    c.load(16, frame, offsetof(Frame, flags));
-    c.call(16);
-    c.store(0, cpu, offsetof(Cpu, rflags));
-
-    const auto done = c.mark();
-    c.fix19(done_branch, done);
-    c.ldp(27, 28, 31, 80);
-    c.ldp(25, 26, 31, 64);
-    c.ldp(23, 24, 31, 48);
-    c.ldp(21, 22, 31, 32);
-    c.ldp(19, 20, 31, 16);
-    c.emit(0xa8c67bfd); // ldp x29, x30, [sp], #96
-    c.ret();
-    return std::bit_cast<ChainRunner>(arena.publish(c.words));
+void load_pins(a64::Code& c) {
+    static_assert(offsetof(Cpu, gpr) == 0);
+    for (unsigned g = 0; g < 6; g += 2) c.ldp(regs::pin(g), regs::pin(g + 1), cpu, 8 * g);
+    c.load(regs::pin(6), cpu, 8 * 6);
+    c.load(regs::pin(7), cpu, 8 * 7);
+    c.ldp(regs::pin(8), regs::pin(9), cpu, 8 * 8);
+}
+void store_pins(a64::Code& c) {
+    for (unsigned g = 0; g < 6; g += 2) c.stp(regs::pin(g), regs::pin(g + 1), cpu, 8 * g);
+    c.store(regs::pin(6), cpu, 8 * 6);
+    c.store(regs::pin(7), cpu, 8 * 7);
+    c.stp(regs::pin(8), regs::pin(9), cpu, 8 * 8);
 }
 
-// Out-of-line checked access for an inline flat-memory site. Entry:
-// x1 = guest address, x2 = store value, x20 = Frame*. Returns a load in x0.
-// Preserves x1..x15 and NZCV, so inline sites keep cached guest registers
-// and live flags across the rare checked path. Clobbers x0, x16, x17, x30.
-const void* emit_flat_slow(JitArena& arena, unsigned kind) {
-    a64::Code c;
-    constexpr unsigned frame = 20;
-    const bool store = kind >= 8;
-    const unsigned bytes = 1u << (kind & 3);
-    const bool update = kind >= 4 && kind < 8;
-    c.emit(0xa9b77bfd);           // stp x29, x30, [sp, #-144]!
+// Around a call that blocks do not expect: x1..x15, NZCV and q16..q31.
+void save_all(a64::Code& c) {
+    c.stp_pre(29, 30, 31, -400);
     c.emit(0x910003fd);           // mov x29, sp
     c.stp(1, 2, 31, 16);
     c.stp(3, 4, 31, 32);
@@ -369,19 +215,14 @@ const void* emit_flat_slow(JitArena& arena, unsigned kind) {
     c.stp(9, 10, 31, 80);
     c.stp(11, 12, 31, 96);
     c.stp(13, 14, 31, 112);
-    c.emit(0xd53b4209);           // mrs x9, nzcv
+    c.read_nzcv(9);
     c.stp(15, 9, 31, 128);
-    c.mov(0, frame);
-    if (store) {
-        c.imm(3, bytes);
-        c.load(16, frame, offsetof(Frame, store));
-    } else {
-        c.imm(2, bytes | (update ? load_for_update : 0));
-        c.load(16, frame, offsetof(Frame, load));
-    }
-    c.call(16);
+    for (unsigned v = 16; v < 32; v += 2) c.stp_q(v, v + 1, 31, 144 + 16 * static_cast<int>(v - 16));
+}
+void restore_all(a64::Code& c) {
+    for (unsigned v = 16; v < 32; v += 2) c.ldp_q(v, v + 1, 31, 144 + 16 * static_cast<int>(v - 16));
     c.ldp(15, 9, 31, 128);
-    c.emit(0xd51b4209);           // msr nzcv, x9
+    c.write_nzcv(9);
     c.ldp(13, 14, 31, 112);
     c.ldp(11, 12, 31, 96);
     c.ldp(9, 10, 31, 80);
@@ -389,9 +230,246 @@ const void* emit_flat_slow(JitArena& arena, unsigned kind) {
     c.ldp(5, 6, 31, 48);
     c.ldp(3, 4, 31, 32);
     c.ldp(1, 2, 31, 16);
-    c.emit(0xa8c97bfd);           // ldp x29, x30, [sp], #144
+    c.ldp_post(29, 30, 31, 400);
+}
+
+const void* emit_pure_call(JitArena& arena) {
+    a64::Code c;
+    c.stp_pre(29, 30, 31, -80);
+    c.emit(0x910003fd);           // mov x29, sp
+    c.stp(2, 3, 31, 16);
+    c.stp(4, 5, 31, 32);
+    c.stp(6, 7, 31, 48);
+    c.read_nzcv(2);
+    c.stp(8, 2, 31, 64);
+    for (unsigned i = 0; i < 6; ++i) c.mov(2 + i, 9 + i);
+    c.call(16);
+    c.ldp(8, 2, 31, 64);
+    c.write_nzcv(2);
+    c.ldp(6, 7, 31, 48);
+    c.ldp(4, 5, 31, 32);
+    c.ldp(2, 3, 31, 16);
+    c.ldp_post(29, 30, 31, 80);
     c.ret();
     return arena.publish(c.words);
+}
+
+const void* emit_cpu_call(JitArena& arena) {
+    a64::Code c;
+    c.stp_pre(29, 30, 31, -16);
+    c.emit(0x910003fd);           // mov x29, sp
+    store_pins(c);
+    c.mov(0, frame);
+    c.mov(1, cpu);
+    for (unsigned i = 0; i < 3; ++i) c.mov(2 + i, 9 + i);
+    c.call(16);
+    load_pins(c);
+    c.ldp_post(29, 30, 31, 16);
+    c.ret();
+    return arena.publish(c.words);
+}
+
+const void* emit_settle(JitArena& arena) {
+    a64::Code c;
+    save_all(c);
+    c.mov(0, frame);
+    c.mov(1, cpu);
+    c.load(16, frame, offsetof(Frame, settle));
+    c.call(16);
+    restore_all(c);
+    c.ret();
+    return arena.publish(c.words);
+}
+
+// Native guest arithmetic needs the default MXCSR: nearest, no FTZ or DAZ and
+// every exception masked. It then runs with FPCR.FZ set, so FPSR reports each
+// tiny input or result (IDC, UFC) that x64 would treat differently. Without
+// the default, IOC stays set and sends every such operation to the exact path.
+void sync_fp(a64::Code& c) {
+    c.mem(0xb9400000, 9, cpu, offsetof(Cpu, mxcsr), 4);
+    c.lsr(10, 9, 6, false);
+    c.sub_imm(10, 10, 0x7e, false);
+    c.rr(0x4b000000, 9, a64::Code::zr, 10); // neg x9, x10
+    c.rr(0x2a000000, 10, 10, 9);
+    c.lsr(10, 10, 63);            // one unless the difference is zero
+    c.emit(0xd51b442a);           // msr fpsr, x10
+    c.imm(9, 1u << 24);
+    c.emit(0xd51b4409);           // msr fpcr, x9
+    c.mem(0xb9400000, 9, cpu, offsetof(Cpu, mxcsr), 4);
+    c.extract(9, 9, 1, 5);        // PE
+    c.lsl(9, 9, 4);               // IXC
+    c.store(9, frame, offsetof(Frame, fp_allowed));
+}
+
+const void* emit_fp_sync(JitArena& arena) {
+    a64::Code c;
+    sync_fp(c);
+    c.ret();
+    return arena.publish(c.words);
+}
+
+const void* emit_fp_inexact(JitArena& arena) {
+    a64::Code c;
+    c.mem(0xb9400000, 9, cpu, offsetof(Cpu, mxcsr), 4);
+    c.imm(10, 0x20);
+    c.rr(0x2a000000, 9, 9, 10);
+    c.mem(0xb9000000, 9, cpu, offsetof(Cpu, mxcsr), 4);
+    c.imm(9, 0x10);
+    c.store(9, frame, offsetof(Frame, fp_allowed));
+    c.ret();
+    return arena.publish(c.words);
+}
+
+// Out-of-line checked access for an inline flat-memory site, see ArenaStubs.
+// The site may only have failed a test that was too strict for this access,
+// so repeat the exact one before calling C++.
+const void* emit_flat_slow(JitArena& arena, unsigned kind) {
+    a64::Code c;
+    const bool ordered = kind >= 12;
+    const unsigned access = kind % 12, size = access & 3, bytes = 1u << size;
+    const bool store = access >= 8, update = access >= 4 && !store;
+    std::vector<std::size_t> slow14;
+    c.extract(16, 1, 34, 12);
+    c.load(17, frame, offsetof(Frame, flat_table));
+    c.emit(0x38706a30);           // ldrb w16, [x17, x16]
+    slow14.push_back(c.tbz(16, store || update ? 1 : 0));
+    if (update) slow14.push_back(c.tbz(16, 0));
+    const unsigned span = ordered ? 4 : 12; // FEAT_LSE2 is atomic within 16 bytes
+    c.and_hi_low(17, 1, span);
+    c.add_imm(17, 17, bytes - 1);
+    c.lsr(17, 17, span);
+    const auto crossing = c.cbnz(17);
+    c.load(17, frame, offsetof(Frame, flat_base));
+    static constexpr std::uint32_t reads[]{0x38616a20, 0x78616a20, 0xb8616a20, 0xf8616a20};
+    static constexpr std::uint32_t writes[]{0x38216a20, 0x78216a20, 0xb8216a20, 0xf8216a20};
+    if (ordered && store) c.dmb_ish();
+    c.emit((store ? writes : reads)[size]); // [x17, x1]
+    if (ordered && !store) c.dmb_ishld();
+    c.mov(16, a64::Code::zr);
+    c.ret();
+
+    for (auto at : slow14) c.fix14(at, c.mark());
+    c.fix19(crossing, c.mark());
+    save_all(c);
+    if (store) {
+        c.mov(2, 0);
+        c.imm(3, bytes);
+        c.load(16, frame, offsetof(Frame, store));
+    } else {
+        c.imm(2, bytes | (update ? load_for_update : 0));
+        c.load(16, frame, offsetof(Frame, load));
+    }
+    c.mov(0, frame);
+    c.call(16);
+    restore_all(c);
+    c.load(16, frame, offsetof(Frame, failed));
+    c.ret();
+    return arena.publish(c.words);
+}
+
+const void* emit_vector_slow(JitArena& arena) {
+    a64::Code c;
+    save_all(c);
+    c.mov(2, 0);
+    c.mov(3, 17);
+    c.mov(0, frame);
+    c.load(16, frame, offsetof(Frame, vector_io));
+    c.call(16);
+    restore_all(c);
+    c.load(16, frame, offsetof(Frame, failed));
+    c.ret();
+    return arena.publish(c.words);
+}
+
+ChainRunner emit_chain_runner(JitArena& arena) {
+    a64::Code c;
+    const auto chain = [](std::size_t offset) { return chain_at(offset); };
+    constexpr unsigned guest_at = offsetof(ChainContext, guest);
+    static_assert(offsetof(ChainContext, guest_start) == guest_at + 8 &&
+                  offsetof(ChainContext, leave) == offsetof(ChainContext, hub) + 8 &&
+                  offsetof(ChainContext, first_guest) == offsetof(ChainContext, first_entry) + 8);
+
+    c.stp_pre(29, 30, 31, -112);
+    c.emit(0x910003fd);           // mov x29, sp
+    for (unsigned r = 19; r < 29; r += 2) c.stp(r, r + 1, 31, 16 + 8 * static_cast<int>(r - 19));
+    c.emit(0xd53b4409);           // mrs x9, fpcr
+    c.emit(0xd53b442a);           // mrs x10, fpsr
+    c.stp(9, 10, 31, 96);
+    c.mov(cpu, 0);
+    c.mov(frame, 1);
+    const auto hub_address = c.mark();
+    c.adr(9, 0);
+    const auto leave_address = c.mark();
+    c.adr(10, 0);
+    c.stp(9, 10, frame, chain(offsetof(ChainContext, hub)));
+    sync_fp(c);
+    c.load(budget, frame, chain(offsetof(ChainContext, budget)));
+    c.load(10, frame, chain(offsetof(ChainContext, first_guest)));
+    c.stp(10, budget, frame, chain(guest_at));
+    c.load(16, frame, chain(offsetof(ChainContext, first_entry)));
+    load_pins(c);
+    c.br(16);
+
+    // The next PC is in Cpu::rip. Nothing else may be live in x9..x17.
+    c.fix19(hub_address, c.mark()); // the ADR field counts words like a B.cond
+    std::vector<std::size_t> exits;
+    c.load(11, cpu, offsetof(Cpu, rip));
+    c.load(9, cpu, offsetof(Cpu, rflags));
+    const auto trap_flag = c.tbnz(9, 8);
+    c.rr(0x4a400000 | (11u << 10), 9, 11, 11); // eor x9, x11, x11, lsr #11
+    c.load(10, frame, chain(offsetof(ChainContext, table)));
+    c.insert_zero(9, 9, static_cast<unsigned>(fast_table_bits), 4);
+    c.add(10, 10, 9);
+    c.ldp(12, 16, 10, 0);
+    static_assert(offsetof(FastLink, entry) == 8);
+    c.and_imm(13, 12, ~link_guest);
+    c.rr(0x4b000000, 13, 13, 11);
+    exits.push_back(c.cbnz(13));
+    c.extract(13, 12, 1, link_guest_bit);
+    c.ldp(14, 15, frame, chain(guest_at));
+    c.rr(0x2a000000, 12, 13, 14);
+    const auto counted = c.cbnz(12);
+    c.br(16);
+
+    // Close the subtotal of the previous block's kind and start the next one.
+    c.fix19(counted, c.mark());
+    const auto image = c.cbz(14);
+    const auto subtotal = [&] {
+        c.lsr(15, 15, regs::budget_shift);
+        c.lsr(9, budget, regs::budget_shift);
+        c.rr(0x4b000000, 15, 15, 9);
+        c.load(9, frame, chain(offsetof(ChainContext, guest_insns)));
+        c.add(9, 9, 15);
+        c.store(9, frame, chain(offsetof(ChainContext, guest_insns)));
+    };
+    subtotal();
+    c.fix19(image, c.mark());
+    c.stp(13, budget, frame, chain(guest_at));
+    c.br(16);
+
+    for (auto at : exits) c.fix19(at, c.mark());
+    c.fix14(trap_flag, c.mark());
+    c.fix19(leave_address, c.mark());
+    store_pins(c);
+    c.ldp(14, 15, frame, chain(guest_at));
+    const auto in_image = c.cbz(14);
+    subtotal();
+    c.fix19(in_image, c.mark());
+    c.store(budget, frame, chain(offsetof(ChainContext, budget)));
+    c.load(9, frame, offsetof(Frame, state.tag));
+    const auto settled = c.cbz(9);
+    c.mov(0, frame);
+    c.mov(1, cpu);
+    c.load(16, frame, offsetof(Frame, settle));
+    c.call(16);
+    c.fix19(settled, c.mark());
+    c.ldp(9, 10, 31, 96);
+    c.emit(0xd51b4409);           // msr fpcr, x9
+    c.emit(0xd51b442a);           // msr fpsr, x10
+    for (unsigned r = 19; r < 29; r += 2) c.ldp(r, r + 1, 31, 16 + 8 * static_cast<int>(r - 19));
+    c.ldp_post(29, 30, 31, 112);
+    c.ret();
+    return std::bit_cast<ChainRunner>(arena.publish(c.words));
 }
 
 } // namespace
@@ -401,8 +479,13 @@ const ArenaStubs& chain_stubs() {
     // Allocate on first native use, inside the one process MAP_JIT region.
     static JitArena arena(64 * 1024);
     static const ArenaStubs stubs = [] {
-        ArenaStubs s{emit_chain_runner(arena),emit_fast_load(arena),emit_fast_store(arena)};
-        for (unsigned kind = 0; kind < 12; ++kind) s.flat_slow[kind] = emit_flat_slow(arena, kind);
+        ArenaStubs s{emit_chain_runner(arena), emit_fast_load(arena), emit_fast_store(arena),
+                     emit_pure_call(arena), emit_cpu_call(arena)};
+        for (unsigned kind = 0; kind < s.flat_slow.size(); ++kind) s.flat_slow[kind] = emit_flat_slow(arena, kind);
+        s.vector_slow = emit_vector_slow(arena);
+        s.settle = emit_settle(arena);
+        s.fp_sync = emit_fp_sync(arena);
+        s.fp_inexact = emit_fp_inexact(arena);
         return s;
     }();
     return stubs;

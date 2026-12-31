@@ -1,11 +1,19 @@
 #include "win64/memory.hpp"
+#include "win64/host/darwin/guard_faults.hpp"
 
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <stdexcept>
 #include <thread>
@@ -216,6 +224,7 @@ void translation_test() {
 void code_revision_test() {
     Memory m;
     const auto& revision=m.code_revision();
+    const auto image=m.image_revision()->load();
     m.map(base,page_size,rw|Execute,MappingOrigin::GuestAllocation);
     m.map(second,page_size,rw);
     auto last=revision.load();
@@ -251,7 +260,224 @@ void code_revision_test() {
     changed();
     m.unmap(base,page_size);
     changed();
+    check(m.image_revision()->load()==image,"guest allocation changed image revision");
 }
+
+void image_revision_test() {
+    Memory m;
+    const auto& image = *m.image_revision();
+    auto last = image.load();
+    m.map(base, page_size, rw | Execute);
+    m.map(second, page_size, rw | Execute, MappingOrigin::GuestAllocation);
+    m.write(base, 1u);
+    m.generation(second);
+    m.protect(second, page_size, rw);
+    check(image.load() == last, "untranslated image or guest JIT changed image revision");
+    auto changed = [&] {
+        check(image.load() > last, "missed translated image mutation");
+        last = image.load();
+    };
+    m.generation(base);
+    m.write(base, 2u);
+    changed();
+    m.write(base, 3u);
+    check(image.load() == last, "image invalidated twice without retranslation");
+    m.generation(base);
+    m.flush_line(base);
+    changed();
+    m.generation(base);
+    m.flush(0, 0);
+    changed();
+    m.generation(base);
+    m.protect(base, 2 * page_size, Read | Execute);
+    changed();
+    m.generation(base);
+    m.generation(second);
+    m.unmap(base, 2 * page_size);
+    changed();
+    m.order_accesses();
+    check(image.load() == last, "ordering transition changed image revision");
+}
+
+void fault_table_test() {
+    constexpr std::uintptr_t start = 0x12340000;
+    constexpr host::GuardFaultSite sites[]{{0, 32}, {8, 40}, {16, 48}};
+    constexpr host::GuardFaultSite more[]{{24, 56}};
+    check(host::add_slab(start, 64, sites) && host::add_slab(start, 64, more), "fault site publication");
+    check(!host::add_slab(start, 64, sites) && !host::add_slab(start + 32, 64, sites), "overlapping sites");
+    for (std::size_t i = 0; i <= 64; ++i) {
+        const auto expected = i < 32 && !(i & 7) ? start + i + 32 : 0;
+        check(host::lookup_fault_redirect(start + i) == expected, "inexact fault site lookup");
+    }
+    host::remove_slab(start);
+    check(!host::lookup_fault_redirect(start), "retired slab remained visible");
+}
+
+#if defined(__APPLE__) && defined(__aarch64__)
+// Exercise both previous-handler signatures before any Memory installs
+// the process-wide handlers. Keep the test dispositions in a child.
+void signal_chain_test() {
+    const auto pid = fork();
+    check(pid >= 0, "signal test fork");
+    if (!pid) {
+        static volatile sig_atomic_t seen;
+        struct sigaction action{};
+        action.sa_handler = [](int signal) { seen = signal; };
+        if (sigaction(SIGSEGV, &action, nullptr)) _exit(1);
+        action.sa_flags = SA_SIGINFO;
+        action.sa_sigaction = [](int signal, siginfo_t* info, void* context) {
+            if (info && info->si_signo == signal && context) seen = signal;
+        };
+        if (sigaction(SIGBUS, &action, nullptr) || !host::install_signal_handlers() ||
+            !host::install_signal_handlers()) _exit(2);
+        for (const int signal : {SIGSEGV, SIGBUS}) {
+            if (sigaction(signal, nullptr, &action) ||
+                (action.sa_flags & (SA_SIGINFO | SA_ONSTACK)) != (SA_SIGINFO | SA_ONSTACK) ||
+                raise(signal) || seen != signal) _exit(3);
+        }
+        _exit(0);
+    }
+    int status{};
+    pid_t waited;
+    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    check(waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, "previous signal handlers");
+}
+
+// Independently exercise a real faulting instruction and its return path.
+// w1 == 0 reads, otherwise store w1. A redirected access returns -1.
+extern "C" int guard_probe(std::byte*, unsigned);
+asm(R"(
+    .text
+    .p2align 2
+    .globl _guard_probe
+_guard_probe:
+    cbnz w1, 1f
+    ldrb w0, [x0]
+    ret
+1:  strb w1, [x0]
+    mov w0, w1
+    ret
+    mov w0, #-1
+    ret
+)");
+
+struct TestView : MemoryView, MemoryFence {
+    std::byte* ptr;
+    Va version{};
+    bool cow{};
+    TestView() {
+        ptr = static_cast<std::byte*>(mmap(nullptr, 4 * page_size, PROT_READ | PROT_WRITE,
+                                           MAP_ANON | MAP_PRIVATE, -1, 0));
+        check(ptr != MAP_FAILED, "test view allocation");
+    }
+    ~TestView() override { munmap(ptr, 4 * page_size); }
+    std::span<std::byte> bytes() const noexcept override { return {ptr, 4 * page_size}; }
+    MemoryFence& fence() const noexcept override { return const_cast<TestView&>(*this); }
+    bool copy_on_write() const noexcept override { return cow; }
+    Va revision() const noexcept override { return version; }
+    void changed() noexcept override { ++version; }
+    void flush(std::size_t, std::size_t) override {}
+    Key key() const noexcept override { return {}; }
+    Va stamp() const noexcept override { return 0; }
+    void lock() override {}
+    void unlock() noexcept override {}
+};
+
+void guard_window_test() {
+    if (getpagesize() != 16384) return;
+    check(!setenv("TRANSMUTE_GUARD_WINDOW", "0", 1), "guard environment");
+    {
+        Memory disabled;
+        check(!disabled.guard_window_enabled() && !disabled.guard_base() && !disabled.guard_limit(),
+              "disabled window exposed a base");
+    }
+    check(!setenv("TRANSMUTE_GUARD_WINDOW", "1", 1), "guard environment");
+    Memory m;
+    if (m.ordered()) {
+        check(!m.guard_window_enabled(), "ordered memory exposed plain alias");
+        return;
+    }
+    constexpr Va span = Va{1} << 43, chunk = Va{1} << 36, size = 4 * page_size;
+    const auto g = reinterpret_cast<std::uintptr_t>(m.guard_base());
+    check(g == (Va{1} << 44) && m.guard_limit() == span && !m.guard_contains(base, 1), "initial sparse window");
+    {
+        Memory other;
+        check(!other.guard_window_enabled() && !other.guard_base() && !other.guard_limit(), "window collision");
+    }
+    const auto probe_pc = reinterpret_cast<std::uintptr_t>(&guard_probe);
+    constexpr host::GuardFaultSite sites[]{{4, 24}, {12, 24}};
+    check(host::add_slab(probe_pc, 32, sites), "guard probe registration");
+    auto probe = [g](Va address, unsigned value = 0) {
+        return guard_probe(reinterpret_cast<std::byte*>(g + address), value);
+    };
+    check(probe(Va{0} - 65536) == -1 && probe(span + 65535) == -1, "window margins");
+    m.map(base, size, rw, MappingOrigin::GuestAllocation);
+    check(m.guard_contains(0, chunk) && !m.guard_contains(chunk - 1, 2) &&
+          !m.guard_contains(span, 1) && !m.guard_contains(base, UINT64_MAX), "sparse chunk bounds");
+    m.write(base, 42u);
+    check(probe(base) == 42 && probe(base, 73) == 73 && m.read<unsigned>(base) == 73, "alias coherence");
+    m.protect(second, page_size, Read);
+    check(probe(base) == -1 && probe(fourth, 5) == -1, "mixed rights");
+    m.protect(base, size, Read);
+    check(probe(base) == 73 && probe(base, 9) == -1 && m.read<unsigned>(base) == 73, "read-only alias");
+    m.protect(base, size, rw | WriteWatch);
+    check(probe(base) == -1 && probe(base, 7) == -1, "write watch");
+    m.protect(base, size, rw);
+    m.protect(third, page_size, rw | Guard);
+    check(probe(base) == -1 && probe(third) == -1, "guarded neighbor");
+    fault(third, Read, true, [&] { m.read<unsigned>(third); });
+    check(probe(base) == 73, "guard consumption");
+    m.discard(base, size, DiscardMode::PreserveRights);
+    check(probe(base) == 0 && probe(base, 91) == 91 && m.read<unsigned>(base) == 91, "discard alias");
+    m.discard(base, size, DiscardMode::Decommit);
+    check(probe(base) == -1, "decommitted alias");
+    m.protect(base, size, rw | Execute);
+    check(probe(base, 12) == 12, "untranslated executable alias");
+    m.generation(second);
+    m.generation(fourth);
+    const auto revision = m.code_revision().load();
+    check(probe(base) == 12 && probe(base, 9) == -1, "translated neighbor writable");
+    m.write(second, 5u);
+    check(m.code_revision().load() > revision && probe(second) == 5 && probe(second, 7) == -1,
+          "remaining translation lost protection");
+    m.flush_line(fourth);
+    check(probe(base, 19) == 19, "last translated page did not release protection");
+    m.unmap(second, page_size);
+    check(probe(base) == -1 && probe(second) == -1, "partial unmap");
+    m.map(second, page_size, rw | Execute);
+    if (m.flat().base) check(probe(base) == 19 && probe(second) == 0, "neighbor alias after remap");
+    m.unmap(base, size);
+    check(probe(base) == -1, "unmapped alias");
+    auto view = std::make_shared<TestView>();
+    m.map_view(base, rw, view);
+    m.write(base, 17u);
+    check(view->version && probe(base, 10) == -1, "view revision bypass");
+    if (m.flat().base) check(probe(base) == 17, "shared view alias");
+    m.unmap(base, size);
+    view->cow = true;
+    m.map_view(base, rw, view);
+    m.write(base, 18u);
+    check(probe(base) == -1 && m.read<unsigned>(base) == 18 && view->ptr[0] == std::byte{17}, "COW alias");
+    m.unmap(base, size);
+    m.map(base, size, rw);
+    check(probe(base) == 0, "fresh alias retained old backing");
+    m.map(span - size, size, rw);
+    check(m.guard_contains(span - size, size) && probe(span - 1, 2) == 2, "last chunk");
+
+    // Force a late collision. G must neither overwrite the host allocation
+    // nor leave working aliases for code that retained the old base.
+    auto collision = static_cast<mach_vm_address_t>(g + chunk);
+    check(mach_vm_map(mach_task_self(), &collision, size, 0, VM_FLAGS_FIXED, MACH_PORT_NULL, 0, FALSE,
+                      VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL, VM_INHERIT_NONE) == KERN_SUCCESS, "collision setup");
+    auto* sentinel = reinterpret_cast<volatile unsigned*>(collision);
+    *sentinel = 0x12345678;
+    m.map(chunk, size, rw);
+    check(!m.guard_window_enabled() && !m.guard_base() && !m.guard_limit() && !m.guard_contains(0, chunk) &&
+          *sentinel == 0x12345678 && probe(base) == -1 && m.read<unsigned>(chunk) == 0, "late collision");
+    mach_vm_deallocate(mach_task_self(), collision, size);
+    host::remove_slab(probe_pc);
+}
+#endif
 
 void atomic_test() {
     Memory m;
@@ -296,13 +522,21 @@ void atomic_test() {
 } // namespace
 
 int main() try {
+#if defined(__APPLE__) && defined(__aarch64__)
+    signal_chain_test();
+#endif
     access_test();
     discard_test();
     decommit_cost();
     ranges_test();
     translation_test();
     code_revision_test();
+    image_revision_test();
+    fault_table_test();
     atomic_test();
+#if defined(__APPLE__) && defined(__aarch64__)
+    guard_window_test();
+#endif
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "memory: %s\n", e.what());

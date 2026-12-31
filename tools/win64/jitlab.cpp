@@ -217,10 +217,21 @@ struct Memory::Impl {
     std::vector<std::uint8_t> flat_table;
     std::map<Va, Page> pages;
     std::atomic<Va> code_rev{1};
+    std::atomic<Va> image_rev{1};
     std::atomic<bool> ordered_mode{false};
     std::uint64_t next_gen{2};
 
     Impl() : flat_storage(kFlatBytes), flat_table(kFlatTablePages, 0) {}
+
+    bool image_touched{};
+    void retag(Page& page) {
+        page.generation = next_gen++;
+        image_touched |= page.origin == MappingOrigin::Internal;
+    }
+    void code_changed() {
+        if (std::exchange(image_touched, false)) image_rev.fetch_add(1, std::memory_order_release);
+        code_rev.fetch_add(1, std::memory_order_release);
+    }
 
     void update_flat_entry(Va page_va, const Page* p) noexcept {
         const Va vpn = page_va >> 12;
@@ -292,12 +303,12 @@ struct Memory::Impl {
             auto* p = find_page_locked(pva);
             std::memcpy(p->data + poff, in + done, chunk);
             if (p->rights & Execute) {
-                p->generation = next_gen++;
+                retag(*p);
                 touched_exec = true;
             }
             done += chunk;
         }
-        if (touched_exec) code_rev.fetch_add(1, std::memory_order_release);
+        if (touched_exec) code_changed();
     }
 };
 
@@ -322,11 +333,11 @@ void Memory::map(Va base, std::size_t size, unsigned rights, MappingOrigin origi
         p.origin = origin;
         p.alloc_base = base;
         p.alloc_rights = rights;
-        p.generation = impl_->next_gen++;
+        impl_->retag(p);
         auto [it, inserted] = impl_->pages.insert_or_assign(pva, std::move(p));
         impl_->update_flat_entry(pva, &it->second);
     }
-    if (rights & Execute) impl_->code_rev.fetch_add(1, std::memory_order_release);
+    if (rights & Execute) impl_->code_changed();
 }
 
 void Memory::map_view(Va base, unsigned rights, std::shared_ptr<MemoryView> view) {
@@ -342,13 +353,13 @@ void Memory::map_view(Va base, unsigned rights, std::shared_ptr<MemoryView> view
         p.origin = MappingOrigin::MappedView;
         p.alloc_base = base;
         p.alloc_rights = rights;
-        p.generation = impl_->next_gen++;
+        impl_->retag(p);
         p.view = view;
         p.view_offset = off;
         auto [it, _] = impl_->pages.insert_or_assign(pva, std::move(p));
         impl_->update_flat_entry(pva, &it->second);
     }
-    if (rights & Execute) impl_->code_rev.fetch_add(1, std::memory_order_release);
+    if (rights & Execute) impl_->code_changed();
 }
 
 void Memory::unmap(Va base, std::size_t size) {
@@ -359,11 +370,12 @@ void Memory::unmap(Va base, std::size_t size) {
         auto it = impl_->pages.find(pva);
         if (it != impl_->pages.end()) {
             if (it->second.rights & Execute) touched_exec = true;
+            impl_->retag(it->second);
             impl_->pages.erase(it);
         }
         impl_->update_flat_entry(pva, nullptr);
     }
-    if (touched_exec) impl_->code_rev.fetch_add(1, std::memory_order_release);
+    if (touched_exec) impl_->code_changed();
 }
 
 unsigned Memory::protect(Va base, std::size_t size, unsigned rights) {
@@ -381,10 +393,10 @@ unsigned Memory::protect(Va base, std::size_t size, unsigned rights) {
         }
         if ((p->rights & Execute) || (rights & Execute)) touched_exec = true;
         p->rights = rights;
-        p->generation = impl_->next_gen++;
+        impl_->retag(*p);
         impl_->update_flat_entry(pva, p);
     }
-    if (touched_exec) impl_->code_rev.fetch_add(1, std::memory_order_release);
+    if (touched_exec) impl_->code_changed();
     return old;
 }
 
@@ -396,10 +408,10 @@ void Memory::discard(Va base, std::size_t size, DiscardMode mode) {
         if (!p) continue;
         std::memset(p->data, 0, page_size);
         if (mode == DiscardMode::Decommit) p->rights = None;
-        p->generation = impl_->next_gen++;
+        impl_->retag(*p);
         impl_->update_flat_entry(pva, p);
     }
-    impl_->code_rev.fetch_add(1, std::memory_order_release);
+    impl_->code_changed();
 }
 
 bool Memory::mapped(Va address) const {
@@ -519,8 +531,8 @@ void Memory::flush_line(Va address) {
     std::lock_guard<host::VmMutex> lock(impl_->mutex);
     impl_->check_range_locked(address, 1, Read);
     if (auto* p = impl_->find_page_locked(address & ~(page_size - 1))) {
-        p->generation = impl_->next_gen++;
-        impl_->code_rev.fetch_add(1, std::memory_order_release);
+        impl_->retag(*p);
+        impl_->code_changed();
     }
 }
 
@@ -532,10 +544,11 @@ CodePage Memory::code_page(Va address) const {
 }
 
 const std::atomic<Va>& Memory::code_revision() const noexcept { return impl_->code_rev; }
+const std::atomic<Va>* Memory::image_revision() const noexcept { return &impl_->image_rev; }
 
 void Memory::order_accesses() {
     if (!impl_->ordered_mode.exchange(true, std::memory_order_acq_rel)) {
-        impl_->code_rev.fetch_add(1, std::memory_order_release);
+        impl_->code_changed();
     }
 }
 
@@ -545,10 +558,10 @@ void Memory::flush(Va base, std::size_t size) {
     std::lock_guard<host::VmMutex> lock(impl_->mutex);
     for (Va off = 0; off < size; off += page_size) {
         if (auto* p = impl_->find_page_locked((base + off) & ~(page_size - 1))) {
-            p->generation = impl_->next_gen++;
+            impl_->retag(*p);
         }
     }
-    impl_->code_rev.fetch_add(1, std::memory_order_release);
+    impl_->code_changed();
 }
 
 Memory::Batch::Batch(Memory& memory) : memory_(memory), lock_(memory.impl_->mutex, std::defer_lock) {}
@@ -680,6 +693,7 @@ struct ModeReport {
     bool ordered{};
     StaticMetrics metrics{};
     DiffResult diff{};
+    DiffResult linked_diff{};
     std::vector<std::uint32_t> words;
     std::vector<std::uint32_t> linked_words;
 };
@@ -810,62 +824,52 @@ std::vector<std::uint8_t> parse_hex_bytes(std::string_view input) {
 std::pair<std::size_t, std::size_t> split_hot_cold(std::span<const std::uint32_t> words) {
     if (words.empty()) return {0, 0};
     constexpr std::uint32_t kRet = 0xd65f03c0u;
-    std::size_t start_off = 0;
-    std::size_t scan_from = 0;
     if ((words[0] & 0xffff0000u) == jit::chain_meta_magic) {
         // Linked block: word 0 is metadata, not an emitted ARM64 instruction.
-        start_off = 1;
-        scan_from = 1;
-    } else if (words.size() > 12 && words[0] == 0xa9b77bfdu &&
-               (words[12] & 0xfc000000u) == 0x14000000u) {
-        // Standalone Emitter wrapper: word 12 branches over the wrapper epilogue to chain_body.
-        std::int32_t imm26 = static_cast<std::int32_t>(words[12] & 0x03ffffffu);
-        if (imm26 & (1 << 25)) imm26 |= ~0x03ffffff;
-        const auto target = static_cast<std::int64_t>(12) + imm26;
-        if (target > 12 && static_cast<std::size_t>(target) < words.size()) {
-            scan_from = static_cast<std::size_t>(target);
+        // The entry's last branch leads to the start of the cold code.
+        const std::size_t spent = 1 + jit::guard_words + 2;
+        const std::size_t hot = spent + ((words[spent] >> 5) & 0x3fffu) - 1;
+        return {hot, words.size() - 1 - hot};
+    } else if (words[0] == 0xa9b97bfdu) {
+        // Standalone Emitter wrapper: prologue, hot code, a branch to the
+        // epilogue, cold code, epilogue. Nothing branches past the epilogue.
+        std::size_t epilogue = 0, finished = 0;
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            if ((words[i] & 0xfe000000u) != 0x14000000u) continue; // forward B only
+            const std::size_t target = i + (words[i] & 0x01ffffffu);
+            if (target <= epilogue || target >= words.size()) continue;
+            epilogue = target;
+            finished = i;
         }
+        const std::size_t hot = finished + 1 + (words.size() - epilogue);
+        return {hot, words.size() - hot};
     }
-    for (std::size_t i = scan_from; i < words.size(); ++i) {
-        if (words[i] == kRet) {
-            const std::size_t hot = (i + 1) - start_off;
-            const std::size_t total = words.size() - start_off;
-            return {hot, total - hot};
-        }
-    }
-    return {words.size() - start_off, 0};
+    for (std::size_t i = 0; i < words.size(); ++i)
+        if (words[i] == kRet) return {i + 1, words.size() - (i + 1)};
+    return {words.size(), 0};
 }
 
 HelperCounts count_helpers(std::span<const std::uint32_t> words) {
     HelperCounts h{};
-    constexpr std::uint32_t kBlrX16 = 0xd63f0200u;
-    constexpr std::size_t kFlatSlowBegin = offsetof(jit::Frame, flat_slow);
-    constexpr std::size_t kFlatSlowEnd = kFlatSlowBegin + sizeof(jit::Frame::flat_slow);
+    constexpr std::size_t kFlatSlowBegin = offsetof(jit::ArenaStubs, flat_slow);
+    constexpr std::size_t kFlatSlowEnd = kFlatSlowBegin + sizeof(jit::ArenaStubs::flat_slow);
+    // The offset of the last `ldr xN, [xM, #offset]` among the words before one.
+    const auto loaded = [&](std::size_t before, unsigned n, unsigned m, unsigned distance) -> std::size_t {
+        for (std::size_t back = 1; back <= distance && before >= back; ++back) {
+            const std::uint32_t w = words[before - back];
+            if ((w & 0xffc003ffu) == (0xf9400000u | (m << 5) | n)) return ((w >> 10) & 0xfffu) * 8u;
+        }
+        return SIZE_MAX;
+    };
 
     for (std::size_t i = 1; i < words.size(); ++i) {
-        if (words[i] != kBlrX16) continue;
-        // Look back up to 2 instructions for `ldr x16, [xRn, #imm]`
-        bool classified = false;
-        for (std::size_t back = 1; back <= 2 && i >= back; ++back) {
-            const std::uint32_t prev = words[i - back];
-            if ((prev & 0xffc0001fu) == 0xf9400010u) {
-                const std::size_t byte_off = static_cast<std::size_t>((prev >> 10) & 0xfffu) * 8u;
-                if (byte_off == offsetof(jit::Frame, vector_io)) {
-                    ++h.vector_io;
-                } else if (byte_off == offsetof(jit::Frame, fp_status)) {
-                    ++h.commit_fp;
-                } else if (byte_off == offsetof(jit::Frame, load) ||
-                           byte_off == offsetof(jit::Frame, store) ||
-                           (byte_off >= kFlatSlowBegin && byte_off < kFlatSlowEnd)) {
-                    ++h.slow_mem;
-                } else {
-                    ++h.other;
-                }
-                classified = true;
-                break;
-            }
-        }
-        if (!classified) ++h.other;
+        const unsigned n = (words[i] >> 5) & 31u;
+        if ((words[i] & 0xfffffc1fu) != 0xd63f0000u || n < 16 || n > 17) continue; // BLR
+        const auto stub = loaded(i, n, n, 1);
+        if (stub >= kFlatSlowBegin && stub < kFlatSlowEnd) ++h.slow_mem;
+        else if (stub == offsetof(jit::ArenaStubs, vector_slow)) ++h.vector_io;
+        else if (loaded(i, 16, 20, 4) == offsetof(jit::Frame, fp_status)) ++h.commit_fp;
+        else ++h.other;
     }
     return h;
 }
@@ -1032,10 +1036,14 @@ struct alignas(4096) PageAlignedCpu {
     std::byte pad[4096 - (sizeof(Cpu) % 4096)]{};
 };
 
+// Everything that x20 can reach, for both kinds of code.
 struct alignas(4096) PageAlignedFrame {
-    jit::Frame frame{};
-    std::byte pad[4096 - (sizeof(jit::Frame) % 4096)]{};
+    jit::NativeFrame native{};
+    jit::ArenaStubs stubs{};
+    Va revision{1};
+    std::array<Va, 2> direct_revisions{0, 1};
 };
+static_assert(sizeof(PageAlignedFrame) == 4096);
 
 struct alignas(4096) PageAlignedX87Table {
     std::array<std::uint64_t, x87::count> entries{};
@@ -1108,9 +1116,31 @@ std::string compare_state(const Cpu& ref, const Cpu& got, const Memory& mem_ref,
     return {};
 }
 
-DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t> words,
-                            bool force_checked) {
+// Linked words run under the native dispatcher. Their exits back to the start of
+// the block are patched, once with and once without the guard. All others miss
+// in an empty table and leave.
+enum class Entered { Standalone, Linked, Guarded };
+
+DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t> all_words,
+                            bool force_checked, Entered entered = Entered::Standalone) {
     DiffResult res{};
+    const bool linked = entered != Entered::Standalone;
+    std::vector<std::uint32_t> words(all_words.begin(), all_words.end());
+    if (linked) {
+        const auto block = jit::linked_block(all_words);
+        words.assign(block.code.begin(), block.code.end());
+        const std::size_t to = entered == Entered::Guarded ? 0 : jit::guard_words * 4;
+        words[jit::guard_index_word] |= 1u << 5; // direct_revisions[1]
+        for (const auto& exit : block.exits) {
+            if (exit.target != kGuestCodeBase) continue;
+            const auto branch = [&](std::size_t at, std::uint32_t op, std::uint32_t mask, unsigned shift) {
+                const auto distance = (static_cast<std::int64_t>(to) - static_cast<std::int64_t>(at)) / 4;
+                words[at / 4] = op | ((static_cast<std::uint32_t>(distance) & mask) << shift);
+            };
+            if (exit.conditional) branch(exit.offset, 0x54000000u | (words[exit.offset / 4] & 15u), 0x7ffffu, 5);
+            else branch(exit.offset, exit.call ? 0x94000000u : 0x14000000u, 0x3ffffffu, 0);
+        }
+    }
 
     Memory mem_jit, mem_ref;
     auto cpu_box = std::make_unique<PageAlignedCpu>();
@@ -1131,9 +1161,10 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
     std::exception_ptr jit_error;
     jit::Frame real_frame = jit::frame(mem_jit, jit_error, tc.budget);
     auto frame_box = std::make_unique<PageAlignedFrame>();
-    frame_box->frame = real_frame;
-    frame_box->frame.failed = 0;
-    frame_box->frame.budget = tc.budget;
+    auto& native = frame_box->native;
+    native.frame = real_frame;
+    native.frame.failed = 0;
+    native.frame.budget = tc.budget;
 
     // A64 guest virtual address layout inside ReferenceEngine
     constexpr std::uint64_t kA64CodeVa    = 0x0000000100000000ULL;
@@ -1141,6 +1172,7 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
     constexpr std::uint64_t kA64CpuVa     = 0x0000000120000000ULL;
     constexpr std::uint64_t kA64FrameVa   = 0x0000000120010000ULL;
     constexpr std::uint64_t kA64X87TabVa  = 0x0000000120020000ULL;
+    constexpr std::uint64_t kA64LinksVa   = 0x0000000120030000ULL;
     constexpr std::uint64_t kA64FlatTabVa = 0x0000000200000000ULL;
     constexpr std::uint64_t kA64FlatMemVa = 0x0000000300000000ULL;
 
@@ -1149,7 +1181,28 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
     std::vector<std::uint8_t> code_buf(code_bytes_padded, 0);
     std::memcpy(code_buf.data(), words.data(), words.size() * 4u);
 
-    transmute::ReferenceEngine engine(transmute::ExecutionStart{kA64CodeVa, 256 * 1024});
+    // Translate the trampolines, which use the pointers in Frame::stubs.
+    std::byte* arena_host_base = nullptr;
+    std::size_t arena_cap = 0;
+    std::size_t first_off = 0;
+    if (!find_arena_for_ptr(reinterpret_cast<const void*>(real_frame.stubs->chain_runner), arena_host_base,
+                            arena_cap, first_off)) {
+        res.status = ExecStatus::RuntimeError;
+        res.detail = "the trampolines are not in an arena";
+        return res;
+    }
+    using StubPointers = std::array<const void*, sizeof(jit::ArenaStubs) / sizeof(void*)>;
+    auto stub_pointers = std::bit_cast<StubPointers>(*real_frame.stubs);
+    for (auto& stub : stub_pointers) {
+        std::byte* base = nullptr;
+        std::size_t cap = 0, off = 0;
+        if (find_arena_for_ptr(stub, base, cap, off)) stub = reinterpret_cast<const void*>(kA64ArenaVa + off);
+    }
+    frame_box->stubs = std::bit_cast<jit::ArenaStubs>(stub_pointers);
+    native.frame.stubs = reinterpret_cast<const jit::ArenaStubs*>(kA64FrameVa + offsetof(PageAlignedFrame, stubs));
+
+    const std::uint64_t first_pc = linked ? kA64ArenaVa + first_off : kA64CodeVa;
+    transmute::ReferenceEngine engine(transmute::ExecutionStart{first_pc, 256 * 1024});
     engine.set_instruction_limit(2'000'000);
     engine.map_external_memory(kA64CodeVa, code_buf.data(), code_buf.size(), false);
     engine.set_memory_access(kA64CodeVa, true, false, true);
@@ -1163,70 +1216,89 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
     const std::uint8_t* tab_ptr = force_checked ? Memory::checked().table : fv.table;
     engine.map_external_memory(kA64FlatTabVa, const_cast<std::uint8_t*>(tab_ptr), kFlatTablePages, false);
     engine.map_external_memory(kA64FlatMemVa, reinterpret_cast<std::uint8_t*>(fv.base), kFlatBytes, true);
-    frame_box->frame.flat_table = reinterpret_cast<const std::uint8_t*>(kA64FlatTabVa);
-    frame_box->frame.flat_base = reinterpret_cast<std::byte*>(kA64FlatMemVa);
+    native.frame.flat_table = reinterpret_cast<const std::uint8_t*>(kA64FlatTabVa);
+    native.frame.flat_base = reinterpret_cast<std::byte*>(kA64FlatMemVa);
 
-    // Map JitArena containing flat_slow[0..11] into ReferenceEngine.
-    std::byte* arena_host_base = nullptr;
-    std::size_t arena_cap = 0;
-    std::size_t first_off = 0;
-    if (find_arena_for_ptr(real_frame.flat_slow[0], arena_host_base, arena_cap, first_off)) {
-        engine.map_external_memory(kA64ArenaVa, reinterpret_cast<std::uint8_t*>(arena_host_base),
-                                   arena_cap, false);
-        engine.set_memory_access(kA64ArenaVa, true, false, true);
-        for (std::size_t k = 0; k < real_frame.flat_slow.size(); ++k) {
-            std::byte* b = nullptr;
-            std::size_t c = 0, off = 0;
-            if (find_arena_for_ptr(real_frame.flat_slow[k], b, c, off) && b == arena_host_base) {
-                frame_box->frame.flat_slow[k] = reinterpret_cast<const void*>(kA64ArenaVa + off);
-            }
-        }
+    engine.map_external_memory(kA64ArenaVa, reinterpret_cast<std::uint8_t*>(arena_host_base), arena_cap, false);
+    engine.set_memory_access(kA64ArenaVa, true, false, true);
+
+    static std::vector<jit::FastLink> no_links(jit::fast_table_size);
+    if (linked) {
+        engine.map_external_memory(kA64LinksVa, reinterpret_cast<std::uint8_t*>(no_links.data()),
+                                   no_links.size() * sizeof(jit::FastLink), false);
+        auto& chain = native.chain;
+        chain.table = reinterpret_cast<const jit::FastLink*>(kA64LinksVa);
+        chain.rev = reinterpret_cast<const std::atomic<Va>*>(kA64FrameVa + offsetof(PageAlignedFrame, revision));
+        chain.direct_revisions =
+            reinterpret_cast<const Va*>(kA64FrameVa + offsetof(PageAlignedFrame, direct_revisions));
+        chain.hop_limit = 1024;
+        chain.budget = tc.budget << jit::regs::budget_shift;
+        chain.first_entry = reinterpret_cast<const void*>(
+            kA64CodeVa + (entered == Entered::Guarded ? 0 : jit::guard_words * 4));
     }
 
     // Register C++ helper trampolines in ReferenceEngine's synthetic guest-call window.
     auto sync_to_real = [&]() {
-        std::memcpy(real_frame.vector_scratch, frame_box->frame.vector_scratch,
+        std::memcpy(real_frame.vector_scratch, native.frame.vector_scratch,
                     sizeof(real_frame.vector_scratch));
-        real_frame.failed = frame_box->frame.failed;
+        real_frame.failed = native.frame.failed;
     };
     auto sync_from_real = [&]() {
-        std::memcpy(frame_box->frame.vector_scratch, real_frame.vector_scratch,
+        std::memcpy(native.frame.vector_scratch, real_frame.vector_scratch,
                     sizeof(real_frame.vector_scratch));
-        frame_box->frame.failed = real_frame.failed;
+        native.frame.failed = real_frame.failed;
     };
 
-    const auto load_cb = engine.register_guest_call(
+    // A C++ function may change x0..x17, v0..v7, v16..v31, the upper halves of
+    // v8..v15 and NZCV. Trash all of them except its results, so that generated
+    // code that relies on one of them fails here.
+    const auto helper = [&](auto body, unsigned results = 0) {
+        return engine.register_guest_call(
+            [&res, body, results](transmute::CpuState& s, transmute::GuestMemory& memory) {
+                body(s, memory);
+                if (s.sp & 15) throw std::runtime_error("misaligned stack in a helper call");
+                const std::uint64_t trash = 0xdead0000dead0000ULL ^ (std::uint64_t{res.dyn_helpers.total()} << 20);
+                for (unsigned r = results; r <= 17; ++r) s.x[r] = trash + r;
+                for (unsigned v = 0; v < 32; ++v) {
+                    if (v < 8 || v > 15) s.v[v][0] = trash + 0x100 + v;
+                    s.v[v][1] = trash + 0x200 + v;
+                }
+                s.nzcv = ~s.nzcv & 0xf0000000u;
+            });
+    };
+
+    const auto load_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.slow_mem;
             sync_to_real();
             s.x[0] = real_frame.load(&real_frame, s.x[1], static_cast<unsigned>(s.x[2]));
             sync_from_real();
-        });
-    const auto store_cb = engine.register_guest_call(
+        }, 1);
+    const auto store_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.slow_mem;
             sync_to_real();
             real_frame.store(&real_frame, s.x[1], s.x[2], static_cast<unsigned>(s.x[3]));
             sync_from_real();
         });
-    const auto flags_cb = engine.register_guest_call(
+    const auto flags_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.other;
             s.x[0] = real_frame.flags(s.x[0], static_cast<unsigned>(s.x[1]), s.x[2], s.x[3], s.x[4]);
-        });
-    const auto test_cb = engine.register_guest_call(
+        }, 1);
+    const auto test_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.other;
             s.x[0] = real_frame.test(s.x[0], static_cast<std::uint8_t>(s.x[1])) ? 1ULL : 0ULL;
-        });
-    const auto vector_io_cb = engine.register_guest_call(
+        }, 1);
+    const auto vector_io_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.vector_io;
             sync_to_real();
             jit::vector_memory(&real_frame, s.x[1], static_cast<unsigned>(s.x[2]), s.x[3]);
             sync_from_real();
         });
-    const auto fp_status_cb = engine.register_guest_call(
+    const auto fp_status_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory& a64_mem) {
             ++res.dyn_helpers.commit_fp;
             sync_to_real();
@@ -1244,41 +1316,41 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
             a64_mem.write_bytes(res_va, std::span<const std::uint8_t>(result_buf, copy_len));
             sync_from_real();
         });
-    const auto divide_cb = engine.register_guest_call(
+    const auto divide_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.other;
             sync_to_real();
             jit::divide_wide(&real_frame, &cpu_box->cpu, static_cast<unsigned>(s.x[2]), s.x[3]);
             sync_from_real();
         });
-    const auto atomic_cb = engine.register_guest_call(
+    const auto atomic_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.other;
             sync_to_real();
             s.x[0] = jit::atomic_update(&real_frame, s.x[1], static_cast<unsigned>(s.x[2]),
                                         s.x[3], s.x[4], s.x[5]);
             sync_from_real();
-        });
-    const auto trap_cb = engine.register_guest_call(
+        }, 1);
+    const auto trap_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.other;
             sync_to_real();
             jit::guest_trap(&real_frame, &cpu_box->cpu, static_cast<unsigned>(s.x[2]));
             sync_from_real();
         });
-    const auto timestamp_cb = engine.register_guest_call(
+    const auto timestamp_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.other;
             s.x[0] = read_tsc();
-        });
-    const auto flush_cb = engine.register_guest_call(
+        }, 1);
+    const auto flush_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.other;
             sync_to_real();
             jit::flush_line(&real_frame, s.x[1]);
             sync_from_real();
         });
-    const auto compare_pair_cb = engine.register_guest_call(
+    const auto compare_pair_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.other;
             sync_to_real();
@@ -1287,8 +1359,8 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
             s.x[0] = pair[0];
             s.x[1] = pair[1];
             sync_from_real();
-        });
-    const auto probe_stack_cb = engine.register_guest_call(
+        }, 2);
+    const auto probe_stack_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.other;
             sync_to_real();
@@ -1296,10 +1368,18 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
             sync_from_real();
         });
 
+    const auto settle_cb = helper(
+        [&](transmute::CpuState&, transmute::GuestMemory&) {
+            ++res.dyn_helpers.other;
+            real_frame.state = native.frame.state;
+            jit::settle_flags(&real_frame, &cpu_box->cpu);
+            native.frame.state = real_frame.state;
+        });
+
     auto x87_tab = std::make_unique<PageAlignedX87Table>();
     const auto* host_x87 = jit::x87_entries();
     for (std::size_t idx = 0; idx < x87::count; ++idx) {
-        x87_tab->entries[idx] = engine.register_guest_call(
+        x87_tab->entries[idx] = helper(
             [&, idx, host_x87](transmute::CpuState& s, transmute::GuestMemory&) {
                 ++res.dyn_helpers.other;
                 sync_to_real();
@@ -1310,28 +1390,39 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
     engine.map_external_memory(kA64X87TabVa, reinterpret_cast<std::uint8_t*>(x87_tab.get()), 4096, false);
 
     // Patch guest_frame function pointers to A64 synthetic call addresses.
-    frame_box->frame.load = reinterpret_cast<decltype(jit::Frame::load)>(load_cb);
-    frame_box->frame.store = reinterpret_cast<decltype(jit::Frame::store)>(store_cb);
-    frame_box->frame.flags = reinterpret_cast<decltype(jit::Frame::flags)>(flags_cb);
-    frame_box->frame.test = reinterpret_cast<decltype(jit::Frame::test)>(test_cb);
-    frame_box->frame.vector_io = reinterpret_cast<decltype(jit::Frame::vector_io)>(vector_io_cb);
-    frame_box->frame.fp_status = reinterpret_cast<decltype(jit::Frame::fp_status)>(fp_status_cb);
-    frame_box->frame.divide = reinterpret_cast<decltype(jit::Frame::divide)>(divide_cb);
-    frame_box->frame.atomic = reinterpret_cast<decltype(jit::Frame::atomic)>(atomic_cb);
-    frame_box->frame.trap = reinterpret_cast<decltype(jit::Frame::trap)>(trap_cb);
-    frame_box->frame.x87 = reinterpret_cast<decltype(jit::Frame::x87)>(kA64X87TabVa);
-    frame_box->frame.timestamp = reinterpret_cast<decltype(jit::Frame::timestamp)>(timestamp_cb);
-    frame_box->frame.flush = reinterpret_cast<decltype(jit::Frame::flush)>(flush_cb);
-    frame_box->frame.compare_exchange = reinterpret_cast<decltype(jit::Frame::compare_exchange)>(compare_pair_cb);
-    frame_box->frame.check_stack = reinterpret_cast<decltype(jit::Frame::check_stack)>(probe_stack_cb);
+    native.frame.load = reinterpret_cast<decltype(jit::Frame::load)>(load_cb);
+    native.frame.store = reinterpret_cast<decltype(jit::Frame::store)>(store_cb);
+    native.frame.flags = reinterpret_cast<decltype(jit::Frame::flags)>(flags_cb);
+    native.frame.test = reinterpret_cast<decltype(jit::Frame::test)>(test_cb);
+    native.frame.vector_io = reinterpret_cast<decltype(jit::Frame::vector_io)>(vector_io_cb);
+    native.frame.fp_status = reinterpret_cast<decltype(jit::Frame::fp_status)>(fp_status_cb);
+    native.frame.divide = reinterpret_cast<decltype(jit::Frame::divide)>(divide_cb);
+    native.frame.atomic = reinterpret_cast<decltype(jit::Frame::atomic)>(atomic_cb);
+    native.frame.trap = reinterpret_cast<decltype(jit::Frame::trap)>(trap_cb);
+    native.frame.x87 = reinterpret_cast<decltype(jit::Frame::x87)>(kA64X87TabVa);
+    native.frame.timestamp = reinterpret_cast<decltype(jit::Frame::timestamp)>(timestamp_cb);
+    native.frame.flush = reinterpret_cast<decltype(jit::Frame::flush)>(flush_cb);
+    native.frame.compare_exchange = reinterpret_cast<decltype(jit::Frame::compare_exchange)>(compare_pair_cb);
+    native.frame.check_stack = reinterpret_cast<decltype(jit::Frame::check_stack)>(probe_stack_cb);
+
+    native.frame.settle = reinterpret_cast<decltype(jit::Frame::settle)>(settle_cb);
 
     engine.set_initial_register(0, kA64CpuVa);
     engine.set_initial_register(1, kA64FrameVa);
+    // Generated code must return these, and never touch x18 at all.
+    const auto saved_value = [](unsigned r) { return 0x5afe0000c0de0000ULL + r; };
+    for (unsigned r = 18; r < 30; ++r) engine.set_initial_register(r, saved_value(r));
 
     try {
         const auto run_res = engine.run(2'000'000);
         res.a64_steps = run_res.instructions;
-        res.jit_retired = engine.state().x[0];
+        res.jit_retired = linked ? tc.budget - (native.chain.budget >> jit::regs::budget_shift)
+                                 : engine.state().x[0];
+        for (unsigned r = 18; r < 30; ++r) {
+            if (engine.state().x[r] == saved_value(r)) continue;
+            throw std::runtime_error("x" + std::to_string(r) + " not preserved");
+        }
+        if (engine.state().fpcr) throw std::runtime_error("FPCR not restored");
     } catch (const std::exception& e) {
         const std::string msg = e.what();
         if (msg.find("unsupported ARM64") != std::string::npos ||
@@ -1345,7 +1436,7 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
         return res;
     }
 
-    if (frame_box->frame.failed) {
+    if (native.frame.failed) {
         res.status = ExecStatus::RuntimeError;
         if (jit_error) {
             try {
@@ -1855,6 +1946,11 @@ ModeReport analyze_mode(const CorpusCase& tc, std::span<const Decoded> decoded,
 
     if (!opt.no_exec) {
         rep.diff = run_differential(tc, rep.words, opt.force_checked);
+        if (jit::has_chain_meta(rep.linked_words)) {
+            rep.linked_diff = run_differential(tc, rep.linked_words, opt.force_checked, Entered::Guarded);
+            if (rep.linked_diff.status == ExecStatus::Pass)
+                rep.linked_diff = run_differential(tc, rep.linked_words, opt.force_checked, Entered::Linked);
+        }
     }
     return rep;
 }
@@ -1904,6 +2000,13 @@ void print_json(const std::vector<BlockReport>& reports) {
             if (!m.diff.detail.empty()) {
                 std::cout << ", \"detail\": \"" << json_escape(m.diff.detail) << "\"";
             }
+            std::cout << "},\n          \"linked_diff\": {"
+                      << "\"status\": \"" << status_name(m.linked_diff.status) << "\""
+                      << ", \"retired\": " << m.linked_diff.jit_retired
+                      << ", \"a64_steps\": " << m.linked_diff.a64_steps;
+            if (!m.linked_diff.detail.empty()) {
+                std::cout << ", \"detail\": \"" << json_escape(m.linked_diff.detail) << "\"";
+            }
             std::cout << "}\n";
             std::cout << "        }" << (mi + 1 < b.modes.size() ? "," : "") << "\n";
         }
@@ -1932,16 +2035,18 @@ void print_table(const std::vector<BlockReport>& reports, const Options& opt) {
               << std::setw(4) << "Oth"
               << "  " << std::left << std::setw(17) << "Hash(FNV64)"
               << std::setw(10) << "Diff"
-              << std::right << std::setw(7) << "A64Op"
-              << "\n";
+              << std::right << std::setw(7) << "A64Op";
+    if (opt.show_linked) std::cout << "  " << std::left << std::setw(10) << "LnkDiff" << std::right << std::setw(7) << "LnkOp";
+    std::cout << "\n";
 
-    const int width = 116 + (opt.show_linked ? 7 : 0);
+    const int width = 116 + (opt.show_linked ? 26 : 0);
     std::cout << std::string(width, '-') << "\n";
 
     struct Totals {
         std::size_t blocks{}, guest_bytes{}, guest_insns{}, hot{}, cold{}, total{}, linked_total{};
         HelperCounts helpers{};
-        std::size_t pass{}, fail{}, unsup{}, err{}, skip{};
+        std::size_t pass{}, fail{}, unsup{}, err{}, skip{}, linked_pass{}, linked_fail{};
+        std::uint64_t steps{}, linked_steps{};
     };
     Totals plain_tot{}, ord_tot{};
 
@@ -1959,6 +2064,10 @@ void print_table(const std::vector<BlockReport>& reports, const Options& opt) {
             t.helpers.commit_fp += m.metrics.helpers.commit_fp;
             t.helpers.slow_mem += m.metrics.helpers.slow_mem;
             t.helpers.other += m.metrics.helpers.other;
+            t.steps += m.diff.a64_steps;
+            t.linked_steps += m.linked_diff.a64_steps;
+            t.linked_pass += m.linked_diff.status == ExecStatus::Pass;
+            t.linked_fail += m.linked_diff.status != ExecStatus::Pass && m.linked_diff.status != ExecStatus::Skipped;
             switch (m.diff.status) {
             case ExecStatus::Pass: ++t.pass; break;
             case ExecStatus::Mismatch: ++t.fail; break;
@@ -1991,12 +2100,15 @@ void print_table(const std::vector<BlockReport>& reports, const Options& opt) {
                       << std::setw(4) << m.metrics.helpers.other
                       << "  " << std::left << std::setw(17) << hex64(m.metrics.code_hash)
                       << std::setw(10) << status_name(m.diff.status)
-                      << std::right << std::setw(7) << m.diff.a64_steps
-                      << "\n";
+                      << std::right << std::setw(7) << m.diff.a64_steps;
+            if (opt.show_linked)
+                std::cout << "  " << std::left << std::setw(10) << status_name(m.linked_diff.status)
+                          << std::right << std::setw(7) << m.linked_diff.a64_steps;
+            std::cout << "\n";
 
-            if (!m.diff.detail.empty() &&
-                (opt.verbose || m.diff.status != ExecStatus::Pass)) {
-                std::cout << "    -> " << m.diff.detail << "\n";
+            for (const auto* diff : {&m.diff, &m.linked_diff}) {
+                if (!diff->detail.empty() && (opt.verbose || diff->status != ExecStatus::Pass))
+                    std::cout << "    -> " << (diff == &m.diff ? "" : "linked: ") << diff->detail << "\n";
             }
         }
     }
@@ -2027,6 +2139,9 @@ void print_table(const std::vector<BlockReport>& reports, const Options& opt) {
                   << " FAIL=" << t.fail
                   << " UNSUP=" << t.unsup
                   << " ERR=" << t.err
+                  << " A64Op=" << t.steps
+                  << " LINKED PASS=" << t.linked_pass << " FAIL=" << t.linked_fail
+                  << " LnkOp=" << t.linked_steps
                   << "\n";
     };
     print_tot("TOTAL (plain)", plain_tot);
@@ -2058,6 +2173,10 @@ void print_table(const std::vector<BlockReport>& reports, const Options& opt) {
                               << ", cold=" << m.metrics.cold_words
                               << ", hash=" << hex64(m.metrics.code_hash) << ") --\n";
                     print_disassembly(m.words, objdump);
+                    if (opt.show_linked) {
+                        std::cout << "  -- linked --\n";
+                        print_disassembly(m.linked_words, objdump);
+                    }
                 }
             }
         }
@@ -2147,10 +2266,8 @@ int main(int argc, char** argv) {
                 br.modes.push_back(analyze_mode(tc, decoded, /*ordered=*/true, opt));
             }
             for (const auto& m : br.modes) {
-                if (m.diff.status == ExecStatus::Mismatch ||
-                    m.diff.status == ExecStatus::RuntimeError) {
-                    any_mismatch_or_err = true;
-                }
+                for (const auto status : {m.diff.status, m.linked_diff.status})
+                    if (status != ExecStatus::Pass && status != ExecStatus::Skipped) any_mismatch_or_err = true;
             }
             reports.push_back(std::move(br));
         }

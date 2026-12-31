@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -8,12 +10,48 @@
 
 namespace transmute::win64::a64 {
 
+// The N:immr:imms field of a logical immediate, already at bit 10. No value
+// if this is not a repeated, rotated run of ones.
+inline std::optional<std::uint32_t> logical_immediate(std::uint64_t value, bool wide = true) {
+    if (!wide) value = (value & 0xffffffffu) | (value << 32);
+    if (!value || !~value) return {};
+    unsigned size = 64;
+    while (size > 2) {
+        const auto half = size / 2;
+        const auto mask = (std::uint64_t{1} << half) - 1;
+        if ((value & mask) != ((value >> half) & mask)) break;
+        size = half;
+    }
+    const auto mask = size == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << size) - 1;
+    const auto element = value & mask;
+    const unsigned ones = static_cast<unsigned>(std::popcount(element));
+    const auto run = (std::uint64_t{1} << ones) - 1;
+    for (unsigned rotate = 0; rotate < size; ++rotate) {
+        const auto turned = rotate ? ((run >> rotate) | (run << (size - rotate))) & mask : run;
+        if (turned != element) continue;
+        const unsigned n = size == 64 ? 1 : 0;
+        const unsigned s = ((~(2 * size - 1)) & 0x3f) | (ones - 1);
+        return (n << 22) | (rotate << 16) | (s << 10);
+    }
+    return {};
+}
+
 // Small A64 assembler for the generated AAPCS64 blocks. All offsets are
 // bytes except for PC-relative branches, which are indices in words.
 class Code {
 public:
     using U = std::uint32_t;
     static constexpr U zr = 31;
+    // A cache of vector state in memory. Each function returns false if it
+    // does not hold base + offset, which is then accessed as usual. A store
+    // takes the whole register.
+    struct Vectors {
+        virtual bool load(U v, U base, U offset) = 0;
+        virtual bool store(U v, U base, U offset) = 0;
+    protected:
+        ~Vectors() = default;
+    };
+    Vectors* vectors{};
     std::vector<U> words;
     bool calls_helper{};
 
@@ -26,14 +64,26 @@ public:
     }
 
     void imm(U rd, std::uint64_t value) {
+        // MOVZ or MOVN with a MOVK for each other halfword that differs from
+        // the background, unless one ORR has the whole value.
+        U zeros = 0, ones = 0;
+        for (U shift = 0; shift < 64; shift += 16) {
+            const U chunk = (value >> shift) & 0xffff;
+            zeros += chunk == 0;
+            ones += chunk == 0xffff;
+        }
+        const U skip = ones > zeros ? 0xffff : 0;
+        if (std::max(zeros, ones) < 3)
+            if (const auto field = logical_immediate(value)) return emit(0xb20003e0u | *field | rd);
         bool emitted = false;
         for (U shift = 0; shift < 64; shift += 16) {
-            U chunk = (value >> shift) & 0xffff;
-            if (chunk || (!shift && !value)) {
-                emit((emitted ? 0xf2800000 : 0xd2800000) | (shift / 16 << 21) | (chunk << 5) | rd);
-                emitted = true;
-            }
+            const U chunk = (value >> shift) & 0xffff;
+            if (chunk == skip) continue;
+            const U move = emitted ? 0xf2800000u : skip ? 0x92800000u : 0xd2800000u;
+            emit(move | (shift / 16 << 21) | ((!emitted && skip ? chunk ^ 0xffff : chunk) << 5) | rd);
+            emitted = true;
         }
+        if (!emitted) emit((skip ? 0x92800000u : 0xd2800000u) | rd);
     }
     void rr(U op, U rd, U rn, U rm, bool wide = true) {
         emit((wide ? 0x80000000u : 0u) | op | (rm << 16) | (rn << 5) | rd);
@@ -143,6 +193,11 @@ public:
         if (!low_bits || low_bits >= 64) throw std::logic_error("A64 bitmask width");
         emit(0x92400000u | ((low_bits - 1) << 10) | (rn << 5) | rd);
     }
+    void and_imm(U rd, U rn, std::uint64_t value, bool wide = true) {
+        const auto field = logical_immediate(value, wide);
+        if (!field) throw std::logic_error("A64 logical immediate");
+        emit((wide ? 0x92000000u : 0x12000000u) | *field | (rn << 5) | rd);
+    }
     // AND Xd, Xn, #(0xffffc00000000000ULL | ((1ULL << low_bits) - 1))
     // Keeps high-address bits [63:46] together with low_bits [low_bits-1:0].
     void and_hi_low(U rd, U rn, U low_bits) {
@@ -181,6 +236,30 @@ public:
         emit(0xfa400800u | (imm5 << 16) | (cond << 12) | (rn << 5) | nzcv);
     }
     void ldr_index(U rt, U rn, U rm) { emit(0xf8607800u | (rm << 16) | (rn << 5) | rt); } // [rn, rm, lsl #3]
+    void stp_pre(U rt1, U rt2, U rn, int byte_off) { stp(rt1, rt2, rn, byte_off); words.back() += 0x00800000u; }
+    void ldp_post(U rt1, U rt2, U rn, int byte_off) { ldp(rt1, rt2, rn, byte_off); words.back() -= 0x00800000u; }
+    // Insert the low bits of rn at lsb and clear all others.
+    void insert_zero(U rd, U rn, U bits, U lsb) {
+        emit(0xd3400000u | (((64 - lsb) % 64) << 16) | ((bits - 1) << 10) | (rn << 5) | rd);
+    }
+    // Conditional branches to be patched. Condition numbers are those of A64.
+    std::size_t jump(U opcode) { emit(opcode); return words.size() - 1; }
+    std::size_t b() { return jump(0x14000000u); }
+    std::size_t b_cond(U cond) { return jump(0x54000000u | cond); }
+    std::size_t cbz(U rt) { return jump(0xb4000000u | rt); }
+    std::size_t cbnz(U rt) { return jump(0xb5000000u | rt); }
+    std::size_t tbz(U rt, U bit) { return jump(0x36000000u | ((bit & 32) << 26) | ((bit & 31) << 19) | rt); }
+    std::size_t tbnz(U rt, U bit) { return jump(0x37000000u | ((bit & 32) << 26) | ((bit & 31) << 19) | rt); }
+    void csel(U rd, U yes, U no, U cond, bool wide = true) {
+        rr(0x1a800000u | (cond << 12), rd, yes, no, wide);
+    }
+    void cset(U rd, U cond) { rr(0x1a800400u | ((cond ^ 1) << 12), rd, zr, zr); }
+    void read_nzcv(U rd) { emit(0xd53b4200u | rd); }
+    void write_nzcv(U rn) { emit(0xd51b4200u | rn); }
+    void fmov_to_vector(U vd, U rn, bool wide = true) { emit((wide ? 0x9e670000u : 0x1e270000u) | (rn << 5) | vd); }
+    void fmov_from_vector(U rd, U vn, bool wide = true) { emit((wide ? 0x9e660000u : 0x1e260000u) | (vn << 5) | rd); }
+    void mov_v(U vd, U vn) { if (vd != vn) emit(0x4ea01c00u | (vn << 16) | (vn << 5) | vd); }
+    void zero_v(U vd) { emit(0x6f00e400u | vd); }
     void call(U reg) { calls_helper = true; emit(0xd63f0000 | (reg << 5)); }
     void ret() { emit(0xd65f03c0); }
     void br(U reg) { emit(0xd61f0000 | (reg << 5)); }
@@ -198,5 +277,8 @@ inline std::optional<std::uint32_t> branch_to(std::uint32_t cond, std::int64_t d
     if (distance < -(1 << 18) || distance >= (1 << 18)) return {};
     return 0x54000000u | ((static_cast<std::uint32_t>(distance) & 0x7ffffu) << 5) | cond;
 }
+
+// The same B as a BL.
+inline std::uint32_t with_link(std::uint32_t branch) { return branch | 0x80000000u; }
 
 } // namespace transmute::win64::a64

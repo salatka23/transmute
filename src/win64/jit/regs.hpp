@@ -1,0 +1,41 @@
+#pragma once
+
+#include <cstdint>
+
+namespace transmute::win64::jit::regs {
+
+// The register contract between the native dispatcher (chain.cpp), its
+// trampolines and every block that Emitter lowers (block.cpp). loop.cpp and
+// calls.cpp emit self-contained AAPCS64 functions and keep their own.
+//
+//   x0, x1       arguments and results of a trampoline, scratch otherwise
+//   x2..x8       RAX RCX RDX RBX RSP RBP RSI
+//   x9..x15      scratch. The memory trampolines preserve them.
+//   x16, x17, x30  scratch that every trampoline may change
+//   x18, x29     never touched
+//   x19          Cpu*
+//   x20          Frame*, in linked code the start of a NativeFrame
+//   x21..x24     operands and result of the current instruction
+//   x25..x27     RDI R8 R9
+//   x28          linked code: (instructions left << 16) | blocks entered
+//
+// A pin always holds the current value of its register. The copy in Cpu is
+// stale while generated code runs. R10..R15 stay in Cpu.
+inline constexpr std::uint32_t cpu = 19, frame = 20, budget = 28;
+inline constexpr std::uint32_t pinned_count = 10;
+inline constexpr std::uint32_t caller_saved_pins = 7; // the first ones, x2..x8
+
+constexpr bool pinned(std::uint32_t guest) { return guest < pinned_count; }
+constexpr std::uint32_t pin(std::uint32_t guest) { return guest < caller_saved_pins ? 2 + guest : 18 + guest; }
+static_assert(pin(6) == 8 && pin(7) == 25 && pin(9) == 27);
+
+// x28 is negative once a block does not fit. Adding a block can carry into
+// the instruction count only after 65535 blocks, see Engine::dispatch.
+inline constexpr std::uint32_t budget_shift = 16;
+inline constexpr std::uint64_t max_chain_blocks = 65535;
+
+// Vector registers. The single-instruction emitters use v0..v7 and v16..v18.
+// A block caches guest XMM and YMM halves in the rest of the caller-saved set.
+inline constexpr std::uint32_t first_cached_vector = 19, cached_vectors = 13;
+
+} // namespace transmute::win64::jit::regs
