@@ -42,6 +42,9 @@ using x64::Xmm;
 //             register through a GPR instead of in the vector domain
 //   old     - all of the above
 // and enable lowerings that are off by default:
+//   pairguard  - guard independent min/max pairs against zeros and NaNs,
+//                allowing ordered nonzero ties through the fast path
+//   selectmask - use logical operations with a full-width FCSEL predicate
 //   tinybefore - FPSR.UFC with tininess detected before rounding, as A64
 //             does: a result that rounds up to +-min_normal sets UFC (x64
 //             detects tininess after rounding and sets PE alone). FMUL, FDIV,
@@ -54,6 +57,8 @@ enum FpKnob : std::uint32_t {
     fp_no_const_minmax = 16u,
     fp_old_minmax = 32u,
     fp_tiny_before = 64u,   // enables (not part of "old")
+    fp_pair_guard = 128u,
+    fp_select_mask = 256u,
 };
 std::uint32_t fp_knob_bits();
 inline bool fp_on(std::uint32_t knob) { return (fp_knob_bits() & knob) == 0; }
@@ -404,7 +409,9 @@ bool emit_elem_pair(FpEmit& e, const Inst& in0, const Inst& in1);
 bool emit_faddp_reduce(FpEmit& e, const Inst& in0, const Inst& in1);
 // Tier-2 derived broadcast facts for 128-bit FP by-element ops (FMUL/FMULX/FMLA/FMLS).
 const FamilyFacts* fp_family_facts();
-// Consecutive 128-bit FMAX/FMIN/FMAXNM/FMINNM chain (AVX, cold deferral, dead host flags):
+// Adjacent FCSELs with a shared condition and precision.
+unsigned emit_fcsel_chain(FpEmit& e, std::span<const std::uint32_t> words, const Inst& first);
+// Scalar/vector clamps and consecutive 128-bit FMAX/FMIN/FMAXNM/FMINNM chains (AVX, cold deferral):
 // checks NaN once across all unique initial inputs before writing any destination, then runs
 // the numeric fast paths sequentially (cold stub runs exact FPProcessNaNs on intact inputs).
 unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words);

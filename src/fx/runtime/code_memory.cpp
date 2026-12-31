@@ -400,8 +400,13 @@ bool pdata_function_bounds(const GuestModule& module, std::uint64_t address, std
     default:
         return false;
     }
+    // A caller may use the whole interval for discovery, even when it
+    // entered through a branch just before this unwind record.
+    const auto end_rva = function_rva + std::uint64_t{length_words} * 4;
+    if ((function_rva & 3) || !length_words || end_rva > module.size || end_rva > UINT64_MAX - module.base)
+        return false;
     begin = module.base + function_rva;
-    end = begin + std::uint64_t{length_words} * 4;
+    end = module.base + end_rva;
     return address >= begin && address < end;
 }
 

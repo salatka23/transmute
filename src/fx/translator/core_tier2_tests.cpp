@@ -490,6 +490,68 @@ FX_TEST(core_tier2_fault_state_differential) {
     FX_CHECK(lent_sites > 0);
 }
 
+FX_TEST(core_adjacent_pdata_branch_keeps_whole_function) {
+    DiffRunner r;
+    constexpr unsigned body = 8239;
+    const auto base = r.program_base();
+    auto* words = reinterpret_cast<std::uint32_t*>(base);
+    words[0] = a64::b(1);
+    for (unsigned i = 1; i <= body; ++i) words[i] = a64::add_imm(true, false, false, 1, 1, 1);
+    words[body + 1] = a64::ret();   // readable, outside the unwind range
+    BufferCode code(base, base + 4 * (body + 2));
+    code.fn_begin = base + 4;
+    code.fn_end = base + 4 * (body + 1);
+    TranslateOptions options;
+    options.max_instructions = 1024;
+    options.window_forward = 64;
+    core::Plan plan;
+    core::PlanOverrides overrides;
+    const auto build = [&] { core::build_plan(base, code, options, overrides, plan); };
+    build();
+    FX_REQUIRE(plan.insts.size() == body + 1);
+    FX_CHECK_EQ(plan.insts.front().pc, base);
+    FX_CHECK_EQ(plan.insts.front().taken, 1);
+    FX_CHECK_EQ(plan.insts.back().pc, code.fn_end - 4);
+    FX_CHECK_EQ(plan.insts.back().fall, -1);
+    FX_CHECK_EQ(plan.entries.size(), 1u);
+    FX_CHECK_EQ(plan.entries.front().index, 0);
+    if (!core::default_plan_overrides().old_cap) {
+        const auto region = translate_region(base, code, options);
+        FX_REQUIRE(!region.guest_ranges.empty());
+        FX_CHECK_EQ(region.guest_ranges.front().first, base);
+        FX_CHECK_EQ(region.guest_ranges.front().second, code.fn_end);
+    }
+
+    code.covered.push_back(code.fn_begin);
+    build();
+    FX_CHECK_EQ(plan.insts.size(), 1u);
+    FX_CHECK_EQ(plan.insts.front().taken, -1);
+    code.covered.clear();
+    options.lazy = true;
+    options.lazy_max_instructions = 8;
+    build();
+    FX_CHECK_EQ(plan.insts.size(), 8u);
+    FX_CHECK(plan.truncated);
+    options.lazy = false;
+    overrides.old_cap = true;
+    build();
+    FX_CHECK_EQ(plan.insts.size(), 16u);
+    overrides.old_cap = false;
+    code.image = false;
+    build();
+    FX_CHECK_EQ(plan.insts.size(), 16u);
+    code.image = true;
+    words[0] = a64::b(2);   // interior target
+    build();
+    FX_CHECK_EQ(plan.insts.size(), 15u);
+    words[0] = a64::bcond(14, 1);   // B.AL is also classified as a jump
+    build();
+    FX_CHECK_EQ(plan.insts.size(), 16u);
+    words[0] = words[1];  // ordinary fallthrough
+    build();
+    FX_CHECK_EQ(plan.insts.size(), 16u);
+}
+
 // Tier-up from a loop: a counted first-tier region exits with tier_up_loop
 // after 16 x threshold iterations, its start is retranslated optimized and the
 // loop resumes at its header (a region of its own from there); results match.

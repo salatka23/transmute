@@ -55,7 +55,6 @@ constexpr unsigned kFcmpConstSlot = 62;
 constexpr unsigned kHelperArgSlot = 56;
 constexpr unsigned kLoopCounterSlot = 55;   // tier 2: per-thread loop iteration counter (counted code)
 constexpr unsigned kBoolSlot = 61;          // e_ccmp fusion: the parked answer (park_bool)
-constexpr std::int32_t kEvictLookahead = 64;    // instructions scanned for a cache entry's next use
 
 constexpr Cond kSubCond[14] = {Cond::e, Cond::ne, Cond::ae, Cond::b, Cond::s, Cond::ns, Cond::o,
                                Cond::no, Cond::a, Cond::be, Cond::ge, Cond::l, Cond::g, Cond::le};
@@ -124,86 +123,52 @@ void RegionEmitter::reset_scratch() {
 // bits 48+: 2 for a store (dirty) + 2 for a reload in this block (read
 // before written), or 1 if only read after the block (layout lookahead);
 // then the distance to that read (further = better) and the LRU stamp.
-std::uint64_t RegionEmitter::evict_cost(unsigned g, bool dirty, bool vec, std::uint32_t stamp) const {
+std::uint64_t RegionEmitter::evict_cost(unsigned g, bool dirty, bool vec, std::uint32_t stamp) {
     if (dirty && !observed(g, vec)) dirty = false;   // tier 2: dropped without a store (evict_gpr/evict_vec)
     if (!belady_) return (dirty ? 1ull << 48 : 0) | stamp;
+    const auto current_reads = cur_ ? (vec ? cur_->vreads : cur_->reads) : 0u;
     const auto bit = 1u << g;
-    unsigned reload = 0, distance = 255;
-    if (cur_ && ((vec ? cur_->vreads : cur_->reads) & bit)) {   // this instruction may still read it
-        reload = 2;
-        distance = 0;
-    } else {
-        // The lookahead depends only on the instruction and the register:
-        // computed once per (instruction, register) (several allocations of
-        // an instruction compare the same candidates).
-        if (next_use_index_ != index_) {
-            next_use_index_ = index_;
-            next_use_known_ = 0;
-        }
-        const auto k = g + (vec ? 32u : 0u);
-        if ((next_use_known_ >> k) & 1u) {
-            reload = next_use_reload_[k];
-            distance = next_use_distance_[k];
-        } else {
-            const auto n = static_cast<std::int32_t>(plan_.uses.size());
-            const PlanUse* uses = plan_.uses.data();
-            const std::int32_t end = std::min(n, index_ + kEvictLookahead + 1);
-            bool in_block = true;
-            if (vec) {
-                for (std::int32_t j = index_ + 1; j < end; ++j) {
-                    const auto& u = uses[j];
-                    if (u.bits & kUseLeader) in_block = false;
-                    if (u.bits & kUseOpaque) break;
-                    if (u.vreads & bit) {
-                        reload = in_block ? 2 : 1;
-                        distance = static_cast<unsigned>(j - index_);
-                        break;
-                    }
-                    if (u.vwrites & bit) break;   // overwritten first: dead here
-                    if (!(u.bits & kUseStraight)) break;
-                }
-            } else {
-                for (std::int32_t j = index_ + 1; j < end; ++j) {
-                    const auto& u = uses[j];
-                    if (u.bits & kUseLeader) in_block = false;
-                    if (u.bits & kUseOpaque) break;
-                    if (u.reads & bit) {
-                        reload = in_block ? 2 : 1;
-                        distance = static_cast<unsigned>(j - index_);
-                        break;
-                    }
-                    if (u.writes & bit) break;   // overwritten first: dead here
-                    if (!(u.bits & kUseStraight)) break;
-                }
-            }
-            next_use_known_ |= std::uint64_t{1} << k;
-            next_use_reload_[k] = static_cast<std::uint8_t>(reload);
-            next_use_distance_[k] = static_cast<std::uint8_t>(distance);
-        }
+    unsigned score = (2u << 16) | 255u;   // this instruction may still read it
+    if (!(current_reads & bit)) {
+        if (next_use_index_[vec] != index_ || !(next_use_known_[vec] & bit))
+            batch_next_use(vec, current_reads);
+        score = next_use_score_[vec][g];
     }
-    const std::uint64_t cost = (dirty ? 2u : 0u) + reload;
-    return (cost << 48) | (static_cast<std::uint64_t>(255 - std::min(distance, 255u)) << 32) | stamp;
+    return (dirty ? 2ull << 48 : 0) + (static_cast<std::uint64_t>(score) << 32) + stamp;
 }
 
 // Free registers without a cache entry first (pool order), then the cached
 // one cheapest to give up (evict_cost; LRU among clean, then dirty, without
 // belady_), stored first if dirty.
 Gp RegionEmitter::alloc() {
-    Gp victim = Gp::none;
+    // Skip victim scoring entirely when a later scratch or lent host
+    // would win unconditionally. Keep the literal base as a fallback.
+    auto uncached = free_gpr_ & ~gc_.mask;
     Gp lit_fallback = Gp::none;
-    std::uint64_t oldest = UINT64_MAX;
-    const auto consider = [&](Gp r) {
-        if (!is_free(r)) return false;
-        const auto h = x64::id(r);
-        if (!((gc_.mask >> h) & 1u)) {
-            if (r == lit_base_reg_) {
-                lit_fallback = r;
-                return false;
-            }
-            free_gpr_ &= ~(1u << h);
-            victim = r;
-            return true;
+    if (lit_base_reg_ != Gp::none && (uncached & (1u << x64::id(lit_base_reg_)))) {
+        lit_fallback = lit_base_reg_;
+        uncached &= ~(1u << x64::id(lit_base_reg_));
+    }
+    if (uncached) {
+        for (const auto r : kScratch) {
+            const auto bit = 1u << x64::id(r);
+            if (!(uncached & bit)) continue;
+            free_gpr_ &= ~bit;
+            return r;
         }
+        if (const auto lent = uncached & lent_hosts_) {
+            const auto h = static_cast<unsigned>(std::countr_zero(lent));
+            free_gpr_ &= ~(1u << h);
+            return x64::gp(h);
+        }
+    }
+
+    Gp victim = Gp::none;
+    std::uint64_t oldest = UINT64_MAX;
+    const auto candidates = free_gpr_ & gc_.mask;
+    const auto consider = [&](Gp r) {
+        const auto h = x64::id(r);
+        if (!(candidates & (1u << h))) return;
         std::uint64_t cost =
             evict_cost(static_cast<unsigned>(gc_.guest[h]), ((gc_.dirty >> h) & 1u) != 0, false, gc_.used[h]);
         if (galias_of_[h])   // tier 2: its copy aliases lose the host too (a store each if dirty)
@@ -213,12 +178,10 @@ Gp RegionEmitter::alloc() {
             oldest = cost;
             victim = r;
         }
-        return false;
     };
-    for (const auto r : kScratch)
-        if (consider(r)) return r;
-    for (auto m = lent_hosts_; m; m &= m - 1)   // tier 2: hosts of pins lent inside this loop
-        if (consider(x64::gp(static_cast<unsigned>(std::countr_zero(m))))) return victim;
+    for (const auto r : kScratch) consider(r);
+    for (auto m = lent_hosts_ & candidates; m; m &= m - 1)
+        consider(x64::gp(static_cast<unsigned>(std::countr_zero(m))));
     // Prefer evicting a clean dead cached GPR (cost 0: no store, no reload) over
     // clobbering lit_base_reg_, so consecutive literal-pool loads reuse [reg+disp].
     if (lit_fallback != Gp::none && !(victim != Gp::none && (oldest >> 48) == 0)) {

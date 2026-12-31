@@ -5,10 +5,12 @@
 //   USHL Vd.4S, Vd.4S, Vs.4S         (Vs = {0,1,2,3})
 //   ADDV Sd, Vd.4S
 //   [FMOV Wt, Sd]
-// which x64 does with MOVMSKPS. Every intermediate write goes to Vd, so only
-// the ADDV result (a scalar: Vd's other bits zero) and Wt are live after the
-// span. The compare itself is not part of the span: its NaN and FPSR
-// behaviour is the fp family's, unchanged.
+// which x64 does with MOVMSKPS. BIC Vd, {1,1,1,1}, Vm in place of the AND
+// gives the complemented mask. Each instruction may write its own register,
+// but one that is not the ADDV destination must be dead after the span
+// (EmitContext::vec_dead_after): only the ADDV result (a scalar: its other
+// bits zero) and Wt are live there. The compare itself is not part of the
+// span: its NaN and FPSR behaviour is the fp family's, unchanged.
 //
 // The short form needs Vs == {0,1,2,3} (and Vm == {1,1,1,1} for AND). The
 // register values are never inferred from register numbers or addresses:
@@ -44,8 +46,11 @@ constexpr Value kWeights{0x0000000200000001ull, 0x0000000800000004ull};
 
 struct MaskIdiom {
     bool weighted{};             // AND with {1,2,4,8}, no USHL
-    bool ushr{};                 // USHR #31 form (else AND)
-    unsigned rd{}, rn{}, rm{}, shifts{};
+    bool ushr{};                 // USHR #31 form (else AND / BIC)
+    bool inv{};                  // BIC form: the lanes of rn are complemented
+    unsigned rd{};               // ADDV destination
+    unsigned t0{}, t1{};         // destinations of the first instruction and of USHL
+    unsigned rn{}, rm{}, shifts{};   // lanes, {1,1,1,1} or weights, shift counts
     bool extract{};              // FMOV Wt, Sd follows
     unsigned wt{};
 };
@@ -56,27 +61,30 @@ bool match_mask_idiom(std::span<const std::uint32_t> words, MaskIdiom& m) {
     if ((w0 & 0xffe0fc00u) == 0x4e201c00u) {        // AND Vd.16B, Vn.16B, Vm.16B
         m.ushr = false;
         m.rm = (w0 >> 16) & 31u;
+    } else if ((w0 & 0xffe0fc00u) == 0x4e601c00u) { // BIC Vd.16B, Vn.16B, Vm.16B: the ones are Vn
+        m.inv = true;
+        m.rm = (w0 >> 5) & 31u;
     } else if ((w0 & 0xfffffc00u) == 0x6f210400u) { // USHR Vd.4S, Vn.4S, #31
         m.ushr = true;
     } else {
         return false;
     }
-    m.rd = w0 & 31u;
-    m.rn = (w0 >> 5) & 31u;
-    if (!m.ushr && (w1 & 0xfffffc00u) == 0x4eb1b800u && (w1 & 31u) == m.rd && ((w1 >> 5) & 31u) == m.rd &&
+    m.rd = m.t0 = m.t1 = w0 & 31u;
+    m.rn = m.inv ? (w0 >> 16) & 31u : (w0 >> 5) & 31u;
+    if (!m.ushr && !m.inv && (w1 & 0xfffffc00u) == 0x4eb1b800u && (w1 & 31u) == m.rd && ((w1 >> 5) & 31u) == m.rd &&
         (w2 & 0xfffffc00u) == 0x1e260000u && ((w2 >> 5) & 31u) == m.rd) {
         m.weighted = m.extract = true;
         m.wt = w2 & 31u;
         return true;
     }
-    if ((w1 & 0xffe0fc00u) != 0x6ea04400u ||        // USHL Vd.4S, Vd.4S, Vs.4S
-        (w2 & 0xfffffc00u) != 0x4eb1b800u)          // ADDV Sd, Vd.4S
+    if ((w1 & 0xffe0fc00u) != 0x6ea04400u ||        // USHL Vt1.4S, Vt0.4S, Vs.4S
+        (w2 & 0xfffffc00u) != 0x4eb1b800u)          // ADDV Sd, Vt1.4S
         return false;
     m.shifts = (w1 >> 16) & 31u;
-    // Every write is to Vd, and the shift counts are not the first write's.
-    if ((w1 & 31u) != m.rd || ((w1 >> 5) & 31u) != m.rd || (w2 & 31u) != m.rd || ((w2 >> 5) & 31u) != m.rd ||
-        m.shifts == m.rd)
-        return false;
+    m.t1 = w1 & 31u;
+    m.rd = w2 & 31u;
+    // The shift counts are not the first write's.
+    if (((w1 >> 5) & 31u) != m.t0 || ((w2 >> 5) & 31u) != m.t1 || m.shifts == m.t0) return false;
     m.extract = words.size() >= 4 && (words[3] & 0xfffffc00u) == 0x1e260000u && ((words[3] >> 5) & 31u) == m.rd;
     m.wt = m.extract ? (words[3] & 31u) : 0u;
     return true;
@@ -248,6 +256,59 @@ bool tbl_word(std::uint32_t w, unsigned& rm, unsigned& count) {
     return true;
 }
 
+namespace {
+
+// Counts of set lane masks (macOS Embree: any ray of a packet of eight left?):
+//   CMLT Vt.4S, Va.4S, #0      SSRA Vt.4S, Vb.4S, #31      ADDV Sd, Vt.4S
+//   SSRA Vt.4S, Vb.4S, #31     ADDV Sd, Vt.4S              (Vt holds lane masks)
+//   ADD  Vt.4S, Va.4S, Vb.4S   ADDV Sd, Vt.4S              (Va and Vb hold lane masks)
+// each with an optional FMOV Wt, Sd. The sum is minus the number of negative
+// lanes of a and b. Exact for any input of the first form (CMLT and SSRA #31
+// read only signs) and for lane masks in the others, whose sign is the lane.
+struct MaskCount {
+    unsigned rd{}, t{}, a{}, b{};   // ADDV destination, accumulator, the two sources
+    unsigned lanes{};               // registers that must hold lane masks (bit per register)
+    unsigned consumed{};
+    bool extract{};
+    unsigned wt{};
+};
+
+bool match_mask_count(std::span<const std::uint32_t> words, MaskCount& m) {
+    if (words.size() < 2) return false;
+    const auto w0 = words[0];
+    unsigned i = 1;   // index of the ADDV
+    m.t = w0 & 31u;
+    if ((w0 & 0xffe0fc00u) == 0x4ea08400u) {          // ADD Vt.4S, Va.4S, Vb.4S
+        m.a = (w0 >> 5) & 31u;
+        m.b = (w0 >> 16) & 31u;
+        m.lanes = (1u << m.a) | (1u << m.b);
+    } else if ((w0 & 0xfffffc00u) == 0x4f211400u) {   // SSRA Vt.4S, Vb.4S, #31
+        m.a = m.t;
+        m.b = (w0 >> 5) & 31u;
+        m.lanes = 1u << m.a;
+    } else if ((w0 & 0xfffffc00u) == 0x4ea0a800u && words.size() >= 3 &&   // CMLT Vt.4S, Va.4S, #0
+               (words[1] & 0xfffffc1fu) == (0x4f211400u | m.t)) {
+        m.a = (w0 >> 5) & 31u;
+        m.b = (words[1] >> 5) & 31u;
+        if (m.b == m.t) m.b = m.a;   // reads CMLT's result: the same signs
+        i = 2;
+    } else {
+        return false;
+    }
+    const auto addv = words[i];
+    if ((addv & 0xfffffc00u) != 0x4eb1b800u || ((addv >> 5) & 31u) != m.t) return false;   // ADDV Sd, Vt.4S
+    m.rd = addv & 31u;
+    m.consumed = i + 1;
+    if (words.size() > i + 1 && (words[i + 1] & 0xfffffc00u) == 0x1e260000u && ((words[i + 1] >> 5) & 31u) == m.rd) {
+        m.extract = true;
+        m.wt = words[i + 1] & 31u;
+        ++m.consumed;
+    }
+    return true;
+}
+
+} // namespace
+
 unsigned mask_fact_want(std::span<const std::uint32_t> words, FamilyFactWant* out) {
     if (unsigned rm, count; tbl_word(words[0], rm, count) && neon_on(neon_no_tbl_derived)) {
         for (unsigned k = 0; k < count; ++k)
@@ -281,8 +342,15 @@ unsigned mask_fact_want(std::span<const std::uint32_t> words, FamilyFactWant* ou
             return 1;
         }
     }
+    if (!neon_on(neon_no_mask_fusion)) return 0;
+    if (MaskCount c; match_mask_count(words, c)) {
+        if (!c.lanes) return 0;
+        out[0] = {FamilyFactWant::K::lane_masks, static_cast<std::uint8_t>(c.a), {}};
+        out[1] = {FamilyFactWant::K::lane_masks, static_cast<std::uint8_t>(c.b), {}};
+        return 2;
+    }
     MaskIdiom m;
-    if (!neon_on(neon_no_mask_fusion) || !match_mask_idiom(words, m)) return 0;
+    if (!match_mask_idiom(words, m)) return 0;
     unsigned n = 0;
     if (!m.weighted) out[n++] = {FamilyFactWant::K::value, static_cast<std::uint8_t>(m.shifts), kLaneIndex};
     if (!m.ushr) {
@@ -343,9 +411,14 @@ void tbl_derive(EmitContext& ctx, Xmm src, unsigned kind, const Mem& out) {
     flush_instruction_constants(as);
 }
 
-unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words) {
+namespace {
+
+unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
     MaskIdiom m;
     if (!neon_on(neon_no_mask_fusion) || !match_mask_idiom(words, m)) return 0;
+    const unsigned consumed = m.extract && !m.weighted ? 4u : 3u;
+    for (const unsigned t : {m.t0, m.t1})
+        if (t != m.rd && !ctx.vec_dead_after(consumed, t)) return 0;   // an observable intermediate
     using K = EmitContext::VecFact::K;
     const auto counts_fact = m.weighted ? EmitContext::VecFact{K::exact, {}} : ctx.vec_fact(m.shifts, kLaneIndex);
     const auto mask_fact = m.ushr ? EmitContext::VecFact{K::exact, {}} : ctx.vec_fact(m.rm, m.weighted ? kWeights : kOnes32);
@@ -409,7 +482,7 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
         if (!m.ushr) mask = inline_mask ? source(ctx, m.rm) : lazy(m.rm);
     }
     const bool need_inline_cmp = inline_counts || inline_mask;
-    const Xmm t0 = ((!exact && (!defer || need_inline_cmp)) || !sign_is_bit0) ? ctx.temp_vec() : Xmm{};
+    const Xmm t0 = ((!exact && (!defer || need_inline_cmp)) || !sign_is_bit0 || m.inv) ? ctx.temp_vec() : Xmm{};
     const Xmm t1 = (!exact && (!defer || inline_mask)) ? ctx.temp_vec() : Xmm{};
     const Xmm t2 = (!exact && !defer) ? ctx.temp_vec() : Xmm{};
     const Gp guard = !exact && (counter != Gp::none || need_inline_cmp)
@@ -424,10 +497,22 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
     // or its unchanged slot still holds the old value until then). When the
     // fused FMOV extracts the result to Wt and Vd is dead immediately after,
     // skip writing Vd (saves MOVD and frees an XMM register).
-    const unsigned consumed = m.extract && !m.weighted ? 4u : 3u;
     const bool drop_vd = m.extract && ctx.vec_dead_after(consumed, m.rd);
     const Xmm dst = drop_vd ? Xmm{} : ctx.write_vec(m.rd);
     const auto fast = a.new_label(), done = a.new_label();
+    // {0,1,2,3} shifts of single bits: the sum is the lane bit mask.
+    const auto short_form = [&] {
+        Xmm x = n;
+        if (!sign_is_bit0) {
+            v.pslld(t0, x, 31);
+            x = t0;
+        }
+        if (m.inv) {
+            v.not_(t0, x);
+            x = t0;
+        }
+        a.movmskps(out, x);
+    };
 
     if (!exact) {
         if (flag) {
@@ -455,12 +540,7 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
                 a.jcc(x64::Cond::ne, cold);
             }
             // Fast path runs straight through inline; general fallback is deferred cold.
-            if (sign_is_bit0) {
-                a.movmskps(out, n);
-            } else {
-                v.pslld(t0, n, 31);
-                a.movmskps(out, t0);
-            }
+            short_form();
             a.bind(done);
             if (!drop_vd) {
                 a.movd(dst, out);   // every source is consumed
@@ -488,6 +568,7 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
             auto* const as = &a;
             const bool ushr = m.ushr;
             const bool weighted = m.weighted;
+            const VexOp combine{1, 1, static_cast<std::uint8_t>(m.inv ? 0xdf : 0xdb), false};   // vpandn / vpand
 
             ctx.defer_cold([=]() {
                 const auto vspill = [](unsigned slot) {
@@ -504,9 +585,9 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
                     as->vex_rr({1, 1, 0x72, false}, false, 2, x64::id(ct2), x64::id(n));   // vpsrld ct2, n, 31
                     as->db(31);
                 } else if (mask.is_mem) {
-                    as->vex_rm({1, 1, 0xdb, false}, false, x64::id(ct2), x64::id(n), mask.mem);   // vpand
+                    as->vex_rm(combine, false, x64::id(ct2), x64::id(n), mask.mem);
                 } else {
-                    as->vex_rr({1, 1, 0xdb, false}, false, x64::id(ct2), x64::id(n), x64::id(mask.reg));
+                    as->vex_rr(combine, false, x64::id(ct2), x64::id(n), x64::id(mask.reg));
                 }
                 if (!weighted) {
                     Xmm c = ct1;
@@ -537,9 +618,9 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
         if (counter != Gp::none) a.jrcxz_short(fast);
         else a.jcc_short(x64::Cond::e, fast);
 
-        // General path. t2 = lanes in {bit 0 of AND, or n >> 31}.
+        // General path. t2 = the first instruction's result.
         if (m.ushr) v.psrld(t2, n, 31);
-        else v.op(op::pand, t2, n, mask);
+        else v.op(m.inv ? op::pandn : op::pand, t2, n, mask);
         Xmm c = t1;   // signed low bytes of the counts
         if (counts.is_mem) a.movdqu(c, counts.mem);
         else c = counts.reg;
@@ -555,19 +636,92 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
         a.jmp_short(done);
         a.bind(fast);
     }
-    // {0,1,2,3} shifts of single bits: the sum is the lane bit mask.
-    if (sign_is_bit0) {
-        a.movmskps(out, n);
-    } else {
-        v.pslld(t0, n, 31);
-        a.movmskps(out, t0);
-    }
+    short_form();
     a.bind(done);
     if (!drop_vd) {
         a.movd(dst, out);   // every source is consumed
         ctx.note_vec_zero_above(m.rd, 32);
     }
     return consumed;
+}
+
+// Mask counts (match_mask_count): the signs of both sources packed to eight
+// bytes, then counted. With live host flags the lanes that are not negative
+// are summed instead (count - 8 is the result), which leaves EFLAGS alone.
+unsigned emit_mask_count(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    MaskCount m;
+    if (!neon_on(neon_no_mask_fusion) || !match_mask_count(words, m)) return 0;
+    if (m.lanes && !(ctx.vec_lane_masks(m.a) && (m.b == m.a || !((m.lanes >> m.b) & 1u) || ctx.vec_lane_masks(m.b))))
+        return 0;
+    if (m.t != m.rd && !ctx.vec_dead_after(m.consumed, m.t)) return 0;
+    const bool flags_live = ctx.host_flags_live();
+    if (!flags_live) ctx.clobber_host_flags();
+    V v(ctx);
+    const auto [a, b] = bin_operands(ctx, source(ctx, m.a), source(ctx, m.b), true);
+    const Xmm t = v.temp();
+    const Gp out = m.extract ? ctx.write_gpr(m.wt) : ctx.temp_gpr();
+    const bool drop_vd = m.extract && ctx.vec_dead_after(m.consumed, m.rd);
+    const Xmm d = drop_vd ? Xmm{} : ctx.write_vec(m.rd);
+    v.op(op::packssdw, t, a, b, true);          // saturation keeps the signs
+    v.op(op::packsswb, t, t, Const128{0, 0});
+    if (flags_live) {
+        v.op(op::pandn, t, t, Const128{rep8(0x80), 0});
+        v.op(op::psadbw, t, t, Const128{0, 0});
+        v.psrld(t, t, 7);
+        v.a.movd(out, t);
+        v.a.lea(32, out, x64::ptr(out, -8));
+    } else {
+        v.a.pmovmskb(out, t);
+        v.a.popcnt(32, out, out);
+        v.a.neg(32, out);
+    }
+    if (!drop_vd) {
+        v.a.movd(d, out);
+        ctx.note_vec_zero_above(m.rd, 32);
+    }
+    return m.consumed;
+}
+
+// ADDV Sd, Vn.4S; FMOV Wt, Sd with Vd dead after: the sum goes straight to
+// Wt, without clearing the bits of Vd above it.
+unsigned emit_addv_extract(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    if (!neon_on(neon_no_mask_fusion) || words.size() < 2 || (words[0] & 0xfffffc00u) != 0x4eb1b800u) return 0;
+    const unsigned rd = words[0] & 31u;
+    if ((words[1] & 0xffffffe0u) != (0x1e260000u | (rd << 5)) || !ctx.vec_dead_after(2, rd)) return 0;
+    V v(ctx);
+    const Xmm n = ctx.read_vec((words[0] >> 5) & 31u);
+    const Gp out = ctx.write_gpr(words[1] & 31u);
+    const Xmm t = v.temp();
+    hsum32(v, t, n);
+    v.a.movd(out, t);
+    return 2;
+}
+
+// SQXTN|SQXTUN Vd.4H, Vn.4S + SQXTN2|SQXTUN2 Vd.8H, Vm.4S (or .8B/.16B from
+// .8H): one two-source pack. The second instruction overwrites the first
+// result, which it must not read (Vm != Vd). FPSR.QC is not modelled
+// (NOTES_NEON.md), for the pair as for each instruction.
+unsigned emit_narrow_pair(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    if (words.size() < 2 || !neon_on(neon_no_narrow_pair)) return 0;
+    const auto w0 = words[0], w1 = words[1];
+    const bool uns = (w0 & 0xff3ffc00u) == 0x2e212800u;   // SQXTUN (else SQXTN)
+    if (!uns && (w0 & 0xff3ffc00u) != 0x0e214800u) return 0;
+    const unsigned size = bits(w0, 23, 22), rd = w0 & 31u, rm = (w1 >> 5) & 31u;
+    if (size > 1 || (w1 & 0xfffffc1fu) != ((w0 & 0xfffffc1fu) | (1u << 30)) || rm == rd) return 0;
+    static constexpr SseOp kPack[2][2] = {{op::packsswb, op::packssdw}, {op::packuswb, op::packusdw}};
+    V v(ctx);
+    const auto [n, m] = bin_operands(ctx, source(ctx, (w0 >> 5) & 31u), source(ctx, rm), false);
+    v.op(kPack[uns][size], ctx.write_vec(rd), n, m);
+    return 2;
+}
+
+} // namespace
+
+unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    if (const auto n = emit_movemask(ctx, words)) return n;
+    if (const auto n = emit_mask_count(ctx, words)) return n;
+    if (const auto n = emit_addv_extract(ctx, words)) return n;
+    return emit_narrow_pair(ctx, words);
 }
 
 // Pairs of 16-bit long multiplies by element into one accumulator (8-tap

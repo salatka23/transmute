@@ -103,6 +103,13 @@ CheckOptions with_fpsr(CheckOptions o) {
     return o;
 }
 
+struct KnobScope {
+    explicit KnobScope(int bits) { fp_set_knobs_for_testing(bits); }
+    ~KnobScope() { fp_set_knobs_for_testing(-1); }
+};
+
+enum class Probe { normal, pair, clamp, numeric_clamp, select, sign_select, fma132 };
+
 // Exercise the region-only guards and cold stubs with the family harness.
 // The min/max tests supply V1 and V2 as known splats, leaving V3 dynamic.
 struct DeferredFp final : EmitContext {
@@ -111,7 +118,10 @@ struct DeferredFp final : EmitContext {
     testing::MemoryEmitContext mem;
     const GuestContext& input;
     std::vector<std::function<void()>> cold;
-    unsigned temps = 0;
+    unsigned temps = 0, conditions = 0;
+    Probe probe = Probe::normal;
+    Gp sign = Gp::none;
+    Xmm factor{};
 
     DeferredFp(x64::Assembler& a, const GuestContext& c) : mem(a, c.pc), input(c) {}
     x64::Assembler& as() override { return mem.as(); }
@@ -125,13 +135,31 @@ struct DeferredFp final : EmitContext {
         return preferred == Gp::rcx ? preferred : Gp::none;
     }
     Xmm read_vec(unsigned i) override { return mem.read_vec(i); }
-    Xmm write_vec(unsigned i) override { return mem.write_vec(i); }
+    Xmm write_vec(unsigned i) override { return probe == Probe::fma132 && i == 1 ? factor : mem.write_vec(i); }
+    VecSrc vsrc(unsigned i) override {
+        if (probe == Probe::fma132) {
+            if (i == 1) return {factor, {}, false};
+            if (i == 2) return {{}, x64::ptr(Gp::r15, v_disp(i)), true};
+        }
+        return {read_vec(i), {}, false};
+    }
     Xmm temp_vec() override { ++temps; return mem.temp_vec(); }
     void clobber_host_flags() override { mem.clobber_host_flags(); }
     void set_flags(FlagsProducer p) override { mem.set_flags(p); }
     void set_nzcv(Gp g) override { mem.set_nzcv(g); }
     Gp get_nzcv() override { return mem.get_nzcv(); }
-    x64::Cond condition(unsigned c) override { return mem.condition(c); }
+    x64::Cond condition(unsigned c) override { ++conditions; return mem.condition(c); }
+    Gp sign_mask(unsigned cond, unsigned, bool& inverted) const override {
+        inverted = cond == 5;
+        return sign;
+    }
+    bool vec_slot(unsigned i, x64::Mem& slot) override {
+        if (probe != Probe::sign_select) return false;
+        slot = x64::ptr(Gp::r15, v_disp(i));
+        return true;
+    }
+    bool vec_fp_non_nan(unsigned i, unsigned, unsigned) override { return probe == Probe::numeric_clamp && i == 3; }
+    bool host_flags_live() const override { return probe != Probe::pair && probe != Probe::numeric_clamp; }
     void mark_may_fault() override { mem.mark_may_fault(); }
     Gp call_helper(unsigned id, std::initializer_list<HelperArg> args, HelperEffects effects) override {
         return mem.call_helper(id, args, effects);
@@ -140,29 +168,66 @@ struct DeferredFp final : EmitContext {
     void defer_cold(std::function<void()> fn) override { cold.push_back(std::move(fn)); }
     unsigned vec_scratch_avail() const override { return 16; }
     bool vec_fp_const(unsigned i, unsigned es, unsigned width, std::uint64_t& bits, unsigned) override {
-        if (width != 128 || (i != 1 && i != 2)) return false;
-        if (input.v[i][0] != input.v[i][1]) return false;
-        if (es == 32 && (input.v[i][0] >> 32) != static_cast<std::uint32_t>(input.v[i][0])) return false;
+        if (i != 1 && i != 2) return false;
+        if (width == 128 && input.v[i][0] != input.v[i][1]) return false;
+        if (width >= 64 && es == 32 && (input.v[i][0] >> 32) != static_cast<std::uint32_t>(input.v[i][0])) return false;
         bits = input.v[i][0] & (es == 64 ? ~0ULL : 0xffffffffu);
         return true;
     }
 };
 
 void check_deferred(const std::vector<std::uint32_t>& words, GuestContext ctx, const char* label,
-                    bool no_vec_temps = false) {
+                    bool no_vec_temps = false, Probe probe = Probe::normal) {
     const auto opt = with_fpsr(exact_opt());
     ctx.fpsr = 0x08000002u;   // QC in the context, sticky DZC in MXCSR
     GuestContext expected = ctx;
-    for (auto w : words) FX_REQUIRE(testing::oracle_step(expected, w));
+    for (auto w : words) {
+        if ((probe == Probe::clamp || probe == Probe::numeric_clamp) && (w & 0xff000000u) == 0x1e000000u) {
+            FX_REQUIRE(ref_scalar_minmax(w, expected));
+            expected.pc += 4;
+        } else {
+            FX_REQUIRE(testing::oracle_step(expected, w));
+        }
+    }
     constexpr std::uint32_t mrs = 0xd53b443cu;   // mrs x28, fpsr
     FX_REQUIRE(testing::oracle_step(expected, mrs));
     x64::Assembler a;
     DeferredFp emit(a, ctx);
+    emit.probe = probe;
     a.sub(64, x64::Gp::rsp, 40);
-    if (words.size() > 1) a.cmp(32, x64::Gp::rax, x64::Gp::rax);
+    if (probe == Probe::sign_select) emit.sign = emit.mem.read_gpr(10);
+    if (probe == Probe::fma132) {
+        emit.factor = emit.mem.write_vec(1);
+        a.movdqu(emit.factor, x64::ptr(x64::Gp::r15, v_disp(1)));
+    }
+    const bool flags = words.size() > 1 && emit.host_flags_live() && probe != Probe::select;
+    if (flags) a.cmp(32, x64::Gp::rax, x64::Gp::rax);
+    const auto start = a.size();
     FX_REQUIRE(fp_emit(emit, words) == words.size());   // the whole chain must fuse
     if (no_vec_temps) FX_CHECK_EQ(emit.temps, 0u);
-    if (words.size() > 1) {
+    if (probe == Probe::select || probe == Probe::sign_select) {
+        FX_CHECK_EQ(emit.conditions, probe == Probe::select ? 1u : 0u);
+        FX_CHECK_EQ(emit.temps, (fpx::fp_knob_bits() & fpx::fp_select_mask) ? 2u : 1u);
+    }
+    if (probe == Probe::pair || probe == Probe::clamp) FX_CHECK_EQ(emit.cold.size(), 1u);
+    if (probe == Probe::numeric_clamp) FX_CHECK(emit.cold.empty());
+    if (probe == Probe::pair) {
+        // Two VCMP*_EQ_UQ against RIP-relative zero, never against the
+        // other input (which would divert all ordinary ties).
+        unsigned zero_guards = 0;
+        for (auto i = start; i + 6 < a.size(); ++i)
+            if (a.data()[i] == 0xc2 && (a.data()[i + 1] & 0xc7) == 5 && a.data()[i + 6] == fpx::pred_eq_uq)
+                ++zero_guards;
+        FX_CHECK_EQ(zero_guards, 2u);
+    }
+    if (probe == Probe::fma132) {
+        bool found = false;
+        for (auto i = start; i + 4 < a.size(); ++i)
+            if (a.data()[i] == 0xc4 && (a.data()[i + 1] & 31) == 2 && (a.data()[i + 3] & 0xf9) == 0x99 &&
+                a.data()[i + 4] < 0xc0) found = true;
+        FX_CHECK(found);
+    }
+    if (flags) {
         const auto result = emit.mem.write_gpr(27);
         a.mov_imm(result, 0);
         a.setcc(x64::Cond::e, result);
@@ -186,6 +251,147 @@ void check_deferred(const std::vector<std::uint32_t>& words, GuestContext ctx, c
 }
 
 } // namespace
+
+FX_TEST(fp_wave1_ucvtf_2d_rounding) {
+    const KnobScope knobs(0);
+    const auto opt = with_fpsr(exact_opt());
+    std::vector<std::uint64_t> inputs{0, 1, ~0ULL, ~0ULL - 1023, ~0ULL - 1024};
+    for (unsigned bit : {32u, 52u, 53u, 63u}) {
+        const auto v = 1ULL << bit;
+        for (auto x : {v - 1, v, v + 1}) inputs.push_back(x);
+    }
+    // Both significand parities and either side of every half-ULP boundary.
+    for (unsigned bit = 53; bit <= 63; ++bit) {
+        const auto half = 1ULL << (bit - 53);
+        for (auto mid : {(1ULL << bit) + half, (1ULL << bit) + 3 * half})
+            for (auto x : {mid - 1, mid, mid + 1}) inputs.push_back(x);
+    }
+    for (unsigned rd : {1u, 3u}) {
+        const auto word = enc::v2(1, 1, 1, 0x1d, rd, 1);
+        if (fp_host_features().avx) FX_CHECK_EQ(emitted_instructions(word, false), 6u);
+        for (auto fpcr : fpcr_modes()) {
+            GuestContext ctx = testing::random_context(fpcr);
+            ctx.fpcr = fpcr;
+            for (unsigned i = 0; i < inputs.size(); ++i) {
+                ctx.v[1][i & 1] = inputs[i];
+                ctx.v[1][1 - (i & 1)] = 1;   // exact partner cannot hide missing IXC
+                FX_REQUIRE(check_word(word, ctx, opt, "UCVTF.2D"));
+                if (i < 17)
+                    FX_REQUIRE(check_word(enc::vshift(1, 1, 64, 0x1c, rd, 1), ctx, opt, "UCVTF.2D #64"));
+            }
+        }
+    }
+}
+
+FX_TEST(fp_wave1_minmax_pair_guard_and_clamps) {
+    if (!fp_host_features().avx) return;
+    const KnobScope knobs(fpx::fp_pair_guard);
+    for (unsigned ft : {0u, 1u}) {
+        const unsigned es = ft ? 64 : 32;
+        const auto sign = 1ULL << (es - 1);
+        const auto one = ft ? d2b(1) : f2b(1);
+        const auto inf = ft ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+        const auto qnan = inf | (ft ? 1ULL << 51 : 1ULL << 22) | 3;
+        const auto snan = sign | inf | 7;
+        const std::uint64_t values[] = {one, one + 1, sign | one, 0, sign, 1, sign | 1, inf, qnan, snan};
+        for (auto fpcr : fpcr_modes()) {
+            GuestContext ctx = testing::random_context(fpcr + es);
+            ctx.fpcr = fpcr;
+            for (auto a : values) {
+                for (auto b : values) {
+                    for (unsigned i = 0; i < 128 / es; ++i) {
+                        set_lane(ctx, 4, es, i, a);
+                        set_lane(ctx, 5, es, i, b);
+                        set_lane(ctx, 6, es, i, b);
+                        set_lane(ctx, 7, es, i, a);
+                    }
+                    for (auto op : {0x18u, 0x1eu})
+                        check_deferred({enc::v3(1, 0, ft + 2, op, 5, 5, 4), enc::v3(1, 0, ft, op, 4, 7, 6)},
+                                       ctx, "independent minmax", false, Probe::pair);
+                    FX_REQUIRE(!testing::current_failures());
+                }
+                for (unsigned i = 0; i < 128 / es; ++i) {
+                    set_lane(ctx, 1, es, i, sign | one);
+                    set_lane(ctx, 2, es, i, one);
+                    set_lane(ctx, 3, es, i, i ? sign | 1 : a);
+                }
+                check_deferred({enc::fp2(4, ft, 3, 1, 3), enc::fp2(5, ft, 4, 3, 2)},
+                               ctx, "scalar clamp live intermediate", false, Probe::clamp);
+                check_deferred({enc::fp2(5, ft, 3, 3, 2), enc::fp2(4, ft, 3, 1, 3)},
+                               ctx, "scalar reverse clamp", false, Probe::clamp);
+                check_deferred({enc::v3(1, 0, ft, 0x1e, 3, 3, 1), enc::v3(1, 0, ft + 2, 0x1e, 4, 2, 3)},
+                               ctx, "vector clamp live intermediate", false, Probe::clamp);
+                if (!is_nan(a, es)) {
+                    check_deferred({enc::fp2(4, ft, 3, 3, 1), enc::fp2(5, ft, 3, 3, 2)},
+                                   ctx, "scalar clamp no guard", true, Probe::numeric_clamp);
+                    check_deferred({enc::v3(1, 0, ft + 2, 0x1e, 4, 3, 2), enc::v3(1, 0, ft, 0x1e, 3, 1, 4)},
+                                   ctx, "vector reverse clamp no guard", true, Probe::numeric_clamp);
+                }
+                if (!ft) {
+                    ctx.v[3][1] = 0x7f8000017f800001ULL;
+                    ctx.v[1][0] = 0;
+                    check_deferred({enc::v3(0, 0, 0, 0x1e, 3, 3, 1), enc::v3(0, 0, 2, 0x1e, 3, 2, 3)},
+                                   ctx, "2S clamp inactive signaling NaNs", false, Probe::clamp);
+                }
+                FX_REQUIRE(!testing::current_failures());
+            }
+        }
+    }
+}
+
+FX_TEST(fp_wave1_fcsel_shared_predicate) {
+    if (!fp_host_features().avx) return;
+    Rng rng(421);
+    for (const int bits : {0, static_cast<int>(fpx::fp_select_mask)}) {
+        const KnobScope knobs(bits);
+        for (unsigned ft : {0u, 1u}) {
+            for (unsigned nzcv = 0; nzcv < 16; ++nzcv) {
+                auto ctx = testing::random_context(rng.next());
+                ctx.nzcv = nzcv << 28;
+                fill_vectors(ctx, rng, ft ? 64 : 32);
+                const auto sign = 1ULL << (ft ? 63 : 31);
+                ctx.x[10] = (rng.next() & ~sign) | ((nzcv & 8) ? sign : 0);
+                for (unsigned cond : {4u, 5u, 12u}) {
+                    const std::vector<std::uint32_t> words{
+                        enc::fcsel(ft, 3, 3, 4, cond), enc::fcsel(ft, 5, 2, 5, cond),
+                        enc::fcsel(ft, 6, 3, 5, cond), enc::fcsel(ft, 6, 6, 3, cond ^ 1),
+                        enc::fcsel(ft, 7, 6, 1, cond), enc::fcsel(ft, 8, 7, 5, cond)};
+                    check_deferred(words, ctx, "shared FCSEL", false, cond == 12 ? Probe::select : Probe::sign_select);
+                    if (cond != 12)
+                        check_deferred({words.front()}, ctx, "single sign FCSEL", false, Probe::sign_select);
+                    FX_REQUIRE(!testing::current_failures());
+                }
+            }
+        }
+    }
+}
+
+FX_TEST(fp_wave1_fma132_memory_factor) {
+    if (!fp_host_features().fma) return;
+    const KnobScope knobs(0);
+    for (unsigned ft : {0u, 1u}) {
+        const auto one = ft ? d2b(1) : f2b(1);
+        const auto inf = ft ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+        const auto nan = inf | (ft ? 1ULL << 51 : 1ULL << 22) | 123;
+        for (auto fpcr : fpcr_modes()) {
+            auto ctx = testing::random_context(fpcr);
+            ctx.fpcr = fpcr;
+            for (auto v : {0ULL, 1ULL, one, one + 1, inf - 1, inf, nan, inf | 42}) {
+                set_lane(ctx, 1, ft ? 64 : 32, 0, one + 1);
+                set_lane(ctx, 2, ft ? 64 : 32, 0, v);
+                set_lane(ctx, 3, ft ? 64 : 32, 0, one);
+                for (unsigned neg : {0u, 1u}) {
+                    for (unsigned sub : {0u, 1u}) {
+                        for (unsigned n : {1u, 2u})
+                            check_deferred({enc::fp3(neg, sub, ft, 1, n, 3 - n, 3)}, ctx,
+                                           "FMA132 memory factor", true, Probe::fma132);
+                    }
+                }
+                FX_REQUIRE(!testing::current_failures());
+            }
+        }
+    }
+}
 
 FX_TEST(fp_lowering_minmax_chain_constant_subnormals) {
     if (!fp_host_features().avx || !fpx::fp_on(fpx::fp_old_minmax) || fpx::fp_tiny_before_on()) return;

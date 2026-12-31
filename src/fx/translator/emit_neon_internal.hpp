@@ -116,7 +116,8 @@ inline constexpr SseOp kZext[3] = {op::pmovzxbw, op::pmovzxwd, op::pmovzxdq};
 //             skipped when every source is known zero there and the
 //             operation maps zero lanes to zero)
 //   old     - all of the above
-//   nomaskfusion - keep AND/USHL/ADDV mask reductions as separate instructions
+//   nomaskfusion - keep AND/USHL/ADDV mask reductions, mask counts
+//             (CMLT/SSRA/ADDV) and ADDV + FMOV as separate instructions
 //   notblderived - TBL computes its adjusted indices itself (tier 2 may
 //             otherwise precompute them after the index register's
 //             definitions: EmitContext::vec_derived)
@@ -134,7 +135,9 @@ inline constexpr SseOp kZext[3] = {op::pmovzxbw, op::pmovzxwd, op::pmovzxdq};
 //   oldwidenhi - unsigned widening of a high half (UMULL2, UADDL2, USHLL2, ...)
 //             through PSHUFD + PMOVZX instead of one PUNPCKH with zero
 //   oldrshl - SRSHL/URSHL on 16-/32-bit lanes through the clamped generic
-//             register shift instead of the variable shifts' own saturation
+//             register shift instead of the variable shifts' own saturation;
+//             signed rounding right shifts of 16-bit lanes by immediate
+//             through three shifts/adds instead of one PMULHRSW
 //   oldushl8 - USHL on byte lanes through the shift-by-1/2/4/8 blend chain
 //             instead of multiplying by a PSHUFB-selected power of two
 //   noelemderived - by-element multiplies shuffle their element out each time
@@ -162,6 +165,7 @@ enum NeonKnob : std::uint32_t {
     neon_old_ushl8 = 32768u,
     neon_no_elem_derived = 65536u,
     neon_no_widen_derived = 131072u,
+    neon_no_narrow_pair = 262144u,   // Test override: SQXTN + SQXTN2 stay two instructions.
 };
 std::uint32_t neon_knob_bits();
 // Test override of the knobs (-1 = TRANSMUTE_FX_NEON). Not thread-safe.
@@ -392,6 +396,8 @@ unsigned emit_permute(EmitContext& ctx, std::uint32_t w);
 unsigned emit_extract(EmitContext& ctx, std::uint32_t w);
 unsigned emit_table(EmitContext& ctx, std::uint32_t w);
 unsigned emit_modified_immediate(EmitContext& ctx, std::uint32_t w);
+// Mask reductions and counts (AND|BIC|USHR + USHL + ADDV, CMLT + SSRA + ADDV,
+// ...), ADDV + FMOV and SQXTN + SQXTN2 pairs: instructions consumed, else 0.
 unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words);
 // Tier 2 derived-value kind of a by-element multiply's broadcast element, or 0
 // (emit_neon_fusion.cpp).
@@ -419,6 +425,8 @@ void dup_element(V& v, unsigned size, Xmm d, Xmm x, unsigned index);
 // dup_source() before write_vec(): it loads x if the host cannot do that.
 void dup_element(V& v, unsigned size, Xmm d, const Src& x, unsigned index);
 Src dup_source(V& v, unsigned size, const Src& x);
+// Horizontal sum of the 32-bit lanes of x into lane 0 of t (other lanes garbage).
+void hsum32(V& v, Xmm t, Xmm x);
 // Sign/zero extends the low (or high) half of x to 2x-wide elements.
 void widen(V& v, unsigned size, bool is_signed, bool high, Xmm d, Xmm x);
 

@@ -560,7 +560,29 @@ template <typename F>
 void for_each_page(const Region& r, F&& f) {
     for (const auto& range : r.guest_ranges) {
         if (range.second <= range.first) continue;
-        for (auto page = range.first & ~(kPage - 1); page < range.second; page += kPage) f(page);
+        const auto last = (range.second - 1) & ~(kPage - 1);
+        for (auto page = range.first & ~(kPage - 1);; page += kPage) {
+            f(page);
+            if (page == last) break;
+        }
+    }
+}
+
+// Most regions have sorted ranges, but dependencies can revisit an
+// earlier page. Keep exact byte ranges for hashing, aliases and overlap.
+void collect_pages(const Region& r, std::vector<std::uint64_t>& pages) {
+    pages.clear();
+    bool ordered = true;
+    for_each_page(r, [&](std::uint64_t page) {
+        if (!pages.empty()) {
+            if (pages.back() == page) return;
+            if (pages.back() > page) ordered = false;
+        }
+        pages.push_back(page);
+    });
+    if (!ordered) {
+        std::sort(pages.begin(), pages.end());
+        pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     }
 }
 
@@ -848,11 +870,11 @@ bool protect_page(std::uint64_t page) {
 // depends on (a page that cannot be protected just loses SMC detection).
 // Returns true if a page was writable by the guest until now: a check of its
 // contents made before this call (a cached region's guest hash) may be stale.
-bool protect_pages(const Region& r) {
+bool protect_pages(const Region& r, const std::vector<std::uint64_t>& pages) {
     bool newly_protected = false;
     const bool shared = g_shared_aliases.load(std::memory_order_acquire);
     std::vector<std::uint64_t> aliases;
-    for_each_page(r, [&](std::uint64_t page) { newly_protected |= protect_page(page); });
+    for (const auto page : pages) newly_protected |= protect_page(page);
     // The same pages mapped elsewhere (shared guest memory): protect them there too.
     if (shared) {
         for (const auto& [begin, end] : r.guest_ranges)
@@ -1134,11 +1156,13 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     if (!std::is_sorted(region->exits.begin(), region->exits.end(), exit_less))
         std::sort(region->exits.begin(), region->exits.end(), exit_less);
 
+    thread_local std::vector<std::uint64_t> pages;
+    collect_pages(*region, pages);
     TimedExclusive lock(g.map);
     if (const MapEntry* entry = g.entries.find(pc); entry && !replaceable(*entry, t.tier)) return entry->host;
     if (!is_guest_code(pc)) return nullptr;                                 // unregistered meanwhile
     if (!source && g.epoch.load(std::memory_order_acquire) != epoch) return nullptr;
-    const bool newly_protected = protect_pages(*region);
+    const bool newly_protected = protect_pages(*region, pages);
     bool immutable_clean = source && !newly_protected && epoch != 0 &&
                            g.epoch.load(std::memory_order_acquire) == epoch &&
                            !in_non_image_code_memory(pc);
@@ -1159,9 +1183,11 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     }
     if (const auto hook = g_install_hook.load(std::memory_order_relaxed)) hook(pc);
     if (g.killed_pages.size() != 0) {
-        bool again = false;
-        for_each_page(*region, [&](std::uint64_t page) { again = again || g.killed_pages.find(page) != nullptr; });
-        if (again) count(g_counters.retranslations);
+        for (const auto page : pages) {
+            if (!g.killed_pages.find(page)) continue;
+            count(g_counters.retranslations);
+            break;
+        }
     }
 
     Region* r = region;
@@ -1262,7 +1288,7 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
         chunk.live_bytes -= old->size;
         count(g_counters.retired_regions);
     }
-    for_each_page(*r, [&](std::uint64_t page) { g.pages.add(page, r); });
+    for (const auto page : pages) g.pages.add(page, r);
     // Link exits whose targets already exist; the others link when their
     // target is installed. Inline caches wait for their first target.
     for (std::uint32_t i = 0; i < r->exits.size(); ++i) {

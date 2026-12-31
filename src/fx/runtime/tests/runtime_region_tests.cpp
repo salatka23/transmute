@@ -889,6 +889,89 @@ FX_TEST(cached_region_on_a_newly_protected_page_is_looked_up_again) {
     set_cached_region(p.pb, nullptr);
 }
 
+FX_TEST(adjacent_pdata_keeps_unwind_interval_inside_image) {
+    init();
+    GuestCode code({});
+    GuestModule module{};
+    module.base = code.base();
+    module.size = 0x4000;
+    module.pdata_rva = 0x1000;
+    module.pdata_size = 8;
+    auto* record = code.words() + module.pdata_rva / 4;
+    record[0] = 0x3ff0;
+    record[1] = (4u << 2) | 1;   // packed, ends exactly at the image boundary
+    std::uint64_t begin, end;
+    const auto target = module.base + record[0];
+    FX_CHECK(!rt::pdata_function_bounds(module, target - 4, begin, end));
+    FX_REQUIRE(rt::pdata_function_bounds(module, target, begin, end));
+    FX_CHECK_EQ(begin, target);
+    FX_CHECK_EQ(end, module.base + module.size);
+    record[1] = (5u << 2) | 1;
+    FX_CHECK(!rt::pdata_function_bounds(module, target, begin, end));
+}
+
+FX_TEST(region_install_indexes_each_page_once_and_keeps_exact_ranges) {
+    init();
+    GuestCode code({});
+    const auto root = code.at(0), cont = code.at(1), slow = code.at(32);
+    const auto prefix = code.at(16), other = code.at(1024);
+    RegionBuilder b(root);
+    b.entry(root);
+    add_x0(b, 1);
+    b.entry(cont);
+    add_x0(b, 2);
+    b.return_via_x30();
+    b.cover(root, root + 8);
+    b.cover(other - 4, other + 4);   // straddles the page boundary
+    b.cover(other + 16, other + 20);
+    b.cover(prefix, prefix + 12);   // back to the first page
+    const auto parent = b.finish();
+    const auto factory = [parent](std::uint64_t) { return parent; };
+    for (bool cached : {false, true}) {
+        const auto before = runtime_stats();
+        if (cached) set_cached_region(root, factory);
+        else set_region_factory(root, factory);
+        const auto* host = rt::translate_and_install(root);
+        set_cached_region(root, nullptr);
+        set_region_factory(root, nullptr);
+        FX_REQUIRE(host && rt::find_entry(cont));
+        FX_CHECK_EQ(rt::live_regions_on_page(root), 1u);
+        FX_CHECK_EQ(rt::live_regions_on_page(other), 1u);
+        FX_CHECK(guest_page_protection(root) && guest_page_protection(other));
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        FX_REQUIRE(rt::region_guest_ranges(reinterpret_cast<std::uint64_t>(host), ranges));
+        FX_CHECK(ranges == parent.guest_ranges);
+        const std::uint64_t args[] = {0};
+        FX_CHECK_EQ(call_guest(cont, args), 2u);
+        FX_CHECK_EQ(runtime_stats().translations - before.translations, cached ? 0u : 1u);
+        if (cached) FX_CHECK(runtime_stats().cache_hits > before.cache_hits);
+
+        set_region_factory(slow, [](std::uint64_t pc) {
+            RegionBuilder arm(pc);
+            arm.entry(pc);
+            arm.return_via_x30();
+            return arm.finish();
+        });
+        const auto* arm = rt::translate_and_install(slow);
+        set_region_factory(slow, nullptr);
+        FX_REQUIRE(arm);
+        FX_CHECK_EQ(rt::live_regions_on_page(root), 2u);
+        invalidate_guest_code(slow, 4);   // uncopied arm: parent survives
+        FX_CHECK(!rt::find_entry(slow));
+        FX_CHECK(rt::find_entry(root) == host && rt::find_entry(cont));
+        FX_CHECK_EQ(rt::live_regions_on_page(root), 1u);
+        FX_CHECK(guest_page_protection(root) != 0);
+        invalidate_guest_code(other + 4, 12);   // gap on the second page
+        FX_CHECK(rt::find_entry(root) == host);
+        invalidate_guest_code(cached ? other + 16 : prefix + 4, 4);
+        FX_CHECK(!rt::find_entry(root) && !rt::find_entry(cont));
+        FX_CHECK_EQ(rt::live_regions_on_page(root), 0u);
+        FX_CHECK_EQ(rt::live_regions_on_page(other), 0u);
+        invalidate_guest_code(root, 8192);
+        FX_CHECK(!guest_page_protection(root) && !guest_page_protection(other));
+    }
+}
+
 // ---- FPSR / MXCSR at region entry ---------------------------------------------------------------
 
 FX_TEST(fpsr_flags_move_into_mxcsr_at_region_entry) {
@@ -1475,12 +1558,18 @@ FX_TEST(tier_up_replaces_entries_links_lookup_and_rsb) {
     });
     int tier0_built = 0, tier1_built = 0;
     set_region_factory(pf, [&](std::uint64_t) {
+        TranslatedRegion region;
         if (g_last_lazy.load()) {   // first translations are lazy (tier 0)
             ++tier0_built;
-            return tier0_region(pf, 1);
+            region = tier0_region(pf, 1);
+        } else {
+            ++tier1_built;
+            region = tier1_region(pf, 2);
         }
-        ++tier1_built;
-        return tier1_region(pf, 2);
+        // A disjoint dependency shares the page across replacement and
+        // retirement. Each tier must still contribute exactly one node.
+        region.guest_ranges.emplace_back(pf + 32, pf + 36);
+        return region;
     });
     GuestContext& ctx = ensure_thread_context();
     const auto run = [&] {

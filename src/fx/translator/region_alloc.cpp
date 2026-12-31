@@ -54,6 +54,43 @@ bool bounded_counter(const Plan& plan, std::int32_t h, std::int32_t e, std::vect
 
 } // namespace
 
+// One lookahead for all eligible victims of this allocation. Further
+// allocations at the same instruction can free more hosts, so only memoize
+// the guest registers actually queried. Current reads are scored separately.
+void RegionEmitter::batch_next_use(bool vec, std::uint32_t current_reads) {
+    auto& known = next_use_known_[vec];
+    if (next_use_index_[vec] != index_) {
+        next_use_index_[vec] = index_;
+        known = 0;
+    }
+    const auto& cache = vec ? vc_ : gc_;
+    const auto candidates = (vec ? free_xmm_ : free_gpr_) & cache.mask;
+    std::uint32_t pending = 0;
+    for (auto m = candidates; m; m &= m - 1)
+        pending |= 1u << cache.guest[std::countr_zero(m)];
+    pending &= ~(known | current_reads);
+    known |= pending;
+    auto& score = next_use_score_[vec];
+    for (auto m = pending; m; m &= m - 1) score[std::countr_zero(m)] = 0;
+
+    constexpr std::int32_t kLookahead = 64;
+    const auto end = std::min(static_cast<std::int32_t>(plan_.uses.size()), index_ + kLookahead + 1);
+    unsigned reload = 2;
+    for (auto j = index_ + 1; pending && j < end; ++j) {
+        const auto& u = plan_.uses[j];
+        if (u.bits & kUseOpaque) break;
+        if (u.bits & kUseLeader) reload = 1;
+        const auto reads = vec ? u.vreads : u.reads;
+        const auto writes = vec ? u.vwrites : u.writes;
+        // A read-modify-write still needs its input. A pure overwrite
+        // resolves the candidate with the default score of zero.
+        for (auto m = pending & reads; m; m &= m - 1)
+            score[std::countr_zero(m)] = (reload << 16) | (255u - static_cast<unsigned>(j - index_));
+        pending &= ~(reads | writes);
+        if (!(u.bits & kUseStraight)) break;
+    }
+}
+
 // Loop depth, interrupt checks covered by other headers, and liveness.
 void RegionEmitter::compute_tier2() {
     const auto n = static_cast<std::int32_t>(plan_.insts.size());

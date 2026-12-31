@@ -567,6 +567,52 @@ FX_TEST(inline_leaf_with_slow_call) {
     }
 }
 
+FX_TEST(inline_escaped_returns_reuse_caller_suffix) {
+    if (!inlining_enabled() || core::codegen_inline_max() < 3) return;
+    using namespace a64;
+    DiffRunner r;
+    const auto base = r.program_base();
+    // Two copies of the same prefix, with distinct LRs. The slow arm
+    // saves LR across another call, so only its fast sibling can be copied.
+    std::vector<std::uint32_t> prog = {
+        bl(4), logic_shift(true, 1, 0, false, 3, 0, 31, 0), bl(2), b(10),
+        cbz(true, true, 3, 0), add_imm(true, false, true, 2, 2, 7), ret(),
+        logic_shift(true, 1, 0, false, 30, 0, 31, 12), bl(3),
+        logic_shift(true, 1, 0, false, 12, 0, 31, 30), ret(),
+        add_imm(true, true, true, 2, 2, 11), ret(),
+        csel(true, false, 2, 0, 0, 1, 5),
+    };
+    prog.insert(prog.end(), 96, add_imm(true, false, false, 5, 5, 1));
+    for (int tier : {0, 1}) {
+        r.machine.options.optimize = static_cast<std::int8_t>(tier);
+        for (unsigned paths = 0; paths < 4; ++paths) {
+            auto ctx = r.context(5120 + paths);
+            ctx.x[0] = paths & 1;
+            ctx.x[3] = paths >> 1;
+            ctx.interrupt_pending = paths == 3;
+            FX_REQUIRE(r.run(prog, ctx, "escaped inline returns"));
+            const auto& parent = r.machine.regions.front();
+            FX_REQUIRE(covers(parent, base + 16));
+            for (unsigned i = 4; i <= 6; ++i) FX_CHECK(!has_entry_at(parent, base + i * 4));
+            for (const auto pc : {base + 4, base + 12}) {
+                FX_CHECK(has_entry_at(parent, pc));
+                for (const auto& entry : parent.entries)
+                    if (entry.guest_pc == pc) FX_CHECK(entry.offset >= parent.stats.hot_bytes);
+                for (const auto& region : r.machine.regions) FX_CHECK(region.guest_start != pc);
+            }
+            if (paths == 3) FX_CHECK_EQ(r.last.interrupts, 1u);
+            // Repeat without resetting the dispatcher. Both return PCs
+            // and any independently translated slow arm are installed.
+            const BufferCode code(r.code_base(), base + (prog.size() + 1) * 4);
+            ctx.pc = base;
+            const auto again = r.machine.run(ctx, code, kReturnToHostPc);
+            FX_REQUIRE(again.ok && again.reason == ExitReason::brk && again.arg == 0xdead);
+            FX_CHECK_EQ(again.translations, 0u);
+            FX_CHECK_EQ(ctx.x[5], r.actual.x[5]);
+        }
+    }
+}
+
 FX_TEST(inline_calls_differential) { inline_fuzz(1, 2500, 0); }
 FX_TEST(inline_calls_differential_unlinked) { inline_fuzz(50000, 500, 1); }
 FX_TEST(inline_calls_differential_small_regions) { inline_fuzz(60000, 500, 2); }

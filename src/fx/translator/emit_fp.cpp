@@ -1239,7 +1239,13 @@ unsigned fp_emit(EmitContext& ctx, std::span<const std::uint32_t> words) {
             return 2;
         }
     }
-    if (words.size() >= 2 && !in.sh.scalar && in.sh.q &&
+    if (words.size() >= 2 && in.k == fpx::K::fcsel) {
+        if (const unsigned consumed = fpx::emit_fcsel_chain(e, words, in); consumed != 0) {
+            neon::flush_instruction_constants(as);
+            return consumed;
+        }
+    }
+    if (words.size() >= 2 && in.sh.es >= 32 &&
         (in.k == fpx::K::fmax || in.k == fpx::K::fmin || in.k == fpx::K::fmaxnm || in.k == fpx::K::fminnm)) {
         if (const unsigned consumed = fpx::emit_minmax_chain(e, words); consumed != 0) {
             neon::flush_instruction_constants(as);
@@ -1286,6 +1292,8 @@ std::uint32_t env_knob_bits() {
             if (all || has("noconstminmax")) b |= fp_no_const_minmax;
             if (all || has("oldminmax")) b |= fp_old_minmax;
             if (has("tinybefore")) b |= fp_tiny_before;
+            if (has("pairguard")) b |= fp_pair_guard;
+            if (has("selectmask")) b |= fp_select_mask;
         }
         return b;
     }();
@@ -1313,6 +1321,8 @@ const FamilyEmitter& fp_family() {
         n += (b & fpx::fp_no_const_minmax) ? "+noconstminmax" : "+constmm";
         n += (b & fpx::fp_old_minmax) ? "+oldminmax" : "+minmaxnan";
         if (b & fpx::fp_tiny_before) n += "+tinybefore";
+        if (b & fpx::fp_pair_guard) n += "+pairguard";
+        if (b & fpx::fp_select_mask) n += "+selectmask";
         // The core keeps V zero-above facts across labels (Plan::vzero_join; its
         // knob novzjoin is in the layout bits): cached fp code must follow it.
         n += "+vzj+fpdrv+ws+ucvt";

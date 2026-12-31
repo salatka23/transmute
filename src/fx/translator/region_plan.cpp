@@ -1189,6 +1189,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     struct Body {
         std::uint64_t target;
         std::uint32_t first, count;   // bodies[first, first + count), or count 0: not inlinable
+        bool partial{};              // fast return copied, slow arm exits with caller's LR
     };
     thread_local std::vector<Body> body_list;
     thread_local std::vector<std::uint64_t> body_stack;
@@ -1244,7 +1245,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             // the complete fallthrough path when the rest cannot be copied.
             // Branches beyond the copy become direct exits with x30 set by BL.
             bodies.resize(first + prefix);
-            body_list.push_back({target, first, prefix});
+            body_list.push_back({target, first, prefix, prefix != 0});
             if (prefix == 0 && neg_slot) {
                 neg_slot->target = target;
                 neg_slot->epoch = inline_reject_epoch;
@@ -1381,8 +1382,11 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     // two hot regions sharing 93% of their 4096 instructions. Not for a
     // first-tier budget below the limit (lazy experiments), small limits
     // (tests that force region splits), nor with TRANSMUTE_FX_CORE=oldcap.
-    if (function_bounded && !overrides.old_cap && max_insts == full_insts && full_insts >= 1024)
-        insn_limit = std::max<std::size_t>(insn_limit, std::min<std::uint64_t>(kTableRegionMax, (bound_end - bound_begin) / 4));
+    const bool whole_function = !overrides.old_cap && max_insts == full_insts && full_insts >= 1024;
+    const auto function_limit = [&] {
+        return std::max<std::size_t>(max_insts, std::min<std::uint64_t>(kTableRegionMax, (bound_end - bound_begin) / 4));
+    };
+    if (function_bounded && whole_function) insn_limit = function_limit();
 
     stack.push_back(guest_pc);
     while (!stack.empty() && plan.insts.size() < insn_limit) {
@@ -1438,6 +1442,21 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 item = pc + 4;
                 continue;
             case Flow::jump:
+                // A public entry can be a single B immediately before the
+                // unwind range. Keep the branch as the root (and dependency)
+                // and follow the usual checked edge, including has_entry.
+                // Require one image page: CodeSource exposes no module id.
+                if (pc == guest_pc && !function_bounded && whole_function && pi.inst.kind == Kind::branch &&
+                    target == pc + 4 &&
+                    (pc >> 12) == (target >> 12) && code.image_code(pc) && code.image_code(target)) {
+                    std::uint64_t b, e;
+                    if (code.function_bounds(target, b, e) && b == target && e > b && (e & 3) == 0) {
+                        bound_begin = pc;
+                        bound_end = e;
+                        function_bounded = true;
+                        insn_limit = function_limit();
+                    }
+                }
                 if (plan.insts.size() >= insn_limit) {
                     stack.push_back(target | kCheckEntry);
                     break;
@@ -1837,6 +1856,11 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                               ? i + 1 : -1;
         if (pi.inline_call) {
             pi.fall = i + 1;   // the callee copy (its first instruction is the target)
+            // An uncopied slow arm can RET through the dispatcher. Publish
+            // only the main-segment return PC, if discovered. The copied
+            // RET still falls straight into it past the cold entry stub.
+            if (body_list[static_cast<std::size_t>(pi.inline_body)].partial)
+                add_entry(find_index(pi.link_pc));
         } else if (pi.segment && pi.inst.kind == Kind::branch_reg) {
             pi.continuation = find_index(pi.link_pc);
         } else if (pi.inline_ret) {

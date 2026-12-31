@@ -620,6 +620,21 @@ bool i2f_vector(FpEmit& e, const Inst& in) {
     }
     Xmm x = e.vec(in.rn);
     if (s.es == 64) {
+        if (in.is_unsigned && e.avx() && fp_on(fp_old_cvt)) {
+            // L = 2^52 + lo, H = 2^84 + hi*2^32. Removing both biases
+            // from H is exact, leaving just the final add to round and
+            // raise IXC. Clear -0 from exact cancellation under round-down.
+            const Xmm lo = e.tmp(), d = e.dest(in.rd);
+            e.op_i(op::blendps, lo, x, Opnd::at(e.ksplat(64, 0x4330000000000000ULL)), 0x0a);
+            e.psrlq(d, x, 32);
+            e.op(op::orpd, d, d, Opnd::at(e.ksplat(64, 0x4530000000000000ULL)));
+            e.op(op::subpd, d, d, Opnd::at(e.ksplat(64, 0x4530000000100000ULL)));
+            e.op(op::addpd, d, d, lo);
+            e.op(op::andpd, d, d, Opnd::at(e.ksplat(64, FpEmit::abs_bits(64))));
+            if (in.fbits)
+                e.op(op::mulpd, d, d, Opnd::at(e.ksplat(64, pow2_bits(64, -static_cast<int>(in.fbits)))));
+            return true;
+        }
         const Gp g0 = e.gtmp(), g1 = e.gtmp(), t = e.gtmp(), u = e.gtmp();
         const Xmm t0 = e.tmp(), t1 = e.tmp();
         const Xmm c = in.fbits ? e.tmp() : Xmm{};

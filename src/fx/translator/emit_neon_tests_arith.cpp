@@ -1,9 +1,13 @@
 // Differential tests: integer SIMD arithmetic groups (owner: neon).
+#include "fx/translator/emit_neon_internal.hpp"
 #include "fx/translator/emit_neon_test_util.hpp"
 
 #include "fx/common/cpu_features.hpp"
 
+#include <cstdint>
 #include <cstdio>
+#include <string>
+#include <vector>
 
 using namespace transmute::fx;
 using namespace transmute::fx::neon_test;
@@ -265,4 +269,105 @@ FX_TEST(neon_rdm_and_matrix) {
     for (const std::uint32_t base : {0x4e80a400u, 0x6e80a400u, 0x4e80ac00u})   // SMMLA UMMLA USMMLA
         sweep(base, 0, 32, "mmla", 7);
     print_stats("after rdm/mmla");
+}
+
+namespace {
+
+// SQXTN (uns: SQXTUN) from `size` + 1 lanes; high: the "2" form.
+constexpr std::uint32_t sat_narrow(bool uns, unsigned size, bool high, unsigned d, unsigned n) {
+    return (uns ? 0x2e212800u : 0x0e214800u) | (high ? 1u << 30 : 0u) | (size << 22) | (n << 5) | d;
+}
+
+} // namespace
+
+// SQXTN + SQXTN2 (and SQXTUN) fused into one pack.
+FX_TEST(neon_saturating_narrow_pairs) {
+    struct Restore { ~Restore() { neon::neon_set_knobs_for_testing(-1); } } restore;
+    const auto consumed = [](std::uint32_t w0, std::uint32_t w1) {
+        const std::uint32_t words[] = {w0, w1};
+        x64::Assembler as;
+        testing::MemoryEmitContext ctx(as, 0x140001000);
+        ctx.begin_instruction(0x140001000);
+        return emit_neon(ctx, words);
+    };
+    neon::neon_set_knobs_for_testing(0);
+    for (const bool uns : {false, true})
+        for (unsigned size = 0; size < 2; ++size) {
+            const auto low = sat_narrow(uns, size, false, 4, 1);
+            FX_CHECK_EQ(consumed(low, sat_narrow(uns, size, true, 4, 2)), 2u);
+            FX_CHECK_EQ(consumed(sat_narrow(uns, size, false, 4, 4), sat_narrow(uns, size, true, 4, 2)), 2u);
+            FX_CHECK_EQ(consumed(low, sat_narrow(uns, size, true, 4, 4)), 1u);    // reads the low half's result
+            FX_CHECK_EQ(consumed(low, sat_narrow(uns, size, true, 5, 2)), 1u);
+            FX_CHECK_EQ(consumed(low, sat_narrow(uns, size, false, 4, 2)), 1u);
+            FX_CHECK_EQ(consumed(low, sat_narrow(!uns, size, true, 4, 2)), 1u);
+            FX_CHECK_EQ(consumed(low, sat_narrow(uns, size ^ 1, true, 4, 2)), 1u);
+            FX_CHECK_EQ(consumed(sat_narrow(uns, size, true, 4, 1), sat_narrow(uns, size, true, 4, 2)), 1u);
+        }
+    FX_CHECK_EQ(consumed(sat_narrow(false, 2, false, 4, 1), sat_narrow(false, 2, true, 4, 2)), 1u);   // .2S from .2D
+    neon::neon_set_knobs_for_testing(neon::neon_no_narrow_pair);
+    FX_CHECK_EQ(consumed(sat_narrow(false, 1, false, 4, 1), sat_narrow(false, 1, true, 4, 2)), 1u);
+
+    std::uint64_t state = 0x5a7;
+    for (const int knobs : {0, static_cast<int>(neon::neon_no_narrow_pair)}) {
+        neon::neon_set_knobs_for_testing(knobs);
+        for (const bool uns : {false, true})
+            for (unsigned size = 0; size < 2; ++size)
+                for (unsigned d = 0; d < 3; ++d)
+                    for (unsigned n = 0; n < 3; ++n)
+                        for (unsigned m = 0; m < 3; ++m)
+                            for (unsigned s = 0; s < 4; ++s) {
+                                const std::uint32_t words[] = {sat_narrow(uns, size, false, d, n),
+                                                               sat_narrow(uns, size, true, d, m)};
+                                if (!check_sequence(emit_neon, special_context(rnd(state), size + 1), words, "narrow pair"))
+                                    return;
+                            }
+    }
+}
+
+// Every 16-bit source value, and 32-bit ones around each saturation bound,
+// through the fused pairs, against the definition of the instruction.
+FX_TEST(neon_saturating_narrow_pairs_all_values) {
+    struct Restore { ~Restore() { neon_set_feature_level(-1); } } restore;
+    const auto clamp = [](std::int64_t v, bool uns, unsigned bits) {
+        const std::int64_t lo = uns ? 0 : -(1ll << (bits - 1)), hi = uns ? (1ll << bits) - 1 : (1ll << (bits - 1)) - 1;
+        return static_cast<std::uint64_t>(v < lo ? lo : v > hi ? hi : v) & ((1ull << bits) - 1);
+    };
+    static constexpr std::int64_t kBases[] = {0, 0x7fff, -0x8000, 0xffff, 0x7fffffff, INT32_MIN, 0x10000, -0x10000};
+    for (const int level : levels()) {
+        neon_set_feature_level(level);
+        for (const bool uns : {false, true})
+            for (unsigned size = 0; size < 2; ++size) {
+                // Eight pairs per run: v0..v15 -> v16..v23.
+                std::vector<std::uint32_t> words;
+                for (unsigned p = 0; p < 8; ++p) {
+                    words.push_back(sat_narrow(uns, size, false, 16 + p, 2 * p));
+                    words.push_back(sat_narrow(uns, size, true, 16 + p, 2 * p + 1));
+                }
+                const unsigned bits = 8u << size, lanes = 16u >> size, wide = 2 * bits;
+                const unsigned total = 65536;
+                for (unsigned first = 0; first < total; first += 8 * lanes) {
+                    GuestContext ctx = special_context(first, 0);
+                    std::uint64_t expected[8][2]{};
+                    for (unsigned i = 0; i < 8 * lanes; ++i) {
+                        const unsigned k = first + i;
+                        const std::int64_t v = size == 0 ? static_cast<std::int16_t>(k)
+                                                         : static_cast<std::int32_t>(kBases[k >> 13] + (k & 8191) - 4096);
+                        const unsigned reg = i / (lanes / 2), lane = i % (lanes / 2);
+                        auto& half = ctx.v[reg][lane * wide / 64];
+                        const unsigned shift = lane * wide % 64;
+                        const std::uint64_t mask = (1ull << wide) - 1;
+                        half = (half & ~(mask << shift)) | ((static_cast<std::uint64_t>(v) & mask) << shift);
+                        const unsigned out = i % lanes;
+                        expected[i / lanes][out * bits / 64] |= clamp(v, uns, bits) << (out * bits % 64);
+                    }
+                    FX_REQUIRE(run(ctx, emit_neon, words));
+                    for (unsigned p = 0; p < 8; ++p)
+                        if (ctx.v[16 + p][0] != expected[p][0] || ctx.v[16 + p][1] != expected[p][1]) {
+                            testing::report_failure(__FILE__, __LINE__, "saturating narrow pair: wrong lanes from value " +
+                                                                            std::to_string(first + p * lanes));
+                            return;
+                        }
+                }
+            }
+    }
 }

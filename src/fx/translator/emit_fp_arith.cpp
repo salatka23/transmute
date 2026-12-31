@@ -699,20 +699,11 @@ void minmax_exact_core(FpEmit& e, K kind, Shape s, unsigned width, Xmm T, Xmm a,
     }
 }
 
-// Out-of-line NaN fixup for AVX bit-exact min/max (when ctx.can_defer_cold()):
-// Fast path checks NaN first (leaving a, b intact) and runs numeric min/max
-// using ONLY 1 XMM temp (t0), 0 alias moves, 0 taken branches, and 0 GPRs
-// when host flags are dead (scalar: vucomiss/sd + jp; 128-bit vector: vptest
-// + jnz). Cold stub saves/restores 2-3 XMMs to GuestContext::vspill[28..30].
-void minmax_exact_deferred(FpEmit& e, K kind, Shape s, unsigned width, Xmm d, Xmm a, Xmm b, Xmm t0,
-                           bool flags_live, const LaneGuard& guard, bool sz_dead = false) {
-    const bool nm = kind == K::fmaxnm || kind == K::fminnm;
-    const bool is_max = kind == K::fmax || kind == K::fmaxnm;
+// Branch before writing either input. For vectors t0 retains the NaN mask.
+void minmax_nan_guard(FpEmit& e, Shape s, unsigned width, Xmm a, Xmm b, Xmm t0,
+                      bool flags_live, const LaneGuard& guard, Label cold) {
     const bool dbl = s.dbl();
-    const SseOp mm = s.pick(is_max ? fops::max : fops::min), cmp = s.pick(fops::cmp);
-    const SseOp and_ = s.pick(fops::and_), or_ = s.pick(fops::or_), andn = s.pick(fops::andn);
-
-    const auto cold = e.as.new_label(), done = e.as.new_label();
+    const SseOp cmp = s.pick(fops::cmp);
     if (!flags_live) {
         if (s.scalar) {
             e.ucomi(dbl, a, b, false);
@@ -747,6 +738,22 @@ void minmax_exact_deferred(FpEmit& e, K kind, Shape s, unsigned width, Xmm d, Xm
             e.as.jcc(x64::Cond::ne, cold);
         }
     }
+}
+
+// Out-of-line NaN fixup for AVX bit-exact min/max (when ctx.can_defer_cold()):
+// Fast path checks NaN first (leaving a, b intact) and runs numeric min/max
+// using ONLY 1 XMM temp (t0), 0 alias moves, 0 taken branches, and 0 GPRs
+// when host flags are dead (scalar: vucomiss/sd + jp; 128-bit vector: vptest
+// + jnz). Cold stub saves/restores 2-3 XMMs to GuestContext::vspill[28..30].
+void minmax_exact_deferred(FpEmit& e, K kind, Shape s, unsigned width, Xmm d, Xmm a, Xmm b, Xmm t0,
+                           bool flags_live, const LaneGuard& guard, bool sz_dead = false) {
+    const bool nm = kind == K::fmaxnm || kind == K::fminnm;
+    const bool is_max = kind == K::fmax || kind == K::fmaxnm;
+    const bool dbl = s.dbl();
+    const SseOp mm = s.pick(is_max ? fops::max : fops::min), cmp = s.pick(fops::cmp);
+    const SseOp and_ = s.pick(fops::and_), or_ = s.pick(fops::or_), andn = s.pick(fops::andn);
+    const auto cold = e.as.new_label(), done = e.as.new_label();
+    minmax_nan_guard(e, s, width, a, b, t0, flags_live, guard, cold);
 
     // Numeric fast path: safe even when d == a or d == b (t0 != a, b, d).
     if (sz_dead) {
@@ -870,6 +877,97 @@ void emit_minmax_exact(FpEmit& e, const Inst& in, Shape s, unsigned w) {
     if (!zero) e.zero_upper(d, w);
 }
 
+// Clamp by two known bounds. Only x can be NaN, and plain FMIN/FMAX
+// propagate that same quieted payload to both architectural results.
+static bool emit_clamp(FpEmit& e, const Inst& first, const Inst& second) {
+    const Shape s = first.sh;
+    const unsigned w = s.width();
+    if (!((first.k == K::fmax && second.k == K::fmin) || (first.k == K::fmin && second.k == K::fmax)) ||
+        s.es != second.sh.es || s.scalar != second.sh.scalar || w != second.sh.width() ||
+        (second.rn == first.rd) == (second.rm == first.rd)) return false;
+    const auto bound = [&](unsigned reg, K op, unsigned offset, std::uint64_t& bits) {
+        if (!e.ctx.vec_fp_const(reg, s.es, w, bits, offset)) return false;
+        const auto exponent = s.dbl() ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+        // x86 returns operand 2 on ties. Also allow +0 for MAX and -0
+        // for MIN, but never a subnormal bound (dynamic DAZ).
+        return ((bits & exponent) && (bits & exponent) != exponent) ||
+               bits == (op == K::fmax ? 0 : FpEmit::sign_bits(s.es));
+    };
+    std::uint64_t c0, c1;
+    if (!bound(second.rn == first.rd ? second.rm : second.rn, second.k, 1, c1)) return false;
+    unsigned xr = first.rn;
+    if (!bound(first.rm, first.k, 0, c0)) {
+        if (!bound(first.rn, first.k, 0, c0)) return false;
+        xr = first.rm;
+    }
+    const bool check = !e.ctx.vec_fp_non_nan(xr, s.es);
+    const bool narrow = !s.scalar && w == 64;
+    const bool clear = narrow && !e.zero_above(xr, w);
+    const bool live = check && e.ctx.host_flags_live();
+    const unsigned temps = unsigned(clear) + unsigned(check && (live || !s.scalar)) + unsigned(check && !s.scalar);
+    const unsigned operands = unsigned(!e.ctx.vec_pinned(xr)) + unsigned(!e.ctx.vec_pinned(first.rd)) +
+                              unsigned(second.rd != first.rd && !e.ctx.vec_pinned(second.rd));
+    if (operands + temps > e.ctx.vec_scratch_avail()) return false;
+    LaneGuard guard{};
+    if (live) guard = lane_guard(e);
+    else if (check) {
+        e.ctx.clobber_host_flags();
+        if (narrow) guard = {e.gtmp(), false};
+    }
+    Xmm x = e.vec(xr);
+    if (clear) {
+        const Xmm low = e.tmp();
+        e.movq(low, x);   // inactive .2S lanes must not raise invalid
+        x = low;
+    }
+    const Xmm mid = e.ctx.write_vec(first.rd);
+    const Xmm out = first.rd == second.rd ? mid : e.ctx.write_vec(second.rd);
+    const auto constant = [&](std::uint64_t bits) {
+        return narrow ? e.kconst(bits | (bits << 32), 0) : e.ksplat(s.es, bits);
+    };
+    const Mem b0 = constant(c0), b1 = constant(c1);
+    const auto op0 = s.pick(first.k == K::fmax ? fops::max : fops::min);
+    const auto op1 = s.pick(second.k == K::fmax ? fops::max : fops::min);
+    const auto done = e.as.new_label();
+    if (check) {
+        const Xmm mask = live || !s.scalar ? e.tmp() : Xmm{};
+        const Xmm nan = s.scalar ? mid : e.tmp();
+        const auto cold = e.as.new_label();
+        const auto quiet_bit = s.dbl() ? 1ULL << 51 : 1ULL << 22;
+        const Mem quiet = s.scalar ? e.kscalar(s.es, quiet_bit) : e.ksplat(s.es, quiet_bit);
+        auto* const as = &e.as;
+        minmax_nan_guard(e, s, w, x, x, mask, live, guard, cold);
+        e.ctx.defer_cold([=] {
+            as->bind(cold);
+            as->vex_rm(vex_of(op::orps), false, x64::id(nan), x64::id(x), quiet);
+            if (s.scalar) {
+                if (out != mid) as->vex_rr(vex_of(op::movaps), false, x64::id(out), 0, x64::id(mid));
+            } else {
+                // Zero NaN lanes before doing arithmetic to avoid IE on qNaN.
+                as->vex_rr(vex_of(op::andnps), false, x64::id(mid), x64::id(mask), x64::id(x));
+                as->vex_rm(vex_of(op0), false, x64::id(mid), x64::id(mid), b0);
+                as->vex_rm(vex_of(op1), false, x64::id(out), x64::id(mid), b1);
+                const auto blend = s.dbl() ? vop::vblendvpd : vop::vblendvps;
+                if (mid != out) as->vex_is4(blend, mid, mid, nan, mask);
+                as->vex_is4(blend, out, out, nan, mask);
+            }
+            as->jmp(done);
+        });
+    }
+    e.op(op0, mid, x, Opnd::at(b0));
+    e.op(op1, out, mid, Opnd::at(b1));
+    e.as.bind(done);
+    if (w < 128) {
+        if (s.scalar && !e.zero_above(xr, w)) {
+            if (mid != out) e.zero_upper(mid, w);
+            e.zero_upper(out, w);
+        }
+        e.ctx.note_vec_zero_above(first.rd, w);
+        e.ctx.note_vec_zero_above(second.rd, w);
+    }
+    return true;
+}
+
 // Batched NaN check for 2..16 consecutive 128-bit FMAX/FMIN/FMAXNM/FMINNM ops
 // of the same element size (AVX, cold deferral), optionally
 // bridged by pure 128-bit FNEG/FABS/FCMEQ/FCMGE/FCMGT ops whose destinations
@@ -891,7 +989,9 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
     };
     constexpr unsigned kMaxChain = 16;
     Inst chain[kMaxChain];
-    if (!decode(words[0], chain[0]) || !is_vec128_mm(chain[0])) return 0;
+    if (!decode(words[0], chain[0])) return 0;
+    if (fp_on(fp_no_const_minmax) && decode(words[1], chain[1]) && emit_clamp(e, chain[0], chain[1])) return 2;
+    if (!is_vec128_mm(chain[0])) return 0;
     const Shape s = chain[0].sh;
     const unsigned es = s.es;
     const bool dbl = s.dbl();
@@ -1215,7 +1315,8 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
     // The pair shortcut's cold equality path uses VPTEST, which writes flags.
     const bool strict_pair =
         !zero_guard && !preserve_flags && len == 2 && n_nan == 4 && !mem_cand && !sz_dead[0] && !sz_dead[1];
-    if (strict_pair) {
+    const bool pair_guard = strict_pair && (fp_knob_bits() & fp_pair_guard);
+    if (strict_pair && !pair_guard) {
         nan_list[0] = steps[0].a;
         nan_list[1] = steps[0].b;
         nan_list[2] = steps[1].a;
@@ -1224,7 +1325,19 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
 
     // Batched NaN (or zero+NaN) check over all unique minmax initial inputs
     // BEFORE any write.
-    if (zero_guard && n_zero > 0) {
+    if (pair_guard) {
+        // For (a,b), (c,d), prove b and c ordered and nonzero (including
+        // DAZ), then check a and d together for NaNs. Equal nonzero values
+        // have identical bits. The old cold path still repairs zero ties.
+        const Opnd zero = Opnd::at(e.ksplat(es, 0));
+        e.op_i(cmp, t0, steps[0].b.reg, zero, pred_eq_uq);
+        e.op_i(cmp, t1, steps[1].a.reg, zero, pred_eq_uq);
+        e.op(or_, t0, t0, t1);
+        e.op_i(cmp, t1, steps[0].a.reg, steps[1].b.reg, pred_unord);
+        e.op(or_, t0, t0, t1);
+        e.as.vex_rr(vex_of(op::ptest), false, x64::id(t0), 0, x64::id(t0));
+        e.as.jcc(x64::Cond::ne, cold);
+    } else if (zero_guard && n_zero > 0) {
         const Mem zero_mem = e.ksplat(es, 0);
         const Opnd zop = Opnd::at(zero_mem);
         bool first = true;
@@ -2155,9 +2268,9 @@ bool emit_fused(FpEmit& e, const Inst& in) {
             e.fma(kind, FmaForm::f231, dbl, s.scalar, d, f1, f2);
             zero = zero || s.scalar;
         } else if (d == f1) {   // d aliases a factor (aliasing contexts)
-            // f2 in memory is either a guest register or a derived broadcast slot (f2g < 0).
-            const Xmm f2r = f2.is_mem ? (f2g >= 0 ? e.vec(static_cast<unsigned>(f2g)) : load_opnd(e, f2, s)) : f2.reg;
-            e.fma(kind, FmaForm::f213, dbl, s.scalar, d, f2r, acc);
+            // 132 keeps the other factor (including a derived broadcast) in memory.
+            if (f2.is_mem) e.fma(kind, FmaForm::f132, dbl, s.scalar, d, acc.reg, f2);
+            else e.fma(kind, FmaForm::f213, dbl, s.scalar, d, f2.reg, acc);
             zero = zero || (s.scalar && f1g >= 0 && e.zero_above(static_cast<unsigned>(f1g), w));
         } else if (!f2.is_mem && d == f2.reg) {
             e.fma(kind, FmaForm::f213, dbl, s.scalar, d, f1, acc);
@@ -2186,7 +2299,8 @@ bool emit_fused(FpEmit& e, const Inst& in) {
         e.fma(kind, FmaForm::f231, dbl, true, d, f1, f2);
         if (!e.zero_above(in.ra, w)) e.zero_upper(d, w);
     } else if (d == f1) {   // d = f1 * f2 + a
-        e.fma(kind, FmaForm::f213, dbl, true, d, f2.is_mem ? e.vec(f2g) : f2.reg, a);
+        if (f2.is_mem && !a.is_mem) e.fma(kind, FmaForm::f132, dbl, true, d, a.reg, f2);
+        else e.fma(kind, FmaForm::f213, dbl, true, d, f2.is_mem ? e.vec(f2g) : f2.reg, a);
         if (!e.zero_above(static_cast<unsigned>(f1g), w)) e.zero_upper(d, w);
     } else if (!f2.is_mem && d == f2.reg) {
         e.fma(kind, FmaForm::f213, dbl, true, d, f1, a);
@@ -2596,7 +2710,98 @@ void ucomi_cond_byte(FpEmit& e, unsigned cond, Gp dst, Gp tmp) {
     }
 }
 
+// sign_mask may be an unmodified guest integer. A variable blend only
+// consumes its sign, but logical selection needs every bit of the low lane.
+Xmm fcsel_mask(FpEmit& e, const Inst& in, Gp g, bool swap, bool logical) {
+    const bool raw = g != Gp::none;
+    if (!raw) {
+        const Cond cc = e.ctx.condition(in.cond);
+        g = e.gtmp();
+        e.as.mov_imm(g, 0);
+        e.as.cmov(swap ? x64::invert(cc) : cc, in.sh.es, g, e.kconst(~0ULL, ~0ULL));
+    }
+    const Xmm mask = e.tmp();
+    if (in.sh.dbl()) e.movq(mask, g);
+    else e.movd(mask, g);
+    if (logical && raw) {
+        if (in.sh.dbl()) e.un_i(op::pshufd, mask, mask, 0xa5);  // [hi,hi,0,0]
+        e.psrad(mask, mask, 31);
+    }
+    return mask;
+}
+
+void fcsel_apply(FpEmit& e, Shape s, Xmm d, Xmm a, const Opnd& b, Xmm mask, bool logical, Xmm tmp) {
+    if (logical) {
+        e.op(op::andps, tmp, mask, b);   // read b before writing an aliased d
+        e.op(op::andnps, d, mask, a);
+        e.op(op::orps, d, d, tmp);
+    } else {
+        const VexOp blend = s.dbl() ? vop::vblendvpd : vop::vblendvps;
+        if (b.is_mem) e.as.vex_is4(blend, d, a, b.mem, mask);
+        else e.as.vex_is4(blend, d, a, b.reg, mask);
+    }
+}
+
 } // namespace
+
+unsigned emit_fcsel_chain(FpEmit& e, std::span<const std::uint32_t> words, const Inst& first) {
+    if (!e.avx() || first.sh.es < 32 || first.cond >= 14) return 0;
+    bool swap = false;
+    const Gp g = e.ctx.sign_mask(first.cond, first.sh.es, swap);
+    if (g == Gp::none) swap = e.zero_above(first.rn, first.sh.es) && !e.zero_above(first.rm, first.sh.es);
+    const bool logical = (fp_knob_bits() & fp_select_mask) != 0;
+    const unsigned avail = e.ctx.vec_scratch_avail();
+    // At most eight pending outputs. Only consecutive selects can share
+    // the predicate, so no intervening instruction can change NZCV or g.
+    Inst chain[8];
+    chain[0] = first;
+    unsigned len = 0, need = logical ? 2 : 1;
+    Opnd value[32]{};
+    std::uint32_t inputs = 0, dests = 0;
+    while (len < std::size(chain) && len < words.size()) {
+        auto& in = chain[len];
+        if (len && (!decode(words[len], in) || in.k != K::fcsel || in.sh.es != first.sh.es ||
+                    (in.cond >> 1) != (first.cond >> 1))) break;
+        // Keep a clean second source in memory when possible. A later
+        // first-source use promotes it to a register for the whole run.
+        const bool flip = swap != (in.cond != first.cond);
+        const unsigned a = flip ? in.rn : in.rm, b = flip ? in.rm : in.rn;
+        const auto reads = ((1u << a) | (1u << b)) & ~(inputs | dests);
+        const bool promote = !(dests & (1u << a)) && value[a].is_mem;
+        if (promote || ((reads & (1u << a)) && !e.ctx.vec_pinned(a))) ++need;
+        if (a != b && (reads & (1u << b)) && !e.ctx.vec_pinned(b)) {
+            Mem slot{};
+            if (e.ctx.vec_slot(b, slot)) value[b] = Opnd::at(slot);
+            else ++need;
+        }
+        if (!(dests & (1u << in.rd)) && !e.ctx.vec_pinned(in.rd)) ++need;
+        if (need > avail) break;
+        if (promote) value[a] = {};
+        inputs |= reads;
+        dests |= 1u << in.rd;
+        ++len;
+    }
+    if (len < 2) return 0;
+    for (auto m = inputs; m; m &= m - 1) {
+        const auto r = static_cast<unsigned>(std::countr_zero(m));
+        if (!value[r].is_mem) value[r] = Opnd::of(e.ctx.read_vec(r));
+    }
+    const Xmm mask = fcsel_mask(e, first, g, swap, logical);
+    const Xmm tmp = logical ? e.tmp() : Xmm{};
+    std::uint32_t written = 0;
+    for (unsigned i = 0; i < len; ++i) {
+        const auto& in = chain[i];
+        const bool flip = swap != (in.cond != first.cond);
+        const unsigned a = flip ? in.rn : in.rm, b = flip ? in.rm : in.rn;
+        const Xmm d = (written & (1u << in.rd)) ? value[in.rd].reg : e.ctx.write_vec(in.rd);
+        fcsel_apply(e, in.sh, d, value[a].reg, value[b], mask, logical, tmp);
+        if (!(written & (1u << a)) && !e.zero_above(a, in.sh.es)) e.zero_upper(d, in.sh.es);
+        value[in.rd] = Opnd::of(d);
+        written |= 1u << in.rd;
+        e.ctx.note_vec_zero_above(in.rd, in.sh.es);
+    }
+    return len;
+}
 
 bool emit_select(FpEmit& e, const Inst& in) {
     const Shape s = in.sh;
@@ -2706,25 +2911,17 @@ bool emit_select(FpEmit& e, const Inst& in) {
             const bool n_zero = n.is_mem || e.zero_above(in.rn, w);
             const bool m_zero = m.is_mem || e.zero_above(in.rm, w);
             bool inverted = false;
-            Gp g = e.ctx.sign_mask(in.cond, bits, inverted);
+            const Gp g = e.ctx.sign_mask(in.cond, bits, inverted);
             const bool swap = g != Gp::none ? inverted : (!m_zero && n_zero) || (m_zero == n_zero && m.is_mem && !n.is_mem);
             const Opnd& a_op = swap ? n : m;
             const Opnd& b_op = swap ? m : n;
             const bool need_zero = !(swap ? n_zero : m_zero);
-            if (g == Gp::none) {
-                const Cond cc = swap ? x64::invert(e.ctx.condition(in.cond)) : e.ctx.condition(in.cond);
-                g = e.gtmp();
-                a.mov_imm(g, 0);
-                a.cmov(cc, bits, g, e.kconst(~0ULL, ~0ULL));
-            }
-            const Xmm mask = e.tmp();
-            if (dbl) e.movq(mask, g);
-            else e.movd(mask, g);
+            // A standalone select with no sign source already needs a CMOV.
+            const bool logical = g != Gp::none && (fp_knob_bits() & fp_select_mask);
+            const Xmm mask = fcsel_mask(e, in, g, swap, logical);
             const Xmm ar = load_opnd(e, a_op, s);
             const Xmm d = e.dest(in.rd);
-            const VexOp blend = dbl ? vop::vblendvpd : vop::vblendvps;
-            if (b_op.is_mem) a.vex_is4(blend, d, ar, b_op.mem, mask);
-            else a.vex_is4(blend, d, ar, b_op.reg, mask);
+            fcsel_apply(e, s, d, ar, b_op, mask, logical, logical ? e.tmp() : Xmm{});
             if (need_zero) e.zero_upper(d, w);
             return true;
         }

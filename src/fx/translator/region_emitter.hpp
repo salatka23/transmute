@@ -243,14 +243,13 @@ private:
 
     // ---- scratch registers ---------------------------------------------------
     Gp alloc();
-    [[nodiscard]] std::uint64_t evict_cost(unsigned g, bool dirty, bool vec, std::uint32_t stamp) const;
+    [[nodiscard]] std::uint64_t evict_cost(unsigned g, bool dirty, bool vec, std::uint32_t stamp);
+    void batch_next_use(bool vec, std::uint32_t current_reads);
     bool belady_{true};   // victims by next use (TRANSMUTE_FX_CORE=lru: least recently used)
-    // evict_cost lookahead per register ([0, 32) GPRs, [32, 64) vectors) of
-    // instruction next_use_index_ (next_use_known_: computed ones).
-    mutable std::int32_t next_use_index_{-1};
-    mutable std::uint64_t next_use_known_{};
-    mutable std::uint8_t next_use_reload_[64]{};
-    mutable std::uint8_t next_use_distance_[64]{};
+    // Per instruction and register bank. A zero score means no reload.
+    std::int32_t next_use_index_[2]{-1, -1};
+    std::uint32_t next_use_known_[2]{};
+    std::uint32_t next_use_score_[2][32];   // (reload << 16) | (255 - distance)
     void take(Gp r);
     // take(r) for an implicit use of guest value `v` in r (the target of BR,
     // BLR): when r already caches v's guest, the value stays in r (stored

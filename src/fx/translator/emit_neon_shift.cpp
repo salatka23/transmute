@@ -43,6 +43,13 @@ void rshr(V& v, unsigned size, bool is_signed, Xmm d, Xmm x, unsigned n) {
         v.op(op::psubb, d, t, splat8(static_cast<std::uint8_t>(0x80u >> n)));
         return;
     }
+    if (size == 1 && neon_on(neon_old_rshl)) {
+        // PMULHRSW: (x * c + 2^14) >> 15 with c = 2^(15-n) is (x + 2^(n-1)) >> n.
+        // Exact for every x (c <= 0x4000: the 0x8000 * 0x8000 wrap cannot
+        // happen); n = 16 has c = 0 and the result 0.
+        v.op(op::pmulhrsw, d, x, splat16(static_cast<std::uint16_t>(0x8000u >> n)));
+        return;
+    }
     if (size == 3) {   // (x >>a n) + ((x >> (n-1)) & 1)
         const Xmm t = v.temp();
         const Xmm b = v.temp();
@@ -61,6 +68,10 @@ void rshr(V& v, unsigned size, bool is_signed, Xmm d, Xmm x, unsigned n) {
 
 // Rounding right shift for the saturating narrowing forms (source size).
 void rshr_exact(V& v, unsigned size, bool is_signed, Xmm d, Xmm x, unsigned n) {
+    if (is_signed && size == 1 && neon_on(neon_old_rshl)) {   // one PMULHRSW, also exact
+        rshr(v, size, true, d, x, n);
+        return;
+    }
     // (x >> n) + ((x >> (n-1)) & 1): exact, no overflow of the element.
     const Xmm t = v.temp();
     const Xmm b = v.temp();

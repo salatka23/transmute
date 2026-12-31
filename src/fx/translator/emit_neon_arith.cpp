@@ -765,6 +765,8 @@ void addlp(V& v, unsigned size, bool u, Xmm d, Xmm x) {
     }
 }
 
+} // namespace
+
 // Horizontal sum of the 32-bit lanes of x into lane 0 (other lanes garbage).
 void hsum32(V& v, Xmm t, Xmm x) {
     const Xmm u = v.temp();
@@ -773,6 +775,8 @@ void hsum32(V& v, Xmm t, Xmm x) {
     v.pshufd(u, t, 0x55);
     v.op(op::paddd, t, t, u, true);
 }
+
+namespace {
 
 // Dot product of byte quadruples into 32-bit lanes: d = acc + dot(n, m).
 // Dot product of byte quadruples into 32-bit lanes: d = acc + dot(n, m), with

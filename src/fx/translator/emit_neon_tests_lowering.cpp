@@ -10,7 +10,9 @@
 #include "fx/translator/emit_neon_test_util.hpp"
 
 #include <cstdio>
+#include <string>
 #include <tuple>
+#include <vector>
 
 using namespace transmute::fx;
 using namespace transmute::fx::neon_test;
@@ -260,4 +262,90 @@ FX_TEST(neon_lowering_pmull8) {
     });
     std::printf("    %u words\n", words);
     print_stats("after pmull8");
+}
+
+// SRSHR/SRSRA .4H/.8H and SQRSHRN .8B: every 16-bit value and every shift,
+// against floor((x + 2^(n-1)) / 2^n) in 32 bits.
+FX_TEST(neon_lowering_srshr_h_all_values) {
+    struct Restore {
+        ~Restore() {
+            neon::neon_set_knobs_for_testing(-1);
+            neon_set_feature_level(-1);
+        }
+    } restore;
+    neon::neon_set_knobs_for_testing(0);
+    for (const int level : levels()) {
+        neon_set_feature_level(level);
+        for (unsigned n = 1; n <= 16; ++n) {
+            // v0..v7 -> v8..v15 (SRSHR .8H), v16..v23 (SRSHR .4H), v24..v31
+            // (SRSRA .8H onto zero for odd v, SQRSHRN .8B for even v if n <= 8).
+            const std::uint32_t immhb = (32 - n) << 16, narrow_immhb = (16 - n) << 16;
+            const auto narrowed = [&](unsigned r) { return n <= 8 && r % 2 == 0; };
+            std::vector<std::uint32_t> words;
+            for (unsigned r = 0; r < 8; ++r) {
+                words.push_back(0x4f002400u | immhb | (r << 5) | (8 + r));
+                words.push_back(0x0f002400u | immhb | (r << 5) | (16 + r));
+                words.push_back(narrowed(r) ? 0x0f009c00u | narrow_immhb | (r << 5) | (24 + r)
+                                            : 0x4f003400u | immhb | (r << 5) | (24 + r));
+            }
+            for (unsigned first = 0; first < 65536; first += 64) {
+                GuestContext ctx = special_context(first, 1);
+                std::uint64_t full[8][2]{}, low[8]{}, sat[8]{};
+                for (unsigned r = 0; r < 8; ++r) ctx.v[r][0] = ctx.v[r][1] = ctx.v[24 + r][0] = ctx.v[24 + r][1] = 0;
+                for (unsigned i = 0; i < 64; ++i) {
+                    // An odd multiplier permutes the values: .4H, the low four lanes, sees all of the range.
+                    const auto x = static_cast<std::int16_t>(static_cast<std::uint16_t>((first + i) * 0x6487u));
+                    const std::int32_t y = (std::int32_t{x} + (1 << (n - 1))) >> n;
+                    const unsigned r = i / 8, lane = i % 8, shift = 16 * (lane % 4);
+                    ctx.v[r][lane / 4] |= std::uint64_t{static_cast<std::uint16_t>(x)} << shift;
+                    full[r][lane / 4] |= std::uint64_t{static_cast<std::uint16_t>(y)} << shift;
+                    if (lane < 4) low[r] = full[r][0];
+                    const std::int32_t s = y < -128 ? -128 : y > 127 ? 127 : y;
+                    sat[r] |= std::uint64_t{static_cast<std::uint8_t>(s)} << (8 * lane);
+                }
+                FX_REQUIRE(run(ctx, emit_neon, words));
+                for (unsigned r = 0; r < 8; ++r) {
+                    const bool ok = ctx.v[8 + r][0] == full[r][0] && ctx.v[8 + r][1] == full[r][1] &&
+                                    ctx.v[16 + r][0] == low[r] && ctx.v[16 + r][1] == 0 &&
+                                    ctx.v[24 + r][0] == (narrowed(r) ? sat[r] : full[r][0]) &&
+                                    ctx.v[24 + r][1] == (narrowed(r) ? 0 : full[r][1]);
+                    if (!ok) {
+                        testing::report_failure(__FILE__, __LINE__, "srshr .h #" + std::to_string(n) + ": wrong lanes in v" +
+                                                                        std::to_string(r));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The same instructions and SQRSHRUN against the oracle, both lowerings,
+// with aliasing and -32768 / 32767 lanes.
+FX_TEST(neon_lowering_srshr_h_matches_oracle) {
+    unsigned words = 0;
+    for_both_lowerings([&] {
+        std::uint64_t state = 0x5f5;
+        for (unsigned n = 1; n <= 16; ++n)
+            for (const auto [rd, rn] : {std::pair{0u, 1u}, std::pair{1u, 1u}})
+                for (unsigned s = 0; s < 4; ++s) {
+                    auto ctx = special_context(rnd(state), 1);
+                    if (s == 0) {
+                        ctx.v[rn][0] = 0x7fff80007fff8000ull;
+                        ctx.v[rn][1] = 0x8001ffff00017ffeull;
+                    }
+                    const std::uint32_t regs = (rn << 5) | rd;
+                    for (const std::uint32_t base : {0x0f002400u, 0x4f002400u, 0x0f003400u, 0x4f003400u}) {
+                        if (!run_word(base | ((32 - n) << 16) | regs, ctx, "srshr/srsra .h")) return;
+                        ++words;
+                    }
+                    if (n > 8) continue;
+                    for (const std::uint32_t base : {0x0f009c00u, 0x4f009c00u, 0x2f008c00u, 0x6f008c00u}) {
+                        if (!run_word(base | ((16 - n) << 16) | regs, ctx, "sqrshrn/sqrshrun .b")) return;
+                        ++words;
+                    }
+                }
+    });
+    std::printf("    %u words\n", words);
+    print_stats("after srshr_h");
 }

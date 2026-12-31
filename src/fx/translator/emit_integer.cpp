@@ -344,8 +344,133 @@ unsigned fold_indexed_address(const Plan& plan, std::int32_t index, Inst& access
     return 0;
 }
 
+namespace {
+
+// A masked row offset often feeds multiple texture addresses. Follow
+// one register copy back to its source at the time of the copy.
+bool field_already_clear(const Plan& plan, std::int32_t index, unsigned g, std::uint64_t field) {
+    auto j = last_writer(plan, index, g);
+    if (j < 0) return false;
+    const auto& d = plan.insts[j].inst;
+    if (d.kind == Kind::logic_shift && d.op == 1 && d.rn == 31 && !d.invert && d.amount == 0) {
+        if (d.rm == 31) return true;
+        if (!d.sf) field &= 0xffffffffu;
+        j = last_writer(plan, j, d.rm);
+        if (j < 0) return false;
+    }
+    const auto& mask = plan.insts[j].inst;
+    return mask.kind == Kind::logic_imm && (mask.op == 0 || mask.op == 3) &&
+           (static_cast<std::uint64_t>(mask.imm) & field) == 0;
+}
+
+// Straight-line runs of BFXIL (and MOV copies of their destinations) that
+// insert the same field of one register more than once: the four texel
+// addresses of a bilinear lookup,
+//   MOV w3, w2;  BFXIL w2, w1, #0, #6;  MOV w4, w17;  BFXIL w3, w10, #16, #6;
+//   BFXIL w17, w1, #0, #6;  BFXIL w4, w10, #16, #6
+// Every source and base is the register's value from before the run, so each
+// field is extracted once and each destination computed as base | field. No
+// instruction of the run can fault, branch or be entered in the middle: the
+// intermediate states are not observable.
+struct FieldInserts {
+    static constexpr unsigned kMax = 4;
+    struct Field { std::uint8_t rn, lsb, len; };
+    struct Dest {
+        std::uint8_t rd, base, field;   // rd = base with fields[field] inserted
+        bool clear;                     // base is known zero in the field
+    };
+    Field fields[kMax];
+    Dest dests[kMax];                   // copies (rd != base) in program order
+    unsigned n_fields{}, n_dests{};
+    std::uint8_t consumed{};            // 0: no run with a shared field
+};
+
+FieldInserts match_field_inserts(const Plan& plan, std::int32_t index) {
+    constexpr std::uint8_t kPending = 0xff;   // copied, field not inserted yet
+    FieldInserts f, best;
+    std::uint32_t defined = 0;
+    unsigned pending = 0;
+    const auto n = static_cast<std::int32_t>(plan.insts.size());
+    for (std::int32_t k = index; k < n; ++k) {
+        const auto& pk = plan.insts[static_cast<std::size_t>(k)];
+        const auto& d = pk.inst;
+        if (k != index && (pk.leader || pk.pc != plan.insts[static_cast<std::size_t>(k) - 1].pc + 4)) break;
+        if (pk.flow != Flow::normal || d.sf != plan.insts[static_cast<std::size_t>(index)].inst.sf || d.rd == 31) break;
+        const auto written = [&](unsigned g) { return ((defined >> g) & 1u) != 0; };
+        if (d.kind == Kind::logic_shift && d.op == 1 && d.rn == 31 && !d.invert && !d.s && d.amount == 0) {   // MOV
+            if (d.rm == 31 || d.rm == d.rd || written(d.rm) || written(d.rd) || f.n_dests == FieldInserts::kMax) break;
+            f.dests[f.n_dests++] = {d.rd, d.rm, kPending, false};
+            ++pending;
+        } else if (d.kind == Kind::bitfield && d.op == 1 && d.imms >= d.amount) {   // BFXIL
+            const auto lsb = d.amount;
+            const auto len = static_cast<std::uint8_t>(d.imms - lsb + 1);
+            // e_bitfield inserts a low byte or halfword with one partial register write.
+            if (d.rn == 31 || written(d.rn) || len >= 32 || (lsb == 0 && (len == 8 || len == 16))) break;
+            unsigned di = 0, fi = 0;
+            while (di < f.n_dests && f.dests[di].rd != d.rd) ++di;
+            if (di == FieldInserts::kMax || (di < f.n_dests && f.dests[di].field != kPending)) break;
+            while (fi < f.n_fields &&
+                   !(f.fields[fi].rn == d.rn && f.fields[fi].lsb == lsb && f.fields[fi].len == len))
+                ++fi;
+            if (fi == f.n_fields) f.fields[f.n_fields++] = {d.rn, lsb, len};   // at most one per destination
+            if (di == f.n_dests) f.dests[f.n_dests++] = {d.rd, d.rd, 0, false};
+            else --pending;
+            f.dests[di].field = static_cast<std::uint8_t>(fi);
+            f.dests[di].clear = isel_on(isel_no_zext) && field_already_clear(plan, k, d.rd, ones(len));
+        } else {
+            break;
+        }
+        defined |= 1u << d.rd;
+        if (pending == 0 && f.n_dests > f.n_fields) {
+            best = f;
+            best.consumed = static_cast<std::uint8_t>(k - index + 1);
+        }
+    }
+    return best;
+}
+
+} // namespace
+
 unsigned RegionEmitter::emit_core(const PlanInst& pi) {
     const auto& d = pi.inst;
+    // A run of BFXILs sharing extracted fields (match_field_inserts).
+    const auto share_fields = [&]() -> unsigned {
+        if (!isel_on(isel_no_fold) || galias_count_ != 0) return 0;
+        const auto f = match_field_inserts(plan_, index_);
+        if (f.consumed == 0) return 0;
+        // Scratch registers: the fields, unpinned sources and destinations,
+        // and rax for flags saved around the run.
+        unsigned need = f.n_fields + 1;
+        for (unsigned i = 0; i < f.n_fields; ++i) need += pinned(f.fields[i].rn) ? 0u : 1u;
+        for (unsigned i = 0; i < f.n_dests; ++i) need += pinned(f.dests[i].rd) ? 0u : 1u;
+        if (need > static_cast<unsigned>(std::popcount(free_gpr_))) return 0;
+        const unsigned bits = d.sf ? 64 : 32;
+        prepare_clobber();
+        Gp field[FieldInserts::kMax];
+        for (unsigned i = 0; i < f.n_fields; ++i) {
+            const auto nr = in_reg(f.fields[i].rn);
+            field[i] = alloc();
+            field_extract(bits, field[i], nr, f.fields[i].lsb, f.fields[i].len, false);
+        }
+        // Copies first: their bases may be destinations themselves.
+        for (const bool copies : {true, false}) {
+            for (unsigned i = 0; i < f.n_dests; ++i) {
+                const auto& e = f.dests[i];
+                if ((e.rd != e.base) != copies) continue;
+                const auto dd = dst(e.rd);
+                const auto bv = val(e.base);
+                const Gp h = bv.is_reg() ? bv.r : cached_gpr(e.base);
+                if (e.clear && h != Gp::none && h != dd) {
+                    a_.lea(bits, dd, ptr(h, field[e.field], 1));   // no common bits: the sum is the OR
+                    continue;
+                }
+                if (h != dd) load(bits, dd, bv);
+                if (!e.clear) alu_imm(Alu::and_, bits, dd, ~ones(f.fields[e.field].len) & ones(bits));
+                a_.or_(bits, dd, field[e.field]);
+            }
+        }
+        return f.consumed;
+    };
     switch (d.kind) {
     case Kind::unknown: break;
     case Kind::nop: return 1;
@@ -409,6 +534,7 @@ unsigned RegionEmitter::emit_core(const PlanInst& pi) {
         return 1;
     case Kind::logic_imm:
     case Kind::logic_shift: {
+        if (const auto consumed = share_fields(); consumed != 0) return consumed;
         const auto emit = [&](const Inst& op) {
             if (op.kind == Kind::logic_imm) e_logic_imm(op);
             else e_logic_shift(op);
@@ -426,6 +552,7 @@ unsigned RegionEmitter::emit_core(const PlanInst& pi) {
     case Kind::move_wide: return e_move_wide(pi);
     case Kind::adr: return e_adr(pi);
     case Kind::bitfield:
+        if (const auto consumed = share_fields(); consumed != 0) return consumed;
         if (isel_on(isel_no_fold)) {
             Inst access;
             unsigned mask_bits = 0;
@@ -1203,23 +1330,6 @@ unsigned RegionEmitter::e_adr(const PlanInst& pi) {
     const auto t = dst(rd);
     fixup_imm64(t, value);
     return consumed;
-}
-
-// A masked row offset often feeds multiple texture addresses. Follow
-// one register copy back to its source at the time of the copy.
-static bool field_already_clear(const Plan& plan, std::int32_t index, unsigned g, std::uint64_t field) {
-    auto j = last_writer(plan, index, g);
-    if (j < 0) return false;
-    const auto& d = plan.insts[j].inst;
-    if (d.kind == Kind::logic_shift && d.op == 1 && d.rn == 31 && !d.invert && d.amount == 0) {
-        if (d.rm == 31) return true;
-        if (!d.sf) field &= 0xffffffffu;
-        j = last_writer(plan, j, d.rm);
-        if (j < 0) return false;
-    }
-    const auto& mask = plan.insts[j].inst;
-    return mask.kind == Kind::logic_imm && (mask.op == 0 || mask.op == 3) &&
-           (static_cast<std::uint64_t>(mask.imm) & field) == 0;
 }
 
 void RegionEmitter::e_bitfield(const Inst& d) {
