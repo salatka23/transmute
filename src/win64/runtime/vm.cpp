@@ -141,16 +141,6 @@ Va free_address(const Memory& memory, Va first, Va end, Va size, bool from_top =
     return 0;
 }
 
-std::byte* direct_span(Memory& memory, Va address, Va size, std::uint8_t permission) {
-    if (!size || memory.ordered()) return nullptr;
-    const auto view = memory.flat();
-    if (!view.base || address >= flat_span || size > flat_span - address) return nullptr;
-    const auto last = (address + size - 1) / page_size;
-    for (auto page = address / page_size; page <= last; ++page)
-        if ((__atomic_load_n(&view.table[page], __ATOMIC_RELAXED) & permission) != permission) return nullptr;
-    return view.base + address;
-}
-
 void zero_range(Memory& memory, Va address, Va size) {
     if (auto* dst = direct_span(memory, address, size, fast_write)) {
         std::memset(dst, 0, size);
@@ -297,6 +287,7 @@ struct Heap {
     };
     bool fixed{}, serialized{true};
     Va header = 64;
+    Va high_hint = heap_start, low_hint = guard_layout::heap;
     unsigned rights{};
     CommitBudget* budget{};
     std::map<Va, Va> chunks;
@@ -330,6 +321,8 @@ struct Heap {
         if (address == chunk && size == chunks.at(chunk)) {
             memory.unmap(chunk, size);
             chunks.erase(chunk);
+            if (chunk < heap_start) low_hint = std::min(low_hint,chunk);
+            else high_hint = std::min(high_hint,chunk);
         } else {
             insert(address, size, chunk);
         }
@@ -339,12 +332,21 @@ struct Heap {
         // Preserve the public process heap handle and its backing page.
         // In guarded mode dedicate its first granule to the header so
         // actual blocks, even the first one, come from the low arena.
+        // Avoid walking every previous chunk on each growth. The address
+        // space is shared with other heaps and fixed VirtualAlloc requests,
+        // so validate the hint and retry from the beginning on exhaustion.
+        auto choose = [&](Va first, Va end, Va& hint) {
+            auto at = free_address(memory,hint,end,size);
+            if (!at && hint != first) at = free_address(memory,first,end,size);
+            if (at) hint = up(at+size,granule);
+            return at;
+        };
         Va base{};
         if (memory.guard_window_enabled()) {
             if (process) header = size;
-            else base = free_address(memory, guard_layout::heap, guard_layout::allocations, size);
+            else base = choose(guard_layout::heap, guard_layout::allocations, low_hint);
         }
-        if (!base) base = free_address(memory, heap_start, vm_start, size);
+        if (!base) base = choose(heap_start, vm_start, high_hint);
         if (!base || !budget->take(size)) return 0;
         memory.map(base, size, rights);
         chunks.emplace(base, size);
@@ -355,7 +357,8 @@ struct Heap {
     }
 
     // The address plus the offset is a multiple of the alignment.
-    Va allocate(Memory& memory, Va bytes, bool zero, Va alignment = 16, Va offset = 0, Va growth = granule) {
+    Va allocate(Memory& memory, Va bytes, bool zero, Va alignment = 16, Va offset = 0, Va growth = granule,
+                Va preserved = 0) {
         if (bytes >= vm_start - heap_start || (fixed && bytes >= 0x100000) || (alignment & (alignment-1)) ||
             alignment > max_alignment) return 0;
         alignment = std::max<Va>(16, alignment);
@@ -381,7 +384,7 @@ struct Heap {
         const auto it = free.find(start);
         const auto chunk = it->second.chunk;
         const auto limit = start + it->second.size;
-        if (zero && !fresh) zero_range(memory, address, bytes);
+        if (zero && !fresh && bytes > preserved) zero_range(memory, address + preserved, bytes - preserved);
         erase(it);
         insert(start, address - start, chunk);
         insert(address + capacity, limit - address - capacity, chunk);
@@ -405,7 +408,7 @@ struct Heap {
         alignment = std::max<Va>(16, alignment);
         auto& old = it->second;
         const auto capacity = up(std::max<Va>(1, bytes), 16);
-        const auto next = free.find(address + old.capacity);
+        const auto next = capacity > old.capacity ? free.find(address + old.capacity) : free.end();
         const auto space = next != free.end() && next->second.chunk == old.chunk ? next->second.size : 0;
         if (!(address % alignment) && capacity <= old.capacity + space) {
             if (zero && bytes > old.size) zero_range(memory, address + old.size, bytes - old.size);
@@ -420,7 +423,7 @@ struct Heap {
             return address;
         }
         if (in_place) return 0;
-        const auto moved = allocate(memory, bytes, zero, alignment);
+        const auto moved = allocate(memory, bytes, zero, alignment, 0, granule, old.size);
         if (!moved) return 0;
         try {
             copy_range(memory, moved, address, std::min(bytes, old.size));
@@ -467,6 +470,12 @@ struct VirtualMemory::Impl {
     std::unordered_map<Va, Va> handles; // by address
     Va vm_hint = vm_start;
     Va low_hint = guard_layout::allocations;
+    Va vm_top = vm_end, low_top = guard_layout::stacks;
+
+    void forget_top(Va begin, Va stop) {
+        if (begin < vm_end && stop > vm_top) vm_top = vm_end;
+        if (begin < guard_layout::stacks && stop > low_top) low_top = guard_layout::stacks;
+    }
     bool exiting{};
     // Locks nest in this order only: `mutex`, then an arena of `small`.
     SmallHeap small;
@@ -603,8 +612,9 @@ struct VirtualMemory::Impl {
             const auto it = reservation(begin);
             // A view's pages, SEC_RESERVE ones too, have storage from the
             // start. Committing them only sets their protection.
-            if (const auto view = memory.region(begin);
-                it == reservations.end() && view.allocation_base && view.origin == MappingOrigin::MappedView) {
+            if (it == reservations.end()) {
+                const auto view = memory.region(begin);
+                if (!view.allocation_base || view.origin != MappingOrigin::MappedView) throw Failure{invalid_address};
                 for (auto at = view; at.end < stop;) {
                     at = memory.region(at.end);
                     if (at.allocation_base != view.allocation_base) throw Failure{invalid_address};
@@ -613,8 +623,8 @@ struct VirtualMemory::Impl {
                 memory.protect(begin, stop - begin, rights);
                 return begin;
             }
-            if (it == reservations.end() || it->second.end < stop ||
-                it->second.kind == Reservation::Kind::Placeholder) throw Failure{invalid_address};
+            if (it->second.end < stop || it->second.kind == Reservation::Kind::Placeholder)
+                throw Failure{invalid_address};
             take(stop - begin - it->second.charge(begin, stop));
             it->second.change(memory, begin, stop, true, rights);
             if (rights & Execute) it->second.mark_targets(begin,stop,protect & targets_modifier);
@@ -630,14 +640,15 @@ struct VirtualMemory::Impl {
             begin = free_address(memory, *where, size, bool(type & top_down));
             if (!begin) throw Failure{no_memory};
         } else {
-            auto choose = [&](Va first, Va end, Va hint) {
-                if (type & top_down) return free_address(memory, first, end, size, true);
+            auto choose = [&](Va first, Va end, Va hint, Va top) {
+                if (type & top_down) return free_address(memory, first, top, size, true);
                 auto at = free_address(memory, hint, end, size);
                 if (!at && hint != first) at = free_address(memory, first, end, size);
                 return at;
             };
-            if (memory.guard_window_enabled()) begin = choose(guard_layout::allocations, guard_layout::stacks, low_hint);
-            if (!begin) begin = choose(vm_start, vm_end, vm_hint);
+            if (memory.guard_window_enabled())
+                begin = choose(guard_layout::allocations, guard_layout::stacks, low_hint, low_top);
+            if (!begin) begin = choose(vm_start, vm_end, vm_hint, vm_top);
             if (!begin) begin = free_address(memory, large_start, large_end, size, bool(type & top_down));
             if (!begin) throw Failure{no_memory};
         }
@@ -653,8 +664,13 @@ struct VirtualMemory::Impl {
             memory.unmap(begin, size);
             throw;
         }
-        if (!address && !where && !(type & top_down)) {
-            if (begin < vm_start) low_hint = up(begin + size, granule);
+        if (!address && (!where || !(where->lowest || where->highest || where->alignment))) {
+            if (type & top_down) {
+                // Skip only a contiguous suffix of occupied allocation
+                // granules. A smaller request must still see any gap.
+                auto& top = begin < vm_start ? low_top : vm_top;
+                if (up(begin + size,granule) == top) top = begin;
+            } else if (begin < vm_start) low_hint = up(begin + size, granule);
             else if (begin < vm_end) vm_hint = up(begin + size, granule);
         }
         return begin;
@@ -700,11 +716,14 @@ struct VirtualMemory::Impl {
         } else if (type == release_all) {
             if (stop > it->second.end) return status_unable;
             if (stop < it->second.end) cut(stop);
-            cut(begin);
+            const bool at_base = begin == it->first;
+            if (!at_base) cut(begin);
             memory.unmap(begin, stop - begin);
-            reservations.erase(begin);
-            if (begin >= guard_layout::allocations && begin < low_hint) low_hint = begin;
-            if (begin >= vm_start && begin < vm_hint) vm_hint = begin;
+            if (at_base) reservations.erase(it);
+            else reservations.erase(begin);
+            forget_top(begin,stop);
+            if (begin >= guard_layout::allocations && begin < low_hint) low_hint = up(begin, granule);
+            if (begin >= vm_start && begin < vm_hint) vm_hint = up(begin, granule);
         } else {
             if (stop > it->second.end) return status_unable;
             it->second.change(memory, begin, stop, false);
@@ -845,13 +864,13 @@ struct VirtualMemory::Impl {
     std::unique_lock<std::mutex> guard(Held held) {
         return held == Held::Yes ? std::unique_lock<std::mutex>() : std::unique_lock(mutex);
     }
-    Va allocate(Held held, Va bytes, bool zero, Va alignment = 16, Va offset = 0) {
+    Va allocate(Held held, Va bytes, bool zero, Va alignment = 16, Va offset = 0, Va preserved = 0) {
         if (bytes > SmallHeap::limit || alignment > 16 || !std::has_single_bit(alignment) || offset & 15) {
             const auto lock = guard(held);
-            return process().allocate(memory, bytes, zero, alignment, offset);
+            return process().allocate(memory, bytes, zero, alignment, offset, granule, preserved);
         }
         for (;;) {
-            if (const auto address = small.allocate(bytes, zero)) return address;
+            if (const auto address = small.allocate(bytes, zero, preserved)) return address;
             Va run;
             {
                 const auto lock = guard(held);
@@ -863,11 +882,11 @@ struct VirtualMemory::Impl {
     }
     bool release(Held held, Va address) {
         if (!address) return true;
-        if (!small.owns(address)) {
+        const auto released = small.release(address);
+        if (!released.owned) {
             const auto lock = guard(held);
             return process().release(memory, address);
         }
-        const auto released = small.release(address);
         if (released.run) {
             const auto lock = guard(held);
             process().release(memory, released.run);
@@ -875,7 +894,7 @@ struct VirtualMemory::Impl {
         return released.valid;
     }
     Va size(Held held, Va address) {
-        if (small.owns(address)) return small.size(address).value_or(~Va{});
+        if (const auto size = small.size(address)) return *size;
         const auto lock = guard(held);
         return process().size(address);
     }
@@ -884,14 +903,15 @@ struct VirtualMemory::Impl {
             const auto lock = guard(held);
             return process().resize(memory, address, bytes, zero, in_place, alignment);
         }
-        const auto old = small.size(address);
-        if (!old || (alignment & (alignment-1))) return 0;
-        if (!(address % std::max<Va>(16, alignment)) && small.resize(address, bytes, zero)) return address;
-        if (in_place) return 0;
-        const auto moved = allocate(held, bytes, zero, alignment);
+        if (alignment & (alignment-1)) return 0;
+        Va old;
+        if (address % std::max<Va>(16, alignment)) old = small.size(address).value_or(~Va{});
+        else if (small.resize(address, bytes, zero, old)) return address;
+        if (old == ~Va{} || in_place) return 0;
+        const auto moved = allocate(held, bytes, zero, alignment, 0, old);
         if (!moved) return 0;
         try {
-            copy_range(memory, moved, address, std::min(bytes, *old));
+            copy_range(memory, moved, address, std::min(bytes, old));
         } catch (...) {
             release(held, moved);
             throw;
@@ -1254,6 +1274,7 @@ bool VirtualMemory::replace_placeholder(Va address, Va size, const std::function
             throw;
         }
         impl_->reservations.erase(it);
+        impl_->forget_top(address,address+size);
         return true;
     } catch (Failure) { return false; }
 }

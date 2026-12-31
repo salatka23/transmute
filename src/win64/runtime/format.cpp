@@ -1,6 +1,7 @@
 #include "win64/runtime/format.hpp"
 #include "win64/abi/call.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/vm.hpp"
 
 #include <algorithm>
 #include <array>
@@ -69,29 +70,32 @@ int bounded(std::int64_t n) {
     return static_cast<int>(n);
 }
 
-std::string read_text(Call& c, Va value, bool wide, int precision) {
+template<class Char>
+std::basic_string<Char> guest_string(Call& c, Va value, Va limit = 32768, bool bounded = false) {
+    const auto n = GuestReader(c.memory).length<Char>(value,limit);
+    if (n == limit && !bounded) throw std::runtime_error("unterminated guest string");
+    std::basic_string<Char> result(n,Char{});
+    if (n) c.memory.read(value,result.data(),n*sizeof(Char));
+    return result;
+}
+
+std::string read_text(Call& c, Va value, int precision) {
     if (!value) return std::string("(null)").substr(0, precision);
     // Inserted strings are as long as the formatted output allows.
     constexpr std::size_t longest = std::size_t{1} << 20;
-    if (precision < 0) return wide ? utf8(c.wide(value,longest)) : c.narrow(value,longest);
+    if (precision < 0) return utf8(guest_string<char16_t>(c,value,longest));
     // Precision bounds the read, too. The guest need not supply a terminator.
     std::string text;
-    if (!wide) {
-        for (int i = 0; i < precision; ++i) {
-            const auto ch = c.memory.read<char>(value + i);
-            if (!ch) break;
-            text.push_back(ch);
-        }
-    } else {
-        for (Va i = 0; text.size() < static_cast<unsigned>(precision); ++i) {
-            const auto ch = c.memory.read<char16_t>(value + 2*i);
-            if (!ch) break;
-            std::u16string cp(1, ch);
-            if (ch >= 0xd800 && ch <= 0xdbff) cp += c.memory.read<char16_t>(value + 2*++i);
-            auto bytes = utf8(cp);
-            if (text.size() + bytes.size() > static_cast<unsigned>(precision)) break;
-            text += bytes;
-        }
+    GuestReader reader(c.memory);
+    for (Va i = 0; text.size() < static_cast<unsigned>(precision); ++i) {
+        const auto ch = reader.read<char16_t>(value + 2*i);
+        if (!ch) break;
+        if (ch < 0x80) { text += static_cast<char>(ch); continue; }
+        const bool pair = ch >= 0xd800 && ch <= 0xdbff;
+        const char16_t cp[]{ch,pair ? reader.read<char16_t>(value + 2*++i) : char16_t{}};
+        auto bytes = utf8({cp,pair ? 2u : 1u});
+        if (text.size() + bytes.size() > static_cast<unsigned>(precision)) break;
+        text += bytes;
     }
     return text;
 }
@@ -99,28 +103,24 @@ std::string read_text(Call& c, Va value, bool wide, int precision) {
 std::u16string read_wide(Call& c, Va value, bool wide, int precision) {
     if (!value) return std::u16string(u"(null)").substr(0, precision);
     constexpr std::size_t longest = std::size_t{1} << 20;
-    if (precision < 0) return wide ? c.wide(value,longest) : utf16(c.narrow(value,longest));
+    if (precision < 0) return wide ? guest_string<char16_t>(c,value,longest) : utf16(guest_string<char>(c,value,longest));
+    if (wide) return guest_string<char16_t>(c,value,precision,true);
     std::u16string result;
     const auto limit = static_cast<std::size_t>(precision);
+    GuestReader reader(c.memory);
     while (result.size() < limit) {
-        if (wide) {
-            const auto ch = c.memory.read<char16_t>(value);
-            if (!ch) break;
-            result += ch;
-            value += 2;
-        } else {
-            // The virtual ANSI code page is UTF-8. Decode at most one scalar
-            // ahead so precision also bounds the source memory access.
-            const auto byte = c.memory.read<std::uint8_t>(value);
-            if (!byte) break;
-            const auto n = byte < 0x80 ? 1u : byte < 0xe0 ? 2u : byte < 0xf0 ? 3u : 4u;
-            char sequence[4];
-            c.memory.read(value, sequence, n);
-            auto decoded = utf16(std::string_view(sequence, n));
-            if (result.size() + decoded.size() > limit) break;
-            result += decoded;
-            value += n;
-        }
+        // The virtual ANSI code page is UTF-8. Decode at most one scalar
+        // ahead so precision also bounds the source memory access.
+        const auto byte = reader.read<std::uint8_t>(value);
+        if (!byte) break;
+        if (byte < 0x80) { result += byte; ++value; continue; }
+        const auto n = byte < 0xe0 ? 2u : byte < 0xf0 ? 3u : 4u;
+        char sequence[4];
+        c.memory.read(value, sequence, n);
+        auto decoded = utf16(std::string_view(sequence, n));
+        if (result.size() + decoded.size() > limit) break;
+        result += decoded;
+        value += n;
     }
     return result;
 }
@@ -434,12 +434,25 @@ std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, uns
         else if (std::string_view("fFeEgGaA").find(type) != std::string_view::npos) kind = Kind::fp;
         else throw FileError(87, "unsupported printf conversion");
         const auto value = arguments.get(position, kind);
-        std::string field, prefix;
+        std::string decimal_field, prefix;
+        std::string_view field;
+        char buffer[32];
+        std::size_t precision_zeros = 0;
         std::basic_string<Char> characters;
         bool signed_type = false;
         if (string) {
             if constexpr (wide) characters = read_wide(c, value, source_wide, precision);
-            else characters = read_text(c, value, source_wide, precision);
+            else if (!source_wide && value) {
+                const auto bound = precision < 0 ? max_output : static_cast<std::size_t>(precision);
+                const auto n = GuestReader(c.memory).length<char>(value,bound);
+                if (precision < 0 && n == bound) throw std::runtime_error("unterminated guest string");
+                if (const auto* p = direct_span(c.memory,value,n,fast_read))
+                    field = {reinterpret_cast<const char*>(p),n};
+                else if (n) {
+                    characters.resize(n);
+                    c.memory.read(value,characters.data(),n);
+                }
+            } else characters = read_text(c,value,precision);
             zero = zero && options.loose;
         } else if (type == 'c' || type == 'C') {
             const auto ch = static_cast<char16_t>(value & (source_wide ? 0xffffu : 0xffu));
@@ -460,39 +473,40 @@ std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, uns
                 prefix = "-";
             }
             const int radix = type == 'o' ? 8 : type == 'x' || type == 'X' || type == 'p' ? 16 : 10;
-            char buffer[32];
             if (magnitude || precision != 0) {
                 auto end = std::to_chars(buffer, buffer + sizeof(buffer), magnitude, radix).ptr;
-                field.assign(buffer, end);
+                if (type == 'X' || type == 'p')
+                    for (auto* p = buffer; p != end; ++p) if (*p >= 'a' && *p <= 'f') *p -= 'a'-'A';
+                field = {buffer,static_cast<std::size_t>(end-buffer)};
             }
-            if (type == 'X' || type == 'p')
-                for (auto& ch : field) if (ch >= 'a' && ch <= 'f') ch -= 'a'-'A';
             if (precision >= 0) {
                 zero = false;
-                if (field.size() < static_cast<unsigned>(precision)) field.insert(0, precision-field.size(), '0');
+                if (field.size() < static_cast<unsigned>(precision)) precision_zeros = precision-field.size();
             }
             if (alternate && radix == 16 && magnitude) prefix = type == 'x' ? "0x" : "0X";
-            if (alternate && radix == 8 && (field.empty() || field.front() != '0')) prefix = "0";
+            if (alternate && radix == 8 && !precision_zeros && (field.empty() || field.front() != '0')) prefix = "0";
         } else {
             const auto number = std::bit_cast<double>(value);
-            field = decimal(number, type, precision, alternate, options.common, options.legacy);
+            decimal_field = decimal(number, type, precision, alternate, options.common, options.legacy);
+            field = decimal_field;
             signed_type = true;
-            if (field.starts_with('-')) { prefix = "-"; field.erase(0, 1); }
+            if (field.starts_with('-')) { prefix = "-"; field.remove_prefix(1); }
             const bool digits = options.legacy || (options.common && (*options.common & legacy_spelling));
             if (!std::isfinite(number)) zero = zero && digits;
         }
         if (signed_type && prefix.empty()) prefix = plus ? "+" : space ? " " : "";
         if (kind == Kind::fp && (field.starts_with("0x") || field.starts_with("0X"))) {
             prefix += field.substr(0, 2);
-            field.erase(0, 2);
+            field.remove_prefix(2);
         }
-        const auto chars = field.size() + prefix.size() + characters.size();
+        const auto chars = field.size() + prefix.size() + precision_zeros + characters.size();
         const auto pad = chars >= static_cast<unsigned>(width) ? 0 : width - chars;
         if (result.size() + chars + pad > limit) throw std::length_error("excessive guest printf output");
         if (!left && !zero) result.append(pad, ' ');
         result.append(prefix.begin(), prefix.end());
         if (!left && zero) result.append(pad, '0');
-        result.append(field.begin(), field.end());
+        if (precision_zeros) result.append(precision_zeros,'0');
+        if (!field.empty()) result.append(field.begin(), field.end());
         result += characters;
         if (left) result.append(pad, ' ');
     }
@@ -575,8 +589,7 @@ Va put_buffer(Call& c, const Entry& entry) {
     std::basic_string<Char> text;
     try {
         const unsigned args = index + (common ? 2 : 1);
-        if constexpr (sizeof(Char) == 1) text = render(c, c.narrow(address), args, options);
-        else text = render(c, c.wide(address), args, options);
+        text = render(c, guest_string<Char>(c,address), args, options);
     } catch (const std::exception&) {
         if (common && secure && dst) c.memory.write<Char>(dst, 0);
         throw;
@@ -624,11 +637,11 @@ std::optional<Va> format_buffer(Call& c, std::string_view name) {
 }
 
 std::string format_guest(Call& c, Va address, unsigned first, bool indirect) {
-    return checked_format([&] { return render(c, c.narrow(address), first, {.indirect=indirect, .legacy=c.legacy_crt, .loose=c.msvcrt}); });
+    return checked_format([&] { return render(c, guest_string<char>(c,address), first, {.indirect=indirect, .legacy=c.legacy_crt, .loose=c.msvcrt}); });
 }
 
 std::u16string format_guest_wide(Call& c, Va address, unsigned first, bool indirect) {
-    return checked_format([&] { return render(c, c.wide(address), first, {.indirect=indirect, .legacy=c.legacy_crt, .loose=c.msvcrt}); });
+    return checked_format([&] { return render(c, guest_string<char16_t>(c,address), first, {.indirect=indirect, .legacy=c.legacy_crt, .loose=c.msvcrt}); });
 }
 
 bool supports_common_stream_format(std::string_view name) {
@@ -644,12 +657,12 @@ StreamOutput format_common_stream(Call& c, std::string_view name, bool text_mode
         const auto address = c.arg(2);
         if (!address) throw FileError(87, "null CRT stream format");
         if (name.starts_with("__stdio_common_vfwprintf")) {
-            const auto words = render(c, c.wide(address), 4, options);
+            const auto words = render(c, guest_string<char16_t>(c,address), 4, options);
             if (text_mode) return {utf8(words), words.size()};
             // Binary streams store the original Windows UTF-16 code units.
             return {std::string(reinterpret_cast<const char*>(words.data()), words.size()*2), words.size()};
         }
-        auto bytes = render(c, c.narrow(address), 4, options);
+        auto bytes = render(c, guest_string<char>(c,address), 4, options);
         const auto count = bytes.size();
         return {std::move(bytes), count};
     });
@@ -657,8 +670,8 @@ StreamOutput format_common_stream(Call& c, std::string_view name, bool text_mode
 
 Va format_user(Call& c, bool wide, bool indirect) {
     try {
-        if (wide) return put_user(c, c.wide(c.arg(1)), indirect);
-        return put_user(c, c.narrow(c.arg(1)), indirect);
+        if (wide) return put_user(c, guest_string<char16_t>(c,c.arg(1)), indirect);
+        return put_user(c, guest_string<char>(c,c.arg(1)), indirect);
     } catch (const MemoryFault&) { c.error(998); }
     catch (const FileError& e) { c.error(e.code); }
     catch (const std::length_error&) { c.error(122); }
@@ -669,9 +682,9 @@ Va format_user(Call& c, bool wide, bool indirect) {
 std::u16string format_user_text(Call& c, Va format, unsigned first, bool wide, bool indirect, std::size_t limit) {
     // The grammar is the one of NTDLL and msvcrt.dll.
     const RenderOptions options{.indirect=indirect, .legacy=true, .loose=true, .longest=limit};
-    if (wide) return render(c, c.wide(format), first, options);
+    if (wide) return render(c, guest_string<char16_t>(c,format), first, options);
     std::u16string units;
-    for (const unsigned char byte : render(c, c.narrow(format), first, options)) units += byte;
+    for (const unsigned char byte : render(c, guest_string<char>(c,format), first, options)) units += byte;
     return units;
 }
 

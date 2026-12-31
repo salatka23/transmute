@@ -11,6 +11,7 @@
 
 #include "win64/gui/core_graphics.hpp"
 #include "win64/gui/core_text.hpp"
+#include "win64/runtime/foundation.hpp"
 
 namespace transmute::win64::dwrite {
 namespace {
@@ -23,7 +24,13 @@ using sfnt::u32;
 CTFontRef ct(const void* font) { return static_cast<CTFontRef>(font); }
 
 NSString* string(std::u16string_view value) {
-    return [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar*>(value.data()) length:value.size()];
+    return [[TM_CLASS(Foundation, NSString) alloc] initWithCharacters:reinterpret_cast<const unichar*>(value.data()) length:value.size()];
+}
+
+NSNumber* number(Word value) { return [TM_CLASS(Foundation, NSNumber) numberWithUnsignedInt:value]; }
+
+NSDictionary* dictionary(CFStringRef key, id value) {
+    return [TM_CLASS(Foundation, NSDictionary) dictionaryWithObject:value forKey:(__bridge NSString*)key];
 }
 
 Word swapped(Word v) { return __builtin_bswap32(v); }
@@ -31,10 +38,10 @@ Word swapped(Word v) { return __builtin_bswap32(v); }
 CTFontRef variant(const offscreen::fonts::Face& face, const std::vector<Axis>& axes, double size) {
     auto descriptor = static_cast<CTFontDescriptorRef>(face.descriptor);
     if (axes.empty()) return CTFontCreateWithFontDescriptor(descriptor, size, nullptr);
-    NSMutableDictionary* values = [NSMutableDictionary dictionary];
-    for (const auto& a : axes) values[@(swapped(a.tag))] = @(a.value);
+    NSMutableDictionary* values = [TM_CLASS(Foundation, NSMutableDictionary) dictionary];
+    for (const auto& a : axes) values[number(swapped(a.tag))] = [TM_CLASS(Foundation, NSNumber) numberWithFloat:a.value];
     auto copy = CTFontDescriptorCreateCopyWithAttributes(descriptor,
-        (__bridge CFDictionaryRef)@{(__bridge NSString*)kCTFontVariationAttribute: values});
+        (__bridge CFDictionaryRef)dictionary(kCTFontVariationAttribute, values));
     auto font = CTFontCreateWithFontDescriptor(copy ? copy : descriptor, size, nullptr);
     if (copy) CFRelease(copy);
     return font;
@@ -110,11 +117,11 @@ std::u16string locale_name(unsigned language) {
     if (!fresh) return it->second;
     NSString* name = CFBridgingRelease(CFLocaleCreateLocaleIdentifierFromWindowsLocaleCode(nullptr, language));
     if (name.length) {
-        NSMutableArray<NSString*>* parts = [[name componentsSeparatedByString:@"_"] mutableCopy];
-        if (NSRange r = [parts[0] rangeOfString:@"-"]; r.location != NSNotFound) parts[0] = [parts[0] substringToIndex:r.location];
-        NSMutableArray<NSString*>* kept = [NSMutableArray array];
+        NSMutableArray<NSString*>* parts = [[name componentsSeparatedByString:TM_STRING("_")] mutableCopy];
+        if (NSRange r = [parts[0] rangeOfString:TM_STRING("-")]; r.location != NSNotFound) parts[0] = [parts[0] substringToIndex:r.location];
+        NSMutableArray<NSString*>* kept = [TM_CLASS(Foundation, NSMutableArray) array];
         for (NSString* part in parts) if (part.length != 4) [kept addObject:part.lowercaseString];
-        NSString* joined = [kept componentsJoinedByString:@"-"];
+        NSString* joined = [kept componentsJoinedByString:TM_STRING("-")];
         std::u16string out(joined.length, u'\0');
         [joined getCharacters:reinterpret_cast<unichar*>(out.data())];
         if (!out.empty()) it->second = out;
@@ -156,7 +163,7 @@ Design::Design(FacePtr f, std::vector<Axis> a) : face(std::move(f)), axes(std::m
         if (!variations.empty()) { // where a named instance of the host stands
             const auto base = axes.empty() ? CTFontRef(CFRetain(font)) : variant(*face, {}, units);
             NSDictionary* own = base ? CFBridgingRelease(CTFontCopyVariation(base)) : nil;
-            for (auto& v : variations) if (NSNumber* value = own[@(swapped(v.tag))]) v.own = value.floatValue;
+            for (auto& v : variations) if (NSNumber* value = own[number(swapped(v.tag))]) v.own = value.floatValue;
             if (base) CFRelease(base);
         }
         for (const auto& axis : axes) {
@@ -276,36 +283,39 @@ Shaped Design::shape(std::u16string_view text, bool rtl, std::span<const Feature
     @autoreleasepool {
         if (!positions_) positions_ = has_feature(table(tag("GPOS")), tag("kern")) || !table(tag("kerx")).empty();
         bool ligatures = true, kerning = *positions_;
-        NSMutableArray* settings = [NSMutableArray array];
+        NSMutableArray* settings = [TM_CLASS(Foundation, NSMutableArray) array];
         for (const auto& f : features) {
             if (f.tag == axis_tag("liga")) ligatures = f.value != 0;
             if (f.tag == axis_tag("kern")) kerning = f.value != 0;
             char name[5]{};
             std::memcpy(name, &f.tag, 4);
-            [settings addObject:@{(__bridge NSString*)kCTFontOpenTypeFeatureTag: @(name),
-                                  (__bridge NSString*)kCTFontOpenTypeFeatureValue: @(f.value)}];
+            NSMutableDictionary* setting = [TM_CLASS(Foundation, NSMutableDictionary) dictionary];
+            setting[(__bridge NSString*)kCTFontOpenTypeFeatureTag] = [TM_CLASS(Foundation, NSString) stringWithUTF8String:name];
+            setting[(__bridge NSString*)kCTFontOpenTypeFeatureValue] = number(f.value);
+            [settings addObject:setting];
         }
         auto styled = ct(CFRetain(font));
         if (settings.count) {
             auto extra = CTFontDescriptorCreateWithAttributes(
-                (__bridge CFDictionaryRef)@{(__bridge NSString*)kCTFontFeatureSettingsAttribute: settings});
+                (__bridge CFDictionaryRef)dictionary(kCTFontFeatureSettingsAttribute, settings));
             if (auto copy = CTFontCreateCopyWithAttributes(styled, units, nullptr, extra)) {
                 CFRelease(styled);
                 styled = copy;
             }
             CFRelease(extra);
         }
-        NSMutableDictionary* attributes = [@{
-            (__bridge NSString*)kCTFontAttributeName: (__bridge id)styled,
-            (__bridge NSString*)kCTLigatureAttributeName: @(ligatures ? 1 : 0),
-            (__bridge NSString*)kCTWritingDirectionAttributeName: @[@((rtl ? 1 : 0) | int(kCTWritingDirectionOverride))]} mutableCopy];
-        if (!kerning) attributes[(__bridge NSString*)kCTKernAttributeName] = @0;
+        NSMutableDictionary* attributes = [TM_CLASS(Foundation, NSMutableDictionary) dictionary];
+        attributes[(__bridge NSString*)kCTFontAttributeName] = (__bridge id)styled;
+        attributes[(__bridge NSString*)kCTLigatureAttributeName] = number(ligatures ? 1 : 0);
+        attributes[(__bridge NSString*)kCTWritingDirectionAttributeName] =
+            [TM_CLASS(Foundation, NSArray) arrayWithObject:number((rtl ? 1 : 0) | Word(kCTWritingDirectionOverride))];
+        if (!kerning) attributes[(__bridge NSString*)kCTKernAttributeName] = number(0);
         if (!locale.empty()) attributes[(__bridge NSString*)kCTLanguageAttributeName] = string(locale);
         // CoreText leaves control characters out; they shape as spaces and
         // then show the glyph the font gives them.
         std::u16string plain(text);
         for (auto& ch : plain) if (ch < 0x20 || ch == 0x7f) ch = u' ';
-        auto source = [[NSAttributedString alloc] initWithString:string(plain) attributes:attributes];
+        NSAttributedString* source = [[TM_CLASS(Foundation, NSAttributedString) alloc] initWithString:string(plain) attributes:attributes];
         auto line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)source);
         struct Item { Short glyph; CFIndex index; double advance, x, y; };
         std::vector<Item> items;
@@ -527,13 +537,13 @@ FacePtr fallback_face(const Design& base, std::u16string_view text, std::u16stri
         // The host's interface fonts fall back to more fonts without a
         // public name; an ordinary font leads to ones programs can find.
         NSString* start = CFBridgingRelease(CTFontCopyFamilyName(font));
-        if ([start hasPrefix:@"."]) {
+        if ([start hasPrefix:TM_STRING(".")]) {
             CFRelease(font);
             font = CTFontCreateWithName(CFSTR("Helvetica"), base.units, nullptr);
         }
         if (!locale.empty()) {
-            auto wanted = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)@{
-                (__bridge NSString*)kCTFontLanguagesAttribute: @[string(locale)]});
+            auto wanted = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)dictionary(
+                kCTFontLanguagesAttribute, [TM_CLASS(Foundation, NSArray) arrayWithObject:string(locale)]));
             if (auto copy = CTFontCreateCopyWithAttributes(font, 0, nullptr, wanted)) { CFRelease(font); font = copy; }
             CFRelease(wanted);
         }
@@ -544,7 +554,7 @@ FacePtr fallback_face(const Design& base, std::u16string_view text, std::u16stri
         NSString* post = CFBridgingRelease(CTFontCopyPostScriptName(other));
         const id descriptor = CFBridgingRelease(CTFontCopyFontDescriptor(other));
         CFRelease(other);
-        if ([post isEqualToString:@"LastResort"] || [post isEqualToString:@".LastResort"]) return {};
+        if ([post isEqualToString:TM_STRING("LastResort")] || [post isEqualToString:TM_STRING(".LastResort")]) return {};
         std::u16string name(family.length, u'\0');
         [family getCharacters:reinterpret_cast<unichar*>(name.data())];
         const auto faces = offscreen::fonts::faces(name);

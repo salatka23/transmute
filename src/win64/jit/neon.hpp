@@ -42,8 +42,8 @@ FpShape fp_shape(const Decoded& d);
 unsigned vector_word(const Decoded& d);
 // Whether emit_neon reaches all guest vector state through Code::vectors.
 bool keeps_vectors(const Decoded& d);
-// Whether it then may change x11, x12 or NZCV.
-bool changes_windows(const Decoded& d);
+// Cached emitters preserve the checked windows in x11..x13.
+bool changes_nzcv(const Decoded& d);
 bool neon_supported(const Decoded& d);
 bool simd_touches_flags(const Decoded& d);
 bool is_pure_vector_move(const Decoded& d);
@@ -51,6 +51,6 @@ unsigned vector_access(const Decoded& d, const Operand& memory);
 void emit_vector_mask(a64::Code& code, const Decoded& d, unsigned cpu);
 void emit_neon(a64::Code& code, const Decoded& d, unsigned cpu, unsigned frame);
 void emit_neon(a64::Code& code, const Decoded& d, unsigned cpu, unsigned frame,
-               std::uint16_t& ymm_hi_zero);
+               std::uint16_t& ymm_hi_zero, bool compared = false, bool native_fp = false);
 
 } // namespace transmute::win64::jit

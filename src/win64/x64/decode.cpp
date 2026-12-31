@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <sstream>
 
 namespace transmute::win64 {
@@ -36,9 +37,15 @@ bool lockable(Op op) {
 
 class Decoder {
 public:
-    Decoder(const Memory& memory, Word rip) : memory_(memory) { d_.next = d_.rip = rip; }
+    Decoder(const Memory& memory, Word rip, Decoded& result) : memory_(memory), d_(result) {
+        d_.next = d_.rip = rip;
+        // Fetch checks Execute (a read window only checks Read). Stay on
+        // this page until the instruction actually needs the next one.
+        fetched_ = std::min<Word>(sizeof(bytes_), page_size - rip % page_size);
+        memory_.fetch(rip, bytes_, fetched_);
+    }
 
-    Decoded run() {
+    void run() {
         for (;;) {
             const Byte b = byte();
             if ((b & 0xf0) == 0x40) { rex_ = b; continue; }
@@ -56,7 +63,7 @@ public:
                     d_.lock = false;
                     set(Op::Ud2); // architecturally invalid LOCK raises #UD before operand access
                 }
-                return d_;
+                return;
             }
             // Only a REX immediately preceding the opcode takes effect.
             rex_ = 0;
@@ -66,11 +73,12 @@ public:
 private:
     struct ModRM { Byte group; Operand reg, rm; };
     const Memory& memory_;
-    Decoded d_{};
+    Decoded& d_;
     bool short_{};
     SegmentRegister segment_{SegmentRegister::Ds};
     Byte rex_{};
-    Byte bytes_[15]{};
+    Word fetched_;
+    Byte bytes_[15];
 
     [[noreturn]] void fail(const char* reason = "unsupported opcode") const {
         std::ostringstream s;
@@ -85,16 +93,32 @@ private:
 
     Byte byte() {
         const auto n = d_.next - d_.rip;
-        if (n >= sizeof(bytes_))
-            throw CpuFault(0xc0000005,d_.rip,"x64 #GP instruction exceeds 15 bytes");
-        memory_.fetch(d_.next, &bytes_[n], 1);
+        if (n == fetched_) [[unlikely]] {
+            if (n == sizeof(bytes_))
+                throw CpuFault(0xc0000005,d_.rip,"x64 #GP instruction exceeds 15 bytes");
+            memory_.fetch(d_.next, bytes_ + n, sizeof(bytes_) - n);
+            fetched_ = sizeof(bytes_);
+        }
         ++d_.next;
         return bytes_[n];
     }
 
     Word raw(unsigned bits, bool extend = false) {
+        static_assert(std::endian::native == std::endian::little);
         Word result = 0;
-        for (unsigned i = 0; i < bits; i += 8) result |= Word{byte()} << i;
+        const auto n = d_.next - d_.rip;
+        if (n + bits / 8 <= fetched_) {
+            switch (bits) {
+            case 8: result = bytes_[n]; break;
+            case 16: std::memcpy(&result, bytes_ + n, 2); break;
+            case 32: std::memcpy(&result, bytes_ + n, 4); break;
+            case 64: std::memcpy(&result, bytes_ + n, 8); break;
+            }
+            d_.next += bits / 8;
+        } else {
+            // Preserve fault order for a split or overlong operand.
+            for (unsigned i = 0; i < bits; i += 8) result |= Word{byte()} << i;
+        }
         if (!extend) return result;
         const Word sign = Word{1} << (bits - 1);
         return (result ^ sign) - sign;
@@ -1037,7 +1061,9 @@ private:
 } // namespace
 
 Decoded decode(const Memory& memory, std::uint64_t rip) {
-    return Decoder(memory, rip).run();
+    Decoded result;
+    Decoder(memory, rip, result).run();
+    return result;
 }
 
 } // namespace transmute::win64

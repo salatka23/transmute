@@ -12,7 +12,7 @@
 #include "win64/runtime/service_table.hpp"
 #include "win64/host/darwin/metrics.hpp"
 
-#include <CoreFoundation/CoreFoundation.h>
+#include "win64/runtime/core_foundation.hpp"
 #include <mach/mach.h>
 #include <sys/resource.h>
 

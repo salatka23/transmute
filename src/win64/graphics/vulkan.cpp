@@ -63,7 +63,7 @@ struct StructInfo {
     bool chained, needs;
 };
 struct CommandInfo {
-    const char* name;
+    std::string_view name;
     Thunk thunk;
     Scope scope;
     bool exported;
@@ -102,7 +102,10 @@ public:
     }
 };
 
-thread_local Arena arena;
+Arena& thread_arena() {
+    thread_local Arena storage;
+    return storage;
+}
 thread_local Ctx* current = nullptr;
 
 void fix(Ctx& x, std::uint16_t type, std::byte* s, bool out);
@@ -114,6 +117,7 @@ struct Ctx {
     Vulkan::Impl& vk;
     void* fn{};
     FlatView flat;
+    Arena& arena;
     Arena::Mark mark;
     Ctx* outer;
     struct Back {
@@ -125,7 +129,7 @@ struct Ctx {
     };
     std::vector<Back> backs;
 
-    Ctx(Call& call, Vulkan::Impl& impl) : c(call), vk(impl), flat(call.memory.flat()),
+    Ctx(Call& call, Vulkan::Impl& impl) : c(call), vk(impl), flat(call.memory.flat()), arena(thread_arena()),
         mark(arena.mark()), outer(current) { current = this; }
     ~Ctx() { arena.reset(mark); current = outer; }
     Ctx(const Ctx&) = delete;
@@ -210,7 +214,8 @@ struct Ctx {
         if (!g || !count) return;
         if (count > 4096) throw std::runtime_error("too many Vulkan names");
         auto* list = reinterpret_cast<const char**>(arena.alloc(8 * count));
-        for (std::size_t i = 0; i < count; ++i) list[i] = string_ptr(c.memory.read<Va>(g + 8 * i));
+        c.memory.read(g, list, 8 * count);
+        for (std::size_t i = 0; i < count; ++i) list[i] = string_ptr(rd<Va>(reinterpret_cast<std::byte*>(list + i)));
         wr(field, list);
     }
     void raw(std::byte* field) {
@@ -272,6 +277,7 @@ constexpr std::size_t command_count = std::size(command_table);
 const std::unordered_map<std::string_view, std::uint16_t>& command_index() {
     static const auto table = [] {
         std::unordered_map<std::string_view, std::uint16_t> map;
+        map.reserve(command_count);
         for (std::size_t i = 0; i < command_count; ++i) map.emplace(command_table[i].name, std::uint16_t(i));
         return map;
     }();
@@ -458,7 +464,7 @@ struct Vulkan::Impl {
     void* host_function(std::size_t index, void* instance = nullptr, void* device = nullptr) {
         if (auto* fn = host_fns[index].load(std::memory_order_acquire)) return fn;
         if (!load()) return nullptr;
-        const char* name = command_table[index].name;
+        const char* name = command_table[index].name.data();
         void* fn = nullptr;
         if (device) fn = gdpa(device, name);
         if (!fn && instance) fn = gipa(instance, name);
@@ -874,7 +880,7 @@ Va Vulkan::Impl::create_instance(Ctx& x, std::size_t index) {
     // ppEnabledExtensionNames: VK_KHR_win32_surface becomes the Metal surface.
     const auto count = rd<std::uint32_t>(s + 48);
     auto* names = rd<const char**>(s + 56);
-    auto* list = reinterpret_cast<const char**>(arena.alloc(8 * (std::size_t(count) + 1)));
+    auto* list = reinterpret_cast<const char**>(x.arena.alloc(8 * (std::size_t(count) + 1)));
     std::uint32_t n = 0;
     bool surface = false;
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -1002,7 +1008,7 @@ Va Vulkan::Impl::create_device(Ctx& x, std::size_t index) {
     // VkDeviceCreateInfo: enabledExtensionCount at 48, names at 56.
     const auto count = rd<std::uint32_t>(s + 48);
     auto* names = rd<const char**>(s + 56);
-    auto* list = reinterpret_cast<const char**>(arena.alloc(8 * (std::size_t(count) + 1)));
+    auto* list = reinterpret_cast<const char**>(x.arena.alloc(8 * (std::size_t(count) + 1)));
     std::uint32_t n = 0;
     bool portability = false;
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -1496,8 +1502,16 @@ void Vulkan::Impl::flush_frames() {
 }
 
 Va Vulkan::Impl::dispatch(std::size_t index, Ctx& x) {
-    const std::string_view name = command_table[index].name;
-    ++calls;
+    const auto& command = command_table[index];
+    const auto name = command.name;
+    calls.fetch_add(1, std::memory_order_relaxed);
+    // Recording commands have no loader or presentation overrides.
+    if (name.starts_with("vkCmd") && command.thunk) {
+        if (auto* fn = host_fns[index].load(std::memory_order_acquire)) {
+            x.fn = fn;
+            return command.thunk(x);
+        }
+    }
     if (name == "vkGetInstanceProcAddr") return get_proc(x, false);
     if (name == "vkGetDeviceProcAddr") return get_proc(x, true);
     if (name == "vkEnumerateInstanceExtensionProperties") return enumerate_extensions(x, false);

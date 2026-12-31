@@ -1,6 +1,6 @@
 #include "win64/gui/characters.hpp"
 
-#include <CoreFoundation/CoreFoundation.h>
+#include "win64/runtime/core_foundation.hpp"
 #include <algorithm>
 #include <string>
 

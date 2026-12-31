@@ -354,9 +354,8 @@ Va Runtime::Impl::texture_mirror(Surface& s, const std::optional<KeyRange>& key,
         if (s.lod) core("SetLOD", m.texture, s.lod);
     }
     const auto texture = m.texture;
-    Colors table{};
-    const auto* palette = colors(s, table);
-    if (s.format.flags & indexed) palette = &table;
+    Colors table;
+    const Colors* palette = nullptr;
     auto upload = [&](Surface& part, Dword face, Dword level) {
         sync_cpu(part);
         if (!fresh && !part.storage.texture_old) return;
@@ -370,8 +369,14 @@ Va Runtime::Impl::texture_mirror(Surface& s, const std::optional<KeyRange>& key,
         memory.read(part.storage.memory, bytes.data(), bytes.size());
         if (native) {
             const auto row = row_bytes(part.format, part.width);
-            for (std::size_t y = 0; y < rows(part.format, part.height); ++y) memory.write(bits + y * pitch, bytes.data() + y * part.pitch, row);
+            const auto height = rows(part.format, part.height);
+            if (row == pitch && row == part.pitch) memory.write(bits, bytes.data(), row * height);
+            else for (std::size_t y = 0; y < height; ++y) memory.write(bits + y * pitch, bytes.data() + y * part.pitch, row);
         } else {
+            if (!palette && (s.format.flags & indexed)) {
+                if (!colors(s, table)) table.fill(0);
+                palette = &table;
+            }
             std::vector<std::byte> converted(std::size_t(pitch) * part.height);
             const Rect whole{0, 0, int(part.width), int(part.height)};
             auto format = part.format;
@@ -383,7 +388,7 @@ Va Runtime::Impl::texture_mirror(Surface& s, const std::optional<KeyRange>& key,
         if (cube) core("LevelUnlockRect", texture, face, level);
         else core("LevelUnlockRect", texture, level);
     };
-    const auto faces = cube ? s.faces : std::vector<Va>{s.block};
+    const auto faces = cube ? std::span<const Va>(s.faces) : std::span<const Va>(&s.block, 1);
     for (const auto first : faces) {
         const auto side = cube ? Dword(std::countr_zero(surface(first).caps[1] & CubeFaces)) - 10 : 0;
         Dword level = 0;
@@ -429,7 +434,9 @@ void Runtime::Impl::set_state(Call& c, Device& d, const StateKey& key, const Sta
         (*d.record)[key] = value;
         return;
     }
-    auto& now = d.state[key];
+    auto [it, inserted] = d.state.try_emplace(key);
+    auto& now = it->second;
+    if (!inserted && now == value) return;
     const auto old = now;
     now = value;
     if (key.kind == StateKind::Texture) {
@@ -565,7 +572,24 @@ Va Runtime::Impl::draw_strided(Device& d, Call& c, bool indexed) {
     const auto sources = memory.read<std::array<Source,12>>(data); // position, normal, diffuse, specular, coordinates
     std::vector<std::byte> bytes(std::size_t(layout.stride) * count);
     auto gather = [&](const Source& from, int offset, Dword size) {
-        if (offset < 0 || !from.data) return;
+        if (offset < 0 || !from.data || !size) return;
+        if (from.stride == size) {
+            if (size == layout.stride) {
+                memory.read(from.data, bytes.data(), bytes.size());
+                return;
+            }
+            // Separate packed attribute arrays need one checked read per
+            // batch. For strided inputs never touch gaps between elements.
+            std::array<std::byte,2048> batch;
+            for (std::size_t first = 0; first < count;) {
+                const auto n = std::min(count - first, batch.size() / size);
+                memory.read(from.data + first * size, batch.data(), n * size);
+                for (std::size_t i = 0; i < n; ++i)
+                    std::memcpy(bytes.data() + (first + i) * layout.stride + std::size_t(offset), batch.data() + i * size, size);
+                first += n;
+            }
+            return;
+        }
         for (std::size_t i = 0; i < count; ++i)
             memory.read(from.data + i * from.stride, bytes.data() + i * layout.stride + std::size_t(offset), size);
     };
@@ -871,11 +895,13 @@ Va Runtime::Impl::process_vertices(Call& c, bool strided) {
     s.projection = matrix(3);
     s.viewport = as<d3d9::VertexState::Viewport>(all.at({StateKind::Viewport}));
     s.material = as<d3d9::VertexState::Material>(all.at({StateKind::Material}));
-    for (const auto& [key, value] : all)
-        if (key.kind == StateKind::LightOn && value[0]) s.lights.push_back(as<d3d9::VertexState::Light>(all.at({StateKind::Light, key.a})));
+    s.lighting = (operation & 1024) && render(Lighting); // D3DVOP_LIGHT
+    if (s.lighting) {
+        for (const auto& [key, value] : all)
+            if (key.kind == StateKind::LightOn && value[0]) s.lights.push_back(as<d3d9::VertexState::Light>(all.at({StateKind::Light, key.a})));
+    }
     const auto ambient = render(Ambient);
     s.ambient = {float(ambient >> 16 & 255) / 255, float(ambient >> 8 & 255) / 255, float(ambient & 255) / 255, float(ambient >> 24) / 255};
-    s.lighting = (operation & 1024) && render(Lighting); // D3DVOP_LIGHT
     s.specular = render(SpecularEnable);
     s.color_vertex = render(ColorVertex);
     s.local_viewer = render(LocalViewer);
@@ -889,7 +915,8 @@ Va Runtime::Impl::process_vertices(Call& c, bool strided) {
     s.fog_start = std::bit_cast<float>(render(FogStart));
     s.fog_end = std::bit_cast<float>(render(FogEnd));
     s.fog_density = std::bit_cast<float>(render(FogDensity));
-    s.prepare();
+    if (s.lighting && in.normal >= 0) s.prepare();
+    else s.world_view = d3d9::multiply(s.world, s.view);
 
     struct Source { Va data; Dword stride, pad; };
     std::array<Source,12> parts{};                 // position, normal, diffuse, specular, coordinates
@@ -933,25 +960,36 @@ namespace {
 
 // D3DSTATUS_CLIPUNION* bits of the planes a sphere reaches across, and
 // CLIPINTERSECTION* bits of those it lies wholly behind.
-Dword sphere_visibility(const Matrix& m, std::array<float,3> center, float radius, Dword enabled,
-                        std::span<const std::array<float,4>> user) {
-    Dword result = 0;
-    auto test = [&](const std::array<float,4>& p, unsigned bit, float scale) {
-        const float distance = (center[0] * p[0] + center[1] * p[1] + center[2] * p[2] + p[3]) / scale;
-        if (distance < radius) result |= 1u << bit;
-        if (distance < -radius) result |= 0x1000u << bit;
-    };
+struct VisibilityPlane {
+    std::array<float,4> equation;
+    float scale;
+};
+
+std::array<VisibilityPlane,6> frustum_planes(const Matrix& m) {
     auto column = [&](unsigned c) { return std::array<float,4>{m[c], m[4 + c], m[8 + c], m[12 + c]}; };
     const auto x = column(0), y = column(1), z = column(2), w = column(3);
     auto sum = [](const auto& a, const auto& b, float sign) {
         return std::array<float,4>{a[0] + sign * b[0], a[1] + sign * b[1], a[2] + sign * b[2], a[3] + sign * b[3]};
     };
     const std::array<float,4> planes[] = {sum(w, x, 1), sum(w, x, -1), sum(w, y, -1), sum(w, y, 1), z, sum(w, z, -1)};
+    std::array<VisibilityPlane,6> result;
     for (unsigned i = 0; i < 6; ++i) {
         const auto& p = planes[i];
         const float length = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
-        test(p, i, length > 0 ? length : 1);
+        result[i] = {p, length > 0 ? length : 1};
     }
+    return result;
+}
+
+Dword sphere_visibility(const std::array<VisibilityPlane,6>& frustum, std::array<float,3> center, float radius,
+                        Dword enabled, std::span<const std::array<float,4>> user) {
+    Dword result = 0;
+    auto test = [&](const std::array<float,4>& p, unsigned bit, float scale) {
+        const float distance = (center[0] * p[0] + center[1] * p[1] + center[2] * p[2] + p[3]) / scale;
+        if (distance < radius) result |= 1u << bit;
+        if (distance < -radius) result |= 0x1000u << bit;
+    };
+    for (unsigned i = 0; i < frustum.size(); ++i) test(frustum[i].equation, i, frustum[i].scale);
     for (unsigned i = 0; i < user.size(); ++i) if (enabled >> i & 1) test(user[i], 6 + i, 1);
     return result;
 }
@@ -1200,11 +1238,12 @@ Va Runtime::Impl::device_method(Name op, Call& c) {
         if (!a || !b || !out) return invalid_params;
         auto matrix = [&](Dword which) { return as<Matrix>(d.state[{StateKind::Transform, which}]); };
         const auto m = d3d9::multiply(d3d9::multiply(matrix(1), matrix(2)), matrix(3));
-        std::vector<std::array<float,4>> planes;
+        const auto frustum = frustum_planes(m);
+        std::array<std::array<float,4>,6> planes{};
         const auto enabled = d.state[{StateKind::Render, ClipPlaneEnable}][0];
-        for (Dword i = 0; i < 6; ++i) planes.push_back(as<std::array<float,4>>(d.state[{StateKind::Clip, i}]));
+        for (Dword i = 0; i < 6; ++i) if (enabled >> i & 1) planes[i] = as<std::array<float,4>>(d.state[{StateKind::Clip, i}]);
         for (Dword i = 0; i < count; ++i)
-            memory.write(out + i * 4, sphere_visibility(m, memory.read<std::array<float,3>>(a + i * 12), memory.read<float>(b + i * 4), enabled, planes));
+            memory.write(out + i * 4, sphere_visibility(frustum, memory.read<std::array<float,3>>(a + i * 12), memory.read<float>(b + i * 4), enabled, planes));
         return ok;
     }
     if (op == "ValidateDevice") {

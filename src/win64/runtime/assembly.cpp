@@ -1,5 +1,6 @@
 #include "win64/runtime/assembly.hpp"
 
+#include "win64/runtime/darwin_framework.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/resources.hpp"
 
@@ -14,6 +15,14 @@
 
 namespace transmute::win64::assembly {
 namespace {
+
+TM_FUNCTION(libxml2.2, xmlDocGetRootElement);
+TM_FUNCTION(libxml2.2, xmlFirstElementChild);
+TM_FUNCTION(libxml2.2, xmlFreeDoc);
+TM_FUNCTION(libxml2.2, xmlGetNoNsProp);
+TM_FUNCTION(libxml2.2, xmlReadMemory);
+TM_FUNCTION(libxml2.2, xmlStrEqual);
+#define xmlFree TM_SYMBOL(libxml2.2, xmlFree) // a variable that holds the function
 
 using Bytes = std::vector<std::uint8_t>;
 using Document = std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)>;
@@ -44,7 +53,7 @@ bool element(const xmlNode* node, const char* name) {
 }
 
 std::string attribute(const xmlNode* node, const char* key) {
-    std::unique_ptr<xmlChar, decltype(xmlFree)> value(xmlGetNoNsProp(node, BAD_CAST key), xmlFree);
+    std::unique_ptr<xmlChar, xmlFreeFunc> value(xmlGetNoNsProp(node, BAD_CAST key), xmlFree);
     return value ? reinterpret_cast<const char*>(value.get()) : "";
 }
 

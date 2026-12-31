@@ -3,7 +3,7 @@
 #include "win64/runtime/file_copy.hpp"
 #include "win64/host/darwin/state_file.hpp"
 
-#include <CoreFoundation/CoreFoundation.h>
+#include "win64/runtime/core_foundation.hpp"
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/attr.h>

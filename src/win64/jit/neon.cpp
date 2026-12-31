@@ -94,6 +94,9 @@ U binary_word(const Decoded& d) {
     case 0x666d: case 0x6615: return 0x4ec17800;
     case 0x0014: return 0x4e813800;
     case 0x0015: return 0x4e817800;
+    case 0xf212: return 0x4e080420; // DUP v0.2D,v1.D[0]
+    case 0xf312: return 0x4e812820; // TRN1 v0.4S,v1.4S,v1.4S
+    case 0xf316: return 0x4e816820; // TRN2
     case 0x66d5: return 0x4e619c00; // MUL .8H
     case 0x66da: return 0x6e216c00; // UMIN .16B
     case 0x66de: return 0x6e216400; // UMAX .16B
@@ -332,10 +335,12 @@ void movemask(Code& a, unsigned half, U out = 12) {
     }
 }
 // The masks of v1 and v3 together. Pairwise additions gather the bits.
-void movemask_wide(Code& a, U out) {
+void movemask_wide(Code& a, U out, bool compared) {
     byte_literal(a,2,{1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128});
-    a.emit(0x4e20a821); // CMLT v1.16B,v1.16B,#0
-    a.emit(0x4e20a863);
+    if (!compared) { // CMEQ and CMGT have already replicated the sign bit.
+        a.emit(0x4e20a821); // CMLT v1.16B,v1.16B,#0
+        a.emit(0x4e20a863);
+    }
     a.emit(0x4e221c21); // AND v1.16B,v1.16B,v2.16B
     a.emit(0x4e221c63);
     a.emit(0x4e23bc20); // ADDP v0.16B,v1.16B,v3.16B
@@ -558,14 +563,18 @@ unsigned element_bytes(const Decoded& d) {
 void packed_test(Code& a, const Decoded& d, U cpu, U frame) {
     // OR each half into an accumulator, then test whether the maximum
     // unsigned byte is zero. ZF tests A & B and CF tests (~A) & B.
-    a.emit(0x4f00e404); // MOVI v4.16B,#0
-    a.emit(0x4f00e405);
+    const bool same = d.src.kind == Kind::Xmm && d.src.reg == d.dst.reg;
     for (U half = 0; half < d.vector_bits / 128u; ++half) {
-        load_vector(a,0,cpu,vector_at(d.dst.reg,half));
+        load_vector(a,same && !half ? 4 : 0,cpu,vector_at(d.dst.reg,half));
+        if (same) {
+            if (half) a.emit(0x4ea01c84); // ORR v4,v4,v0
+            continue;
+        }
         if (d.src.kind == Kind::Mem) load_vector(a,1,frame,scratch + 16*half);
         else load_vector(a,1,cpu,vector_at(d.src.reg,half));
-        a.emit(0x4e211c02); // AND v2,v0,v1
-        a.emit(0x4e601c23); // BIC v3,v1,v0
+        a.emit(half ? 0x4e211c02 : 0x4e211c04); // AND
+        a.emit(half ? 0x4e601c23 : 0x4e601c25); // BIC
+        if (!half) continue;
         a.emit(0x4ea21c84); // ORR v4,v4,v2
         a.emit(0x4ea31ca5); // ORR v5,v5,v3
     }
@@ -573,22 +582,25 @@ void packed_test(Code& a, const Decoded& d, U cpu, U frame) {
         // VTESTPS/PD reduces only bit 31 or 63 of each lane. Isolate
         // signs after merging halves so irrelevant data cannot affect ZF/CF.
         a.emit(d.variant == 0x660e ? 0x6f210484 : 0x6f410484); // USHR v4,#31/63
-        a.emit(d.variant == 0x660e ? 0x6f2104a5 : 0x6f4104a5);
+        if (!same) a.emit(d.variant == 0x660e ? 0x6f2104a5 : 0x6f4104a5);
+    }
+    if (same) a.imm(10,1); // (~A) & A is always zero
+    else {
+        a.emit(0x6e30a8a1);
+        a.emit(0x0e013c2a);
+        a.emit(0x7100015f); // CMP w10,#0
+        a.emit(0x1a9f17ea); // CSET w10,EQ
     }
     a.emit(0x6e30a880); // UMAXV b0,v4.16B
-    a.emit(0x6e30a8a1);
     a.emit(0x0e013c09); // UMOV w9,v0.B[0]
-    a.emit(0x0e013c2a);
-    a.emit(0x7100013f); // CMP w9,#0
+    a.emit(0x7100013f); // CMP w9,#0, leaves Z live for Jcc
     a.emit(0x1a9f17e9); // CSET w9,EQ
-    a.emit(0x7100015f); // CMP w10,#0
-    a.emit(0x1a9f17ea); // CSET w10,EQ
-    a.load(11,cpu,offsetof(Cpu,rflags));
-    a.imm(12,0x8d5);
-    a.rr(0x0a200000,11,11,12);
-    a.insert(11,9,1,6);
-    a.insert(11,10,1,0);
-    a.store(11,cpu,offsetof(Cpu,rflags));
+    a.load(16,cpu,offsetof(Cpu,rflags));
+    a.imm(17,0x8d5);
+    a.rr(0x0a200000,16,16,17);
+    a.insert(16,9,1,6);
+    a.insert(16,10,1,0);
+    a.store(16,cpu,offsetof(Cpu,rflags));
 }
 
 bool widening(const Decoded& d) {
@@ -727,25 +739,19 @@ void sliding_sad(Code& a, unsigned control) {
 
 void reciprocal(Code& a, const Decoded& d) {
     // FRECPE alone has insufficient precision for the x86 1.5*2^-12
-    // bound. Use binary32 arithmetic in a fixed nearest-even, FZ-enabled
-    // environment, then restore both Darwin FP control and sticky status.
-    a.emit(0xd53b440a); // MRS x10,FPCR
-    a.emit(0xd53b442b); // MRS x11,FPSR
-    a.imm(9,1u << 24);
-    a.emit(0xd51b4409); // MSR FPCR,x9
+    // bound. The caller has selected nearest-even and flush-to-zero.
+    const bool scalar = d.variant >> 8;
     a.emit(0x4f03f602); // FMOV v2.4S,#1.0
     if ((d.variant & 255) == 0x52) {
-        a.emit(0x6ea1f823); // FSQRT v3.4S,v1.4S
-        a.emit(0x6e23fc42); // FDIV v2.4S,v2.4S,v3.4S
+        a.emit(scalar ? 0x1e21c023 : 0x6ea1f823); // FSQRT
+        a.emit(scalar ? 0x1e231842 : 0x6e23fc42); // FDIV
         // x86 uses the negative indefinite NaN for negative nonzero
         // operands. FCMLT excludes all NaNs and treats denormals as zero.
         a.emit(0x4ea0e823); // FCMLT v3.4S,v1.4S,#0
         a.emit(0x4f3f5463); // SHL v3.4S,v3.4S,#31
         a.emit(0x4ea31c42); // ORR v2.16B,v2.16B,v3.16B
-    } else a.emit(0x6e21fc42); // FDIV v2.4S,v2.4S,v1.4S
-    a.emit(d.variant >> 8 ? 0x6e040440 : 0x4ea21c40); // INS S[0] or MOV
-    a.emit(0xd51b440a); // MSR FPCR,x10
-    a.emit(0xd51b442b); // MSR FPSR,x11
+    } else a.emit(scalar ? 0x1e211842 : 0x6e21fc42); // FDIV
+    a.emit(scalar ? 0x6e040440 : 0x4ea21c40); // INS S[0] or MOV
 }
 
 void operation(Code& a, const Decoded& d, U half) {
@@ -807,7 +813,6 @@ void operation(Code& a, const Decoded& d, U half) {
     case 0x0012: case 0x6612: return a.emit(d.src.kind == Kind::Mem ? 0x6e080420 : 0x6e084420);
     case 0x0016: case 0x6616: return a.emit(0x6e180420);
     case 0x0017: case 0x6617: return a.emit(0x5e180420); // MOV d0,v1.D[1]
-    case 0xf212: return a.emit(0x4e080420); // DUP v0.2D,v1.D[0]
     case 0x666e: case 0x667e: case 0xf37e: case 0x66d6:
         return a.emit(0x5e080420); // MOV d0,v1.D[0] zeroes upper half
     case 0x6663: case 0x666b: {
@@ -829,8 +834,6 @@ void operation(Code& a, const Decoded& d, U half) {
         a.emit(0x6e202800); // UADDLP widens and sums adjacent bytes
         a.emit(0x6e602800);
         return a.emit(0x6ea02800);
-    case 0xf312: return a.emit(0x4e812820); // TRN1 v0.4S,v1.4S,v1.4S
-    case 0xf316: return a.emit(0x4e816820); // TRN2
     case 0x6670: case 0xf270: case 0xf370: case 0x00c6: case 0x66c6: return shuffle(a,d,half);
     case 0x6671: case 0x6672: case 0x6673: return shift(a,d);
     case 0x0010: case 0x0011: case 0x6610: case 0x6611: case 0x0013: case 0x6613:
@@ -1023,12 +1026,7 @@ bool keeps_vectors(const Decoded& d) {
         !(d.simd_map == 1 && (d.variant == 0xae || d.variant == 0x77));
 }
 
-bool changes_windows(const Decoded& d) {
-    const auto op = d.variant & 255;
-    return saturating(d) || vector_test(d) || shared_count(d) ||
-        (d.simd_map == 1 && (op == 0x52 || op == 0x53 || // reciprocal()
-                             ((op == 0x50 || op == 0xd7) && !regs::pinned(d.dst.reg))));
-}
+bool changes_nzcv(const Decoded& d) { return shared_count(d) || vector_test(d); }
 
 bool simd_touches_flags(const Decoded& d) {
     if (d.simd_map == 1 && ((d.variant & 255) == 0x2e || (d.variant & 255) == 0x2f)) return true;
@@ -1061,7 +1059,7 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
     emit_neon(a, d, cpu, frame, ymm_hi_zero);
 }
 
-void emit_neon(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_zero) {
+void emit_neon(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_zero, bool compared, bool native_fp) {
     if (d.mmx()) return mmx(a,d,cpu,frame);
     if (packed_strings(d)) return string_comparison(a,d,cpu,frame,ymm_hi_zero);
     if (vector_permute(d)) return permute(a,d,cpu,frame,ymm_hi_zero);
@@ -1100,14 +1098,21 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_
     const auto& dst = d.dst;
     const bool mask = d.simd_map == 1 &&
         (d.variant == 0x66d7 || d.variant == 0x0050 || d.variant == 0x6650);
-    // Saturation changes the ARM cumulative saturation bit. The guest SIMD
-    // integer operations must not leak it into the host floating environment.
-    if (saturating(d)) a.emit(0xd53b442b); // MRS x11,FPSR
-    const U out = mask && regs::pinned(dst.reg) ? regs::pin(dst.reg) : 12;
+    // RCP/RSQRT and saturation must not leak sticky status into a pending
+    // FP group. Keep one environment across both halves of a YMM register.
+    const bool estimate = d.simd_map == 1 && (d.variant & 0xfe) == 0x52;
+    const bool save_status = estimate || saturating(d);
+    if (save_status) a.emit(0xd53b4430); // MRS x16,FPSR
+    if (estimate && !native_fp) {
+        a.emit(0xd53b440a); // MRS x10,FPCR
+        a.imm(9,1u << 24);
+        a.emit(0xd51b4409); // MSR FPCR,x9
+    }
+    const U out = mask && regs::pinned(dst.reg) ? regs::pin(dst.reg) : 16;
     if (d.simd_map == 1 && d.variant == 0x66d7 && d.vector_bits == 256) {
         load_vector(a,1,cpu,vector_at(src.reg,0));
         load_vector(a,3,cpu,vector_at(src.reg,1));
-        movemask_wide(a,out);
+        movemask_wide(a,out,compared);
     } else for (U half = 0; half < d.vector_bits / 128u; ++half) {
         if (dst.kind == Kind::Xmm) {
             const auto first = d.vex ? d.vvvv : dst.reg;
@@ -1130,8 +1135,9 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_
             store_gpr(a,9,cpu,dst.reg);
         } else store_vector(a,0,frame,scratch + 16 * half,dst.width);
     }
-    if (saturating(d)) a.emit(0xd51b442b); // MSR FPSR,x11
-    if (mask && out == 12) store_gpr(a,12,cpu,dst.reg);
+    if (estimate && !native_fp) a.emit(0xd51b440a); // MSR FPCR,x10
+    if (save_status) a.emit(0xd51b4430); // MSR FPSR,x16
+    if (mask && out == 16) store_gpr(a,16,cpu,dst.reg);
     if (dst.kind == Kind::Xmm) {
         if (d.vector_bits == 256) ymm_hi_zero &= ~static_cast<std::uint16_t>(1u << dst.reg);
         else if (d.vex && d.vector_bits == 128) zero_ymm_hi(a, cpu, dst.reg, ymm_hi_zero);

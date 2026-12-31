@@ -1,6 +1,6 @@
 #include "win64/runtime/code_pages.hpp"
 
-#include <CoreFoundation/CoreFoundation.h>
+#include "win64/runtime/core_foundation.hpp"
 #include <algorithm>
 #include <map>
 #include <memory>

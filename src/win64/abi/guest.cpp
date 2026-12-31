@@ -197,6 +197,10 @@ void GuestThread::run_until_return() {
                     throw CpuFault(0x80000004,cpu.rip,"x64 #DB single step");
                 }
             }
+        } catch (const Engine::ServiceFailure& failure) {
+            // A registered service fault follows the slot path above.
+            // It is not a fault of the instruction that called the service.
+            std::rethrow_exception(failure.error);
         } catch (const MemoryFault& fault) {
             // An unregistered service slot is an inaccessible execute
             // target. Leave any fault inside an actual service unchanged.

@@ -10,7 +10,7 @@
 #include "win64/runtime/time_zone.hpp"
 #include "win64/runtime/user_formats.hpp"
 
-#include <CoreFoundation/CoreFoundation.h>
+#include "win64/runtime/core_foundation.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -31,6 +31,9 @@ std::int32_t u_tolower(std::int32_t);
 
 namespace transmute::win64 {
 namespace {
+
+TM_FUNCTION(libicucore.A, u_toupper);
+TM_FUNCTION(libicucore.A, u_tolower);
 
 using Dword = std::uint32_t;
 using Text = std::u16string;

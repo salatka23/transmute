@@ -12,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include <type_traits>
+#include <vector>
 
 namespace transmute::win64 {
 
@@ -119,6 +120,15 @@ public:
     // Page-aligned, nonempty mappings. Protect returns the first page's old rights.
     void map(Va base, std::size_t size, unsigned rights, MappingOrigin origin = MappingOrigin::Internal);
     void map_view(Va base, unsigned rights, std::shared_ptr<MemoryView> view);
+    // A program image, private and Internal, with final rights for each page.
+    // `fill` writes the initial bytes of one image_unit into zeroed memory.
+    // It runs once for each unit marked in `backed`, under the memory lock,
+    // and may not reenter Memory. With `lazy` it runs on the first access,
+    // otherwise before this returns. Memory drops it after the last unit.
+    static constexpr Va image_unit = 65536;
+    using ImageFill = std::function<void(std::size_t offset, std::span<std::byte> unit)>;
+    void map_image(Va base, std::span<const std::uint8_t> rights, std::vector<bool> backed,
+                   ImageFill fill, bool lazy);
     void unmap(Va base, std::size_t size);
     unsigned protect(Va base, std::size_t size, unsigned rights);
     // Replace private guest pages without changing provenance or reservation.

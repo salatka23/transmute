@@ -4,6 +4,7 @@
 #include <CommonCrypto/CommonCryptor.h>
 #include <Security/Security.h>
 
+#include "win64/runtime/core_foundation.hpp"
 #include "win64/runtime/security_framework.hpp"
 
 namespace transmute::win64 {

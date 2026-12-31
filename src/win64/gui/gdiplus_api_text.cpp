@@ -1,3 +1,4 @@
+#include "win64/runtime/core_foundation.hpp"
 #include "win64/gui/gdiplus_engine.hpp"
 
 #include <algorithm>

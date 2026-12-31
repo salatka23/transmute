@@ -16,6 +16,7 @@
 #include <set>
 #include <span>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 #include <sys/sysctl.h>
@@ -65,6 +66,14 @@ struct Value {
     Bytes data;
     std::u16string name;
 };
+
+// Queries own the captured spelling and can reuse its storage. Preserve
+// the host's Unicode folding and normalization for all other names.
+std::u16string folded_name(std::u16string name) {
+    if (std::ranges::any_of(name, [](char16_t ch) { return ch >= 128; })) return fold_case(name);
+    for (auto& ch : name) if (ch >= u'A' && ch <= u'Z') ch += 32;
+    return name;
+}
 
 constexpr Va unix_epoch = 116444736000000000ULL;
 Va file_time() {
@@ -164,7 +173,7 @@ struct Writer {
 // a deleted handle from resolving to a later key with the same spelling.
 struct Store {
     Va next_id{1};
-    std::map<std::u16string, Key> keys;
+    std::map<std::u16string, Key, std::less<>> keys;
 
     explicit Store(const Bytes& bytes) {
         if (bytes.empty()) {
@@ -211,12 +220,12 @@ struct Store {
             }
         }
         if (!r.remaining.empty()) corrupt();
-        for (auto root : roots) if (!root.empty() && !keys.contains(std::u16string(root))) corrupt();
+        for (auto root : roots) if (!root.empty() && !keys.contains(root)) corrupt();
         for (const auto& [path,key] : keys) {
             const auto separator = path.rfind(u'\\');
             if (separator == path.npos) {
                 if (std::ranges::find(roots,path) == std::end(roots)) corrupt();
-            } else if (!keys.contains(path.substr(0,separator))) corrupt();
+            } else if (!keys.contains(std::u16string_view(path).substr(0,separator))) corrupt();
         }
         // A volatile key has only volatile descendants.
         if (boot != boot_identity()) std::erase_if(keys,[](const auto& item) { return item.second.temporary; });
@@ -234,15 +243,16 @@ struct Store {
             std::u16string path;
             for (std::size_t at = 0; at < item.path.size();) {
                 const auto end = std::min(item.path.find(u'\\',at),item.path.size());
-                const auto leaf = item.path.substr(at,end-at);
-                path += (at ? u"\\" : u"")+fold_case(leaf);
-                if (!keys.contains(path)) keys.emplace(path,Key{next_id++,leaf});
+                const auto leaf = std::u16string_view(item.path).substr(at,end-at);
+                if (at) path += u'\\';
+                path += fold_case(leaf);
+                if (keys.try_emplace(path,next_id,leaf).second) ++next_id;
                 at = end+1;
             }
             if (item.type == RegistryDefault::key_only) continue;
             std::vector<std::byte> data(item.data.size());
             std::memcpy(data.data(),item.data.data(),data.size());
-            Value value{item.type,{data.begin(),data.end()},item.name};
+            Value value{item.type,std::move(data),item.name};
             auto& values = keys.at(path).values;
             if (replace) values.insert_or_assign(fold_case(item.name),std::move(value));
             else values.try_emplace(fold_case(item.name),std::move(value));
@@ -364,7 +374,31 @@ struct Store {
             if (base.path != u"hkcr") throw FileError(161,"registry path starts with a separator");
             path.remove_prefix(1);
         }
-        struct Part { std::u16string folded, name; };
+        // A stored key always has its parents. Ordinary opens need one
+        // lookup of the normalized path, without building a vector of
+        // component spellings or searching every ancestor. Leave aliases,
+        // redirection and exceptional lengths to the full walk below.
+        constexpr std::u16string_view alias = u"hklm\\software\\wow6432node\\classes";
+        if (!create && !(rights & wow64_32) && base.path != u"hku" &&
+            base.path.size()+1+path.size() <= 32767 &&
+            std::ranges::all_of(path, [](char16_t ch) { return ch < 128; })) {
+            std::u16string full;
+            full.reserve(base.path.size()+1+path.size());
+            full += base.path;
+            unsigned component = 0;
+            for (auto ch : path) {
+                if (ch == u'\\') { component = 0; continue; }
+                if (!component) full += u'\\';
+                if (++component > 255) throw FileError(87,"registry key component too long");
+                full += ch >= u'A' && ch <= u'Z' ? ch + 32 : ch;
+            }
+            if (!full.starts_with(alias)) {
+                const auto it = keys.find(full);
+                if (it == keys.end()) throw FileError(2,"key not found");
+                return {{std::move(full),it->second.id,rights},false,false};
+            }
+        }
+        struct Part { std::u16string folded; std::u16string_view name; };
         std::vector<Part> parts;
         while (!path.empty()) {
             const auto separator = path.find(u'\\');
@@ -372,7 +406,7 @@ struct Store {
             path.remove_prefix(separator == path.npos ? path.size() : separator + 1);
             if (part.empty()) continue; // repeated and trailing separators
             if (part.size() > 255) throw FileError(87,"registry key component too long");
-            parts.push_back({fold_case(part),std::u16string(part)});
+            parts.push_back({fold_case(part),part});
         }
         auto full = base.path;
         std::size_t used = 0;
@@ -384,7 +418,6 @@ struct Store {
         }
         // The Classes key of the 32-bit view is the node of the shared one.
         {
-            constexpr std::u16string_view alias = u"hklm\\software\\wow6432node\\classes";
             auto prefix = full;
             auto i = used;
             while (prefix.size() < alias.size() && i < parts.size()) prefix += u'\\' + parts[i++].folded;
@@ -466,7 +499,7 @@ struct Store {
         const auto target = parent + u'\\' + fold_case(name);
         if (target != path && keys.contains(target)) throw FileError(5,"registry key exists");
         change(parent,change_name);
-        std::vector<std::map<std::u16string,Key>::node_type> moved;
+        std::vector<decltype(keys)::node_type> moved;
         const auto prefix = path + u'\\';
         for (auto it = keys.lower_bound(prefix); it != keys.end() && it->first.starts_with(prefix);)
             moved.push_back(keys.extract(it++));
@@ -634,8 +667,10 @@ void enum_key(const Store& store, const OpenKey& base, bool wide, bool extended,
     if (const auto stamp = call.arg(7)) m.write(stamp,child->modified);
 }
 
-Bytes value_bytes(const Value& value, bool wide) {
-    return !wide && string_type(value.type) ? to_narrow(value.data) : value.data;
+const Bytes& value_bytes(const Value& value, bool wide, Bytes& converted) {
+    if (wide || !string_type(value.type)) return value.data;
+    converted = to_narrow(value.data);
+    return converted;
 }
 
 // A string that was stored without its NUL gets one when there is room, but
@@ -652,7 +687,8 @@ void put_value(const Bytes& contents, Dword type, bool wide, Memory& m, Va data,
 void copy_value(const Value& value, bool wide, Memory& m, Va type, Va data, Va bytes) {
     if (data && !bytes) throw FileError(87,"missing registry data capacity");
     const auto capacity = data ? m.read<Dword>(bytes) : 0;
-    const auto contents = value_bytes(value,wide);
+    Bytes converted;
+    const auto& contents = value_bytes(value,wide,converted);
     if (type) m.write(type,value.type);
     if (bytes) m.write(bytes,Dword(contents.size()));
     if (!data) return;
@@ -672,7 +708,8 @@ void enum_value(const Store& store, const OpenKey& base, bool wide, Call& call) 
     const auto& value = std::next(values.begin(),index)->second;
     // The type and data size are reported even when the name does not fit.
     const EncodedName name(value.name,wide);
-    const auto contents = value_bytes(value,wide);
+    Bytes converted;
+    const auto& contents = value_bytes(value,wide,converted);
     const auto room = m.read<Dword>(n), capacity = data ? m.read<Dword>(bytes) : 0;
     if (const auto type = call.arg(5)) m.write(type,value.type);
     if (bytes) m.write(bytes,Dword(contents.size()));
@@ -691,7 +728,7 @@ void enum_value(const Store& store, const OpenKey& base, bool wide, Call& call) 
 struct Registry::Impl {
     Files& files;
     std::mutex mutex;
-    std::map<Va, OpenKey> handles;
+    std::unordered_map<Va, OpenKey> handles;
     Va next{first_handle};
 
     Expand expand;
@@ -913,16 +950,19 @@ struct Registry::Impl {
 
     // RegGetValue validates types and terminates strings even when a writer
     // stored an unterminated value. RegQueryValueEx still returns raw bytes.
-    void get_value(const Store& store, const OpenKey& key, const std::u16string& name,
+    void get_value(const Store& store, const OpenKey& key, std::u16string name,
                    Dword flags, bool wide, Call& call) const {
         key.require(query_value);
         const auto& values = store.keys.at(key.path).values;
-        auto found = values.find(fold_case(name));
+        auto found = values.find(folded_name(std::move(name)));
         if (found == values.end()) throw FileError(2, "value missing");
-        auto [type,data,display] = found->second;
+        auto type = found->second.type;
+        std::span<const std::byte> data = found->second.data;
+        std::u16string text;
+        std::string narrow;
         if (string_type(type)) {
             if (data.size() % 2) throw FileError(13, "odd UTF-16 registry byte length");
-            std::u16string text(data.size()/2, 0);
+            text.resize(data.size()/2);
             if (!data.empty()) std::memcpy(text.data(),data.data(),data.size());
             if (type == 2 && !(flags & 0x10000000)) {
                 if (!expand) throw FileError(50, "environment unavailable");
@@ -931,15 +971,18 @@ struct Registry::Impl {
             }
             if (text.empty() || text.back()) text += u'\0';
             if (type == 7 && (text.size() < 2 || text[text.size()-2])) text += u'\0';
-            const auto view = std::as_bytes(std::span(text));
-            data.assign(view.begin(),view.end());
-            if (!wide) data = to_narrow(data);
+            if (wide) data = std::as_bytes(std::span(text));
+            else {
+                narrow = utf8(text);
+                data = std::as_bytes(std::span(narrow));
+            }
         }
         // For a REG_EXPAND_SZ the size is that of the longer of its two
         // forms, and the ANSI function asks for one byte more in advance.
         auto needed = Dword(data.size());
         if (found->second.type == 2) {
-            needed = std::max(needed,Dword(value_bytes(found->second,wide).size()));
+            Bytes converted;
+            needed = std::max(needed,Dword(value_bytes(found->second,wide,converted).size()));
             if (!wide && !call.arg(5)) ++needed;
         }
         auto& m = call.memory;
@@ -1004,8 +1047,26 @@ struct Registry::Impl {
         auto arg = [&](unsigned i) { return call.arg(i); };
         auto dword = [&](unsigned i) { return static_cast<Dword>(call.arg(i)); };
         auto text = [&](unsigned i) {
-            if (!arg(i)) return std::u16string{};
-            try { return wide ? call.wide(arg(i)) : utf16(call.narrow(arg(i))); }
+            const auto ptr = arg(i);
+            if (!ptr) return std::u16string{};
+            // Capture common key and value names with one checked read.
+            // Keep the original bounds and error mapping for longer names.
+            auto read = [&](auto unit) -> std::u16string {
+                using T = decltype(unit);
+                std::array<T,128> local;
+                const auto count = std::min<std::size_t>(local.size(),(page_size - ptr % page_size)/sizeof(T));
+                if (count) {
+                    m.read(ptr,local.data(),count*sizeof(T));
+                    if (const auto* end = std::char_traits<T>::find(local.data(),count,T{})) {
+                        const auto size = std::size_t(end-local.data());
+                        if constexpr (sizeof(T) == 2) return {local.data(),size};
+                        else return utf16({local.data(),size});
+                    }
+                }
+                if constexpr (sizeof(T) == 2) return call.wide(ptr);
+                else return utf16(call.narrow(ptr));
+            };
+            try { return wide ? read(char16_t{}) : read(char{}); }
             catch (const MemoryFault&) { throw; }
             catch (const FileError&) { throw; }
             catch (const std::runtime_error&) { throw FileError(87,"unterminated registry string"); }
@@ -1048,7 +1109,7 @@ struct Registry::Impl {
                 auto name = text(2);
                 if (name.size() > 16383) throw FileError(87, "registry value name too long");
                 if (!subkey.empty()) base = store.open(base,subkey,query_value | (flags & 0x30000) >> 8,false).key;
-                get_value(store,base,name,flags,wide,call);
+                get_value(store,base,std::move(name),flags,wide,call);
                 return false;
             }
             if (op == "RegSetValue" || op == "RegQueryValue") {
@@ -1134,7 +1195,7 @@ struct Registry::Impl {
                     first = set ? 3 : 0;
                 }
                 if (subkey.size() > 16383) throw FileError(87, "registry value name too long");
-                auto name = fold_case(subkey);
+                auto name = op == "RegQueryValueEx" ? folded_name(std::move(subkey)) : fold_case(subkey);
                 auto& values = store.keys.at(base.path).values;
                 if (op == "RegDeleteValue" || op == "RegDeleteKeyValue") {
                     base.require(set_value);
@@ -1379,7 +1440,7 @@ std::map<std::u16string,std::u16string> Registry::strings(std::u16string_view ke
     std::map<std::u16string,std::u16string> result;
     std::unique_lock lock(impl_->mutex);
     impl_->access(true,[&](const Store& store) {
-        const auto found = store.keys.find(std::u16string(key));
+        const auto found = store.keys.find(key);
         if (found == store.keys.end()) return false;
         for (const auto& [name,value] : found->second.values) {
             const auto& [type,data,display] = value;

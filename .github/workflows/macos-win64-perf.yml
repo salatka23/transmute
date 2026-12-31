@@ -384,32 +384,30 @@ jobs:
                "results": results}, indent=2) + "\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
               out.write(text)
-          # Emit compact check-run notices so key metrics are visible in run annotations.
+          # Emit compact check-run notices so key metrics fit within GitHub's 10-notice/step cap.
           if results:
               perf_rows = [
-                  f"{r['program']}({r['mode']}): base={r['base']['ms']:.1f}ms head={r['candidate']['ms']:.1f}ms "
-                  f"native={r['native_ms']:.1f}ms ({100*r['native_ms']/r['candidate']['ms']:.1f}% native, {r['speedup']:.3f}x)"
+                  f"{r['program']}({r['mode']}):{r['base']['ms']:.1f}->{r['candidate']['ms']:.1f}ms "
+                  f"nat={r['native_ms']:.1f}ms({100*r['native_ms']/r['candidate']['ms']:.1f}%,{r['speedup']:.2f}x)"
                   for r in results if r['candidate']['ms'] > 0
               ]
-              for i in range(0, len(perf_rows), 4):
-                  print(f"::notice title=Win64 Perf {i//4+1}::" + " | ".join(perf_rows[i:i+4]))
+              for i in range(0, len(perf_rows), 8):
+                  print(f"::notice title=Win64 Perf {i//8+1}::" + " | ".join(perf_rows[i:i+8]))
           if profiles:
               prof_rows = []
               for name, p in profiles.items():
                   ph = p["phases"]
                   h = p["helpers"]
-                  t = p["totals"]
                   ex = sorted(((k[5:], v) for k, v in p["hub_exits"].items() if v), key=lambda x: -x[1])[:3]
                   top_ex = ",".join(f"{k}:{v}" for k, v in ex)
                   prof_rows.append(
-                      f"{name}: wall={p['wall_ns']/1e6:.1f}ms ctor={ph['runtime_ctor_ns']/1e6:.1f} "
-                      f"load={ph['load_ns']/1e6:.1f} dll={ph['dll_init_ns']/1e6:.1f} "
-                      f"cL={ph['cache_load_ns']/1e6:.1f} run={ph['run_ns']/1e6:.1f} "
-                      f"td={ph['teardown_ns']/1e6:.1f} vIO={h['vector_io_calls']} "
-                      f"cFP={h['commit_fp_calls']} sMm={h['slow_mem_calls']} ex=[{top_ex}]"
+                      f"{name}:w={p['wall_ns']/1e6:.1f} ct={ph['runtime_ctor_ns']/1e6:.1f} "
+                      f"ld={ph['load_ns']/1e6:.1f} cL={ph['cache_load_ns']/1e6:.1f} "
+                      f"rn={ph['run_ns']/1e6:.1f} td={ph['teardown_ns']/1e6:.1f} "
+                      f"vIO={h['vector_io_calls']} sMm={h['slow_mem_calls']} ex=[{top_ex}]"
                   )
-              for i in range(0, len(prof_rows), 2):
-                  print(f"::notice title=Win64 Head Profiles {i//2+1}::" + " | ".join(prof_rows[i:i+2]))
+              for i in range(0, len(prof_rows), 3):
+                  print(f"::notice title=Win64 Profiles {i//3+1}::" + " | ".join(prof_rows[i:i+3]))
           corpus_json = root / "corpus" / "corpus-summary.json"
           if corpus_json.exists():
               crows = json.loads(corpus_json.read_text())
@@ -422,11 +420,11 @@ jobs:
                   top_ex = ",".join(f"{k}:{v}" for k, v in ex)
                   cparts.append(
                       f"{r['name']}({r['status']}):{r['wall_ms']:.0f}ms "
-                      f"insns={t.get('jit_instructions',0)//1000}k vIO={h.get('vector_io_calls',0)} "
-                      f"cFP={h.get('commit_fp_calls',0)} sMm={h.get('slow_mem_calls',0)} ex=[{top_ex}]"
+                      f"in={t.get('jit_instructions',0)//1000}k vIO={h.get('vector_io_calls',0)} "
+                      f"sMm={h.get('slow_mem_calls',0)} ex=[{top_ex}]"
                   )
-              for i in range(0, len(cparts), 4):
-                  print(f"::notice title=Win64 Corpus {i//4+1}::" + " | ".join(cparts[i:i+4]))
+              for i in range(0, len(cparts), 6):
+                  print(f"::notice title=Win64 Corpus {i//6+1}::" + " | ".join(cparts[i:i+6]))
           PY
 
       - name: Upload reports

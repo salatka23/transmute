@@ -693,13 +693,12 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result, bool un
 bool fp_direct(const Decoded& d) {
     if (!neon_fp(d) || d.mmx() || vector_half(d)) return false;
     const auto op = d.variant & 255;
-    if (d.simd_map == 2) return (d.variant & 15) >= 8; // no alternating signs
+    if (d.simd_map == 2) return true;
     if (d.simd_map == 3) {
-        if (d.variant == 0x6640 || d.variant == 0x6641) return false;
+        if (d.variant == 0x6640 || d.variant == 0x6641) return true;
         // FRINTM, P and Z ignore FPCR but cannot report precision.
         return (d.aux.imm & 4) || !(d.aux.imm & 3) || (d.aux.imm & 8);
     }
-    if (op == 0xd0) return false;
     if (op == 0xc2) {
         // FCMEQ stays quiet for a quiet NaN, where some VEX predicates signal.
         // The constant predicates 11 and 15 compare nothing.
@@ -727,7 +726,7 @@ FpShape fp_shape(const Decoded& d) {
     s.half_source = d.variant == 0x005a || d.variant == 0xf3e6;
     s.half_result = !s.scalar && s.wide && (tag & (packed_integer | change_precision));
     s.never_raises = d.variant == 0xf3e6 || ((tag & from_integer) && s.scalar && s.wide && !s.gpr64);
-    s.checks_nan = s.fused;
+    s.checks_nan = s.fused || (tag & dot_product) == dot_product || (d.variant & 255) == 0xd0;
     return s;
 }
 
@@ -741,6 +740,47 @@ void emit_fp_direct(Code& a, const Decoded& d, const FpOperands& v) {
     // Temporaries that no cached value occupies.
     constexpr U t0 = 16, t1 = 17;
 
+    // Alternate the sign of the addend. NaN payloads, including their
+    // original signs, are handled by replaying the group on a NaN result.
+    const auto alternate = [&](U source, bool odd) {
+        a.imm(9,Va{1} << (wide || odd ? 63 : 31));
+        if (!wide) a.emit(0x4e080d20 | v.rd); // DUP Vd.2D,x9
+        else if (!odd) a.fmov_to_vector(v.rd,9);
+        else {
+            a.zero_v(v.rd);
+            a.emit(0x4e181d20 | v.rd); // INS Vd.D[1],x9
+        }
+        a.emit(0x6e201c00 | (source << 16) | (v.rd << 5) | v.rd);
+    };
+    if ((tag & dot_product) == dot_product) {
+        // Do not evaluate disabled products, even for an infinity or sNaN.
+        // Match the x86 reduction tree, independently in each YMM half.
+        const U lanes = wide ? 2 : 4;
+        const auto clear = [&](U r, U i) {
+            a.emit((wide ? 0x4e081fe0 | (i << 20) : 0x4e041fe0 | (i << 19)) | r);
+        };
+        U x = v.first, y = v.second;
+        for (U i = 0; i < lanes; ++i) if (!(d.aux.imm & (0x10u << i))) {
+            if (x != t0) {
+                a.mov_v(t0,x);
+                a.mov_v(t1,y);
+                x = t0;
+                y = t1;
+            }
+            clear(x,i);
+            clear(y,i);
+        }
+        binary(0x6e20dc00,v.rd,x,y);
+        binary(0x6e20d400,v.rd,v.rd,v.rd);
+        if (!wide) binary(0x6e20d400,v.rd,v.rd,v.rd);
+        for (U i = 0; i < lanes; ++i) if (!(d.aux.imm & (1u << i))) clear(v.rd,i);
+        return;
+    }
+    if (op == 0xd0) {
+        alternate(v.second,false);
+        return binary(0x4e20d400,v.rd,v.first,v.rd);
+    }
+
     if (tag & fused) {
         const U x = tag & order_132 ? v.third : v.first;
         const U y = tag & order_213 ? v.third : v.second;
@@ -751,7 +791,8 @@ void emit_fp_direct(Code& a, const Decoded& d, const FpOperands& v) {
                 (minus_product != minus_addend ? 1u << 15 : 0);
             return binary(word | (z << 10), v.rd, x, y);
         }
-        if (minus_addend) unary(0x6ea0f800,v.rd,z); // FNEG
+        if (tag & alternating) alternate(z,d.variant & 1);
+        else if (minus_addend) unary(0x6ea0f800,v.rd,z); // FNEG
         else a.mov_v(v.rd,z);
         return binary(minus_product ? 0x4ea0cc00 : 0x4e20cc00,v.rd,x,y); // FMLS or FMLA
     }
@@ -836,9 +877,10 @@ void emit_fp_direct(Code& a, const Decoded& d, const FpOperands& v) {
     }
     if (tag & square_root) return unary(one ? 0x1e21c000 : 0x6ea1f800,v.rd,v.second);
     if (tag & horizontal) {
+        if (op == 0x7c) return binary(0x6e20d400,v.rd,v.first,v.second); // FADDP
         binary(0x4e801800,t0,v.first,v.second); // UZP1, even elements
         binary(0x4e805800,t1,v.first,v.second); // UZP2
-        return binary(op == 0x7c ? 0x4e20d400 : 0x4ea0d400,v.rd,t0,t1); // FADD or FSUB
+        return binary(0x4ea0d400,v.rd,t0,t1); // FSUB
     }
     switch (op) {
     case 0x58: return binary(one ? 0x1e202800 : 0x4e20d400,v.rd,v.first,v.second);
@@ -975,6 +1017,11 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
     a.emit(0xd51b442b); // MSR FPSR,x11
     a.mov(10,17);
     call_status(a,tag,0,frame);
+    if (tag & compare) {
+        // commit_fp reads the saved FCMP flags without modifying them.
+        a.load(9,31,0);
+        a.write_nzcv(9);
+    }
     a.offset(31,31,temporary);
 }
 

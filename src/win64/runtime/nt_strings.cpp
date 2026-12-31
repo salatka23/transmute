@@ -60,6 +60,59 @@ struct Counted {
 char16_t upcase(char16_t c) { return Text::change_case(c,true); }
 char16_t downcase(char16_t c) { return Text::change_case(c,false); }
 
+template<class T>
+std::size_t terminated_length(Memory& memory, Va address) {
+    std::array<T,128> chunk;
+    std::size_t length = 0;
+    for (;;) {
+        const auto left = (page_size - address % page_size) / sizeof(T);
+        const auto count = std::min(chunk.size(),std::max<std::size_t>(1,left));
+        memory.read(address,chunk.data(),count*sizeof(T));
+        if (const auto* end = std::char_traits<T>::find(chunk.data(),count,T{}))
+            return length + (end-chunk.data());
+        length += count;
+        address += count*sizeof(T);
+    }
+}
+
+// The N and Size variants have byte counts in both directions. Capture
+// short inputs on the stack, including when source and destination overlap.
+template<class In, class Out>
+Va convert_n(Call& c, Memory& m, bool size_only, bool utf8, bool upper = false) {
+    const auto src = c.arg(size_only ? 1 : 3);
+    const auto count = Dword(c.arg(size_only ? 2 : 4)) / sizeof(In);
+    const auto dest = size_only ? Va{} : c.arg(0);
+    const auto written = c.arg(size_only ? 0 : 2);
+    std::array<In,256> local;
+    std::basic_string<In> large;
+    if (count > local.size()) large.resize(count);
+    auto* data = large.empty() ? local.data() : large.data();
+    if (count) m.read(src,data,count*sizeof(In));
+    if (utf8 && !src) return invalid_parameter;
+    if (upper) for (std::size_t i = 0; i < count; ++i) data[i] = upcase(data[i]);
+
+    const bool measure = size_only || (utf8 && !dest);
+    const auto limit = measure ? SIZE_MAX : Dword(c.arg(1)) / sizeof(Out);
+    std::size_t units = count;
+    const std::basic_string_view<In> input(data,count);
+    if (count <= local.size() && std::ranges::all_of(input, [](In ch) { return unsigned(ch) < 128; })) {
+        if (!measure && limit && count) {
+            std::array<Out,256> output;
+            const auto used = std::min(limit,units);
+            std::copy_n(data,used,output.data());
+            m.write(dest,output.data(),used*sizeof(Out));
+        }
+    } else {
+        std::basic_string<Out> output;
+        if constexpr (sizeof(In) == 1) output = Text::decode_bytes(65001,input);
+        else output = Text::encode_bytes(65001,input);
+        units = output.size();
+        if (!measure && limit && units) m.write(dest,output.data(),std::min(limit,units)*sizeof(Out));
+    }
+    if (size_only || written) m.write<Dword>(written,Dword(std::min(limit,units)*sizeof(Out)));
+    return utf8 && units > limit ? buffer_too_small : success;
+}
+
 // NTDLL classifies without a locale: the narrow functions know ASCII and the
 // wide ones Latin-1; anything above has no type. Bits are the C1_* flags.
 constexpr Dword c1_upper = 1, c1_lower = 2, c1_digit = 4, c1_space = 8, c1_punct = 0x10, c1_control = 0x20,
@@ -164,16 +217,10 @@ bool Runtime::nt_string_export(std::string_view library, std::string_view name) 
 std::optional<Va> Runtime::nt_string_api(std::string_view name, Call& c) {
     if (std::ranges::find(names,name) == std::end(names)) return std::nullopt;
     auto& m = memory_;
-    auto get = [&](Va address) {
-        Counted s;
-        s.length = m.read<std::uint16_t>(address);
-        s.maximum = m.read<std::uint16_t>(address+2);
-        s.buffer = m.read<Va>(address+8);
-        return s;
-    };
+    static_assert(sizeof(Counted) == 16 && offsetof(Counted,buffer) == 8);
+    auto get = [&](Va address) { return m.read<Counted>(address); };
     auto put = [&](Va address, std::uint16_t length, std::uint16_t maximum, Va buffer) {
-        m.write<std::uint16_t>(address,length);
-        m.write<std::uint16_t>(address+2,maximum);
+        m.write(address,std::array<std::uint16_t,2>{length,maximum});
         m.write<Va>(address+8,buffer);
     };
     auto wide = [&](Va address) {
@@ -250,9 +297,7 @@ std::optional<Va> Runtime::nt_string_api(std::string_view name, Call& c) {
 
     if (name == "RtlInitUnicodeString" || name == "RtlInitUnicodeStringEx") {
         const auto dest = c.arg(0), source = c.arg(1);
-        std::size_t length = 0;
-        if (source) while (m.read<char16_t>(source + 2*length)) ++length;
-        length *= 2;
+        std::size_t length = source ? 2*terminated_length<char16_t>(m,source) : 0;
         if (name.ends_with("Ex") && length > 0xfffc) return name_too_long;
         length = std::min<std::size_t>(length,0xfffc);
         put(dest,std::uint16_t(length),std::uint16_t(source ? length + 2 : 0),source);
@@ -260,8 +305,7 @@ std::optional<Va> Runtime::nt_string_api(std::string_view name, Call& c) {
     }
     if (name == "RtlInitAnsiString" || name == "RtlInitAnsiStringEx" || name == "RtlInitString") {
         const auto dest = c.arg(0), source = c.arg(1);
-        std::size_t length = 0;
-        if (source) while (m.read<char>(source + length)) ++length;
+        std::size_t length = source ? terminated_length<char>(m,source) : 0;
         if (name.ends_with("Ex") && length > 0xfffe) return name_too_long;
         length = std::min<std::size_t>(length,0xfffe);
         put(dest,std::uint16_t(length),std::uint16_t(source ? length + 1 : 0),source);
@@ -377,48 +421,13 @@ std::optional<Va> Runtime::nt_string_api(std::string_view name, Call& c) {
         return store_bytes(c.arg(0),Text::encode_bytes(cp,text),c.arg(2) & 0xff);
     }
     // (destination, destination bytes, result bytes*, source, source bytes)
-    if (name == "RtlMultiByteToUnicodeN" || name == "RtlOemToUnicodeN" || name == "RtlUTF8ToUnicodeN") {
-        const auto dest = c.arg(0), capacity = c.arg(1) & 0xffffffff, written = c.arg(2);
-        std::string source(c.arg(4) & 0xffffffff,'\0');
-        if (!source.empty()) m.read(c.arg(3),source.data(),source.size());
-        const auto text = Text::decode_bytes(cp,source);
-        if (name == "RtlUTF8ToUnicodeN") {
-            if (!c.arg(3)) return invalid_parameter;
-            if (!dest) { if (written) m.write<Dword>(written,Dword(2 * text.size())); return success; }
-        }
-        const auto length = std::min<std::size_t>(2 * text.size(),capacity & ~Va{1});
-        if (length) m.write(dest,text.data(),length);
-        if (written) m.write<Dword>(written,Dword(length));
-        return name == "RtlUTF8ToUnicodeN" && length < 2 * text.size() ? buffer_too_small : success;
-    }
+    if (name == "RtlMultiByteToUnicodeN" || name == "RtlOemToUnicodeN" || name == "RtlUTF8ToUnicodeN")
+        return convert_n<char,char16_t>(c,m,false,name == "RtlUTF8ToUnicodeN");
     if (name == "RtlUnicodeToMultiByteN" || name == "RtlUnicodeToOemN" || name == "RtlUnicodeToUTF8N" ||
-        name == "RtlUpcaseUnicodeToMultiByteN" || name == "RtlUpcaseUnicodeToOemN") {
-        const auto dest = c.arg(0), capacity = c.arg(1) & 0xffffffff, written = c.arg(2);
-        std::u16string source((c.arg(4) & 0xffffffff) / 2,u'\0');
-        if (!source.empty()) m.read(c.arg(3),source.data(),2 * source.size());
-        if (name.starts_with("RtlUpcase")) for (auto& ch : source) ch = upcase(ch);
-        const auto text = Text::encode_bytes(cp,source);
-        if (name == "RtlUnicodeToUTF8N") {
-            if (!c.arg(3)) return invalid_parameter;
-            if (!dest) { if (written) m.write<Dword>(written,Dword(text.size())); return success; }
-        }
-        const auto length = std::min<std::size_t>(text.size(),capacity);
-        if (length) m.write(dest,text.data(),length);
-        if (written) m.write<Dword>(written,Dword(length));
-        return name == "RtlUnicodeToUTF8N" && length < text.size() ? buffer_too_small : success;
-    }
-    if (name == "RtlMultiByteToUnicodeSize") {
-        std::string source(c.arg(2) & 0xffffffff,'\0');
-        if (!source.empty()) m.read(c.arg(1),source.data(),source.size());
-        m.write<Dword>(c.arg(0),Dword(2 * Text::decode_bytes(cp,source).size()));
-        return success;
-    }
-    if (name == "RtlUnicodeToMultiByteSize") {
-        std::u16string source((c.arg(2) & 0xffffffff) / 2,u'\0');
-        if (!source.empty()) m.read(c.arg(1),source.data(),2 * source.size());
-        m.write<Dword>(c.arg(0),Dword(Text::encode_bytes(cp,source).size()));
-        return success;
-    }
+        name == "RtlUpcaseUnicodeToMultiByteN" || name == "RtlUpcaseUnicodeToOemN")
+        return convert_n<char16_t,char>(c,m,false,name == "RtlUnicodeToUTF8N",name.starts_with("RtlUpcase"));
+    if (name == "RtlMultiByteToUnicodeSize") return convert_n<char,char16_t>(c,m,true,false);
+    if (name == "RtlUnicodeToMultiByteSize") return convert_n<char16_t,char>(c,m,true,false);
     // Sizes include the terminating null.
     if (name.ends_with("StringToUnicodeSize")) return 2 * Text::decode_bytes(cp,bytes(c.arg(0))).size() + 2;
     if (name.ends_with("StringToAnsiSize") || name.ends_with("StringToOemSize"))

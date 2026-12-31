@@ -80,8 +80,9 @@ public:
     // Leave delay thunks to the guest's helper unless eager binding is requested
     // by supplying a module-handle resolver.
     void map(Memory& memory, Va base) const;
-    // Frees the file contents, which only map() uses. It cannot run again.
-    void release_file() noexcept { segments_.clear(); file_.reset(); }
+    // Drops the file contents, which only map() uses. It cannot run again.
+    // The memory keeps them while a page of a loaded file is still unread.
+    void release_file() noexcept { contents_.reset(); }
     void bind(Memory& memory, Va base, const ImportResolver& resolve,
               const ModuleResolver& eager_delay = {}) const;
     void bind_imports(Memory& memory, Va base, const std::function<Va(const PeImport&)>& resolve,
@@ -91,20 +92,27 @@ private:
     friend class PeReader;
     struct Segment {
         std::uint32_t rva;
-        std::span<const std::uint8_t> data; // in file_
+        std::span<const std::uint8_t> data; // in Contents::file
     };
     struct Relocation {
         std::uint32_t rva;
         unsigned width;
     };
+    struct Contents {
+        std::shared_ptr<const void> file;
+        std::vector<Segment> segments;
+        std::vector<Relocation> relocations; // sorted, without overlaps
+        // The image bytes from `rva` on for a base moved by `delta`.
+        // `out` holds zeros, as does every part of an image without data.
+        void copy(Va rva, std::span<std::byte> out, Va delta) const;
+    };
     Va preferred_base_{}, stack_reserve_{}, stack_commit_{};
     std::uint32_t size_{}, entry_rva_{};
     bool is_dll_{}, relocatable_{};
+    bool lazy_{}; // the contents are a mapped file, read them on first use
     PeDirectory exception_directory_, resource_directory_, cli_directory_;
-    std::shared_ptr<const void> file_;
-    std::vector<Segment> segments_;
+    std::shared_ptr<Contents> contents_;
     std::vector<std::uint8_t> page_rights_;
-    std::vector<Relocation> relocations_;
     std::vector<PeImport> imports_;
     std::vector<PeExport> exports_;
     std::size_t first_named_{};

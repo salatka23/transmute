@@ -427,7 +427,8 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     c.br(16);
 
     // The next PC is in Cpu::rip. Nothing else may be live in x9..x17.
-    c.fix19(hub_address, c.mark()); // the ADR field counts words like a B.cond
+    const auto hub = c.mark();
+    c.fix19(hub_address, hub); // the ADR field counts words like a B.cond
     std::vector<std::size_t> exits;
     c.load(11, cpu, offsetof(Cpu, rip));
     c.load(9, cpu, offsetof(Cpu, rflags));
@@ -440,7 +441,7 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     static_assert(offsetof(FastLink, entry) == 8);
     c.and_imm(13, 12, ~link_guest);
     c.rr(0x4b000000, 13, 13, 11);
-    exits.push_back(c.cbnz(13));
+    const auto miss = c.cbnz(13);
     c.extract(13, 12, 1, link_guest_bit);
     c.ldp(14, 15, frame, chain(guest_at));
     c.rr(0x2a000000, 12, 13, 14);
@@ -463,25 +464,77 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     c.stp(13, budget, frame, chain(guest_at));
     c.br(16);
 
+    const auto settle = [&] {
+        c.load(9, frame, offsetof(Frame, state.tag));
+        const auto settled = c.cbz(9);
+        c.mov(0, frame);
+        c.mov(1, cpu);
+        c.load(16, frame, offsetof(Frame, settle));
+        c.call(16);
+        c.fix19(settled, c.mark());
+    };
+    const auto restore_fp = [&] {
+        c.ldp(9, 10, 31, 96);
+        c.emit(0xd51b4409); // msr fpcr, x9
+        c.emit(0xd51b442a); // msr fpsr, x10
+    };
+
+    // The table never holds a service. Check only misses so ordinary
+    // indirect edges pay nothing for the optional callback.
+    c.fix19(miss, c.mark());
+    c.load(9, frame, chain(offsetof(ChainContext, direct_limit)));
+    c.rr(0x6b000000, a64::Code::zr, 11, 9);
+    exits.push_back(c.b_cond(3)); // LO
+    c.load(21, frame, chain(offsetof(ChainContext, service_dispatch))); // survives settle()
+    exits.push_back(c.cbz(21));
+    c.lsr(9, budget, regs::budget_shift);
+    exits.push_back(c.cbz(9));
+    store_pins(c);
+    c.store(budget, frame, chain(offsetof(ChainContext, budget)));
+    settle();
+    restore_fp();
+    c.load(0, frame, chain(offsetof(ChainContext, service_ctx)));
+    c.mov(1, cpu);
+    c.load(2, cpu, offsetof(Cpu, rip));
+    c.call(21);
+    const auto declined = c.cbz(0);
+    sync_fp(c);
+    load_pins(c);
+
+    // A service has already popped the guest stack. Consume the matching
+    // CALL prediction just like RET, without popping RSP a second time.
+    // A tail call or overwritten return address can miss, so use the hub
+    // then. Never start another service without a guest instruction.
+    c.load(11, cpu, offsetof(Cpu, rip));
+    c.load(9, frame, chain(offsetof(ChainContext, direct_limit)));
+    c.rr(0x6b000000, a64::Code::zr, 11, 9);
+    exits.push_back(c.b_cond(2)); // HS
+    c.load(9, cpu, offsetof(Cpu, rflags));
+    const auto service_trap = c.tbnz(9, 8);
+    c.mem(0x39400000, 9, frame, chain(offsetof(ChainContext, return_top)), 1);
+    c.add(16, frame, 9);
+    c.ldp(12, 30, 16, static_cast<int>(chain(offsetof(ChainContext, returns))));
+    c.load(13, frame, chain(guest_at));
+    c.rr(0x2a000000 | (link_guest_bit << 10), 11, 11, 13);
+    c.rr(0x4b000000, 12, 12, 11);
+    c.fix19(c.cbnz(12), hub);
+    c.sub_imm(9, 9, sizeof(ReturnEntry), false);
+    c.mem(0x39000000, 9, frame, chain(offsetof(ChainContext, return_top)), 1);
+    c.ret();
+
     for (auto at : exits) c.fix19(at, c.mark());
     c.fix14(trap_flag, c.mark());
+    c.fix14(service_trap, c.mark());
     c.fix19(leave_address, c.mark());
     store_pins(c);
+    c.fix19(declined, c.mark()); // pins are already in Cpu, x2..x8 are dead
     c.ldp(14, 15, frame, chain(guest_at));
     const auto in_image = c.cbz(14);
     subtotal();
     c.fix19(in_image, c.mark());
     c.store(budget, frame, chain(offsetof(ChainContext, budget)));
-    c.load(9, frame, offsetof(Frame, state.tag));
-    const auto settled = c.cbz(9);
-    c.mov(0, frame);
-    c.mov(1, cpu);
-    c.load(16, frame, offsetof(Frame, settle));
-    c.call(16);
-    c.fix19(settled, c.mark());
-    c.ldp(9, 10, 31, 96);
-    c.emit(0xd51b4409);           // msr fpcr, x9
-    c.emit(0xd51b442a);           // msr fpsr, x10
+    settle();
+    restore_fp();
     for (unsigned r = 19; r < 29; r += 2) c.ldp(r, r + 1, 31, 16 + 8 * static_cast<int>(r - 19));
     c.ldp_post(29, 30, 31, 112);
     c.ret();

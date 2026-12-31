@@ -20,9 +20,17 @@ template<std::size_t N> struct Name {
     }
 };
 
+// A name that starts with "lib" is a library of /usr/lib, "libz.1" for one.
 template<Name Library> void* framework() {
     static void* const handle = [] {
-        const auto path = std::string("/System/Library/Frameworks/") + Library.text + ".framework/" + Library.text;
+        const std::string name = Library.text;
+        const bool plain = name.starts_with("lib");
+        // Foundation supplies the Objective-C classes of CoreFoundation's
+        // objects. Load it before the first of them can exist, as if the
+        // executable linked it.
+        if (!plain && name != "Foundation") framework<"Foundation">();
+        const auto path = plain ? "/usr/lib/" + name + ".dylib"
+                                : "/System/Library/Frameworks/" + name + ".framework/" + name;
         if (auto* library = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL)) return library;
         throw std::runtime_error("cannot load " + path);
     }();

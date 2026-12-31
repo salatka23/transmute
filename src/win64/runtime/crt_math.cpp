@@ -1,8 +1,10 @@
 #include "win64/runtime/crt_math.hpp"
 #include "win64/host/darwin/decimal.hpp"
 #include "win64/runtime/streams.hpp"
+#include "win64/runtime/vm.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <cfenv>
@@ -85,16 +87,36 @@ public:
 // the last field in a page without granting access to the following page.
 // The libraries before the Universal CRT accept d for an exponent, but no
 // hexadecimal, infinite or NaN spellings.
-std::string field(Memory& memory,Va address,unsigned step,bool legacy) {
-    std::string result;
+struct NumericField {
+    std::array<char,128> local;
+    std::string long_field;
+    std::size_t size{};
+
+    void append(char ch) {
+        if (size < local.size()-1) local[size]=ch;
+        else {
+            if (long_field.empty()) long_field.assign(local.data(),size);
+            long_field.push_back(ch);
+        }
+        ++size;
+    }
+    const char* text() {
+        if (!long_field.empty()) return long_field.c_str();
+        local[size]=0;
+        return local.data();
+    }
+};
+
+void field(Memory& memory,Va address,unsigned step,bool legacy,NumericField& result) {
+    GuestReader reader(memory);
     auto read=[&]() -> unsigned {
-        const auto p=address+step*result.size();
-        return step==1 ? memory.read<std::uint8_t>(p) : memory.read<std::uint16_t>(p);
+        const auto p=address+step*result.size;
+        return step==1 ? reader.read<std::uint8_t>(p) : reader.read<std::uint16_t>(p);
     };
     auto ch=read();
     auto take=[&] {
-        if (result.size()>=(1u<<24)) throw std::runtime_error("CRT numeric field too long");
-        result.push_back(static_cast<char>(ch));
+        if (result.size>=(1u<<24)) throw std::runtime_error("CRT numeric field too long");
+        result.append(static_cast<char>(ch));
         ch=read();
     };
     auto folded=[&] { return ch>='A' && ch<='Z' ? ch+32 : ch; };
@@ -102,19 +124,19 @@ std::string field(Memory& memory,Va address,unsigned step,bool legacy) {
     auto sign=[&] { if (ch=='+' || ch=='-') take(); };
     while (ch==' ' || (ch>=9 && ch<=13)) take();
     sign();
-    if (legacy && (folded()=='i' || folded()=='n')) return {};
+    if (legacy && (folded()=='i' || folded()=='n')) return;
     if (folded()=='i' || folded()=='n') {
         const bool nan=folded()=='n';
         for (char c : nan ? Name("nan") : Name("infinity")) {
-            if (folded()!=static_cast<unsigned>(c)) return result;
+            if (folded()!=static_cast<unsigned>(c)) return;
             take();
         }
         if (nan && ch=='(') {
             take();
             while ((folded()>='a' && folded()<='z') || decimal() || ch=='_') take();
-            if (ch==')') result.push_back(')');
+            if (ch==')') result.append(')');
         }
-        return result;
+        return;
     }
     bool hex=false;
     if (ch=='0') {
@@ -127,12 +149,11 @@ std::string field(Memory& memory,Va address,unsigned step,bool legacy) {
     digits();
     if (ch=='.') { take(); digits(); }
     if (folded()==(hex ? 'p' : 'e') || (legacy && folded()=='d')) {
+        if (!hex) ch='e';
         take();
-        if (!hex) result.back()='e';
         sign();
         while (decimal()) take();
     }
-    return result;
 }
 
 template<class T>
@@ -142,9 +163,10 @@ Va parse(Name name,Call& c,Streams& streams,Va teb) {
     const unsigned step=name.starts_with('w') || name=="_wtof" ? 2 : 1;
     host::ParsedNumber<T> number{};
     if (first) {
-        const auto text=field(c.memory,first,step,c.legacy_crt);
-        if constexpr (std::is_same_v<T,float>) number=host::parse_float(text.c_str());
-        else number=host::parse_double(text.c_str());
+        NumericField text;
+        field(c.memory,first,step,c.legacy_crt,text);
+        if constexpr (std::is_same_v<T,float>) number=host::parse_float(text.text());
+        else number=host::parse_double(text.text());
     }
     if (end) c.memory.write(end,first+step*number.consumed);
     // A subnormal result is in range.

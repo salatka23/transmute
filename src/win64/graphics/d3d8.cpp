@@ -190,7 +190,11 @@ struct Runtime::Impl {
         std::vector<Dword> tokens;
         auto read = [&](std::size_t i) {
             if (i >= 1u << 16) throw MemoryFault(function, 4, Read);
-            while (tokens.size() <= i) tokens.push_back(memory.read<Dword>(function + tokens.size() * 4));
+            if (tokens.size() <= i) {
+                const auto start = tokens.size();
+                tokens.resize(i + 1);
+                memory.read(function + start * 4, tokens.data() + start, (i + 1 - start) * 4);
+            }
             return tokens[i];
         };
         read(0);
@@ -229,7 +233,10 @@ struct Runtime::Impl {
             }
             case 4: {                              // D3DVSD_CONST
                 std::vector<std::array<Dword,4>> values((token >> 25) & 0xf);
-                for (auto& row : values) for (auto& v : row) v = next();
+                if (!values.empty()) {
+                    memory.read(address + d.tokens.size() * 4, values.data(), values.size() * 16);
+                    for (const auto& row : values) d.tokens.insert(d.tokens.end(), row.begin(), row.end());
+                }
                 d.constants.emplace_back(token & 0x7f, std::move(values));
                 break;
             }
@@ -304,8 +311,9 @@ struct Runtime::Impl {
     // Builds the core shader. A D3D8 vertex shader names its inputs only by
     // register, so declarations matching create_vertex_shader's are added.
     Va compile(Va device, Shader& shader, bool vertex, const VertexDeclaration* declaration) {
-        std::vector<Dword> tokens{shader.function[0]};
-        if (vertex) tokens[0] = vertex_version | 0x101;
+        std::vector<Dword> tokens;
+        tokens.reserve(shader.function.size() + (declaration ? declaration->inputs.size() * 3 : 0));
+        tokens.push_back(vertex ? vertex_version | 0x101 : shader.function[0]);
         if (declaration)
             for (const auto& input : declaration->inputs) {
                 tokens.push_back(31);              // dcl_texcoord<reg> v<reg>
@@ -557,7 +565,10 @@ struct Runtime::Impl {
             const auto it = d.pixel.find(first);
             return it == d.pixel.end() ? Va(invalid_call) : read_back(it->second.function, c.arg(2), c.arg(3));
         }
-        if (op.ends_with("ShaderConstant")) return core.invoke(std::string(op) + "F", c);
+        if (op == "SetVertexShaderConstant") return core.invoke("SetVertexShaderConstantF", c);
+        if (op == "GetVertexShaderConstant") return core.invoke("GetVertexShaderConstantF", c);
+        if (op == "SetPixelShaderConstant") return core.invoke("SetPixelShaderConstantF", c);
+        if (op == "GetPixelShaderConstant") return core.invoke("GetPixelShaderConstantF", c);
         if (op == "CreateStateBlock" || op == "EndStateBlock") {
             const bool create = op.front() == 'C';
             const auto out = c.arg(create ? 2 : 1);

@@ -15,8 +15,9 @@ namespace transmute::win64 {
 namespace {
 
 using Index = std::uint16_t;
-constexpr Index none = 0xffff, vacant = 0xffff;
+constexpr Index none = 0x7fff, vacant = 0x8000;
 constexpr Va slot_unit = 16;
+static_assert(SmallHeap::limit < vacant && SmallHeap::run_size / slot_unit < none);
 constexpr unsigned class_count = SmallHeap::limit / slot_unit, arena_count = 16;
 unsigned class_of(Va bytes) { return unsigned((std::max<Va>(bytes,1) - 1) / slot_unit); }
 
@@ -35,7 +36,9 @@ struct Run {
     std::atomic<Va> base{};   // zero while unused
     Va slot{};
     Index count{}, used{}, fresh{}, head{none}; // slots from `fresh` on were never used
-    std::vector<Index> sizes, links;            // requested size or vacant; free list
+    // A live slot holds its requested size; a vacant one holds the next
+    // free index with the high bit set. Slots at or above fresh are unused.
+    std::vector<Index> slots;
 };
 struct alignas(128) Arena {
     SpinLock mutex;
@@ -90,20 +93,20 @@ struct SmallHeap::Impl {
     // Calls visit(run, slot index) for an allocated block, under the lock of
     // its arena. A run object keeps its arena for ever, but another thread may
     // have retired the run in the meantime.
-    template<class F> bool with_block(Va address, F visit) const {
-        auto* run = run_at(address);
+    template<class F> bool with_block(Run* run, Va address, F visit) const {
         if (!run) return false;
         std::lock_guard lock(run->arena->mutex);
         const auto base = run->base.load(std::memory_order_relaxed);
         if (base != (address & ~(run_size - 1)) || (address - base) % run->slot) return false;
         const auto index = Index((address - base) / run->slot);
-        if (index >= run->count || run->sizes[index] == vacant) return false;
+        if (index >= run->fresh || (run->slots[index] & vacant)) return false;
         visit(*run,index);
         return true;
     }
 
     void clear(Va address, Va bytes) {
         static constexpr std::array<std::byte,limit> zeros{};
+        // Memory::write already has a single-page direct path.
         if (bytes) memory.write(address,zeros.data(),bytes);
     }
 };
@@ -111,7 +114,7 @@ struct SmallHeap::Impl {
 SmallHeap::SmallHeap(Memory& memory, Va first, Va last) : impl_(std::make_unique<Impl>(memory,first,last)) {}
 SmallHeap::~SmallHeap() = default;
 
-Va SmallHeap::allocate(Va bytes, bool zero) {
+Va SmallHeap::allocate(Va bytes, bool zero, Va preserved) {
     auto& arena = impl_->arenas[own_arena()];
     Va address;
     {
@@ -121,14 +124,14 @@ Va SmallHeap::allocate(Va bytes, bool zero) {
         Index index;
         if (run->head != none) {
             index = run->head;
-            run->head = run->links[index];
+            run->head = run->slots[index] & none;
         } else index = run->fresh++;
-        run->sizes[index] = Index(bytes);
+        run->slots[index] = Index(bytes);
         if (++run->used == run->count) arena.unlink(run);
         address = run->base.load(std::memory_order_relaxed) + index * run->slot;
     }
-    if (zero) {
-        try { impl_->clear(address,bytes); }
+    if (zero && bytes > preserved) {
+        try { impl_->clear(address + preserved,bytes - preserved); }
         catch (...) { release(address); throw; }
     }
     return address;
@@ -142,13 +145,12 @@ void SmallHeap::add(Va base, Va bytes) {
         run = arena.spare.back();
         arena.spare.pop_back();
     } else run = &arena.runs.emplace_back();
-    run->arena = &arena;
+    if (!run->arena) run->arena = &arena;
     run->slot = (class_of(bytes) + 1) * slot_unit;
     run->count = Index(run_size / run->slot);
     run->used = run->fresh = 0;
     run->head = none;
-    run->sizes.assign(run->count,vacant);
-    run->links.assign(run->count,none);
+    if (run->slots.size() < run->count) run->slots.resize(run->count);
     run->base.store(base,std::memory_order_relaxed);
     arena.link(run);
     impl_->cell(base).store(run,std::memory_order_release);
@@ -157,17 +159,20 @@ void SmallHeap::add(Va base, Va bytes) {
 bool SmallHeap::owns(Va address) const { return impl_->run_at(address) != nullptr; }
 
 std::optional<Va> SmallHeap::size(Va address) const {
-    std::optional<Va> result;
-    impl_->with_block(address,[&](const Run& run, Index index) { result = run.sizes[index]; });
+    auto* owner = impl_->run_at(address);
+    if (!owner) return std::nullopt;
+    Va result = ~Va{};
+    impl_->with_block(owner,address,[&](const Run& run, Index index) { result = run.slots[index]; });
     return result;
 }
 
 SmallHeap::Released SmallHeap::release(Va address) {
     Released result;
-    result.valid = impl_->with_block(address,[&](Run& run, Index index) {
+    auto* owner = impl_->run_at(address);
+    result.owned = owner != nullptr;
+    result.valid = impl_->with_block(owner,address,[&](Run& run, Index index) {
         auto& arena = *run.arena;
-        run.sizes[index] = vacant;
-        run.links[index] = run.head;
+        run.slots[index] = vacant | run.head;
         run.head = index;
         if (run.used-- == run.count) arena.link(&run);
         // Keep one run of each size for the next allocation.
@@ -180,16 +185,17 @@ SmallHeap::Released SmallHeap::release(Va address) {
     return result;
 }
 
-bool SmallHeap::resize(Va address, Va bytes, bool zero) {
+bool SmallHeap::resize(Va address, Va bytes, bool zero, Va& old_size) {
     bool fits = false;
-    Va old{};
-    impl_->with_block(address,[&](Run& run, Index index) {
+    old_size = ~Va{};
+    impl_->with_block(impl_->run_at(address),address,[&](Run& run, Index index) {
+        old_size = run.slots[index];
         if (bytes > run.slot) return;
+        // Keep the original size if clearing the tail faults.
+        if (zero && bytes > old_size) impl_->clear(address + old_size,bytes - old_size);
+        run.slots[index] = Index(bytes);
         fits = true;
-        old = run.sizes[index];
-        run.sizes[index] = Index(bytes);
     });
-    if (fits && zero && bytes > old) impl_->clear(address + old,bytes - old);
     return fits;
 }
 
@@ -203,16 +209,17 @@ void SmallHeap::walk(Va address, const std::function<void(const Slot&)>& visit) 
         base = run->base.load(std::memory_order_relaxed);
         slot = run->slot;
         if (base != address) return;
-        sizes = run->sizes;
+        sizes.assign(run->slots.begin(),run->slots.begin()+run->fresh);
+        sizes.resize(run->count,vacant);
     }
     for (std::size_t i = 0; i < sizes.size();) {
-        if (sizes[i] != vacant) {
+        if (!(sizes[i] & vacant)) {
             visit({base + i * slot,sizes[i],slot});
             ++i;
             continue;
         }
         const auto start = i;
-        while (i < sizes.size() && sizes[i] == vacant) ++i;
+        while (i < sizes.size() && (sizes[i] & vacant)) ++i;
         visit({base + start * slot,std::nullopt,(i - start) * slot});
     }
 }

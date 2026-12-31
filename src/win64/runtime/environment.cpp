@@ -15,8 +15,8 @@ namespace {
 
 using Text = std::u16string;
 using View = std::u16string_view;
-struct Variable { Text name, value; };
-using Variables = std::map<Text, Variable>;
+struct Variable { Text name, value; std::string narrow; };
+using Variables = std::map<Text, Variable, std::less<>>;
 constexpr std::size_t max_units = Environment::max_block_units;
 constexpr std::size_t max_variable = 32767;
 constexpr std::string_view names[] = {
@@ -36,13 +36,54 @@ constexpr View defaults[] = {
     u"USERNAME=Transmute", u"USERPROFILE=C:\\Users\\Transmute", u"windir=C:\\Windows"
 };
 
-void validate(View name, View value, bool drive = false) {
+void validate(View name, bool drive = false) {
     if (name.empty() || (name.find(u'=') != name.npos && !drive))
         throw FileError(87, "invalid environment name");
-    if (name.size() > max_variable || value.size() > max_variable)
+    if (name.size() > max_variable)
         throw FileError(206, "environment variable too long");
-    (void)utf8(name);
-    (void)utf8(value);
+    if (std::ranges::any_of(name, [](char16_t ch) { return ch >= 0xd800 && ch <= 0xdfff; }))
+        (void)utf8(name);
+}
+
+// Keep the bytes already produced by validation for GetEnvironmentVariableA.
+std::string validated_value(View value) {
+    if (value.size() > max_variable) throw FileError(206, "environment variable too long");
+    return utf8(value);
+}
+
+auto lookup(const Variables& variables, View name) {
+    std::array<char16_t, 64> key;
+    if (name.size() > key.size()) return variables.find(fold_case(name));
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        const auto ch = name[i];
+        if (ch >= 128) return variables.find(fold_case(name));
+        key[i] = ch >= u'A' && ch <= u'Z' ? ch + 32 : ch;
+    }
+    return variables.find(View(key.data(), name.size()));
+}
+
+// Most names, unlike values, fit on a single page and in this buffer.
+// Fall back to the ordinary reader for longer names and UTF-8 decoding.
+std::optional<View> short_name(Memory& memory, Va address, bool wide, std::array<char16_t,64>& name) {
+    if (!address) return std::nullopt;
+    const auto left = page_size - address % page_size;
+    if (wide) {
+        const auto count = std::min<std::size_t>(name.size(),left/2);
+        if (!count) return std::nullopt;
+        memory.read(address,name.data(),count*2);
+        if (const auto* end = std::char_traits<char16_t>::find(name.data(),count,0))
+            return View(name.data(),end-name.data());
+        return std::nullopt;
+    }
+    std::array<unsigned char,64> bytes;
+    const auto count = std::min<std::size_t>(bytes.size(),left);
+    memory.read(address,bytes.data(),count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (bytes[i] >= 128) return std::nullopt;
+        if (!bytes[i]) return View(name.data(),i);
+        name[i] = bytes[i];
+    }
+    return std::nullopt;
 }
 
 void insert(Variables& variables, View entry) {
@@ -53,8 +94,8 @@ void insert(Variables& variables, View entry) {
     const auto name = entry.substr(0, at), value = entry.substr(at + 1);
     const bool drive = name.size() == 3 && name.front() == u'=' && name.back() == u':' &&
         ((name[1] >= u'A' && name[1] <= u'Z') || (name[1] >= u'a' && name[1] <= u'z'));
-    validate(name, value, drive);
-    variables.insert_or_assign(fold_case(name), Variable{Text(name), Text(value)});
+    validate(name, drive);
+    variables.insert_or_assign(fold_case(name), Variable{Text(name), Text(value), validated_value(value)});
 }
 
 Variables parse(View block) {
@@ -72,7 +113,8 @@ Variables parse(View block) {
 Text encode(const Variables& variables) {
     Text result;
     for (const auto& item : variables) {
-        const auto& [name, value] = item.second;
+        const auto& name = item.second.name;
+        const auto& value = item.second.value;
         if (result.size() + name.size() + value.size() + 3 > max_units)
             throw FileError(8, "guest environment too large");
         result += name;
@@ -111,7 +153,7 @@ Text expand(View source, const Variables& variables) {
         auto last = source.find(u'%', first + 1);
         if (last == source.npos) break;
         result += source.substr(0, first);
-        auto it = variables.find(fold_case(source.substr(first + 1, last - first - 1)));
+        auto it = lookup(variables, source.substr(first + 1, last - first - 1));
         if (it == variables.end()) result += source.substr(first, last - first + 1);
         else result += it->second.value;
         if (result.size() > max_units) throw FileError(8, "expanded environment too large");
@@ -194,27 +236,20 @@ struct Environment::Impl {
             snapshots.erase(it);
             return 1;
         }
-        auto name = text(0);
-        const bool expanding = service.starts_with("ExpandEnvironmentStrings");
-        if (!expanding) validate(name, {});
-        auto key = fold_case(name);
         if (service.starts_with("SetEnvironmentVariable")) {
+            auto name = text(0);
+            validate(name);
+            auto key = fold_case(name);
             auto next = variables;
             if (call.arg(1)) {
                 auto value = text(1);
-                validate(name, value);
-                next.insert_or_assign(std::move(key), Variable{std::move(name), std::move(value)});
+                auto narrow = validated_value(value);
+                next.insert_or_assign(std::move(key), Variable{std::move(name), std::move(value), std::move(narrow)});
             } else if (!next.erase(key)) throw FileError(203, "environment variable absent");
             publish(std::move(next));
             return 1;
         }
-        Text value;
-        if (expanding) value = expand(name, variables);
-        else {
-            auto found = variables.find(key);
-            if (found == variables.end()) throw FileError(203, "environment variable absent");
-            value = found->second.value;
-        }
+        const bool expanding = service.starts_with("ExpandEnvironmentStrings");
         auto copy = [&](const auto& data) -> Va {
             const auto need = data.size() + 1;
             if (static_cast<std::uint32_t>(call.arg(2)) < need) return need;
@@ -222,7 +257,21 @@ struct Environment::Impl {
             if (data.empty()) call.error(0);
             return expanding ? need : data.size();
         };
-        return wide ? copy(value) : copy(utf8(value));
+        if (expanding) {
+            const auto value = expand(text(0), variables);
+            return wide ? copy(value) : copy(utf8(value));
+        }
+        std::array<char16_t,64> local;
+        const auto captured = short_name(memory,call.arg(0),wide,local);
+        const auto storage = captured ? Text{} : text(0);
+        const auto name = captured.value_or(storage);
+        validate(name);
+        const auto found = lookup(variables, name);
+        if (found == variables.end()) {
+            call.error(203);
+            return 0;
+        }
+        return wide ? copy(found->second.value) : copy(found->second.narrow);
     }
 };
 
@@ -246,7 +295,7 @@ Text Environment::expand_strings(View source) const {
 
 std::optional<Text> Environment::get(View name) const {
     std::lock_guard lock(impl_->mutex);
-    auto it = impl_->variables.find(fold_case(name));
+    auto it = lookup(impl_->variables, name);
     if (it == impl_->variables.end()) return std::nullopt;
     return it->second.value;
 }

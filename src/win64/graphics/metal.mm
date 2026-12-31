@@ -16,7 +16,7 @@
 #include <mutex>
 #include <stdexcept>
 
-#include "win64/runtime/darwin_framework.hpp"
+#include "win64/runtime/foundation.hpp"
 
 namespace transmute::win64::metal {
 
@@ -542,11 +542,11 @@ vertex ClearOut tm_clear_vertex(uint id [[vertex_id]], constant float4& value [[
 }
 fragment float4 tm_clear_pixel(constant float4& color [[buffer(0)]]) { return color; }
 )";
-        clears = [device newLibraryWithSource:@(source) options:nil error:&error];
+        clears = [device newLibraryWithSource:[TM_CLASS(Foundation, NSString) stringWithUTF8String:source] options:nil error:&error];
         if (!clears) throw std::runtime_error("Metal clear library unavailable");
     }
-    desc.vertexFunction = [clears newFunctionWithName:@"tm_clear_vertex"];
-    if (color) desc.fragmentFunction = [clears newFunctionWithName:@"tm_clear_pixel"];
+    desc.vertexFunction = [clears newFunctionWithName:TM_STRING("tm_clear_vertex")];
+    if (color) desc.fragmentFunction = [clears newFunctionWithName:TM_STRING("tm_clear_pixel")];
 }
 
 id<MTLRenderPipelineState> Queue::Impl::pipeline(const PipelineKey& key) {
@@ -1025,8 +1025,8 @@ std::optional<std::uint64_t> Queue::copy_buffer(const Vertices& dst, unsigned to
 
 Shader Queue::compile(std::string_view source, Stage stage) {
     @autoreleasepool {
-        auto* text = [[NSString alloc] initWithBytes:source.data() length:source.size()
-                                           encoding:NSUTF8StringEncoding];
+        NSString* text = [[TM_CLASS(Foundation, NSString) alloc] initWithBytes:source.data() length:source.size()
+                                                                     encoding:NSUTF8StringEncoding];
         if (!text) throw std::invalid_argument("invalid generated MSL");
         NSError* error = nil;
         // DXBC observes NaNs, signed zero, and separate instructions.
@@ -1042,8 +1042,8 @@ Shader Queue::compile(std::string_view source, Stage stage) {
             throw std::runtime_error(detail ? detail : "Metal shader compilation failed");
         }
         auto function = std::make_shared<Function>();
-        auto* name = stage == Stage::Vertex ? @"tm_vertex" :
-                     stage == Stage::Fragment ? @"tm_pixel" : @"tm_compute";
+        auto* name = stage == Stage::Vertex ? TM_STRING("tm_vertex") :
+                     stage == Stage::Fragment ? TM_STRING("tm_pixel") : TM_STRING("tm_compute");
         function->object = [library newFunctionWithName:name];
         if (!function->object) throw std::runtime_error("generated Metal function unavailable");
         if (stage == Stage::Compute) {

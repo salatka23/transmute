@@ -23,14 +23,13 @@
 namespace transmute::win64 {
 
 namespace {
-// Unguarded image loops may enter one block per guest instruction. Leave
-// room in x28's low half for the increment of the first refused entry.
+// Unguarded image loops may enter one block per guest instruction.
 // The dispatcher polls for attention and stop between bounded grants.
 // A dispatch always runs its first block, even with a zero limit.
 const Va chain_flat_limit = [] {
     const char* v = std::getenv("TRANSMUTE_CHAIN_LIMIT");
     return v ? std::min(static_cast<Va>(std::strtoull(v, nullptr, 0)), jit::regs::max_chain_blocks)
-             : jit::regs::max_chain_blocks - 1;
+             : jit::regs::default_chain_limit;
 }();
 // Only guards count hops, so setting this gives every block one.
 const bool chain_hops_set = std::getenv("TRANSMUTE_CHAIN_HOPS") != nullptr;
@@ -98,8 +97,8 @@ class Engine::Translator {
     const std::atomic<Va>& revision{memory.code_revision()};
     // Each translator starts empty. Short-lived workers use a small
     // slice of the process mapping, while hot threads keep more code.
-    // Keep the 16 MiB per-engine maximum without reserving it up front.
-    static constexpr unsigned slab_bytes=2*1024*1024, max_slabs=8;
+    // Grow on demand up to 96 MiB. Untouched pages remain uncommitted.
+    static constexpr unsigned slab_bytes=8*1024*1024, max_slabs=12;
     struct Slab {
         std::unique_ptr<JitArena> code;
         std::vector<Va> sites;
@@ -137,6 +136,9 @@ class Engine::Translator {
     jit::NativeFrame native{jit::frame(memory,failure,0),{}};
     jit::Frame& frame{native.frame};
     jit::ChainContext& chain{native.chain};
+    Service service;
+    std::exception_ptr service_error;
+    bool yield_service{};
     // Blocks without a guard have been validated for this state of the image.
     Va image_revision{};
     bool image_ordered{};
@@ -180,9 +182,6 @@ class Engine::Translator {
     // C++ sees what a service call did to it, see sweep_images().
     bool needs_guard(const Block& b) const {
         constexpr unsigned writable = Write|Guard;
-        // An explicit maximal grant can retire 65535 one-instruction
-        // blocks. Refuse the next such block before x28's increment carries.
-        if (chain_flat_limit == jit::regs::max_chain_blocks && b.length == 1) return true;
         return b.guest_allocation || chain_hops_set || !frame.flat_base || (b.rights & writable) ||
             (b.last && (memory.rights(b.last) & writable));
     }
@@ -356,17 +355,22 @@ class Engine::Translator {
         return true;
     }
 
-    void next_slab() {
+    bool grow_slab() {
         if (slabs.size()<max_slabs) {
             try {
                 slabs.push_back({std::make_unique<JitArena>(slab_bytes),{}});
                 current_slab=static_cast<unsigned>(slabs.size()-1);
-                return;
+                return true;
             } catch (const JitArena::Exhausted&) {
                 if (slabs.empty()) throw;
-                // Another worker needs the mapping. Reuse our own code.
+                // Another worker needs the mapping.
             }
         }
+        return false;
+    }
+
+    void next_slab() {
+        if (grow_slab()) return;
         // No generated entry is active when the dispatcher calls publish.
         // A PC can have been retranslated since it entered this slab.
         if (profile) ++counters.slab_recycles;
@@ -427,20 +431,86 @@ class Engine::Translator {
         return block;
     }
 
-    // A view offers its image on the first disk hit. Keep the whole batch
-    // in the current slab: speculative work must never evict running code.
+    struct Pending {
+        Va pc;
+        Block block;
+        std::vector<std::uint32_t> storage;
+        jit::LinkedBlock linked;
+        bool guarded{};
+    };
+
+    void publish_batch(std::vector<Pending>& pending, Va pc, Block*& first) {
+        auto& slab = slabs[current_slab];
+        slab.sites.reserve(slab.sites.size()+pending.size());
+        cache.reserve(cache.size()+pending.size());
+        inbound.reserve(inbound.size()+pending.size());
+        std::vector<std::span<const std::uint32_t>> words;
+        std::vector<std::span<const host::GuardFaultSite>> faults;
+        std::vector<const void*> entries(pending.size());
+        words.reserve(pending.size());
+        faults.reserve(pending.size());
+        for (auto& item : pending) {
+            auto& b = item.block;
+            b.slab = static_cast<std::uint8_t>(current_slab);
+            if (item.linked.code.empty()) {
+                words.push_back(item.storage);
+            } else {
+                item.guarded = prepare_link(b,item.linked);
+                if (b.direct_index) {
+                    const auto offset = static_cast<std::size_t>(item.linked.code.data()-item.storage.data());
+                    item.storage[offset+jit::guard_index_word] |= std::uint32_t{b.direct_index} << 5;
+                }
+                words.push_back(item.linked.code);
+            }
+            faults.push_back(item.linked.faults);
+        }
+        slab.code->publish_batch(words,entries,faults);
+        for (std::size_t i = 0; i < pending.size(); ++i) {
+            auto& item = pending[i];
+            auto& b = item.block;
+            counters.code_bytes += words[i].size_bytes();
+            if (!current(b,item.pc)) {
+                drop_direct_index(b);
+                continue;
+            }
+            if (item.linked.code.empty()) b.entry = std::bit_cast<jit::Entry>(entries[i]);
+            else set_entry(b,entries[i],item.guarded);
+            slab.sites.push_back(item.pc);
+            auto& cached = cache.try_emplace(item.pc,std::move(b)).first->second;
+            if (item.pc == pc) first = &cached;
+            update_fast_link(item.pc,cached);
+            connect(item.pc,cached);
+            ++counters.persistent_hits;
+        }
+        apply_patches();
+    }
+
+    // A view offers its image once. Publish one slab at a time and keep
+    // earlier batches linked. Speculation may grow the cache, never recycle it.
     Block* preload(Va pc, Va remaining) {
-        struct Pending {
-            Va pc;
-            Block block;
-            std::vector<std::uint32_t> storage;
-            jit::LinkedBlock linked;
-            bool guarded{};
-        };
         const auto start = profile ? Profiler::now() : 0;
         const auto ordered = memory.ordered();
         std::vector<Pending> pending;
         auto end = slabs.empty() ? std::size_t{} : slabs[current_slab].code->used();
+        Block* first = nullptr;
+        Va publish_ns = 0;
+        const auto flush = [&] {
+            if (pending.empty()) return true;
+            if (image_revision != memory.image_revision()->load(std::memory_order_acquire) ||
+                ordered != memory.ordered()) {
+                pending.clear();
+                return false;
+            }
+            const auto publishing = profile ? Profiler::now() : 0;
+            if (slabs.empty()) grow_slab();
+            publish_batch(pending,pc,first);
+            pending.clear();
+            if (profile) {
+                ++counters.arena_publishes;
+                publish_ns += Profiler::now() - publishing;
+            }
+            return true;
+        };
         const auto candidate = [&](Va at, jit::CachedBlock&& hit) {
             // A refused first entry leaves the image for a later hit.
             // Refusing a sibling only skips that particular translation.
@@ -471,71 +541,23 @@ class Engine::Translator {
             jit::LinkedBlock linked;
             if (jit::has_chain_meta(hit.words)) linked = jit::linked_block(hit.words);
             const auto bytes = linked.code.empty() ? hit.words.size()*sizeof(hit.words[0]) : linked.code.size_bytes();
-            const auto next = ((end + 15) & ~std::size_t{15}) + bytes;
-            if (next > slab_bytes) return false;
-            end = next;
+            if (bytes > slab_bytes) return sibling;
+            end = (end + 15) & ~std::size_t{15};
+            if (end + bytes > slab_bytes) {
+                if (!flush() || !grow_slab()) return false;
+                end = 0;
+            }
+            end += bytes;
             if (profile) counters.guest_code_bytes += hit.source.size();
             pending.push_back({at,std::move(block),std::move(hit.words),std::move(linked)});
             return true;
         };
         // Keep the visitor on the stack, including on cold cache misses.
         persistent->preload(pc,ordered,std::cref(candidate));
-        if (pending.empty()) return nullptr;
-        if (image_revision != memory.image_revision()->load(std::memory_order_acquire) ||
-            ordered != memory.ordered()) {
-            sweep_images();
-            return nullptr;
-        }
-        const auto publishing = profile ? Profiler::now() : 0;
-        if (slabs.empty()) next_slab();
-        auto& slab = slabs[current_slab];
-        slab.sites.reserve(slab.sites.size()+pending.size());
-        cache.reserve(cache.size()+pending.size());
-        inbound.reserve(inbound.size()+pending.size());
-        std::vector<std::span<const std::uint32_t>> words;
-        std::vector<std::span<const host::GuardFaultSite>> faults;
-        std::vector<const void*> entries(pending.size());
-        words.reserve(pending.size());
-        faults.reserve(pending.size());
-        for (auto& item : pending) {
-            auto& b = item.block;
-            b.slab = static_cast<std::uint8_t>(current_slab);
-            if (item.linked.code.empty()) {
-                words.push_back(item.storage);
-            } else {
-                item.guarded = prepare_link(b,item.linked);
-                if (b.direct_index) {
-                    const auto offset = static_cast<std::size_t>(item.linked.code.data()-item.storage.data());
-                    item.storage[offset+jit::guard_index_word] |= std::uint32_t{b.direct_index} << 5;
-                }
-                words.push_back(item.linked.code);
-            }
-            faults.push_back(item.linked.faults);
-        }
-        slab.code->publish_batch(words,entries,faults);
-        Block* first = nullptr;
-        for (std::size_t i = 0; i < pending.size(); ++i) {
-            auto& item = pending[i];
-            auto& b = item.block;
-            counters.code_bytes += words[i].size_bytes();
-            if (!current(b,item.pc)) {
-                drop_direct_index(b);
-                continue;
-            }
-            if (item.linked.code.empty()) b.entry = std::bit_cast<jit::Entry>(entries[i]);
-            else set_entry(b,entries[i],item.guarded);
-            slab.sites.push_back(item.pc);
-            auto& cached = cache.try_emplace(item.pc,std::move(b)).first->second;
-            if (item.pc == pc) first = &cached;
-            update_fast_link(item.pc,cached);
-            connect(item.pc,cached);
-            ++counters.persistent_hits;
-        }
-        apply_patches();
+        flush();
         if (profile) {
-            ++counters.arena_publishes;
-            counters.decode_lower_ns += publishing - start;
-            counters.publish_ns += Profiler::now() - publishing;
+            counters.decode_lower_ns += Profiler::now() - start - publish_ns;
+            counters.publish_ns += publish_ns;
         }
         // A writer could have invalidated an early member while we linked
         // later ones. Disconnect it before entering any unguarded target.
@@ -721,6 +743,11 @@ public:
 
     void attach(jit::CodeCache& store) { persistent=&store; }
 
+    void bind_services(Service handler) {
+        service = std::move(handler);
+        chain.service_ctx = this;
+    }
+
     bool run(Cpu& cpu, Va remaining, Va service_limit) {
         if (profile) probe = {&counters,plain_flags};
         // A caller without a limit runs one block and never links.
@@ -794,6 +821,31 @@ public:
     }
 
 private:
+    static Va dispatch_service(void* context, Cpu* cpu, Va pc) noexcept {
+        auto& self = *static_cast<Translator*>(context);
+        auto& chain = self.chain;
+        if (self.frame.failed || chain.guard_fault ||
+            ((chain_hops_set || !self.frame.flat_base || chain.guest) &&
+             self.blocks_entered() >= chain.hop_limit)) return 0;
+        // A service may touch arbitrary guest memory. Drop any retained
+        // operand lock and retire all TLB pointers protected by that lock.
+        if (self.frame.batch->held()) {
+            self.frame.batch->release();
+            chain.tlb_tag_hi = self.next_tlb_tag_hi();
+        }
+        try {
+            if (self.service(*cpu,pc) &&
+                self.image_revision == self.memory.image_revision()->load(std::memory_order_acquire) &&
+                self.image_ordered == self.memory.ordered()) return 1;
+        } catch (...) {
+            self.service_error = std::current_exception();
+        }
+        // Even a completed call can require a poll or an image sweep.
+        // Do not let dispatch() reenter the chain on its return PC.
+        self.yield_service = true;
+        return 0;
+    }
+
     void run_native_chain(Cpu& cpu, const Block& first) {
         const auto& stubs=jit::chain_stubs();
         chain.direct_revisions = direct_revisions.data();
@@ -823,6 +875,7 @@ private:
             if (const auto found = cache.find(chain.guard_fault); found != cache.end()) retire(found);
             apply_patches();
         }
+        if (service_error) throw ServiceFailure{std::exchange(service_error,{})};
         if (failure) {
             frame.failed = 0;
             std::rethrow_exception(std::exchange(failure, {}));
@@ -853,13 +906,13 @@ private:
         // Blocks do not test TF. Only POPF sets it in generated code, and that
         // returns to the dispatcher.
         const bool single = !service_limit || (cpu.rflags & 0x100);
+        yield_service = false;
+        chain.direct_limit = service_limit;
+        chain.service_dispatch = !single && service ? dispatch_service : nullptr;
         const auto grant = [&](Va instructions, Va blocks) {
             chain.budget = (instructions << jit::regs::budget_shift) | blocks;
         };
         chain.hop_limit = single ? 1 : flat ? chain_flat_hops : 32;
-        if (!single && flat && !chain_hops_set && !first.guest_allocation &&
-            chain_flat_limit == jit::regs::max_chain_blocks)
-            chain.hop_limit = jit::regs::max_chain_blocks;
         chain.tlb_tag_hi = next_tlb_tag_hi();
 
         if (first.code) {
@@ -871,7 +924,7 @@ private:
             grant(limit - used, 1);
         }
 
-        while (blocks_entered() < chain.hop_limit && instructions_left() && cpu.rip < service_limit &&
+        while (!yield_service && blocks_entered() < chain.hop_limit && instructions_left() && cpu.rip < service_limit &&
                !(cpu.rflags & 0x100)) {
             if (flat && access.held()) {
                 access.release();
@@ -959,6 +1012,10 @@ Engine::~Engine() = default;
 void Engine::attach(jit::CodeCache& cache) {
     if (!jit_) throw std::logic_error("a persistent code cache requires the JIT");
     jit_->attach(cache);
+}
+
+void Engine::bind_services(Service service) {
+    if (jit_) jit_->bind_services(std::move(service));
 }
 
 void Engine::step(Cpu& cpu, Va remaining, Va service_limit) try {

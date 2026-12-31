@@ -40,7 +40,8 @@ Word ntstatus(Word error,bool regular) {
     }
 }
 
-std::u16string object_path(std::u16string_view name,bool relative) {
+void object_path(std::u16string& path,bool relative) {
+    std::u16string_view name(path);
     if (name.find(u'/')!=name.npos) throw Status{bad_path};
     if (relative) {
         if (name.front()==u'\\' || name.find(u':')!=name.npos) throw Status{bad_path};
@@ -69,7 +70,9 @@ std::u16string object_path(std::u16string_view name,bool relative) {
             part.find(u':')!=part.npos) throw Status{bad_name};
         rest.remove_prefix(sep==rest.npos ? rest.size() : sep+1);
     }
-    return relative ? std::u16string(name) : u"C:\\"+std::u16string(name);
+    // Both absolute prefixes are longer than the drive spelling. Keep
+    // the captured buffer, including for a relative open under a root.
+    if (!relative) path.replace(0,path.size()-name.size(),u"C:\\");
 }
 
 } // namespace
@@ -117,7 +120,7 @@ Va nt_open_call(Files& files,std::string_view name,Call& c,Word access,
     try {
         if (output<result+16 && result<output+8) throw Status{invalid};
         auto object=nt_object_name(c.memory,c.arg(2));
-        object.path=object_path(object.path,object.root!=0);
+        object_path(object.path,object.root!=0);
         if (access & 0x02000000u) access=(access & ~0x02000000u)|0x1f01ffu; // MAXIMUM_ALLOWED
         const Word share=Word(c.arg(create ? 6 : 4));
         const Word disposition=create ? Word(c.arg(7)) : 1;

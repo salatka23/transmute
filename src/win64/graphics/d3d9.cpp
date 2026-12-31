@@ -27,12 +27,11 @@ namespace {
 using Name = std::string_view;
 
 // HRESULTs.
-constexpr Dword ok = 0, false_result = 1, not_implemented = 0x80004001, no_interface = 0x80004002;
+constexpr Dword ok = 0, not_implemented = 0x80004001, no_interface = 0x80004002;
 constexpr Dword invalid_call = 0x8876086c, not_available = 0x8876086a, not_found = 0x88760866;
 constexpr Dword device_lost = 0x88760868, device_not_reset = 0x88760869;
-constexpr Dword more_data = 0x88760867, out_of_video_memory = 0x8876017c, was_still_drawing = 0x8876021c;
-constexpr Dword no_autogen = 0x0876086f, invalid_arg = 0x80070057, out_of_memory = 0x8007000e;
-constexpr Dword wrong_texture_format = 0x88760818;
+constexpr Dword more_data = 0x88760867;
+constexpr Dword no_autogen = 0x0876086f, out_of_memory = 0x8007000e;
 
 struct Error { Dword code; };
 
@@ -124,6 +123,13 @@ constexpr FormatInfo formats[] = {
 };
 
 const FormatInfo* format_info(Dword code) {
+    static constexpr auto by_code = [] {
+        std::array<const FormatInfo*, A32B32G32R32F + 1> table{};
+        for (const auto& f : formats) if (f.code < table.size()) table[f.code] = &f;
+        return table;
+    }();
+    if (code < by_code.size()) return by_code[code];
+    // FOURCC values are sparse.
     for (const auto& f : formats) if (f.code == code) return &f;
     return nullptr;
 }
@@ -472,7 +478,6 @@ enum : unsigned {
     SampMipMapLodBias, SampMaxMipLevel, SampMaxAnisotropy, SampSrgbTexture, SampElementIndex, SampDmapOffset
 };
 
-constexpr std::array<unsigned,1> none_list{0};
 // State partitions used by D3DSBT_PIXELSTATE and D3DSBT_VERTEXSTATE.
 constexpr unsigned pixel_render_states[] = {
     RsZEnable, RsFillMode, RsShadeMode, RsZWriteEnable, RsAlphaTestEnable, RsLastPixel, RsSrcBlend, RsDestBlend,
@@ -501,17 +506,6 @@ constexpr unsigned pixel_stage_states[] = {
     TssAlphaArg0, TssResultArg, TssConstant
 };
 constexpr unsigned vertex_stage_states[] = {TssTexCoordIndex, TssTextureTransformFlags};
-
-bool valid_render_state(unsigned state) {
-    static const std::bitset<256> valid = [] {
-        std::bitset<256> v;
-        for (auto s : pixel_render_states) v.set(s);
-        for (auto s : vertex_render_states) v.set(s);
-        v.set(RsDebugMonitorToken);
-        return v;
-    }();
-    return state < 256 && valid.test(state);
-}
 
 constexpr unsigned sampler_slots = 21; // 0-15 pixel, 16 displacement map, 17-20 vertex
 std::optional<unsigned> sampler_slot(Dword sampler) {
@@ -699,7 +693,7 @@ public:
     metal::Shader get(const Link& link, const State& state, Compile compile) {
         for (auto it = entries.begin(); it != entries.end(); ++it) {
             if (it->link != link || it->state != state) continue;
-            entries.splice(entries.begin(),entries,it);
+            if (it != entries.begin()) entries.splice(entries.begin(),entries,it);
             return entries.front().shader;
         }
         auto shader = compile();
@@ -765,7 +759,7 @@ struct Object {
     Dword lock_flags{}, lock_count{};
     Rect lock_rect{};
     Box lock_box{};
-    bool dirty{};
+    Dword dirty_begin{}, dirty_end{};
     bool fresh{};                      // managed, and never drawn: every change counts
     Rect dirty_rect{};                 // system-memory textures: changes UpdateTexture has not copied
     bool dc{}, lockable{true}, counted{};
@@ -777,7 +771,7 @@ struct Object {
     metal::Vertices buffer;
     // Other objects.
     std::vector<Element> elements;
-    std::unique_ptr<ShaderData> shader;
+    std::shared_ptr<ShaderData> shader;
     std::unique_ptr<BlockData> block;
     std::unique_ptr<DeviceData> data;
     std::unique_ptr<Chain> chain;
@@ -859,12 +853,6 @@ std::vector<Element> fvf_elements(Dword fvf) {
     return e;
 }
 
-Dword fvf_size(Dword fvf) {
-    Dword size = 0;
-    for (const auto& e : fvf_elements(fvf)) size = std::max<Dword>(size, e.offset + element_size(e.type));
-    return size;
-}
-
 // Recover an FVF code from a declaration when one exists.
 Dword elements_fvf(const std::vector<Element>& elements) {
     Dword fvf = 0;
@@ -935,11 +923,12 @@ bool trace_enabled() {
 struct Runtime::Impl {
     Host host;
     Memory& memory;
-    std::map<Va, Object> objects;
+    std::unordered_map<Va, Object> objects;
     std::array<std::array<Va, KindCount>, std::size_t(Api::Count)> tables{};
     std::array<Front, std::size_t(Api::Count)> fronts;
     Va scratch{};
     std::unordered_map<std::string, metal::Shader> shaders;
+    std::array<std::shared_ptr<ShaderData>, 16> recent_shaders;
     ShaderVariants<VertexLink, FixedVertex> fixed_vertices;
     ShaderVariants<PixelLink, FixedPixel> fixed_pixels;
     std::map<std::array<Dword,8>, metal::Sampling> samplers;
@@ -967,6 +956,7 @@ struct Runtime::Impl {
         const auto names = front.methods ? front.methods(kind) : methods(kind);
         const std::string prefix(front.methods ? front.prefix : "D3D9.");
         std::vector<Va> entries;
+        entries.reserve(names.size());
         for (auto name : names) entries.push_back(host.register_service(prefix + std::string(name)));
         const auto p = allocate(entries.size() * sizeof(Va));
         memory.write(p, entries.data(), entries.size() * sizeof(Va));
@@ -1577,6 +1567,20 @@ struct Runtime::Impl {
         queue().copy_region(loc.owner->image, {loc.level, loc.layer, 0, 0}, plain, {}, s.width, s.height);
     }
 
+    // For synchronous uploads only. A single checked page (including a
+    // guard or alias) sends the entire range through Memory::read.
+    std::span<const std::byte> upload_bytes(Va address, std::size_t size, std::vector<std::byte>& scratch_bytes) {
+        const auto flat = memory.flat();
+        if (flat.base && flat.table && size && address < flat_span && size <= flat_span - address) {
+            const auto first = address / page_size, last = (address + size - 1) / page_size;
+            if (std::all_of(flat.table + first, flat.table + last + 1, [](auto page) { return page & fast_read; }))
+                return {flat.base + address, size};
+        }
+        scratch_bytes.resize(size);
+        memory.read(address, scratch_bytes.data(), size);
+        return scratch_bytes;
+    }
+
     // Writes or reads one 2D subresource between guest D3D layout and storage.
     void upload_level(Object& o, const metal::Image& image, Dword level, Dword layer, Va source, Dword pitch) {
         const auto* f = format_info(o.format);
@@ -1584,8 +1588,13 @@ struct Runtime::Impl {
         if (f->flags & DepthFormat) return;
         const auto rows = row_count(*f, h);
         const auto out_pitch = storage_pitch(*f, w);
-        std::vector<std::byte> in(std::size_t(pitch) * rows), out(std::size_t(out_pitch) * rows);
-        memory.read(source, in.data(), in.size());
+        std::vector<std::byte> scratch_bytes;
+        const auto in = upload_bytes(source, std::size_t(pitch) * rows, scratch_bytes);
+        if (f->convert == Convert::None && pitch == out_pitch) {
+            queue().upload(image, in, out_pitch, level, layer);
+            return;
+        }
+        std::vector<std::byte> out(std::size_t(out_pitch) * rows);
         for (Dword y = 0; y < rows; ++y) to_storage(*f, in.data() + std::size_t(y) * pitch, out.data() + std::size_t(y) * out_pitch, w);
         queue().upload(image, out, out_pitch, level, layer);
     }
@@ -1697,6 +1706,10 @@ struct Runtime::Impl {
         }
         if (f->flags & DepthFormat) return;
         const auto out_pitch = storage_pitch(*f, s.width);
+        if (f->convert == Convert::None && pitch == out_pitch) {
+            queue().upload(loc.owner->image, bytes.first(std::size_t(pitch) * rows), out_pitch, loc.level, loc.layer);
+            return;
+        }
         std::vector<std::byte> out(std::size_t(out_pitch) * rows);
         for (Dword y = 0; y < rows; ++y)
             to_storage(*f, bytes.data() + std::size_t(y) * pitch, out.data() + std::size_t(y) * out_pitch, s.width);
@@ -1912,7 +1925,11 @@ struct Runtime::Impl {
             host.flush();
             ++o.lock_count;
             memory.write(out, o.memory + offset);
-            o.dirty = true;
+            if (!(c.arg(4) & 0x10)) { // D3DLOCK_READONLY
+                const auto end = size ? offset + size : o.size;
+                o.dirty_begin = o.dirty_end ? std::min(o.dirty_begin, offset) : offset;
+                o.dirty_end = std::max(o.dirty_end, end);
+            }
             return ok;
         }
         if (op == "Unlock") {
@@ -1930,11 +1947,13 @@ struct Runtime::Impl {
     }
 
     void sync_buffer(Object& o) {
-        if (!o.dirty) return;
-        std::vector<std::byte> bytes(o.size);
-        memory.read(o.memory, bytes.data(), bytes.size());
-        queue().update_buffer(o.buffer, 0, bytes);
-        o.dirty = false;
+        if (o.dirty_begin < o.dirty_end) {
+            std::vector<std::byte> scratch_bytes;
+            const auto bytes = upload_bytes(o.memory + o.dirty_begin, o.dirty_end - o.dirty_begin, scratch_bytes);
+            queue().update_buffer(o.buffer, o.dirty_begin, bytes);
+        }
+        // A draw between Lock and Unlock must not hide subsequent writes.
+        if (!o.lock_count) o.dirty_begin = o.dirty_end = 0;
     }
 
     Va resource_method(Name op, Object& o, Args& c) {
@@ -2383,24 +2402,23 @@ struct Runtime::Impl {
     Va set_constants(std::array<std::array<T,4>,N>& values, std::bitset<N>* mask, Dword start, Va data, Dword count) {
         if (!data && count) return invalid_call;
         if (start > N || count > N - start) return invalid_call;
-        for (Dword i = 0; i < count; ++i) {
-            values[start + i] = memory.read<std::array<T,4>>(data + i * 16);
-            if (mask) mask->set(start + i);
-        }
+        if (count) memory.read(data, values.data() + start, count * sizeof(values[0]));
+        if (mask) for (Dword i = 0; i < count; ++i) mask->set(start + i);
         return ok;
     }
 
     template<std::size_t N, class T>
     Va get_constants(const std::array<std::array<T,4>,N>& values, Dword start, Va data, Dword count) {
         if (!data || start > N || count > N - start) return invalid_call;
-        for (Dword i = 0; i < count; ++i) memory.write(data + i * 16, values[start + i]);
+        if (count) memory.write(data, values.data() + start, count * sizeof(values[0]));
         return ok;
     }
 
     Va set_bools(std::array<Dword,16>& values, std::bitset<16>* mask, Dword start, Va data, Dword count) {
         if (!data || start > 16 || count > 16 - start) return invalid_call;
+        if (count) memory.read(data, values.data() + start, count * sizeof(Dword));
         for (Dword i = 0; i < count; ++i) {
-            values[start + i] = memory.read<Dword>(data + i * 4) ? 1 : 0;
+            values[start + i] = values[start + i] ? 1 : 0;
             if (mask) mask->set(start + i);
         }
         return ok;
@@ -2724,7 +2742,7 @@ struct Runtime::Impl {
             if (type == 'I') return vertex ? get_constants(d.state.vs_i, start, data, count) : get_constants(d.state.ps_i, start, data, count);
             const auto& b = vertex ? d.state.vs_b : d.state.ps_b;
             if (!data || start > 16 || count > 16 - start) return invalid_call;
-            for (Dword i = 0; i < count; ++i) memory.write<Dword>(data + i * 4, b[start + i]);
+            if (count) memory.write(data, b.data() + start, count * sizeof(Dword));
             return ok;
         }
         if (op == "SetTransform" || op == "MultiplyTransform") {
@@ -3101,7 +3119,11 @@ struct Runtime::Impl {
         std::vector<Dword> tokens;
         auto at = [&](std::size_t i) {
             if (i >= 1u << 20) throw Error{invalid_call};
-            while (tokens.size() <= i) tokens.push_back(memory.read<Dword>(function + tokens.size() * 4));
+            if (tokens.size() <= i) {
+                const auto start = tokens.size();
+                tokens.resize(i + 1);
+                memory.read(function + start * 4, tokens.data() + start, (i + 1 - start) * 4);
+            }
             return tokens[i];
         };
         const auto version = at(0);
@@ -3124,15 +3146,26 @@ struct Runtime::Impl {
         memory.write(out, Va{});
         if (!function) return invalid_call;
         auto tokens = read_tokens(function);
-        auto program = parse(tokens);
-        if (!program || program->pixel == vertex) {
+        // Bytecode addresses are mutable. Hash only selects a slot; compare
+        // the complete stream before sharing parsed code and Metal variants.
+        const auto key = std::string_view(reinterpret_cast<const char*>(tokens.data()), tokens.size() * sizeof(Dword));
+        auto& slot = recent_shaders[std::hash<std::string_view>{}(key) % recent_shaders.size()];
+        auto shader = slot;
+        if (!shader || shader->program.tokens != tokens) {
+            auto program = parse(tokens);
+            if (program) {
+                shader = std::make_shared<ShaderData>();
+                shader->program = std::move(*program);
+                if (tokens.size() <= 4096) slot = shader;
+            } else shader.reset();
+        }
+        if (!shader || shader->program.pixel == vertex) {
             trace(std::string("rejected ") + (vertex ? "vertex" : "pixel") + " shader");
             return invalid_call;
         }
         const auto p = create(vertex ? VertexShader : PixelShader, device);
         auto& o = get(p);
-        o.shader = std::make_unique<ShaderData>();
-        o.shader->program = std::move(*program);
+        o.shader = std::move(shader);
         memory.write(out, p);
         return ok;
     }
@@ -3823,27 +3856,37 @@ struct Runtime::Impl {
         metal::DrawResources res;
 
         // Index data, including UP arrays and triangle fans.
-        std::vector<std::uint32_t> fan;
         Dword index_size = 0;
-        std::vector<std::byte> up_index_bytes;
+        std::vector<std::byte> index_scratch;
+        std::span<const std::byte> index_bytes;
         Dword max_index = 0;
         if (indexed) {
+            Va address = up_indices;
             if (up) {
                 index_size = index_format == Index32 ? 4 : 2;
-                up_index_bytes.resize(std::size_t(count) * index_size);
-                memory.read(up_indices, up_index_bytes.data(), up_index_bytes.size());
             } else {
                 auto& ib = get(s.indices, IndexBuffer);
                 sync_buffer(ib);
                 index_size = ib.format == Index32 ? 4 : 2;
                 if ((std::uint64_t(start_index) + count) * index_size > ib.size) throw std::invalid_argument("index range");
-                up_index_bytes.resize(std::size_t(count) * index_size);
-                memory.read(ib.memory + std::size_t(start_index) * index_size, up_index_bytes.data(), up_index_bytes.size());
+                const auto offset = start_index * index_size;
+                // Metal validates the vertex range at draw time. Only fans and
+                // strips with a possible 16-bit restart need CPU inspection.
+                if (type != 6) {
+                    res.indices = ib.buffer;
+                    res.index_offset = offset;
+                }
+                address = ib.memory + offset;
             }
-            for (Dword i = 0; i < count; ++i) {
-                std::uint32_t v = 0;
-                std::memcpy(&v, up_index_bytes.data() + std::size_t(i) * index_size, index_size);
-                max_index = std::max(max_index, v);
+            const bool strip16 = index_size == 2 && (type == 3 || type == 5);
+            if (up || type == 6 || strip16)
+                index_bytes = upload_bytes(address, std::size_t(count) * index_size, index_scratch);
+            if (up || strip16) {
+                for (Dword i = 0; i < count; ++i) {
+                    std::uint32_t v = 0;
+                    std::memcpy(&v, index_bytes.data() + std::size_t(i) * index_size, index_size);
+                    max_index = std::max(max_index, v);
+                }
             }
         }
         metal::Primitive primitive = metal::Primitive::Triangles;
@@ -3854,38 +3897,50 @@ struct Runtime::Impl {
         case 5: primitive = metal::Primitive::TriangleStrip; break;
         default: break;
         }
-        std::vector<std::byte> index_bytes;
+        Dword draw_count = count;
         if (type == 6) {
+            if (count < 3) return;
             auto at = [&](Dword i) -> std::uint32_t {
                 if (!indexed) return i;
                 std::uint32_t v = 0;
-                std::memcpy(&v, up_index_bytes.data() + std::size_t(i) * index_size, index_size);
+                std::memcpy(&v, index_bytes.data() + std::size_t(i) * index_size, index_size);
                 return v;
             };
-            for (Dword i = 1; i + 1 < count; ++i) { fan.push_back(at(0)); fan.push_back(at(i)); fan.push_back(at(i + 1)); }
-            index_bytes.resize(fan.size() * 4);
-            std::memcpy(index_bytes.data(), fan.data(), index_bytes.size());
+            std::vector<Dword> fan;
+            fan.reserve(std::size_t(count - 2) * 3);
+            const auto center = at(0);
+            for (Dword i = 1; i + 1 < count; ++i) { fan.push_back(center); fan.push_back(at(i)); fan.push_back(at(i + 1)); }
+            draw_count = Dword(fan.size());
+            res.indices = queue().vertices(std::as_bytes(std::span(fan)));
             index_size = 4;
         } else if (index_size == 2 && max_index == 0xffff && (type == 3 || type == 5)) {
             // Metal restarts strips at this index; Direct3D has no restart.
-            index_bytes.resize(std::size_t(count) * 4);
-            for (Dword i = 0; i < count; ++i) std::memcpy(index_bytes.data() + i * 4, up_index_bytes.data() + i * 2, 2);
+            std::vector<Dword> wide(count);
+            for (std::size_t i = 0; i < count; ++i) std::memcpy(&wide[i], index_bytes.data() + i * 2, 2);
+            res.indices = queue().vertices(std::as_bytes(std::span(wide)));
+            res.index_offset = 0;
             index_size = 4;
-        } else if (indexed) index_bytes = up_index_bytes;
+        }
         const bool use_indices = indexed || type == 6;
-        const Dword draw_count = type == 6 ? Dword(fan.size()) : count;
         if (!draw_count) return;
         if (use_indices) {
-            res.indices = queue().vertices(index_bytes);
+            if (!res.indices) res.indices = queue().vertices(index_bytes);
             res.index_size = index_size;
-            res.index_offset = 0;
             res.base_vertex = indexed && !up ? base_vertex : (!indexed ? std::int32_t(first_vertex) : 0);
         }
 
         // Streams and attributes.
         VertexLink vlink;
         vlink.points = type == 1;
-        std::vector<metal::Attribute> attributes;
+        std::array<metal::Attribute,16> local_attributes;
+        std::vector<metal::Attribute> extra_attributes;
+        std::span<metal::Attribute> attributes = local_attributes;
+        const auto limit = vs ? vs->shader->program.inputs.size() : elements.size();
+        if (limit > attributes.size()) {
+            extra_attributes.resize(limit);
+            attributes = extra_attributes;
+        }
+        std::size_t attribute_count = 0;
         std::bitset<16> used;
         std::array<bool,16> instanced{};
         std::array<Dword,16> step{};
@@ -3901,7 +3956,7 @@ struct Runtime::Impl {
             if (!format || reg >= 16) return;
             if (up && e.stream != 0) return;
             if (!up && !s.streams[e.stream].buffer) return;
-            attributes.push_back({reg, e.offset, e.stream, *format, instanced[e.stream], instanced[e.stream] ? step[e.stream] : 1});
+            attributes[attribute_count++] = {reg, e.offset, e.stream, *format, instanced[e.stream], instanced[e.stream] ? step[e.stream] : 1};
             vlink.inputs[reg] = kind;
             used.set(e.stream);
         };
@@ -3927,13 +3982,12 @@ struct Runtime::Impl {
                 }
             }
         }
-        std::vector<std::byte> up_data;
         for (unsigned i = 0; i < 16; ++i) {
             if (!used[i]) continue;
             if (up) {
                 const Dword vertices = indexed ? max_index + 1 : first_vertex + count;
-                up_data.resize(std::size_t(vertices) * up_stride);
-                memory.read(up_vertices, up_data.data(), up_data.size());
+                std::vector<std::byte> scratch_bytes;
+                const auto up_data = upload_bytes(up_vertices, std::size_t(vertices) * up_stride, scratch_bytes);
                 res.streams[0] = {queue().vertices(up_data), up_stride, 0};
                 continue;
             }
@@ -3941,16 +3995,13 @@ struct Runtime::Impl {
             sync_buffer(vb);
             res.streams[i] = {vb.buffer, s.streams[i].stride, s.streams[i].offset};
         }
-        if (!use_indices && first_vertex && !up) {
-            // Non-indexed draws start at first_vertex through vertexStart.
-        }
         res.instance_count = instances;
         res.primitive = primitive;
 
         // Clip planes.
-        std::vector<unsigned> planes;
-        if (rs[RsClipping] || true) for (unsigned i = 0; i < 6; ++i) if (rs[RsClipPlaneEnable] & (1u << i)) planes.push_back(i);
-        vlink.clip_planes = unsigned(planes.size());
+        std::array<unsigned,6> planes;
+        for (unsigned i = 0; i < planes.size(); ++i)
+            if (rs[RsClipPlaneEnable] & (1u << i)) planes[vlink.clip_planes++] = i;
 
         // Vertex stage.
         VertexMisc vmisc{};
@@ -3963,17 +4014,21 @@ struct Runtime::Impl {
         vmisc.point_scale = {as_float(rs[RsPointScaleA]), as_float(rs[RsPointScaleB]), as_float(rs[RsPointScaleC]), float(vp.height)};
         // Keep the register files alive until Metal copies them at encode.
         decltype(s.vs_f) vertex_constants;
-        FixedUniforms fixed_constants{};
+        FixedUniforms fixed_constants;
         const auto& world = s.transforms[256];
         const auto& view = s.transforms[2];
         const auto& projection = s.transforms[3];
         if (vs) {
-            vertex_constants = s.vs_f;
-            for (const auto& [reg, value] : vs->shader->program.float_constants) if (reg < 256) vertex_constants[reg] = value;
-            res.vertex_constants[0].bytes = std::as_bytes(std::span(vertex_constants));
+            const auto& overrides = vs->shader->program.float_constants;
+            if (overrides.empty()) res.vertex_constants[0].bytes = std::as_bytes(std::span(s.vs_f));
+            else {
+                vertex_constants = s.vs_f;
+                for (const auto& [reg, value] : overrides) if (reg < 256) vertex_constants[reg] = value;
+                res.vertex_constants[0].bytes = std::as_bytes(std::span(vertex_constants));
+            }
             vmisc.i = s.vs_i;
             vmisc.b = s.vs_b;
-            for (unsigned k = 0; k < planes.size(); ++k) vmisc.clip[k] = s.clip_planes[planes[k]];
+            for (unsigned k = 0; k < vlink.clip_planes; ++k) vmisc.clip[k] = s.clip_planes[planes[k]];
         } else {
             fixed.lighting = rs[RsLighting] && !fixed.rhw;
             fixed.normalize = rs[RsNormalizeNormals];
@@ -3996,14 +4051,16 @@ struct Runtime::Impl {
             if (rs[RsFogEnable] && !rs[RsFogTableMode]) fixed.vertex_fog = rs[RsFogVertexMode];
             fixed.clip_planes = vlink.clip_planes;
             auto& u = fixed_constants;
-            const auto wv = multiply(world, view);
-            const auto vpm = multiply(view, projection);
-            u.world_view = wv;
-            u.world_view_projection = multiply(wv, projection);
-            u.normal = transpose(inverse(wv));
-            u.projection = projection;
+            u = {};
+            if (fixed.blend_weights) {
+                u.projection = projection;
+                for (unsigned k = 0; k <= fixed.blend_weights; ++k) u.blend_world_view[k] = multiply(s.transforms[256 + k], view);
+            } else if (!fixed.rhw) {
+                u.world_view = multiply(world, view);
+                u.world_view_projection = multiply(u.world_view, projection);
+                if (fixed.normal) u.normal = transpose(inverse(u.world_view));
+            }
             for (unsigned t = 0; t < 8; ++t) u.texture[t] = s.transforms[16 + t];
-            for (unsigned k = 0; k < 4; ++k) u.blend_world_view[k] = multiply(s.transforms[256 + k], view);
             auto color = [](const ColorValue& c) { return std::array<float,4>{c.r, c.g, c.b, c.a}; };
             u.material_diffuse = color(s.material.diffuse);
             u.material_ambient = color(s.material.ambient);
@@ -4030,11 +4087,13 @@ struct Runtime::Impl {
             res.vertex_constants[0].bytes = std::as_bytes(std::span(&u, 1));
             if (rs[RsFogEnable] && rs[RsFogTableMode] && !fixed.rhw && projection[11] != 0) vmisc.fog[3] = 1;
             // Fixed-function clip planes are in world space; move them to clip space.
-            const auto inv = inverse(vpm);
-            for (unsigned k = 0; k < planes.size(); ++k) {
-                const auto& p = s.clip_planes[planes[k]];
-                for (int i = 0; i < 4; ++i)
-                    vmisc.clip[k][i] = inv[i * 4] * p[0] + inv[i * 4 + 1] * p[1] + inv[i * 4 + 2] * p[2] + inv[i * 4 + 3] * p[3];
+            if (vlink.clip_planes) {
+                const auto inv = inverse(multiply(view, projection));
+                for (unsigned k = 0; k < vlink.clip_planes; ++k) {
+                    const auto& p = s.clip_planes[planes[k]];
+                    for (int i = 0; i < 4; ++i)
+                        vmisc.clip[k][i] = inv[i * 4] * p[0] + inv[i * 4 + 1] * p[1] + inv[i * 4 + 2] * p[2] + inv[i * 4 + 3] * p[3];
+                }
             }
         }
 
@@ -4048,7 +4107,11 @@ struct Runtime::Impl {
         unsigned targets = 1;
         for (unsigned i = 1; i < 4; ++i) if (d.targets[i]) targets = i + 1;
         plink.targets = targets;
-        for (unsigned i = 0; i < 16; ++i) if (s.textures[i]) plink.textures[i] = std::uint8_t(texture_type(get(s.textures[i])));
+        std::array<Object*,16> textures{};
+        for (unsigned i = 0; i < textures.size(); ++i) if (s.textures[i]) {
+            textures[i] = &get(s.textures[i]);
+            plink.textures[i] = std::uint8_t(texture_type(*textures[i]));
+        }
         plink.point_sprite = vlink.points && rs[RsPointSpriteEnable];
         for (unsigned t = 0; t < 8; ++t) plink.projected[t] = s.stage[t][TssTextureTransformFlags] & 256;
         PixelMisc pmisc{};
@@ -4062,11 +4125,13 @@ struct Runtime::Impl {
             pmisc.luminance[t] = {as_float(s.stage[t][TssBumpEnvLScale]), as_float(s.stage[t][TssBumpEnvLOffset]), 0, 0};
         }
         FixedPixel fp{};
-        std::array<std::array<float,4>,256> pixel_constants{};
+        std::array<std::array<float,4>,256> pixel_constants;
         std::array<std::uint8_t,16> sampled{};
         if (ps) {
-            std::copy(s.ps_f.begin(), s.ps_f.end(), pixel_constants.begin());
+            const auto end = std::copy(s.ps_f.begin(), s.ps_f.end(), pixel_constants.begin());
+            std::fill(end, pixel_constants.end(), std::array<float,4>{});
             for (const auto& [reg, value] : ps->shader->program.float_constants) if (reg < 256) pixel_constants[reg] = value;
+            res.pixel_constants[0].bytes = std::as_bytes(std::span(pixel_constants));
             pmisc.i = s.ps_i;
             pmisc.b = s.ps_b;
             const auto& program = ps->shader->program;
@@ -4104,9 +4169,9 @@ struct Runtime::Impl {
         for (unsigned i = 0; i < 16; ++i) {
             if (!sampled[i]) continue;
             metal::Image image;
-            Object* t = s.textures[i] ? &get(s.textures[i]) : nullptr;
+            Object* t = textures[i];
             if (t) t->fresh = false;
-            if (t && t->image && texture_type(*t) == sampled[i]) image = texture_view(*t, s.sampler[i][SampSrgbTexture]);
+            if (t && t->image && plink.textures[i] == sampled[i]) image = texture_view(*t, s.sampler[i][SampSrgbTexture]);
             else image = null_texture(sampled[i]);
             auto sampler = sampler_for(s.sampler[i], sampled[i] == ShadowMap);
             if (i < 8) { res.pixel.textures[i] = image; res.pixel.samplers[i] = sampler; }
@@ -4200,7 +4265,6 @@ struct Runtime::Impl {
                                        vp.max_z > vp.min_z ? vp.max_z : vp.min_z + 0.001f};
 
         res.vertex_constants[1].bytes = std::as_bytes(std::span(&vmisc, 1));
-        res.pixel_constants[0].bytes = std::as_bytes(std::span(pixel_constants));
         res.pixel_constants[1].bytes = std::as_bytes(std::span(&pmisc, 1));
 
         const auto vertex_shader = vs
@@ -4221,7 +4285,7 @@ struct Runtime::Impl {
         std::uint64_t passed = 0;
         const bool counting = !d.active_queries.empty();
         const auto first = use_indices ? 0u : first_vertex;
-        queue().draw(res.colors[0], vertex_shader, pixel_shader, attributes, viewport, first, draw_count, res,
+        queue().draw(res.colors[0], vertex_shader, pixel_shader, attributes.first(attribute_count), viewport, first, draw_count, res,
                      counting ? &passed : nullptr);
         for (auto q : d.active_queries) if (auto* o = find(q)) o->query_result += passed;
         (void)device;
@@ -4236,7 +4300,7 @@ struct Runtime::Impl {
             if (!count) return invalid_call;
             const Dword n = Dword(o.elements.size()) + 1;
             if (out) {
-                for (std::size_t i = 0; i < o.elements.size(); ++i) memory.write(out + i * sizeof(Element), o.elements[i]);
+                if (!o.elements.empty()) memory.write(out, o.elements.data(), o.elements.size() * sizeof(Element));
                 memory.write(out + o.elements.size() * sizeof(Element), Element{0xff, 0, 17, 0, 0, 0});
             }
             memory.write(count, n);

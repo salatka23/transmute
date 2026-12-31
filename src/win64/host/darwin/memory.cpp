@@ -259,6 +259,12 @@ struct Backing {
     Va revision{}, revision_epoch{};
     bool flat{}, host_readonly{};
     bool code{}; // some page was translated once
+    // An image whose units still wait for their file bytes. `alias` is a
+    // second host mapping of the same flat pages, see Impl::materialize().
+    Memory::ImageFill fill;
+    std::vector<bool> pending;
+    std::size_t waiting{};
+    std::byte* alias{};
 
     Backing(Va base, std::size_t size, Page initial, MappingOrigin origin,
             std::shared_ptr<MemoryView> external = {}, std::byte* placed = nullptr)
@@ -283,7 +289,17 @@ struct Backing {
         if (p == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "guest mmap");
         bytes = static_cast<std::byte*>(p);
     }
-    ~Backing() { if (!view && !flat) munmap(bytes, size); }
+    ~Backing() {
+        filled();
+        if (!view && !flat) munmap(bytes, size);
+    }
+
+    bool unfilled(Va address) const { return fill && pending[(address - base) / Memory::image_unit]; }
+    // Drop the source of an image and the second mapping used to fill it.
+    void filled() {
+        fill = nullptr;
+        if (auto* mapped = std::exchange(alias, nullptr)) munmap(mapped, (size + host_mask) & ~host_mask);
+    }
 
     unsigned rights_at(Va address) const {
         const auto& meta = pages.get()[(address - base) / page_size];
@@ -302,6 +318,8 @@ struct Backing {
             bits |= fast_write;
         return bits;
     }
+    // The same for one page. Without its file bytes it is not accessible.
+    std::uint8_t page_bits(Va address, unsigned rights) const { return unfilled(address) ? 0 : fast_bits(rights); }
 
     // The guest COW unit is exactly 4 KiB, even if the native backing uses
     // 16 KiB pages. Read through the original mapping until the first write.
@@ -427,7 +445,57 @@ struct Memory::Impl {
     // Refresh table bytes from authoritative page rights.
     void publish(Backing& store, Va lo, Va hi) {
         if (!store.flat) return;
-        for (Va a = lo; a < hi; a += page_size) flat->set(a, store.fast_bits(store.rights_at(a)));
+        for (Va a = lo; a < hi; a += page_size) flat->set(a, store.page_bits(a, store.rights_at(a)));
+    }
+
+    // Write the file bytes of one image unit before its first access. Until
+    // then its table bytes are clear, but another thread can speculatively
+    // load an operand before the table byte that allows it, and then use
+    // stale zeros. Fill flat pages through the alias: their guest address has
+    // no translation before the first allowed access, so nothing can load
+    // from it early.
+    void materialize(Backing& store, Va address) {
+        const auto unit = (address - store.base) / Memory::image_unit;
+        if (!store.pending[unit]) return;
+        const auto offset = unit * Memory::image_unit;
+        const auto size = std::min(Memory::image_unit, store.size - offset);
+        store.fill(offset, {(store.alias ? store.alias : store.bytes) + offset, size});
+        store.pending[unit] = false;
+        if (!--store.waiting) store.filled();
+        std::atomic_thread_fence(std::memory_order_release);
+        const auto lo = store.base + offset;
+        publish(store, lo, lo + size);
+        guard_refresh(lo, lo + size);
+    }
+    void materialize(Backing& store) {
+        for (Va a = store.base; store.fill && a < store.base + store.size; a += Memory::image_unit) materialize(store, a);
+    }
+
+    static std::byte* alias(const Backing& store) {
+        mach_vm_address_t target{};
+        vm_prot_t current{}, maximum{};
+        constexpr auto rw = VM_PROT_READ | VM_PROT_WRITE;
+        const auto size = (store.size + host_mask) & ~host_mask;
+        if (mach_vm_remap(mach_task_self(), &target, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                          reinterpret_cast<mach_vm_address_t>(store.bytes), FALSE, &current, &maximum,
+                          VM_INHERIT_NONE) != KERN_SUCCESS) return nullptr;
+        auto* mapped = reinterpret_cast<std::byte*>(target);
+        if ((current & rw) == rw) return mapped;
+        munmap(mapped, size);
+        return nullptr;
+    }
+
+    // Where a new private allocation lives in the flat space, or null.
+    std::byte* place(Va base, std::size_t size) {
+        if (!flat_range(base, size)) return nullptr;
+        const Va first = base & ~host_mask, last = (base + size + host_mask) & ~host_mask;
+        // A remapped view owns its host pages outright. Keep a private
+        // neighbor that would share one of them on the checked path.
+        const auto* head = flat_neighbor(first, base, base + size);
+        const auto* tail = flat_neighbor(last - host_page, base, base + size);
+        if ((head && head->storage->view) || (tail && tail->storage->view)) return nullptr;
+        flat->commit(first, last);
+        return flat->base + base;
     }
 
     // The segments for [lo, hi) are already gone. Zero and release their
@@ -542,7 +610,7 @@ struct Memory::Impl {
         for (std::size_t i = 0; i < pages.size(); ++i) {
             const auto a = address + i * page_size;
             auto* store = find(a);
-            if (!store || (store->view && !store->flat)) return {};
+            if (!store || (store->view && !store->flat) || store->unfilled(a)) return {};
             const auto ptr = reinterpret_cast<Va>(store->bytes + (a - store->base));
             if (!i) source = ptr;
             if ((source & host_mask) || ptr != source + i * page_size) return {};
@@ -619,6 +687,7 @@ struct Memory::Impl {
             storage->read_view(storage->bytes+(address-storage->base),dst,size,false);
             return true;
         }
+        if (storage->fill) materialize(*storage, address);
         auto* page_base = storage->bytes + ((address & ~page_mask) - storage->base);
         auto* bytes = page_base + (address & page_mask);
         if constexpr (writing) dst = bytes;
@@ -653,11 +722,12 @@ struct Memory::Impl {
             if (access && (page.rights & Guard)) {
                 modified(page, *store, address);
                 page.rights &= ~Guard;
-                if (store->flat) flat->set(address, store->fast_bits(page.rights));
+                if (store->flat) flat->set(address, store->page_bits(address, page.rights));
                 guard_refresh(address, address + 1);
                 throw MemoryFault(address, access, true);
             }
             if ((page.rights & access) != access) throw MemoryFault(address, access);
+            if (access && store->fill) materialize(*store, address);
             const auto length = std::min(end - address, page_size - (address & page_mask));
             auto* data = store->bytes + (address - store->base);
             if constexpr (std::is_invocable_v<F, Page&, std::byte*, std::size_t, Backing&>)
@@ -743,24 +813,49 @@ void Memory::map(Va base, std::size_t size, unsigned rights, MappingOrigin origi
     if ((next != segments.end() && next->first < base + size) ||
         (next != segments.begin() && std::prev(next)->second.end > base))
         throw std::runtime_error("overlapping guest memory mappings");
-    std::byte* placed = nullptr;
-    if (impl_->flat_range(base, size)) {
-        const Va first = base & ~host_mask, last = (base + size + host_mask) & ~host_mask;
-        // A remapped view owns its host pages outright. Keep a private
-        // neighbor that would share one of them on the checked path.
-        const auto* head = impl_->flat_neighbor(first, base, base + size);
-        const auto* tail = impl_->flat_neighbor(last - host_page, base, base + size);
-        if (!(head && head->storage->view) && !(tail && tail->storage->view)) {
-            impl_->flat->commit(first, last);
-            placed = impl_->flat->base + base;
-        }
-    }
+    auto* placed = impl_->place(base, size);
     auto backing = std::make_shared<Backing>(base, size, Page{++impl_->epoch, rights, false}, origin,
                                              std::shared_ptr<MemoryView>{}, placed);
     if (placed)
         std::memset(impl_->flat->table + base / page_size, backing->fast_bits(rights), size / page_size);
     segments.emplace_hint(next, base, Segment{base + size, std::move(backing)});
     impl_->guard_map(base, base + size);
+}
+
+void Memory::map_image(Va base, std::span<const std::uint8_t> rights, std::vector<bool> backed,
+                       ImageFill fill, bool lazy) {
+    const auto size = rights.size() * page_size;
+    unsigned all = None;
+    for (const auto right : rights) all |= right;
+    require_range(base, size, all);
+    if (base % image_unit || backed.size() != (size + image_unit - 1) / image_unit)
+        throw std::invalid_argument("invalid guest image layout");
+    std::lock_guard lock(impl_->mutex);
+    auto& segments = impl_->segments;
+    auto next = segments.lower_bound(base);
+    if ((next != segments.end() && next->first < base + size) ||
+        (next != segments.begin() && std::prev(next)->second.end > base))
+        throw std::runtime_error("overlapping guest memory mappings");
+    auto* placed = impl_->place(base, size);
+    // The loader's own allocation is read-write, see MemoryRegion.
+    const Page initial{++impl_->epoch, Read | Write, false};
+    auto backing = std::make_shared<Backing>(base, size, initial, MappingOrigin::Internal,
+                                             std::shared_ptr<MemoryView>{}, placed);
+    for (std::size_t i = 0; i < rights.size(); ++i) backing->pages.get()[i] = {initial.generation, rights[i], false};
+    if ((backing->waiting = static_cast<std::size_t>(std::count(backed.begin(), backed.end(), true)))) {
+        backing->fill = std::move(fill);
+        backing->pending = std::move(backed);
+    }
+    auto& store = *segments.emplace_hint(next, base, Segment{base + size, std::move(backing)})->second.storage;
+    if (lazy && store.fill && placed && !(store.alias = Impl::alias(store))) lazy = false;
+    if (!lazy) impl_->materialize(store);
+    // A neighbor in the last host page can already have touched it.
+    else if (store.fill && (size & host_mask)) impl_->materialize(store, base + size - 1);
+    impl_->publish(store, base, base + size);
+    auto& guard = impl_->guard;
+    if (guard.enabled.load(std::memory_order_relaxed) && base < GuardSpace::span &&
+        guard.reserve(base, std::min(base + size, GuardSpace::span)))
+        impl_->guard_refresh(base, base + size);
 }
 
 void Memory::map_view(Va base, unsigned rights, std::shared_ptr<MemoryView> view) {
@@ -818,9 +913,13 @@ void Memory::unmap(Va base, std::size_t size) {
         if (pos >= end) break;
     }
     std::vector<std::pair<Va,Va>> released;
-    for (auto it = first; it != segments.end() && it->first < end; ++it)
+    for (auto it = first; it != segments.end() && it->first < end; ++it) {
+        // The part of an image that stays must not wait for its bytes:
+        // the unit can cover addresses that are free for others from here on.
+        if (it->first < base || it->second.end > end) impl_->materialize(*it->second.storage);
         if (it->second.storage->flat)
             released.emplace_back(std::max(base, it->first), std::min(end, it->second.end));
+    }
     if (last->second.end > end) segments.emplace(end, last->second);
     if (impl_->guard.enabled.load(std::memory_order_relaxed) && base < GuardSpace::span)
         impl_->guard.clear(base & ~host_mask, (std::min(end, GuardSpace::span) + host_mask) & ~host_mask);
@@ -855,7 +954,10 @@ unsigned Memory::protect(Va base, std::size_t size, unsigned rights) {
         stale |= page.translated;
         image |= page.translated && store.origin == MappingOrigin::Internal;
         page = {++impl_->epoch, rights, false};
-        if (store.flat) impl_->flat->set(static_cast<Va>(data - impl_->flat->base), store.fast_bits(rights));
+        if (store.flat) {
+            const auto address = static_cast<Va>(data - impl_->flat->base);
+            impl_->flat->set(address, store.page_bits(address, rights));
+        }
     });
     impl_->guard_refresh(base, base + size);
     impl_->invalidated(stale, image);
@@ -1252,6 +1354,7 @@ Memory::ReadWindow Memory::try_read_window(Va base, std::size_t size) const {
     std::unique_lock lock(impl_->mutex);
     auto* store = impl_->find(base);
     if (!store || store->view || (store->page(base).rights & (Guard | WriteWatch | Read)) != Read) return {};
+    if (store->fill) impl_->materialize(*store, base);
     return {std::move(lock),{store->bytes + (base - store->base),size}};
 }
 
@@ -1262,6 +1365,7 @@ Memory::CallSlot Memory::try_call_slot(Va address, Va code, Va generation) {
     if (!program || program->view || program->page(code).generation != generation) return {};
     auto* store = impl_->find(address);
     if (!store || store->view || store->page(address).rights != (Read|Write)) return {};
+    if (store->fill) impl_->materialize(*store, address);
     store->page(address).generation = ++impl_->epoch;
     return {std::move(lock),store->bytes+(address-store->base)};
 }

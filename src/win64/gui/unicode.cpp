@@ -1,5 +1,7 @@
 #include "win64/gui/unicode.hpp"
 
+#include "win64/runtime/darwin_framework.hpp"
+
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -27,6 +29,17 @@ std::int32_t ubrk_getRuleStatus(void*);
 }
 
 namespace transmute::win64::unicode {
+namespace {
+
+#define TM_BIND(name) TM_FUNCTION(libicucore.A, name);
+TM_BIND(u_getIntPropertyValue) TM_BIND(u_hasBinaryProperty) TM_BIND(u_charType) TM_BIND(u_charDirection)
+TM_BIND(u_getBidiPairedBracket) TM_BIND(u_charMirror) TM_BIND(uscript_getScript) TM_BIND(uscript_hasScript)
+TM_BIND(uscript_getShortName) TM_BIND(u_getPropertyValueEnum) TM_BIND(uloc_getISO3Language) TM_BIND(ubidi_open)
+TM_BIND(ubidi_close) TM_BIND(ubidi_setPara) TM_BIND(ubidi_getLevels) TM_BIND(ubrk_open) TM_BIND(ubrk_close)
+TM_BIND(ubrk_next) TM_BIND(ubrk_getRuleStatus)
+#undef TM_BIND
+
+} // namespace
 
 Category category(char32_t ch) { return Category(u_charType(std::int32_t(ch))); }
 int bidi_class(char32_t ch) { return u_charDirection(std::int32_t(ch)); }

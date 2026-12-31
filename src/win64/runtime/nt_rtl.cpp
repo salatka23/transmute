@@ -4,6 +4,7 @@
 // Sources: the WDK and winternl.h pages on Microsoft Learn. Services that
 // only rename a Win32 function forward to it.
 #include "win64/runtime/nt_util.hpp"
+#include "win64/runtime/vm.hpp"
 
 #include <array>
 #include <bit>
@@ -19,7 +20,11 @@ constexpr Dword none = 0xffffffff;
 // ---- Forwarded services ------------------------------------------------
 
 enum class Result { Same, Zero, Status }; // Status: a BOOL becomes an NTSTATUS
-struct Forward { std::string_view name, library, target; Result result; };
+struct Forward {
+    std::string_view name, library, target;
+    Result result;
+    std::optional<UserSync::Op> sync{};
+};
 constexpr Forward forwards[]{
     {"RtlInitializeCriticalSection",K,"InitializeCriticalSection",Result::Zero},
     {"RtlInitializeCriticalSectionAndSpinCount",K,"InitializeCriticalSectionAndSpinCount",Result::Zero},
@@ -93,11 +98,14 @@ constexpr Forward forwards[]{
 };
 const Forward& forward_of(std::string_view name) {
     static const auto map = [] {
-        std::map<std::string_view,const Forward*> result;
-        for (const auto& f : forwards) result.emplace(f.name,&f);
+        std::map<std::string_view,Forward> result;
+        for (auto f : forwards) {
+            f.sync = UserSync::find(f.target);
+            result.emplace(f.name,f);
+        }
         return result;
     }();
-    return *map.at(name);
+    return map.at(name);
 }
 
 // ---- Time ----------------------------------------------------------------
@@ -483,6 +491,17 @@ const std::u16string* lookup(const Variables& list, std::u16string_view name) {
 std::span<const CoreOps::Entry> CoreOps::nt_rtl() {
     static constexpr Handler forward = [](Context& x) -> Va {
         const auto& f = forward_of(x.name);
+        // Enter the same sharded locks as the Win32 entry point without a
+        // guest callback or fetching eleven arguments. A hook or a pending
+        // callout still requires the ordinary callback protocol.
+        if (f.sync && !active_callout && !x.r.stubs_open_.load(std::memory_order_acquire)) {
+            if (f.result == Result::Same) return x.r.threads_.user_sync(*f.sync,x.c);
+            // These NT wrappers preserve LastError, including on failure.
+            const std::array args{x.arg(0),*f.sync == UserSync::Op::InitializeSectionSpin ? x.arg(1) : Va{}};
+            Call request(x.m,args);
+            x.r.threads_.user_sync(*f.sync,request);
+            return 0;
+        }
         const auto last = x.c.error();
         const auto result = invoke(x,f.library,f.target,{x.arg(0),x.arg(1),x.arg(2),x.arg(3),x.arg(4),x.arg(5),
                                                        x.arg(6),x.arg(7),x.arg(8),x.arg(9),x.arg(10)});
@@ -633,20 +652,38 @@ std::span<const CoreOps::Entry> CoreOps::nt_rtl() {
         const auto word = x.name == "RtlFillMemoryUlong";
         const Dword value = x.name == "RtlZeroMemory" ? 0 : word ? x.arg32(2) : (x.arg32(2) & 0xff)*0x01010101u;
         const auto length = word ? x.arg(1) & ~Va{3} : x.arg(1);
+        const auto address = x.arg(0);
+        if (!word) {
+            if (auto* p = direct_span(x.m,address,length,fast_write)) {
+                std::memset(p,static_cast<unsigned char>(value),length);
+                return address;
+            }
+        }
         std::array<Dword,1024> page;
-        page.fill(value);
+        std::fill_n(page.begin(),std::min<Va>(page.size(),length/4 + (length%4 != 0)),value);
         for (Va done = 0; done < length;) {
             const auto n = std::min<Va>(sizeof page,length-done);
-            x.m.write(x.arg(0)+done,page.data(),n);
+            x.m.write(address+done,page.data(),n);
             done += n;
         }
-        return x.arg(0);
+        return address;
     };
     static constexpr Handler move = [](Context& x) -> Va {
-        std::vector<std::uint8_t> bytes(x.arg(2));
-        x.m.read(x.arg(1),bytes.data(),bytes.size());
-        x.m.write(x.arg(0),bytes.data(),bytes.size());
-        return x.arg(0);
+        const auto dst = x.arg(0), src = x.arg(1), size = x.arg(2);
+        if (const auto* in = direct_span(x.m,src,size,fast_read)) {
+            if (auto* out = direct_span(x.m,dst,size,fast_write)) {
+                std::memmove(out,in,size);
+                return dst;
+            }
+        }
+        // Preserve the full read before the checked write, even on overlap.
+        std::array<std::byte,page_size> local;
+        std::vector<std::byte> large;
+        if (size > local.size()) large.resize(size);
+        auto* bytes = large.empty() ? local.data() : large.data();
+        x.m.read(src,bytes,size);
+        x.m.write(dst,bytes,size);
+        return dst;
     };
     // Lehmer's generator with the published multiplier and increment.
     static constexpr auto lehmer = [](Dword seed) { return Dword((Va(seed)*0x7fffffed+0x7fffffc3) % 0x7fffffff); };
@@ -800,8 +837,13 @@ std::span<const CoreOps::Entry> CoreOps::nt_rtl() {
     };
     static constexpr Handler bitmap_all = [](Context& x) -> Va {
         const Bitmap b(x,x.arg(0),false);
-        const std::vector<Dword> words((Va(b.size)+31)/32,x.name == "RtlSetAllBits" ? none : 0);
-        x.m.write(b.buffer,words.data(),words.size()*4);
+        const auto count = (Va(b.size)+31)/32;
+        const bool set = x.name == "RtlSetAllBits";
+        if (auto* out = direct_span(x.m,b.buffer,count*4,fast_write)) std::memset(out,set ? 0xff : 0,count*4);
+        else {
+            const std::vector<Dword> words(count,set ? none : 0);
+            x.m.write(b.buffer,words.data(),words.size()*4);
+        }
         return 0;
     };
     static constexpr Handler bitmap_change = [](Context& x) -> Va { // (header, start, count) or (header, bit)

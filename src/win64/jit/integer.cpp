@@ -96,16 +96,16 @@ void IntegerCode::bit_manipulation(const Decoded& d) {
         store(aux,cpu,flags_at);
         return;
     }
-    case Op::Mulx:
-        guest_load(lhs,Rdx);
-        if (!wide) mov(lhs,lhs,false);
-        emit(0x9b167eb7); // MUL x23,x21,x22
-        if (wide) emit(0x9bd67eb8); // UMULH x24,x21,x22
-        else extract(aux,result,32,32);
-        write_part(d.aux.reg,bits,result);
-        mov(result,aux);
+    case Op::Mulx: {
+        const U multiplicand = guest_reg(Rdx,lhs);
+        rr(wide ? 0x1b007c00 : 0x1ba07c00,aux,multiplicand,rhs); // MUL / UMULL
+        if (wide) rr(0x1bc07c00,result,multiplicand,rhs); // UMULH
+        else lsr(result,aux,32);
+        // Either destination can alias RDX. Commit low first even if they coincide.
+        write_part(d.aux.reg,bits,aux);
         return;
-    case Op::Rorx: rr(0x1ac02c00,result,rhs,lhs,wide); return;
+    }
+    case Op::Rorx: extr(result,rhs,rhs,d.aux.imm & (bits-1),wide); return;
     case Op::Shlx: rr(0x1ac02000,result,rhs,lhs,wide); return;
     case Op::Shrx: rr(0x1ac02400,result,rhs,lhs,wide); return;
     case Op::Sarx: rr(0x1ac02800,result,rhs,lhs,wide); return;
@@ -132,47 +132,52 @@ void IntegerCode::bit_manipulation(const Decoded& d) {
         return;
     }
     case Op::Andn:
-        rr(0x0a200000,result,rhs,lhs,wide); // BIC
-        mov(9,zr);
+        rr(0x6a200000,result,rhs,lhs,wide); // BICS
         break;
-    case Op::Blsi: case Op::Blsmsk: case Op::Blsr:
-        if (d.op == Op::Blsi) rr(0x4b000000,result,zr,rhs,wide);
-        else offset(result,rhs,-1);
-        rr(d.op == Op::Blsmsk ? 0x4a000000 : 0x0a000000,result,result,rhs,wide);
-        emit(0xf10002df); // CMP x22,#0
-        emit(d.op == Op::Blsi ? 0x9a9f07e9 : 0x9a9f17e9); // CSET x9,NE or EQ
+    case Op::Blsi:
+        rr(0x4b000000,result,zr,rhs,wide);
+        rr(0x6a000000,result,result,rhs,wide); // ANDS
+        cset(9,1); // NE: the isolated bit is nonzero iff the source was nonzero
+        break;
+    case Op::Blsmsk: case Op::Blsr:
+        sub_imm(result,rhs,1,wide,true);
+        cset(9,3); // LO: subtracting one borrowed
+        if (d.op == Op::Blsr) rr(0x6a000000,result,result,rhs,wide);
+        else {
+            rr(0x4a000000,result,result,rhs,wide);
+            sub_imm(zr,result,0,wide,true);
+        }
         break;
     case Op::Bextr: case Op::Bzhi:
-        imm(11,bits);
         extract(13,lhs,8,d.op == Op::Bextr ? 8 : 0);
         if (d.op == Op::Bextr) {
             extract(12,lhs,8);
             rr(0x1ac02400,14,rhs,12,wide);
-            emit(0xeb0b019f); // CMP x12,x11
-            emit(0x9a9f31ce); // CSEL x14,x14,xzr,LO (start < width)
-        } else mov(14,rhs);
+            sub_imm(zr,12,bits,true,true);
+            csel(rhs,14,zr,3); // LO: start < width
+        }
         // ARM variable shifts wrap. An index >= width instead keeps all
         // source bits and sets CF for BZHI. BEXTR always clears CF.
-        imm(9,1);
+        imm(9,~Va{0});
         rr(0x1ac02000,10,9,13,wide);
-        offset(10,10,-1);
-        rr(0x0a000000,result,14,10,wide);
-        emit(0xeb0b01bf); // CMP x13,x11
-        emit(0x9a9721d7); // CSEL x23,x14,x23,HS
-        if (d.op == Op::Bzhi) emit(0x9a9f37e9); // CSET x9,HS
-        else mov(9,zr);
+        sub_imm(zr,13,bits,true,true);
+        csel(10,10,zr,3);
+        if (d.op == Op::Bzhi) cset(9,2); // HS
+        rr(0x6a200000,result,rhs,10,wide); // BICS
         break;
     default: throw std::logic_error("A64 invalid bit manipulation operation");
     }
     load(aux,cpu,flags_at);
     insert(aux,zr,1,11);
-    insert(aux,9,1,0);
-    emit(0xf10002ff); // CMP x23,#0
-    emit(0x9a9f17e9); // CSET x9,EQ
-    insert(aux,9,1,6);
-    if (d.op != Op::Bextr) {
-        extract(9,result,1,bits-1);
-        insert(aux,9,1,7);
+    insert(aux,d.op == Op::Andn || d.op == Op::Bextr ? zr : 9,1,0);
+    if (d.op == Op::Bextr) {
+        cset(9,0);
+        insert(aux,9,1,6); // BEXTR preserves SF
+    } else {
+        // NZCV[31:30] and RFLAGS[7:6] have the same ordering.
+        read_nzcv(9);
+        lsr(9,9,30);
+        insert(aux,9,2,6);
     }
     store(aux,cpu,flags_at);
 }
@@ -194,15 +199,44 @@ void IntegerCode::rotate_carry(const Decoded& d) {
     const auto bits = d.dst.width;
     const bool left = d.op == Op::Rcl;
     load(aux,cpu,flags_at);
+    if (d.src.kind == Kind::Imm) {
+        const U masked = d.src.imm & (bits == 64 ? 63 : 31);
+        const U n = masked % (bits + 1);
+        if (!n) return mov(result,lhs);
+        if (left) {
+            if (n == 1) and_mask(9,aux,1);
+            else {
+                lsr(9,lhs,bits+1-n);
+                insert(9,aux,1,n-1);
+            }
+            rr(0x2a000000 | (n << 10),result,9,lhs); // ORR ...,lhs,LSL #n
+        } else if (n == 1 && bits >= 32) {
+            extr(result,aux,lhs,1,bits == 64);
+        } else {
+            lsr(result,lhs,n);
+            insert(result,aux,1,bits-n);
+            if (n > 1) rr(0x2a000000 | ((bits+1-n) << 10),result,result,lhs);
+        }
+        const U out_bit = left ? bits-n : n-1;
+        if (out_bit) lsr(9,lhs,out_bit);
+        insert(aux,out_bit ? 9 : lhs,1,0);
+        if (masked == 1) {
+            rr(0x4a000000,9,lhs,result);
+            lsr(9,9,bits-1);
+            insert(aux,9,1,11);
+        }
+        return;
+    }
     mov(result,lhs);
-    extract(16,rhs,bits == 64 ? 6 : 5);
+    const U masked = bits < 32 ? 16 : 9;
+    extract(masked,rhs,bits == 64 ? 6 : 5);
     // The byte and word forms reduce the masked count modulo 9 or 17.
     // The dword and qword counts are already smaller than the ring.
     if (bits < 32) {
         imm(12,bits + 1);
         rr(0x1ac00800,13,16,12,false); // UDIV
         rr(0x1b008000 | (16 << 10),9,13,12,false); // MSUB w9,w13,w12,w16
-    } else mov(9,16);
+    }
     const auto skip = mark();
     emit(0xb4000009); // CBZ x9,skip
     imm(10,bits);
@@ -225,12 +259,11 @@ void IntegerCode::rotate_carry(const Decoded& d) {
     }
     rr(0x2a000000,result,result,12);
     insert(aux,13,1,0);
-    emit(0xf100061f); // CMP x16,#1
+    sub_imm(zr,masked,1,true,true);
     const auto preserve_of = mark();
     emit(0x54000001); // B.NE
-    if (!left) extract(13,result,1,bits-2);
-    extract(9,result,1,bits-1);
-    rr(0x4a000000,9,9,13);
+    rr(0x4a000000,9,lhs,result);
+    lsr(9,9,bits-1);
     insert(aux,9,1,11);
     fix19(preserve_of,mark());
     fix19(skip,mark());
@@ -239,28 +272,37 @@ void IntegerCode::rotate_carry(const Decoded& d) {
 void IntegerCode::double_shift(const Decoded& d) {
     const auto bits = d.dst.width;
     const bool left = d.op == Op::Shld;
-    extract(rhs,rhs,bits == 64 ? 6 : 5);
+    if (d.aux.kind == Kind::Imm && bits >= 32) {
+        // The flag helper masks the original count. For zero the high
+        // half of the pair must survive SHLD as well.
+        const U n = d.aux.imm & (bits-1);
+        if (!n) return mov(result,lhs);
+        return extr(result,left ? lhs : aux,left ? aux : lhs,left ? bits-n : n,bits == 64);
+    }
     const U shift = left ? 0x1ac02000 : 0x1ac02400; // LSLV or LSRV
-    if (bits == 16) {
+    if (bits <= 32) {
+        extract(rhs,rhs,5);
         // Keep the entire pair for the deterministic count > 16 case,
         // whose architectural result is undefined.
-        rr(0x2a000000 | (16 << 10),aux,left ? aux : lhs,left ? lhs : aux,false);
-        rr(shift,result,aux,rhs,false);
-        if (left) extract(result,result,16,16);
+        rr(0x2a000000 | (bits << 10),aux,left ? aux : lhs,left ? lhs : aux,bits == 32);
+        rr(shift,result,aux,rhs,bits == 32);
+        if (left) lsr(result,result,bits);
         return;
     }
-    mov(result,lhs);
-    const auto skip = mark();
-    emit(0xb4000000 | rhs); // CBZ
-    rr(shift,result,lhs,rhs,bits == 64);
-    rr(0x4b000000,9,zr,rhs);
-    rr(left ? 0x1ac02400 : 0x1ac02000,10,aux,9,bits == 64);
+    // Both X shifts and the flag helper mask the count to six bits.
+    // Split the complementary shift into 1 + (63 - count) so a zero
+    // count contributes no bits, without branching or shifting by 64.
+    rr(0x2a200000,9,zr,rhs); // MVN
+    if (left) lsr(10,aux,1);
+    else lsl(10,aux,1);
+    rr(shift,result,lhs,rhs);
+    rr(left ? 0x1ac02400 : 0x1ac02000,10,10,9);
     rr(0x2a000000,result,result,10);
-    fix19(skip,mark());
 }
 
 void IntegerCode::scan(const Decoded& d) {
     const auto bits = d.dst.width;
+    const bool wide = bits == 64;
     const bool count = d.op == Op::Lzcnt || d.op == Op::Tzcnt;
     load(aux,cpu,flags_at);
     if (d.op == Op::Popcnt) {
@@ -284,26 +326,24 @@ void IntegerCode::scan(const Decoded& d) {
         emit(0x0e013c17); // UMOV w23,v0.B[0]
         break;
     case Op::Lzcnt: case Op::Bsr:
-        emit(0xdac012d7); // CLZ x23,x22
+        emit((wide ? 0xdac01000 : 0x5ac01000) | (rhs << 5) | result); // CLZ
         if (d.op == Op::Bsr) {
-            imm(10,63);
-            rr(0x4b000000,result,10,result);
-        } else if (bits < 64) offset(result,result,bits-64);
+            // For a nonzero operand (width-1) - clz == (width-1) ^ clz.
+            emit(0xd2400000 | ((wide ? 5 : 4) << 10) | (result << 5) | result);
+        } else if (bits == 16) sub_imm(result,result,16);
         break;
     case Op::Tzcnt: case Op::Bsf:
-        if (bits < 64) {
-            imm(10,Va{1} << bits);
-            rr(0x2a000000,rhs,rhs,10); // stop counting at the operand width
-        }
-        emit(0xdac002d7); // RBIT x23,x22
-        emit(0xdac012f7); // CLZ x23,x23
+        if (bits == 16 && count) // stop at bit 16 even for a zero operand
+            emit(0xb2700000 | (rhs << 5) | rhs); // ORR rhs,rhs,#0x10000
+        emit((wide ? 0xdac00000 : 0x5ac00000) | (rhs << 5) | result); // RBIT
+        emit((wide ? 0xdac01000 : 0x5ac01000) | (result << 5) | result); // CLZ
         break;
     default: throw std::logic_error("unexpected bit scan");
     }
     if (count) {
-        emit(0xf10002ff); // CMP x23,#0
-        emit(0x9a9f17e9); // CSET x9,EQ
-        insert(aux,9,1,6);
+        // A count of zero means the first bit examined was set.
+        if (d.op == Op::Lzcnt) lsr(9,rhs,bits-1);
+        insert(aux,d.op == Op::Lzcnt ? 9 : rhs,1,6);
         store(aux,cpu,flags_at);
     }
     write_part(d.dst.reg,bits,result);
@@ -313,16 +353,21 @@ void IntegerCode::scan(const Decoded& d) {
 void IntegerCode::wide_product(const Decoded& d) {
     const auto bits = d.src.width;
     const bool sign = d.op == Op::Imul;
-    guest_load(lhs,Rax);
-    extract(lhs,lhs,bits,0,sign);
-    if (sign) extract(rhs,rhs,bits,0,true);
-    emit(0x9b167eb7); // MUL x23,x21,x22
-    if (bits == 64) emit(sign ? 0x9b567eb8 : 0x9bd67eb8); // SMULH/UMULH x24,x21,x22
+    U a = guest_reg(Rax,lhs);
+    if (bits < 32) {
+        extract(lhs,a,bits,0,sign);
+        a = lhs;
+        if (sign) extract(rhs,rhs,bits,0,true);
+    }
+    if (bits == 32) rr(sign ? 0x1b207c00 : 0x1ba07c00,result,a,rhs); // SMULL/UMULL
+    else rr(0x1b007c00,result,a,rhs);
+    if (bits == 64) rr(sign ? 0x1b407c00 : 0x1bc07c00,aux,a,rhs);
     else extract(aux,result,bits,bits,sign);
 
-    if (sign) extract(9,result,1,bits-1,true);
-    else mov(9,zr);
-    emit(0xeb09031f); // CMP x24,x9
+    // Signed overflow iff the high half isn't a sign extension of the low half.
+    if (sign && bits == 64) rr(0x6b800000 | (63 << 10),zr,aux,result); // CMP ...,ASR #63
+    else if (sign) cmp_extended(result,result,bits,true);
+    else sub_imm(zr,aux,0,true,true);
     emit(0x9a9f07e9); // CSET x9,NE
     load(10,cpu,flags_at);
     insert(10,9,1,0);
@@ -334,40 +379,45 @@ void IntegerCode::wide_product(const Decoded& d) {
 void IntegerCode::division(const Decoded& d) {
     const auto bits = d.src.width;
     const bool sign = d.op == Op::Idiv;
-    std::vector<std::size_t> slow;
-    auto edge = [&](U branch) { slow.push_back(mark()); emit(branch); };
+    std::array<std::size_t,3> slow{};
+    unsigned edges = 0;
+    auto edge = [&](U branch) { slow.at(edges++) = mark(); emit(branch); };
     edge(0xb4000000 | rhs); // CBZ divisor
     if (sign) extract(rhs,rhs,bits,0,true);
-    guest_load(lhs,Rax);
+    U dividend = guest_reg(Rax,lhs);
     if (bits == 8) {
-        extract(lhs,lhs,16,0,sign); // AX
+        extract(lhs,dividend,16,0,sign); // AX
+        dividend = lhs;
     } else {
-        guest_load(aux,Rdx);
+        const U high = guest_reg(Rdx,aux);
         if (bits == 64) {
             // The common CQO or zero-extended dividend fits one ARM register.
             if (sign) {
-                extract(9,lhs,1,63,true);
-                emit(0xeb09031f); // CMP x24,x9
+                rr(0x6b800000 | (63 << 10),zr,high,dividend);
                 edge(0x54000001); // B.NE full 128-bit dividend
-                emit(0xb10006df); // CMN x22,#1
-                edge(0x54000000); // B.EQ handle INT64_MIN / -1 safely
-            } else edge(0xb5000000 | aux); // CBNZ high half
+                // Only INT64_MIN overflows on subtracting one. Test it
+                // conditionally so ordinary divisions by -1 stay inline.
+                add_imm(zr,rhs,1,true,true);
+                emit(0xfa410800 | (dividend << 5)); // CCMP dividend,#1,#0,EQ
+                edge(0x54000006); // B.VS
+            } else edge(0xb5000000 | high); // CBNZ high half
         } else {
-            insert(lhs,aux,bits,bits);
+            mov(lhs,dividend);
+            insert(lhs,high,bits,bits);
             extract(lhs,lhs,2*bits,0,sign);
+            dividend = lhs;
         }
     }
-    emit(sign ? 0x9ad60eb7 : 0x9ad60ab7); // SDIV/UDIV x23,x21,x22
+    rr(sign ? 0x1ac00c00 : 0x1ac00800,result,dividend,rhs);
     if (bits < 64) {
-        extract(9,result,bits,0,sign);
-        emit(0xeb17013f); // CMP x9,x23
+        cmp_extended(result,result,bits,sign);
         edge(0x54000001); // B.NE quotient overflow
     }
-    emit(0x9b16d6f8); // MSUB x24,x23,x22,x21
+    rr(0x1b008000 | (dividend << 10),aux,result,rhs); // MSUB
     write_pair(bits);
     const auto done = mark();
     emit(0x14000000); // B done
-    for (auto at : slow) fix19(at,mark());
+    for (unsigned i = 0; i < edges; ++i) fix19(slow[i],mark());
     imm(9,bits | (sign ? 0x100 : 0));
     mov(10,rhs);
     cpu_call(offsetof(Frame,divide));
@@ -414,9 +464,8 @@ void IntegerCode::status_transfer(const Decoded& d) {
         return;
     }
     if (d.op == Op::Clc || d.op == Op::Stc || d.op == Op::Cmc) {
-        imm(10,1);
-        // BIC, ORR or EOR the carry bit only.
-        rr(d.op == Op::Clc ? 0x0a200000 : d.op == Op::Stc ? 0x2a000000 : 0x4a000000,9,9,10);
+        if (d.op == Op::Clc) insert(9,zr,1,0);
+        else emit((d.op == Op::Stc ? 0xb2400000 : 0xd2400000) | (9 << 5) | 9); // ORR/EOR #1
     } else {
         if (d.op == Op::Sahf) {
             guest_load(result,Rax);
@@ -436,18 +485,15 @@ void IntegerCode::status_transfer(const Decoded& d) {
 // Keep the updated count in x9 until the branch target has been
 // validated. CMP leaves NE for a taken LOOP and EQ for a taken JECXZ/JRCXZ.
 void IntegerCode::count_test(const Decoded& d) {
-    guest_load(9,Rcx);
-    if (d.op == Op::Loop) offset(9,9,-1);
-    if (d.addr32) mov(9,9,false);
+    const U count = guest_reg(Rcx,9);
+    if (d.op != Op::Loop) return sub_imm(zr,count,0,!d.addr32,true);
+    sub_imm(9,count,1,!d.addr32,true);
     if (d.op == Op::Loop && d.cc != 2) {
         load(10,cpu,flags_at);
-        extract(10,10,1,6);
-        emit(0xf100015f); // CMP x10,#0
+        emit(0xf27a015f); // TST x10,#0x40
         // LOOPNE requires ZF clear, LOOPE requires it set.
         emit(0x9a9f012a | (d.cc << 12)); // CSEL x10,x9,xzr,EQ/NE
         emit(0xf100015f); // CMP x10,#0
-    } else {
-        emit(0xf100013f); // CMP x9,#0
     }
 }
 

@@ -9,6 +9,7 @@
 
 #include "win64/gui/core_graphics.hpp"
 #include "win64/gui/core_text.hpp"
+#include "win64/runtime/core_foundation.hpp"
 
 // Tables for the faces of the host, written here from what GDI and
 // DirectWrite tell a program about a face anyway: its names and metrics, the

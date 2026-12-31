@@ -937,16 +937,23 @@ Va Runtime::Impl::copy(Call& c, Surface& target, Rect to, Surface* source, Rect 
     if (source) sync_cpu(*source);
     auto touch = encoded ? whole : intersect(to, whole);
     if (touch.empty()) return ok;
-    auto load = [&](const Surface& s, Rect rows_of, std::vector<std::byte>& bytes, Colors& table) {
+    auto load = [&](const Surface& s, Rect rows_of, std::vector<std::byte>& bytes, Colors& table, bool preserve = true) {
         const bool all = s.format.flags & FourCC;
         bytes.resize(all ? surface_bytes(s) : std::size_t(s.pitch) * unsigned(rows_of.height()));
-        memory.read(s.storage.memory + (all ? 0 : std::size_t(s.pitch) * unsigned(rows_of.top)), bytes.data(), bytes.size());
+        if (preserve) memory.read(s.storage.memory + (all ? 0 : std::size_t(s.pitch) * unsigned(rows_of.top)), bytes.data(), bytes.size());
         return Image{bytes, s.pitch, s.format, s.width, all ? s.height : unsigned(rows_of.height()), colors(s, table)};
     };
     auto shift = [](Rect r, int y) { return Rect{r.left, r.top + y, r.right, r.bottom + y}; };
     std::vector<std::byte> target_bytes, source_bytes;
     Colors target_colors, source_colors;
-    const auto image = load(target, touch, target_bytes, target_colors);
+    // Skip the destination read only when every byte of every staged row
+    // will be replaced. Keyed, packed and padded rows need their old bytes.
+    const auto bits = target.format.bits;
+    const bool overwrite = !encoded && clips.size() == 1 && intersect(touch, clips[0]) == touch &&
+        !touch.left && touch.right == whole.right && (bits == 8 || bits == 16 || bits == 24 || bits == 32) &&
+        target.pitch == row_bytes(target.format, target.width) &&
+        (color || (!from.empty() && !options.target_key && !options.source_key));
+    const auto image = load(target, touch, target_bytes, target_colors, !overwrite);
     const int up = encoded ? 0 : -touch.top;
     Image input;
     int source_up = 0;
@@ -1606,6 +1613,15 @@ Dword Runtime::Impl::release_palette(Call& c, Palette& p) {
     return 0;
 }
 
+static void read_palette(Memory& memory, Va address, std::span<Dword> entries, bool indices) {
+    if (entries.empty()) return;
+    if (indices) {
+        std::array<std::uint8_t,256> bytes;
+        memory.read(address, bytes.data(), entries.size());
+        std::copy_n(bytes.begin(), entries.size(), entries.begin());
+    } else memory.read(address, entries.data(), entries.size_bytes());
+}
+
 Va Runtime::Impl::palette_method(Name op, Call& c) {
     auto& p = need(palettes, c.arg(0));
     if (op == "AddRef") return ++p.references[0];
@@ -1629,13 +1645,15 @@ Va Runtime::Impl::palette_method(Name op, Call& c) {
     if (!entries || Dword(c.arg(1)) || start > 256 || count > 256 - start) return invalid_params;
     const bool indices = p.caps & Entries8;
     if (op == "GetEntries") {
-        for (Dword i = 0; i < count; ++i)
-            if (indices) memory.write(entries + i, std::uint8_t(p.entries[start + i]));
-            else memory.write(entries + i * 4, p.entries[start + i]);
+        if (!count) return ok;
+        if (indices) {
+            std::array<std::uint8_t,256> bytes;
+            for (Dword i = 0; i < count; ++i) bytes[i] = std::uint8_t(p.entries[start + i]);
+            memory.write(entries, bytes.data(), count);
+        } else memory.write(entries, p.entries.data() + start, count * sizeof(Dword));
         return ok;
     }
-    for (Dword i = 0; i < count; ++i)
-        p.entries[start + i] = indices ? memory.read<std::uint8_t>(entries + i) : memory.read<Dword>(entries + i * 4);
+    read_palette(memory, entries, std::span(p.entries).subspan(start, count), indices);
     p.fix_ends();
     const auto block = p.block;
     for (auto& [address, s] : surfaces) if (s.palette == block && !s.dead) recolored(s);
@@ -1697,7 +1715,9 @@ Va Runtime::Impl::clipper_method(Name op, Call& c) {
         if (!a) return ok;
         const auto count = memory.read<Dword>(a + 8);
         if (count > 1u << 20) return error(110); // DDERR_INVALIDCLIPLIST
-        for (Dword i = 0; i < count; ++i) p.list.push_back(memory.read<Rect>(a + 32 + i * 16));
+        std::vector<Rect> list(count);
+        if (count) memory.read(a + 32, list.data(), count * sizeof(Rect));
+        p.list = std::move(list);
         return ok;
     }
     // GetClipList(LPRECT area, LPRGNDATA list, LPDWORD size)
@@ -1720,7 +1740,7 @@ Va Runtime::Impl::clipper_method(Name op, Call& c) {
                                          std::max(bound.right, r.right), std::max(bound.bottom, r.bottom)};
     memory.write(b, std::array<Dword,4>{32, 1, Dword(list.size()), Dword(list.size() * 16)});
     memory.write(b + 16, bound);
-    for (std::size_t i = 0; i < list.size(); ++i) memory.write(b + 32 + i * 16, list[i]);
+    if (!list.empty()) memory.write(b + 32, list.data(), list.size() * sizeof(Rect));
     return ok;
 }
 
@@ -1869,8 +1889,7 @@ Va Runtime::Impl::draw_method(Name op, Call& c) {
         p.draw_face = face;
         p.caps = flags;
         const Dword count = kind == Bit8 ? 256 : kind == Bit4 ? 16 : kind == Bit2 ? 4 : 2;
-        for (Dword i = 0; i < count; ++i)
-            p.entries[i] = flags & Entries8 ? memory.read<std::uint8_t>(b + i) : memory.read<Dword>(b + i * 4);
+        read_palette(memory, b, std::span(p.entries).first(count), flags & Entries8);
         p.fix_ends();
         if (face >= Draw4) need(draws, block).add_ref(face);
         memory.write(out, p.block);

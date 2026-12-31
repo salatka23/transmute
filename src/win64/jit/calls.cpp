@@ -6,14 +6,18 @@
 namespace transmute::win64::jit {
 namespace {
 bool predicate(const Decoded& d) {
-    return d.op == Op::Jcc && d.dst.kind == Kind::Imm && (d.cc == 4 || d.cc == 5);
+    // The emitter checks the condition against its actual flag producer.
+    return d.op == Op::Jcc && d.dst.kind == Kind::Imm && d.cc / 2 != 5;
 }
 bool compare(const Decoded& d) { return d.op == Op::Test || d.op == Op::Cmp; }
 
 bool registers_only(const Decoded& d) {
     if (d.lock || d.op == Op::Simd || d.op == Op::X87) return false;
     for (auto op : {&d.dst,&d.src,&d.aux}) {
-        if (op->kind == Kind::Mem || (op->kind == Kind::Reg && op->reg == Rsp)) return false;
+        if (op->kind == Kind::Reg && op->reg == Rsp) return false;
+        // LEA is arithmetic, provided it cannot observe the implicit push.
+        if (op->kind == Kind::Mem &&
+            (d.op != Op::Lea || op->mem.base == Rsp || op->mem.index == Rsp)) return false;
     }
     // The loop compiler separately checks each operation and register width.
     return true;
@@ -54,7 +58,7 @@ bool trace(const Memory& memory, Va start, Va pc, Path& path) {
             pc = d.dst.imm;
             break;
         case Op::Jcc:
-            if (leaf || !predicate(d) || path.ops.empty() || !compare(path.ops.back())) return false;
+            if (leaf || !predicate(d) || path.ops.empty()) return false;
             // Accept both a taken and a fall-through back edge.
             if (d.next == start) {
                 d.cc ^= 1;

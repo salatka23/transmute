@@ -34,19 +34,27 @@ struct Object {
 
 // Handles name objects; every open or create returns a distinct handle.
 // The predefined handles are the process station and the thread desktop.
-std::mutex lock;
-std::map<Va, Object> objects{{interactive, {true, u"WinSta0", 0, 1}}, {standard, {false, u"Default", interactive}}};
-std::map<Va, Va> handles{{interactive, interactive}, {standard, standard}};
+struct State {
+    std::mutex lock;
+    std::map<Va, Object> objects{{interactive, {true, u"WinSta0", 0, 1}}, {standard, {false, u"Default", interactive}}};
+    std::map<Va, Va> handles{{interactive, interactive}, {standard, standard}};
+    std::map<Word, Va> thread_desktops;
+};
+State& state() { // created on first use, not at launch
+    static State value;
+    return value;
+}
 Va process_station = interactive;
-std::map<Word, Va> thread_desktops;
 std::atomic<bool> timer_suppression{true};
 
 const Object* resolve(Va handle) {
+    auto& [lock, objects, handles, thread_desktops] = state();
     auto it = handles.find(handle);
     return it == handles.end() ? nullptr : &objects.at(it->second);
 }
 
 Va open(Call& c, Va object) {
+    auto& handles = state().handles;
     for (Va id = first_created; id <= last_created; id += 4)
         if (!handles.contains(id)) {
             handles.emplace(id, object);
@@ -75,7 +83,7 @@ Va fail(Call& c, Word error) {
 }
 
 Va find(std::u16string_view name, bool station, Va owner) {
-    for (auto& [id, object] : objects)
+    for (auto& [id, object] : state().objects)
         if (object.station == station && object.owner == owner && folded(object.name) == folded(std::u16string(name)))
             return id;
     return 0;
@@ -91,8 +99,8 @@ Va create(Call& c, std::u16string name, bool station, Va owner) {
     const auto handle = open(c, 0);
     if (!handle) return 0;
     // The object takes the id of its first handle.
-    objects.emplace(handle, Object{station, std::move(name), owner});
-    handles[handle] = handle;
+    state().objects.emplace(handle, Object{station, std::move(name), owner});
+    state().handles[handle] = handle;
     c.error(0);
     return handle;
 }
@@ -126,7 +134,7 @@ Va information(Call& c, bool wide) {
     }
     case 6: { // UOI_IO: whether the desktop receives input
         if (object.station) return fail(c, 87);
-        const Word io = handles.at(c.arg(0)) == standard;
+        const Word io = state().handles.at(c.arg(0)) == standard;
         bytes.assign(reinterpret_cast<const char*>(&io), 4);
         break;
     }
@@ -148,7 +156,7 @@ Va set_information(Call& c) {
     }
     if (!resolve(c.arg(0))) return fail(c, 6);
     if (index != 1 || !c.arg(2) || size < 12) return fail(c, 87);
-    objects.at(handles.at(c.arg(0))).flags = c.memory.read<Word>(c.arg(2) + 8);
+    state().objects.at(state().handles.at(c.arg(0))).flags = c.memory.read<Word>(c.arg(2) + 8);
     return 1;
 }
 
@@ -159,6 +167,7 @@ Va enumerate(Call& c, bool station, bool wide) {
     if (!callback) return fail(c, 87);
     std::vector<std::u16string> found;
     {
+        auto& [lock, objects, handles, thread_desktops] = state();
         std::scoped_lock guard(lock);
         Va owner = 0;
         if (!station) {
@@ -193,6 +202,7 @@ std::optional<Va> dispatch(std::string_view name, Call& c) {
     if (!supports(name)) return std::nullopt;
     const bool wide = name.ends_with('W');
     if (name.starts_with("Enum")) return enumerate(c, name.starts_with("EnumWindowStations"), wide);
+    auto& [lock, objects, handles, thread_desktops] = state();
     std::scoped_lock guard(lock);
     if (name == "GetProcessWindowStation") return process_station;
     if (name == "GetThreadDesktop") {

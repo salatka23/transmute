@@ -367,7 +367,7 @@ struct Gl::Impl {
     std::map<Va,Va> bindings;
     std::set<Va> formatted;
     std::map<std::string,Va,std::less<>> procedures;
-    std::map<std::string,Va> strings;
+    std::map<std::string,Va,std::less<>> strings;
     std::function<Va(Name)> register_service;
     glcore::Host host{vm,[this](Call& c, Name text) { return guest_string(c,text); }};
     std::map<Va,int> intervals;          // wglSwapIntervalEXT per context
@@ -401,8 +401,9 @@ struct Gl::Impl {
     }
 
     Va guest_string(Call& c, Name text) {
-        auto [it, inserted] = strings.try_emplace(std::string(text),0);
-        if (!inserted && it->second) return it->second;
+        auto it = strings.lower_bound(text);
+        if (it == strings.end() || it->first != text) it = strings.emplace_hint(it,std::string(text),0);
+        if (it->second) return it->second;
         auto address = vm.allocate(text.size()+1);
         if (!address) return fail(c,8);
         c.memory.write(address,it->first.c_str(),text.size()+1);
@@ -760,7 +761,7 @@ struct Gl::Impl {
         return guest_string(c,extension_string);
     }
 
-    Va gl_api(Name name, Call& c, Context& ctx) {
+    Va gl_api(Name name, Call& c, Context& ctx, const Attribute* attribute) {
         Bound scope(ctx.native);
         auto e = [&](unsigned i) { return GLenum(c.arg(i)); };
         auto f = [&](unsigned i) { return c.fp<float>(i); };
@@ -780,7 +781,7 @@ struct Gl::Impl {
             return 0;
         }
         if (name=="glArrayElement") return array_element(ctx,c);
-        if (const auto* attribute=immediate(name)) {
+        if (attribute) {
             if (attribute->slot==Vertex && !ctx.begun && !ctx.compiling) return ctx.reject(GL_INVALID_OPERATION);
             attribute->call(c,name==attribute->vector);
             return 0;
@@ -932,40 +933,46 @@ Va Gl::presents() const { return impl_->swaps.load(std::memory_order_relaxed); }
 namespace {
 // Name -> library for every routed WGL/GDI/OpenGL service. Built once; a
 // service lookup is a single hash probe.
-struct Owners {
-    std::unordered_map<Name,Name> library;
-    std::unordered_map<Name,bool> exported; // real opengl32.dll/gdi32.dll exports
-    Owners() {
-        for (auto name : gdi_names) { library.emplace(name,"gdi32.dll"); exported.emplace(name,true); }
-        for (auto name : wgl) { library.emplace(name,"opengl32.dll"); exported.emplace(name,true); }
-        for (auto name : extensions) { library.emplace(name,"opengl32.dll"); exported.emplace(name,false); }
-        for (auto name : core) { library.emplace(name,"opengl32.dll"); exported.emplace(name,true); }
-        glcore::names([&](Name name) {
-            library.emplace(name,"opengl32.dll");
-            exported.emplace(name,glcore::exported(name));
-        });
-    }
+struct Route {
+    Name library;
+    bool exported{}, compatibility{};
+    const Attribute* attribute{};
 };
-const Owners& owners() {
-    static const Owners instance;
-    return instance;
+
+Route route(Name name) {
+    if (!name.starts_with("gl") && !name.starts_with("wgl") && name!="SwapBuffers" &&
+        !name.ends_with("PixelFormat")) return {};
+    static const auto owners = [] {
+        std::unordered_map<Name,Route> routes;
+        for (auto n : gdi_names) routes.emplace(n,Route{"gdi32.dll",true});
+        for (auto n : wgl) routes.emplace(n,Route{"opengl32.dll",true});
+        for (auto n : extensions) routes.emplace(n,Route{"opengl32.dll",false});
+        for (auto n : core) routes.emplace(n,Route{"opengl32.dll",true,true});
+        glcore::names([&](Name name) {
+            routes.emplace(name,Route{"opengl32.dll",glcore::exported(name)});
+        });
+        for (const auto& a : attributes) {
+            for (Name n : {a.scalar,a.vector}) {
+                if (n.empty()) continue;
+                auto& entry = routes.try_emplace(n,Route{"opengl32.dll",true,true}).first->second;
+                entry.compatibility = true;
+                entry.attribute = immediate(n);
+            }
+        }
+        return routes;
+    }();
+    if (auto it=owners.find(name); it!=owners.end()) return it->second;
+    return {};
 }
 } // namespace
 
 std::string_view Gl::owner(Name name) {
-    if (!name.starts_with("gl") && !name.starts_with("wgl") && name!="SwapBuffers" &&
-        !name.ends_with("PixelFormat")) return {};
-    const auto& o=owners();
-    if (auto it=o.library.find(name); it!=o.library.end()) return it->second;
-    if (name.starts_with("gl") && immediate(name)) return "opengl32.dll";
-    return {};
+    return route(name).library;
 }
 
 bool Gl::exported(Name library, Name name) {
-    const auto& o=owners();
-    auto it=o.exported.find(name);
-    if (it!=o.exported.end()) return it->second && o.library.at(name)==library;
-    return library=="opengl32.dll" && name.starts_with("gl") && immediate(name);
+    const auto entry = route(name);
+    return entry.exported && entry.library == library;
 }
 
 void Gl::bind(std::function<Va(Name)> register_service) {
@@ -973,19 +980,20 @@ void Gl::bind(std::function<Va(Name)> register_service) {
 }
 
 std::optional<Va> Gl::dispatch(Name name, Call& c, Va teb) {
-    if (owner(name).empty()) return std::nullopt;
+    const auto entry = route(name);
+    if (entry.library.empty()) return std::nullopt;
     std::lock_guard lock(impl_->mutex);
     try {
         if (name=="SwapBuffers" || name.starts_with("wgl")) return impl_->context_api(name,c,teb);
-        if (contains(gdi_names,name)) return impl_->pixel_format(name,c);
+        if (entry.library=="gdi32.dll") return impl_->pixel_format(name,c);
         auto* ctx=impl_->get(impl_->bound(teb));
         if (!ctx) return 0;
         if (ctx->core) {
             Bound scope(ctx->native);
             return glcore::call(name,c,*ctx->core,impl_->host);
         }
-        if (!contains(core,name) && !immediate(name)) return ctx->reject(GL_INVALID_OPERATION);
-        return impl_->gl_api(name,c,*ctx);
+        if (!entry.compatibility) return ctx->reject(GL_INVALID_OPERATION);
+        return impl_->gl_api(name,c,*ctx,entry.attribute);
     } catch (const MemoryFault&) {
         if (auto* ctx=impl_->get(impl_->bound(teb)); ctx && name.starts_with("gl"))
             return ctx->core ? (ctx->core->error ? 0 : (ctx->core->error=GL_INVALID_OPERATION, 0))

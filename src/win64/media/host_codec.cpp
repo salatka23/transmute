@@ -7,6 +7,7 @@
 
 #include "win64/media/audio_toolbox.hpp"
 #include "win64/media/video_toolbox.hpp"
+#include "win64/runtime/core_foundation.hpp"
 
 namespace transmute::win64::media {
 namespace {

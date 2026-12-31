@@ -10,6 +10,16 @@
 namespace transmute::win64::jit {
 namespace {
 
+// N, Z and V correspond directly. x86 unsigned comparisons need inverted
+// carry from a subtraction. Leave parity and other carry cases to blocks.
+std::optional<unsigned> branch_condition(Op producer, unsigned cc) {
+    if (cc >= 16 || cc / 2 == 5) return {};
+    if ((cc / 2 == 1 || cc / 2 == 3) && producer != Op::Cmp && producer != Op::Sub)
+        return {};
+    constexpr unsigned codes[]{6,7,3,2,0,1,9,8,4,5,0,0,11,10,13,12};
+    return codes[cc];
+}
+
 // Register-only, single-entry loops can keep the entire live state in host
 // registers. They cannot fault and consume flags only on the last branch.
 // At exit reconstruct the last arithmetic flags, plus the preceding CF
@@ -25,8 +35,10 @@ class Loop : public a64::Code {
     LoopRead* window{};
     const CallRegion* calls{};
     const Decoded* indexed{};
+    unsigned read_bytes{};
+    U latch_l{}, latch_r{}, latch_result{};
     static constexpr U count = 23, total = 24;
-    static constexpr U prior_l = 25, prior_r = 26, prior_result = 27;
+    static constexpr U prior_cf = 15;
 
     static bool partial(Op op) { return op == Op::Inc || op == Op::Dec; }
     static bool shift(Op op) {
@@ -79,10 +91,11 @@ class Loop : public a64::Code {
         // selects one of 256 complete 16-byte vectors in the pinned page.
         const auto& mask = *(&d-2);
         const auto& scale = *(&d-1);
-        if (mask.op != Op::Movzx || mask.dst.reg != m.index ||
+        if (mask.op != Op::Movzx || mask.src.width != 8 || mask.dst.reg != m.index ||
             scale.op != Op::Shl || scale.dst.reg != m.index || scale.dst.width != 32 ||
             scale.src.kind != Kind::Imm || scale.src.imm != 4) return false;
         indexed = &d;
+        read_bytes = page_size;
         return true;
     }
     bool plan_vector(const Decoded& d) {
@@ -154,45 +167,66 @@ class Loop : public a64::Code {
         return regs[reg];
     }
 
+    static const Operand& memory_operand(const Decoded& d) {
+        return d.dst.kind == Kind::Mem ? d.dst : d.src;
+    }
+
     bool plan_read(const Decoded& d) {
-        if (!window || indexed || &d == body.data() || d.aux.kind != Kind::None ||
-            (d.op != Op::Mov && !full(d.op))) return false;
-        const auto& m = d.src.mem;
-        if (m.addr32 || m.segmented() || m.rip_relative || m.base == no_reg || m.index == no_reg ||
-            (d.src.width != 32 && d.src.width != 64) || d.src.width != d.dst.width ||
-            m.scale != d.src.width / 8) return false;
-        // A 32-bit AND zero-extends its result. A 64-bit AND is also safe
-        // if its immediate (including sign extension) fits the bound.
-        const auto& mask = *(&d-1);
-        if (mask.op != Op::And || mask.dst.kind != Kind::Reg || mask.dst.reg != m.index ||
-            mask.dst.width < 32 || mask.src.kind != Kind::Imm || mask.src.imm >= page_size/m.scale)
-            return false;
-        if (!fixed_base(m.base)) return false;
-        indexed = &d;
-        return true;
+        if (!window || indexed || d.aux.kind != Kind::None) return false;
+        const auto& source = memory_operand(d);
+        if (d.op == Op::Movzx) {
+            if (d.src.width != 8 && d.src.width != 16) return false;
+        } else if ((d.op != Op::Mov && !full(d.op)) || (source.width != 32 && source.width != 64) ||
+                   source.width != d.dst.width) return false;
+        const auto& m = source.mem;
+        const unsigned bytes = source.width / 8;
+        if (m.addr32 || m.segmented() || m.rip_relative || m.base == no_reg ||
+            m.index == no_reg || (m.scale != 1 && m.scale != bytes) || !fixed_base(m.base)) return false;
+        // Only the most recent definition counts. Independent instructions
+        // can separate the bound from its use. Include the entire last load
+        // even for overlapping, byte-stride dword/qword reads.
+        for (auto p = &d; p != body.data();) {
+            const auto& def = *--p;
+            if (def.dst.kind != Kind::Reg || def.dst.reg != m.index ||
+                def.op == Op::Cmp || def.op == Op::Test) continue;
+            Va limit;
+            if (def.op == Op::And && def.src.kind == Kind::Imm) limit = def.src.imm;
+            else if (def.op == Op::Movzx && def.src.width == 8) limit = 255;
+            else return false;
+            if (def.dst.width < 32 || limit > (page_size-bytes)/m.scale) return false;
+            read_bytes = static_cast<unsigned>(limit*m.scale + bytes);
+            indexed = &d;
+            return true;
+        }
+        return false;
     }
 
     bool plan() {
         const auto& last = body.back();
-        if (!full(last.op) && !partial(last.op)) return false;
+        if ((!full(last.op) && !partial(last.op)) || !branch_condition(last.op,jump.cc)) return false;
+        if (calls && !branch_condition(body[calls->fall-1].op,calls->condition)) return false;
         for (const auto& d : body) {
             if (d.op == Op::Nop) continue;
             if (d.op == Op::Simd) {
                 if (!plan_vector(d)) return false;
                 continue;
             }
-            if (d.lock || d.dst.kind != Kind::Reg || !operand(d.dst)) return false;
-            if (d.op == Op::Lea) {
+            if (d.lock) return false;
+            if (d.dst.kind == Kind::Mem) {
+                if ((d.op != Op::Test && d.op != Op::Cmp) || !operand(d.src) || !plan_read(d)) return false;
+            } else if (d.dst.kind != Kind::Reg || !operand(d.dst)) return false;
+            else if (d.op == Op::Lea) {
                 const auto& m = d.src.mem;
-                if (!window || m.addr32 || m.segmented() || m.rip_relative || m.disp ||
-                    !address_reg(m.base) || !address_reg(m.index)) return false;
-            } else if (d.op == Op::Movzx) {
-                if (!window || d.dst.width != 32 || d.src.kind != Kind::Reg || d.src.high ||
-                    d.src.width != 8 || !address_reg(d.src.reg)) return false;
+                if (m.addr32 || m.segmented() || m.rip_relative || m.disp < -4095 || m.disp > 4095 ||
+                    !address_reg(m.base)) return false;
+                address_reg(m.index);
             } else if (d.src.kind == Kind::Mem) {
                 if (!plan_read(d)) return false;
+            } else if (d.op == Op::Movzx) {
+                if (d.src.kind != Kind::Reg || d.src.high || (d.src.width != 8 && d.src.width != 16) ||
+                    !address_reg(d.src.reg)) return false;
             } else if (partial(d.op)) {
-                if (!constant(1)) return false;
+                continue;
             } else if (shift(d.op)) {
                 if (d.src.kind != Kind::Imm) return false;
             } else {
@@ -203,16 +237,19 @@ class Loop : public a64::Code {
                 (shift(d.op) && (d.src.imm & (d.dst.width - 1))))) carry = &d;
         }
         if (next > 14 || (floating && (carry || calls))) return false;
+        // An INC/DEC latch preserves CF. Both call paths must see the
+        // same producer, before the split or in the common suffix.
+        if (calls && carry && carry >= body.data()+calls->fall && carry < body.data()+calls->join)
+            return false;
         if (window) {
             if (!indexed && !floating) return false;
             *window = {};
             window->floating = floating != nullptr;
             if (indexed) {
-                const auto& m = indexed->src.mem;
+                const auto& m = memory_operand(*indexed).mem;
                 window->base = m.base;
                 window->displacement = m.disp;
-                window->bytes = indexed->op == Op::Simd ? page_size :
-                    static_cast<unsigned>(((indexed-1)->src.imm+1)*m.scale);
+                window->bytes = read_bytes;
             }
         }
         return true;
@@ -223,7 +260,7 @@ class Loop : public a64::Code {
         const bool wide = width == 64;
         if (d.op == Op::Rol || d.op == Op::Ror) {
             const U ror = d.op == Op::Ror ? n : (width-n) % width;
-            emit((wide ? 0x93c00000 : 0x13800000) | (source<<16) | (ror<<10) | (source<<5) | rd);
+            extr(rd,source,source,ror,wide);
         } else {
             const bool left = d.op == Op::Shl;
             const U lsb = left ? (width-n) % width : n, msb = left ? width-1-n : width-1;
@@ -239,35 +276,71 @@ class Loop : public a64::Code {
             emit(0x3ce06800 | (regs[d.src.mem.index]<<16) | (28<<5)); // LDR Q0,[X28,Xindex]
             return packed(d,0);
         }
-        if (d.op == Op::Movzx) return extract(regs[d.dst.reg],regs[d.src.reg],8);
         const bool last = &d == &body.back(), wide = d.dst.width == 64;
-        const bool update_nzcv = last || predicate;
-        const U dest = operand(d.dst), a = d.aux.kind != Kind::None ? operand(d.src) : dest;
+        const bool save_cf = &d == carry;
+        const bool update_nzcv = last || predicate || save_cf;
+        const U dest = d.dst.kind == Kind::Mem ? 17 : operand(d.dst);
+        const U a = d.aux.kind != Kind::None ? operand(d.src) : dest;
         if (d.op == Op::Lea) {
             const auto& m = d.src.mem;
-            add(dest,regs[m.base],regs[m.index],std::countr_zero(unsigned(m.scale)),wide);
+            U base = regs[m.base];
+            if (m.index != no_reg) {
+                add(dest,base,regs[m.index],std::countr_zero(unsigned(m.scale)),wide);
+                if (!m.disp) return;
+                base = dest;
+            }
+            if (m.disp < 0) sub_imm(dest,base,static_cast<U>(-m.disp),wide);
+            else add_imm(dest,base,static_cast<U>(m.disp),wide);
             return;
         }
         if (&d == indexed) {
-            const auto index = regs[d.src.mem.index];
-            // LDR W17/X17,[X28,Xindex,LSL #2/#3]. The whole scaled
-            // address range was checked before entering this loop.
-            emit((wide ? 0xf8607800 : 0xb8607800) | (index<<16) | (28<<5) | 17);
+            const auto& source = memory_operand(d);
+            const auto index = regs[source.mem.index];
+            const U size = std::countr_zero(unsigned(source.width / 8));
+            const U scale = source.mem.scale == 1 ? 0 : 1u << 12;
+            const bool copy = d.op == Op::Mov || d.op == Op::Movzx;
+            // LDR[B/H] Wd or LDR Xd,[X28,Xindex{,LSL #size}]
+            emit(0x38606800 | (size << 30) | scale | (index<<16) | (28<<5) | (copy ? dest : 17));
+            if (copy) return;
         }
-        const U b = &d == indexed ? 17 : partial(d.op) ? constant(1) : shift(d.op) ? zr :
+        if (d.op == Op::Movzx) return extract(dest,regs[d.src.reg],d.src.width);
+        const U b = d.src.kind == Kind::Mem ? 17 : partial(d.op) || shift(d.op) ? zr :
                     operand(d.aux.kind != Kind::None ? d.aux : d.src);
         const U output = d.op == Op::Cmp || d.op == Op::Test ? 16u : dest;
-        if (last || &d == carry) {
-            mov(last ? 14 : prior_l, a, wide);
-            if (shift(d.op)) imm(prior_r, d.src.imm);
-            else mov(last ? 15 : prior_r, b, wide);
+        if (last) {
+            // The input registers of a compare survive the back edge. For
+            // arithmetic reconstruct the old destination at exit, unless
+            // both inputs were overwritten by the same instruction.
+            latch_l = a;
+            latch_r = b;
+            latch_result = output;
+            if ((d.op == Op::Add || d.op == Op::Sub) && a == b) {
+                mov(14,a,wide);
+                latch_l = latch_r = 14;
+            }
+        } else if (save_cf && shift(d.op)) {
+            const U n = d.src.imm & (d.dst.width - 1);
+            extract(prior_cf,a,1,d.op == Op::Shl || d.op == Op::Rol ? d.dst.width-n : n-1);
         }
         switch (d.op) {
         case Op::Mov: mov(dest, b, wide); break;
-        case Op::Add: case Op::Inc: rr(last ? 0x2b000000 : 0x0b000000, output,a,b,wide); break;
-        case Op::Sub: case Op::Dec: case Op::Cmp:
+        case Op::Inc: add_imm(output,a,1,wide,last); break;
+        case Op::Dec: sub_imm(output,a,1,wide,last); break;
+        case Op::Add: rr(update_nzcv ? 0x2b000000 : 0x0b000000,output,a,b,wide); break;
+        case Op::Sub: case Op::Cmp:
             rr(update_nzcv ? 0x6b000000 : 0x4b000000,output,a,b,wide); break;
-        case Op::Imul: rr(0x1b007c00,output,a,b,wide); break;
+        case Op::Imul:
+            if (!save_cf) return rr(0x1b007c00,output,a,b,wide);
+            if (wide) {
+                rr(0x1b407c00,prior_cf,a,b); // SMULH before overwriting either input
+                rr(0x1b007c00,output,a,b);
+                rr(0x6b800000 | (63 << 10),zr,prior_cf,output);
+            } else {
+                rr(0x1b207c00,prior_cf,a,b); // SMULL
+                mov(output,prior_cf,false);
+                cmp_extended(prior_cf,prior_cf,32,true);
+            }
+            return cset(prior_cf,1);
         case Op::Test: case Op::And: rr(update_nzcv ? 0x6a000000 : 0x0a000000,output,a,b,wide); break;
         case Op::Or: case Op::Xor:
             rr(d.op == Op::Or ? 0x2a000000 : 0x4a000000,output,a,b,wide);
@@ -275,8 +348,25 @@ class Loop : public a64::Code {
             break;
         default: immediate_shift(d,dest,dest); break;
         }
-        if (&d == carry) mov(prior_result, output);
-        if (last) mov(16, output);
+        if (save_cf) {
+            if (d.op == Op::Add) cset(prior_cf,2); // HS
+            else if (d.op == Op::Sub || d.op == Op::Cmp) cset(prior_cf,3); // LO
+        }
+    }
+
+    // Called only on loop exit. Preserve NZCV until RIP has been selected.
+    void latch_operands() {
+        const auto& last = body.back();
+        const bool wide = last.dst.width == 64;
+        // Read a constant in x19..22 before overwriting it.
+        if (partial(last.op)) imm(20,1);
+        else mov(20,latch_r,wide);
+        mov(21,latch_result);
+        if (last.op == Op::Inc) sub_imm(19,21,1,wide);
+        else if (last.op == Op::Dec) add_imm(19,21,1,wide);
+        else if (last.op == Op::Add && latch_l != latch_r) rr(0x4b000000,19,21,20,wide);
+        else if (last.op == Op::Sub && latch_l != latch_r) add(19,21,20,0,wide);
+        else mov(19,latch_l,wide);
     }
 
     // Fuse only adjacent producers with one overwritten intermediate and
@@ -291,7 +381,7 @@ class Loop : public a64::Code {
             return 2;
         }
         const bool wide = a.dst.width == 64;
-        if (a.op == Op::Movzx && b.op == Op::Shl && b.src.imm == 4) {
+        if (a.op == Op::Movzx && a.src.width == 8 && b.op == Op::Shl && b.src.imm == 4) {
             emit(0x531c1c00 | (regs[a.src.reg]<<5) | regs[a.dst.reg]); // UBFIZ Wd,Wn,#4,#8
             return 2;
         }
@@ -333,7 +423,7 @@ class Loop : public a64::Code {
         sequence(0,calls->fall-1);
         instruction(body[calls->fall-1],true);
         const auto taken = mark();
-        emit(0x54000000 | (calls->condition-4));
+        emit(0x54000000 | *branch_condition(body[calls->fall-1].op,calls->condition));
         std::size_t join{};
         for (unsigned side=0; side<2; ++side) {
             if (side) fix19(taken,mark());
@@ -349,7 +439,7 @@ class Loop : public a64::Code {
     }
 
     void begin_fp() {
-        // x25..27 are free when there is no prior carry producer or call.
+        // x25..27 are free when there is no call.
         // FZ is a *detector* here. A flushed input sets IDC and a tiny
         // result sets UFC. Neither is allowed to commit, even if masked.
         emit(0xd53b4419); // MRS X25,FPCR
@@ -426,9 +516,10 @@ public:
         else sequence(0,body.size());
         offset(count,count,-1);
         emit(0xb4000040 | count); // cbz count, exit (preserves NZCV)
-        const U cc = jump.cc-4; // EQ / NE
+        const U cc = *branch_condition(body.back().op,jump.cc);
         emit(0x54000000 | cc);
         fix19(mark()-1,head);
+        latch_operands();
         std::array<std::size_t,2> retry{};
         if (floating) retry = end_fp();
         for (U i=0; i<regs.size(); ++i) if (regs[i]) store(regs[i],0,i*8);
@@ -448,10 +539,13 @@ public:
             imm(2,body.size()+1);
             rr(0x1b007c00,total,total,2);
         }
-        mov(19,14); mov(20,15); mov(21,16);
         mov(22,0); mov(23,1);
         load(0,22,offsetof(Cpu,rflags));
-        if (carry) materialize(*carry,prior_l,prior_r,prior_result);
+        if (carry) {
+            const auto op = carry->op;
+            const bool logical = op == Op::And || op == Op::Or || op == Op::Xor || op == Op::Test;
+            insert(0,logical ? zr : prior_cf,1,0);
+        }
         materialize(body.back(),19,20,21);
         store(0,22,offsetof(Cpu,rflags));
         mov(0,total);
@@ -476,15 +570,17 @@ std::vector<std::uint32_t> lower_call_loop(const Memory& memory, std::span<const
 }
 
 std::vector<std::uint32_t> lower_indexed_loop(std::span<const Decoded> block, LoopRead& read) {
+    if (block.size() < 3) return {};
     const auto& j = block.back();
-    if (block.size() < 3 || j.op != Op::Jcc || (j.cc != 4 && j.cc != 5) ||
+    if (j.op != Op::Jcc ||
         j.dst.kind != Kind::Imm || j.dst.imm != block.front().rip) return {};
     return Loop(block,&read).compile();
 }
 
 std::vector<std::uint32_t> lower_loop(std::span<const Decoded> block) {
+    if (block.size() < 2) return {};
     const auto& j = block.back();
-    if (block.size() < 2 || j.op != Op::Jcc || (j.cc != 4 && j.cc != 5) ||
+    if (j.op != Op::Jcc ||
         j.dst.kind != Kind::Imm || j.dst.imm != block.front().rip) return {};
     return Loop(block).compile();
 }

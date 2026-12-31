@@ -70,10 +70,13 @@ Transfer Runtime::export_handle(Va token) {
         out.put(ProcessApi::current_id());
         return out;
     }
-    token &= ~Va{0} - (token >= 0x30000 && token < 0x40000 ? 3 : 0); // the program's bits
-    if (auto out = threads_.export_handle(token)) return std::move(*out);
-    if (auto out = process_.export_handle(token)) return std::move(*out);
-    if (auto out = file_api_.export_handle(token)) return std::move(*out);
+    // The token ranges are disjoint. Inheriting a file should not take the
+    // thread and process table locks before reaching its own table.
+    if (token >= 0x30000 && token < 0x40000) {
+        if (auto out = threads_.export_handle(token & ~Va{3})) return std::move(*out);
+    } else if (FileApi::owns_wait(token)) {
+        if (auto out = file_api_.export_handle(token)) return std::move(*out);
+    } else if (auto out = process_.export_handle(token)) return std::move(*out);
     throw FileError(6,"no such handle, or one that stays in its process");
 }
 
@@ -116,6 +119,7 @@ std::vector<darwin::Inherited> Runtime::inheritance(const std::vector<Va>* only,
         std::erase_if(handles,[&](Va handle) { return std::ranges::find(*only,handle) == only->end(); });
     }
     std::vector<darwin::Inherited> result;
+    result.reserve(handles.size());
     for (const auto handle : handles) {
         // One that cannot leave this process is missing in the child, as is
         // one that another thread closes now.
@@ -128,9 +132,8 @@ std::vector<darwin::Inherited> Runtime::inheritance(const std::vector<Va>* only,
 void Runtime::close_local(Va token) {
     const std::array<Va,1> args{token};
     Call call(memory_,args);
-    if (threads_.dispatch("CloseHandle",call)) return;
-    if (process_.dispatch("CloseHandle",call)) return;
-    file_api_.dispatch("CloseHandle",call);
+    if (FileApi::owns_wait(token)) file_api_.dispatch("CloseHandle",call);
+    else if (!threads_.dispatch("CloseHandle",call)) process_.dispatch("CloseHandle",call);
 }
 
 namespace {

@@ -1,6 +1,7 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/runtime/hot_services.hpp"
 #include "win64/runtime/automation_ordinals.hpp"
+#include "win64/runtime/darwin_framework.hpp"
 #include "win64/runtime/modules.hpp"
 
 #include <algorithm>
@@ -326,7 +327,11 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         memory_.write(peb+0x10,base);
         // IMAGE_OPTIONAL_HEADER64.Subsystem: 3 is IMAGE_SUBSYSTEM_WINDOWS_CUI.
         const auto header = base + memory_.read<std::uint32_t>(base + 0x3c);
-        process_.set_console_subsystem(memory_.read<std::uint16_t>(header + 24 + 68) == 3);
+        const bool console = memory_.read<std::uint16_t>(header + 24 + 68) == 3;
+        process_.set_console_subsystem(console);
+        // CoreFoundation takes the thread that loads it for the main thread,
+        // and AppKit relies on that. Load it here, before a guest thread can.
+        if (!console) darwin::framework<"Foundation">();
     }
     auto& current = modules_.emplace(base,std::move(mod)).first->second;
     if (current.image) {

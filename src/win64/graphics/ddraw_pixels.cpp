@@ -120,6 +120,26 @@ Dword widen565(Dword c) {
     return Channel(0xf800).widen(c) << 16 | Channel(0x7e0).widen(c) << 8 | Channel(0x1f).widen(c);
 }
 
+bool rgb565(const PixelFormat& f) {
+    return !(f.flags & (FourCC | indexed | Luminance | AlphaPixels)) && f.bits == 16 &&
+           f.red == 0xf800 && f.green == 0x7e0 && f.blue == 0x1f;
+}
+
+bool bgra32(const PixelFormat& f) {
+    return !(f.flags & (FourCC | indexed)) && f.bits == 32 &&
+           f.red == 0xff0000 && f.green == 0xff00 && f.blue == 0xff;
+}
+
+// Keep pitch and alignment independent of the host word size. The fixed
+// pixel widths let the compiler vectorize the entire row.
+template<unsigned Bits>
+void expand_row(const std::byte* in, std::byte* out, unsigned count, Dword alpha) {
+    for (unsigned i = 0; i < count; ++i) {
+        const auto v = load(in, Bits, i);
+        store(out, 32, i, (Bits == 16 ? widen565(v) : v) | alpha);
+    }
+}
+
 // The two stored colors and those between them. Only DXT1 has a mode with a
 // transparent entry, chosen by the order of the colors.
 std::array<Dword,4> block_colors(Dword first, Dword second, bool dxt1) {
@@ -305,24 +325,54 @@ bool transfer(const Image& target, const Rect& to, const Image& source, const Re
                         source.bytes.data() + (y / step + row) * source.pitch + row_bytes(source.format, x), n);
         return true;
     }
+    const auto bits = target.format.bits;
+    // Alpha that only the target stores is opaque.
+    const Dword opaque = copy && bits == 32 && (target.format.flags & AlphaPixels) && !(source.format.flags & AlphaPixels) ? target.format.alpha : 0;
+    const bool linear = !options.mirror_x && to.width() == from.width();
+    const bool contiguous = linear && !options.source_key && !options.target_key;
+    const bool expand = contiguous && rgb565(source.format) && (source.format.flags & Rgb) &&
+                        bgra32(target.format) && (target.format.flags & Rgb) &&
+                        (!(target.format.flags & AlphaPixels) || target.format.alpha == 0xff000000);
+    if (contiguous && ((copy && !(bits & 7)) || expand)) {
+        if (area.empty() || from.empty()) return true;
+        const auto dx = std::size_t(area.left) * bits / 8;
+        const auto sx = std::size_t(from.left + (area.left - to.left)) * source.format.bits / 8;
+        const auto bytes = std::size_t(area.width()) * bits / 8;
+        auto* out = target.bytes.data() + std::size_t(area.top) * target.pitch + dx;
+        if (moves && !opaque && bytes == target.pitch && bytes == source.pitch) {
+            const auto sy = from.top + (area.top - to.top);
+            std::memcpy(out, source.bytes.data() + std::size_t(sy) * source.pitch + sx, bytes * area.height());
+            return true;
+        }
+        for (int y = area.top; y < area.bottom; ++y) {
+            auto offset = y - to.top;
+            if (from.height() != to.height()) offset = int(std::int64_t(offset) * from.height() / to.height());
+            if (options.mirror_y) offset = from.height() - 1 - offset;
+            const auto* in = source.bytes.data() + std::size_t(from.top + offset) * source.pitch + sx;
+            auto* row = out + std::size_t(y - area.top) * target.pitch;
+            if (expand) expand_row<16>(in, row, unsigned(area.width()), target.format.flags & AlphaPixels ? 0xff000000 : 0);
+            else if (opaque) expand_row<32>(in, row, unsigned(area.width()), opaque);
+            else std::memcpy(row, in, bytes);
+        }
+        return true;
+    }
     const Reader reader(source);
     const Writer writer(target.format);
     if (!copy && (!reader.valid() || !writer.valid())) return false;
     if (area.empty() || from.empty()) return true;
 
-    const auto bits = target.format.bits;
-    std::vector<unsigned> columns(std::size_t(area.width()));
-    for (int x = area.left; x < area.right; ++x) {
-        auto offset = int(std::int64_t(x - to.left) * from.width() / to.width());
-        if (options.mirror_x) offset = from.width() - 1 - offset;
-        columns[std::size_t(x - area.left)] = unsigned(from.left + offset);
+    std::vector<unsigned> columns;
+    if (!linear) {
+        columns.resize(std::size_t(area.width()));
+        for (int x = area.left; x < area.right; ++x) {
+            auto offset = int(std::int64_t(x - to.left) * from.width() / to.width());
+            if (options.mirror_x) offset = from.width() - 1 - offset;
+            columns[std::size_t(x - area.left)] = unsigned(from.left + offset);
+        }
     }
-    const bool contiguous = copy && plain && to.width() == from.width() && !(bits & 7);
-    // Alpha that only the target stores is opaque.
-    const Dword opaque = copy && bits == 32 && (target.format.flags & AlphaPixels) && !(source.format.flags & AlphaPixels) ? target.format.alpha : 0;
-    std::vector<Dword> table;
-    if (!copy && (source.format.flags & indexed)) {
-        table.resize(256);
+    Colors table;
+    const bool palette = !copy && (source.format.flags & indexed);
+    if (palette) {
         for (Dword i = 0; i < 256; ++i) table[i] = writer.pixel(0xff000000 | (*source.colors)[i]);
     }
     for (int y = area.top; y < area.bottom; ++y) {
@@ -330,19 +380,13 @@ bool transfer(const Image& target, const Rect& to, const Image& source, const Re
         if (options.mirror_y) offset = from.height() - 1 - offset;
         const auto sy = unsigned(from.top + offset);
         auto* out = target.bytes.data() + std::size_t(y) * target.pitch;
-        if (contiguous && !opaque) {
-            std::memcpy(out + std::size_t(area.left) * bits / 8,
-                        source.bytes.data() + sy * source.pitch + std::size_t(columns[0]) * bits / 8,
-                        std::size_t(area.width()) * bits / 8);
-            continue;
-        }
         const auto* in = source.bytes.data() + sy * source.pitch;
         for (int x = area.left; x < area.right; ++x) {
-            const auto sx = columns[std::size_t(x - area.left)];
-            const Dword raw = source.format.flags & FourCC ? 0 : load(in, source.format.bits, sx);
+            const auto sx = linear ? unsigned(from.left + (x - to.left)) : columns[std::size_t(x - area.left)];
+            const Dword raw = (copy || palette || options.source_key) && !(source.format.flags & FourCC) ? load(in, source.format.bits, sx) : 0;
             if (options.source_key && within(*options.source_key, raw, source.format)) continue;
             if (options.target_key && !within(*options.target_key, load(out, bits, unsigned(x)), target.format)) continue;
-            store(out, bits, unsigned(x), copy ? raw | opaque : !table.empty() ? table[raw & 255] : writer.pixel(reader.color(sx, sy)));
+            store(out, bits, unsigned(x), copy ? raw | opaque : palette ? table[raw & 255] : writer.pixel(reader.color(sx, sy)));
         }
     }
     return true;
@@ -371,15 +415,19 @@ void fill(const Image& target, const Rect& area, Dword value) {
 }
 
 void to_bgra(const Image& source, const Rect& area, Dword* out) {
+    if (area.empty()) return;
     const Reader reader(source);
     const auto& f = source.format;
-    const bool direct = !(f.flags & (FourCC | indexed)) && f.bits == 32 && f.red == 0xff0000 && f.green == 0xff00 && f.blue == 0xff;
+    const bool direct = bgra32(f), expand = rgb565(f);
     for (int y = area.top; y < area.bottom; ++y) {
         const auto* row = source.bytes.data() + std::size_t(y) * source.pitch;
-        if (direct) {
-            std::memcpy(out, row + std::size_t(area.left) * 4, std::size_t(area.width()) * 4);
-            for (int x = 0; x < area.width(); ++x) out[x] |= 0xff000000;
+        if (direct || expand) {
+            auto* dst = reinterpret_cast<std::byte*>(out);
+            if (direct) expand_row<32>(row + std::size_t(area.left) * 4, dst, unsigned(area.width()), 0xff000000);
+            else expand_row<16>(row + std::size_t(area.left) * 2, dst, unsigned(area.width()), 0xff000000);
             out += area.width();
+        } else if (f.bits == 8 && (f.flags & indexed) && !(f.flags & FourCC)) {
+            for (int x = area.left; x < area.right; ++x) *out++ = 0xff000000 | (*source.colors)[load(row, 8, unsigned(x))];
         } else for (int x = area.left; x < area.right; ++x) *out++ = 0xff000000 | reader.color(unsigned(x), unsigned(y));
     }
 }

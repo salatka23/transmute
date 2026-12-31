@@ -2,6 +2,8 @@
 
 #include "win64/memory.hpp"
 
+#include <algorithm>
+#include <cstring>
 #include <functional>
 #include <optional>
 #include <string_view>
@@ -10,6 +12,62 @@
 namespace transmute::win64 {
 
 class Call;
+
+// Short, synchronous bulk operations only. Never retain a pointer across a
+// guest call or a wait. Ordered memory, guards and translated writes use
+// Memory's normal accessors.
+inline std::byte* direct_span(Memory& memory, Va address, Va size, std::uint8_t permission) {
+    if (!size || address >= flat_span || size > flat_span - address || memory.ordered()) return nullptr;
+    const auto view = memory.flat();
+    if (!view.base) return nullptr;
+    const auto last = (address + size - 1) / page_size;
+    for (auto page = address / page_size; page <= last; ++page)
+        if ((__atomic_load_n(&view.table[page], __ATOMIC_RELAXED) & permission) != permission) return nullptr;
+    return view.base + address;
+}
+
+// Sequential CRT readers can reuse a permission check within one guest
+// page. Split UTF-16 units still need a single checked read of both bytes.
+class GuestReader {
+    Memory& memory_;
+    Va page_{-Va(page_size)};
+    const std::byte* data_{};
+public:
+    explicit GuestReader(Memory& memory) : memory_(memory) {}
+
+    template<class T> T read(Va address) {
+        if (address - page_ >= page_size) {
+            page_ = address & ~(page_size - 1);
+            data_ = direct_span(memory_,page_,page_size,fast_read);
+        }
+        if (!data_ || address - page_ > page_size - sizeof(T)) return memory_.read<T>(address);
+        T value;
+        std::memcpy(&value,data_ + (address - page_),sizeof(T));
+        return value;
+    }
+
+    template<class T> Va length(Va address, Va limit) {
+        Va n = 0;
+        while (n < limit) {
+            if constexpr (sizeof(T) == 1) {
+                const auto at = address + n;
+                const auto count = std::min(limit-n,page_size-at%page_size);
+                if (const auto* p = direct_span(memory_,at,count,fast_read)) {
+                    if (const auto* end = static_cast<const std::byte*>(std::memchr(p,0,count)))
+                        return n + (end-p);
+                    n += count;
+                    continue;
+                }
+                for (const auto end = n+count; n < end; ++n)
+                    if (!memory_.read<T>(address+n)) return n;
+            } else {
+                if (!read<T>(address+n*sizeof(T))) break;
+                ++n;
+            }
+        }
+        return n;
+    }
+};
 
 // Process-local Windows reservations and heaps. All guest-visible storage
 // uses Memory so interpreter, translated code and native services observe the

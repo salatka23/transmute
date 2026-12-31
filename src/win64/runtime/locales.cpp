@@ -2,7 +2,7 @@
 
 #include "win64/runtime/files.hpp"
 
-#include <CoreFoundation/CoreFoundation.h>
+#include "win64/runtime/core_foundation.hpp"
 
 #include <algorithm>
 #include <map>
@@ -18,6 +18,9 @@ const char* uloc_getISO3Language(const char*);
 
 namespace transmute::win64::locales {
 namespace {
+
+TM_FUNCTION(libicucore.A, uloc_getISO3Country);
+TM_FUNCTION(libicucore.A, uloc_getISO3Language);
 
 using Text = std::u16string;
 using View = std::u16string_view;

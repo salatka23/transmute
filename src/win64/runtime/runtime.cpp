@@ -387,6 +387,11 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
         return page < stubs_.size() && stubs_[page].load(std::memory_order_acquire) == Stub::Open;
     };
     t.patched = &stubs_open_;
+    if (!options_.trace) {
+        t.engine.bind_services([this,&t](Cpu& cpu, Va pc) {
+            return &cpu == &t.cpu && chain_service(t,pc);
+        });
+    }
 }
 
 Va Runtime::thread_block(unsigned id) {
@@ -767,27 +772,54 @@ Runtime::Routes Runtime::find_routes(std::string_view library, std::string_view 
     return routes;
 }
 
+bool Runtime::chain_service(GuestThread& t, Va pc) {
+    // Mirror run_until_return's service boundary, including the poll after
+    // a potentially blocking call. A patched thunk is guest code instead.
+    const auto interrupted = [&] {
+        return t.exited || (t.stop && t.stop->load(std::memory_order_relaxed)) ||
+            (t.attention && t.attention->load(std::memory_order_acquire));
+    };
+    if (pc >= return_pc || interrupted() || t.exception_depth || t.exception_origin ||
+        (t.patched->load(std::memory_order_acquire) && t.code_at(pc))) return false;
+    const auto* found = service_index_.find(pc);
+    if (!found || found->hot.chain == HotService::Chain::Never) return false;
+    if (found->hot.chain == HotService::Chain::Disk && !HotService::disk_handle(t.argument(0))) return false;
+    if (found->hot.ordinary && vulkan_.frames_waiting()) return false;
+    if (t.abandoned_bridge()) return false;
+    ++t.service_count;
+    if (!dispatch_hot(t,*found)) {
+        --t.service_count; // no effect, let the outer loop count the slot
+        return false;
+    }
+    return !interrupted();
+}
+
+bool Runtime::dispatch_hot(GuestThread& t, const RegisteredService& service) {
+    const auto& hot = service.hot;
+    if (hot.handler && hot.handler(*this,t)) return true;
+    if (hot.scalar) {
+        Call call(t);
+        call.msvcrt = call.legacy_crt = service.library == "msvcrt.dll";
+        const auto result = hot.scalar(call,t,streams_);
+        if (!t.exited) t.complete(result);
+        return true;
+    }
+    if (hot.ordinary) {
+        Call call(t);
+        if (const auto result = hot.ordinary(*this,call,service.name)) {
+            if (!t.exited) t.complete(*result);
+            return true;
+        }
+    }
+    return false;
+}
+
 void Runtime::dispatch(GuestThread& t) {
     const auto* found = service_index_.find(t.cpu.rip);
     if (!found) throw MemoryFault(t.cpu.rip,Execute);
-    const auto& hot = found->hot;
-    if (hot.handler && hot.handler(*this,t)) return;
-    if (hot.scalar) {
-        Call call(t);
-        call.msvcrt = call.legacy_crt = found->library == "msvcrt.dll";
-        const auto result = hot.scalar(call,t,streams_);
-        if (!t.exited) t.complete(result);
-        return;
-    }
-    if (hot.ordinary) {
-        // Message pumps and file calls are also presentation points.
-        if (vulkan_.frames_waiting() && pthread_main_np()) vulkan_.flush_frames();
-        Call call(t);
-        if (const auto result = hot.ordinary(*this,call,found->name)) {
-            if (!t.exited) t.complete(*result);
-            return;
-        }
-    }
+    // Message pumps and file calls are also presentation points.
+    if (found->hot.ordinary && vulkan_.frames_waiting() && pthread_main_np()) vulkan_.flush_frames();
+    if (dispatch_hot(t,*found)) return;
     std::string_view library = found->library;
     std::string_view name = found->name;
     std::optional<CoreOps::TimedResult> timed; // of GetOverlappedResultEx

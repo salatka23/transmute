@@ -86,6 +86,8 @@ std::optional<Program> parse(std::span<const Dword> tokens) {
     if (p.pixel ? !(v == 0x100 || v == 0x101 || v == 0x102 || v == 0x103 || v == 0x104 || v == 0x200 ||
                     v == 0x201 || v == 0x300)
                 : !(v == 0x101 || v == 0x200 || v == 0x201 || v == 0x300)) return {};
+    // Comment payloads can be much larger than the instruction stream.
+    p.code.reserve(std::min<std::size_t>(tokens.size() / 4, 256));
     std::size_t i = 1;
     bool ended = false;
     while (i < tokens.size()) {
@@ -182,6 +184,7 @@ std::optional<Program> parse(std::span<const Dword> tokens) {
             if (op == TexKill) count = 0;
             if (op == TexDepth) count = 0;
             if (p.major < 2 && op == Mov && length == 1) count = 0;
+            in.src.reserve(count);
             while (in.src.size() < count) {
                 if (k >= length) return {};
                 in.src.push_back(decode(args[k++], false));
@@ -276,7 +279,7 @@ std::string varyings(const std::vector<Extra>& extras, unsigned clip_planes, boo
     if (point_size) out << "    float psize [[point_size]];\n";
     if (clip_planes) out << "    float clip [[clip_distance]] [" << clip_planes << "];\n";
     out << "};\n";
-    return out.str();
+    return std::move(out).str();
 }
 
 std::string texture_type(unsigned type) {
@@ -321,7 +324,7 @@ std::string vertex_epilogue(unsigned clip_planes, bool points) {
         out << "    out.clip[" << i << "] = dot(out.position, M.clip[" << i << "]);\n";
     out << "    out.position.xy += M.fixup.xy * out.position.w;\n";
     if (points) out << "    out.psize = clamp(out.psize, M.point.y, M.point.z);\n";
-    return out.str();
+    return std::move(out).str();
 }
 
 std::string pixel_epilogue(const PixelLink& link, bool fog) {
@@ -344,7 +347,7 @@ std::string pixel_epilogue(const PixelLink& link, bool fog) {
             out << "    if (!(round(saturate(o.c0.a) * 255.0f) " << op << " M.fog.w)) discard_fragment();\n";
         }
     }
-    return out.str();
+    return std::move(out).str();
 }
 
 std::string pixel_output(unsigned targets, bool depth) {
@@ -353,7 +356,7 @@ std::string pixel_output(unsigned targets, bool depth) {
     for (unsigned i = 0; i < std::max(1u, targets); ++i) out << "    float4 c" << i << " [[color(" << i << ")]];\n";
     if (depth) out << "    float depth [[depth(any)]];\n";
     out << "};\n";
-    return out.str();
+    return std::move(out).str();
 }
 
 class Translator {
@@ -421,7 +424,7 @@ public:
         if (extras_out) *extras_out = std::move(extras);
         out << vertex_epilogue(link.clip_planes, link.points);
         out << "    return out;\n}\n";
-        return out.str();
+        return std::move(out).str();
     }
 
     std::string pixel(const PixelLink& link) {
@@ -448,7 +451,8 @@ public:
         sampler_types = types;
         projected = link.projected;
         out << prelude << varyings(link.extras, 0, false, link.flat);
-        out << pixel_output(link.targets, writes_depth());
+        const bool depth_output = writes_depth();
+        out << pixel_output(link.targets, depth_output);
         out << "fragment O tm_pixel(V in [[stage_in]], bool front [[front_facing]], "
                "constant float4* C [[buffer(1)]], constant PixelMisc& M [[buffer(2)]]"
             << (link.point_sprite ? ", float2 sprite [[point_coord]]" : "");
@@ -481,15 +485,15 @@ public:
         else {
             for (unsigned i = 0; i < std::max(1u, link.targets); ++i) out << "    o.c" << i << " = oC[" << i << "];\n";
         }
-        if (writes_depth()) out << "    o.depth = oDepth;\n";
+        if (depth_output) out << "    o.depth = oDepth;\n";
         out << pixel_epilogue(link, p.major < 3);
         out << "    return o;\n}\n";
-        return out.str();
+        return std::move(out).str();
     }
 
 private:
     const Program& p;
-    std::ostringstream code;
+    std::string code;
     int depth = 1;
     std::map<unsigned, std::size_t> labels;
     std::set<unsigned> int_defs, bool_defs;
@@ -499,18 +503,17 @@ private:
     int call_depth = 0;
 
     bool writes_depth() const {
-        return std::any_of(p.code.begin(), p.code.end(), [&](const Instruction& in) {
-            return in.dst && in.dst->type == DepthOut;
-        }) || std::any_of(p.code.begin(), p.code.end(), [](const Instruction& in) {
-            return in.opcode == TexDepth || in.opcode == TexM3x2Depth;
+        return std::any_of(p.code.begin(), p.code.end(), [](const Instruction& in) {
+            return (in.dst && in.dst->type == DepthOut) || in.opcode == TexDepth || in.opcode == TexM3x2Depth;
         });
     }
 
     void line(const std::string& text) {
-        code << std::string(depth * 4, ' ') << text << '\n';
+        code.append(depth * 4, ' ').append(text).push_back('\n');
     }
 
-    std::string body() {
+    const std::string& body() {
+        code.reserve(std::min<std::size_t>(p.code.size(), 1024) * 64);
         for (std::size_t i = 0; i < p.code.size(); ++i) {
             const auto& in = p.code[i];
             if (in.opcode == LabelOp) labels[in.src[0].reg] = i;
@@ -528,7 +531,7 @@ private:
             if (in.dst && in.dst->type == RastOut && in.dst->reg == 2) writes_point_size = true;
         }
         emit(0, p.code.size(), true);
-        return code.str();
+        return code;
     }
 
     void emit(std::size_t first, std::size_t last, bool main) {
@@ -1167,7 +1170,7 @@ std::string fixed_vertex_msl(const FixedVertex& f, const VertexLink& link) {
     }
     out << vertex_epilogue(link.clip_planes, link.points);
     out << "    return out;\n}\n";
-    return out.str();
+    return std::move(out).str();
 }
 
 std::string fixed_pixel_msl(const FixedPixel& f, const PixelLink& link) {
@@ -1280,7 +1283,7 @@ std::string fixed_pixel_msl(const FixedPixel& f, const PixelLink& link) {
     out << "    o.c0 = current;\n";
     out << pixel_epilogue(link, true);
     out << "    return o;\n}\n";
-    return out.str();
+    return std::move(out).str();
 }
 
 } // namespace transmute::win64::d3d9

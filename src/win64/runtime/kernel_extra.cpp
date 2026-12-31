@@ -9,7 +9,7 @@
 #include "win64/runtime/process.hpp"
 #include "win64/gui/message_acp.hpp"
 
-#include <CoreFoundation/CoreFoundation.h>
+#include "win64/runtime/core_foundation.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -28,6 +28,9 @@ std::int8_t u_charType(std::int32_t);
 
 namespace transmute::win64 {
 namespace {
+
+TM_FUNCTION(libicucore.A, u_charDigitValue);
+TM_FUNCTION(libicucore.A, u_charType);
 
 using Name = std::string_view;
 using Text = std::u16string;

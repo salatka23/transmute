@@ -43,13 +43,19 @@ struct Data { std::vector<std::uint8_t> bytes; Va item{}; Word format{}, flags{}
 struct Conversation { Word instance{}; Va partner{}, service{}, topic{}; bool client{}; };
 struct Link { Va client_conversation{}, item{}; Word format{}; };
 
-std::mutex lock;
-std::map<Word, Instance> instances;
-std::map<Va, Text> strings;
-std::map<Va, Data> datas;
-std::map<Va, Conversation> conversations;
-std::vector<Link> links;
-std::map<Va, std::pair<Va, Va>> packed;
+struct State {
+    std::mutex lock;
+    std::map<Word, Instance> instances;
+    std::map<Va, Text> strings;
+    std::map<Va, Data> datas;
+    std::map<Va, Conversation> conversations;
+    std::vector<Link> links;
+    std::map<Va, std::pair<Va, Va>> packed;
+};
+State& state() { // created on first use, not at launch
+    static State value;
+    return value;
+}
 Word next_instance = 0x5da00;
 Va next_string = 0xc000, next_data = 0x5db0000, next_conversation = 0x5dc0000, next_packed = 0x5de0000;
 
@@ -59,6 +65,7 @@ std::u16string fold(std::u16string text) {
 }
 
 Va make_string(const std::u16string& text) {
+    auto& strings = state().strings;
     const auto key = fold(text);
     for (auto& [id, entry] : strings)
         if (fold(entry.text) == key) { ++entry.references; return id; }
@@ -85,6 +92,7 @@ bool supports(std::string_view name) {
 
 std::optional<Va> dispatch(std::string_view name, Call& c) {
     if (!supports(name)) return std::nullopt;
+    auto& [lock, instances, strings, datas, conversations, links, packed] = state();
     std::unique_lock guard(lock);
     auto instance = [&](Va id) -> Instance* {
         auto it = instances.find(Word(id));

@@ -306,11 +306,12 @@ Link::Message Link::exchange(std::span<const std::uint8_t> data, std::span<const
 }
 
 namespace {
-std::shared_ptr<Link> own_link;
+// The process ends with these: no destructors to register at launch.
+[[clang::no_destroy]] std::shared_ptr<Link> own_link;
 int own_place = -1;
-std::vector<Inherited> own_handles;
+[[clang::no_destroy]] std::vector<Inherited> own_handles;
 bool own_suspended{};
-std::optional<StartupFields> own_startup;
+[[clang::no_destroy]] std::optional<StartupFields> own_startup;
 }
 const std::optional<StartupFields>& inherited_startup() { return own_startup; }
 std::shared_ptr<Link> parent_link() { return own_link; }

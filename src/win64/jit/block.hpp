@@ -190,10 +190,10 @@ struct DirectExit {
 // Linked code starts with a guard that falls into the entry:
 //   guard: movz x13,#index     the code revision must be the one in slot index of
 //          ...                 ChainContext::direct_revisions, and hops must be left
-//   entry: sub, add, tbnz      take the whole block from the budget in x28
+//   entry: sub, tbnz, add      charge the block and count it only if it fits
 // The guard is dead until index is patched. Image code is entered directly,
 // guest-generated code always through its guard.
-inline constexpr std::size_t guard_words = 8, guard_index_word = 0;
+inline constexpr std::size_t guard_words = 9, guard_index_word = 0;
 
 // The parts of linked words. Only the code is published. The guarded accesses
 // follow it, in ascending order, with where each continues after a fault. They

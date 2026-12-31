@@ -2,7 +2,7 @@
 
 #include "win64/runtime/files.hpp"
 
-#include <CoreFoundation/CoreFoundation.h>
+#include "win64/runtime/core_foundation.hpp"
 #include <unicode/utypes.h>
 
 #include <algorithm>
@@ -27,6 +27,10 @@ std::int32_t ucol_getSortKey(const UCollator*, const char16_t*, std::int32_t, st
 // the ones of the host's Unicode collation.
 namespace transmute::win64::collation {
 namespace {
+
+TM_FUNCTION(libicucore.A, ucol_open);
+TM_FUNCTION(libicucore.A, ucol_setAttribute);
+TM_FUNCTION(libicucore.A, ucol_getSortKey);
 
 using Text = std::u16string;
 using View = std::u16string_view;

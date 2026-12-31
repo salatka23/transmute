@@ -13,6 +13,8 @@
 // a working fallback without it.
 #include "win64/runtime/service_util.hpp"
 
+#include "win64/runtime/darwin_framework.hpp"
+
 #include <unicode/parseerr.h>
 #include <unicode/utypes.h>
 
@@ -108,14 +110,30 @@ using Dword = std::uint32_t;
 constexpr std::string_view I = "icu.dll";
 constexpr std::size_t max_text = 1u << 28;
 
-struct NamedTo { std::string_view name; ToCallback function; };
-struct NamedFrom { std::string_view name; FromCallback function; };
+// The first call loads the library, not the launch of every program.
+#define TM_BIND(name) TM_FUNCTION(libicucore.A, name);
+TM_BIND(ucnv_open) TM_BIND(ucnv_close) TM_BIND(ucnv_reset) TM_BIND(ucnv_resetToUnicode) TM_BIND(ucnv_resetFromUnicode)
+TM_BIND(ucnv_getMaxCharSize) TM_BIND(ucnv_getMinCharSize) TM_BIND(ucnv_getName) TM_BIND(ucnv_getStandardName)
+TM_BIND(ucnv_countAvailable) TM_BIND(ucnv_getAvailableName) TM_BIND(ucnv_fromUCountPending) TM_BIND(ucnv_toUCountPending)
+TM_BIND(ucnv_fromUnicode) TM_BIND(ucnv_toUnicode) TM_BIND(ucnv_setToUCallBack) TM_BIND(ucnv_setFromUCallBack)
+TM_BIND(ucnv_cbToUWriteUChars) TM_BIND(ucnv_cbFromUWriteUChars) TM_BIND(ucnv_cbFromUWriteBytes)
+TM_BIND(u_errorName) TM_BIND(u_foldCase) TM_BIND(u_strToLower) TM_BIND(u_strToUpper)
+TM_BIND(ucol_open) TM_BIND(ucol_close) TM_BIND(ucol_setStrength) TM_BIND(ucol_getStrength) TM_BIND(ucol_strcoll)
+TM_BIND(uregex_open) TM_BIND(uregex_close) TM_BIND(uregex_setText) TM_BIND(uregex_find) TM_BIND(uregex_findNext)
+TM_BIND(uregex_matches) TM_BIND(uregex_lookingAt) TM_BIND(uregex_groupCount) TM_BIND(uregex_start) TM_BIND(uregex_end)
+TM_BIND(uregex_reset) TM_BIND(UCNV_TO_U_CALLBACK_SUBSTITUTE) TM_BIND(UCNV_FROM_U_CALLBACK_SUBSTITUTE)
+#undef TM_BIND
+
+struct NamedTo { std::string_view name; ToCallback (*function)(); };
+struct NamedFrom { std::string_view name; FromCallback (*function)(); };
+#define TM_CALLBACK(name) {#name,&darwin::address<"libicucore.A",#name,decltype(&::name)>}
 constexpr NamedTo to_callbacks[]{
-    {"UCNV_TO_U_CALLBACK_SUBSTITUTE",UCNV_TO_U_CALLBACK_SUBSTITUTE},{"UCNV_TO_U_CALLBACK_SKIP",UCNV_TO_U_CALLBACK_SKIP},
-    {"UCNV_TO_U_CALLBACK_STOP",UCNV_TO_U_CALLBACK_STOP},{"UCNV_TO_U_CALLBACK_ESCAPE",UCNV_TO_U_CALLBACK_ESCAPE}};
+    TM_CALLBACK(UCNV_TO_U_CALLBACK_SUBSTITUTE),TM_CALLBACK(UCNV_TO_U_CALLBACK_SKIP),
+    TM_CALLBACK(UCNV_TO_U_CALLBACK_STOP),TM_CALLBACK(UCNV_TO_U_CALLBACK_ESCAPE)};
 constexpr NamedFrom from_callbacks[]{
-    {"UCNV_FROM_U_CALLBACK_SUBSTITUTE",UCNV_FROM_U_CALLBACK_SUBSTITUTE},{"UCNV_FROM_U_CALLBACK_SKIP",UCNV_FROM_U_CALLBACK_SKIP},
-    {"UCNV_FROM_U_CALLBACK_STOP",UCNV_FROM_U_CALLBACK_STOP},{"UCNV_FROM_U_CALLBACK_ESCAPE",UCNV_FROM_U_CALLBACK_ESCAPE}};
+    TM_CALLBACK(UCNV_FROM_U_CALLBACK_SUBSTITUTE),TM_CALLBACK(UCNV_FROM_U_CALLBACK_SKIP),
+    TM_CALLBACK(UCNV_FROM_U_CALLBACK_STOP),TM_CALLBACK(UCNV_FROM_U_CALLBACK_ESCAPE)};
+#undef TM_CALLBACK
 
 struct Converter {
     UConverter* host{};
@@ -271,11 +289,11 @@ std::span<const CoreOps::Entry> CoreOps::icu() {
         return 0;
     };
     // The host function behind one of our own callback exports, or null.
-    static constexpr auto builtin = [](Context& x, Va action, const auto& list) -> decltype(list[0].function) {
+    static constexpr auto builtin = [](Context& x, Va action, const auto& list) -> decltype(list[0].function()) {
         std::lock_guard lock(x.r.modules_mutex_);
         const auto it = x.r.services_.find(action);
         if (it == x.r.services_.end() || it->second.library != I) return nullptr;
-        for (const auto& entry : list) if (entry.name == it->second.name) return entry.function;
+        for (const auto& entry : list) if (entry.name == it->second.name) return entry.function();
         return nullptr;
     };
     static constexpr auto address_of = [](Context& x, std::string_view name) {
@@ -349,7 +367,7 @@ std::span<const CoreOps::Entry> CoreOps::icu() {
         const auto length = static_cast<std::int32_t>(x.arg(3));
         copy_in(x.m,x.arg(2),text,std::size_t(std::max(length,0)));
         for (const auto& entry : to_callbacks)
-            if (entry.name == x.name) entry.function(nullptr,&args,text.data(),length,static_cast<std::int32_t>(x.arg(4)),&status.code);
+            if (entry.name == x.name) entry.function()(nullptr,&args,text.data(),length,static_cast<std::int32_t>(x.arg(4)),&status.code);
         current->publish(args);
         return 0;
     };
@@ -361,8 +379,8 @@ std::span<const CoreOps::Entry> CoreOps::icu() {
         const auto length = static_cast<std::int32_t>(x.arg(3));
         copy_in(x.m,x.arg(2),text,std::size_t(std::max(length,0)));
         for (const auto& entry : from_callbacks)
-            if (entry.name == x.name) entry.function(nullptr,&args,text.data(),length,static_cast<std::int32_t>(x.arg(4)),
-                                                     static_cast<std::int32_t>(x.arg(5)),&status.code);
+            if (entry.name == x.name) entry.function()(nullptr,&args,text.data(),length,static_cast<std::int32_t>(x.arg(4)),
+                                                       static_cast<std::int32_t>(x.arg(5)),&status.code);
         current->publish(args);
         return 0;
     };

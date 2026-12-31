@@ -66,6 +66,7 @@ std::vector<Semantic> signature(Bytes data, bool input) {
     const auto count = field(data, 0);
     check(count <= 8 && field(data, 4) == 8);
     std::vector<Semantic> entries;
+    entries.reserve(count);
     Mask registers;
     for (unsigned i = 0; i < count; ++i) {
         const auto at = 8 + i * 24;
@@ -1065,7 +1066,7 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
             for (unsigned i = 0; i < 4; ++i)
                 if (mask & (1u << i)) suffix += "xyzw"[i];
         }
-        body += target + suffix + " = (" + expression + ")" + suffix + ";\n";
+        body.append(target).append(suffix).append(" = (").append(expression).append(")").append(suffix).append(";\n");
     }
 
     Program run(Parts parts, Stage stage) {
@@ -1079,6 +1080,7 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
         const auto stage_token = vertex ? 0x10000u : compute ? 0x50000u : 0u;
         check(shader.read() == (stage_token | (program.model5 ? 0x50u : 0x40u)));
         check(shader.read() * 4ull == parts.shader.size() && parts.shader.size() <= 65536);
+        body.reserve(parts.shader.size() * 2);
         for (unsigned count = 0; count < 256; ++count) {
             const auto op = shader.read();
             const auto length = (op >> 24) & 127;
@@ -1090,7 +1092,7 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
                 // Only user inputs are supplied by an IA layout. System values
                 // come directly from Metal's draw and rasterizer built-ins.
                 if (vertex) std::erase_if(program.inputs,[](const Semantic& s) { return s.system != 0; });
-                program.msl += body + (compute ? "}\n" : "return dst;\n}\n");
+                program.msl.append(body).append(compute ? "}\n" : "return dst;\n}\n");
                 return std::move(program);
             }
             Words words{shader.data.first(4 * (length - 1))};

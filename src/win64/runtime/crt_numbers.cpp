@@ -1,6 +1,7 @@
 #include "win64/runtime/crt_numbers.hpp"
 #include "win64/runtime/streams.hpp"
 #include "win64/runtime/text.hpp"
+#include "win64/runtime/vm.hpp"
 
 #include <algorithm>
 #include <array>
@@ -45,19 +46,21 @@ unsigned digit(unsigned ch) {
     return 36;
 }
 
-Va convert(const Conversion& op,Call& c,Va error) {
+Va convert(const Conversion& op,Call& c,Streams& streams,Va teb) {
     auto& m=c.memory;
+    auto set_error=[&](unsigned value) { m.write(streams.dispatch("_errno",c,teb).value(),value); };
     const auto first=c.arg(0);
     const auto end=op.base_argument ? c.arg(1) : 0;
     unsigned base=op.base_argument ? static_cast<unsigned>(c.arg(2)) : 10;
     if (!first || base==1 || base>36) {
         if (end) m.write(end,first);
-        m.write(error,invalid);
+        set_error(invalid);
         return 0;
     }
     const unsigned step=op.wide ? 2 : 1;
+    GuestReader reader(m);
     auto read=[&](Va address) -> unsigned {
-        return op.wide ? m.read<std::uint16_t>(address) : m.read<std::uint8_t>(address);
+        return op.wide ? reader.read<std::uint16_t>(address) : reader.read<std::uint8_t>(address);
     };
     Va p=first;
     unsigned ch=read(p);
@@ -78,6 +81,15 @@ Va convert(const Conversion& op,Call& c,Va error) {
     const auto start=p;
     const Va mask=op.bits==32 ? UINT32_MAX : UINT64_MAX;
     const Va limit=op.signed_value ? (mask>>1)+negative : mask;
+    // Legacy atoi/atol wrap modulo 2^32, including arbitrarily long inputs.
+    if (c.msvcrt && !op.base_argument && op.bits==32) {
+        unsigned value=0;
+        for (auto d=digit(ch);d<10;d=digit(ch)) {
+            value=value*10+d;
+            advance();
+        }
+        return negative ? -value : value;
+    }
     const Va quotient=limit/base, remainder=limit%base;
     Va value=0;
     bool overflow=false;
@@ -91,13 +103,8 @@ Va convert(const Conversion& op,Call& c,Va error) {
         advance();
     }
     if (end) m.write(end,p==start ? first : p);
-    if (overflow && c.msvcrt && !op.base_argument && op.bits==32) {
-        // atoi and atol of msvcrt.dll truncate a 64-bit value.
-        p=start;
-        value=0;
-        for (;digit(read(p))<10;p+=step) value=value*10+digit(read(p));
-    } else if (overflow) {
-        m.write(error,range);
+    if (overflow) {
+        set_error(range);
         value=limit;
         if (!op.signed_value && !c.msvcrt) return mask;
     }
@@ -113,18 +120,16 @@ bool number_export(Name name) {
 
 std::optional<Va> numbers(Name name,Call& c,Streams& streams,Va teb) {
     const auto op=std::ranges::find(conversions,name,&Conversion::symbol);
-    if (op==std::end(conversions) && name!="_set_errno" && name!="_get_errno") return std::nullopt;
+    if (op!=std::end(conversions)) return convert(*op,c,streams,teb);
+    if (name!="_set_errno" && name!="_get_errno") return std::nullopt;
     const auto error=streams.dispatch("_errno",c,teb).value();
     if (name=="_set_errno") {
         c.memory.write<unsigned>(error,c.arg(0));
         return 0;
     }
-    if (name=="_get_errno") {
-        if (!c.arg(0)) return invalid; // errno keeps its value
-        c.memory.write(c.arg(0),c.memory.read<unsigned>(error));
-        return 0;
-    }
-    return convert(*op,c,error);
+    if (!c.arg(0)) return invalid; // errno keeps its value
+    c.memory.write(c.arg(0),c.memory.read<unsigned>(error));
+    return 0;
 }
 
 } // namespace transmute::win64::crt

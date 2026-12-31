@@ -76,13 +76,19 @@ struct Image {
         const auto ptr=at(rva,17)+16;
         const auto limit=std::min<Word>(module.size-rva-16,65536);
         std::string name;
-        for (Word i=0;i<limit;++i) {
-            const auto ch=memory.read<char>(ptr+i);
-            if (!ch) {
+        // A terminator at the end of a page must not probe the next
+        // page (which may be guarded or outside this image).
+        std::array<char,64> bytes;
+        while (name.size()<limit) {
+            const auto at=ptr+name.size();
+            const auto count=std::min<std::size_t>({bytes.size(),limit-name.size(),page_size-at%page_size});
+            memory.read(at,bytes.data(),count);
+            const auto end=std::find(bytes.begin(),bytes.begin()+count,'\0');
+            name.append(bytes.begin(),end);
+            if (end!=bytes.begin()+count) {
                 if (name.empty()) malformed("empty type name");
                 return name;
             }
-            name.push_back(ch);
         }
         malformed("unterminated type name");
     }
@@ -230,8 +236,8 @@ struct Reader {
             ++rva;
             return raw();
         }
-        Word value=0;
-        for (unsigned i=0;i<length;++i) value|=Word(image.read<std::uint8_t>(rva+i))<<(8*i);
+        Word value=first;
+        for (unsigned i=1;i<length;++i) value|=Word(image.read<std::uint8_t>(rva+i))<<(8*i);
         rva+=length;
         return value>>length;
     }
@@ -303,6 +309,9 @@ struct Frame {
             const auto count=map.compressed();
             if (count>max_entries) malformed("unwind state count");
             std::vector<Word> offsets, nexts;
+            offsets.reserve(count);
+            nexts.reserve(count);
+            unwind.reserve(count);
             for (Word i=0;i<count;++i) {
                 const auto at=map.rva-unwind_map;
                 const auto word=map.compressed();
@@ -320,8 +329,10 @@ struct Frame {
                 if (nexts[i]>offsets[i]) malformed("unwind transition");
                 const auto target=offsets[i]-nexts[i];
                 if (target<offsets.front()) continue;
-                const auto found=std::ranges::find(offsets,target);
-                if (found==offsets.end()) malformed("unwind transition");
+                // Map entries occupy consecutive nonempty byte ranges,
+                // so their starting offsets are strictly increasing.
+                const auto found=std::lower_bound(offsets.begin(),offsets.end(),target);
+                if (found==offsets.end() || *found!=target) malformed("unwind transition");
                 unwind[i].next=static_cast<Signed>(found-offsets.begin());
             }
         }
@@ -329,6 +340,7 @@ struct Frame {
             Reader map{image,ip_map};
             const auto count=map.compressed();
             if (count>max_entries) malformed("IP to state count");
+            states.reserve(count);
             Word ip=function;
             for (Word i=0;i<count;++i) {
                 ip+=map.compressed();
@@ -339,6 +351,7 @@ struct Frame {
             Reader map{image,try_map};
             const auto count=map.compressed();
             if (count>max_entries) malformed("try block count");
+            tries.reserve(count);
             for (Word i=0;i<count;++i) {
                 TryBlock block{};
                 block.low=static_cast<Signed>(map.compressed());
@@ -347,6 +360,7 @@ struct Frame {
                 Reader handlers{image,map.raw()};
                 const auto handler_count=handlers.compressed();
                 if (handler_count>max_entries) malformed("handler count");
+                block.handlers.reserve(handler_count);
                 for (Word j=0;j<handler_count;++j) {
                     const auto bits=handlers.byte();
                     Entry entry{};
@@ -366,13 +380,9 @@ struct Frame {
     }
 
     Signed state_at(Va pc) const {
-        Signed value=-1;
-        if (pc<image.module.base || pc-image.module.base>=image.module.size) return value;
-        for (const auto& s : states) {
-            if (s.ip>pc-image.module.base) break;
-            value=s.state;
-        }
-        return value;
+        if (pc<image.module.base || pc-image.module.base>=image.module.size) return -1;
+        const auto next=std::ranges::upper_bound(states,pc-image.module.base,{},&State::ip);
+        return next==states.begin() ? -1 : (next-1)->state;
     }
 
     std::optional<Catch> select(const Thrown& object) const {

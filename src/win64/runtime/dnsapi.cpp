@@ -7,6 +7,7 @@
 // a machine whose servers never answer. In host mode queries go through the
 // macOS resolver configuration. DnsQueryEx always completes synchronously,
 // which its contract allows, so its completion callback is never needed.
+#include "win64/runtime/darwin_framework.hpp"
 #include "win64/runtime/resolver.hpp"
 #include "win64/runtime/service_table.hpp"
 
@@ -21,6 +22,11 @@
 
 namespace transmute::win64 {
 namespace {
+
+// <resolv.h> defines res_ninit() and the others as macros for these.
+TM_FUNCTION(libresolv.9, res_9_ninit);
+TM_FUNCTION(libresolv.9, res_9_ndestroy);
+TM_FUNCTION(libresolv.9, res_9_nquery);
 
 using Bytes = std::span<const std::uint8_t>;
 using Word = std::uint16_t;

@@ -11,11 +11,14 @@ namespace transmute::win64::crt {
 namespace {
 using Name = std::string_view;
 
+void transfer(Memory& m,Va dst,Va src,Va bytes);
+
 template<class Unit>
 Va string_call(Name name,Call& c,VirtualMemory& heap) {
     constexpr auto width=sizeof(Unit);
     auto& m=c.memory;
-    auto read=[&](Va base,Va n) { return m.read<Unit>(base+n*width); };
+    GuestReader reader(m);
+    auto read=[&](Va base,Va n) { return reader.read<Unit>(base+n*width); };
     auto first=c.arg(0);
     if (name=="memchr") {
         const auto needle=static_cast<Unit>(c.arg(1));
@@ -25,9 +28,13 @@ Va string_call(Name name,Call& c,VirtualMemory& heap) {
         std::array<std::uint8_t,page_size> buffer;
         for (Va offset=0;offset<count;) {
             auto n=std::min<Va>(count-offset,page_size-((first+offset)%page_size));
-            m.read(first+offset,buffer.data(),n);
-            if (auto match=std::memchr(buffer.data(),needle,n))
-                return first+offset+(static_cast<const std::uint8_t*>(match)-buffer.data());
+            const auto* p=direct_span(m,first+offset,n,fast_read);
+            if (!p) {
+                m.read(first+offset,buffer.data(),n);
+                p=reinterpret_cast<const std::byte*>(buffer.data());
+            }
+            if (auto match=std::memchr(p,needle,n))
+                return first+offset+(static_cast<const std::byte*>(match)-p);
             offset+=n;
         }
         return 0;
@@ -49,19 +56,17 @@ Va string_call(Name name,Call& c,VirtualMemory& heap) {
         }
     }
     if (name.ends_with("nlen")) {
-        const auto limit=c.arg(1);
-        Va n=0;
-        while (n<limit && read(first,n)) ++n;
-        return n;
+        return reader.length<Unit>(first,c.arg(1));
     }
     if (name.ends_with("cmp")) {
         const auto second=c.arg(1);
+        GuestReader other(m);
         const bool insensitive=name.ends_with("icmp");
         const auto limit=name.ends_with("ncmp") || name.ends_with("nicmp") ? c.arg(2) : ~Va{};
         // The default CRT locale is C. Narrow comparisons use unsigned bytes.
         auto fold=[&](unsigned x) { return insensitive && x>='A' && x<='Z' ? x+32 : x; };
         for (Va n=0;n<limit;++n) {
-            unsigned a=fold(read(first,n)), b=fold(read(second,n));
+            unsigned a=fold(read(first,n)), b=fold(other.read<Unit>(second+n*width));
             if (a==b) { if (!a) return 0; continue; }
             // Programs store these results: the order alone, as in Windows.
             // wcsncmp returns the difference there. HotServices agrees.
@@ -85,14 +90,15 @@ Va string_call(Name name,Call& c,VirtualMemory& heap) {
     }
     if (name.ends_with("str")) {
         const auto needle=c.arg(1);
-        auto start=read(needle,0);
+        GuestReader pattern(m);
+        auto start=pattern.read<Unit>(needle);
         if (!start) return first;
         for (Va n=0;;++n) {
             auto value=read(first,n);
             if (!value) return 0;
             if (value!=start) continue;
             for (Va j=1;;++j) {
-                auto next=read(needle,j);
+                auto next=pattern.read<Unit>(needle+j*width);
                 if (!next) return first+n*width;
                 if (read(first,n+j)!=next) break;
             }
@@ -100,31 +106,47 @@ Va string_call(Name name,Call& c,VirtualMemory& heap) {
     }
     if (name.ends_with("dup")) {
         if (!first) return 0;
-        Va n=0;
-        while (read(first,n)) ++n;
+        const auto n=reader.length<Unit>(first,~Va{});
         auto out=heap.allocate((n+1)*width);
-        if (out) for (Va i=0;i<=n;++i) m.write(out+width*i,read(first,i));
+        if (out) transfer(m,out,first,(n+1)*width);
         return out;
     }
     const auto src=c.arg(1);
     const bool padded=name.ends_with("ncpy");
     const auto limit=padded ? c.arg(2) : ~Va{};
     Va off=0;
-    if (name.ends_with("cat")) while (read(first,off)) ++off;
-    for (Va i=0;i<limit;++i) {
-        auto ch=read(src,i);
-        m.write(first+width*(off+i),ch);
-        if (!ch) {
-            if (padded) {
-                std::array<Unit,256> zeros{};
-                for (++i;i<limit;) {
-                    auto n=std::min<Va>(limit-i,zeros.size());
-                    m.write(first+width*i,zeros.data(),n*width);
-                    i+=n;
-                }
-            }
-            break;
+    if (name.ends_with("cat")) off=reader.length<Unit>(first,~Va{});
+    for (Va i=0;i<limit;) {
+        const auto in=src+width*i, out=first+width*(off+i);
+        const auto count=std::min({limit-i,(page_size-in%page_size)/width,(page_size-out%page_size)/width});
+        // Keep the original forward-copy behavior for overlapping strings
+        // and the precise order of faults on split or inaccessible pages.
+        const auto* p=count && (out<=in || out-in>=count*width) ? direct_span(m,in,count*width,fast_read) : nullptr;
+        if (auto* q=p ? direct_span(m,out,count*width,fast_write) : nullptr) {
+            const auto n=reader.length<Unit>(in,count);
+            const bool terminated=n<count;
+            std::memmove(q,p,(n+terminated)*width);
+            i+=n+terminated;
+            if (!terminated) continue;
+        } else {
+            const auto stop=i+std::max<Va>(1,count);
+            Unit ch;
+            do {
+                ch=read(src,i);
+                m.write(first+width*(off+i),ch);
+                ++i;
+            } while (ch && i<stop);
+            if (ch) continue;
         }
+        if (padded) {
+            static constexpr std::array<Unit,256> zeros{};
+            while (i<limit) {
+                auto n=std::min<Va>(limit-i,zeros.size());
+                m.write(first+width*i,zeros.data(),n*width);
+                i+=n;
+            }
+        }
+        break;
     }
     return first;
 }
@@ -163,6 +185,13 @@ void check_split_write(Memory& m,Va dst,Va bytes) {
 // Keep scratch independent of guest sizes and preserve overlap across blocks.
 void transfer(Memory& m,Va dst,Va src,Va bytes) {
     if (!bytes) return;
+    if (auto* out=direct_span(m,dst,bytes,fast_write)) {
+        if (!src) { std::memset(out,0,bytes); return; }
+        if (const auto* in=direct_span(m,src,bytes,fast_read)) {
+            std::memmove(out,in,bytes);
+            return;
+        }
+    }
     std::array<std::uint8_t,page_size> block;
     if (!src) block.fill(0);
     const bool backwards=src && dst>src && dst-src<bytes;
@@ -190,9 +219,7 @@ unsigned checked_memory(Call& c,Op op,Va width) {
 
 template<class Unit>
 Va bounded_length(Memory& m,Va address,Va limit) {
-    Va n=0;
-    while (n<limit && m.read<Unit>(address+n*sizeof(Unit))) ++n;
-    return n;
+    return GuestReader(m).length<Unit>(address,limit);
 }
 
 template<class Unit>
@@ -268,20 +295,21 @@ std::optional<Va> next_token(Call& c) {
     Va p=input ? input : m.read<Va>(context);
     if (!p) return std::nullopt;
     std::bitset<1u << (width*8)> members;
+    GuestReader reader(m);
     for (Va d=delimiters;;d+=width) {
-        const auto unit=m.read<Unit>(d);
+        const auto unit=reader.read<Unit>(d);
         if (!unit) break;
         members.set(unit);
     }
-    auto unit=m.read<Unit>(p);
+    auto unit=reader.read<Unit>(p);
     while (members.test(unit)) {
         p+=width;
-        unit=m.read<Unit>(p);
+        unit=reader.read<Unit>(p);
     }
     const Va start=p;
     while (unit && !members.test(unit)) {
         p+=width;
-        unit=m.read<Unit>(p);
+        unit=reader.read<Unit>(p);
     }
     m.check_write(context,sizeof(Va));
     if (unit) {

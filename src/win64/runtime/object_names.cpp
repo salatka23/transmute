@@ -6,11 +6,22 @@ namespace transmute::win64 {
 namespace {
 
 std::u16string join(std::u16string_view directory, std::u16string_view name) {
-    std::u16string path(directory);
+    std::u16string path;
+    path.reserve(directory.size() + 1 + name.size());
+    path += directory;
     if (path != u"\\") path += u'\\';
-    return path += name;
+    path += name;
+    return path;
 }
-bool same(std::u16string_view a, std::u16string_view b) { return a.size() == b.size() && fold_case(a) == fold_case(b); }
+bool same(std::u16string_view a, std::u16string_view b) {
+    if (a.size() != b.size()) return false;
+    const auto lower = [](char16_t ch) { return ch >= u'A' && ch <= u'Z' ? ch + 32 : ch; };
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if ((a[i] | b[i]) >= 128) return fold_case(a) == fold_case(b);
+        if (lower(a[i]) != lower(b[i])) return false;
+    }
+    return true;
+}
 
 } // namespace
 
@@ -63,9 +74,10 @@ std::map<std::u16string,ObjectNames::Entry>::iterator ObjectNames::child(const s
         entries_.erase(it);
         return entries_.end();
     };
-    if (const auto it = entries_.find(join(directory,name)); it != entries_.end()) return live(it);
+    auto prefix = join(directory,name);
+    if (const auto it = entries_.find(prefix); it != entries_.end()) return live(it);
     if (!insensitive) return entries_.end();
-    const auto prefix = join(directory,{});
+    prefix.resize(prefix.size()-name.size());
     for (auto it = entries_.lower_bound(prefix); it != entries_.end() && it->first.starts_with(prefix); ++it)
         if (same(std::u16string_view(it->first).substr(prefix.size()),name)) return live(it);
     return entries_.end();
@@ -79,10 +91,11 @@ void ObjectNames::bind_foreign(Foreign foreign) {
 ObjectNames::Found ObjectNames::find(std::u16string_view root, std::u16string_view name, bool insensitive, bool open_link) {
     Found result;
     const auto fail = [&](std::uint32_t status) { result.status = status; return result; };
-    std::u16string rest(name);
+    auto rest = name;
+    std::u16string expanded;
     if (root.empty()) {
         if (rest.empty() || rest.front() != u'\\') return fail(nt::path_syntax);
-        rest.erase(0,1);
+        rest.remove_prefix(1);
         root = u"\\";
     } else if (!rest.empty() && rest.front() == u'\\') return fail(nt::path_syntax);
     std::lock_guard lock(mutex_);
@@ -114,8 +127,16 @@ ObjectNames::Found ObjectNames::find(std::u16string_view root, std::u16string_vi
         if (entry.type == ObjectType::SymbolicLink && !(last && open_link)) {
             if (++links > 32) return fail(nt::path_missing);
             // A link starts the walk again at its absolute target.
-            rest = (entry.target.empty() ? std::u16string() : entry.target.substr(1)) +
-                   (last ? std::u16string() : (entry.target.empty() ? u"" : u"\\") + rest.substr(end+1));
+            const auto tail = last ? std::u16string_view{} : rest.substr(end+1);
+            std::u16string next;
+            next.reserve(entry.target.size()+tail.size());
+            if (!entry.target.empty()) {
+                next.append(entry.target,1);
+                if (!last) next += u'\\';
+            }
+            next += tail;
+            expanded = std::move(next);
+            rest = expanded;
             where = u"\\";
             continue;
         }
@@ -129,7 +150,7 @@ ObjectNames::Found ObjectNames::find(std::u16string_view root, std::u16string_vi
         if (entry.type != ObjectType::Directory)
             return fail(entry.type == ObjectType::Device ? nt::path_missing : nt::type_mismatch);
         where = it->first;
-        rest.erase(0,end+1);
+        rest.remove_prefix(end+1);
     }
 }
 

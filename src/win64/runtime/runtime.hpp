@@ -151,11 +151,15 @@ private:
     // Runs a frequent service without the search in dispatch(). False: the
     // call has had no effect and takes the ordinary way.
     struct HotService {
+        enum class Chain { Never, Leaf, Disk };
+        // FileApi's disk range is disjoint from sockets and pipes.
+        static bool disk_handle(Va handle) { return handle >= 0x10000 && handle < 0x20000; }
         using Handler = bool (*)(Runtime&, GuestThread&);
         using Ordinary = std::optional<Va> (*)(Runtime&, Call&, std::string_view);
         Handler handler{};
         Ordinary ordinary{};
         crt::Scalar scalar{};
+        Chain chain{};
     };
     friend struct HotServices; // hot_services.cpp
     // The stages of dispatch() that recognize services by name alone.
@@ -456,6 +460,8 @@ private:
     std::optional<Va> winrt_api(std::string_view name, Call& call, GuestThread& thread);
     std::optional<Va> compat_system_api(std::string_view name, Call& call, GuestThread& thread);
     Va register_service(std::string_view library, std::string_view name, bool unavailable = false);
+    bool chain_service(GuestThread& thread, Va pc);
+    bool dispatch_hot(GuestThread& thread, const RegisteredService& service);
     void dispatch(GuestThread& thread);
     std::optional<Va> system_api(std::string_view name, Call& call, GuestThread& thread);
     Va next_service_ = service_base;

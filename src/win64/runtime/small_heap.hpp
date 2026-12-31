@@ -23,21 +23,21 @@ public:
     ~SmallHeap();
 
     // Zero when the calling thread's arena needs another run of this size.
-    Va allocate(Va bytes, bool zero);
+    Va allocate(Va bytes, bool zero, Va preserved = 0);
     // Gives the calling thread's arena a run for blocks of this size.
     void add(Va run, Va bytes);
 
     // Whether the address lies in a run, valid block or not.
     bool owns(Va address) const;
+    // Nothing outside a run; SIZE_T(-1) for an invalid pointer inside one.
     std::optional<Va> size(Va address) const;
     struct Released {
-        bool valid{};
+        bool owned{}, valid{};
         Va run{}; // nonzero: an empty run to return to the main heap
     };
     Released release(Va address);
-    // Changes the size inside the slot. False: the block must move, or the
-    // address is not a block (size() tells which).
-    bool resize(Va address, Va bytes, bool zero);
+    // On a miss, old_size distinguishes an invalid block from one that must move.
+    bool resize(Va address, Va bytes, bool zero, Va& old_size);
 
     // The blocks of a run in address order: address, size, slot size. A free
     // range has no size and covers all of its slots.

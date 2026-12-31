@@ -11,6 +11,7 @@ namespace transmute::win64 {
 namespace {
 
 using Name = std::string_view;
+using Op = UserSync::Op;
 constexpr unsigned ok=0, no_memory=1, timed_out=2, busy=3, error=4;
 constexpr unsigned infinite=UINT32_MAX;
 
@@ -48,6 +49,13 @@ struct Services {
         return result.value_or(0);
     }
 
+    Va sync(Op op,std::initializer_list<Va> args,unsigned* failure=nullptr) {
+        Call request(memory,{args.begin(),args.size()});
+        const auto result=threads.user_sync(op,request);
+        if (failure) *failure=request.error();
+        return result;
+    }
+
     bool owns(Va mutex) const {
         auto owner=memory.read<Owner>(mutex+owner_offset);
         return owner.id==tid && owner.count;
@@ -58,7 +66,7 @@ struct Services {
         if (owner.id!=tid || !owner.count) return error;
         if (!--owner.count) owner.id=UINT32_MAX;
         memory.write(mutex+owner_offset,owner);
-        if (!owner.count) invoke("ReleaseSRWLockExclusive",{mutex+srw_offset});
+        if (!owner.count) sync(Op::ReleaseExclusive,{mutex+srw_offset});
         return ok;
     }
 
@@ -74,8 +82,8 @@ struct Services {
         memory.check_write(state,sizeof(Owner));
         unsigned failure{};
         for (;;) {
-            if (invoke(attempt || deadline ? "TryAcquireSRWLockExclusive" : "AcquireSRWLockExclusive",
-                       {mutex+srw_offset},&failure)) break;
+            if (sync(attempt || deadline ? Op::TryAcquireExclusive : Op::AcquireExclusive,
+                     {mutex+srw_offset},&failure)) break;
             if (failure) return error;
             if (!deadline) return busy;
             if (!remaining(memory,deadline)) return timed_out;
@@ -93,8 +101,7 @@ struct Services {
         if (owner.id!=tid || owner.count!=1) return error;
         memory.write(state,Owner{UINT32_MAX,0});
         unsigned failure{};
-        const auto result=invoke("SleepConditionVariableSRW",
-                                 {condition+cv_offset,mutex+srw_offset,timeout,0},&failure);
+        const auto result=sync(Op::SleepLock,{condition+cv_offset,mutex+srw_offset,timeout,0},&failure);
         // A timeout also returns with the lock owned by this thread.
         memory.write(state,owner);
         return result ? ok : failure==1460 ? timed_out : error;
@@ -132,7 +139,7 @@ void StlSync::thread_exit(ThreadApi& threads,unsigned tid) {
     for (auto item:todo) {
         if (item.ready) memory_.write<unsigned>(item.ready,1);
         api.unlock(item.mutex);
-        api.invoke("WakeAllConditionVariable",{item.condition+cv_offset});
+        api.sync(Op::WakeAll,{item.condition+cv_offset});
     }
 }
 
@@ -181,10 +188,10 @@ Va StlSync::dispatch(Name name,Call& c,ThreadApi& threads,unsigned tid) {
     if (name.starts_with("_Smtx_")) {
         const auto shared=name.ends_with("_shared");
         if (name.starts_with("_Smtx_try_"))
-            return api.invoke(shared ? "TryAcquireSRWLockShared" : "TryAcquireSRWLockExclusive",{p});
+            return api.sync(shared ? Op::TryAcquireShared : Op::TryAcquireExclusive,{p});
         if (name.starts_with("_Smtx_unlock_"))
-            return api.invoke(shared ? "ReleaseSRWLockShared" : "ReleaseSRWLockExclusive",{p});
-        return api.invoke(shared ? "AcquireSRWLockShared" : "AcquireSRWLockExclusive",{p});
+            return api.sync(shared ? Op::ReleaseShared : Op::ReleaseExclusive,{p});
+        return api.sync(shared ? Op::AcquireShared : Op::AcquireExclusive,{p});
     }
     const bool mutex=name.starts_with("_Mtx_");
     if (name.ends_with("_init") || name.ends_with("_init_in_situ")) {
@@ -196,8 +203,8 @@ Va StlSync::dispatch(Name name,Call& c,ThreadApi& threads,unsigned tid) {
         if (mutex) {
             memory_.write<unsigned>(addr,c.arg(1));
             memory_.write(addr+owner_offset,Owner{UINT32_MAX,0});
-            api.invoke("InitializeSRWLock",{addr+srw_offset});
-        } else api.invoke("InitializeConditionVariable",{addr+cv_offset});
+            api.sync(Op::InitializeLock,{addr+srw_offset});
+        } else api.sync(Op::InitializeCondition,{addr+cv_offset});
         if (heap) memory_.write(p,addr);
         return ok;
     }
@@ -210,7 +217,7 @@ Va StlSync::dispatch(Name name,Call& c,ThreadApi& threads,unsigned tid) {
     if (name=="_Cnd_wait" || name=="_Cnd_timedwait")
         return api.wait(p,c.arg(1),name=="_Cnd_wait" ? infinite : remaining(memory_,c.arg(2)));
     if (name=="_Cnd_signal" || name=="_Cnd_broadcast") {
-        api.invoke(name=="_Cnd_signal" ? "WakeConditionVariable" : "WakeAllConditionVariable",{p+cv_offset});
+        api.sync(name=="_Cnd_signal" ? Op::WakeOne : Op::WakeAll,{p+cv_offset});
         return ok;
     }
     throw std::logic_error("unrecognized MSVCP synchronization operation");

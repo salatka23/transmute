@@ -191,6 +191,18 @@ public:
         if (shift >= bits) throw std::logic_error("A64 asr immediate");
         emit((wide ? 0x9340fc00u : 0x13007c00u) | (shift << 16) | (rn << 5) | rd);
     }
+    // Low word of (high:low) >> shift. Equal sources encode ROR.
+    void extr(U rd, U high, U low, U shift, bool wide = true) {
+        if (shift >= (wide ? 64u : 32u)) throw std::logic_error("A64 extract shift");
+        rr((wide ? 0x13c00000u : 0x13800000u) | (shift << 10), rd, high, low, wide);
+    }
+    // CMP Xn, Wm, {U,S}XT{B,H,W}. Comparing a register with its own
+    // extension tests whether the value fits the narrower type.
+    void cmp_extended(U rn, U rm, U bits, bool sign) {
+        if (bits != 8 && bits != 16 && bits != 32) throw std::logic_error("A64 compare extension");
+        const U option = (sign ? 4u : 0u) | (bits == 32 ? 2u : bits == 16 ? 1u : 0u);
+        rr(0x6b200000u | (option << 13),zr,rn,rm);
+    }
     void and_mask(U rd, U rn, U low_bits) {
         if (!low_bits || low_bits >= 64) throw std::logic_error("A64 bitmask width");
         emit(0x92400000u | ((low_bits - 1) << 10) | (rn << 5) | rd);

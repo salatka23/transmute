@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 
+#include "win64/runtime/core_foundation.hpp"
 #include "win64/runtime/network_framework.hpp"
 #include "win64/runtime/security_framework.hpp"
 

@@ -1,4 +1,6 @@
 #include "win64/engine.hpp"
+#include "win64/jit/cache.hpp"
+#include "win64/jit/chain.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -47,14 +49,15 @@ Va extent(const Memory& m, Va budget, Va length, bool guarded = false) {
     if (!m.flat().base) return std::min<Va>(budget/length,32)*length;
     const char* limit = std::getenv("TRANSMUTE_CHAIN_LIMIT");
     const char* hops = std::getenv("TRANSMUTE_CHAIN_HOPS");
-    const auto grant = limit ? std::min<Va>(std::strtoull(limit,nullptr,0),65535) : Va{65534};
+    const auto grant = limit ? std::min<Va>(std::strtoull(limit,nullptr,0),jit::regs::max_chain_blocks)
+                             : jit::regs::default_chain_limit;
     const auto count = hops ? std::strtoull(hops,nullptr,0) : guarded ? Va{16384} : UINT64_MAX;
     return std::max<Va>(1,std::min<Va>(std::min(budget,grant)/length,count))*length;
 }
 
 void bounds() {
-    // At one instruction per block, even a refused entry must fit x28's
-    // block counter. Also exercise the default guarded-hop bound.
+    // At one instruction per block, refusing the next entry must not
+    // overflow x28's block counter. Also exercise the guarded-hop bound.
     for (const bool guarded : {false,true}) {
         Memory m;
         m.map(code,page_size,rw,guarded ? MappingOrigin::GuestAllocation : MappingOrigin::Internal);
@@ -62,12 +65,130 @@ void bounds() {
         m.protect(code,page_size,rx);
         Engine jit(m,Mode::Jit);
         auto c=start();
-        jit.step(c,100000,boundary);
+        constexpr auto budget = jit::regs::max_chain_blocks + 1;
+        jit.step(c,budget,boundary);
         const auto& s=jit.counters();
-        check(c.rip==code && s.jit_instructions==extent(m,100000,1,guarded) &&
+        check(c.rip==code && s.jit_instructions==extent(m,budget,1,guarded) &&
               s.jit_blocks==s.jit_instructions && s.native_links+1==s.jit_blocks,
               "one-instruction chain overflow or wrong limit");
     }
+}
+
+// Fill each record with unreachable NOPs so a small image crosses an
+// arena boundary. The first and last JMPs target each other.
+void multi_slab() {
+    constexpr unsigned records = 130;
+    constexpr Va last = code + (records-1)*8;
+    Memory m;
+    m.map(code,page_size,rw);
+    for (Va at=code; at<=last; at+=8) {
+        put(m,at,{0xe9});
+        m.write(at+1,static_cast<std::uint32_t>((at==code ? last : code) - (at+5)));
+    }
+    m.protect(code,page_size,rx);
+    struct Image final : jit::CodeCache {
+        Memory& memory;
+        explicit Image(Memory& m) : memory(m) {}
+        const jit::CachedBlock* lookup(Va) const override { return nullptr; }
+        bool remember(Va,unsigned,std::span<const std::uint8_t>,std::span<const std::uint32_t>) override {
+            return false;
+        }
+        void preload(Va pc,bool ordered,const Visitor& visit) override {
+            const auto guard = !ordered && memory.guard_window_enabled() &&
+                memory.guard_contains(0,(Va{1} << jit::guard_bits) + page_size) ? jit::Guard::On : jit::Guard::Off;
+            for (Va at=pc; at<=last; at+=8) {
+                const auto d = decode(memory,at);
+                auto words = jit::lower({&d,1},true,ordered,false,guard);
+                const auto end = 1 + jit::linked_block(words).code.size();
+                words.insert(words.begin()+end,16384,0xd503201fu);
+                std::vector<std::uint8_t> bytes(5);
+                memory.fetch(at,bytes.data(),bytes.size());
+                if (!visit(at,{1,std::move(bytes),std::move(words),true})) break;
+            }
+        }
+    } image(m);
+    const auto previous = profiler.enabled;
+    profiler.enabled = true;
+    Engine jit(m,Mode::Jit);
+    profiler.enabled = previous;
+    jit.attach(image);
+    auto c=start();
+    jit.step(c,8,boundary);
+    const auto& s=jit.counters();
+    const auto n=extent(m,8,1);
+    check(s.persistent_hits==records && s.code_bytes>8*1024*1024 && s.arena_publishes==2 &&
+          !s.slab_recycles && !s.translations && !s.exit_untranslated &&
+          s.jit_blocks==n && s.native_links+1==n && c.rip==(n%2 ? last : code),"multi-slab preload");
+}
+
+void services() {
+    Memory m;
+    m.map(code,page_size,rw);
+    m.map(data,page_size,rw);
+    // add rax,1 / call rdi / jmp back to the add
+    put(m,code,{0x48,0x83,0xc0,1,0xff,0xd7,0xeb,0xf8});
+    m.protect(code,page_size,rx);
+    Engine jit(m,Mode::Jit);
+    auto initial=start();
+    for (unsigned i=0;i<16;++i) initial.gpr[i]=0x1234567800000000ull+i;
+    initial.gpr[Rax]=0x7fffffffffffffffull;
+    initial.gpr[Rdi]=boundary;
+    initial.gpr[Rsp]=data+512;
+    auto c=initial;
+    jit.step(c,2,boundary);
+    check(c.rip==boundary,"null service dispatch");
+    c=initial;
+    c.rip=code+6;
+    jit.step(c,1,boundary);
+    Va calls=0;
+    constexpr Va handled=10000;
+    jit.bind_services([&](Cpu& cpu,Va pc) {
+        check(pc==boundary && cpu.rip==pc && cpu.rflags==0x896,"service PC or pending flags");
+        for (unsigned i=0;i<16;++i) {
+            const auto expected = initial.gpr[i] + (i==Rax) - (i==Rsp ? 8 : 0);
+            check(cpu.gpr[i]==expected,"service register spill");
+        }
+        const auto next=m.read<Va>(cpu.gpr[Rsp]);
+        check(next==code+6,"service return address");
+        if (++calls>handled) return false;
+        cpu.gpr[Rsp]+=8;
+        cpu.gpr[Rax]=initial.gpr[Rax];
+        cpu.rip=next;
+        return true;
+    });
+    c=initial;
+    jit.step(c,2,boundary);
+    check(!calls && c.rip==boundary,"service exceeded instruction budget");
+    if (!m.flat().base || std::getenv("TRANSMUTE_CHAIN_HOPS") || std::getenv("TRANSMUTE_CHAIN_LIMIT")) return;
+    c=initial;
+    const auto before=jit.counters();
+    jit.step(c,100000,boundary);
+    const auto& s=jit.counters();
+    check(calls==handled+1 && c.rip==boundary && c.gpr[Rsp]==initial.gpr[Rsp]-8 &&
+          c.gpr[Rax]==initial.gpr[Rax]+1 && c.rflags==0x896 &&
+          s.jit_instructions-before.jit_instructions==3*handled+2 &&
+          s.native_links-before.native_links==2*handled,"service chain or decline");
+    // An image change during a leaf must yield before any cached successor.
+    jit.bind_services([&](Cpu& cpu,Va) {
+        cpu.rip=m.read<Va>(cpu.gpr[Rsp]);
+        cpu.gpr[Rsp]+=8;
+        m.flush(code,page_size);
+        return true;
+    });
+    c=initial;
+    jit.step(c,10,boundary);
+    check(c.rip==code+6 && c.gpr[Rsp]==initial.gpr[Rsp],"service resumed into stale image");
+    jit.bind_services([](Cpu&,Va) -> bool { throw MemoryFault(data,Read); });
+    c=initial;
+    try { jit.step(c,10,boundary); }
+    catch (const Engine::ServiceFailure& failure) {
+        try { std::rethrow_exception(failure.error); }
+        catch (const MemoryFault& fault) {
+            check(c.rip==boundary && fault.address==data,"deferred service fault");
+            return;
+        }
+    }
+    throw std::runtime_error("missing service fault");
 }
 
 void exercise() {
@@ -169,6 +290,8 @@ void atomic_and_trace() {
 int main() try {
     const auto begin=std::chrono::steady_clock::now();
     bounds();
+    multi_slab();
+    services();
     exercise();
     patch();
     atomic_and_trace();

@@ -2,10 +2,14 @@
 
 #include "fx/loader/pe.hpp"
 
+#include <sys/mman.h>
+
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <utility>
@@ -68,7 +72,10 @@ void check_base(Va base, Rva size) {
 // Layouts follow https://learn.microsoft.com/windows/win32/debug/pe-format
 class PeReader {
 public:
-    PeReader(Bytes file, std::shared_ptr<const void> owner) : file_(file) { image_.file_ = std::move(owner); }
+    PeReader(Bytes file, std::shared_ptr<const void> owner) : file_(file) {
+        image_.contents_ = std::make_shared<PeImage::Contents>();
+        image_.contents_->file = std::move(owner);
+    }
 
     PeImage parse() {
         headers();
@@ -97,18 +104,20 @@ private:
     std::size_t name_budget_ = 32u << 20;
     bool il_only_ = false;
     // headers() finishes sorting and validating non-overlapping sections
-    // before the first lookup. The vector is immutable from then on.
-    mutable const pe::PeSection* last_section_{};
+    // before the first lookup. The vector is immutable from then on. Two
+    // entries, since .pdata alternates between functions and unwind data.
+    mutable std::array<const pe::PeSection*, 2> last_sections_{};
 
     const pe::PeSection& section(Va rva, Va size, string_view what) const {
-        if (const auto* s = last_section_; s && rva >= s->rva && rva - s->rva < extent(*s) &&
-            contains(extent(*s), rva - s->rva, size)) return *s;
+        for (const auto* s : last_sections_)
+            if (s && rva >= s->rva && rva - s->rva < extent(*s) &&
+                contains(extent(*s), rva - s->rva, size)) return *s;
         auto after = std::upper_bound(h_.sections.begin(), h_.sections.end(), rva,
             [](Va address, const auto& s) { return address < s.rva; });
         if (after != h_.sections.begin()) {
             const auto& s = *std::prev(after);
             if (contains(extent(s), rva - s.rva, size)) {
-                last_section_ = &s;
+                last_sections_ = {&s, last_sections_[0]};
                 return s;
             }
         }
@@ -245,7 +254,8 @@ void PeReader::headers() {
     auto& pages = image_.page_rights_;
     pages.resize(image_.size_ / page_size);
     std::fill_n(pages.begin(), (h_.size_of_headers + page_size - 1) / page_size, Read);
-    image_.segments_.push_back({0, file_.first(h_.size_of_headers)});
+    auto& segments = image_.contents_->segments;
+    segments.push_back({0, file_.first(h_.size_of_headers)});
 
     std::erase_if(h_.sections, [](const auto& s) { return !extent(s); });
     std::sort(h_.sections.begin(), h_.sections.end(),
@@ -261,7 +271,7 @@ void PeReader::headers() {
                 (h_.section_alignment < page_size && s.raw_offset != s.rva) ||
                 !contains(file_.size(), s.raw_offset, s.raw_size))
                 fail("invalid section raw data");
-            image_.segments_.push_back({s.rva, file_.subspan(s.raw_offset, s.raw_size)});
+            segments.push_back({s.rva, file_.subspan(s.raw_offset, s.raw_size)});
         }
         // Low-alignment images can have several sections on one guest page.
         for (auto page = s.rva / page_size; page <= (prior_end - 1) / page_size; ++page)
@@ -314,7 +324,8 @@ void PeReader::relocations() {
     if (!dir.size) return;
     if (h_.relocs_stripped()) fail("stripped image has a relocation table");
     auto table = bytes(dir.rva, dir.size, "relocation table");
-    auto& actions = image_.relocations_;
+    auto& actions = image_.contents_->relocations;
+    actions.reserve(table.size() / 2);
     while (!table.empty()) {
         if (table.size() < 8) fail("truncated relocation block");
         const auto page = number<Rva>(table);
@@ -336,7 +347,9 @@ void PeReader::relocations() {
         }
         table = table.subspan(size);
     }
-    std::sort(actions.begin(), actions.end(), [](auto a, auto b) { return a.rva < b.rva; });
+    // Linkers write this table and the export names in order.
+    const auto before = [](auto a, auto b) { return a.rva < b.rva; };
+    if (!std::is_sorted(actions.begin(), actions.end(), before)) std::sort(actions.begin(), actions.end(), before);
     for (std::size_t i = 1; i < actions.size(); ++i)
         if (actions[i - 1].rva + actions[i - 1].width > actions[i].rva)
             fail("overlapping relocation targets");
@@ -436,7 +449,8 @@ void PeReader::exports() {
         }
     }
     std::erase_if(out, [](const auto& e) { return !e.rva && e.forwarder.empty(); });
-    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+    const auto before = [](const auto& a, const auto& b) { return a.name < b.name; };
+    if (!std::is_sorted(out.begin(), out.end(), before)) std::sort(out.begin(), out.end(), before);
     // Ordinal-only entries sort before the PE name table. Aliases have
     // their own entry even when two names select the same ordinal.
     image_.first_named_ = out.size() - named;
@@ -549,12 +563,22 @@ PeImage PeImage::parse(std::vector<std::uint8_t>&& file) {
 PeImage PeImage::load(const std::filesystem::path& path) {
     const std::unique_ptr<std::FILE, int (*)(std::FILE*)> input(std::fopen(path.string().c_str(), "rb"), std::fclose);
     if (!input) fail("cannot open " + path.string());
-    // Without a stream buffer, one read fills the memory that the image
-    // keeps. A mapping of the file would fault when another process cuts it.
+    // Without a stream buffer, one read fills the memory that the image keeps.
     std::setvbuf(input.get(), nullptr, _IONBF, 0);
     const auto length = std::fseek(input.get(), 0, SEEK_END) ? -1 : std::ftell(input.get());
     if (length <= 0 || static_cast<Va>(length) > max_image) fail("invalid file size for " + path.string());
     const auto size = static_cast<std::size_t>(length);
+    // A resilient mapping reads zeros instead of faulting when another
+    // process cuts the file.
+    if (auto* const at = mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_RESILIENT_MEDIA, fileno(input.get()), 0);
+        at != MAP_FAILED) {
+        const std::shared_ptr<void> file(at, [size](void* p) { munmap(p, size); });
+        auto image = PeReader({static_cast<const std::uint8_t*>(at), size}, file).parse();
+        // Measurement only: TRANSMUTE_LAZY_IMAGE=0 copies all of it at once.
+        const char* lazy = std::getenv("TRANSMUTE_LAZY_IMAGE");
+        image.lazy_ = !lazy || lazy[0] != '0';
+        return image;
+    }
     const std::shared_ptr<std::uint8_t[]> file(new std::uint8_t[size]);
     std::rewind(input.get());
     if (std::fread(file.get(), 1, size, input.get()) != size) fail("cannot read " + path.string());
@@ -577,47 +601,42 @@ const PeExport* PeImage::find_export(string_view name, Ordinal ordinal, std::opt
     return it != exports_.end() && it->name == name ? &*it : nullptr;
 }
 
+void PeImage::Contents::copy(Va rva, std::span<std::byte> out, Va delta) const {
+    const Va end = rva + out.size();
+    for (const auto& s : segments) {
+        const auto from = std::max<Va>(s.rva, rva), to = std::min<Va>(s.rva + s.data.size(), end);
+        if (from < to) std::memcpy(out.data() + (from - rva), s.data.data() + (from - s.rva), to - from);
+    }
+    if (!delta) return;
+    auto target = std::partition_point(relocations.begin(), relocations.end(),
+        [&](const auto& r) { return Va{r.rva} + r.width <= rva; });
+    for (; target != relocations.end() && target->rva < end; ++target) {
+        const auto from = std::max<Va>(target->rva, rva), to = std::min<Va>(Va{target->rva} + target->width, end);
+        Va value{};
+        const auto bytes = std::as_writable_bytes(std::span(&value, 1)).first(target->width);
+        // An operand can reach over an end of `out`. Add to all of it.
+        if (to - from == target->width) std::memcpy(bytes.data(), out.data() + (from - rva), bytes.size());
+        else copy(target->rva, bytes, 0);
+        value += delta; // the low half is all that a 32-bit target takes
+        std::memcpy(out.data() + (from - rva), bytes.data() + (from - target->rva), to - from);
+    }
+}
+
 void PeImage::map(Memory& memory, Va base) const {
     check_base(base, size_);
     const auto delta = base - preferred_base_;
     if (delta && !relocatable_) fail("image has no usable relocations");
-    memory.map(base, size_, Read | Write);
-    try {
-        for (const auto& segment : segments_)
-            memory.write(base + segment.rva, segment.data.data(), segment.data.size());
-        // The targets are sorted and do not overlap. Patch neighbors in one
-        // block instead of locking the memory twice for each of them.
-        std::vector<std::uint8_t> block;
-        for (std::size_t next = 0; delta && next < relocations_.size();) {
-            const auto start = relocations_[next].rva;
-            auto end = next + 1;
-            while (end < relocations_.size() && relocations_[end].rva - relocations_[end - 1].rva < page_size &&
-                   relocations_[end].rva - start < 65536) ++end;
-            block.resize(relocations_[end - 1].rva + relocations_[end - 1].width - start);
-            memory.read(base + start, block.data(), block.size());
-            for (; next < end; ++next) {
-                Va value{};
-                auto* const at = block.data() + (relocations_[next].rva - start);
-                const auto width = relocations_[next].width;
-                std::memcpy(&value, at, width);
-                value += delta; // the low half is all that a 32-bit target takes
-                std::memcpy(at, &value, width);
-            }
-            memory.write(base + start, block.data(), block.size());
-        }
-        // Coalesce equal permissions across 4 KiB guest pages. Gaps remain
-        // reserved and inaccessible even within one native 16 KiB page.
-        for (std::size_t start = 0; start < page_rights_.size();) {
-            const auto rights = page_rights_[start];
-            auto end = start + 1;
-            while (end < page_rights_.size() && page_rights_[end] == rights) ++end;
-            memory.protect(base + start * page_size, (end - start) * page_size, rights);
-            start = end;
-        }
-    } catch (...) {
-        memory.unmap(base, size_);
-        throw;
-    }
+    constexpr Va unit = Memory::image_unit;
+    std::vector<bool> backed((size_ + unit - 1) / unit);
+    const auto mark = [&](Va rva, Va size) {
+        for (auto i = rva / unit; i <= (rva + size - 1) / unit; ++i) backed[i] = true;
+    };
+    for (const auto& segment : contents_->segments) mark(segment.rva, segment.data.size());
+    if (delta) for (const auto& target : contents_->relocations) mark(target.rva, target.width);
+    // Gaps remain reserved and inaccessible even within one native 16 KiB page.
+    memory.map_image(base, page_rights_, std::move(backed),
+        [contents = contents_, delta](std::size_t rva, std::span<std::byte> out) { contents->copy(rva, out, delta); },
+        lazy_);
 }
 
 void PeImage::bind(Memory& memory, Va base, const ImportResolver& resolve,

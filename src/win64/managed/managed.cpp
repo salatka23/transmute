@@ -1294,24 +1294,30 @@ class Machine {
             const auto frame_id = ++next_frame_;
             const auto slots = incoming.size() + m.locals.size() + m.max_stack;
             if (!frame_id || frame_slots_+slots > (1u << 20)) fail("managed frame limit");
-            auto& current = frames_[frame_id];
+            // Frame IDs increase monotonically. Nested calls can add and
+            // remove later frames without invalidating this iterator.
+            const auto frame = frames_.try_emplace(frames_.end(),frame_id);
+            auto& current = frame->second;
             current.args = std::move(incoming);
             frame_slots_ += slots;
             struct Scope {
                 Machine& machine;
-                Word id;
+                decltype(frames_)::iterator frame;
                 Va slots;
                 ~Scope() {
-                    machine.frames_.erase(id);
+                    machine.frames_.erase(frame);
                     machine.frame_slots_ -= slots;
                 }
-            } scope{*this,frame_id,slots};
+            } scope{*this,frame,slots};
             current.method = &m;
+            current.locals.reserve(m.locals.size());
             for (const auto& t : m.locals) current.locals.push_back(initial(context.bind(t)));
-            current.filter = [&](const Clause& clause, Value object) {
-                std::size_t offset = clause.value;
-                return evaluate(m,body,current,frame_id,depth,context,offset,&clause,object).bits != 0;
-            };
+            if (!m.clauses.empty()) {
+                current.filter = [&](const Clause& clause, Value object) {
+                    std::size_t offset = clause.value;
+                    return evaluate(m,body,current,frame_id,depth,context,offset,&clause,object).bits != 0;
+                };
+            }
             return evaluate(m,body,current,frame_id,depth,context,ip,nullptr,{});
         } catch (const Error& e) {
             throw std::runtime_error("managed method 0x" + hex(m.token) + " IL_" + hex(ip,4) + ": " + e.what());
@@ -1365,6 +1371,9 @@ class Machine {
         auto& args = current.args;
         auto& locals = current.locals;
         std::vector<Value> stack;
+        // Tiny method headers imply eight slots. Cap the initial allocation
+        // for fat headers, whose declared limit can far exceed actual use.
+        stack.reserve(std::min<std::size_t>(m.max_stack,8));
         auto pop = [&]() {
             if (stack.empty()) fail("evaluation stack underflow");
             const auto top = stack.back();

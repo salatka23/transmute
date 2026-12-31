@@ -19,6 +19,7 @@
 #include "win64/gui/core_graphics.hpp"
 #include "win64/gui/core_text.hpp"
 #include "win64/gui/image_io.hpp"
+#include "win64/runtime/foundation.hpp"
 
 namespace transmute::win64::offscreen {
 namespace {
@@ -53,7 +54,7 @@ NSPanel* hidden_panel(int width, int height) {
             throw std::runtime_error("AppKit accessory activation policy unavailable: refused " +
                 std::to_string(refused) + " times in " + std::to_string(int(waited * 1000)) + " ms, policy " +
                 std::to_string(long(app.activationPolicy)));
-        [NSThread sleepForTimeInterval:0.02];
+        [TM_CLASS(Foundation, NSThread) sleepForTimeInterval:0.02];
     }
     // Even a guest ShowWindow call only changes Win32 state. The panel
     // stays unordered, non-activating and outside the desktop bounds.
@@ -84,7 +85,7 @@ bool main_thread() { return pthread_main_np() != 0; }
 
 void signal() {
     @autoreleasepool {
-        auto event = [TM_CLASS(AppKit, NSEvent) otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint
+        auto event = [TM_CLASS(AppKit, NSEvent) otherEventWithType:NSEventTypeApplicationDefined location:NSMakePoint(0, 0)
                      modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:wake_tag data1:0 data2:0];
         [TM_SYMBOL(AppKit, NSApp) postEvent:event atStart:NO];
     }
@@ -95,11 +96,11 @@ unsigned receive(bool wait, unsigned timeout_ms) {
         unsigned count = 0;
         // Only wakeups for the private queue. Never dispatch desktop input,
         // activate the app, or run the application-wide event loop.
-        NSDate* deadline = timeout_ms == ~0u ? [NSDate distantFuture] :
-            [NSDate dateWithTimeIntervalSinceNow:timeout_ms / 1000.0];
+        NSDate* deadline = timeout_ms == ~0u ? [TM_CLASS(Foundation, NSDate) distantFuture] :
+            [TM_CLASS(Foundation, NSDate) dateWithTimeIntervalSinceNow:timeout_ms / 1000.0];
         for (;;) {
             auto event = [TM_SYMBOL(AppKit, NSApp) nextEventMatchingMask:NSEventMaskApplicationDefined
-                           untilDate:wait ? deadline : [NSDate distantPast]
+                           untilDate:wait ? deadline : [TM_CLASS(Foundation, NSDate) distantPast]
                            inMode:NSDefaultRunLoopMode dequeue:YES];
             if (!event) return count;
             if (event.subtype == wake_tag) ++count;
@@ -459,7 +460,7 @@ using InputKind = transmute::win64::presentation::Kind;
 // Only over this view, and only while the guest hides its own.
 - (void)resetCursorRects {
     if (!pointer_hidden) return;
-    static NSCursor* const none = [[TM_CLASS(AppKit, NSCursor) alloc] initWithImage:[[TM_CLASS(AppKit, NSImage) alloc] initWithSize:NSMakeSize(1, 1)] hotSpot:NSZeroPoint];
+    static NSCursor* const none = [[TM_CLASS(AppKit, NSCursor) alloc] initWithImage:[[TM_CLASS(AppKit, NSImage) alloc] initWithSize:NSMakeSize(1, 1)] hotSpot:NSMakePoint(0, 0)];
     [view addCursorRect:view.bounds cursor:none];
 }
 - (void)pointer:(NSEvent*)event action:(InputKind)kind {
@@ -698,12 +699,12 @@ public:
             }
             if (std::exchange(canvas_->pointer_hidden, !frame.pointer) == frame.pointer)
                 [panel_ invalidateCursorRectsForView:view_];
-            auto title = [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar*>(frame.title.data())
-                                                      length:frame.title.size()];
-            panel_.title = title.length ? [@"Transmute — " stringByAppendingString:title] : @"Transmute";
+            NSString* title = [[TM_CLASS(Foundation, NSString) alloc]
+                initWithCharacters:reinterpret_cast<const unichar*>(frame.title.data()) length:frame.title.size()];
+            panel_.title = title.length ? [TM_STRING("Transmute \u2014 ") stringByAppendingString:title] : TM_STRING("Transmute");
             capture(frame);
             // The producer can reuse its frame after this transaction.
-            auto data = [NSData dataWithBytes:frame.rgba.data() length:frame.rgba.size()];
+            NSData* data = [TM_CLASS(Foundation, NSData) dataWithBytes:frame.rgba.data() length:frame.rgba.size()];
             auto provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
             auto space = CGColorSpaceCreateDeviceRGB();
             auto flags = CGBitmapInfo(kCGImageAlphaPremultipliedLast) | CGBitmapInfo(kCGBitmapByteOrder32Big);
@@ -725,14 +726,14 @@ public:
     unsigned receive(bool wait, unsigned timeout, std::vector<Input>& inputs) override {
         if (!panel_ || !panel_.isVisible) return offscreen::receive(wait, timeout);
         @autoreleasepool {
-            auto deadline = timeout == ~0u ? [NSDate distantFuture] :
-                [NSDate dateWithTimeIntervalSinceNow:timeout/1000.];
+            NSDate* deadline = timeout == ~0u ? [TM_CLASS(Foundation, NSDate) distantFuture] :
+                [TM_CLASS(Foundation, NSDate) dateWithTimeIntervalSinceNow:timeout/1000.];
             unsigned count{};
             // Receive events only from this process. Never use global event
             // monitors or send Cocoa events to any other window.
             for (unsigned i=0; i<64 && canvas_->pending.empty(); ++i) {
                 auto event = [TM_SYMBOL(AppKit, NSApp) nextEventMatchingMask:NSEventMaskAny
-                              untilDate:wait ? deadline : [NSDate distantPast]
+                              untilDate:wait ? deadline : [TM_CLASS(Foundation, NSDate) distantPast]
                               inMode:NSDefaultRunLoopMode dequeue:YES];
                 if (!event) break;
                 if (event.type == NSEventTypeApplicationDefined) ++count;

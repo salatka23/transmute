@@ -721,6 +721,8 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         return true;
     };
 
+    // Only the two leaf tables can run under the native chain. Keep
+    // guest callbacks and explicit waits in the outer dispatcher.
     static constexpr Entry system[]{
         {"EnterCriticalSection",synchronize<Op::EnterSection,false>},
         {"LeaveCriticalSection",synchronize<Op::LeaveSection,false>},
@@ -732,11 +734,8 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         {"ReleaseSRWLockShared",synchronize<Op::ReleaseShared,false>},
         {"TryAcquireSRWLockExclusive",synchronize<Op::TryAcquireExclusive,false>},
         {"TryAcquireSRWLockShared",synchronize<Op::TryAcquireShared,false>},
-        {"SleepConditionVariableSRW",synchronize<Op::SleepLock,false>},
-        {"SleepConditionVariableCS",synchronize<Op::SleepSection,false>},
         {"WakeConditionVariable",synchronize<Op::WakeOne,false>},
         {"WakeAllConditionVariable",synchronize<Op::WakeAll,false>},
-        {"WaitOnAddress",synchronize<Op::WaitAddress,false>},
         {"WakeByAddressSingle",synchronize<Op::WakeAddressOne,false>},
         {"WakeByAddressAll",synchronize<Op::WakeAddressAll,false>},
         {"RtlEnterCriticalSection",synchronize<Op::EnterSection,true>},
@@ -760,6 +759,11 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         {"GetSystemTimeAsFileTime",system_file_time},{"GetSystemTimePreciseAsFileTime",system_file_time},
         {"__chkstk",chkstk},
     };
+    static constexpr Entry waits[]{
+        {"SleepConditionVariableSRW",synchronize<Op::SleepLock,false>},
+        {"SleepConditionVariableCS",synchronize<Op::SleepSection,false>},
+        {"WaitOnAddress",synchronize<Op::WaitAddress,false>},
+    };
     static constexpr Entry crt_names[]{
         {"malloc",heap<Quick::Malloc>},{"free",heap<Quick::Free>},{"calloc",heap<Quick::Calloc>},
         {"realloc",heap<Quick::Realloc>},
@@ -778,13 +782,15 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         {"strchr",find_char<std::uint8_t,false>},{"strrchr",find_char<std::uint8_t,true>},
         {"wcschr",find_char<std::uint16_t,false>},{"wcsrchr",find_char<std::uint16_t,true>},
         {"strcpy",copy_string},
-        {"qsort",sort_array<false>},{"qsort_s",sort_array<true>},
-        {"bsearch",search_array<false>},{"bsearch_s",search_array<true>},
         {"_errno",error_cell},
         {"_filbuf",filbuf},{"_flsbuf",flsbuf},{"putchar",put_char},{"getchar",get_char},
         {"_lock_file",return_zero},{"_unlock_file",return_zero},
         {"_lock_locales",return_zero},{"_unlock_locales",return_zero},
         {"__chkstk",chkstk},
+    };
+    static constexpr Entry callbacks[]{
+        {"qsort",sort_array<false>},{"qsort_s",sort_array<true>},
+        {"bsearch",search_array<false>},{"bsearch_s",search_array<true>},
     };
     const auto lookup = [&](std::span<const Entry> entries) -> Hot::Handler {
         const auto it = std::ranges::find(entries,name,&Entry::name);
@@ -807,8 +813,7 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         if (name == "ReadFile" || name == "WriteFile") {
             return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
                 const auto handle = c.arg(0);
-                // Disk file handles occupy [0x10000, 0x20000), disjoint from sockets and pipes.
-                if (handle >= 0x10000 && handle < 0x20000) {
+                if (Hot::disk_handle(handle)) {
                     if (const auto res = r.file_api_.dispatch(op,c)) return res;
                     c.error(6);
                     return 0;
@@ -818,14 +823,17 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
                 if (const auto index = r.process_.standard_stream(handle)) return r.file_api_.stream(op,c,*index);
                 c.error(6);
                 return 0;
-            }};
+            }, .chain = Hot::Chain::Disk};
         }
     }
-    if (library == "kernel32.dll" || library == "kernelbase.dll" || library == "ntdll.dll")
-        return {.handler = lookup(system)};
+    if (library == "kernel32.dll" || library == "kernelbase.dll" || library == "ntdll.dll") {
+        if (const auto service = lookup(system)) return {.handler = service, .chain = Hot::Chain::Leaf};
+        return {.handler = lookup(waits)};
+    }
     const bool is_crt = library == "ucrtbase.dll" || library == "msvcrt.dll" || library == "msvcr120.dll";
     if (!is_crt && !library.starts_with("vcruntime140")) return {};
-    if (const auto service = lookup(crt_names)) return {.handler = service};
+    if (const auto service = lookup(crt_names)) return {.handler = service, .chain = Hot::Chain::Leaf};
+    if (const auto service = lookup(callbacks)) return {.handler = service};
     if (is_crt) {
         // Default-buffer opened FILE streams (matching ISO C & Windows CRT BUFSIZ)
         // so byte-at-a-time fgetc/fgets loops do not issue a host read() per byte.
@@ -854,7 +862,7 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         if (std::ranges::find(hot_stdio,name) != std::end(hot_stdio)) {
             return {.ordinary = [](Runtime& r, Call& c, std::string_view op) {
                 return r.streams_.dispatch(op,c,c.teb());
-            }};
+            }, .chain = Hot::Chain::Leaf};
         }
     }
     if (const auto scalar = crt::bind_scalar(name)) return {.scalar = scalar};

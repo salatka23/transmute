@@ -14,6 +14,7 @@
 
 #include "win64/gui/core_graphics.hpp"
 #include "win64/gui/core_text.hpp"
+#include "win64/runtime/foundation.hpp"
 
 namespace transmute::win64::offscreen::fonts {
 namespace {
@@ -26,7 +27,7 @@ std::u16string text(NSString* value) {
     return out;
 }
 NSString* string(std::u16string_view value) {
-    return [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar*>(value.data()) length:value.size()];
+    return [[TM_CLASS(Foundation, NSString) alloc] initWithCharacters:reinterpret_cast<const unichar*>(value.data()) length:value.size()];
 }
 
 std::vector<std::uint8_t> copy_table(CTFontRef font, std::uint32_t name) {
@@ -160,7 +161,7 @@ struct Library {
         if (installed.empty()) {
             NSArray<NSString*>* all = CFBridgingRelease(CTFontManagerCopyAvailableFontFamilyNames());
             for (NSString* name in all) {
-                if (!name.length || [name hasPrefix:@"."]) continue;
+                if (!name.length || [name hasPrefix:TM_STRING(".")]) continue;
                 auto value = text(name);
                 installed.emplace(fold_case(value), std::move(value));
             }
@@ -173,9 +174,10 @@ struct Library {
         if (!fresh) return it->second;
         const auto found = families().find(folded);
         if (found == families().end()) { host.erase(it); static const std::vector<FacePtr> none; return none; }
-        auto attributes = @{(__bridge NSString*)kCTFontFamilyNameAttribute: string(found->second)};
+        NSDictionary* attributes = [TM_CLASS(Foundation, NSDictionary)
+            dictionaryWithObject:string(found->second) forKey:(__bridge NSString*)kCTFontFamilyNameAttribute];
         auto descriptor = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)attributes);
-        auto keys = [NSSet setWithObject:(__bridge NSString*)kCTFontFamilyNameAttribute];
+        NSSet* keys = [TM_CLASS(Foundation, NSSet) setWithObject:(__bridge NSString*)kCTFontFamilyNameAttribute];
         NSArray* matching = CFBridgingRelease(CTFontDescriptorCreateMatchingFontDescriptors(descriptor, (__bridge CFSetRef)keys));
         CFRelease(descriptor);
         for (id value in matching)
@@ -508,7 +510,7 @@ std::vector<FacePtr> load(std::shared_ptr<const File> file) {
     const unsigned count = sfnt::faces(file->bytes);
     if (!count) return out;
     @autoreleasepool {
-        auto data = [NSData dataWithBytes:file->bytes.data() length:file->bytes.size()];
+        NSData* data = [TM_CLASS(Foundation, NSData) dataWithBytes:file->bytes.data() length:file->bytes.size()];
         NSArray* found = CFBridgingRelease(CTFontManagerCreateFontDescriptorsFromData((__bridge CFDataRef)data));
         unsigned index = 0;
         for (id value in found) {
@@ -698,9 +700,10 @@ Layout layout(std::u16string_view text, const Style& style, std::span<const Size
         std::ranges::fill(out.advances, 0);
         @autoreleasepool {
             auto source = string(text);
-            auto attributed = [[NSAttributedString alloc] initWithString:source attributes:@{
-                (__bridge NSString*)kCTFontAttributeName: (__bridge id)static_cast<CTFontRef>(face.font),
-                (__bridge NSString*)kCTKernAttributeName: @0}];
+            NSMutableDictionary* style = [TM_CLASS(Foundation, NSMutableDictionary) dictionary];
+            style[(__bridge NSString*)kCTFontAttributeName] = (__bridge id)static_cast<CTFontRef>(face.font);
+            style[(__bridge NSString*)kCTKernAttributeName] = [TM_CLASS(Foundation, NSNumber) numberWithInt:0];
+            NSAttributedString* attributed = [[TM_CLASS(Foundation, NSAttributedString) alloc] initWithString:source attributes:style];
             auto line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attributed);
             if (!line) throw std::runtime_error("CoreText line creation failed");
             int pen = 0;

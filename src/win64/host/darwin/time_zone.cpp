@@ -1,6 +1,6 @@
 #include "win64/host/darwin/time_zone.hpp"
 
-#include <CoreFoundation/CoreFoundation.h>
+#include "win64/runtime/core_foundation.hpp"
 
 #include <cmath>
 #include <memory>

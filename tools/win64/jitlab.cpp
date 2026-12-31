@@ -834,9 +834,16 @@ std::pair<std::size_t, std::size_t> split_hot_cold(std::span<const std::uint32_t
     constexpr std::uint32_t kRet = 0xd65f03c0u;
     if ((words[0] & 0xffff0000u) == jit::chain_meta_magic) {
         // Linked block: word 0 is metadata, not an emitted ARM64 instruction.
-        // The entry's last branch leads to the start of the cold code.
-        const std::size_t spent = 1 + jit::guard_words + 2;
-        const std::size_t hot = spent + ((words[spent] >> 5) & 0x3fffu) - 1;
+        // The budget TBNZ precedes the block increment. A long block
+        // materializes its charge before the SUB.
+        std::size_t spent = 1 + jit::guard_words + 1;
+        constexpr auto test = 0xb6f80000u | jit::regs::budget; // TBZ or TBNZ x28,#63
+        if ((words[spent] & 0xfef8001fu) != test) ++spent;
+        if ((words[spent] & 0xfef8001fu) != test) throw std::logic_error("linked budget branch");
+        const bool far = !(words[spent] & (1u << 24)); // TBZ over an unconditional branch
+        if (far) ++spent;
+        const auto distance = far ? words[spent] & 0x03ffffffu : (words[spent] >> 5) & 0x3fffu;
+        const std::size_t hot = spent + distance - 1;
         return {hot, words.size() - 1 - hot};
     } else if (words[0] == 0xa9b97bfdu) {
         // Standalone Emitter wrapper: prologue, hot code, a branch to the
@@ -2613,8 +2620,84 @@ void random_state(std::uint64_t seed, Cpu& cpu, Memory& mem) {
     }
 }
 
+// Small sequences that the random generator rarely assembles. Keep these
+// separate from both the scored corpus and the seeded random block stream.
+bool check_emitter_sequences() {
+    Memory code;
+    code.map(kGuestCodeBase, 0x4000, Read | Write | Execute);
+    unsigned tests = 0, failures = 0;
+    const auto check = [&](const char* hex, std::function<void(Cpu&, Memory&)> setup = {},
+                           int fault_at = -1, bool direct_fp = false) {
+        CorpusCase tc;
+        tc.bytes = parse_hex_bytes(hex);
+        tc.setup = std::move(setup);
+        tc.may_fault = fault_at >= 0;
+        const auto decoded = decode_block_bytes(code, kGuestCodeBase, tc.bytes);
+        const auto retired = tc.may_fault ? static_cast<std::size_t>(fault_at) : decoded.size();
+        for (const bool ordered : {false, true}) for (const bool linked : {false, true}) {
+            const auto words = jit::lower(decoded, linked, ordered);
+            for (const bool checked : {false, true}) {
+                ++tests;
+                const auto result = run_differential(tc, words, checked, linked ? Entered::Linked : Entered::Standalone);
+                if (result.status == ExecStatus::Pass && result.jit_retired == retired &&
+                    (!direct_fp || !result.dyn_helpers.commit_fp)) continue;
+                ++failures;
+                std::cout << "  FAIL " << hex << " ordered=" << ordered << " linked=" << linked
+                          << " checked=" << checked << " retired=" << result.jit_retired << "/" << retired
+                          << " cFP=" << result.dyn_helpers.commit_fp << " " << result.detail << "\n";
+            }
+        }
+    };
+    check("505152535b5a5958"); // descending PUSHes and ascending POPs
+    check("4883c4105b5d5ec3"); // ADD / POPs / RET
+    check("4883c4085b5d5ec3", {}, 4); // noncanonical return target
+    check("480fbe06480fbf4e02486356040fbe4608"); // signed loads to X and W
+    check("488b06488b4e084883c610488b5610488d7610488b5e08"); // ADD and LEA move the base
+    check("488b06488b8e0008000048899600080000"); // shared read/write window spanning 2 KiB
+    check("4839d1488b06f30f584608488b5e100f92c0", [](Cpu& cpu, Memory&) {
+        cpu.mxcsr |= 0x8000; // replay must preserve both the CMP and the RSI window
+    });
+    check("4883ec085051", [](Cpu&, Memory& m) {
+        m.protect(kGuestInitialRsp - page_size, page_size, Read);
+    }, 1);
+    check("5051", [](Cpu& cpu, Memory& m) {
+        cpu.gpr[Rsp] += 8;
+        m.protect(kGuestInitialRsp - page_size, page_size, Read);
+    }, 1);
+    check("5b59", [](Cpu& cpu, Memory& m) {
+        cpu.gpr[Rsp] -= 8;
+        m.protect(kGuestInitialRsp, page_size, None);
+    }, 1);
+    check("4839c8480f47c20f94c14883c007"); // CMOV overwrites a CMP input before SETE
+    check("4883c0ff0f9cc10f90c2"); // SF, OF and AF of a negative immediate
+    check("4801c80f46c20f94c1"); // ADD / CMOVBE / SETE
+    check("85c00f95c00f49d14801c8"); // TEST / SETNE / CMOVNS / ADD
+    check("09c80f99c00f94c14801d0"); // OR / SETNS / SETE / ADD
+    check("4883e9010f92c00f94c24801d0"); // SUB / SETB / SETE / ADD
+    check("660f3817c07506"); // PTEST of the same operand, then JNZ
+    check("c4e27d0ec17506"); // VTESTPS, then JNZ
+    check("f20f12c1f30f12d3f30f16e5"); // MOVDDUP, MOVSLDUP, MOVSHDUP
+    check("c4e37d46c101c4e37d060680"); // aliased lane swap, then a memory permute with zeroing
+    check("f30f53c1f30f52d3c5fc53e1"); // RCPSS, RSQRTSS and VRCPPS
+    check("c4e37540c27f", {}, -1, true); // masked VDPPS across both halves
+    check("660f3a41d333", {}, -1, true); // DPPD
+    check("c4e27596c2", {}, -1, true); // VFMADDSUB132PS
+    check("c4e2f597c2", {}, -1, true); // VFMSUBADD132PD
+    check("f20fd0c1f20f7cc1", {}, -1, true); // ADDSUBPS, HADDPS
+    check("0f2ec10f44c20f9ac14801d0", {}, -1, true); // UCOMISS / CMOV / SETP
+    check("0f2ec10f42d10f9ac04801d0", {}, -1, true); // CMOVB / SETP with only NZCV live
+    check("0f2ec17406", [](Cpu& cpu, Memory&) {
+        cpu.mxcsr |= 0x8000; // force exact replay, unordered sets both ZF and PF
+        const std::uint32_t nan = 0x7fc01234;
+        std::memcpy(cpu.xmm[0], &nan, sizeof(nan));
+    });
+    std::cout << "[emitter] " << tests << " sequence checks, " << failures << " failures\n";
+    return failures == 0;
+}
+
 // Run random blocks against the interpreter in random modes.
 int stress_diff(Random& rng, unsigned count) {
+    if (!check_emitter_sequences()) return 1;
     const auto forms = instruction_forms(rng);
     // Few blocks would get far if most of them changed their pointers.
     const auto moves_pointer = [](const Decoded& d) {

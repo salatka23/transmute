@@ -30,6 +30,18 @@ constexpr unsigned read_only = 1, directory_attribute = 0x10;
 constexpr unsigned permission_read = 0x100, permission_write = 0x80;
 constexpr std::size_t buffer_size = 16384, max_field = 1u << 20;
 
+// Keep guest pointers local to the copy. Neither the file backend nor a
+// blocking pipe operation may retain one while the guest can remap pages.
+void load_bytes(Memory& memory, Va address, void* out, std::size_t size) {
+    if (const auto* p = direct_span(memory,address,size,fast_read)) std::memcpy(out,p,size);
+    else memory.read(address,out,size);
+}
+
+void store_bytes(Memory& memory, Va address, const void* in, std::size_t size) {
+    if (auto* p = direct_span(memory,address,size,fast_write)) std::memcpy(p,in,size);
+    else memory.write(address,in,size);
+}
+
 // The legacy Windows CRT errno space is separate from Win32 last-error
 // values and Darwin errno. Keep the reserved indices so a guest can index
 // the exported pointer array directly. Never pass an errno to host strerror.
@@ -178,7 +190,12 @@ std::optional<Va> strings(std::string_view name, Call& c) {
     if (name == "lstrlenA" || name == "lstrlenW") {
         try {
             if (!c.arg(0)) return 0;
-            return name == "lstrlenA" ? c.narrow(c.arg(0), 1u<<24).size() : c.wide(c.arg(0), 1u<<23).size();
+            GuestReader reader(c.memory);
+            const auto limit = name == "lstrlenA" ? 1u<<24 : 1u<<23;
+            const auto n = name == "lstrlenA" ? reader.length<char>(c.arg(0),limit) :
+                                                reader.length<char16_t>(c.arg(0),limit);
+            if (n == limit) throw std::runtime_error("unterminated guest string");
+            return n;
         } catch (const MemoryFault&) { return 0; }
     }
     if (name == "wsprintfA" || name == "wsprintfW" || name == "wvsprintfA" || name == "wvsprintfW")
@@ -252,7 +269,7 @@ struct ProcessIO {
         if (!call("ReadFile",{token,scratch,size,count,0})) return 0;
         const auto n = memory->read<unsigned>(count);
         if (n > size) throw FileError(87,"invalid read count");
-        memory->read(scratch,bytes,n);
+        load_bytes(*memory,scratch,bytes,n);
         return n;
     }
 
@@ -260,7 +277,7 @@ struct ProcessIO {
         const auto count = buffer(scratch)+buffer_size;
         while (!bytes.empty()) {
             const auto part = std::min(buffer_size,bytes.size());
-            memory->write(scratch,bytes.data(),part);
+            store_bytes(*memory,scratch,bytes.data(),part);
             call("WriteFile",{token,scratch,part,count,0});
             const auto n = memory->read<unsigned>(count);
             if (!n || n > part) throw FileError(109,"short stream write");
@@ -297,7 +314,26 @@ struct Stream {
     bool stream_read{true}, stream_write{true}, started{}, own_buffer{};
     Va buffer{};
     std::size_t capacity{}, used{}, consumed{};
-    bool reading{};
+    bool reading{}, configured{}, line_flush{};
+    // The implicit FILE buffer is private to the CRT. Only caller-supplied
+    // buffers need to go through guest memory on every character.
+    std::shared_ptr<char[]> storage;
+
+    void start(int fd) {
+        if (started) return;
+        // Keep consoles and stderr immediate. A redirected stdout should
+        // also make complete lines visible to a reader of the pipe.
+        if (!configured && !capacity && fd < 2 && (file || process->call("GetFileType",{token}) != 2)) {
+            capacity = buffer_size;
+            line_flush = fd == 1;
+        }
+        started = true;
+    }
+
+    char* data() {
+        if (!storage) storage = std::make_shared_for_overwrite<char[]>(capacity);
+        return storage.get();
+    }
 
     void reset() {
         eof = can_push = false;
@@ -388,12 +424,15 @@ struct Stream {
         if (started) flush();
         if (used != consumed || queued) return;
         auto address = size ? c.arg(1) : 0;
-        if (size && !address) {
+        if (size && size != buffer_size && !address) {
             address = process->vm.allocate(size);
             if (!address) throw FileError(8,"stream buffer allocation");
         }
         if (own_buffer) process->vm.release(buffer);
-        own_buffer = size && !c.arg(1);
+        own_buffer = address && !c.arg(1);
+        configured = true;
+        line_flush = false;
+        storage.reset();
         buffer = address;
         capacity = size;
     }
@@ -413,11 +452,13 @@ struct Stream {
                 file->seek(-static_cast<std::int64_t>(used-consumed+queued),1);
                 queued = 0;
             }
+        } else if (used && !buffer) {
+            output({storage.get()+consumed,used-consumed});
         } else if (used) {
             std::array<char,buffer_size> bytes;
             while (consumed < used) {
                 const auto n = std::min(bytes.size(),used-consumed);
-                process->memory->read(buffer+consumed,bytes.data(),n);
+                load_bytes(*process->memory,buffer+consumed,bytes.data(),n);
                 output({bytes.data(),n});
                 consumed += n;
             }
@@ -430,22 +471,32 @@ struct Stream {
         return file ? file->read(bytes,size) : process->read(token,scratch,bytes,size);
     }
 
-    std::size_t read(void* bytes, std::size_t size, bool raw = false) {
-        if (!readable) throw FileError(6,"stream not readable");
-        if (raw || !capacity) return input(bytes,size);
+    void refill() {
         if (!reading) {
             if (used) flush();
             reading = true;
         }
-        if (used == consumed) {
+        if (used != consumed) return;
+        if (!buffer) {
+            used = input(data(),capacity);
+        } else {
             std::array<char,buffer_size> block;
             const auto amount = input(block.data(),std::min(block.size(),capacity));
-            if (amount) process->memory->write(buffer,block.data(),amount);
+            if (amount) store_bytes(*process->memory,buffer,block.data(),amount);
             used = amount;
-            consumed = 0;
         }
+        consumed = 0;
+    }
+
+    std::size_t read(void* bytes, std::size_t size, bool raw = false) {
+        if (!readable) throw FileError(6,"stream not readable");
+        if (raw || !capacity) return input(bytes,size);
+        refill();
         const auto count = std::min(size,used-consumed);
-        if (count) process->memory->read(buffer+consumed,bytes,count);
+        if (count) {
+            if (buffer) load_bytes(*process->memory,buffer+consumed,bytes,count);
+            else std::memcpy(bytes,storage.get()+consumed,count);
+        }
         consumed += count;
         return count;
     }
@@ -482,6 +533,15 @@ struct Stream {
     }
 
     int get(bool raw = false) {
+        if (!raw && reading && consumed < used && !buffer && !queued && pushed == -1 && !eof) {
+            const auto ch = static_cast<unsigned char>(storage[consumed]);
+            if (!text || (ch != '\r' && ch != 0x1a)) {
+                ++consumed;
+                can_push = true;
+                wide_tail = 0;
+                return ch;
+            }
+        }
         const auto ch = peek(raw);
         if (ch < 0) return -1;
         can_push = true;
@@ -497,34 +557,81 @@ struct Stream {
         return ch;
     }
 
+    // Read up to a line end for fgets or a whole translated block for
+    // fread. Leave CRLF across refills, Ctrl-Z and pushback to get().
+    std::size_t extract(char* out, std::size_t limit, bool line, bool raw = false) {
+        std::size_t n = 0;
+        while (n < limit && !eof) {
+            if (!raw && capacity && !buffer && pushed == -1 && !queued) {
+                if (!readable) throw FileError(6,"stream not readable");
+                refill();
+                if (!used) { eof = true; break; }
+                const auto* p = storage.get()+consumed;
+                const auto available = std::min(limit-n,used-consumed);
+                std::size_t count = 0;
+                while (count < available && (!text || (p[count] != '\r' && p[count] != 0x1a))) {
+                    if (p[count++] == '\n' && line) break;
+                }
+                if (count) {
+                    std::memcpy(out+n,p,count);
+                    n += count;
+                    consumed += count;
+                    can_push = true;
+                    wide_tail = 0;
+                    if (line && p[count-1] == '\n') break;
+                    continue;
+                }
+            }
+            const auto ch = get(raw);
+            if (ch < 0) break;
+            out[n++] = static_cast<char>(ch);
+            if (line && ch == '\n') break;
+        }
+        return n;
+    }
+
+    void append_bytes(std::string_view bytes) {
+        while (!bytes.empty()) {
+            const auto n = std::min(bytes.size(),capacity-used);
+            if (buffer) store_bytes(*process->memory,buffer+used,bytes.data(),n);
+            else std::memcpy(data()+used,bytes.data(),n);
+            bytes.remove_prefix(n);
+            used += n;
+            if (used == capacity) flush();
+        }
+    }
+
     void write(std::string_view bytes, bool raw = false) {
         if (!writable) throw FileError(6,"stream not writable");
         can_push = false;
         if (!raw && queued && file) flush();
-        std::string converted;
-        if (text) {
-            converted.reserve(bytes.size());
-            for (char ch : bytes) {
-                if (ch == '\n') converted += '\r';
-                converted += ch;
-            }
-            bytes = converted;
-        }
+        const auto newline = (text || line_flush) ? bytes.find('\n') : bytes.npos;
         if (raw || !capacity) {
-            output(bytes);
+            if (!text || newline == bytes.npos) { output(bytes); return; }
+            std::string converted;
+            converted.reserve(bytes.size()+1);
+            for (auto at = newline; at != bytes.npos; at = bytes.find('\n')) {
+                converted.append(bytes.data(),at);
+                converted += "\r\n";
+                bytes.remove_prefix(at+1);
+            }
+            converted += bytes;
+            output(converted);
             return;
         }
         if (reading) {
             flush();
             if (reading) throw FileError(87,"unread nonseekable input");
         }
-        while (!bytes.empty()) {
-            const auto n = std::min(bytes.size(),capacity-used);
-            process->memory->write(buffer+used,bytes.data(),n);
-            bytes.remove_prefix(n);
-            used += n;
-            if (used == capacity) flush();
+        if (text) {
+            for (auto at = newline; at != bytes.npos; at = bytes.find('\n')) {
+                append_bytes(bytes.substr(0,at));
+                append_bytes("\r\n");
+                bytes.remove_prefix(at+1);
+            }
         }
+        append_bytes(bytes);
+        if (line_flush && newline != bytes.npos && used) flush();
     }
     Va transfer(Memory& memory, Va address, Va width, Va count, bool writing, bool raw = false) {
         if (!width || !count) return 0;
@@ -536,14 +643,33 @@ struct Stream {
         while (done < size) {
             const auto part = std::min<Va>(size-done,bytes.size());
             if (writing) {
-                memory.read(address+done,bytes.data(),part);
-                write(std::string_view(bytes.data(),part),raw);
+                // Never pass a guest pointer to a blocking file or pipe operation.
+                if (!raw && writable && !reading && !buffer && !queued && !text && !line_flush &&
+                    part < capacity-used) {
+                    load_bytes(memory,address+done,data()+used,part);
+                    used += part;
+                    can_push = false;
+                } else {
+                    load_bytes(memory,address+done,bytes.data(),part);
+                    write(std::string_view(bytes.data(),part),raw);
+                }
                 done += part;
                 continue;
             }
             if (eof) break;
             std::size_t n = 0;
             if (!text) {
+                if (!raw && readable && capacity && !buffer && !queued && pushed == -1) {
+                    refill();
+                    if (!used) { eof = true; break; }
+                    const auto count = std::min<std::size_t>(part,used-consumed);
+                    store_bytes(memory,address+done,storage.get()+consumed,count);
+                    consumed += count;
+                    done += count;
+                    can_push = true;
+                    if (!file) break;
+                    continue;
+                }
                 while (n < part && (pushed != -1 || queued)) bytes[n++] = static_cast<char>(get(raw));
                 if (n < part) {
                     const auto received = read(bytes.data()+n,part-n,raw);
@@ -551,16 +677,11 @@ struct Stream {
                     n += received;
                 }
             } else {
-                while (n < part) {
-                    const auto ch = get(raw);
-                    if (ch < 0) break;
-                    bytes[n++] = static_cast<char>(ch);
-                    if (!file && ch == '\n') break;
-                }
+                n = extract(bytes.data(),part,!file,raw);
             }
             if (!n) break;
             can_push = true;
-            memory.write(address+done,bytes.data(),n);
+            store_bytes(memory,address+done,bytes.data(),n);
             done += n;
             if (!file || eof) break;
         }
@@ -747,6 +868,7 @@ struct Streams::Impl {
             throw;
         }
         stream.handle = ptr;
+        if (stream.file && !stream.configured) stream.capacity = buffer_size;
         return ptr;
     }
 
@@ -884,6 +1006,8 @@ struct Streams::Impl {
         if (fd == source) return 0;
         auto copy = stream;
         copy.handle = copy.buffer = copy.scratch = 0;
+        copy.storage.reset();
+        copy.configured = copy.line_flush = false;
         copy.capacity = copy.used = copy.consumed = 0;
         copy.started = copy.own_buffer = copy.reading = false;
         copy.stream_read = copy.stream_write = true;
@@ -1012,7 +1136,7 @@ struct Streams::Impl {
                              name == "fputwc" || name == "fputws" || stream_print(name);
         if ((reading && !stream.stream_read) || (writing && !stream.stream_write))
             throw FileError(6,"stream access mode");
-        if (reading || writing) stream.started = true;
+        if (reading || writing) stream.start(fd);
         if (name == "fread" || name == "fwrite")
             return stream.transfer(c.memory,c.arg(0),c.arg(1),c.arg(2),name == "fwrite");
         if (name == "_read" || name == "_write") {
@@ -1079,23 +1203,35 @@ struct Streams::Impl {
         if (name == "fgetc" || name == "getc") return static_cast<Va>(stream.get());
         if (name == "fputc" || name == "putc") {
             const auto ch = static_cast<unsigned char>(c.arg(0));
-            stream.write(std::string(1,static_cast<char>(ch)));
+            const char byte = static_cast<char>(ch);
+            stream.write({&byte,1});
             return ch;
         }
-        if (name == "fputs") { stream.write(c.narrow(c.arg(0),1u<<24)); return 0; }
+        if (name == "fputs") {
+            const auto address = c.arg(0);
+            const auto n = GuestReader(c.memory).length<char>(address,1u<<24);
+            if (n == (1u<<24)) throw std::runtime_error("unterminated guest string");
+            if (n) stream.transfer(c.memory,address,1,n,true);
+            else stream.write({});
+            return 0;
+        }
         if (name == "fgets") {
             const auto cap = static_cast<int>(c.arg(1));
             if (cap <= 0) throw FileError(87,"invalid fgets count");
-            int i = 0;
-            while (i < cap - 1) {
-                const auto ch = stream.get();
-                if (ch < 0) break;
-                c.memory.write<char>(c.arg(0)+i++,static_cast<char>(ch));
-                if (ch == '\n') break;
+            const auto out = c.arg(0);
+            std::array<char,buffer_size> bytes;
+            std::size_t i = 0;
+            while (i < static_cast<unsigned>(cap-1)) {
+                const auto part = std::min<std::size_t>({bytes.size(),cap-1-i,page_size-(out+i)%page_size});
+                const auto n = stream.extract(bytes.data(),part,true);
+                if (!n) break;
+                store_bytes(c.memory,out+i,bytes.data(),n);
+                i += n;
+                if (n < part || bytes[n-1] == '\n') break;
             }
             if (!i && cap > 1) return 0;
-            c.memory.write<char>(c.arg(0)+i,0);
-            return c.arg(0);
+            c.memory.write<char>(out+i,0);
+            return out;
         }
         if (supports_common_stream_format(name)) {
             if (stream.unicode && !name.starts_with("__stdio_common_vfw")) throw FileError(87,"narrow text on a Unicode stream");
@@ -1276,7 +1412,7 @@ struct Streams::Impl {
                 ActiveIO operation(lock,idle,stream,writing || name == "_write");
                 if (scan) {
                     if (!stream.stream_read || !stream.readable) throw FileError(6,"stream not readable");
-                    stream.started = true;
+                    stream.start(fd);
                     return scan_input(c,*scan,&stream,cell);
                 }
                 return operate(name,c,fd,stream);
@@ -1410,6 +1546,8 @@ Va Streams::descriptor_table(Memory& memory) {
 
 bool Streams::supports(std::string_view name) {
     static constexpr std::string_view names[]{
+        "fgetc", "getc", "fputc", "putc", "fread", "fwrite", "fgets", "fputs", "ungetc", "fflush",
+        "feof", "ferror", "fprintf", "printf", "puts", "_read", "_write", "_errno",
         "lstrlenA", "lstrlenW", "qsort", "wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW",
         "CharUpperA", "strcpy", "strncat", "__sys_nerr", "__sys_errlist",
         "strerror", "strerror_s", "_wcserror", "_wcserror_s",
@@ -1421,10 +1559,9 @@ bool Streams::supports(std::string_view name) {
         "_lseeki64", "_fseeki64", "_ftelli64", "_telli64", "_tell", "_filelengthi64", "_commit", "_chsize_s",
         "_get_osfhandle", "_open_osfhandle", "_setmode", "_isatty", "_dup", "_dup2", "_fdopen", "_wfdopen",
         "_getcwd", "_wgetcwd", "_wrename", "_wremove", "_unlink", "_wunlink",
-        "ferror", "clearerr", "transmute.fgetwc", "getc", "putc", "ungetc", "setvbuf", "printf", "puts", "vprintf", "vfprintf",
-        "qsort_s", "bsearch", "bsearch_s", "wcsrchr", "_errno", "_stat64", "_open", "_close", "_read", "_write", "_lseek",
-        "_fileno", "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fread",
-        "fwrite", "fseek", "ftell", "feof", "rewind", "fprintf", "rename", "remove"};
+        "clearerr", "transmute.fgetwc", "setvbuf", "vprintf", "vfprintf",
+        "qsort_s", "bsearch", "bsearch_s", "wcsrchr", "_stat64", "_open", "_close", "_lseek",
+        "_fileno", "_filelength", "fopen", "fclose", "fseek", "ftell", "rewind", "rename", "remove"};
     return std::find(std::begin(names), std::end(names), name) != std::end(names) ||
            supports_buffer_format(name) || supports_common_stream_format(name) || scan_entry(name);
 }

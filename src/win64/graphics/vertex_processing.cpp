@@ -93,24 +93,30 @@ void light_vertex(const VertexState& s, const Vertex& in, const Vector& position
     };
     const auto diffuse = source(s.diffuse_source, s.material.diffuse), ambient = source(s.ambient_source, s.material.ambient);
     const auto specular = source(s.specular_source, s.material.specular), emissive = source(s.emissive_source, s.material.emissive);
-    if (s.normalize) normal = normalized(normal);
+    if (s.normalize && in.has_normal) normal = normalized(normal);
     Color sum_ambient = s.ambient, sum_diffuse{}, sum_specular{};
-    const Vector viewer = s.local_viewer ? normalized({-position[0], -position[1], -position[2]}) : Vector{0, 0, -1};
+    const Vector viewer = s.specular && s.local_viewer && in.has_normal
+        ? normalized({-position[0], -position[1], -position[2]}) : Vector{0, 0, -1};
     for (const auto& light : s.lights) {
-        const auto way = transform_row({light.direction[0], light.direction[1], light.direction[2], 0}, s.view);
-        const auto beam = normalized({way[0], way[1], way[2]});
-        Vector to{-beam[0], -beam[1], -beam[2]};
+        auto direction = [&] {
+            const auto way = transform_row({light.direction[0], light.direction[1], light.direction[2], 0}, s.view);
+            return normalized({way[0], way[1], way[2]});
+        };
+        Vector to;
         float strength = 1;
-        if (light.type != 3) {
+        if (light.type == 3) {
+            const auto beam = direction();
+            to = {-beam[0], -beam[1], -beam[2]};
+        } else {
             const auto place = transform_row({light.position[0], light.position[1], light.position[2], 1}, s.view);
             to = {place[0] - position[0], place[1] - position[1], place[2] - position[2]};
             const float distance = std::sqrt(dot(to, to));
             if (distance > light.range) continue;
-            to = normalized(to);
+            if (distance > 0) for (auto& component : to) component /= distance;
             const float divisor = light.attenuation[0] + distance * (light.attenuation[1] + distance * light.attenuation[2]);
             if (divisor > 0) strength = 1 / divisor;
             if (light.type == 2) {
-                const float rho = -dot(to, beam), inner = std::cos(light.theta / 2), outer = std::cos(light.phi / 2);
+                const float rho = -dot(to, direction()), inner = std::cos(light.theta / 2), outer = std::cos(light.phi / 2);
                 if (rho <= outer) continue;
                 if (rho < inner) strength *= std::pow((rho - outer) / (inner - outer), light.falloff);
             }
@@ -157,8 +163,14 @@ Vertex process_vertex(const VertexState& s, const Vertex& in) {
                     float(v.y) + (1 - clip[1] * inverse) * float(v.height) / 2,
                     v.min_z + clip[2] * inverse * depth, inverse};
     const Vector position{seen[0], seen[1], seen[2]};
-    const auto normal = transform_row({in.normal[0], in.normal[1], in.normal[2], 0}, s.normal);
-    if (s.lighting) light_vertex(s, in, position, {normal[0], normal[1], normal[2]}, out);
+    if (s.lighting) {
+        Vector normal{};
+        if (in.has_normal) {
+            const auto n = transform_row({in.normal[0], in.normal[1], in.normal[2], 0}, s.normal);
+            normal = {n[0], n[1], n[2]};
+        }
+        light_vertex(s, in, position, normal, out);
+    }
     if (s.fog) {
         const auto distance = s.range_fog ? std::sqrt(dot(position, position)) : std::abs(position[2]);
         const auto factor = std::uint32_t(std::lround(std::clamp(fog_factor(s, distance), 0.f, 1.f) * 255));

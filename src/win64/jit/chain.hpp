@@ -47,6 +47,7 @@ using SlowLoadFn = Va (*)(Frame*, Va, unsigned, ChainContext*) noexcept;
 using SlowStoreFn = void (*)(Frame*, Va, Va, unsigned, ChainContext*) noexcept;
 using FastLoadFn = Va (*)(Frame*, Va, unsigned);
 using FastStoreFn = void (*)(Frame*, Va, Va, unsigned);
+using ServiceDispatch = Va (*)(void*, Cpu*, Va) noexcept;
 
 // A guest return address (its key) and the host code for it, which is the
 // word after the BL of the CALL that pushed them.
@@ -70,7 +71,7 @@ struct ChainContext {
     Va guest_start{};// and the budget when the dispatcher entered this kind
     Va guest_insns{};// retired by guest-generated code
     std::array<ReturnEntry,16> returns{};
-    // x28: (instructions left << 16) | blocks entered. A block subtracts its
+    // x28: (instructions left << 20) | blocks entered. A block subtracts its
     // whole length on entry. Leaving it early gives the rest back.
     Va budget{};
     const void* first_entry{};
@@ -84,6 +85,11 @@ struct ChainContext {
     // The budget is then in `withheld`, so that no other block is entered.
     Va guard_fault{};
     Va withheld{}; // instructions
+    // On a table miss at or above direct_limit, an optional leaf service
+    // may complete the call and resume at Cpu::rip. Zero leaves the runner.
+    Va direct_limit{};
+    ServiceDispatch service_dispatch{};
+    void* service_ctx{};
 };
 static_assert(sizeof(ChainContext::returns) == 256); // return_top wraps as a byte
 

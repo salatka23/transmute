@@ -16,7 +16,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <deque>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -64,7 +63,8 @@ struct Args {
     State& state;
     Host& host;
     FlatView flat;
-    std::deque<std::vector<std::byte>> scratch;
+    // Moving a vector preserves its data pointer, including staged writebacks.
+    std::vector<std::vector<std::byte>> scratch;
     struct Writeback { Va address; const std::byte* data; std::size_t size; };
     std::vector<Writeback> writebacks;
 
@@ -767,15 +767,15 @@ Va handwritten(Name name, Args& a, Host& host) {
 }
 
 struct Table {
-    std::unordered_map<Name,const Entry*> generated_entries;
-    std::unordered_set<Name> handwritten_set, exports;
-    std::unordered_map<Name,void*> symbols;
+    struct Command { Thunk thunk; void* symbol; };
+    std::unordered_map<Name,Command> commands;
+    std::unordered_set<Name> exports;
     Table() {
-        for (const auto& entry : generated) generated_entries.emplace(entry.name,&entry);
-        handwritten_set.insert(std::begin(handwritten_names),std::end(handwritten_names));
+        commands.reserve(std::size(generated) + std::size(handwritten_names));
+        for (const auto& entry : generated) commands.emplace(entry.name,Command{entry.thunk,host_symbol(entry.name)});
+        for (auto name : handwritten_names) commands.emplace(name,Command{nullptr,host_symbol(name)});
+        exports.reserve(std::size(export_names));
         exports.insert(std::begin(export_names),std::end(export_names));
-        for (const auto& entry : generated) symbols.emplace(entry.name,host_symbol(entry.name));
-        for (auto name : handwritten_names) symbols.emplace(name,host_symbol(name));
     }
 };
 
@@ -832,14 +832,14 @@ void attachments(State& s, unsigned width, unsigned height) {
 
 bool known(Name name) {
     const auto& t = table();
-    const auto it = t.symbols.find(name);
-    return it != t.symbols.end() && it->second;
+    const auto it = t.commands.find(name);
+    return it != t.commands.end() && it->second.symbol;
 }
 
 bool exported(Name name) { return table().exports.contains(name); }
 
 void names(const std::function<void(Name)>& visit) {
-    for (const auto& [name, symbol] : table().symbols) if (symbol) visit(name);
+    for (const auto& [name, command] : table().commands) if (command.symbol) visit(name);
 }
 
 void create_default(State& s, unsigned width, unsigned height) {
@@ -912,18 +912,12 @@ std::vector<std::byte> read_default(State& s) {
 
 Va call(Name name, Call& c, State& state, Host& host) {
     const auto& t = table();
+    auto it = t.commands.find(name);
+    if (it == t.commands.end()) return reject(state,GL_INVALID_OPERATION);
+    const auto [thunk,symbol] = it->second;
+    if (thunk && !symbol) return reject(state,GL_INVALID_OPERATION);
     Args args(c,state,host);
-    Va result{};
-    if (auto it = t.generated_entries.find(name); it != t.generated_entries.end()) {
-        auto* symbol = t.symbols.at(name);
-        if (!symbol) return reject(state,GL_INVALID_OPERATION);
-        result = it->second->thunk(args,symbol);
-    } else if (t.handwritten_set.contains(name)) {
-        result = handwritten(name,args,host);
-    } else {
-        // A removed fixed-function command called in a core context.
-        return reject(state,GL_INVALID_OPERATION);
-    }
+    const auto result = thunk ? thunk(args,symbol) : handwritten(name,args,host);
     args.finish();
     return result;
 }

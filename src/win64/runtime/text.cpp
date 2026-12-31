@@ -3,6 +3,7 @@
 #include "win64/abi/call.hpp"
 #include "win64/runtime/code_pages.hpp"
 #include "win64/runtime/collation.hpp"
+#include "win64/runtime/darwin_framework.hpp"
 #include "win64/runtime/files.hpp"
 
 #include <algorithm>
@@ -20,6 +21,9 @@ std::int32_t u_tolower(std::int32_t);
 namespace transmute::win64 {
 namespace {
 #include "unicode_types.inc"
+
+TM_FUNCTION(libicucore.A, u_toupper);
+TM_FUNCTION(libicucore.A, u_tolower);
 
 constexpr unsigned max_length = 1u << 24;
 
@@ -41,6 +45,68 @@ std::basic_string<T> input(Call& c, Va src, int n) {
         c.memory.read(src,s.data(),s.size()*sizeof(T));
     }
     return s;
+}
+
+// Capture the input before touching either output (they may overlap it).
+// Terminated strings stop at the current guest page until we know the
+// next page is needed. A split UTF-16 unit is checked as one operand.
+template<class T>
+struct UtfInput {
+    std::array<T,256> local;
+    std::basic_string<T> large;
+
+    std::basic_string_view<T> read(Memory& memory, Va src, int n) {
+        if (n >= 0) {
+            const auto count = static_cast<unsigned>(n);
+            if (count > local.size()) large.resize(count);
+            T* data = large.empty() ? local.data() : large.data();
+            memory.read(src,data,count*sizeof(T));
+            return {data,count};
+        }
+        while (large.size() < max_length) {
+            const auto left = (page_size - src % page_size) / sizeof(T);
+            const auto count = std::min({local.size(),max_length-large.size(),std::max<std::size_t>(1,left)});
+            memory.read(src,local.data(),count*sizeof(T));
+            if (const auto* end = std::char_traits<T>::find(local.data(),count,T{})) {
+                const auto used = std::size_t(end-local.data()) + 1;
+                if (large.empty()) return {local.data(),used};
+                large.append(local.data(),used);
+                return large;
+            }
+            large.append(local.data(),count);
+            src += count*sizeof(T);
+        }
+        throw std::runtime_error("unterminated guest string");
+    }
+};
+
+template<class T>
+bool ascii(std::basic_string_view<T> text) {
+    constexpr std::uint64_t mask = sizeof(T) == 1 ? 0x8080808080808080ULL : 0xff80ff80ff80ff80ULL;
+    constexpr auto units = sizeof(mask)/sizeof(T);
+    while (text.size() >= units) {
+        std::uint64_t word;
+        std::memcpy(&word,text.data(),sizeof(word));
+        if (word & mask) return false;
+        text.remove_prefix(units);
+    }
+    for (auto ch : text) if (static_cast<unsigned>(ch) >= 128) return false;
+    return true;
+}
+
+template<class Out, class In>
+Va ascii_output(Call& c, Va dst, int capacity, std::basic_string_view<In> text) {
+    if (!capacity) return text.size();
+    const auto count = std::min<std::size_t>(capacity,text.size());
+    std::array<Out,256> local;
+    std::basic_string<Out> large;
+    if (count > local.size()) large.resize(count);
+    Out* data = large.empty() ? local.data() : large.data();
+    std::copy_n(text.data(),count,data);
+    c.memory.write(dst,data,count*sizeof(Out));
+    if (count == text.size()) return count;
+    c.error(122);
+    return 0;
 }
 
 template<class T>
@@ -75,6 +141,8 @@ Va output(Call& c, Va dst, int n, const std::basic_string<T>& text,
 // The strict path uses the same validated UTF-8/16 routines as file names.
 std::u16string decode_lossy(std::string_view bytes) {
     std::u16string out;
+    if (ascii(bytes)) return {bytes.begin(),bytes.end()};
+    out.reserve(bytes.size());
     while (!bytes.empty()) {
         auto first = static_cast<unsigned char>(bytes[0]);
         if (first < 128) { out += first; bytes.remove_prefix(1); continue; }
@@ -94,13 +162,18 @@ std::u16string decode_lossy(std::string_view bytes) {
     return out;
 }
 
-std::string encode_lossy(std::u16string text) {
+std::string encode_lossy(std::u16string_view text) {
+    if (ascii(text)) return {text.begin(),text.end()};
+    std::u16string fixed;
     for (std::size_t i=0; i<text.size(); ++i) {
         if (text[i] < 0xd800 || text[i] > 0xdfff) continue;
         if (text[i] <= 0xdbff && i+1 < text.size() && text[i+1] >= 0xdc00 && text[i+1] <= 0xdfff) ++i;
-        else text[i] = 0xfffd;
+        else {
+            if (fixed.empty()) fixed = text;
+            fixed[i] = 0xfffd;
+        }
     }
-    return utf8(text);
+    return utf8(fixed.empty() ? text : std::u16string_view(fixed));
 }
 
 Va code_page_info(Call& c, std::string_view name) {
@@ -253,8 +326,9 @@ Va convert(Call& c, bool wide_input) {
     }
     const auto src = c.arg(2), dst = c.arg(4);
     const auto n = std::max(static_cast<int>(c.arg(3)),-1), capacity = static_cast<int>(c.arg(5));
-    const auto* page = TextPage::find(cp);
-    if ((!known_page(cp) && cp != symbol_page) || !src || !n || n > int(max_length) ||
+    const bool unicode = real_page(cp) == utf8_page;
+    const auto* page = unicode ? nullptr : TextPage::find(cp);
+    if ((!unicode && !page && cp != symbol_page) || !src || !n || n > int(max_length) ||
         capacity < 0 || (capacity && !dst) || src == dst) return fail(87);
     if (cp == symbol_page) {
         // Bytes of a symbol font are characters of the private use area.
@@ -276,8 +350,10 @@ Va convert(Call& c, bool wide_input) {
     const unsigned allowed = page && page->longest > 2 ? (wide_input ? 0 : 8) : wide_input ? 0x6f0 : 0xf;
     if (flags & ~(cp == utf8_page ? strict : allowed)) return fail(1004);
     if (!wide_input) {
-        const auto text = input<char>(c,src,n);
         if (!page) {
+            UtfInput<char> captured;
+            const auto text = captured.read(c.memory,src,n);
+            if (ascii(text)) return ascii_output<char16_t>(c,dst,capacity,text);
             try { return output(c,dst,capacity,utf16(text)); }
             catch (const FileError&) {
                 if (flags & strict) return fail(1113);
@@ -285,22 +361,25 @@ Va convert(Call& c, bool wide_input) {
             }
         }
         bool exact{};
-        const auto out = page->decode(text,exact);
+        const auto out = page->decode(input<char>(c,src,n),exact);
         return exact || !(flags & strict) ? output(c,dst,capacity,out) : fail(1113);
     }
-    const auto text = input<char16_t>(c,src,n);
     if (!page) {
+        UtfInput<char16_t> captured;
+        const auto text = captured.read(c.memory,src,n);
         const auto length = [](std::string_view rest) {
             const auto first = static_cast<unsigned char>(rest[0]);
             return first < 0xc0 ? 1u : first < 0xe0 ? 2u : first < 0xf0 ? 3u : 4u;
         };
         if (c.arg(7)) c.memory.write<unsigned>(c.arg(7),0);
+        if (ascii(text)) return ascii_output<char>(c,dst,capacity,text);
         try { return output(c,dst,capacity,utf8(text),length); }
         catch (const FileError&) {
             if (flags & strict) return fail(1113);
             return output(c,dst,capacity,encode_lossy(text),length);
         }
     }
+    const auto text = input<char16_t>(c,src,n);
     std::string replacement = "?";
     if (c.arg(6)) {
         replacement = c.memory.read<char>(c.arg(6));
@@ -329,7 +408,7 @@ std::u16string Text::decode_bytes(unsigned cp, std::string_view text) {
 
 std::string Text::encode_bytes(unsigned cp, std::u16string_view text) {
     if (text.empty()) return {};
-    if (cp == utf8_page) return encode_lossy(std::u16string(text));
+    if (cp == utf8_page) return encode_lossy(text);
     bool exact{};
     if (const auto* page = TextPage::find(cp)) return page->encode(text,"?",true,exact);
     throw FileError(87,"unsupported code page");

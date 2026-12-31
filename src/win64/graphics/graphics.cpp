@@ -17,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -348,6 +349,7 @@ static_assert(sizeof(QueryDesc) == 8);
 
 struct DrawState {
     Va layout{}, vertex{}, pixel{}, indices{}, compute{};
+    bool signatures_checked{};
     std::array<Va,8> targets{};
     std::array<Va,8> unordered{};
     // Preserve all API slots, including unreferenced high bindings.
@@ -364,6 +366,14 @@ struct DrawState {
     std::array<float, 4> blend_color{1,1,1,1};
     Dword sample_mask{UINT32_MAX};
     metal::Viewport viewport{};
+};
+
+// A layout and a vertex shader often use identical bytecode. They have
+// distinct COM lifetimes but can share the immutable translation.
+struct ShaderCode {
+    dxbc::Program program;
+    metal::Shader shader;
+    std::map<unsigned,metal::Shader> depth_variants;
 };
 
 struct Object {
@@ -390,9 +400,7 @@ struct Object {
     BufferDescription buffer_desc{};
     Dword first_element{}, elements{};
     metal::Vertices buffer;
-    metal::Shader shader;
-    dxbc::Program program;
-    std::unique_ptr<std::map<unsigned,metal::Shader>> depth_variants;
+    std::shared_ptr<ShaderCode> code;
     std::vector<metal::Attribute> attributes;
     std::unique_ptr<Chain> chain;
     SamplerDesc sampler_desc{};
@@ -528,7 +536,12 @@ struct Graphics::Impl {
     metal::Sampling null_sampler;
     metal::Vertices null_buffer;
     std::array<Va, KindCount> tables{};
-    std::map<Va, Object> objects;
+    std::unordered_map<Va, Object> objects;
+    struct Translation {
+        std::vector<std::byte> bytes;
+        std::shared_ptr<ShaderCode> code;
+    };
+    std::array<Translation,32> translations;
     Va allocated_bytes{};
     std::unique_ptr<d3d9::Runtime> d3d9;
     std::unique_ptr<d3d8::Runtime> d3d8;
@@ -1175,7 +1188,8 @@ struct Graphics::Impl {
         if (!source || pitch < row) throw Failure{invalid};
         if (source > UINT64_MAX - span) throw Failure{bad_pointer};
         std::vector<std::byte> data(Va{row}*height);
-        for (Va y = 0; y < height; ++y)
+        if (pitch == row) memory.read(source, data.data(), data.size());
+        else for (Va y = 0; y < height; ++y)
             memory.read(source + y*pitch, data.data() + y*row, row);
         return data;
     }
@@ -1587,13 +1601,21 @@ struct Graphics::Impl {
         return 0;
     }
 
-    dxbc::Program program(Va address, Va length, dxbc::Stage stage) {
+    std::shared_ptr<ShaderCode> program(Va address, Va length, dxbc::Stage stage) {
         if (!address || !length || length > (1u << 20)) throw Failure{invalid};
         std::vector<std::byte> bytes(length);
         memory.read(address, bytes.data(), bytes.size());
+        // Never trust a guest address or a hash alone. Bound retained blobs
+        // to 2 MiB and leave unusually large containers uncached.
+        const std::string_view key(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        auto& slot = translations[std::hash<std::string_view>{}(key) % translations.size()];
+        if (slot.code && slot.code->program.stage == stage && slot.bytes == bytes) return slot.code;
         auto result = dxbc::translate(bytes, stage);
         if (!result) throw Failure{invalid};
-        return std::move(*result);
+        auto code = std::make_shared<ShaderCode>();
+        code->program = std::move(*result);
+        if (length <= 65536) slot = {std::move(bytes),code};
+        return code;
     }
 
     static metal::Stage metal_stage(Kind kind) {
@@ -1608,13 +1630,11 @@ struct Graphics::Impl {
         const auto stage = kind == ComputeShader ? dxbc::Stage::Compute :
                            kind == VertexShader ? dxbc::Stage::Vertex : dxbc::Stage::Pixel;
         auto code = program(c.arg(1),c.arg(2),stage);
-        if (code.model5 && get(d).level < 0xb000) return unsupported;
+        if (code->program.model5 && get(d).level < 0xb000) return unsupported;
         if (!out) return 1;
-        auto fn = queue->compile(code.msl,metal_stage(kind));
+        if (!code->shader) code->shader = queue->compile(code->program.msl,metal_stage(kind));
         auto p = create(kind,d);
-        auto& o = get(p);
-        o.program = std::move(code);
-        o.shader = std::move(fn);
+        get(p).code = std::move(code);
         memory.write(out, p);
         ++stats.translated_shaders;
         return 0;
@@ -1624,10 +1644,12 @@ struct Graphics::Impl {
         const auto out = c.arg(5);
         if (out) memory.write(out, Va{});
         auto code = program(c.arg(3), c.arg(4), dxbc::Stage::Vertex);
-        if (code.model5 && get(d).level < 0xb000) return unsupported;
+        if (code->program.model5 && get(d).level < 0xb000) return unsupported;
+        const auto& inputs = code->program.inputs;
         auto count = Dword(c.arg(2));
-        if (!count || count != code.inputs.size()) return invalid;
+        if (!count || count != inputs.size()) return invalid;
         std::vector<metal::Attribute> attributes;
+        attributes.reserve(count);
         std::array<Dword,32> end{};
         for (unsigned i = 0; i < count; ++i) {
             const auto element = memory.read<InputElement>(c.arg(1) + i * sizeof(InputElement));
@@ -1645,10 +1667,10 @@ struct Graphics::Impl {
                 if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
                 name.push_back(ch);
             }
-            auto match = std::ranges::find_if(code.inputs, [&](const auto& sem) {
+            auto match = std::ranges::find_if(inputs, [&](const auto& sem) {
                 return sem.name == name && sem.index == element.index;
             });
-            if (match == code.inputs.end() ||
+            if (match == inputs.end() ||
                 std::ranges::find(attributes, match->reg, &metal::Attribute::index) != attributes.end()) return invalid;
             // APPEND_ALIGNED_ELEMENT advances within its input slot even
             // when the application interleaves declarations for other slots.
@@ -1662,7 +1684,7 @@ struct Graphics::Impl {
         if (!out) return 1;
         auto p = create(Layout, d);
         auto& o = get(p);
-        o.program = std::move(code);
+        o.code = std::move(code);
         o.attributes = std::move(attributes);
         memory.write(out, p);
         return 0;
@@ -1710,6 +1732,7 @@ struct Graphics::Impl {
     }
 
     void set(Va& slot, Va target, Kind kind, Va owner) {
+        if (slot == target) return;
         if (target) ++get(target, kind, owner).references;
         auto old = std::exchange(slot, target);
         if (old) release(old);
@@ -1771,8 +1794,9 @@ struct Graphics::Impl {
                 if (auto id = slots[first+i]) ++get(id).references;
             return;
         }
-        std::array<Va,128> values{};
+        std::array<Va,128> values;
         memory.read(c.arg(3), values.data(), count*sizeof(Va));
+        if (!writing && std::equal(values.begin(), values.begin() + count, slots.begin() + first)) return;
         auto kind = writing ? UnorderedView : constants ? Buffer : sampling ? Sampler : ShaderView;
         for (Dword i = 0; i < count; ++i) {
             if (!values[i]) continue;
@@ -1901,10 +1925,12 @@ struct Graphics::Impl {
 
     metal::Shader bind_textures(Object& ctx, Object& shader, const std::array<Va,128>& textures,
                                 const std::array<Va,16>& samplers, metal::TextureBindings& resources) {
-        const auto& program = shader.program;
+        auto& code = *shader.code;
+        const auto& program = code.program;
         unsigned depths{};
         resources.loads = program.loads;
-        for (unsigned i = 0; i < resources.textures.size(); ++i) {
+        for (unsigned used = program.textures | program.loads | program.samplers; used; used &= used - 1) {
+            const auto i = std::countr_zero(used);
             const auto bit = 1u << i;
             const auto texture = program.resource_slots[i], sampler = program.sampler_slots[i];
             auto label = [&](const char* type, unsigned slot) {
@@ -1944,10 +1970,9 @@ struct Graphics::Impl {
         }
         // DXBC declares the dimensions, while the actual view decides
         // whether Metal needs depth2d<float> or texture2d<float>. Cache
-        // a bounded set of specializations with the guest shader object.
-        if (!depths) return shader.shader;
-        if (!shader.depth_variants) shader.depth_variants = std::make_unique<std::map<unsigned,metal::Shader>>();
-        auto& variants = *shader.depth_variants;
+        // a bounded set of specializations with the translation.
+        if (!depths) return code.shader;
+        auto& variants = code.depth_variants;
         if (auto old = variants.find(depths); old != variants.end()) return old->second;
         auto fn = queue->compile("#define TM_DEPTH_MASK " + std::to_string(depths) + "u\n" + program.msl,
                                  metal_stage(shader.kind));
@@ -1995,7 +2020,7 @@ struct Graphics::Impl {
         if (std::ranges::find(resources.groups,0u) != resources.groups.end()) return;
         if (!state.compute) throw std::runtime_error("D3D11.Dispatch has no compute shader");
         auto& shader = get(state.compute,ComputeShader,ctx.device);
-        const auto& program = shader.program;
+        const auto& program = shader.code->program;
         resources.threads = program.threads;
         resources.texture_atomics = program.texture_atomics;
         bind_constants(ctx,program,state.compute_constants,resources.constants);
@@ -2032,11 +2057,13 @@ struct Graphics::Impl {
         auto& target = get(*first_target,View,ctx.device);
         auto& vs = get(state.vertex);
         auto& ps = get(state.pixel);
+        const auto& vertex = vs.code->program;
+        const auto& pixel = ps.code->program;
         std::span<const metal::Attribute> attributes;
-        if (!vs.program.inputs.empty()) {
+        if (!vertex.inputs.empty()) {
             if (!state.layout) throw std::runtime_error("D3D11.Draw vertex shader requires an input layout");
             const auto& layout = get(state.layout,Layout,ctx.device);
-            if (layout.program.inputs != vs.program.inputs)
+            if (!state.signatures_checked && layout.code != vs.code && layout.code->program.inputs != vertex.inputs)
                 throw std::runtime_error("D3D11.Draw vertex shader and input signature differ");
             attributes = layout.attributes;
         }
@@ -2044,9 +2071,11 @@ struct Graphics::Impl {
               vp.left + vp.width <= target.desc.width && vp.top + vp.height <= target.desc.height &&
               vp.near_z >= 0 && vp.near_z <= vp.far_z && vp.far_z <= 1))
             throw std::runtime_error("D3D11.Draw unsupported viewport");
-        for (const auto& input : ps.program.inputs) {
-            if (std::ranges::find(vs.program.outputs, input) == vs.program.outputs.end())
-                throw std::runtime_error("D3D11.Draw unmatched shader varying");
+        if (!state.signatures_checked) {
+            for (const auto& input : pixel.inputs)
+                if (std::ranges::find(vertex.outputs, input) == vertex.outputs.end())
+                    throw std::runtime_error("D3D11.Draw unmatched shader varying");
+            state.signatures_checked = true;
         }
         metal::DrawResources resources;
         resources.indirect = indirect;
@@ -2065,7 +2094,7 @@ struct Graphics::Impl {
         }
         resources.instance_count = instances;
         resources.first_instance = start_instance;
-        resources.generated_ids = vs.program.generated_ids;
+        resources.generated_ids = vertex.generated_ids;
         for (const auto& input : attributes) {
             if (input.slot >= state.streams.size() || !state.streams[input.slot].buffer)
                 throw std::runtime_error("D3D11.Draw requires vertex stream " + std::to_string(input.slot));
@@ -2076,15 +2105,15 @@ struct Graphics::Impl {
             if (!vb.maps.empty()) throw std::runtime_error("D3D11 mapped vertex buffer");
             dst = {vb.buffer, stream.stride, stream.offset};
         }
-        bind_constants(ctx,vs.program,state.vertex_constants,resources.vertex_constants);
-        bind_constants(ctx,ps.program,state.pixel_constants,resources.pixel_constants);
+        bind_constants(ctx,vertex,state.vertex_constants,resources.vertex_constants);
+        bind_constants(ctx,pixel,state.pixel_constants,resources.pixel_constants);
         const auto* blend = state.blend ? &*get(state.blend,BlendState,ctx.device).blend_desc : nullptr;
         resources.blend_color = state.blend_color;
         // Masking the sole sample suppresses color, depth and visibility.
         const bool covered = state.sample_mask & 1;
         if (!covered) resources.depth_write = false;
         std::array<unsigned,8> outputs{};
-        if (covered) for (const auto& output : ps.program.outputs) outputs[output.reg] = output.mask;
+        if (covered) for (const auto& output : pixel.outputs) outputs[output.reg] = output.mask;
         for (unsigned i = 0; i < state.targets.size(); ++i) {
             if (!state.targets[i]) continue;
             resources.colors[i] = get(state.targets[i],View,ctx.device).texture;
@@ -2140,6 +2169,7 @@ struct Graphics::Impl {
         if (count > colors.size()) throw std::runtime_error("D3D11 invalid render target count");
         if (count) memory.read(c.arg(2),colors.data(),count*sizeof(Va));
         const auto depth = c.arg(3);
+        if (colors == state.targets && depth == state.depth_view) return;
         // Validate every view before changing any binding. Two slices of
         // the same array are legal, two views of the same slice are not.
         const auto z = depth ? get(depth,DepthView,ctx.device).resource : 0;
@@ -2184,7 +2214,10 @@ struct Graphics::Impl {
                  op.ends_with("Samplers") || op.ends_with("UnorderedAccessViews")) shader_bindings(op,ctx,c);
         else if (op == "Dispatch" || op == "DispatchIndirect") dispatch_compute(ctx,c,op == "DispatchIndirect");
         else if (op == "ClearState") clear_state(ctx);
-        else if (op == "IASetInputLayout") set(state.layout, c.arg(1), Layout, ctx.device);
+        else if (op == "IASetInputLayout") {
+            if (state.layout != c.arg(1)) state.signatures_checked = false;
+            set(state.layout, c.arg(1), Layout, ctx.device);
+        }
         else if (op == "IASetPrimitiveTopology") state.topology = Dword(c.arg(1));
         else if (op == "IAGetPrimitiveTopology") memory.write(c.arg(1), state.topology);
         else if (op == "IAGetInputLayout") output_reference(c.arg(1), state.layout);
@@ -2208,9 +2241,13 @@ struct Graphics::Impl {
             }
         } else if (op == "VSSetShader" || op == "PSSetShader" || op == "CSSetShader") {
             if (Dword(c.arg(3))) throw std::runtime_error("D3D11 shader class instances unsupported");
-            if (op == "VSSetShader") set(state.vertex, c.arg(1), VertexShader, ctx.device);
-            else if (op == "CSSetShader") set(state.compute, c.arg(1), ComputeShader, ctx.device);
-            else set(state.pixel, c.arg(1), PixelShader, ctx.device);
+            if (op == "CSSetShader") set(state.compute, c.arg(1), ComputeShader, ctx.device);
+            else {
+                const bool vertex = op == "VSSetShader";
+                auto& slot = vertex ? state.vertex : state.pixel;
+                if (slot != c.arg(1)) state.signatures_checked = false;
+                set(slot, c.arg(1), vertex ? VertexShader : PixelShader, ctx.device);
+            }
         } else if (op == "VSGetShader" || op == "PSGetShader" || op == "CSGetShader") {
             if (c.arg(3)) memory.write(c.arg(3),0u);
             output_reference(c.arg(1),op == "VSGetShader" ? state.vertex :

@@ -1,3 +1,4 @@
+#include "win64/runtime/core_foundation.hpp"
 #include "win64/gui/gdiplus_core.hpp"
 
 #include <ImageIO/ImageIO.h>
@@ -64,6 +65,12 @@ unsigned nearest(const Palette& palette, Word argb) {
 }
 
 namespace {
+
+// <zlib.h> defines deflateInit() as a macro for deflateInit_().
+TM_FUNCTION(libz.1, crc32);
+TM_FUNCTION(libz.1, deflateInit_);
+TM_FUNCTION(libz.1, deflate);
+TM_FUNCTION(libz.1, deflateEnd);
 
 template<class T> T load(const Byte* p) { T v; std::memcpy(&v, p, sizeof(T)); return v; }
 template<class T> void store(Byte* p, T v) { std::memcpy(p, &v, sizeof(T)); }

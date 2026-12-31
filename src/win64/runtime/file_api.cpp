@@ -21,6 +21,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <unordered_map>
 #include <variant>
 
 namespace transmute::win64 {
@@ -61,11 +62,13 @@ constexpr std::string_view plain[]{
 };
 
 std::string_view operation(std::string_view name) {
+    if (name == "ReadFile" || name == "WriteFile" || name == "CloseHandle") return name;
+    if (name.ends_with('A') || name.ends_with('W')) {
+        const auto stem = name.substr(0,name.size()-1);
+        if (std::ranges::find(paired, stem) != std::end(paired)) return stem;
+    }
     if (nt_file_service(name) || nt_open_service(name) || CompletionPorts::service(name)) return name;
-    if (std::ranges::find(plain, name) != std::end(plain)) return name;
-    if (!name.ends_with('A') && !name.ends_with('W')) return {};
-    name.remove_suffix(1);
-    return std::ranges::find(paired, name) != std::end(paired) ? name : std::string_view{};
+    return std::ranges::find(plain, name) != std::end(plain) ? name : std::string_view{};
 }
 
 Va failure(std::string_view op) {
@@ -79,9 +82,15 @@ Va failure(std::string_view op) {
 void check_range(Memory& memory, Va address, Va length, unsigned access) {
     if (!length) return;
     if (!address || length > UINT64_MAX - address) throw FileError(998, "invalid guest buffer");
+    // Probe the permission table only. Never hold a guest pointer across
+    // blocking I/O. Ordered and special pages retain the rights check below.
+    const auto flat = memory.ordered() ? FlatView{} : memory.flat();
+    const auto permission = access == Read ? fast_read : fast_write;
     const auto end = address + length;
     for (Va p = address; p < end;) {
-        if ((memory.rights(p) & (access | Guard)) != access) throw FileError(998, "invalid guest buffer");
+        const bool fast = flat.base && p < flat_span &&
+            (__atomic_load_n(flat.table + p/page_size, __ATOMIC_RELAXED) & permission);
+        if (!fast && (memory.rights(p) & (access | Guard)) != access) throw FileError(998, "invalid guest buffer");
         p += page_size - (p & (page_size - 1));
     }
 }
@@ -91,24 +100,39 @@ struct Request {
     bool wide;
     Va arg(unsigned index) const { return call.arg(index); }
     Dword dword(unsigned index) const { return static_cast<Dword>(arg(index)); }
+    template<class T> std::basic_string<T> path_text(Va address) const {
+        std::basic_string<T> result;
+        std::array<T, 128> chunk;
+        while (result.size() < 32768) {
+            // Stay on the current page until a terminator is ruled out.
+            // A split UTF-16 unit needs one checked two-byte read.
+            const auto left = (page_size - address % page_size) / sizeof(T);
+            const auto count = std::min({chunk.size(), 32768-result.size(), std::max<std::size_t>(1,left)});
+            call.memory.read(address,chunk.data(),count*sizeof(T));
+            const auto end = std::char_traits<T>::find(chunk.data(),count,T{});
+            result.append(chunk.data(),end ? end-chunk.data() : count);
+            if (end) return result;
+            address += count*sizeof(T);
+        }
+        throw std::runtime_error("unterminated guest string");
+    }
     std::u16string path(unsigned index) const {
-        if (!arg(index)) throw FileError(3, "missing file name");
-        return wide ? call.wide(arg(index)) : utf16(call.narrow(arg(index)));
+        const auto address = arg(index);
+        if (!address) throw FileError(3, "missing file name");
+        return wide ? path_text<char16_t>(address) : utf16(path_text<char>(address));
     }
     template<class T> void output(unsigned index, const T& value) const {
         if (arg(index)) call.memory.write(arg(index), value);
     }
-    Va string(std::u16string_view text, Dword capacity, Va result, Va part = 0) const {
+    Va string(const std::u16string& text, Dword capacity, Va result, Va part = 0) const {
         const auto narrow = wide ? std::string{} : utf8(text);
         const auto length = wide ? text.size() : narrow.size();
         if (capacity <= length) return length + 1;
         if (part) check_range(call.memory, part, sizeof(Va), Write);
-        // Build a terminated copy so a short/guarded buffer cannot leave a
-        // partial write, including the final NUL of a drive-list MULTI_SZ.
-        if (wide) {
-            const std::u16string terminated(text);
-            call.memory.write(result, terminated.c_str(), (length + 1) * sizeof(char16_t));
-        } else call.memory.write(result, narrow.c_str(), length + 1);
+        // Check and write the terminator together with the text, including
+        // the final NUL of a drive-list MULTI_SZ.
+        if (wide) call.memory.write(result, text.c_str(), (length + 1) * sizeof(char16_t));
+        else call.memory.write(result, narrow.c_str(), length + 1);
         if (part) {
             const auto offset = wide ? text.rfind(u'\\') + 1 : narrow.rfind('\\') + 1;
             const Va address = offset == length ? 0 : result + offset * (wide ? 2 : 1);
@@ -123,7 +147,7 @@ struct Request {
 enum class Layout { attributes, handle, find_ansi, find_wide };
 
 void write_info(Memory& memory, Va address, const FileInfo& info, Layout layout) {
-    std::array<std::byte, 592> result{};
+    std::array<std::byte, 592> result;
     auto put = [&](unsigned offset, auto value) {
         std::memcpy(result.data() + offset, &value, sizeof(value));
     };
@@ -143,11 +167,13 @@ void write_info(Memory& memory, Va address, const FileInfo& info, Layout layout)
         length = 52;
     } else if (layout == Layout::find_wide) {
         if (info.name.size() >= 260) throw FileError(206, "find name too long");
+        std::fill(result.begin()+36, result.end(), std::byte{});
         std::memcpy(result.data() + 44, info.name.data(), info.name.size() * 2);
         length = 592;
     } else if (layout == Layout::find_ansi) {
         const auto name = utf8(info.name);
         if (name.size() >= 260) throw FileError(206, "find name too long");
+        std::fill(result.begin()+36, result.begin()+320, std::byte{});
         std::memcpy(result.data() + 44, name.data(), name.size());
         length = 320;
     }
@@ -455,7 +481,7 @@ struct FileApi::Impl {
     Events events; // set once, before any program runs
     std::atomic<bool> stopping{};
     Variables variables;
-    std::map<Va, Handle> handles;
+    std::unordered_map<Va, Handle> handles;
     std::map<std::u16string, std::weak_ptr<FileSection>> named;
     ObjectNames own_names;
     ObjectNames* names{&own_names}; // the process's, once bound
@@ -761,11 +787,13 @@ struct FileApi::Impl {
             write_info(m, r.arg(extended ? 2 : 1), entries.front(), layout);
             return add(Search{std::move(entries)});
         }
-        auto& search = get<Search>(r.arg(0));
+        const auto it = handles.find(r.arg(0));
+        if (it == handles.end() || !std::holds_alternative<Search>(it->second)) throw FileError(6,"bad search handle");
         if (op == "FindClose") {
-            handles.erase(r.arg(0));
+            handles.erase(it);
             return 1;
         }
+        auto& search = std::get<Search>(it->second);
         if (search.stream != (op == "FindNextStreamW")) throw FileError(6, "wrong search type");
         if (search.next >= search.entries.size()) throw FileError(search.stream ? 38 : 18, "end of search");
         write_info(m, r.arg(1), search.entries[search.next], layout);
@@ -960,26 +988,34 @@ struct FileApi::Impl {
         return 1;
     }
 
-    Handle& handle(Va token) {
+    auto find_handle(Va token) {
         auto it = handles.find(token);
         if (it == handles.end() || std::holds_alternative<Search>(it->second))
             throw FileError(6,"bad file or section handle");
-        return it->second;
+        return it;
     }
+
+    Handle& handle(Va token) { return find_handle(token)->second; }
 
     static Dword& flags(Handle& entry) {
         if (auto* object = std::get_if<OpenFile>(&entry)) return object->handle_flags;
         return std::get<SectionHandle>(entry).handle_flags;
     }
 
-    void close(Va token) {
-        auto& entry = handle(token);
-        if (flags(entry) & 2) throw FileError(6,"protected handle");
+    bool try_close(Va token) {
+        const auto it = find_handle(token);
+        auto& entry = it->second;
+        if (flags(entry) & 2) return false;
         if (auto* object = std::get_if<OpenFile>(&entry)) {
             changes.close(token);
             if (object->state.use_count() == 1) object->file->cancel_locks();
         }
-        handles.erase(token);
+        handles.erase(it);
+        return true;
+    }
+
+    void close(Va token) {
+        if (!try_close(token)) throw FileError(6,"protected handle");
     }
 
     Va duplicate(Request r) {
@@ -1036,11 +1072,7 @@ struct FileApi::Impl {
             current = (current & ~mask) | (r.dword(2) & mask);
             return 1;
         }
-        if (op == "CloseHandle") {
-            if (flags(handle(r.arg(0))) & 2) return r.call.protected_close();
-            close(r.arg(0));
-            return 1;
-        }
+        if (op == "CloseHandle") return try_close(r.arg(0)) ? 1 : r.call.protected_close();
         return on_file(op, r, get<OpenFile>(r.arg(0)));
     }
 
@@ -1376,6 +1408,7 @@ std::vector<Va> FileApi::inheritable() const {
     std::vector<Va> result;
     for (auto& [token,handle] : impl_->handles)
         if (!std::holds_alternative<Search>(handle) && (Impl::flags(handle) & 1)) result.push_back(token);
+    std::ranges::sort(result); // preserve token order for inheritance
     return result;
 }
 

@@ -42,7 +42,7 @@ add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.
     src/win64/runtime/nt_open.cpp src/win64/runtime/file_copy.cpp src/win64/runtime/registry.cpp
     src/win64/runtime/registry_defaults.cpp
     src/win64/runtime/time_zone.cpp src/win64/host/darwin/time_zone.cpp)
-target_link_libraries(win64_files PUBLIC win64_engine win64_vm PRIVATE "-framework CoreFoundation")
+target_link_libraries(win64_files PUBLIC win64_engine win64_vm)
 target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_language(OBJCXX)
@@ -60,8 +60,7 @@ add_library(win64_gui src/win64/gui/gui.cpp src/win64/gui/desktop.cpp src/win64/
     src/win64/gui/richedit_typelib.cpp src/win64/gui/controls.cpp)
 set_target_properties(win64_gui PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
 target_compile_options(win64_gui PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
-target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE win64_files win64_vm
-    "-framework Foundation" -licucore)
+target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE win64_files win64_vm objc)
 
 add_library(win64_graphics src/win64/graphics/graphics.cpp src/win64/graphics/dxbc.cpp
     src/win64/graphics/d3d9.cpp src/win64/graphics/d3d9_shader.cpp src/win64/graphics/d3d8.cpp
@@ -72,7 +71,7 @@ add_library(win64_graphics src/win64/graphics/graphics.cpp src/win64/graphics/dx
     src/win64/graphics/vulkan.cpp src/win64/graphics/vulkan_layer.mm)
 set_target_properties(win64_graphics PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
 target_compile_options(win64_graphics PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
-target_link_libraries(win64_graphics PUBLIC win64_engine win64_vm PRIVATE win64_gui "-framework Foundation")
+target_link_libraries(win64_graphics PUBLIC win64_engine win64_vm PRIVATE win64_gui objc)
 # vulkan-1.dll loads MoltenVK at run time (scripts/win64/fetch-moltenvk.sh).
 set(TRANSMUTE_MOLTENVK "${PROJECT_SOURCE_DIR}/artifacts/tools/moltenvk/current/libMoltenVK.dylib"
     CACHE FILEPATH "Default host Vulkan driver for the guest vulkan-1.dll")
@@ -96,7 +95,7 @@ add_custom_command(OUTPUT "${unicode_pages}"
     DEPENDS "${PROJECT_SOURCE_DIR}/scripts/win64/unicode-types.py" VERBATIM)
 set_source_files_properties(src/win64/runtime/text.cpp PROPERTIES
     OBJECT_DEPENDS "${unicode_pages}" INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/generated")
-# Keep XML declarations and the linked framework stub in the same SDK.
+# The XML declarations of the SDK, for the library that assembly.cpp loads.
 # An unrelated pkg-config install can point at an older set of headers.
 if(EXISTS "${CMAKE_OSX_SYSROOT}/usr/include/libxml2/libxml/parser.h" AND
    EXISTS "${CMAKE_OSX_SYSROOT}/usr/lib/libxml2.tbd")
@@ -172,8 +171,9 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/dnsapi.cpp src/win64/runtime/accounts.cpp
     src/win64/runtime/desktop_apps.cpp src/win64/runtime/winrt_classes.cpp
     src/win64/runtime/pool_apps.cpp src/win64/runtime/icu.cpp)
-target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2
-    "-framework CoreFoundation" resolv icucore)
+target_include_directories(win64_runtime SYSTEM PRIVATE
+    $<TARGET_PROPERTY:LibXml2::LibXml2,INTERFACE_INCLUDE_DIRECTORIES>)
+target_link_libraries(win64_runtime PRIVATE objc)
 # Video for Windows, the audio compression manager and the other media DLLs.
 target_sources(win64_runtime PRIVATE
     src/win64/media/core.cpp src/win64/media/dib.cpp src/win64/media/video_codecs.cpp src/win64/media/audio_codecs.cpp
@@ -265,13 +265,13 @@ target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp
     src/win64/gui/gdiplus_text.cpp src/win64/gui/gdiplus_draw.cpp
     src/win64/gui/gdiplus_api_graphics.cpp src/win64/gui/gdiplus_api_paths.cpp
     src/win64/gui/gdiplus_api_brushes.cpp src/win64/gui/gdiplus_api_images.cpp src/win64/gui/gdiplus_api_text.cpp)
-target_link_libraries(win64_runtime PRIVATE z)
 target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_managed win64_vm win64_files win64_seh win64_gui win64_graphics)
 target_compile_options(win64_runtime PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 add_executable(transmute-win64 src/win64/main.cpp)
 target_link_libraries(transmute-win64 PRIVATE win64_runtime)
-# Keep optional GUI, graphics, network and codec frameworks out of the
-# launch dependencies. Their SDK-typed imports live in the executable.
+# Keep every framework, ICU, libxml2, libresolv and zlib out of the launch
+# dependencies: darwin_framework.hpp loads each on first use. The executable
+# links only the C, C++ and Objective-C runtimes.
 target_link_options(transmute-win64 PRIVATE "LINKER:-dead_strip")
 target_compile_options(transmute-win64 PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -378,6 +378,8 @@ if(BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/win64/host/hardened_jit.sh"
         "$<TARGET_FILE:win64_jit_probe>" "${CMAKE_CURRENT_BINARY_DIR}")
     include(cmake/Win64Fixtures.cmake)
+    # This test compares its results with CoreFoundation's directly.
+    target_link_libraries(win64_crt_locale_tests PRIVATE "-framework CoreFoundation")
     add_test(NAME win64_m1_compute COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/win64/compute.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/compute.exe")

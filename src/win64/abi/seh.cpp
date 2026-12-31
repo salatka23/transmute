@@ -256,9 +256,18 @@ SehException read_exception_record(const Memory& memory, Va address) {
     return result;
 }
 
-Va lookup_runtime_function(const Memory& memory, const SehModule& module, Va pc) {
+namespace {
+
+// Keep the checked record with its address for this lookup only. In
+// particular, dynamically registered tables can change between unwinds.
+struct FunctionEntry {
+    Va address;
+    Function function;
+};
+
+FunctionEntry find_function(const Memory& memory, const SehModule& module, Va pc) {
     const auto [rva, size] = module.exceptions;
-    if (!size || pc < module.base || pc - module.base >= module.size) return 0;
+    if (!size || pc < module.base || pc - module.base >= module.size) return {};
     if ((!module.dynamic_table && (rva & 3)) || size % sizeof(Function)) fail("invalid runtime function table");
     // An image's exception directory is DWORD aligned. A table registered
     // with RtlAddFunctionTable need not be (Windows accepts any address).
@@ -273,15 +282,20 @@ Va lookup_runtime_function(const Memory& memory, const SehModule& module, Va pc)
         const auto f = function_at(memory, module, address);
         if (relative < f.start) hi = mid;
         else if (relative >= f.end) lo = mid + 1;
-        else return address;
+        else return {address, f};
     }
-    return 0;
+    return {};
+}
+
+} // namespace
+
+Va lookup_runtime_function(const Memory& memory, const SehModule& module, Va pc) {
+    return find_function(memory, module, pc).address;
 }
 
 bool has_handler(const Memory& memory, const SehModule& module, Va pc) {
-    const auto entry = lookup_runtime_function(memory, module, pc);
+    const auto [entry, f] = find_function(memory, module, pc);
     if (!entry) return false;
-    const auto f = function_at(memory, module, entry);
     if (f.unwind & 1) return true; // the record of another entry
     return memory.read<Byte>(image_address(module, f.unwind, 4)) >> 3 & (exception_handler | termination_handler);
 }
@@ -354,10 +368,10 @@ bool unwind_epilog(const Memory& memory, const SehModule& module, const Function
         if (target >= module.base + f.start && target < module.base + f.end) return false;
         // A function split into chained parts also jumps between its parts.
         // Only a jump to the start of a function is a tail call.
-        if (const auto entry = lookup_runtime_function(memory, module, target)) {
+        if (const auto entry = find_function(memory, module, target); entry.address) {
             const auto start = primary_start(memory, module, f);
             if (target != module.base + start &&
-                primary_start(memory, module, function_at(memory, module, entry)) == start) return false;
+                primary_start(memory, module, entry.function) == start) return false;
         }
     } else if (b[i] != 0xc3 &&
                !(i + 2 <= count && b[i] == 0xf3 && b[i + 1] == 0xc3) &&
@@ -373,25 +387,24 @@ bool unwind_epilog(const Memory& memory, const SehModule& module, const Function
 }
 
 struct Operation {
-    unsigned code, info, end;
+    Byte code, info, end;
     Word operand;
 };
 
 // Each primary opcode consumes one slot, plus zero to two operand slots.
 // Parse the complete record before interpreting even a partial prolog.
-std::vector<Operation> operations(const Memory& memory, Va at, unsigned version,
-                                  unsigned size, unsigned slots) {
-    std::array<std::uint16_t, 256> data{};
+using Operations = std::array<Operation, 255>; // CountOfCodes is one byte
+std::span<const Operation> operations(const Memory& memory, Va at, unsigned version,
+                                      Byte slots, Operations& result) {
+    std::array<std::uint16_t, 255> data;
     memory.read(at, data.data(), slots * 2);
-    std::vector<Operation> result;
-    result.reserve(slots);
+    unsigned count = 0;
     // Codes normally run from the end of the prolog backwards, but the
     // unwinder applies them in record order without requiring that.
-    (void)size;
     for (unsigned i = 0; i < slots;) {
         const auto slot = data[i++];
-        const unsigned code = (slot >> 8) & 15, info = slot >> 12, end = slot & 255;
-        if (version == 2 && code == 6 && result.empty()) continue; // epilog hints
+        const Byte code = (slot >> 8) & 15, info = slot >> 12, end = slot & 255;
+        if (version == 2 && code == 6 && !count) continue; // epilog hints
         unsigned extra = 0;
         switch (code) {
         case 0:
@@ -421,9 +434,9 @@ std::vector<Operation> operations(const Memory& memory, Va at, unsigned version,
         Word operand = extra ? data[i] : 0;
         if (extra == 2) operand |= Word{data[i + 1]} << 16;
         i += extra;
-        result.push_back({code, info, end, operand});
+        result[count++] = {code, info, end, operand};
     }
-    return result;
+    return {result.data(), count};
 }
 
 } // namespace
@@ -434,10 +447,11 @@ SehFrame virtual_unwind(const Memory& memory, const SehModule& module, const Cpu
     SehFrame frame;
     frame.caller = cpu;
     frame.establisher = cpu.gpr[Rsp];
-    const bool supplied = function_entry != 0;
-    if (!function_entry) function_entry = lookup_runtime_function(memory, module, cpu.rip);
-    frame.function_entry = function_entry;
-    if (!function_entry) {
+    const auto entry = function_entry
+        ? FunctionEntry{function_entry, supplied_function(memory, module, function_entry)}
+        : find_function(memory, module, cpu.rip);
+    frame.function_entry = entry.address;
+    if (!entry.address) {
         return_to_caller(memory, frame);
         return frame;
     }
@@ -447,8 +461,7 @@ SehFrame virtual_unwind(const Memory& memory, const SehModule& module, const Cpu
     bool first = true;
     bool in_prolog = false;
     for (unsigned depth = 0; depth < max_chain; ++depth) {
-        const auto f = supplied && !depth ? supplied_function(memory, module, function_entry)
-                                          : function_at(memory, module, function_entry);
+        const auto f = depth ? function_at(memory, module, function_entry) : entry.function;
         if (f.unwind & 1) {
             function_entry = image_address(module, f.unwind & ~1u, sizeof(Function));
             continue;
@@ -456,14 +469,15 @@ SehFrame virtual_unwind(const Memory& memory, const SehModule& module, const Cpu
         const auto at = image_address(module, f.unwind, 4);
         const auto header = memory.read<std::array<Byte, 4>>(at);
         const unsigned version = header[0] & 7, flags = header[0] >> 3;
-        const unsigned prolog = header[1], slots = header[2];
+        const Byte prolog = header[1], slots = header[2];
         const unsigned fp = header[3] & 15, offset = (header[3] >> 4) * 16;
         if (version != 1 && version != 2) fail("unsupported unwind version");
         if (flags > chained || fp == Rsp || (!fp && offset))
             fail("invalid unwind header");
         const auto trailer = image_address(module, Va{f.unwind} + 4 + ((slots + 1) & ~1u) * 2,
                                            flags == chained ? 12 : flags ? 4 : 0);
-        const auto codes = operations(memory, at + 4, version, prolog, slots);
+        Operations storage;
+        const auto codes = operations(memory, at + 4, version, slots, storage);
         const Va progress = first ? cpu.rip - (module.base + f.start) : 256;
         if (first) {
             in_prolog = progress < prolog;

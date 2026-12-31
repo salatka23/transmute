@@ -10,7 +10,6 @@ namespace transmute::win64 {
 namespace {
 
 using Dword = std::uint32_t;
-using Bytes = std::vector<std::byte>;
 constexpr Dword bad_class = 0xc0000003u, bad_length = 0xc0000004u, bad_memory = 0xc0000005u;
 constexpr Dword bad_handle = 0xc0000008u, bad_parameter = 0xc000000du, no_file = 0xc000000fu;
 constexpr Dword bad_device = 0xc0000010u, unsupported = 0xc00000bbu, not_directory = 0xc0000103u;
@@ -21,23 +20,73 @@ Va allocation(const FileInfo& info) {
 
 struct Status { Dword code; };
 
+// NT records grow monotonically. Keep fixed queries and small batches of
+// directory entries on the stack, including zeroed padding between entries.
+template<std::size_t N>
+class Record {
+    std::array<std::byte,N> local;
+    std::vector<std::byte> large;
+    std::size_t used{};
+public:
+    std::size_t size() const { return used; }
+    std::byte* data() { return used <= N ? local.data() : large.data(); }
+    std::byte& operator[](std::size_t i) { return data()[i]; }
+    void resize(std::size_t end) {
+        if (end < used) throw std::logic_error("NT file record shrank");
+        if (end <= N) {
+            std::fill(local.begin()+used, local.begin()+end, std::byte{});
+        } else {
+            large.resize(end);
+            if (used && used <= N) std::memcpy(large.data(), local.data(), used);
+        }
+        used = end;
+    }
+};
+using Bytes = Record<128>;
+
 template<class T>
-void put(Bytes& buffer, std::size_t offset, T value) {
+void put(auto& buffer, std::size_t offset, T value) {
     if (offset > buffer.size() || sizeof(value) > buffer.size()-offset)
         throw std::logic_error("NT file record layout overflow");
     std::memcpy(buffer.data()+offset, &value, sizeof(value));
 }
 
-void times(Bytes& buffer, std::size_t first, const FileInfo& info) {
+void times(auto& buffer, std::size_t first, const FileInfo& info) {
     put(buffer, first, info.creation_time);
     put(buffer, first+8, info.access_time);
     put(buffer, first+16, info.write_time);
     put(buffer, first+24, info.change_time);
 }
 
-Bytes query(Files& files, OpenFile& object, Dword kind) {
+void query(Files& files, OpenFile& object, Dword kind, Bytes& result) {
+    // Handle state, name and position queries do not need a metadata syscall.
+    switch (kind) {
+    case 7: case 17: // No extended-attribute payload or alignment constraint.
+        result.resize(4);
+        return;
+    case 8: // FileAccessInformation
+        result.resize(4);
+        put(result, 0, object.access);
+        return;
+    case 9: case 48: { // FileNameInformation and FileNormalizedNameInformation
+        const auto full = files.final_name(*object.file);
+        const auto name = std::u16string_view(full).substr(2);
+        result.resize(4 + 2*name.size());
+        put(result, 0, static_cast<Dword>(2*name.size()));
+        std::memcpy(result.data()+4, name.data(), name.size()*2);
+        return;
+    }
+    case 14: // FilePositionInformation
+        result.resize(8);
+        put(result, 0, object.file->seek(0, 1));
+        return;
+    case 16: // FileModeInformation
+        result.resize(4);
+        put(result, 0, object.mode);
+        return;
+    }
+
     const auto info = object.file->info();
-    Bytes result;
     switch (kind) {
     case 4: // FileBasicInformation
         result.resize(40);
@@ -56,30 +105,9 @@ Bytes query(Files& files, OpenFile& object, Dword kind) {
         result.resize(8);
         put(result, 0, info.index);
         break;
-    case 7: case 17: // No extended-attribute payload or alignment constraint.
-        result.resize(4);
-        break;
-    case 8: // FileAccessInformation
-        result.resize(4);
-        put(result, 0, object.access);
-        break;
-    case 9: case 48: { // FileNameInformation and FileNormalizedNameInformation
-        const auto name = files.final_name(*object.file).substr(2);
-        result.resize(4 + 2*name.size());
-        put(result, 0, static_cast<Dword>(2*name.size()));
-        std::memcpy(result.data()+4, name.data(), name.size()*2);
-        break;
-    }
-    case 14: // FilePositionInformation
-        result.resize(8);
-        put(result, 0, object.file->seek(0, 1));
-        break;
-    case 16: // FileModeInformation
-        result.resize(4);
-        put(result, 0, object.mode);
-        break;
     case 18: { // FILE_ALL_INFORMATION, followed by a counted name, no NUL.
-        const auto name = files.final_name(*object.file).substr(2);
+        const auto full = files.final_name(*object.file);
+        const auto name = std::u16string_view(full).substr(2);
         result.resize(100 + 2 * name.size());
         times(result, 0, info);
         put(result, 32, info.attributes);
@@ -132,11 +160,9 @@ Bytes query(Files& files, OpenFile& object, Dword kind) {
         break;
     default: throw Status{bad_class};
     }
-    return result;
 }
 
-Bytes volume(Files& files, Dword kind) {
-    Bytes result;
+void volume(Files& files, Dword kind, Bytes& result) {
     switch (kind) {
     case 1: { // FileFsVolumeInformation
         constexpr auto& label = VolumeIdentity::label;
@@ -172,7 +198,6 @@ Bytes volume(Files& files, Dword kind) {
     }
     default: throw Status{bad_class};
     }
-    return result;
 }
 
 void update(OpenFile& object, Call& c, Dword kind, Dword size) {
@@ -206,7 +231,8 @@ std::u16string filter(Call& c) {
 
 Va directory(Files& files, OpenFile& object, Call& c, Va output, Dword size, Dword kind,
              bool single, bool restart, bool win32) {
-    if (!(object.file->info().attributes & 0x10)) throw Status{not_directory};
+    // The pinned descriptor cannot change type between batches.
+    if (!object.state->entries && !(object.file->info().attributes & 0x10)) throw Status{not_directory};
     if (!(object.access & 1)) throw FileError(5,"missing list directory access");
     unsigned header;
     switch (kind) {
@@ -232,7 +258,7 @@ Va directory(Files& files, OpenFile& object, Call& c, Va output, Dword size, Dwo
     }
     auto next = object.state->next;
     if (next == object.state->entries->size()) throw Status{no_more};
-    Bytes result;
+    Record<4096> result;
     std::size_t last = 0;
     for (; next < object.state->entries->size(); ++next) {
         const auto& info = (*object.state->entries)[next];
@@ -255,7 +281,7 @@ Va directory(Files& files, OpenFile& object, Call& c, Va output, Dword size, Dwo
         }
         std::memcpy(result.data()+offset+header, info.name.data(), length);
     }
-    if (result.empty()) throw Status{overflow};
+    if (!result.size()) throw Status{overflow};
     c.memory.write(output,result.data(),result.size());
     object.state->next = next;
     return result.size();
@@ -283,22 +309,22 @@ void get_file_information(Files& files, OpenFile& object, Call& c) try {
     const auto output=c.arg(2);
     Bytes data;
     switch (kind) {
-    case 0: data=query(files,object,4); break;
-    case 1: data=query(files,object,5); break;
+    case 0: query(files,object,4,data); break;
+    case 1: query(files,object,5,data); break;
     case 2: case 24:
         if (size<8) throw Status{bad_length};
-        data=query(files,object,kind==2 ? 9 : 48);
+        query(files,object,kind==2 ? 9 : 48,data);
         if (data.size()>size) {
             c.memory.write(output,data.data(),size&~1u);
             throw Status{overflow};
         }
         break;
     case 7:
-        data=query(files,object,22);
+        query(files,object,22,data);
         if (size>=24 && size<data.size()) throw Status{overflow};
         break;
-    case 8: data=query(files,object,28); break;
-    case 9: data=query(files,object,35); break;
+    case 8: query(files,object,28,data); break;
+    case 9: query(files,object,35,data); break;
     case 10: case 11: case 14: case 15: case 19: case 20:
         directory(files,object,c,output,size,kind<14 ? 37 : kind<19 ? 2 : 60,
                   false,kind==11 || kind==15 || kind==20,true);
@@ -314,9 +340,9 @@ void get_file_information(Files& files, OpenFile& object, Call& c) try {
         put(data,16,3u); // device and partition aligned
         break;
     }
-    case 17: data=query(files,object,17); break;
-    case 18: data=query(files,object,59); break;
-    case 23: data=query(files,object,71); break;
+    case 17: query(files,object,17,data); break;
+    case 18: query(files,object,59,data); break;
+    case 23: query(files,object,71,data); break;
     default: throw FileError(87,"invalid file query class");
     }
     if (data.size()>size) throw Status{bad_length};
@@ -376,7 +402,9 @@ Va nt_file_call(Files& files, OpenFile* object, std::string_view name, Call& c) 
             return finish(0);
         }
         const bool on_volume = name == "NtQueryVolumeInformationFile";
-        const auto data = on_volume ? volume(files, kind) : query(files,*object,kind);
+        Bytes data;
+        if (on_volume) volume(files, kind, data);
+        else query(files,*object,kind,data);
         const auto minimum = on_volume ? (kind == 1 ? 24u : kind == 5 ? 16u : 0u) :
                                        (kind == 9 || kind == 48 ? 8u : kind == 18 ? 104u : 0u);
         if (minimum) {

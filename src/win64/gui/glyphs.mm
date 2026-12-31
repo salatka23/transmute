@@ -8,6 +8,7 @@
 
 #include "win64/gui/core_graphics.hpp"
 #include "win64/gui/core_text.hpp"
+#include "win64/runtime/core_foundation.hpp"
 
 namespace transmute::win64::offscreen {
 namespace {

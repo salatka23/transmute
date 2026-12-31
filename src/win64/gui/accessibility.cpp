@@ -18,8 +18,14 @@ constexpr std::string_view names[]{
     "LresultFromObject", "ObjectFromLresult", "CreateStdAccessibleObject", "CreateStdAccessibleProxyW",
     "CreateStdAccessibleProxyA", "AccessibleObjectFromWindow"};
 
-std::mutex lock;
-std::map<Va, Va> issued; // reference -> interface holding one reference
+struct State {
+    std::mutex lock;
+    std::map<Va, Va> issued; // reference -> interface holding one reference
+};
+State& state() { // created on first use, not at launch
+    static State value;
+    return value;
+}
 Va next_reference = 1;
 
 Va method(Call& c, Va object, int slot) {
@@ -41,6 +47,7 @@ Va resolve(Call& c, Va reference, Va iid, Va out) {
     if (!iid) return e_invalidarg;
     Va object{};
     {
+        auto& [lock, issued] = state();
         std::lock_guard guard(lock);
         auto it = issued.find(reference);
         if (it == issued.end()) return e_invalidarg;
@@ -71,6 +78,7 @@ std::optional<Va> dispatch(std::string_view name, Call& c, const Host& host) {
             return result;
         }));
         if (hr != s_ok || !object) return Va(std::int64_t(std::int32_t(hr ? hr : e_fail)));
+        auto& [lock, issued] = state();
         std::lock_guard guard(lock);
         const auto reference = next_reference++;
         if (next_reference > 0x7fffffff) next_reference = 1;

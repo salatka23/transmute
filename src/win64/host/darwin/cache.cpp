@@ -20,8 +20,10 @@ namespace transmute::win64 {
 namespace {
 using Bytes = std::vector<std::byte>;
 using Id = std::array<std::byte,16>;
-constexpr std::size_t max_file = 32u << 20;
-constexpr std::size_t max_records = 65536;
+// Include room for source, index and exit metadata in addition to the
+// native code that a 96 MiB translator can restore.
+constexpr std::size_t max_file = 128u << 20;
+constexpr std::size_t max_records = 262144;
 // A lookup searches the segments one after the other. The save that finds
 // this many writes all their records into a single one.
 constexpr std::size_t max_segments = 8;

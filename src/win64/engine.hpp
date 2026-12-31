@@ -5,7 +5,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <filesystem>
+#include <functional>
 #include <memory>
 
 namespace transmute::win64 {
@@ -103,6 +105,14 @@ public:
     Engine& operator=(const Engine&) = delete;
 
     void attach(jit::CodeCache& cache);
+    // Optional, non-reentrant. Return true only after completing a service
+    // and when execution may continue immediately at the new PC. False
+    // yields the current CPU to the outer dispatch loop.
+    using Service = std::function<bool(Cpu&, Va)>;
+    void bind_services(Service service);
+    // Deliver a throwing service outside the JIT and outside the instruction
+    // fault handlers. Never unwind through native code or replay the call.
+    struct ServiceFailure { std::exception_ptr error; };
     // A nonzero limit permits following cached direct edges strictly
     // below the first service token. Single-block callers keep the default.
     void step(Cpu& cpu, std::uint64_t remaining, Va service_limit = 0);
