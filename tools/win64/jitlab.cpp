@@ -1,0 +1,2166 @@
+// jitlab.cpp — Local Windows harness for compiling, lowering, analyzing,
+// disassembling, and differentially executing src/win64/jit/* ARM64 blocks
+// via transmute::ReferenceEngine (src/a64.cpp) vs src/win64/x64/interpret.cpp.
+
+#include "transmute/a64.hpp"
+#include "transmute/jit.hpp"
+#include "win64/cpu.hpp"
+#include "win64/host/darwin/jit_arena.hpp"
+#include "win64/jit/block.hpp"
+#include "win64/jit/chain.hpp"
+#include "win64/jit/loop.hpp"
+#include "win64/memory.hpp"
+#include "win64/x64/x64.hpp"
+#include "win64/x64/x87.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cctype>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+// ============================================================================
+// Part 1: Minimal Windows Host Shim for win64::Memory, MemoryFault & JitArena
+// ============================================================================
+
+// Clang targeting x86_64-pc-windows-msvc emits calls to compiler-rt 128-bit
+// division helpers when compiling __int128_t / __uint128_t division/modulo.
+extern "C" {
+
+static inline __uint128_t udivmod128(__uint128_t n, __uint128_t d, __uint128_t* rem) noexcept {
+    if (d == 0) {
+        if (rem) *rem = 0;
+        return 0;
+    }
+    if (n < d) {
+        if (rem) *rem = n;
+        return 0;
+    }
+    auto clz128 = [](__uint128_t v) noexcept -> unsigned {
+        const std::uint64_t hi = static_cast<std::uint64_t>(v >> 64);
+        if (hi) return static_cast<unsigned>(std::countl_zero(hi));
+        return 64u + static_cast<unsigned>(std::countl_zero(static_cast<std::uint64_t>(v)));
+    };
+    const unsigned shift = clz128(d) - clz128(n);
+    d <<= shift;
+    __uint128_t q = 0;
+    for (unsigned i = 0; i <= shift; ++i) {
+        q <<= 1;
+        if (n >= d) {
+            n -= d;
+            q |= 1;
+        }
+        d >>= 1;
+    }
+    if (rem) *rem = n;
+    return q;
+}
+
+__uint128_t __udivti3(__uint128_t a, __uint128_t b) noexcept {
+    return udivmod128(a, b, nullptr);
+}
+
+__uint128_t __umodti3(__uint128_t a, __uint128_t b) noexcept {
+    __uint128_t r = 0;
+    udivmod128(a, b, &r);
+    return r;
+}
+
+__int128_t __divti3(__int128_t a, __int128_t b) noexcept {
+    const bool neg_a = a < 0;
+    const bool neg_b = b < 0;
+    const __uint128_t ua = neg_a ? -static_cast<__uint128_t>(a) : static_cast<__uint128_t>(a);
+    const __uint128_t ub = neg_b ? -static_cast<__uint128_t>(b) : static_cast<__uint128_t>(b);
+    const __uint128_t uq = udivmod128(ua, ub, nullptr);
+    return (neg_a != neg_b) ? static_cast<__int128_t>(-uq) : static_cast<__int128_t>(uq);
+}
+
+__int128_t __modti3(__int128_t a, __int128_t b) noexcept {
+    const bool neg_a = a < 0;
+    const bool neg_b = b < 0;
+    const __uint128_t ua = neg_a ? -static_cast<__uint128_t>(a) : static_cast<__uint128_t>(a);
+    const __uint128_t ub = neg_b ? -static_cast<__uint128_t>(b) : static_cast<__uint128_t>(b);
+    __uint128_t ur = 0;
+    udivmod128(ua, ub, &ur);
+    return neg_a ? static_cast<__int128_t>(-ur) : static_cast<__int128_t>(ur);
+}
+
+} // extern "C"
+
+namespace transmute {
+std::optional<DecodedBlock> decode_integer_block(std::uint64_t, std::span<const std::uint32_t>) {
+    return std::nullopt;
+}
+} // namespace transmute
+
+namespace {
+
+struct ArenaRecord {
+    std::byte* base{};
+    std::size_t capacity{};
+};
+
+std::mutex& arena_registry_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::vector<ArenaRecord>& arena_registry() {
+    static std::vector<ArenaRecord> records;
+    return records;
+}
+
+bool find_arena_for_ptr(const void* ptr, std::byte*& base_out, std::size_t& cap_out, std::size_t& off_out) {
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    std::lock_guard<std::mutex> lock(arena_registry_mutex());
+    for (const auto& rec : arena_registry()) {
+        const auto start = reinterpret_cast<std::uintptr_t>(rec.base);
+        if (addr >= start && addr < start + rec.capacity) {
+            base_out = rec.base;
+            cap_out = rec.capacity;
+            off_out = static_cast<std::size_t>(addr - start);
+            return true;
+        }
+    }
+    return false;
+}
+
+constexpr std::size_t kFlatBytes = 8u * 1024u * 1024u;     // 8 MiB direct flat backing [0, 8 MiB)
+constexpr std::size_t kFlatTablePages = 65536u;          // 64 KiB page table covering [0, 256 MiB)
+constexpr std::size_t kFlatPages = kFlatBytes / transmute::win64::page_size;
+
+} // namespace
+
+namespace transmute::win64 {
+
+MemoryFault::MemoryFault(Va addr, unsigned acc, bool g)
+    : std::runtime_error([&] {
+          std::ostringstream os;
+          os << "guest memory fault at 0x" << std::hex << addr << " (access=0x" << acc
+             << (g ? ", guard" : "") << ")";
+          return os.str();
+      }()),
+      address(addr),
+      access(acc),
+      guard(g) {}
+
+JitArena::JitArena(std::size_t capacity)
+    : base_(new std::byte[capacity]{}), capacity_(capacity), used_(0) {
+    std::lock_guard<std::mutex> lock(arena_registry_mutex());
+    arena_registry().push_back({base_, capacity_});
+}
+
+JitArena::~JitArena() {
+    {
+        std::lock_guard<std::mutex> lock(arena_registry_mutex());
+        auto& recs = arena_registry();
+        recs.erase(std::remove_if(recs.begin(), recs.end(),
+                                  [&](const ArenaRecord& r) { return r.base == base_; }),
+                   recs.end());
+    }
+    delete[] base_;
+}
+
+const void* JitArena::publish(std::span<const std::uint32_t> words) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::size_t bytes = words.size() * sizeof(std::uint32_t);
+    const std::size_t off = (used_.load(std::memory_order_relaxed) + 15u) & ~std::size_t{15u};
+    if (off + bytes > capacity_) throw Exhausted();
+    std::memcpy(base_ + off, words.data(), bytes);
+    used_.store(off + bytes, std::memory_order_release);
+    return base_ + off;
+}
+
+void JitArena::reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    used_.store(0, std::memory_order_release);
+}
+
+struct Memory::Impl {
+    struct Page {
+        std::byte* data{};
+        std::unique_ptr<std::byte[]> owned;
+        unsigned rights{};
+        MappingOrigin origin{MappingOrigin::Internal};
+        Va alloc_base{};
+        unsigned alloc_rights{};
+        std::uint64_t generation{1};
+        std::shared_ptr<MemoryView> view;
+        std::size_t view_offset{};
+    };
+
+    mutable host::VmMutex mutex;
+    std::vector<std::byte> flat_storage;
+    std::vector<std::uint8_t> flat_table;
+    std::map<Va, Page> pages;
+    std::atomic<Va> code_rev{1};
+    std::atomic<bool> ordered_mode{false};
+    std::uint64_t next_gen{2};
+
+    Impl() : flat_storage(kFlatBytes), flat_table(kFlatTablePages, 0) {}
+
+    void update_flat_entry(Va page_va, const Page* p) noexcept {
+        const Va vpn = page_va >> 12;
+        if (vpn >= kFlatPages) return;
+        if (!p || (p->rights & Guard) || p->view) {
+            flat_table[vpn] = 0;
+            return;
+        }
+        std::uint8_t bits = 0;
+        if (p->rights & Read) bits |= fast_read;
+        if ((p->rights & Write) && !(p->rights & Execute)) bits |= fast_write;
+        if (p->rights & Execute) bits |= fast_exec;
+        flat_table[vpn] = bits;
+    }
+
+    Page* find_page_locked(Va page_va) {
+        auto it = pages.find(page_va);
+        return it == pages.end() ? nullptr : &it->second;
+    }
+
+    const Page* find_page_locked(Va page_va) const {
+        auto it = pages.find(page_va);
+        return it == pages.end() ? nullptr : &it->second;
+    }
+
+    void check_range_locked(Va address, std::size_t size, unsigned need) const {
+        if (size == 0) return;
+        if (size > UINT64_MAX - address) throw MemoryFault(address, need);
+        Va cur = address;
+        const Va end = address + size;
+        while (cur < end) {
+            const Va pva = cur & ~(page_size - 1);
+            const auto* p = find_page_locked(pva);
+            if (!p) throw MemoryFault(cur, need);
+            if (p->rights & Guard) throw MemoryFault(cur, need, true);
+            if ((p->rights & need) != need) throw MemoryFault(cur, need);
+            const Va next = pva + page_size;
+            cur = next < cur ? end : std::min(next, end);
+        }
+    }
+
+    void read_locked(Va address, void* dst, std::size_t size, unsigned need) const {
+        if (size == 0) return;
+        check_range_locked(address, size, need);
+        auto* out = static_cast<std::byte*>(dst);
+        std::size_t done = 0;
+        while (done < size) {
+            const Va cur = address + done;
+            const Va pva = cur & ~(page_size - 1);
+            const std::size_t poff = static_cast<std::size_t>(cur - pva);
+            const std::size_t chunk = std::min(size - done, static_cast<std::size_t>(page_size - poff));
+            const auto* p = find_page_locked(pva);
+            std::memcpy(out + done, p->data + poff, chunk);
+            done += chunk;
+        }
+    }
+
+    void write_locked(Va address, const void* src, std::size_t size) {
+        if (size == 0) return;
+        check_range_locked(address, size, Write);
+        const auto* in = static_cast<const std::byte*>(src);
+        std::size_t done = 0;
+        bool touched_exec = false;
+        while (done < size) {
+            const Va cur = address + done;
+            const Va pva = cur & ~(page_size - 1);
+            const std::size_t poff = static_cast<std::size_t>(cur - pva);
+            const std::size_t chunk = std::min(size - done, static_cast<std::size_t>(page_size - poff));
+            auto* p = find_page_locked(pva);
+            std::memcpy(p->data + poff, in + done, chunk);
+            if (p->rights & Execute) {
+                p->generation = next_gen++;
+                touched_exec = true;
+            }
+            done += chunk;
+        }
+        if (touched_exec) code_rev.fetch_add(1, std::memory_order_release);
+    }
+};
+
+Memory::Memory() : impl_(std::make_unique<Impl>()) {}
+Memory::~Memory() = default;
+
+void Memory::map(Va base, std::size_t size, unsigned rights, MappingOrigin origin) {
+    if ((base & (page_size - 1)) || (size & (page_size - 1)) || size == 0)
+        throw std::invalid_argument("unaligned or empty Memory::map");
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    for (Va off = 0; off < size; off += page_size) {
+        const Va pva = base + off;
+        Impl::Page p{};
+        if (pva < kFlatBytes) {
+            p.data = impl_->flat_storage.data() + pva;
+            std::memset(p.data, 0, page_size);
+        } else {
+            p.owned = std::make_unique<std::byte[]>(page_size);
+            p.data = p.owned.get();
+        }
+        p.rights = rights;
+        p.origin = origin;
+        p.alloc_base = base;
+        p.alloc_rights = rights;
+        p.generation = impl_->next_gen++;
+        auto [it, inserted] = impl_->pages.insert_or_assign(pva, std::move(p));
+        impl_->update_flat_entry(pva, &it->second);
+    }
+    if (rights & Execute) impl_->code_rev.fetch_add(1, std::memory_order_release);
+}
+
+void Memory::map_view(Va base, unsigned rights, std::shared_ptr<MemoryView> view) {
+    if (!view || (base & (page_size - 1))) throw std::invalid_argument("invalid Memory::map_view");
+    const auto span = view->bytes();
+    const std::size_t size = (span.size() + page_size - 1) & ~(page_size - 1);
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    for (std::size_t off = 0; off < size; off += page_size) {
+        const Va pva = base + off;
+        Impl::Page p{};
+        p.data = span.data() + off;
+        p.rights = rights;
+        p.origin = MappingOrigin::MappedView;
+        p.alloc_base = base;
+        p.alloc_rights = rights;
+        p.generation = impl_->next_gen++;
+        p.view = view;
+        p.view_offset = off;
+        auto [it, _] = impl_->pages.insert_or_assign(pva, std::move(p));
+        impl_->update_flat_entry(pva, &it->second);
+    }
+    if (rights & Execute) impl_->code_rev.fetch_add(1, std::memory_order_release);
+}
+
+void Memory::unmap(Va base, std::size_t size) {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    bool touched_exec = false;
+    for (Va off = 0; off < size; off += page_size) {
+        const Va pva = base + off;
+        auto it = impl_->pages.find(pva);
+        if (it != impl_->pages.end()) {
+            if (it->second.rights & Execute) touched_exec = true;
+            impl_->pages.erase(it);
+        }
+        impl_->update_flat_entry(pva, nullptr);
+    }
+    if (touched_exec) impl_->code_rev.fetch_add(1, std::memory_order_release);
+}
+
+unsigned Memory::protect(Va base, std::size_t size, unsigned rights) {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    unsigned old = 0;
+    bool first = true;
+    bool touched_exec = false;
+    for (Va off = 0; off < size; off += page_size) {
+        const Va pva = base + off;
+        auto* p = impl_->find_page_locked(pva);
+        if (!p) throw MemoryFault(pva, None);
+        if (first) {
+            old = p->rights;
+            first = false;
+        }
+        if ((p->rights & Execute) || (rights & Execute)) touched_exec = true;
+        p->rights = rights;
+        p->generation = impl_->next_gen++;
+        impl_->update_flat_entry(pva, p);
+    }
+    if (touched_exec) impl_->code_rev.fetch_add(1, std::memory_order_release);
+    return old;
+}
+
+void Memory::discard(Va base, std::size_t size, DiscardMode mode) {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    for (Va off = 0; off < size; off += page_size) {
+        const Va pva = base + off;
+        auto* p = impl_->find_page_locked(pva);
+        if (!p) continue;
+        std::memset(p->data, 0, page_size);
+        if (mode == DiscardMode::Decommit) p->rights = None;
+        p->generation = impl_->next_gen++;
+        impl_->update_flat_entry(pva, p);
+    }
+    impl_->code_rev.fetch_add(1, std::memory_order_release);
+}
+
+bool Memory::mapped(Va address) const {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    return impl_->find_page_locked(address & ~(page_size - 1)) != nullptr;
+}
+
+unsigned Memory::rights(Va address) const {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    const auto* p = impl_->find_page_locked(address & ~(page_size - 1));
+    return p ? p->rights : None;
+}
+
+MemoryRegion Memory::region(Va address) const {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    const Va pva = address & ~(page_size - 1);
+    const auto* p = impl_->find_page_locked(pva);
+    if (!p) return {pva, pva + page_size, 0, None, MappingOrigin::Internal, None};
+    Va start = pva;
+    while (start >= page_size) {
+        const auto* prev = impl_->find_page_locked(start - page_size);
+        if (!prev || prev->alloc_base != p->alloc_base || prev->rights != p->rights) break;
+        start -= page_size;
+    }
+    Va end = pva + page_size;
+    while (true) {
+        const auto* next = impl_->find_page_locked(end);
+        if (!next || next->alloc_base != p->alloc_base || next->rights != p->rights) break;
+        end += page_size;
+    }
+    return {start, end, p->alloc_base, p->rights, p->origin, p->alloc_rights};
+}
+
+void Memory::read(Va address, void* dst, std::size_t size) const {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    impl_->read_locked(address, dst, size, Read);
+}
+
+void Memory::read_for_update(Va address, void* dst, std::size_t size) const {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    impl_->read_locked(address, dst, size, Read | Write);
+}
+
+void Memory::fetch(Va address, void* dst, std::size_t size) const {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    impl_->read_locked(address, dst, size, Execute);
+}
+
+void Memory::write(Va address, const void* src, std::size_t size) {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    impl_->write_locked(address, src, size);
+}
+
+void Memory::check_write(Va address, std::size_t size) const {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    impl_->check_range_locked(address, size, Write);
+}
+
+void Memory::write_masked(Va address, const void* src, unsigned lane_bytes, unsigned mask) {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    const auto* bytes = static_cast<const std::byte*>(src);
+    for (unsigned lane = 0; mask >> lane; ++lane) {
+        if ((mask >> lane) & 1u) {
+            impl_->check_range_locked(address + lane * lane_bytes, lane_bytes, Write);
+        }
+    }
+    for (unsigned lane = 0; mask >> lane; ++lane) {
+        if ((mask >> lane) & 1u) {
+            impl_->write_locked(address + lane * lane_bytes, bytes + lane * lane_bytes, lane_bytes);
+        }
+    }
+}
+
+void Memory::write_segments(Va base, std::span<const std::uint8_t> src, std::span<const Slice> ranges) {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    for (const auto& r : ranges) impl_->check_range_locked(base + r.offset, r.size, Write);
+    for (const auto& r : ranges) {
+        if (r.size == 8 && r.write_mask != UINT64_MAX) {
+            std::uint64_t cur{}, next{};
+            impl_->read_locked(base + r.offset, &cur, 8, Read | Write);
+            std::memcpy(&next, src.data() + r.offset, 8);
+            const std::uint64_t merged = (cur & ~r.write_mask) | (next & r.write_mask);
+            impl_->write_locked(base + r.offset, &merged, 8);
+        } else {
+            impl_->write_locked(base + r.offset, src.data() + r.offset, r.size);
+        }
+    }
+}
+
+void Memory::read_segments(Va base, std::span<std::uint8_t> dst, std::span<const Slice> ranges) const {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    for (const auto& r : ranges) impl_->check_range_locked(base + r.offset, r.size, Read);
+    for (const auto& r : ranges) impl_->read_locked(base + r.offset, dst.data() + r.offset, r.size, Read);
+}
+
+std::uint64_t Memory::atomic_update(Va address, std::size_t bytes,
+                                    const std::function<std::uint64_t(std::uint64_t)>& transform) {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    std::uint64_t cur = 0;
+    impl_->read_locked(address, &cur, bytes, Read | Write);
+    const std::uint64_t next = transform(cur);
+    impl_->write_locked(address, &next, bytes);
+    return cur;
+}
+
+Memory::Pair Memory::compare_exchange_pair(Va address, unsigned bytes, Pair expected, Pair replacement) {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    Pair cur{};
+    impl_->read_locked(address, cur.data(), bytes, Read | Write);
+    const bool eq = (bytes == 8) ? (cur[0] == expected[0]) : (cur == expected);
+    const Pair to_write = eq ? replacement : cur;
+    impl_->write_locked(address, to_write.data(), bytes);
+    return cur;
+}
+
+void Memory::flush_line(Va address) {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    impl_->check_range_locked(address, 1, Read);
+    if (auto* p = impl_->find_page_locked(address & ~(page_size - 1))) {
+        p->generation = impl_->next_gen++;
+        impl_->code_rev.fetch_add(1, std::memory_order_release);
+    }
+}
+
+CodePage Memory::code_page(Va address) const {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    const auto* p = impl_->find_page_locked(address & ~(page_size - 1));
+    if (!p) return {};
+    return {p->generation, p->origin};
+}
+
+const std::atomic<Va>& Memory::code_revision() const noexcept { return impl_->code_rev; }
+
+void Memory::order_accesses() {
+    if (!impl_->ordered_mode.exchange(true, std::memory_order_acq_rel)) {
+        impl_->code_rev.fetch_add(1, std::memory_order_release);
+    }
+}
+
+bool Memory::ordered() const noexcept { return impl_->ordered_mode.load(std::memory_order_acquire); }
+
+void Memory::flush(Va base, std::size_t size) {
+    std::lock_guard<host::VmMutex> lock(impl_->mutex);
+    for (Va off = 0; off < size; off += page_size) {
+        if (auto* p = impl_->find_page_locked((base + off) & ~(page_size - 1))) {
+            p->generation = impl_->next_gen++;
+        }
+    }
+    impl_->code_rev.fetch_add(1, std::memory_order_release);
+}
+
+Memory::Batch::Batch(Memory& memory) : memory_(memory), lock_(memory.impl_->mutex, std::defer_lock) {}
+
+void Memory::Batch::read(Va address, void* dst, std::size_t size, bool update) {
+    if (!lock_) lock_.lock();
+    memory_.impl_->read_locked(address, dst, size, update ? (Read | Write) : Read);
+}
+
+void Memory::Batch::write(Va address, const void* src, std::size_t size) {
+    if (!lock_) lock_.lock();
+    memory_.impl_->write_locked(address, src, size);
+}
+
+std::byte* Memory::Batch::read_page(Va address, void* dst, std::size_t size, bool update) {
+    read(address, dst, size, update);
+    const Va pva = address & ~(page_size - 1);
+    if ((address - pva) + size > page_size) return nullptr;
+    auto* p = memory_.impl_->find_page_locked(pva);
+    if (!p || p->view || (p->rights & Guard)) return nullptr;
+    return p->data;
+}
+
+std::byte* Memory::Batch::write_page(Va address, const void* src, std::size_t size) {
+    write(address, src, size);
+    const Va pva = address & ~(page_size - 1);
+    if ((address - pva) + size > page_size) return nullptr;
+    auto* p = memory_.impl_->find_page_locked(pva);
+    if (!p || p->view || (p->rights & (Guard | Execute))) return nullptr;
+    return p->data;
+}
+
+Memory::ReadWindow Memory::try_read_window(Va base, std::size_t size) const {
+    std::unique_lock<host::VmMutex> guard(impl_->mutex);
+    if (size == 0 || (base & (page_size - 1)) + size > page_size) return {};
+    const auto* p = impl_->find_page_locked(base & ~(page_size - 1));
+    if (!p || (p->rights & Guard) || !(p->rights & Read)) return {};
+    const std::size_t off = static_cast<std::size_t>(base & (page_size - 1));
+    return {std::move(guard), std::span<const std::byte>(p->data + off, size)};
+}
+
+Memory::CallSlot Memory::try_call_slot(Va address, Va code, Va generation) {
+    std::unique_lock<host::VmMutex> guard(impl_->mutex);
+    if ((address & (page_size - 1)) > page_size - 8) return {};
+    const auto* cp = impl_->find_page_locked(code & ~(page_size - 1));
+    if (!cp || cp->generation != generation) return {};
+    auto* p = impl_->find_page_locked(address & ~(page_size - 1));
+    if (!p || p->view || (p->rights & (Guard | Execute)) || (p->rights & (Read | Write)) != (Read | Write))
+        return {};
+    return {std::move(guard), p->data + (address & (page_size - 1))};
+}
+
+FlatView Memory::flat() const {
+    return {impl_->flat_storage.data(), impl_->flat_table.data()};
+}
+
+FlatView Memory::checked() {
+    static const std::vector<std::uint8_t> zeros(kFlatTablePages, 0);
+    return {nullptr, zeros.data()};
+}
+
+} // namespace transmute::win64
+
+// ============================================================================
+// Part 2: Corpus, ARM64 Static Metrics, Relocation-Normalized Hash & Disasm
+// ============================================================================
+
+namespace {
+
+using namespace transmute::win64;
+
+constexpr Va kGuestCodeBase = 0x00100000ULL;
+constexpr Va kGuestTarget1 = 0x00101000ULL;
+constexpr Va kGuestTarget2 = 0x00102000ULL;
+constexpr Va kGuestTarget3 = 0x00103000ULL;
+constexpr Va kGuestStackBase = 0x00200000ULL;
+constexpr std::size_t kGuestStackSize = 0x4000u;
+constexpr Va kGuestInitialRsp = 0x00202000ULL;
+constexpr Va kGuestDataBase = 0x00300000ULL;
+constexpr std::size_t kGuestDataSize = 0x4000u;
+constexpr Va kGuestSrcPtr = 0x00300000ULL;
+constexpr Va kGuestDstPtr = 0x00301000ULL;
+constexpr Va kGuestAuxPtr = 0x00302000ULL;
+
+struct CorpusCase {
+    std::string name;
+    std::string category;
+    std::string description;
+    std::vector<std::uint8_t> bytes;
+    Va budget{64};
+    bool is_loop{false};
+    std::function<void(Cpu&, Memory&)> setup{};
+};
+
+struct HelperCounts {
+    std::uint32_t vector_io{};
+    std::uint32_t commit_fp{};
+    std::uint32_t slow_mem{};
+    std::uint32_t other{};
+
+    std::uint32_t total() const noexcept { return vector_io + commit_fp + slow_mem + other; }
+};
+
+struct StaticMetrics {
+    std::size_t guest_bytes{};
+    std::size_t guest_insns{};
+    std::size_t hot_words{};
+    std::size_t cold_words{};
+    std::size_t total_words{};
+    std::size_t linked_hot_words{};
+    std::size_t linked_cold_words{};
+    std::size_t linked_total_words{};
+    bool lowered_as_loop{};
+    HelperCounts helpers{};
+    std::uint64_t code_hash{};
+};
+
+enum class ExecStatus { Skipped, Pass, Mismatch, UnsupportedA64, RuntimeError };
+
+struct DiffResult {
+    ExecStatus status{ExecStatus::Skipped};
+    std::uint64_t jit_retired{};
+    std::uint64_t a64_steps{};
+    HelperCounts dyn_helpers{};
+    std::string detail;
+};
+
+struct ModeReport {
+    bool ordered{};
+    StaticMetrics metrics{};
+    DiffResult diff{};
+    std::vector<std::uint32_t> words;
+    std::vector<std::uint32_t> linked_words;
+};
+
+struct BlockReport {
+    std::string name;
+    std::string category;
+    std::string description;
+    std::vector<Decoded> decoded;
+    std::vector<std::uint8_t> raw_bytes;
+    std::vector<ModeReport> modes;
+};
+
+const char* op_name(Op op) {
+    switch (op) {
+    case Op::Nop: return "NOP";
+    case Op::Mov: return "MOV";
+    case Op::Movzx: return "MOVZX";
+    case Op::Movsx: return "MOVSX";
+    case Op::Lea: return "LEA";
+    case Op::Xchg: return "XCHG";
+    case Op::Add: return "ADD";
+    case Op::Adc: return "ADC";
+    case Op::Sub: return "SUB";
+    case Op::Sbb: return "SBB";
+    case Op::Cmp: return "CMP";
+    case Op::Test: return "TEST";
+    case Op::And: return "AND";
+    case Op::Or: return "OR";
+    case Op::Xor: return "XOR";
+    case Op::Not: return "NOT";
+    case Op::Neg: return "NEG";
+    case Op::Inc: return "INC";
+    case Op::Dec: return "DEC";
+    case Op::Imul: return "IMUL";
+    case Op::Mul: return "MUL";
+    case Op::Div: return "DIV";
+    case Op::Idiv: return "IDIV";
+    case Op::Shl: return "SHL";
+    case Op::Shr: return "SHR";
+    case Op::Sar: return "SAR";
+    case Op::Rol: return "ROL";
+    case Op::Ror: return "ROR";
+    case Op::Push: return "PUSH";
+    case Op::Pop: return "POP";
+    case Op::Call: return "CALL";
+    case Op::Ret: return "RET";
+    case Op::Jmp: return "JMP";
+    case Op::Jcc: return "JCC";
+    case Op::Setcc: return "SETCC";
+    case Op::Cmov: return "CMOV";
+    case Op::Leave: return "LEAVE";
+    case Op::Pushf: return "PUSHF";
+    case Op::Popf: return "POPF";
+    case Op::Simd: return "SIMD";
+    case Op::X87: return "X87";
+    default: return "OP";
+    }
+}
+
+const char* status_name(ExecStatus s) {
+    switch (s) {
+    case ExecStatus::Skipped: return "SKIP";
+    case ExecStatus::Pass: return "PASS";
+    case ExecStatus::Mismatch: return "FAIL";
+    case ExecStatus::UnsupportedA64: return "UNSUP_A64";
+    case ExecStatus::RuntimeError: return "ERR";
+    }
+    return "?";
+}
+
+std::string json_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (static_cast<unsigned char>(c) < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
+                out += buf;
+            } else {
+                out += c;
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+std::string hex64(std::uint64_t v) {
+    std::ostringstream os;
+    os << std::hex << std::setw(16) << std::setfill('0') << v;
+    return os.str();
+}
+
+std::vector<std::uint8_t> parse_hex_bytes(std::string_view input) {
+    std::vector<std::uint8_t> out;
+    int hi = -1;
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        const char c = input[i];
+        if (std::isspace(static_cast<unsigned char>(c)) || c == ',' || c == '_' || c == '-') continue;
+        if (c == '0' && i + 1 < input.size() && (input[i + 1] == 'x' || input[i + 1] == 'X')) {
+            ++i;
+            continue;
+        }
+        int v = -1;
+        if (c >= '0' && c <= '9') v = c - '0';
+        else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+        else throw std::runtime_error(std::string("invalid hex character: ") + c);
+        if (hi < 0) hi = v;
+        else {
+            out.push_back(static_cast<std::uint8_t>((hi << 4) | v));
+            hi = -1;
+        }
+    }
+    if (hi >= 0) throw std::runtime_error("odd number of hex digits in --hex input");
+    if (out.empty()) throw std::runtime_error("empty --hex input");
+    return out;
+}
+
+std::pair<std::size_t, std::size_t> split_hot_cold(std::span<const std::uint32_t> words) {
+    if (words.empty()) return {0, 0};
+    constexpr std::uint32_t kRet = 0xd65f03c0u;
+    std::size_t start_off = 0;
+    std::size_t scan_from = 0;
+    if ((words[0] & 0xffff0000u) == jit::chain_meta_magic) {
+        // Linked block: word 0 is metadata, not an emitted ARM64 instruction.
+        start_off = 1;
+        scan_from = 1;
+    } else if (words.size() > 12 && words[0] == 0xa9b77bfdu &&
+               (words[12] & 0xfc000000u) == 0x14000000u) {
+        // Standalone Emitter wrapper: word 12 branches over the wrapper epilogue to chain_body.
+        std::int32_t imm26 = static_cast<std::int32_t>(words[12] & 0x03ffffffu);
+        if (imm26 & (1 << 25)) imm26 |= ~0x03ffffff;
+        const auto target = static_cast<std::int64_t>(12) + imm26;
+        if (target > 12 && static_cast<std::size_t>(target) < words.size()) {
+            scan_from = static_cast<std::size_t>(target);
+        }
+    }
+    for (std::size_t i = scan_from; i < words.size(); ++i) {
+        if (words[i] == kRet) {
+            const std::size_t hot = (i + 1) - start_off;
+            const std::size_t total = words.size() - start_off;
+            return {hot, total - hot};
+        }
+    }
+    return {words.size() - start_off, 0};
+}
+
+HelperCounts count_helpers(std::span<const std::uint32_t> words) {
+    HelperCounts h{};
+    constexpr std::uint32_t kBlrX16 = 0xd63f0200u;
+    constexpr std::size_t kFlatSlowBegin = offsetof(jit::Frame, flat_slow);
+    constexpr std::size_t kFlatSlowEnd = kFlatSlowBegin + sizeof(jit::Frame::flat_slow);
+
+    for (std::size_t i = 1; i < words.size(); ++i) {
+        if (words[i] != kBlrX16) continue;
+        // Look back up to 2 instructions for `ldr x16, [xRn, #imm]`
+        bool classified = false;
+        for (std::size_t back = 1; back <= 2 && i >= back; ++back) {
+            const std::uint32_t prev = words[i - back];
+            if ((prev & 0xffc0001fu) == 0xf9400010u) {
+                const std::size_t byte_off = static_cast<std::size_t>((prev >> 10) & 0xfffu) * 8u;
+                if (byte_off == offsetof(jit::Frame, vector_io)) {
+                    ++h.vector_io;
+                } else if (byte_off == offsetof(jit::Frame, fp_status)) {
+                    ++h.commit_fp;
+                } else if (byte_off == offsetof(jit::Frame, load) ||
+                           byte_off == offsetof(jit::Frame, store) ||
+                           (byte_off >= kFlatSlowBegin && byte_off < kFlatSlowEnd)) {
+                    ++h.slow_mem;
+                } else {
+                    ++h.other;
+                }
+                classified = true;
+                break;
+            }
+        }
+        if (!classified) ++h.other;
+    }
+    return h;
+}
+
+// Deterministic relocation-normalized FNV-1a 64-bit hash over emitted A64 words.
+// Any MOVZ/MOVK sequence materializing a guest code VA inside [code_base, code_base + 0x10000)
+// is canonicalized to a base-relative offset so relocating a block keeps the same hash.
+std::uint64_t hash_normalized_a64(std::span<const std::uint32_t> words, Va code_base) {
+    constexpr std::uint64_t kOffsetBasis = 14695981039346656037ULL;
+    constexpr std::uint64_t kPrime = 1099511628211ULL;
+    std::uint64_t h = kOffsetBasis;
+    auto mix = [&](std::uint64_t v) {
+        for (int b = 0; b < 8; ++b) {
+            h ^= (v >> (b * 8)) & 0xffu;
+            h *= kPrime;
+        }
+    };
+    auto mix32 = [&](std::uint32_t w) {
+        for (int b = 0; b < 4; ++b) {
+            h ^= (w >> (b * 8)) & 0xffu;
+            h *= kPrime;
+        }
+    };
+
+    std::size_t i = 0;
+    if (!words.empty() && (words[0] & 0xffff0000u) == jit::chain_meta_magic) {
+        mix32(words[0]);
+        i = 1;
+    }
+    while (i < words.size()) {
+        const std::uint32_t w = words[i];
+        // Check for MOVZ Xd, #imm16, LSL #(hw*16): 0xd2800000 (mask 0xff800000)
+        if ((w & 0xff800000u) == 0xd2800000u) {
+            const std::uint32_t rd = w & 31u;
+            const std::uint32_t hw = (w >> 21) & 3u;
+            std::uint64_t imm = static_cast<std::uint64_t>((w >> 5) & 0xffffu) << (hw * 16u);
+            std::size_t j = i + 1;
+            while (j < words.size()) {
+                const std::uint32_t kw = words[j];
+                // MOVK Xd, #imm16, LSL #(hw*16): 0xf2800000 (mask 0xff800000)
+                if ((kw & 0xff800000u) == 0xf2800000u && (kw & 31u) == rd) {
+                    const std::uint32_t khw = (kw >> 21) & 3u;
+                    const std::uint64_t kimm = static_cast<std::uint64_t>((kw >> 5) & 0xffffu) << (khw * 16u);
+                    imm = (imm & ~(0xffffULL << (khw * 16u))) | kimm;
+                    ++j;
+                } else {
+                    break;
+                }
+            }
+            if (imm >= code_base && imm < code_base + 0x10000ULL) {
+                // Canonical relocation token: tag + rd + (imm - code_base)
+                mix(0x52454c4f43000000ULL | rd);
+                mix(imm - code_base);
+                i = j;
+                continue;
+            }
+        }
+        mix32(w);
+        ++i;
+    }
+    return h;
+}
+
+std::vector<Decoded> decode_block_bytes(Memory& mem, Va start_rip, std::span<const std::uint8_t> bytes) {
+    mem.write(start_rip, bytes.data(), bytes.size());
+    std::vector<Decoded> out;
+    Va rip = start_rip;
+    const Va end = start_rip + bytes.size();
+    while (rip < end) {
+        Decoded d = decode(mem, rip);
+        if (d.next <= rip || d.next > end) {
+            throw std::runtime_error("decoded instruction crosses end of block byte stream");
+        }
+        if (!jit::supported(d)) {
+            std::ostringstream os;
+            os << "instruction at 0x" << std::hex << rip << " (op=" << op_name(d.op)
+               << ") is not supported by win64::jit";
+            throw std::runtime_error(os.str());
+        }
+        out.push_back(d);
+        rip = d.next;
+    }
+    return out;
+}
+
+void init_baseline_state(Cpu& cpu, Memory& mem) {
+    cpu = Cpu{};
+    cpu.rip = kGuestCodeBase;
+    cpu.rflags = 0x202; // IF | reserved bit 1
+    cpu.mxcsr = 0x1f80;
+    cpu.gpr[Rax] = 0x0123456789abcdefULL;
+    cpu.gpr[Rcx] = 0x0000000000000003ULL;
+    cpu.gpr[Rdx] = 0x0000000010203040ULL;
+    cpu.gpr[Rbx] = kGuestAuxPtr;
+    cpu.gpr[Rsp] = kGuestInitialRsp;
+    cpu.gpr[Rbp] = kGuestInitialRsp + 0x100;
+    cpu.gpr[Rsi] = kGuestSrcPtr;
+    cpu.gpr[Rdi] = kGuestDstPtr;
+    cpu.gpr[R8]  = 0x0000000000000055ULL;
+    cpu.gpr[R9]  = 0x00000000000000aaULL;
+    cpu.gpr[R10] = 0x1122334455667788ULL;
+    cpu.gpr[R11] = 0xfedcba9876543210ULL;
+    cpu.gpr[R12] = 0x0000000000001000ULL;
+    cpu.gpr[R13] = 0x0000000000002000ULL;
+    cpu.gpr[R14] = 0x0000000000003000ULL;
+    cpu.gpr[R15] = 0x0000000000004000ULL;
+
+    // Populate XMM0..7 and YMM_HI0..7 with clean finite floats/doubles & test byte patterns.
+    auto set_f32x4 = [](std::uint8_t dst[16], float a, float b, float c, float d) {
+        const float vals[4]{a, b, c, d};
+        std::memcpy(dst, vals, 16);
+    };
+    auto set_f64x2 = [](std::uint8_t dst[16], double a, double b) {
+        const double vals[2]{a, b};
+        std::memcpy(dst, vals, 16);
+    };
+    set_f32x4(cpu.xmm[0], 1.5f, -2.25f, 3.75f, 4.125f);
+    set_f32x4(cpu.ymm_hi[0], 5.5f, -6.25f, 7.75f, 8.125f);
+    set_f32x4(cpu.xmm[1], 2.0f, 3.0f, -1.5f, 0.5f);
+    set_f32x4(cpu.ymm_hi[1], -0.5f, 1.25f, 2.5f, -3.5f);
+    set_f64x2(cpu.xmm[2], 3.25, -4.5);
+    set_f64x2(cpu.ymm_hi[2], 1.75, 2.25);
+    set_f64x2(cpu.xmm[3], -2.5, 6.0);
+    set_f64x2(cpu.ymm_hi[3], 4.0, -1.25);
+    set_f64x2(cpu.xmm[4], -10.0, 1.0);
+    set_f64x2(cpu.ymm_hi[4], 0.5, -0.5);
+
+    // Map guest code (RWX during setup, then protected RX), target pages, stack (RW), data (RW).
+    mem.map(kGuestCodeBase, 0x4000, Read | Write | Execute);
+    mem.map(kGuestStackBase, kGuestStackSize, Read | Write);
+    mem.map(kGuestDataBase, kGuestDataSize, Read | Write);
+
+    // Deterministic non-zero data pattern in [kGuestSrcPtr, kGuestSrcPtr + 0x1000)
+    std::array<std::uint8_t, 256> src_bytes{};
+    for (std::size_t i = 0; i < src_bytes.size(); ++i) {
+        src_bytes[i] = static_cast<std::uint8_t>((i * 37u + 13u) & 0xffu);
+    }
+    mem.write(kGuestSrcPtr, src_bytes.data(), src_bytes.size());
+
+    // Pre-populate destination page with distinct pattern so partial overwrites are verified
+    std::array<std::uint8_t, 256> dst_bytes{};
+    for (std::size_t i = 0; i < dst_bytes.size(); ++i) {
+        dst_bytes[i] = static_cast<std::uint8_t>((0xa5u ^ (i * 17u)) & 0xffu);
+    }
+    mem.write(kGuestDstPtr, dst_bytes.data(), dst_bytes.size());
+
+    // Place canonical jump/call targets in [rdi + rcx*8], [rdi + 0x18], and stack return slots.
+    const Va t1 = kGuestTarget1;
+    const Va t2 = kGuestTarget2;
+    const Va t3 = kGuestTarget3;
+    mem.write(kGuestDstPtr + 3 * 8, &t2, 8);
+    mem.write(kGuestDstPtr + 0x18, &t3, 8);
+    const Va saved_rbx = 0x0000cafe0000babeULL;
+    mem.write(kGuestInitialRsp + 0x20, &saved_rbx, 8);
+    mem.write(kGuestInitialRsp + 0x28, &t1, 8);
+}
+
+// ============================================================================
+// Part 3: Differential Execution via transmute::ReferenceEngine
+// ============================================================================
+
+struct alignas(4096) PageAlignedCpu {
+    Cpu cpu{};
+    std::byte pad[4096 - (sizeof(Cpu) % 4096)]{};
+};
+
+struct alignas(4096) PageAlignedFrame {
+    jit::Frame frame{};
+    std::byte pad[4096 - (sizeof(jit::Frame) % 4096)]{};
+};
+
+struct alignas(4096) PageAlignedX87Table {
+    std::array<std::uint64_t, x87::count> entries{};
+    std::byte pad[4096 - ((sizeof(std::uint64_t) * x87::count) % 4096)]{};
+};
+
+std::string compare_state(const Cpu& ref, const Cpu& got, const Memory& mem_ref, const Memory& mem_jit) {
+    static constexpr const char* kGprNames[16] = {
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+        "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"
+    };
+    std::ostringstream diff;
+    for (unsigned i = 0; i < 16; ++i) {
+        if (ref.gpr[i] != got.gpr[i]) {
+            diff << kGprNames[i] << " ref=0x" << std::hex << ref.gpr[i] << " jit=0x" << got.gpr[i];
+            return diff.str();
+        }
+    }
+    if (ref.rip != got.rip) {
+        diff << "rip ref=0x" << std::hex << ref.rip << " jit=0x" << got.rip;
+        return diff.str();
+    }
+    if (ref.rflags != got.rflags) {
+        diff << "rflags ref=0x" << std::hex << ref.rflags << " jit=0x" << got.rflags;
+        return diff.str();
+    }
+    if (ref.mxcsr != got.mxcsr) {
+        diff << "mxcsr ref=0x" << std::hex << ref.mxcsr << " jit=0x" << got.mxcsr;
+        return diff.str();
+    }
+    for (unsigned i = 0; i < 16; ++i) {
+        if (std::memcmp(ref.xmm[i], got.xmm[i], 16) != 0) {
+            std::uint64_t rl{}, rh{}, gl{}, gh{};
+            std::memcpy(&rl, ref.xmm[i], 8);
+            std::memcpy(&rh, ref.xmm[i] + 8, 8);
+            std::memcpy(&gl, got.xmm[i], 8);
+            std::memcpy(&gh, got.xmm[i] + 8, 8);
+            diff << "xmm" << std::dec << i << " ref=" << hex64(rh) << "_" << hex64(rl)
+                 << " jit=" << hex64(gh) << "_" << hex64(gl);
+            return diff.str();
+        }
+        if (std::memcmp(ref.ymm_hi[i], got.ymm_hi[i], 16) != 0) {
+            std::uint64_t rl{}, rh{}, gl{}, gh{};
+            std::memcpy(&rl, ref.ymm_hi[i], 8);
+            std::memcpy(&rh, ref.ymm_hi[i] + 8, 8);
+            std::memcpy(&gl, got.ymm_hi[i], 8);
+            std::memcpy(&gh, got.ymm_hi[i] + 8, 8);
+            diff << "ymm_hi" << std::dec << i << " ref=" << hex64(rh) << "_" << hex64(rl)
+                 << " jit=" << hex64(gh) << "_" << hex64(gl);
+            return diff.str();
+        }
+    }
+
+    auto cmp_region = [&](Va base, std::size_t size, const char* label) -> std::string {
+        std::vector<std::uint8_t> a(size), b(size);
+        mem_ref.read(base, a.data(), size);
+        mem_jit.read(base, b.data(), size);
+        for (std::size_t i = 0; i < size; ++i) {
+            if (a[i] != b[i]) {
+                std::ostringstream os;
+                os << label << "[0x" << std::hex << (base + i) << "] ref=0x"
+                   << static_cast<unsigned>(a[i]) << " jit=0x" << static_cast<unsigned>(b[i]);
+                return os.str();
+            }
+        }
+        return {};
+    };
+    if (auto m = cmp_region(kGuestStackBase, kGuestStackSize, "stack"); !m.empty()) return m;
+    if (auto m = cmp_region(kGuestDataBase, kGuestDataSize, "data"); !m.empty()) return m;
+    return {};
+}
+
+DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t> words,
+                            bool force_checked) {
+    DiffResult res{};
+
+    Memory mem_jit, mem_ref;
+    auto cpu_box = std::make_unique<PageAlignedCpu>();
+    Cpu cpu_ref{};
+
+    init_baseline_state(cpu_box->cpu, mem_jit);
+    init_baseline_state(cpu_ref, mem_ref);
+    if (tc.setup) {
+        tc.setup(cpu_box->cpu, mem_jit);
+        tc.setup(cpu_ref, mem_ref);
+    }
+
+    mem_jit.write(kGuestCodeBase, tc.bytes.data(), tc.bytes.size());
+    mem_ref.write(kGuestCodeBase, tc.bytes.data(), tc.bytes.size());
+    mem_jit.protect(kGuestCodeBase, 0x4000, Read | Execute);
+    mem_ref.protect(kGuestCodeBase, 0x4000, Read | Execute);
+
+    std::exception_ptr jit_error;
+    jit::Frame real_frame = jit::frame(mem_jit, jit_error, tc.budget);
+    auto frame_box = std::make_unique<PageAlignedFrame>();
+    frame_box->frame = real_frame;
+    frame_box->frame.failed = 0;
+    frame_box->frame.budget = tc.budget;
+
+    // A64 guest virtual address layout inside ReferenceEngine
+    constexpr std::uint64_t kA64CodeVa    = 0x0000000100000000ULL;
+    constexpr std::uint64_t kA64ArenaVa   = 0x0000000110000000ULL;
+    constexpr std::uint64_t kA64CpuVa     = 0x0000000120000000ULL;
+    constexpr std::uint64_t kA64FrameVa   = 0x0000000120010000ULL;
+    constexpr std::uint64_t kA64X87TabVa  = 0x0000000120020000ULL;
+    constexpr std::uint64_t kA64FlatTabVa = 0x0000000200000000ULL;
+    constexpr std::uint64_t kA64FlatMemVa = 0x0000000300000000ULL;
+
+    const std::size_t code_bytes_padded =
+        std::max<std::size_t>(4096, ((words.size() * 4u) + 4095u) & ~std::size_t{4095u});
+    std::vector<std::uint8_t> code_buf(code_bytes_padded, 0);
+    std::memcpy(code_buf.data(), words.data(), words.size() * 4u);
+
+    transmute::ReferenceEngine engine(transmute::ExecutionStart{kA64CodeVa, 256 * 1024});
+    engine.set_instruction_limit(2'000'000);
+    engine.map_external_memory(kA64CodeVa, code_buf.data(), code_buf.size(), false);
+    engine.set_memory_access(kA64CodeVa, true, false, true);
+
+    // Map Cpu & Frame directly into ReferenceEngine's address space.
+    engine.map_external_memory(kA64CpuVa, reinterpret_cast<std::uint8_t*>(cpu_box.get()), 4096, true);
+    engine.map_external_memory(kA64FrameVa, reinterpret_cast<std::uint8_t*>(frame_box.get()), 4096, true);
+
+    // Map flat_table and flat_storage into ReferenceEngine so inline flat_access executes natively!
+    const FlatView fv = mem_jit.flat();
+    const std::uint8_t* tab_ptr = force_checked ? Memory::checked().table : fv.table;
+    engine.map_external_memory(kA64FlatTabVa, const_cast<std::uint8_t*>(tab_ptr), kFlatTablePages, false);
+    engine.map_external_memory(kA64FlatMemVa, reinterpret_cast<std::uint8_t*>(fv.base), kFlatBytes, true);
+    frame_box->frame.flat_table = reinterpret_cast<const std::uint8_t*>(kA64FlatTabVa);
+    frame_box->frame.flat_base = reinterpret_cast<std::byte*>(kA64FlatMemVa);
+
+    // Map JitArena containing flat_slow[0..11] into ReferenceEngine.
+    std::byte* arena_host_base = nullptr;
+    std::size_t arena_cap = 0;
+    std::size_t first_off = 0;
+    if (find_arena_for_ptr(real_frame.flat_slow[0], arena_host_base, arena_cap, first_off)) {
+        engine.map_external_memory(kA64ArenaVa, reinterpret_cast<std::uint8_t*>(arena_host_base),
+                                   arena_cap, false);
+        engine.set_memory_access(kA64ArenaVa, true, false, true);
+        for (std::size_t k = 0; k < real_frame.flat_slow.size(); ++k) {
+            std::byte* b = nullptr;
+            std::size_t c = 0, off = 0;
+            if (find_arena_for_ptr(real_frame.flat_slow[k], b, c, off) && b == arena_host_base) {
+                frame_box->frame.flat_slow[k] = reinterpret_cast<const void*>(kA64ArenaVa + off);
+            }
+        }
+    }
+
+    // Register C++ helper trampolines in ReferenceEngine's synthetic guest-call window.
+    auto sync_to_real = [&]() {
+        std::memcpy(real_frame.vector_scratch, frame_box->frame.vector_scratch,
+                    sizeof(real_frame.vector_scratch));
+        real_frame.failed = frame_box->frame.failed;
+    };
+    auto sync_from_real = [&]() {
+        std::memcpy(frame_box->frame.vector_scratch, real_frame.vector_scratch,
+                    sizeof(real_frame.vector_scratch));
+        frame_box->frame.failed = real_frame.failed;
+    };
+
+    const auto load_cb = engine.register_guest_call(
+        [&](transmute::CpuState& s, transmute::GuestMemory&) {
+            ++res.dyn_helpers.slow_mem;
+            sync_to_real();
+            s.x[0] = real_frame.load(&real_frame, s.x[1], static_cast<unsigned>(s.x[2]));
+            sync_from_real();
+        });
+    const auto store_cb = engine.register_guest_call(
+        [&](transmute::CpuState& s, transmute::GuestMemory&) {
+            ++res.dyn_helpers.slow_mem;
+            sync_to_real();
+            real_frame.store(&real_frame, s.x[1], s.x[2], static_cast<unsigned>(s.x[3]));
+            sync_from_real();
+        });
+    const auto flags_cb = engine.register_guest_call(
+        [&](transmute::CpuState& s, transmute::GuestMemory&) {
+            ++res.dyn_helpers.other;
+            s.x[0] = real_frame.flags(s.x[0], static_cast<unsigned>(s.x[1]), s.x[2], s.x[3], s.x[4]);
+        });
+    const auto test_cb = engine.register_guest_call(
+        [&](transmute::CpuState& s, transmute::GuestMemory&) {
+            ++res.dyn_helpers.other;
+            s.x[0] = real_frame.test(s.x[0], static_cast<std::uint8_t>(s.x[1])) ? 1ULL : 0ULL;
+        });
+    const auto vector_io_cb = engine.register_guest_call(
+        [&](transmute::CpuState& s, transmute::GuestMemory&) {
+            ++res.dyn_helpers.vector_io;
+            sync_to_real();
+            jit::vector_memory(&real_frame, s.x[1], static_cast<unsigned>(s.x[2]), s.x[3]);
+            sync_from_real();
+        });
+    const auto fp_status_cb = engine.register_guest_call(
+        [&](transmute::CpuState& s, transmute::GuestMemory& a64_mem) {
+            ++res.dyn_helpers.commit_fp;
+            sync_to_real();
+            alignas(16) std::uint8_t result_buf[128]{};
+            const std::uint64_t res_va = s.x[4];
+            std::size_t copy_len = 128;
+            // Probe readable bytes on the A64 stack in case SP is near stack_top.
+            const auto [stack_lo, stack_hi] = engine.stack_bounds();
+            if (res_va >= stack_lo && res_va < stack_hi) {
+                copy_len = std::min<std::size_t>(128, static_cast<std::size_t>(stack_hi - res_va));
+            }
+            a64_mem.read_bytes(res_va, std::span<std::uint8_t>(result_buf, copy_len));
+            jit::commit_fp(&real_frame, &cpu_box->cpu, static_cast<unsigned>(s.x[2]),
+                           static_cast<unsigned>(s.x[3]), result_buf);
+            a64_mem.write_bytes(res_va, std::span<const std::uint8_t>(result_buf, copy_len));
+            sync_from_real();
+        });
+    const auto divide_cb = engine.register_guest_call(
+        [&](transmute::CpuState& s, transmute::GuestMemory&) {
+            ++res.dyn_helpers.other;
+            sync_to_real();
+            jit::divide_wide(&real_frame, &cpu_box->cpu, static_cast<unsigned>(s.x[2]), s.x[3]);
+            sync_from_real();
+        });
+    const auto atomic_cb = engine.register_guest_call(
+        [&](transmute::CpuState& s, transmute::GuestMemory&) {
+            ++res.dyn_helpers.other;
+            sync_to_real();
+            s.x[0] = jit::atomic_update(&real_frame, s.x[1], static_cast<unsigned>(s.x[2]),
+                                        s.x[3], s.x[4], s.x[5]);
+            sync_from_real();
+        });
+    const auto trap_cb = engine.register_guest_call(
+        [&](transmute::CpuState& s, transmute::GuestMemory&) {
+            ++res.dyn_helpers.other;
+            sync_to_real();
+            jit::guest_trap(&real_frame, &cpu_box->cpu, static_cast<unsigned>(s.x[2]));
+            sync_from_real();
+        });
+    const auto timestamp_cb = engine.register_guest_call(
+        [&](transmute::CpuState& s, transmute::GuestMemory&) {
+            ++res.dyn_helpers.other;
+            s.x[0] = read_tsc();
+        });
+    const auto flush_cb = engine.register_guest_call(
+        [&](transmute::CpuState& s, transmute::GuestMemory&) {
+            ++res.dyn_helpers.other;
+            sync_to_real();
+            jit::flush_line(&real_frame, s.x[1]);
+            sync_from_real();
+        });
+    const auto compare_pair_cb = engine.register_guest_call(
+        [&](transmute::CpuState& s, transmute::GuestMemory&) {
+            ++res.dyn_helpers.other;
+            sync_to_real();
+            const auto pair = jit::compare_pair(&real_frame, s.x[1], static_cast<unsigned>(s.x[2]),
+                                                s.x[3], s.x[4], s.x[5], s.x[6], s.x[7]);
+            s.x[0] = pair[0];
+            s.x[1] = pair[1];
+            sync_from_real();
+        });
+    const auto probe_stack_cb = engine.register_guest_call(
+        [&](transmute::CpuState& s, transmute::GuestMemory&) {
+            ++res.dyn_helpers.other;
+            sync_to_real();
+            jit::probe_stack(&real_frame, s.x[1]);
+            sync_from_real();
+        });
+
+    auto x87_tab = std::make_unique<PageAlignedX87Table>();
+    const auto* host_x87 = jit::x87_entries();
+    for (std::size_t idx = 0; idx < x87::count; ++idx) {
+        x87_tab->entries[idx] = engine.register_guest_call(
+            [&, idx, host_x87](transmute::CpuState& s, transmute::GuestMemory&) {
+                ++res.dyn_helpers.other;
+                sync_to_real();
+                host_x87[idx](&real_frame, &cpu_box->cpu, s.x[2], static_cast<unsigned>(s.x[3]));
+                sync_from_real();
+            });
+    }
+    engine.map_external_memory(kA64X87TabVa, reinterpret_cast<std::uint8_t*>(x87_tab.get()), 4096, false);
+
+    // Patch guest_frame function pointers to A64 synthetic call addresses.
+    frame_box->frame.load = reinterpret_cast<decltype(jit::Frame::load)>(load_cb);
+    frame_box->frame.store = reinterpret_cast<decltype(jit::Frame::store)>(store_cb);
+    frame_box->frame.flags = reinterpret_cast<decltype(jit::Frame::flags)>(flags_cb);
+    frame_box->frame.test = reinterpret_cast<decltype(jit::Frame::test)>(test_cb);
+    frame_box->frame.vector_io = reinterpret_cast<decltype(jit::Frame::vector_io)>(vector_io_cb);
+    frame_box->frame.fp_status = reinterpret_cast<decltype(jit::Frame::fp_status)>(fp_status_cb);
+    frame_box->frame.divide = reinterpret_cast<decltype(jit::Frame::divide)>(divide_cb);
+    frame_box->frame.atomic = reinterpret_cast<decltype(jit::Frame::atomic)>(atomic_cb);
+    frame_box->frame.trap = reinterpret_cast<decltype(jit::Frame::trap)>(trap_cb);
+    frame_box->frame.x87 = reinterpret_cast<decltype(jit::Frame::x87)>(kA64X87TabVa);
+    frame_box->frame.timestamp = reinterpret_cast<decltype(jit::Frame::timestamp)>(timestamp_cb);
+    frame_box->frame.flush = reinterpret_cast<decltype(jit::Frame::flush)>(flush_cb);
+    frame_box->frame.compare_exchange = reinterpret_cast<decltype(jit::Frame::compare_exchange)>(compare_pair_cb);
+    frame_box->frame.check_stack = reinterpret_cast<decltype(jit::Frame::check_stack)>(probe_stack_cb);
+
+    engine.set_initial_register(0, kA64CpuVa);
+    engine.set_initial_register(1, kA64FrameVa);
+
+    try {
+        const auto run_res = engine.run(2'000'000);
+        res.a64_steps = run_res.instructions;
+        res.jit_retired = engine.state().x[0];
+    } catch (const std::exception& e) {
+        const std::string msg = e.what();
+        if (msg.find("unsupported ARM64") != std::string::npos ||
+            msg.find("unsupported AArch64") != std::string::npos ||
+            msg.find("is unsupported") != std::string::npos) {
+            res.status = ExecStatus::UnsupportedA64;
+        } else {
+            res.status = ExecStatus::RuntimeError;
+        }
+        res.detail = msg;
+        return res;
+    }
+
+    if (frame_box->frame.failed) {
+        res.status = ExecStatus::RuntimeError;
+        if (jit_error) {
+            try {
+                std::rethrow_exception(jit_error);
+            } catch (const std::exception& e) {
+                res.detail = std::string("JIT raised guest fault: ") + e.what();
+            }
+        } else {
+            res.detail = "JIT set frame.failed=1";
+        }
+        return res;
+    }
+
+    // Run reference x64 interpreter for the exact retired instruction count.
+    try {
+        for (std::uint64_t step = 0; step < res.jit_retired; ++step) {
+            Decoded d = decode(mem_ref, cpu_ref.rip);
+            interpret(cpu_ref, mem_ref, d);
+        }
+    } catch (const std::exception& e) {
+        res.status = ExecStatus::RuntimeError;
+        res.detail = std::string("x64 reference interpreter threw: ") + e.what();
+        return res;
+    }
+
+    const std::string mismatch = compare_state(cpu_ref, cpu_box->cpu, mem_ref, mem_jit);
+    if (!mismatch.empty()) {
+        res.status = ExecStatus::Mismatch;
+        res.detail = mismatch;
+    } else {
+        res.status = ExecStatus::Pass;
+    }
+    return res;
+}
+
+// ============================================================================
+// Part 4: Disassembly via llvm-objdump.exe
+// ============================================================================
+
+std::string find_objdump(const std::string& override_path) {
+    if (!override_path.empty()) return override_path;
+    const std::filesystem::path default_path = R"(D:\dev\transmute\artifacts\tools\llvm\bin\llvm-objdump.exe)";
+    if (std::filesystem::exists(default_path)) return default_path.string();
+    return "llvm-objdump.exe";
+}
+
+void write_minimal_aarch64_elf(const std::filesystem::path& path,
+                               std::span<const std::uint32_t> code) {
+    // Minimal ELF64 relocatable AArch64 object (null, .text, .shstrtab) so
+    // llvm-objdump -d disassembles raw ARM64 instruction words cleanly.
+    static constexpr char kShStrTab[] = "\0.text\0.shstrtab\0";
+    const std::uint64_t code_off = 64;
+    const std::uint64_t code_size = code.size() * sizeof(std::uint32_t);
+    const std::uint64_t str_off = code_off + code_size;
+    const std::uint64_t str_size = sizeof(kShStrTab);
+    const std::uint64_t sh_off = (str_off + str_size + 7u) & ~std::uint64_t{7u};
+
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(sh_off + 3u * 64u), 0);
+    auto put16 = [&](std::size_t off, std::uint16_t v) { std::memcpy(buf.data() + off, &v, 2); };
+    auto put32 = [&](std::size_t off, std::uint32_t v) { std::memcpy(buf.data() + off, &v, 4); };
+    auto put64 = [&](std::size_t off, std::uint64_t v) { std::memcpy(buf.data() + off, &v, 8); };
+
+    // Elf64_Ehdr
+    buf[0] = 0x7f; buf[1] = 'E'; buf[2] = 'L'; buf[3] = 'F';
+    buf[4] = 2;    // ELFCLASS64
+    buf[5] = 1;    // ELFDATA2LSB
+    buf[6] = 1;    // EV_CURRENT
+    put16(16, 1);  // ET_REL
+    put16(18, 183);// EM_AARCH64
+    put32(20, 1);  // EV_CURRENT
+    put64(40, sh_off);
+    put16(52, 64); // e_ehsize
+    put16(58, 64); // e_shentsize
+    put16(60, 3);  // e_shnum
+    put16(62, 2);  // e_shstrndx
+
+    if (code_size) std::memcpy(buf.data() + code_off, code.data(), static_cast<std::size_t>(code_size));
+    std::memcpy(buf.data() + str_off, kShStrTab, static_cast<std::size_t>(str_size));
+
+    // Section 1: .text (SHT_PROGBITS = 1, SHF_ALLOC|SHF_EXECINSTR = 6)
+    const std::size_t sh1 = static_cast<std::size_t>(sh_off + 64u);
+    put32(sh1 + 0, 1);          // sh_name = ".text"
+    put32(sh1 + 4, 1);          // SHT_PROGBITS
+    put64(sh1 + 8, 6);          // SHF_ALLOC | SHF_EXECINSTR
+    put64(sh1 + 24, code_off);  // sh_offset
+    put64(sh1 + 32, code_size); // sh_size
+    put64(sh1 + 48, 4);         // sh_addralign
+
+    // Section 2: .shstrtab (SHT_STRTAB = 3)
+    const std::size_t sh2 = static_cast<std::size_t>(sh_off + 128u);
+    put32(sh2 + 0, 7);          // sh_name = ".shstrtab"
+    put32(sh2 + 4, 3);          // SHT_STRTAB
+    put64(sh2 + 24, str_off);   // sh_offset
+    put64(sh2 + 32, str_size);  // sh_size
+    put64(sh2 + 48, 1);         // sh_addralign
+
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+}
+
+void print_disassembly(std::span<const std::uint32_t> words, const std::string& objdump_path) {
+    std::span<const std::uint32_t> code = words;
+    if (!words.empty() && (words[0] & 0xffff0000u) == jit::chain_meta_magic) {
+        std::cout << "  ; chain_meta = 0x" << std::hex << words[0] << std::dec << "\n";
+        code = words.subspan(1);
+    }
+    const auto tmp_path = std::filesystem::temp_directory_path() / "jitlab_disasm.o";
+    write_minimal_aarch64_elf(tmp_path, code);
+
+    // Wrap whole command in outer quotes for Windows cmd.exe / _popen quoting rules.
+    const std::string cmd = "\"\"" + objdump_path +
+                            "\" -d --no-show-raw-insn \"" + tmp_path.string() + "\"\"";
+    FILE* pipe = _popen(cmd.c_str(), "r");
+    if (!pipe) {
+        for (std::size_t i = 0; i < code.size(); ++i) {
+            std::cout << "  " << std::setw(4) << std::setfill(' ') << (i * 4) << ": 0x"
+                      << std::hex << std::setw(8) << std::setfill('0') << code[i] << std::dec << "\n";
+        }
+        return;
+    }
+    char line[512];
+    bool printing = false;
+    while (std::fgets(line, sizeof(line), pipe)) {
+        std::string_view sv(line);
+        if (sv.find("<.text>:") != std::string_view::npos) {
+            printing = true;
+            continue;
+        }
+        if (printing && !sv.empty() && sv != "\n" && sv != "\r\n") {
+            std::cout << "  " << sv;
+        }
+    }
+    _pclose(pipe);
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+}
+
+// ============================================================================
+// Part 5: Built-in Representative Benchmark & Differential Corpus
+// ============================================================================
+
+std::vector<CorpusCase> build_corpus() {
+    std::vector<CorpusCase> c;
+
+    // --- 1. Integer ALU & branchy loop blocks ---
+    c.push_back({
+        "int_alu_chain", "int_alu",
+        "ADD/SUB/LEA(scaled)/SHL/XOR/CMP/CMOVA/SETE/ADD",
+        {
+            0x48, 0x01, 0xc8,                   // add rax, rcx
+            0x48, 0x29, 0xd0,                   // sub rax, rdx
+            0x4c, 0x8d, 0x44, 0x88, 0x18,       // lea r8, [rax + rcx*4 + 0x18]
+            0x49, 0xc1, 0xe0, 0x03,             // shl r8, 3
+            0x4c, 0x31, 0xc0,                   // xor rax, r8
+            0x48, 0x39, 0xc8,                   // cmp rax, rcx
+            0x48, 0x0f, 0x47, 0xc2,             // cmova rax, rdx
+            0x0f, 0x94, 0xc1,                   // sete cl
+            0x48, 0x83, 0xc0, 0x07,             // add rax, 7
+        },
+        64, false, {}
+    });
+
+    c.push_back({
+        "int_branchy_loop", "int_alu",
+        "Self-looping ADD/ADD/SUB/JNE (16 iterations; exercises lower_loop in plain mode)",
+        {
+            0x48, 0x01, 0xd0,                   // add rax, rdx
+            0x48, 0x83, 0xc2, 0x05,             // add rdx, 5
+            0x48, 0x83, 0xe9, 0x01,             // sub rcx, 1
+            0x75, 0xf3,                         // jne -13 (back to 0x100000)
+        },
+        64, true,
+        [](Cpu& cpu, Memory&) {
+            cpu.gpr[Rax] = 1;
+            cpu.gpr[Rdx] = 3;
+            cpu.gpr[Rcx] = 16;
+        }
+    });
+
+    c.push_back({
+        "int_lea_branch", "int_alu",
+        "ADD/LEA(scaled)/SUB/JNE non-loop block (Emitter register cache + NZCV branch)",
+        {
+            0x48, 0x01, 0xd0,                   // add rax, rdx
+            0x48, 0x8d, 0x54, 0x10, 0x05,       // lea rdx, [rax + rdx + 5]
+            0x48, 0x83, 0xe9, 0x01,             // sub rcx, 1
+            0x75, 0x10,                         // jne +0x10
+        },
+        64, false, {}
+    });
+
+    c.push_back({
+        "int_indexed_load_alu", "int_alu",
+        "Indexed loads [rsi+rcx*8+disp] + ADD/LEA/CMP/JL",
+        {
+            0x48, 0x8b, 0x44, 0xce, 0x08,       // mov rax, [rsi + rcx*8 + 8]
+            0x48, 0x03, 0x44, 0xce, 0x10,       // add rax, [rsi + rcx*8 + 16]
+            0x48, 0x8d, 0x54, 0xc8, 0x20,       // lea rdx, [rax + rcx*8 + 0x20]
+            0x48, 0x3b, 0xc2,                   // cmp rax, rdx
+            0x7c, 0x10,                         // jl +0x10
+        },
+        64, false, {}
+    });
+
+    c.push_back({
+        "int_rmw_and_flags", "int_alu",
+        "RMW memory ADD/INC + SUB/CMP/JAE",
+        {
+            0x48, 0x01, 0x07,                   // add [rdi], rax
+            0xff, 0x47, 0x08,                   // inc dword [rdi + 8]
+            0x48, 0x2b, 0x47, 0x10,             // sub rax, [rdi + 16]
+            0x48, 0x39, 0x07,                   // cmp [rdi], rax
+            0x73, 0x0c,                         // jae +0x0c
+        },
+        64, false, {}
+    });
+
+    // --- 2. Memory-heavy flat & ordered (TSO) scalar loads/stores ---
+    c.push_back({
+        "mem_scalar_aligned", "memory",
+        "Aligned 1/2/4/8-byte scalar loads & stores",
+        {
+            0x0f, 0xb6, 0x06,                   // movzx eax, byte [rsi]
+            0x0f, 0xb7, 0x4e, 0x02,             // movzx ecx, word [rsi + 2]
+            0x8b, 0x56, 0x04,                   // mov edx, dword [rsi + 4]
+            0x4c, 0x8b, 0x46, 0x08,             // mov r8, qword [rsi + 8]
+            0x88, 0x07,                         // mov byte [rdi], al
+            0x66, 0x89, 0x4f, 0x02,             // mov word [rdi + 2], cx
+            0x89, 0x57, 0x04,                   // mov dword [rdi + 4], edx
+            0x4c, 0x89, 0x47, 0x08,             // mov qword [rdi + 8], r8
+        },
+        64, false, {}
+    });
+
+    c.push_back({
+        "mem_scalar_unaligned", "memory",
+        "Unaligned 2/4/8-byte scalar loads & stores (exercises TSO slow path)",
+        {
+            0x66, 0x8b, 0x46, 0x01,             // mov ax, word [rsi + 1]
+            0x8b, 0x4e, 0x03,                   // mov ecx, dword [rsi + 3]
+            0x48, 0x8b, 0x56, 0x05,             // mov rdx, qword [rsi + 5]
+            0x66, 0x89, 0x47, 0x01,             // mov word [rdi + 1], ax
+            0x89, 0x4f, 0x03,                   // mov dword [rdi + 3], ecx
+            0x48, 0x89, 0x57, 0x05,             // mov qword [rdi + 5], rdx
+        },
+        64, false, {}
+    });
+
+    c.push_back({
+        "mem_copy_unrolled", "memory",
+        "Unrolled 32-byte (4x64b) memory copy + pointer advance",
+        {
+            0x48, 0x8b, 0x06,                   // mov rax, [rsi]
+            0x48, 0x8b, 0x4e, 0x08,             // mov rcx, [rsi + 8]
+            0x48, 0x8b, 0x56, 0x10,             // mov rdx, [rsi + 16]
+            0x4c, 0x8b, 0x46, 0x18,             // mov r8, [rsi + 24]
+            0x48, 0x89, 0x07,                   // mov [rdi], rax
+            0x48, 0x89, 0x4f, 0x08,             // mov [rdi + 8], rcx
+            0x48, 0x89, 0x57, 0x10,             // mov [rdi + 16], rdx
+            0x4c, 0x89, 0x47, 0x18,             // mov [rdi + 24], r8
+            0x48, 0x83, 0xc6, 0x20,             // add rsi, 32
+            0x48, 0x83, 0xc7, 0x20,             // add rdi, 32
+        },
+        64, false, {}
+    });
+
+    // --- 3. SIMD / AVX2 memory + movemask blocks ---
+    c.push_back({
+        "simd_avx2_scan", "simd_avx2",
+        "VMOVDQU ymm0,[rsi] + VPCMPEQB + VPMOVMSKB + TEST/JNZ",
+        {
+            0xc5, 0xfe, 0x6f, 0x06,             // vmovdqu ymm0, [rsi]
+            0xc5, 0xfd, 0x74, 0xca,             // vpcmpeqb ymm1, ymm0, ymm2
+            0xc5, 0xfd, 0xd7, 0xc1,             // vpmovmskb eax, ymm1
+            0x85, 0xc0,                         // test eax, eax
+            0x75, 0x14,                         // jnz +0x14
+        },
+        64, false,
+        [](Cpu& cpu, Memory& mem) {
+            // Make a couple of bytes in ymm2 match [rsi] so movemask is non-zero.
+            std::uint8_t buf[32]{};
+            mem.read(kGuestSrcPtr, buf, 32);
+            std::memset(cpu.xmm[2], 0x42, 16);
+            std::memset(cpu.ymm_hi[2], 0x42, 16);
+            cpu.xmm[2][3] = buf[3];
+            cpu.ymm_hi[2][7] = buf[16 + 7];
+        }
+    });
+
+    c.push_back({
+        "simd_avx2_arith_mem", "simd_avx2",
+        "VMOVDQU load + VPADDD ymm + VMOVDQU store",
+        {
+            0xc5, 0xfe, 0x6f, 0x06,             // vmovdqu ymm0, [rsi]
+            0xc5, 0xfd, 0xfe, 0xc1,             // vpaddd ymm0, ymm0, ymm1
+            0xc5, 0xfe, 0x7f, 0x07,             // vmovdqu [rdi], ymm0
+        },
+        64, false, {}
+    });
+
+    c.push_back({
+        "simd_ssse3_pshufb", "simd_avx2",
+        "MOVDQU load + PSHUFB + PADDD + MOVDQU store",
+        {
+            0xf3, 0x0f, 0x6f, 0x06,             // movdqu xmm0, [rsi]
+            0x66, 0x0f, 0x38, 0x00, 0xc1,       // pshufb xmm0, xmm1
+            0x66, 0x0f, 0xfe, 0xc2,             // paddd xmm0, xmm2
+            0xf3, 0x0f, 0x7f, 0x07,             // movdqu [rdi], xmm0
+        },
+        64, false,
+        [](Cpu& cpu, Memory&) {
+            const std::uint8_t mask[16]{15, 14, 13, 12, 0x80, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
+            std::memcpy(cpu.xmm[1], mask, 16);
+        }
+    });
+
+    c.push_back({
+        "simd_sse2_movemask", "simd_avx2",
+        "MOVDQU + PCMPEQB + PMOVMSKB + OR",
+        {
+            0xf3, 0x0f, 0x6f, 0x06,             // movdqu xmm0, [rsi]
+            0x66, 0x0f, 0x74, 0xc1,             // pcmpeqb xmm0, xmm1
+            0x66, 0x0f, 0xd7, 0xc0,             // pmovmskb eax, xmm0
+            0x09, 0xc2,                         // or edx, eax
+        },
+        64, false,
+        [](Cpu& cpu, Memory& mem) {
+            std::uint8_t buf[16]{};
+            mem.read(kGuestSrcPtr, buf, 16);
+            std::memset(cpu.xmm[1], 0x99, 16);
+            cpu.xmm[1][0] = buf[0];
+            cpu.xmm[1][15] = buf[15];
+        }
+    });
+
+    // --- 4. Scalar & packed FP blocks ---
+    c.push_back({
+        "fp_scalar_addss_mulsd", "fp",
+        "ADDSS + MULSD + UCOMISD + JA",
+        {
+            0xf3, 0x0f, 0x58, 0xc1,             // addss xmm0, xmm1
+            0xf2, 0x0f, 0x59, 0xd3,             // mulsd xmm2, xmm3
+            0x66, 0x0f, 0x2e, 0xd4,             // ucomisd xmm2, xmm4
+            0x77, 0x08,                         // ja +8
+        },
+        64, false, {}
+    });
+
+    c.push_back({
+        "fp_avx2_fma_cvt", "fp",
+        "VFMADD231PS ymm0,ymm1,ymm2 + VCVTTPS2DQ ymm3,ymm0",
+        {
+            0xc4, 0xe2, 0x75, 0xb8, 0xc2,       // vfmadd231ps ymm0, ymm1, ymm2
+            0xc5, 0xfe, 0x5b, 0xd8,             // vcvttps2dq ymm3, ymm0
+        },
+        64, false,
+        [](Cpu& cpu, Memory&) {
+            const float a[8]{1.25f, -2.5f, 3.75f, 4.5f, -5.25f, 6.5f, -7.75f, 8.25f};
+            const float b[8]{2.0f, 3.0f, -1.5f, 0.5f, 1.5f, -2.0f, 0.25f, 4.0f};
+            const float d[8]{0.5f, -1.0f, 2.25f, 3.0f, -4.0f, 5.5f, 6.0f, -7.5f};
+            std::memcpy(cpu.xmm[0], a, 16);
+            std::memcpy(cpu.ymm_hi[0], a + 4, 16);
+            std::memcpy(cpu.xmm[1], b, 16);
+            std::memcpy(cpu.ymm_hi[1], b + 4, 16);
+            std::memcpy(cpu.xmm[2], d, 16);
+            std::memcpy(cpu.ymm_hi[2], d + 4, 16);
+        }
+    });
+
+    c.push_back({
+        "fp_sse2_packed_cvt", "fp",
+        "ADDPS + MULPS + CVTTPS2DQ",
+        {
+            0x0f, 0x58, 0xc1,                   // addps xmm0, xmm1
+            0x0f, 0x59, 0xc2,                   // mulps xmm0, xmm2
+            0xf3, 0x0f, 0x5b, 0xd8,             // cvttps2dq xmm3, xmm0
+        },
+        64, false,
+        [](Cpu& cpu, Memory&) {
+            const float v2[4]{1.5f, -2.0f, 0.75f, 4.25f};
+            std::memcpy(cpu.xmm[2], v2, 16);
+        }
+    });
+
+    c.push_back({
+        "fp_scalar_mem", "fp",
+        "MOVSS load + ADDSS [rsi+4] + MULSS + MOVSS store",
+        {
+            0xf3, 0x0f, 0x10, 0x06,             // movss xmm0, [rsi]
+            0xf3, 0x0f, 0x58, 0x46, 0x04,       // addss xmm0, [rsi + 4]
+            0xf3, 0x0f, 0x59, 0xc1,             // mulss xmm0, xmm1
+            0xf3, 0x0f, 0x11, 0x07,             // movss [rdi], xmm0
+        },
+        64, false,
+        [](Cpu& cpu, Memory& mem) {
+            const float pair[2]{3.5f, -1.25f};
+            mem.write(kGuestSrcPtr, pair, sizeof(pair));
+            const float scale = 2.5f;
+            std::memcpy(cpu.xmm[1], &scale, sizeof(scale));
+        }
+    });
+
+    // --- 5. Call/return & indirect jump blocks ---
+    c.push_back({
+        "ctrl_direct_call", "control",
+        "SUB rsp,0x28 + LEA rcx,[rdi+0x10] + CALL rel32",
+        {
+            0x48, 0x83, 0xec, 0x28,             // sub rsp, 0x28
+            0x48, 0x8d, 0x4f, 0x10,             // lea rcx, [rdi + 0x10]
+            0xe8, 0x40, 0x00, 0x00, 0x00,       // call +0x40
+        },
+        64, false, {}
+    });
+
+    c.push_back({
+        "ctrl_ret_epilogue", "control",
+        "MOV rax,rcx + ADD rsp,0x20 + POP rbx + RET",
+        {
+            0x48, 0x89, 0xc8,                   // mov rax, rcx
+            0x48, 0x83, 0xc4, 0x20,             // add rsp, 0x20
+            0x5b,                               // pop rbx
+            0xc3,                               // ret
+        },
+        64, false, {}
+    });
+
+    c.push_back({
+        "ctrl_indirect_jmp", "control",
+        "MOV rax,[rdi+rcx*8] + JMP rax",
+        {
+            0x48, 0x8b, 0x04, 0xcf,             // mov rax, [rdi + rcx*8]
+            0xff, 0xe0,                         // jmp rax
+        },
+        64, false, {}
+    });
+
+    c.push_back({
+        "ctrl_indirect_call", "control",
+        "PUSH rbp + MOV rbp,rsp + CALL qword [rdi+0x18]",
+        {
+            0x55,                               // push rbp
+            0x48, 0x89, 0xe5,                   // mov rbp, rsp
+            0xff, 0x57, 0x18,                   // call qword [rdi + 0x18]
+        },
+        64, false, {}
+    });
+
+    return c;
+}
+
+// ============================================================================
+// Part 6: CLI Driver, Table & JSON Reporting
+// ============================================================================
+
+struct Options {
+    bool json{false};
+    bool disasm{false};
+    bool no_exec{false};
+    bool force_checked{false};
+    bool verbose{false};
+    bool show_linked{false};
+    std::string mode{"both"}; // plain | ordered | both
+    std::string filter;
+    std::string hex_input;
+    std::string objdump_path;
+};
+
+void print_usage() {
+    std::cout
+        << "Usage: jitlab.exe [options]\n"
+        << "Options:\n"
+        << "  --mode <plain|ordered|both>  Lowering mode(s) to evaluate (default: both)\n"
+        << "  --filter <substr>            Only run corpus blocks matching substring\n"
+        << "  --hex <bytes>                Decode, lower & verify custom x64 hex bytes\n"
+        << "  --json                       Emit machine-readable JSON report\n"
+        << "  --disasm                     Disassemble emitted ARM64 via llvm-objdump\n"
+        << "  --objdump <path>             Path to llvm-objdump.exe\n"
+        << "  --linked                     Include linked=true word counts in table\n"
+        << "  --checked                    Zero flat_table (force all flat accesses to slow path)\n"
+        << "  --no-exec                    Skip ReferenceEngine differential execution\n"
+        << "  --verbose                    Print decoded x64 ops and failure diagnostics\n"
+        << "  --help                       Show this help message\n";
+}
+
+ModeReport analyze_mode(const CorpusCase& tc, std::span<const Decoded> decoded,
+                        bool ordered, const Options& opt) {
+    ModeReport rep{};
+    rep.ordered = ordered;
+    rep.words = jit::lower(decoded, /*linked=*/false, /*ordered=*/ordered);
+    rep.linked_words = jit::lower(decoded, /*linked=*/true, /*ordered=*/ordered);
+
+    const auto [hot, cold] = split_hot_cold(rep.words);
+    const auto [lhot, lcold] = split_hot_cold(rep.linked_words);
+
+    rep.metrics.guest_bytes = tc.bytes.size();
+    rep.metrics.guest_insns = decoded.size();
+    rep.metrics.hot_words = hot;
+    rep.metrics.cold_words = cold;
+    rep.metrics.total_words = hot + cold;
+    rep.metrics.linked_hot_words = lhot;
+    rep.metrics.linked_cold_words = lcold;
+    rep.metrics.linked_total_words = lhot + lcold;
+    rep.metrics.lowered_as_loop =
+        !rep.words.empty() && rep.words[0] == 0xa9ba7bfdu; // Loop::compile prologue
+    rep.metrics.helpers = count_helpers(rep.words);
+    rep.metrics.code_hash = hash_normalized_a64(rep.words, kGuestCodeBase);
+
+    if (!opt.no_exec) {
+        rep.diff = run_differential(tc, rep.words, opt.force_checked);
+    }
+    return rep;
+}
+
+void print_json(const std::vector<BlockReport>& reports) {
+    std::cout << "{\n  \"blocks\": [\n";
+    for (std::size_t bi = 0; bi < reports.size(); ++bi) {
+        const auto& b = reports[bi];
+        std::cout << "    {\n";
+        std::cout << "      \"name\": \"" << json_escape(b.name) << "\",\n";
+        std::cout << "      \"category\": \"" << json_escape(b.category) << "\",\n";
+        std::cout << "      \"description\": \"" << json_escape(b.description) << "\",\n";
+        std::cout << "      \"guest_bytes\": " << b.raw_bytes.size() << ",\n";
+        std::cout << "      \"guest_insns\": " << b.decoded.size() << ",\n";
+        std::cout << "      \"modes\": [\n";
+        for (std::size_t mi = 0; mi < b.modes.size(); ++mi) {
+            const auto& m = b.modes[mi];
+            const double ratio = m.metrics.guest_insns
+                                     ? static_cast<double>(m.metrics.total_words) /
+                                           static_cast<double>(m.metrics.guest_insns)
+                                     : 0.0;
+            std::cout << "        {\n";
+            std::cout << "          \"mode\": \"" << (m.ordered ? "ordered" : "plain") << "\",\n";
+            std::cout << "          \"lowered_as_loop\": " << (m.metrics.lowered_as_loop ? "true" : "false") << ",\n";
+            std::cout << "          \"hot_words\": " << m.metrics.hot_words << ",\n";
+            std::cout << "          \"cold_words\": " << m.metrics.cold_words << ",\n";
+            std::cout << "          \"total_words\": " << m.metrics.total_words << ",\n";
+            std::cout << "          \"linked_hot_words\": " << m.metrics.linked_hot_words << ",\n";
+            std::cout << "          \"linked_cold_words\": " << m.metrics.linked_cold_words << ",\n";
+            std::cout << "          \"linked_total_words\": " << m.metrics.linked_total_words << ",\n";
+            std::cout << "          \"words_per_insn\": " << std::fixed << std::setprecision(2) << ratio << ",\n";
+            std::cout << "          \"helpers\": {"
+                      << "\"vector_io\": " << m.metrics.helpers.vector_io
+                      << ", \"commit_fp\": " << m.metrics.helpers.commit_fp
+                      << ", \"slow_mem\": " << m.metrics.helpers.slow_mem
+                      << ", \"other\": " << m.metrics.helpers.other << "},\n";
+            std::cout << "          \"code_hash\": \"" << hex64(m.metrics.code_hash) << "\",\n";
+            std::cout << "          \"diff\": {"
+                      << "\"status\": \"" << status_name(m.diff.status) << "\""
+                      << ", \"retired\": " << m.diff.jit_retired
+                      << ", \"a64_steps\": " << m.diff.a64_steps
+                      << ", \"dyn_helpers\": {"
+                      << "\"vector_io\": " << m.diff.dyn_helpers.vector_io
+                      << ", \"commit_fp\": " << m.diff.dyn_helpers.commit_fp
+                      << ", \"slow_mem\": " << m.diff.dyn_helpers.slow_mem
+                      << ", \"other\": " << m.diff.dyn_helpers.other << "}";
+            if (!m.diff.detail.empty()) {
+                std::cout << ", \"detail\": \"" << json_escape(m.diff.detail) << "\"";
+            }
+            std::cout << "}\n";
+            std::cout << "        }" << (mi + 1 < b.modes.size() ? "," : "") << "\n";
+        }
+        std::cout << "      ]\n";
+        std::cout << "    }" << (bi + 1 < reports.size() ? "," : "") << "\n";
+    }
+    std::cout << "  ]\n}\n";
+}
+
+void print_table(const std::vector<BlockReport>& reports, const Options& opt) {
+    std::cout << std::left
+              << std::setw(23) << "Block"
+              << std::setw(8)  << "Mode"
+              << std::right
+              << std::setw(5)  << "x64B"
+              << std::setw(5)  << "Insn"
+              << std::setw(6)  << "Hot"
+              << std::setw(6)  << "Cold"
+              << std::setw(6)  << "Tot"
+              << std::setw(7)  << "W/In";
+    if (opt.show_linked) std::cout << std::setw(7) << "LnkTot";
+    std::cout << "  "
+              << std::setw(4) << "vIO"
+              << std::setw(4) << "cFP"
+              << std::setw(4) << "sMm"
+              << std::setw(4) << "Oth"
+              << "  " << std::left << std::setw(17) << "Hash(FNV64)"
+              << std::setw(10) << "Diff"
+              << std::right << std::setw(7) << "A64Op"
+              << "\n";
+
+    const int width = 116 + (opt.show_linked ? 7 : 0);
+    std::cout << std::string(width, '-') << "\n";
+
+    struct Totals {
+        std::size_t blocks{}, guest_bytes{}, guest_insns{}, hot{}, cold{}, total{}, linked_total{};
+        HelperCounts helpers{};
+        std::size_t pass{}, fail{}, unsup{}, err{}, skip{};
+    };
+    Totals plain_tot{}, ord_tot{};
+
+    for (const auto& b : reports) {
+        for (const auto& m : b.modes) {
+            auto& t = m.ordered ? ord_tot : plain_tot;
+            ++t.blocks;
+            t.guest_bytes += m.metrics.guest_bytes;
+            t.guest_insns += m.metrics.guest_insns;
+            t.hot += m.metrics.hot_words;
+            t.cold += m.metrics.cold_words;
+            t.total += m.metrics.total_words;
+            t.linked_total += m.metrics.linked_total_words;
+            t.helpers.vector_io += m.metrics.helpers.vector_io;
+            t.helpers.commit_fp += m.metrics.helpers.commit_fp;
+            t.helpers.slow_mem += m.metrics.helpers.slow_mem;
+            t.helpers.other += m.metrics.helpers.other;
+            switch (m.diff.status) {
+            case ExecStatus::Pass: ++t.pass; break;
+            case ExecStatus::Mismatch: ++t.fail; break;
+            case ExecStatus::UnsupportedA64: ++t.unsup; break;
+            case ExecStatus::RuntimeError: ++t.err; break;
+            case ExecStatus::Skipped: ++t.skip; break;
+            }
+
+            const double ratio = m.metrics.guest_insns
+                                     ? static_cast<double>(m.metrics.total_words) /
+                                           static_cast<double>(m.metrics.guest_insns)
+                                     : 0.0;
+            std::string mode_tag = m.ordered ? "tso" : (m.metrics.lowered_as_loop ? "loop" : "plain");
+
+            std::cout << std::left
+                      << std::setw(23) << b.name
+                      << std::setw(8)  << mode_tag
+                      << std::right
+                      << std::setw(5)  << m.metrics.guest_bytes
+                      << std::setw(5)  << m.metrics.guest_insns
+                      << std::setw(6)  << m.metrics.hot_words
+                      << std::setw(6)  << m.metrics.cold_words
+                      << std::setw(6)  << m.metrics.total_words
+                      << std::setw(7)  << std::fixed << std::setprecision(1) << ratio;
+            if (opt.show_linked) std::cout << std::setw(7) << m.metrics.linked_total_words;
+            std::cout << "  "
+                      << std::setw(4) << m.metrics.helpers.vector_io
+                      << std::setw(4) << m.metrics.helpers.commit_fp
+                      << std::setw(4) << m.metrics.helpers.slow_mem
+                      << std::setw(4) << m.metrics.helpers.other
+                      << "  " << std::left << std::setw(17) << hex64(m.metrics.code_hash)
+                      << std::setw(10) << status_name(m.diff.status)
+                      << std::right << std::setw(7) << m.diff.a64_steps
+                      << "\n";
+
+            if (!m.diff.detail.empty() &&
+                (opt.verbose || m.diff.status != ExecStatus::Pass)) {
+                std::cout << "    -> " << m.diff.detail << "\n";
+            }
+        }
+    }
+
+    std::cout << std::string(width, '-') << "\n";
+    auto print_tot = [&](const char* label, const Totals& t) {
+        if (!t.blocks) return;
+        const double ratio = t.guest_insns
+                                 ? static_cast<double>(t.total) / static_cast<double>(t.guest_insns)
+                                 : 0.0;
+        std::cout << std::left
+                  << std::setw(23) << label
+                  << std::setw(8)  << (std::to_string(t.blocks) + "blk")
+                  << std::right
+                  << std::setw(5)  << t.guest_bytes
+                  << std::setw(5)  << t.guest_insns
+                  << std::setw(6)  << t.hot
+                  << std::setw(6)  << t.cold
+                  << std::setw(6)  << t.total
+                  << std::setw(7)  << std::fixed << std::setprecision(1) << ratio;
+        if (opt.show_linked) std::cout << std::setw(7) << t.linked_total;
+        std::cout << "  "
+                  << std::setw(4) << t.helpers.vector_io
+                  << std::setw(4) << t.helpers.commit_fp
+                  << std::setw(4) << t.helpers.slow_mem
+                  << std::setw(4) << t.helpers.other
+                  << "  " << std::left << "PASS=" << t.pass
+                  << " FAIL=" << t.fail
+                  << " UNSUP=" << t.unsup
+                  << " ERR=" << t.err
+                  << "\n";
+    };
+    print_tot("TOTAL (plain)", plain_tot);
+    print_tot("TOTAL (ordered/TSO)", ord_tot);
+
+    if (opt.disasm || opt.verbose) {
+        const std::string objdump = find_objdump(opt.objdump_path);
+        for (const auto& b : reports) {
+            std::cout << "\n=== " << b.name << " (" << b.description << ") ===\n";
+            if (opt.verbose || opt.disasm) {
+                std::cout << "  x64 decoded (" << b.decoded.size() << " insns, "
+                          << b.raw_bytes.size() << " bytes):\n";
+                for (const auto& d : b.decoded) {
+                    std::cout << "    0x" << std::hex << d.rip << std::dec << ": "
+                              << op_name(d.op) << " (" << (d.next - d.rip) << "B)";
+                    if (d.op == Op::Simd) {
+                        std::cout << " [map=" << static_cast<unsigned>(d.simd_map)
+                                  << " var=0x" << std::hex << d.variant << std::dec
+                                  << " vec=" << d.vector_bits << "b"
+                                  << (d.vex ? " VEX" : "") << "]";
+                    }
+                    std::cout << "\n";
+                }
+            }
+            if (opt.disasm) {
+                for (const auto& m : b.modes) {
+                    std::cout << "  -- ARM64 (" << (m.ordered ? "ordered/TSO" : "plain")
+                              << ", hot=" << m.metrics.hot_words
+                              << ", cold=" << m.metrics.cold_words
+                              << ", hash=" << hex64(m.metrics.code_hash) << ") --\n";
+                    print_disassembly(m.words, objdump);
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    Options opt{};
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--json") opt.json = true;
+        else if (arg == "--disasm") opt.disasm = true;
+        else if (arg == "--no-exec") opt.no_exec = true;
+        else if (arg == "--checked") opt.force_checked = true;
+        else if (arg == "--verbose") opt.verbose = true;
+        else if (arg == "--linked") opt.show_linked = true;
+        else if (arg == "--help" || arg == "-h") {
+            print_usage();
+            return 0;
+        } else if (arg == "--mode" && i + 1 < argc) {
+            opt.mode = argv[++i];
+            if (opt.mode != "plain" && opt.mode != "ordered" && opt.mode != "both") {
+                std::cerr << "Invalid --mode '" << opt.mode << "' (expected plain|ordered|both)\n";
+                return 2;
+            }
+        } else if (arg == "--filter" && i + 1 < argc) {
+            opt.filter = argv[++i];
+        } else if (arg == "--hex" && i + 1 < argc) {
+            opt.hex_input = argv[++i];
+        } else if (arg == "--objdump" && i + 1 < argc) {
+            opt.objdump_path = argv[++i];
+        } else {
+            std::cerr << "Unknown argument: " << arg << "\n";
+            print_usage();
+            return 2;
+        }
+    }
+
+    try {
+        std::vector<CorpusCase> cases;
+        if (!opt.hex_input.empty()) {
+            cases.push_back({
+                "cli_hex", "custom", "User-supplied --hex x64 bytes",
+                parse_hex_bytes(opt.hex_input), 64, false, {}
+            });
+        } else {
+            cases = build_corpus();
+            if (!opt.filter.empty()) {
+                std::vector<CorpusCase> filtered;
+                for (auto& tc : cases) {
+                    if (tc.name.find(opt.filter) != std::string::npos ||
+                        tc.category.find(opt.filter) != std::string::npos) {
+                        filtered.push_back(std::move(tc));
+                    }
+                }
+                cases = std::move(filtered);
+            }
+        }
+
+        if (cases.empty()) {
+            std::cerr << "No corpus blocks matched filter '" << opt.filter << "'.\n";
+            return 1;
+        }
+
+        std::vector<BlockReport> reports;
+        reports.reserve(cases.size());
+
+        bool any_mismatch_or_err = false;
+        for (const auto& tc : cases) {
+            Memory decode_mem;
+            decode_mem.map(kGuestCodeBase, 0x4000, Read | Write | Execute);
+            auto decoded = decode_block_bytes(decode_mem, kGuestCodeBase, tc.bytes);
+
+            BlockReport br{};
+            br.name = tc.name;
+            br.category = tc.category;
+            br.description = tc.description;
+            br.raw_bytes = tc.bytes;
+            br.decoded = decoded;
+
+            if (opt.mode == "plain" || opt.mode == "both") {
+                br.modes.push_back(analyze_mode(tc, decoded, /*ordered=*/false, opt));
+            }
+            if (opt.mode == "ordered" || opt.mode == "both") {
+                br.modes.push_back(analyze_mode(tc, decoded, /*ordered=*/true, opt));
+            }
+            for (const auto& m : br.modes) {
+                if (m.diff.status == ExecStatus::Mismatch ||
+                    m.diff.status == ExecStatus::RuntimeError) {
+                    any_mismatch_or_err = true;
+                }
+            }
+            reports.push_back(std::move(br));
+        }
+
+        if (opt.json) print_json(reports);
+        else print_table(reports, opt);
+
+        return any_mismatch_or_err ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::cerr << "jitlab error: " << e.what() << "\n";
+        return 1;
+    }
+}

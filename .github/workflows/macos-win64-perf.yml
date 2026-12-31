@@ -1,0 +1,305 @@
+# Speed of transmute-win64 against a base commit, on one GitHub-hosted Apple-silicon runner.
+#
+# Everything is timed in one job on one machine: base and candidate alternate (AB, BA) over fresh
+# prefixes, and the same measurement of the candidate against itself (A/A) shows the noise of this
+# machine. Hosted runners are shared virtual machines, so times are advisory and never fail the job.
+# The job fails when a build, a program's output or an engine check fails. Compare the counters in
+# the summary first: they hardly depend on the machine.
+#
+# Start it by hand, or put the label `perf` on a pull request.
+#
+# Downloaded programs live only in the runner's ignored artifacts/ directory and its cache. The
+# uploaded artifact holds reports (JSON, Markdown, text) and no program or translated code.
+name: macOS Win64 perf
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Branch, tag or commit to compare with
+        default: main
+      mode:
+        description: smoke is ripgrep and SQLite; full adds Node.js and engine settings
+        type: choice
+        options: [smoke, full]
+        default: smoke
+      pairs:
+        description: Timed pairs for each program (at least 7)
+        default: '9'
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  # The label is part of the group, so that adding another one does not cancel a run.
+  group: macos-win64-perf-${{ github.ref }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  perf:
+    name: Apple silicon (base against head)
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'perf'
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      # Inputs reach the scripts as variables only, never as script text.
+      BASE_REF: ${{ inputs.base }}
+      PR_BASE: ${{ github.event.pull_request.base.sha }}
+      MODE: ${{ inputs.mode || 'smoke' }}
+      PAIRS: ${{ inputs.pairs || '9' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the base
+        run: |
+          if test -n "$PR_BASE"; then
+            base=$(git merge-base HEAD "$PR_BASE")
+          else
+            base=$(git rev-parse --verify --quiet "origin/$BASE_REF^{commit}" ||
+                   git rev-parse --verify "$BASE_REF^{commit}")
+          fi
+          git worktree add --detach "$RUNNER_TEMP/base" "$base"
+          mkdir "$RUNNER_TEMP/results"
+          {
+            echo "RESULTS=$RUNNER_TEMP/results"
+            echo "BASE_BIN=$RUNNER_TEMP/base/build/transmute-win64"
+            echo "HEAD_BIN=$GITHUB_WORKSPACE/build/transmute-win64"
+            echo "BASE_SHA=$base"
+            echo "HEAD_SHA=$(git rev-parse HEAD)"
+            echo "CCACHE_DIR=$HOME/Library/Caches/ccache"
+            echo "CCACHE_MAXSIZE=500M"
+            # Files that are the same in both trees compile once.
+            echo "CCACHE_BASEDIR=$(dirname "$RUNNER_TEMP")"
+          } >> "$GITHUB_ENV"
+
+      - name: Probe the runner
+        run: |
+          cat > "$RUNNER_TEMP/wx.c" <<'C'
+          #include <libkern/OSCacheControl.h>
+          #include <pthread.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <sys/mman.h>
+          int main(void) {
+              const unsigned code[] = {0x52800540, 0xd65f03c0}; /* mov w0, #42; ret */
+              void* p = mmap(NULL, 16384, PROT_READ | PROT_WRITE | PROT_EXEC,
+                             MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+              printf("pthread_jit_write_protect_supported_np: %d\n", pthread_jit_write_protect_supported_np());
+              if (p == MAP_FAILED) return puts("MAP_JIT: refused"), 1;
+              pthread_jit_write_protect_np(0);
+              memcpy(p, code, sizeof code);
+              pthread_jit_write_protect_np(1);
+              sys_icache_invalidate(p, sizeof code);
+              const int result = ((int (*)(void))p)();
+              printf("MAP_JIT W^X code: %s\n", result == 42 ? "runs" : "wrong result");
+              return result != 42;
+          }
+          C
+          cc -O1 -o "$RUNNER_TEMP/wx" "$RUNNER_TEMP/wx.c"
+          {
+            sw_vers
+            csrutil status || true
+            for name in kern.hv_vmm_present kern.osproductversion machdep.cpu.brand_string hw.ncpu \
+                        hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu hw.memsize hw.pagesize \
+                        hw.optional.arm.FEAT_LSE2 hw.optional.arm.FEAT_LRCPC hw.optional.arm.FEAT_LRCPC2 \
+                        hw.optional.arm.FEAT_FlagM2; do
+              echo "$name: $(sysctl -n "$name" 2>/dev/null || echo absent)"
+            done
+            "$RUNNER_TEMP/wx"
+            for tool in xctrace powermetrics sample; do
+              echo "$tool: $(command -v "$tool" || echo absent)"
+            done
+            cc --version | head -1
+            uptime
+          } 2>&1 | tee "$RESULTS/runner.txt"
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: win64-perf-ccache-${{ github.run_id }}
+          restore-keys: |
+            win64-perf-ccache-
+            win64-ccache-
+
+      - name: Cache benchmark programs
+        uses: actions/cache@v4
+        with:
+          path: |
+            artifacts/win64/bench
+            artifacts/win64/node
+            artifacts/win64/ripgrep
+            artifacts/win64/sqlite
+          key: win64-bench-rg16.0.0-${{ hashFiles('scripts/win64/fetch-benchmarks.sh', 'scripts/win64/fetch-node.sh', 'scripts/win64/fetch-ripgrep.sh', 'scripts/win64/fetch-sqlite.sh') }}
+
+      - name: Fetch benchmark programs (official releases, pinned SHA-256)
+        run: |
+          ./scripts/win64/fetch-ripgrep.sh
+          ./scripts/win64/fetch-sqlite.sh
+          ./scripts/win64/fetch-node.sh
+          ./scripts/win64/fetch-benchmarks.sh
+          # The ARM64 build of the same ripgrep release.
+          if test ! -x artifacts/win64/bench/rg; then
+            name=ripgrep-16.0.0-aarch64-apple-darwin
+            curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' \
+              "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/$name.tar.gz" -o "$RUNNER_TEMP/rg.tar.gz"
+            echo "5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1  $RUNNER_TEMP/rg.tar.gz" |
+              shasum -a 256 -c -
+            tar -xOf "$RUNNER_TEMP/rg.tar.gz" "$name/rg" > "$RUNNER_TEMP/rg"
+            chmod 755 "$RUNNER_TEMP/rg"
+            mv "$RUNNER_TEMP/rg" artifacts/win64/bench/rg
+          fi
+
+      - name: Build base and head
+        run: |
+          brew list ninja >/dev/null 2>&1 || brew install ninja
+          brew list ccache >/dev/null 2>&1 || brew install ccache
+          ccache --zero-stats
+          for tree in "$RUNNER_TEMP/base" "$GITHUB_WORKSPACE"; do
+            cmake -S "$tree" -B "$tree/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DTRANSMUTE_DARWIN_WIN64=ON -DBUILD_TESTING=OFF \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+              -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
+            cmake --build "$tree/build" --target transmute-win64 -j "$(sysctl -n hw.ncpu)"
+          done
+          ccache --show-stats
+
+      - name: Save compiler cache
+        if: github.event_name != 'pull_request'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: win64-perf-ccache-${{ github.run_id }}
+
+      # The head's scripts measure both runners. Nothing else runs meanwhile.
+      - name: Measure
+        run: |
+          rg() { # report, base runner, lines
+            echo "== $1"
+            python3 -B tests/win64/bench/ripgrep.py "$HEAD_BIN" --native artifacts/win64/bench/rg \
+              --base "$2" --lines "$3" --pairs "$PAIRS" --json "$RESULTS/$1.json"
+          }
+          app() { # report, base runner, program
+            echo "== $1"
+            python3 -B tests/win64/bench/application.py "$HEAD_BIN" "$3" \
+              --base "$2" --pairs "$PAIRS" --json "$RESULTS/$1.json"
+          }
+          rg aa-ripgrep-2048 "$HEAD_BIN" 2048
+          rg ab-ripgrep-2048 "$BASE_BIN" 2048
+          rg ab-ripgrep-65536 "$BASE_BIN" 65536
+          app aa-sqlite "$HEAD_BIN" sqlite
+          app ab-sqlite "$BASE_BIN" sqlite
+          if test "$MODE" = full; then
+            rg aa-ripgrep-65536 "$HEAD_BIN" 65536
+            app aa-node "$HEAD_BIN" node
+            app ab-node "$BASE_BIN" node
+            # The same comparison without chained blocks, and with ordered memory accesses.
+            for setting in TRANSMUTE_CHAIN_HOPS TRANSMUTE_TSO; do
+              export "$setting=1"
+              rg "ab-ripgrep-2048-$setting" "$BASE_BIN" 2048
+              app "ab-sqlite-$setting" "$BASE_BIN" sqlite
+              unset "$setting"
+            done
+          fi
+
+      - name: Profile the head (untimed)
+        run: |
+          python3 -B tests/win64/bench/ripgrep.py "$HEAD_BIN" --native artifacts/win64/bench/rg \
+            --base "$HEAD_BIN" --check --profile "$RESULTS/profile"
+          programs=sqlite
+          test "$MODE" != full || programs="sqlite node"
+          for program in $programs; do
+            python3 -B tests/win64/bench/application.py "$HEAD_BIN" "$program" \
+              --base "$HEAD_BIN" --check --profile "$RESULTS/profile"
+          done
+
+      - name: Summarize
+        if: always() && env.RESULTS != ''
+        run: |
+          python3 -I - "$RESULTS" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          load = lambda pattern: {p.stem: json.loads(p.read_text()) for p in sorted(root.glob(pattern))}
+          same, changed, profiles = load("aa-*.json"), load("ab-*.json"), load("profile/*.json")
+
+          # The noise of a program: how far its A/A interval reaches from 1.
+          noise = {(name[3:], row["mode"]): max(abs(edge - 1) for edge in row["ci95"])
+                   for name, report in same.items() for row in report["summary"]}
+          worst = max(noise.values(), default=None)
+
+          lines = [f"## Win64 perf: {os.environ['HEAD_SHA'][:12]} against {os.environ['BASE_SHA'][:12]}", "",
+                   "Speedup is base time / head time, above 1 when the head is faster. A verdict needs a 95% "
+                   "interval without 1 and a change beyond the A/A noise of this machine. Times are advisory.", "",
+                   "| Program | Cache | Base ms | Head ms | Native ms | Speedup | 95% interval | A/A noise | Verdict |",
+                   "|---|---|--:|--:|--:|--:|--:|--:|---|"]
+          results = []
+          for name, report in changed.items():
+              for row in report["summary"]:
+                  low, high = row["ci95"]
+                  floor = noise.get((name[3:], row["mode"]), worst)
+                  clear = floor is not None and (low > 1 or high < 1) and abs(row["speedup"] - 1) > floor
+                  verdict = ("faster" if row["speedup"] > 1 else "slower") if clear else "no clear change"
+                  results.append(dict(row, program=name[3:], settings=report["settings"], noise=floor, verdict=verdict))
+                  shown = "none" if floor is None else f"{100*floor:.1f}%"
+                  lines.append(f"| {name[3:]} | {row['mode']} | {row['base']['ms']:.2f} | {row['candidate']['ms']:.2f} | "
+                               f"{row['native_ms']:.2f} | {row['speedup']:.4f} | {low:.4f} to {high:.4f} | {shown} | {verdict} |")
+
+          lines += ["", "### Counters that differ (median of a run)", "",
+                    "| Program | Cache | Counter | Base | Head | Change |", "|---|---|---|--:|--:|--:|"]
+          before = len(lines)
+          for row in results:
+              for key, old in row["base"]["counters"].items():
+                  new = row["candidate"]["counters"][key]
+                  if new != old:
+                      change = f"{100*(new-old)/old:+.2f}%" if old else "new"
+                      lines.append(f"| {row['program']} | {row['mode']} | {key} | {old:.0f} | {new:.0f} | {change} |")
+          if len(lines) == before:
+              lines[before-4:] = ["", "No counter differs."]
+
+          if profiles:
+              lines += ["", "### Head profile (untimed run, ms of the main thread)", "",
+                        "| Run | Wall | Attributed | Constructor | Load | DLL init | Cache load | Run | Cache save | Teardown |",
+                        "|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
+              for name, p in profiles.items():
+                  phases = list(p["phases"].values())
+                  lines.append(f"| {name} | {p['wall_ns']/1e6:.2f} | {100*sum(phases)/p['wall_ns']:.1f}% | " +
+                               " | ".join(f"{ns/1e6:.2f}" for ns in phases) + " |")
+              lines += ["", "| Run | Native chain exits, most frequent first |", "|---|---|"]
+              for name, p in profiles.items():
+                  exits = sorted(p["hub_exits"].items(), key=lambda item: -item[1])
+                  lines.append(f"| {name} | " + ", ".join(f"{k[5:]} {v}" for k, v in exits if v) + " |")
+
+          runner = root / "runner.txt"
+          if runner.exists():
+              lines += ["", "<details><summary>Runner</summary>", "", "```", runner.read_text().rstrip(), "```", "", "</details>"]
+          text = "\n".join(lines) + "\n"
+          (root / "summary.md").write_text(text)
+          (root / "summary.json").write_text(json.dumps(
+              {"head": os.environ["HEAD_SHA"], "base": os.environ["BASE_SHA"], "mode": os.environ["MODE"],
+               "results": results}, indent=2) + "\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write(text)
+          PY
+
+      - name: Upload reports
+        if: always() && env.RESULTS != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: win64-perf
+          path: |
+            ${{ env.RESULTS }}/**/*.json
+            ${{ env.RESULTS }}/*.md
+            ${{ env.RESULTS }}/*.txt
+          retention-days: 30

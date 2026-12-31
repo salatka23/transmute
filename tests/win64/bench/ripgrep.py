@@ -3,6 +3,7 @@
 Use only when other builds and tests are paused. Each pair searches identical
 bytes in a disposable prefix. Cold and warm refer to the translation cache,
 never to the host filesystem cache. Both programs start anew for each sample.
+application.py documents --base and the TRANSMUTE_* settings.
 """
 import argparse
 import hashlib
@@ -14,6 +15,8 @@ import shutil
 import signal
 import subprocess
 import tempfile
+from application import (COMPARED, COUNTERS, add_options, compare_group, compare_summary, copy_runner,
+                         engine_ok, environment, profile_run, report)
 from paired import MODES, launch, summary, timeout
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -37,48 +40,15 @@ def corpus(lines):
     return data, str(count).encode() + b"\n"
 
 
-def pair_group(root, data, expected, iteration, runner, native, exe, env):
+def pair_group(root, prepare, run, iteration):
     drive = root / f"drive-{iteration}"
-    (drive / "Temp").mkdir(parents=True)
-    (drive / "Windows/System32").mkdir(parents=True)
-    filename = drive / "records.txt"
-    filename.write_bytes(data)
-    if filename.read_bytes() != data:
-        raise RuntimeError("input mismatch")
+    prepare(drive)
     runs = {}
     for index, mode in enumerate(MODES):
         order = ["native", mode] if (index+iteration) % 2 == 0 else [mode, "native"]
-        samples = {}
-        for role in order:
-            if role == "native":
-                cmd = [native, *COMMON, filename]
-            else:
-                cmd = [runner, "--prefix", drive, "--stats", "--limit", "1000000000",
-                       "--engine", "interp" if role == "interp" else "jit"]
-                if role != "interp":
-                    cmd.append("--cache")
-                cmd += [exe, *COMMON, r"C:\records.txt"]
-            sample, out, err = launch(cmd, root, env)
-            if out != expected or (role == "native" and err):
-                raise RuntimeError((role, expected, out[:120], err[-420:]))
-            if role != "native":
-                stats = json.loads(err)
-                if (stats["host"] != "arm64" or stats["exit_code"] or stats["fallback"] or
-                        stats["exceptions"] or stats["cache_rejected"] or stats["workers"] or
-                        bool(stats["interpreted"]) != (role == "interp") or
-                        bool(stats["jit_instructions"]) != (role != "interp") or
-                        bool(stats["native_links"]) != (role != "interp") or
-                        bool(stats["persistent_hits"]) != (role == "warm") or
-                        (role == "cold" and not stats["persistent_stores"])):
-                    raise RuntimeError((role, stats))
-                keys = ("jit_instructions", "interpreted", "fallback", "jit_blocks", "native_links", "translations",
-                        "persistent_hits", "persistent_stores", "services", "code_bytes")
-                sample.update({k: stats[k] for k in keys})
-            samples[role] = sample
+        samples = {role: run("native" if role == "native" else "windows", mode, drive) for role in order}
         runs[mode] = {"order": order, "native": samples["native"], "windows": samples[mode],
                       "percent": 100 * samples["native"]["ns"] / samples[mode]["ns"]}
-    if filename.read_bytes() != data:
-        raise RuntimeError("guest changed input")
     shutil.rmtree(drive)
     return runs
 
@@ -88,9 +58,8 @@ def main():
     parser.add_argument("runner", type=Path)
     parser.add_argument("--native", type=Path, default=shutil.which("rg"))
     parser.add_argument("--exe", type=Path, default=ROOT / "artifacts/win64/ripgrep/rg.exe")
-    parser.add_argument("--pairs", type=int, default=9)
     parser.add_argument("--lines", type=int, default=2048)
-    parser.add_argument("--check", action="store_true", help="only verify the workflow and output")
+    add_options(parser)
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("requires a native Apple Silicon process")
@@ -99,6 +68,7 @@ def main():
     if args.pairs < 7 or not 1 <= args.lines <= 65536:
         parser.error("need at least seven pairs and 1..65536 lines")
     native, exe, runner = (p.resolve(strict=True) for p in (args.native, args.exe, args.runner))
+    base = args.base.resolve(strict=True) if args.base else None
     if hashlib.sha256(exe.read_bytes()).hexdigest() != PE_SHA:
         parser.error("unexpected Windows ripgrep artifact")
     if "arm64" not in subprocess.check_output(["/usr/bin/lipo", "-archs", native], text=True).split():
@@ -107,27 +77,68 @@ def main():
     signal.signal(signal.SIGALRM, timeout)
     with tempfile.TemporaryDirectory(dir=runner.parent, prefix="rg-pairs-") as tmp:
         host = Path(tmp)
-        for directory in ("home", "tmp", "version"):
-            (host / directory).mkdir()
-        binary = host / "transmute-win64"
-        shutil.copy2(runner, binary)
-        env = dict(HOME=str(host/"home"), CFFIXED_USER_HOME=str(host/"home"), LC_ALL="C", TMPDIR=str(host/"tmp"))
-        for cmd in ([native, "--version"], [binary, "--prefix", host/"version", "--engine", "jit", exe, "--version"]):
+        env, settings = environment(host)
+        runners = {"candidate": copy_runner(host, "candidate", runner)}
+        runners["windows"] = runners["candidate"]
+        if base:
+            runners["base"] = copy_runner(host, "base", base)
+        (host / "version").mkdir()
+        for cmd in ([native, "--version"], [runners["candidate"], "--prefix", host/"version", "--engine", "jit",
+                                            exe, "--version"]):
             _, version, _ = launch(cmd, host, env)
             if version.splitlines()[0] != VERSION:
                 parser.error(f"revision mismatch {version.splitlines()[0]!r}")
-        baseline = pair_group(host, data, expected, -1, binary, native, exe, env)
+
+        def prepare(drive):
+            (drive / "Temp").mkdir(parents=True)
+            (drive / "Windows/System32").mkdir(parents=True)
+            (drive / "records.txt").write_bytes(data)
+
+        def run(role, mode, drive, extra=()):
+            filename = drive / "records.txt"
+            cmd = [native, *COMMON, filename]
+            if role != "native":
+                cmd = [runners[role], "--prefix", drive, "--stats", "--limit", "1000000000", *extra,
+                       "--engine", "interp" if mode == "interp" else "jit"]
+                if mode != "interp":
+                    cmd.append("--cache")
+                cmd += [exe, *COMMON, r"C:\records.txt"]
+            sample, out, err = launch(cmd, host, env)
+            if out != expected or (role == "native" and err):
+                raise RuntimeError((role, mode, expected, out[:120], err[-420:]))
+            if filename.read_bytes() != data:
+                raise RuntimeError("guest changed input")
+            if role != "native":
+                stats = json.loads(err)
+                if not engine_ok(stats, mode, settings) or stats["workers"]:
+                    raise RuntimeError((role, mode, settings, stats))
+                sample.update({k: stats[k] for k in COUNTERS})
+            return sample
+
+        def group(i):
+            return compare_group(host, prepare, run, i) if base else pair_group(host, prepare, run, i)
+
+        baseline = group(-1)
+        if args.profile:
+            profile_run(host, prepare, run, args.profile, f"ripgrep-{args.lines}", settings)
         if args.check:
             print(f"verified {len(data)} bytes, {int(expected)} matches, "
-                  f"{baseline['warm']['windows']['persistent_hits']} restored blocks and zero fallback")
+                  f"{baseline['warm']['candidate' if base else 'windows']['persistent_hits']} "
+                  "restored blocks and zero fallback")
             return
-        samples = [pair_group(host, data, expected, i, binary, native, exe, env) for i in range(args.pairs)]
-    print(json.dumps({"program": VERSION.decode(), "input_sha256": hashlib.sha256(data).hexdigest(),
-                      "bytes": len(data), "matches": int(expected), "lines": args.lines,
-                      "runner_sha256": hashlib.sha256(runner.read_bytes()).hexdigest(),
-                      "native_sha256": hashlib.sha256(native.read_bytes()).hexdigest(),
-                      "windows_sha256": PE_SHA, "macos": platform.mac_ver()[0],
-                      "summary": [summary(samples, mode) for mode in MODES], "samples": samples}, indent=2))
+        samples = [group(i) for i in range(args.pairs)]
+    document = {"program": VERSION.decode(), "input_sha256": hashlib.sha256(data).hexdigest(),
+                "bytes": len(data), "matches": int(expected), "lines": args.lines, "settings": settings,
+                "runner_sha256": hashlib.sha256(runner.read_bytes()).hexdigest(),
+                "native_sha256": hashlib.sha256(native.read_bytes()).hexdigest(),
+                "windows_sha256": PE_SHA, "macos": platform.mac_ver()[0]}
+    if base:
+        document["base_sha256"] = hashlib.sha256(base.read_bytes()).hexdigest()
+        document["same_binary"] = document["base_sha256"] == document["runner_sha256"]
+        document["summary"] = [compare_summary(samples, mode) for mode in COMPARED]
+    else:
+        document["summary"] = [summary(samples, mode) for mode in MODES]
+    report(document | {"samples": samples}, args.json)
 
 
 if __name__ == "__main__":

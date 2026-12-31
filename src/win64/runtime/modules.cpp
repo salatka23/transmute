@@ -2,10 +2,12 @@
 #include "win64/runtime/hot_services.hpp"
 #include "win64/runtime/assembly.hpp"
 #include "win64/runtime/automation_ordinals.hpp"
+#include "win64/runtime/modules.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <optional>
 #include <set>
 
 namespace transmute::win64 {
@@ -176,6 +178,11 @@ void Runtime::activate(GuestThread& t, Module& m) {
 
 void Runtime::notify(GuestThread& t, Module& m, unsigned reason, bool terminating) {
     if (!m.image || m.managed_only) return;
+    if (reason == 2 || reason == 3) { // DLL_THREAD_ATTACH, DLL_THREAD_DETACH
+        const auto& records = module_records(core_mutex_,core_state_);
+        const auto found = records.find(m.base);
+        if (found != records.end() && found->second.thread_library_calls_disabled) return;
+    }
     const std::array<Va,3> args{m.base,reason,terminating ? Va{1} : Va{0}};
     auto callbacks = [&] {
         if (m.image->tls()) {
@@ -373,7 +380,13 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
             return result;
         });
         link(current);
-        if (!importer || importer->initialized) activate(t,current);
+        if (!importer || importer->initialized) {
+            std::optional<Profiler::Span> attaching;
+            // Only what the start of the program loads: later libraries
+            // belong to its run, and other threads have no phases.
+            if (&t == &main_ && profiler.load.open) attaching.emplace(profiler.dll_init);
+            activate(t,current);
+        }
     } catch (...) {
         if (importer) std::erase(importer->dependencies,base);
         discard_module(base);
@@ -706,6 +719,7 @@ void Runtime::discard_module(Va base) {
         static_tls_[m.tls_index] = false;
     }
     std::erase(order_,base);
+    module_records(core_mutex_,core_state_).erase(base);
     resources_.unload(base);
     vm_.unregister_image(base);
     {
@@ -827,6 +841,19 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
         if (unload(t,c.arg(0))) return 1;
         c.error(6);
         return 0;
+    }
+    if (name == "DisableThreadLibraryCalls") {
+        // A module with static TLS needs its thread calls. The documentation
+        // has the request fail then; Windows 11 ignores it and reports success.
+        std::lock_guard lock(modules_mutex_);
+        const auto found = modules_.find(c.arg(0));
+        if (found == modules_.end()) {
+            c.error(126);
+            return 0;
+        }
+        if (found->second.image && found->second.image->tls()) return 1;
+        module_records(core_mutex_,core_state_)[found->first].thread_library_calls_disabled = true;
+        return 1;
     }
     if (name == "RtlPcToFileHeader") {
         // Only loaded images have a file header; dynamic tables do not.

@@ -64,6 +64,7 @@ Va string_call(Name name,Call& c,VirtualMemory& heap) {
             unsigned a=fold(read(first,n)), b=fold(read(second,n));
             if (a==b) { if (!a) return 0; continue; }
             // Programs store these results: the order alone, as in Windows.
+            // wcsncmp returns the difference there. HotServices agrees.
             if (name=="strcmp" || name=="wcscmp" || name=="strncmp") return a<b ? static_cast<unsigned>(-1) : 1u;
             return a-b;
         }

@@ -53,9 +53,19 @@ jobs:
           path: artifacts/win64/winetest/bin
           key: win64-winetest-${{ hashFiles('scripts/win64/fetch-winetest.sh', 'tests/win64/winetest/baseline.json') }}
 
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: win64-ccache-${{ github.run_id }}
+          restore-keys: win64-ccache-
+
       - name: Install tools
         run: |
           brew list ninja >/dev/null 2>&1 || brew install ninja
+          brew list ccache >/dev/null 2>&1 || brew install ccache
+          echo "CCACHE_DIR=$HOME/Library/Caches/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           ./scripts/win64/bootstrap-llvm.sh
           ./scripts/win64/bootstrap-mcs.sh
 
@@ -77,10 +87,25 @@ jobs:
           key: ${{ steps.winetest.outputs.cache-primary-key }}
 
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRANSMUTE_DARWIN_WIN64=ON
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRANSMUTE_DARWIN_WIN64=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
 
       - name: Build
-        run: cmake --build build -j "$(sysctl -n hw.ncpu)"
+        run: |
+          ccache --zero-stats
+          cmake --build build -j "$(sysctl -n hw.ncpu)"
+          ccache --show-stats
+
+      # Saved before the tests, like the Wine programs. A pull request reads the cache of its base
+      # branch and saves none, so that the caches above are not evicted.
+      - name: Save compiler cache
+        if: github.event_name != 'pull_request'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: win64-ccache-${{ github.run_id }}
 
       - name: Test
         run: ctest --test-dir build -j "$(sysctl -n hw.ncpu)" --output-on-failure --timeout 900

@@ -203,16 +203,95 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
 
 // PE import names are byte strings. Escape high bytes too, so even a
 // non-ASCII export spelling cannot invalidate a machine-readable report.
-void json_bytes(std::string_view s) {
+void json_bytes(std::ostream& out, std::string_view s) {
     constexpr char hex[] = "0123456789abcdef";
-    std::cout << '"';
+    out << '"';
     for (unsigned char ch : s) {
         if (ch < 32 || ch >= 127 || ch == '\\' || ch == '"')
-            std::cout << "\\u00" << hex[ch>>4] << hex[ch&15];
-        else std::cout << ch;
+            out << "\\u00" << hex[ch>>4] << hex[ch&15];
+        else out << ch;
     }
-    std::cout << '"';
+    out << '"';
 }
+
+// The --profile report: one line of JSON for the file given, or for stderr.
+// It is written on destruction, after the Runtime's own teardown was timed.
+class Profile {
+    std::ofstream file_;
+    std::uint64_t start_{Profiler::now()};
+    std::optional<std::uint32_t> code_;
+    Counters counters_;
+    std::uint64_t workers_{};
+
+public:
+    explicit Profile(const std::string& path) {
+        if (!path.empty()) {
+            file_.open(path);
+            if (!file_) throw std::runtime_error("cannot write the profile " + path);
+        }
+        profiler.enabled = true;
+    }
+
+    // Reads the Runtime while it still exists. All workers have joined.
+    void collect(const Runtime& runtime, std::optional<std::uint32_t> code) {
+        code_ = code;
+        counters_ = runtime.counters();
+        workers_ = runtime.statistics().workers;
+    }
+
+    ~Profile() {
+        const auto wall = Profiler::now() - start_;
+        const auto& p = profiler;
+        const auto& c = counters_;
+        std::ostream& out = file_.is_open() ? static_cast<std::ostream&>(file_) : std::cerr;
+        out << "{\"host\":\"arm64\",\"exit_code\":" << (code_ ? std::to_string(*code_) : "null")
+            << ",\"wall_ns\":" << wall;
+        using Field = std::pair<std::string_view, std::uint64_t>;
+        const auto group = [&](std::string_view name, std::initializer_list<Field> fields) {
+            out << ",\"" << name << "\":{";
+            const char* separator = "";
+            for (const auto& [key, value] : fields)
+                out << std::exchange(separator,",") << '"' << key << "\":" << value;
+            out << '}';
+        };
+        // Main thread only and disjoint, so their sum compares with wall_ns.
+        // Everything below belongs to all guest threads together.
+        group("phases",{{"runtime_ctor_ns",p.runtime_ctor.ns}, {"load_ns",p.load.ns - p.dll_init.ns},
+                        {"dll_init_ns",p.dll_init.ns}, {"cache_load_ns",p.cache_load.ns}, {"run_ns",p.run.ns},
+                        {"cache_save_ns",p.cache_save.ns}, {"teardown_ns",p.teardown.ns}});
+        group("translation",{{"decode_lower_ns",c.decode_lower_ns}, {"publish_ns",c.publish_ns},
+                             {"arena_publishes",c.arena_publishes}, {"slab_recycles",c.slab_recycles},
+                             {"guest_code_bytes",c.guest_code_bytes}, {"host_code_bytes",c.code_bytes}});
+        group("hub_exits",{{"exit_untranslated",c.exit_untranslated}, {"exit_slot_conflict",c.exit_slot_conflict},
+                           {"exit_unlinked",c.exit_unlinked}, {"exit_guest_code",c.exit_guest_code},
+                           {"exit_straddling",c.exit_straddling}, {"exit_loop",c.exit_loop},
+                           {"exit_stale_rev",c.exit_stale_rev}, {"exit_budget",c.exit_budget},
+                           {"exit_hops",c.exit_hops}, {"exit_service",c.exit_service},
+                           {"exit_trap_or_fault",c.exit_trap_or_fault}});
+        group("helpers",{{"vector_io_calls",c.vector_io_calls}, {"commit_fp_calls",c.commit_fp_calls},
+                         {"flag_helper_calls",c.flag_helper_calls}, {"slow_mem_calls",c.slow_mem_calls}});
+        group("metal",{{"pipelines",p.metal_pipelines}, {"pipeline_ns",p.metal_pipeline_ns},
+                       {"wait_ns",p.metal_wait_ns}});
+        group("totals",{{"native_links",c.native_links}, {"jit_blocks",c.jit_blocks},
+                        {"jit_instructions",c.jit_instructions}, {"interpreted",c.interpreted},
+                        {"fallback",c.fallback}, {"translations",c.translations}, {"cache_hits",c.cache_hits},
+                        {"persistent_hits",c.persistent_hits}, {"persistent_stores",c.persistent_stores},
+                        {"invalidations",c.invalidations}, {"workers",workers_}});
+        // What this process saw, so a harness that drops a setting shows.
+        out << ",\"environment\":{";
+        const char* separator = "";
+        for (const char* name : {"TRANSMUTE_TSO", "TRANSMUTE_FLAT_MEMORY", "TRANSMUTE_CHAIN_LIMIT",
+                                 "TRANSMUTE_CHAIN_HOPS", "TRANSMUTE_WIN64_OPT"}) {
+            const char* value = std::getenv(name);
+            if (!value) continue;
+            out << std::exchange(separator,",") << '"' << name << "\":";
+            json_bytes(out,value);
+        }
+        out << "}}\n";
+    }
+    Profile(const Profile&) = delete;
+    Profile& operator=(const Profile&) = delete;
+};
 
 int inspect_imports(const std::filesystem::path& path) {
     auto pe = PeImage::load(path);
@@ -224,20 +303,20 @@ int inspect_imports(const std::filesystem::path& path) {
         if (!first) std::cout << ',';
         first = false;
         std::cout << "{\"dll\":";
-        json_bytes(i.dll);
+        json_bytes(std::cout,i.dll);
         std::cout << ",\"symbol\":";
-        json_bytes(i.symbol.empty() ? "#" + std::to_string(i.ordinal) : i.symbol);
+        json_bytes(std::cout,i.symbol.empty() ? "#" + std::to_string(i.ordinal) : i.symbol);
         std::cout << ",\"delayed\":" << (i.delayed ? "true" : "false")
                   << ",\"iat_rva\":" << i.iat_rva << ",\"library\":";
-        json_bytes(binding.library);
+        json_bytes(std::cout,binding.library);
         std::cout << ",\"target\":";
-        json_bytes(binding.target);
+        json_bytes(std::cout,binding.target);
         std::cout << ",\"binding\":";
         switch (binding.kind) {
-        case Runtime::ImportBinding::Service: json_bytes("service"); break;
-        case Runtime::ImportBinding::Data: json_bytes("data"); break;
-        case Runtime::ImportBinding::External: json_bytes("external"); break;
-        case Runtime::ImportBinding::Missing: json_bytes("missing"); break;
+        case Runtime::ImportBinding::Service: json_bytes(std::cout,"service"); break;
+        case Runtime::ImportBinding::Data: json_bytes(std::cout,"data"); break;
+        case Runtime::ImportBinding::External: json_bytes(std::cout,"external"); break;
+        case Runtime::ImportBinding::Missing: json_bytes(std::cout,"missing"); break;
         }
         std::cout << '}';
     }
@@ -302,6 +381,7 @@ int run(int argc, char** argv) {
     Launch options;
     bool show_stats = false, explicit_prefix = false, reboot = false, initialize = false, inspect = false;
     std::uint32_t process_id{};
+    std::optional<std::string> profile_path;
     options.prefix = std::filesystem::absolute(argv[0]).parent_path() / "win64-prefix";
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
@@ -314,6 +394,8 @@ int run(int argc, char** argv) {
             continue;
         }
         if (arg == "--stats") show_stats = true;
+        else if (arg == "--profile") profile_path.emplace();
+        else if (arg.starts_with("--profile=") && arg.size() > 10) profile_path = arg.substr(10);
         else if (arg == "--inspect-imports") inspect = true;
         else if (arg == "--engine") {
             auto engine = next();
@@ -372,7 +454,9 @@ int run(int argc, char** argv) {
         else if (arg == "--network-group") options.network_group = next(); // from a parent process
         else if (arg == "--d3d") add_d3d_route(options, next());
         else if (arg == "--help") {
-            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--trace-children] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--time-zone NAME] [--command-line TEXT] [--process-id N] [--network private|host] [--audio paced|instant] [--controllers none|host|FILE] [--d3d builtin|dxvk[=DIR]|vkd3d[=DIR]]... image.exe [args...]\n"
+            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--profile[=FILE]] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--trace-children] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--time-zone NAME] [--command-line TEXT] [--process-id N] [--network private|host] [--audio paced|instant] [--controllers none|host|FILE] [--d3d builtin|dxvk[=DIR]|vkd3d[=DIR]]... image.exe [args...]\n"
+                         "  --profile[=FILE]   write where the time of this process went, as JSON, to FILE\n"
+                         "                     or stderr; for measurement, it slows the program down\n"
                          "  --network private  (default) Winsock stays inside this process tree: loopback only,\n"
                          "                     numeric/localhost names, one loopback adapter, no HTTP\n"
                          "  --network host     guest sockets, DNS, adapters and WinINet/WinHTTP use the\n"
@@ -420,9 +504,21 @@ int run(int argc, char** argv) {
     if (options.image.empty()) throw std::runtime_error("expected a Windows AMD64 executable");
     if (std::error_code error; !std::filesystem::exists(options.prefix,error) && !error) options.new_prefix = true;
     darwin::begin_launch_tree(process_id);
-    Runtime runtime(std::move(options));
+    // Declared in this order, the last span times the Runtime's destructor
+    // and the report follows it.
+    std::optional<Profile> profile;
+    if (profile_path) profile.emplace(*profile_path);
+    std::optional<Profiler::Span> teardown;
+    std::optional<Runtime> owned;
+    {
+        const Profiler::Span constructing(profiler.runtime_ctor);
+        owned.emplace(std::move(options));
+    }
+    auto& runtime = *owned;
     try {
         auto code = runtime.run();
+        teardown.emplace(profiler.teardown);
+        if (profile) profile->collect(runtime,code);
         if (show_stats) stats(runtime, code);
         const auto counters = runtime.counters();
         ChildReport tree{.count = 1, .nonzero = code ? 1u : 0u, .first_nonzero = code,
@@ -433,6 +529,8 @@ int run(int argc, char** argv) {
         report_child_exit(code,tree);
         return static_cast<int>(code & 255);
     } catch (const std::exception& error) {
+        teardown.emplace(profiler.teardown);
+        if (profile) profile->collect(runtime,std::nullopt);
         if (show_stats) stats(runtime,std::nullopt);
         // A parent runner sees what Windows reports for an unhandled
         // exception: the exception code as the process exit code.

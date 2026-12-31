@@ -50,7 +50,10 @@ template<class Unit, bool Counted> bool compare(Runtime&, GuestThread& t) {
         const auto count = bytes / sizeof(Unit);
         for (std::size_t i = 0; i < count; ++i) {
             if (first[i] != second[i]) {
-                t.complete(first[i] < second[i] ? 0xffffffffu : 1u);
+                // As in Windows and in crt::strings: wcsncmp returns the
+                // difference of the units, the others only the order.
+                if (Counted && sizeof(Unit) == 2) t.complete(unsigned(first[i]) - unsigned(second[i]));
+                else t.complete(first[i] < second[i] ? 0xffffffffu : 1u);
                 return true;
             }
             if (!first[i]) { t.complete(0); return true; }

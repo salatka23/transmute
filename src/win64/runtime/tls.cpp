@@ -27,6 +27,26 @@ void add(Counters& total, const Counters& c) {
     total.call_regions += c.call_regions;
     total.call_misses += c.call_misses;
     total.native_links += c.native_links;
+    total.decode_lower_ns += c.decode_lower_ns;
+    total.publish_ns += c.publish_ns;
+    total.arena_publishes += c.arena_publishes;
+    total.slab_recycles += c.slab_recycles;
+    total.guest_code_bytes += c.guest_code_bytes;
+    total.exit_untranslated += c.exit_untranslated;
+    total.exit_slot_conflict += c.exit_slot_conflict;
+    total.exit_unlinked += c.exit_unlinked;
+    total.exit_guest_code += c.exit_guest_code;
+    total.exit_straddling += c.exit_straddling;
+    total.exit_loop += c.exit_loop;
+    total.exit_stale_rev += c.exit_stale_rev;
+    total.exit_budget += c.exit_budget;
+    total.exit_hops += c.exit_hops;
+    total.exit_service += c.exit_service;
+    total.exit_trap_or_fault += c.exit_trap_or_fault;
+    total.vector_io_calls += c.vector_io_calls;
+    total.commit_fp_calls += c.commit_fp_calls;
+    total.flag_helper_calls += c.flag_helper_calls;
+    total.slow_mem_calls += c.slow_mem_calls;
 }
 
 } // namespace

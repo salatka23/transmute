@@ -21,15 +21,45 @@ namespace transmute::win64 {
 namespace {
 // Chain bounds with flat memory. Paired ripgrep, SQLite and Node runs
 // improved monotonically from 256/32 up to 16384/1024 on an M1. The
-// environment overrides exist only for measurement.
+// environment overrides exist only for measurement. A dispatch always runs
+// its first block, so zero means one hop, and so does TRANSMUTE_CHAIN_HOPS=1.
 const Va chain_flat_limit = [] {
     const char* v = std::getenv("TRANSMUTE_CHAIN_LIMIT");
     return v ? static_cast<Va>(std::strtoull(v, nullptr, 0)) : Va{16384};
 }();
-const unsigned chain_flat_hops = [] {
+const Va chain_flat_hops = [] {
     const char* v = std::getenv("TRANSMUTE_CHAIN_HOPS");
-    return v ? static_cast<unsigned>(std::strtoul(v, nullptr, 0)) : 1024u;
+    return v ? std::max<Va>(1, std::strtoull(v, nullptr, 0)) : Va{1024};
 }();
+
+// Under --profile the frame's helper pointers lead here first. Each guest
+// thread runs one engine, whose counters `probe` names while it runs.
+struct Probe {
+    Counters* counters{};
+    jit::FlagFn flags{};
+};
+thread_local Probe probe;
+
+void counted_vector_io(jit::Frame* f, Va address, unsigned access, Va rip) {
+    ++probe.counters->vector_io_calls;
+    jit::vector_memory(f, address, access, rip);
+}
+void counted_commit_fp(jit::Frame* f, Cpu* cpu, unsigned descriptor, unsigned fpsr, std::uint8_t* result) {
+    ++probe.counters->commit_fp_calls;
+    jit::commit_fp(f, cpu, descriptor, fpsr, result);
+}
+Va counted_flags(Va old, unsigned tag, Va a, Va b, Va result) {
+    ++probe.counters->flag_helper_calls;
+    return probe.flags(old, tag, a, b, result);
+}
+Va counted_slow_load(jit::Frame* f, Va address, unsigned bytes, jit::ChainContext* ctx) noexcept {
+    ++probe.counters->slow_mem_calls;
+    return jit::slow_load_fill(f, address, bytes, ctx);
+}
+void counted_slow_store(jit::Frame* f, Va address, Va value, unsigned bytes, jit::ChainContext* ctx) noexcept {
+    ++probe.counters->slow_mem_calls;
+    jit::slow_store_fill(f, address, value, bytes, ctx);
+}
 } // namespace
 
 class Engine::Translator {
@@ -71,6 +101,8 @@ class Engine::Translator {
     std::exception_ptr failure;
     jit::Frame frame{jit::frame(memory,failure,0)};
     jit::CodeCache* persistent{};
+    const bool profile{profiler.enabled};
+    const jit::FlagFn plain_flags{frame.flags};
 
     // Private operand pointers expire before the next batch or reentry.
     // The guest uses 35 VPN bits. Clear both tables before reusing a tag.
@@ -124,6 +156,7 @@ class Engine::Translator {
         }
         // No generated entry is active when the dispatcher calls publish.
         // A PC can have been retranslated since it entered this slab.
+        if (profile) ++counters.slab_recycles;
         current_slab=(current_slab+1)%slabs.size();
         auto& old=slabs[current_slab];
         links.fill({});
@@ -137,6 +170,7 @@ class Engine::Translator {
     }
 
     Block publish(Block block,std::span<const std::uint32_t> words) {
+        const auto start = profile ? Profiler::now() : 0;
         if (slabs.empty() || slabs[current_slab].code->used()+16+words.size_bytes()>slab_bytes)
             next_slab();
         block.slab=static_cast<std::uint8_t>(current_slab);
@@ -149,6 +183,10 @@ class Engine::Translator {
             block.entry = std::bit_cast<jit::Entry>(arena.publish(words));
         }
         counters.code_bytes += words.size_bytes();
+        if (profile) {
+            ++counters.arena_publishes;
+            counters.publish_ns += Profiler::now() - start;
+        }
         return block;
     }
 
@@ -183,6 +221,7 @@ class Engine::Translator {
                     // republish a block saved earlier in this same run.
                     if (hit->from_disk) ++counters.persistent_hits;
                     else ++counters.cache_hits;
+                    if (profile) counters.guest_code_bytes += hit->source.size();
                     return publish(block,hit->words);
                 }
             }
@@ -238,15 +277,44 @@ class Engine::Translator {
         }
         ++counters.translations;
         if (block.guest_allocation) ++counters.guest_jit_blocks;
+        if (profile) counters.guest_code_bytes += at-pc;
         return publish(block,words);
     }
 
+    // The checks of the native chain in its own order (jit/chain.cpp), and
+    // then what kept the target out of the link table.
+    std::uint64_t& exit_reason(const Cpu& cpu, const jit::ChainContext& ctx) {
+        const auto pc = cpu.rip;
+        if (frame.failed) return counters.exit_trap_or_fault;
+        if (!ctx.hops) return counters.exit_hops;
+        if (cpu.rflags & 0x100) return counters.exit_trap_or_fault;
+        if (pc >= ctx.service_limit) return counters.exit_service;
+        if (!ctx.remaining) return counters.exit_budget;
+        const auto& link = fast_links[jit::link_index(pc)];
+        if (link.pc == pc) return link.length > ctx.remaining ? counters.exit_budget : counters.exit_stale_rev;
+        const auto found = cache.find(pc);
+        if (found == cache.end()) return counters.exit_untranslated;
+        const auto& target = found->second;
+        if (target.guest_allocation) return counters.exit_guest_code;
+        if (target.last) return counters.exit_straddling;
+        if (target.fast_offset) return counters.exit_loop;
+        if (target.budget_prefix) return counters.exit_budget;
+        if (target.revision != revision.load(std::memory_order_acquire)) return counters.exit_stale_rev;
+        return link.pc ? counters.exit_slot_conflict : counters.exit_unlinked;
+    }
+
 public:
-    Translator(Memory& memory, Counters& counters) : memory(memory), counters(counters) {}
+    Translator(Memory& memory, Counters& counters) : memory(memory), counters(counters) {
+        if (!profile) return;
+        frame.vector_io = counted_vector_io;
+        frame.fp_status = counted_commit_fp;
+        frame.flags = counted_flags;
+    }
 
     void attach(jit::CodeCache& store) { persistent=&store; }
 
     bool run(Cpu& cpu, Va remaining, Va service_limit) {
+        if (profile) probe = {&counters,plain_flags};
         const auto pc = cpu.rip;
         const auto slot=jit::link_index(pc);
         auto& link=links[slot];
@@ -277,7 +345,9 @@ public:
             // nor implies that lowering is unavailable. Recheck even after
             // publication, before the entry can be cached or executed.
             for (unsigned attempt=0;;++attempt) {
+                const auto start = profile ? Profiler::now() : 0, published = counters.publish_ns;
                 auto result = translate(cpu.rip,attempt < 8 ? remaining : 1);
+                if (profile) counters.decode_lower_ns += Profiler::now() - start - (counters.publish_ns - published);
                 if (result && !result->entry && !result->chain_entry) return false;
                 if (result && current(*result,cpu.rip)) {
                     block=*result;
@@ -322,6 +392,7 @@ private:
             counters.cache_hits += ctx.total_blocks - 1;
             counters.native_links += ctx.total_blocks - 1;
         }
+        if (profile) ++exit_reason(cpu,ctx);
         if (failure) {
             frame.failed = 0;
             std::rethrow_exception(std::exchange(failure, {}));
@@ -345,8 +416,10 @@ private:
         // progress even through a chain of permanently hot branches. With
         // flat memory the chain normally runs without the lock, and any
         // checked access that took it releases it before the next hop.
+        // The first block fits `remaining`, but not always a measurement's
+        // smaller limit. The native chain needs room for all of it.
         const bool flat = memory.flat().base != nullptr;
-        const auto limit = std::min<Va>(remaining, flat ? chain_flat_limit : 256);
+        const auto limit = std::max<Va>(first.length, std::min<Va>(remaining, flat ? chain_flat_limit : 256));
         jit::ChainContext ctx;
         ctx.table = fast_links.data();
         ctx.rev = &revision;
@@ -354,8 +427,8 @@ private:
         ctx.read_tlb = read_tlb.data();
         ctx.write_tlb = write_tlb.data();
         ctx.tlb_tag_hi = next_tlb_tag_hi();
-        ctx.slow_load = jit::slow_load_fill;
-        ctx.slow_store = jit::slow_store_fill;
+        ctx.slow_load = profile ? counted_slow_load : jit::slow_load_fill;
+        ctx.slow_store = profile ? counted_slow_store : jit::slow_store_fill;
 
         if (first.chain_entry) {
             ctx.remaining = service_limit ? limit : remaining;

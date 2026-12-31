@@ -1076,7 +1076,7 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
             throw;
         }
     }
-    if (name == "DisableThreadLibraryCalls") return 1;
+    if (name == "DisableThreadLibraryCalls") return library_api(name,c,t);
     if (name == "WerGetFlags") {
         std::lock_guard lock(crt_mutex_);
         if (c.arg(1)) memory_.write<unsigned>(c.arg(1),static_cast<unsigned>(slot("wer_flags")));

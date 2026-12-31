@@ -1,4 +1,5 @@
 #include "win64/graphics/metal.hpp"
+#include "win64/engine.hpp"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -332,10 +333,19 @@ void apply(MTLRenderPipelineColorAttachmentDescriptor* target, const Blend& b) {
     target.alphaBlendOperation = operation(b.alpha_op);
 }
 
+// `began` is the profiler's clock before the pipeline was requested.
+void count_pipeline(std::uint64_t began) {
+    if (!profiler.enabled) return;
+    ++profiler.metal_pipelines;
+    profiler.metal_pipeline_ns += Profiler::now() - began;
+}
+
 std::uint64_t complete(id<MTLCommandBuffer> commands) {
     const auto start = std::chrono::steady_clock::now();
     [commands commit];
+    const auto waiting = profiler.clock();
     [commands waitUntilCompleted];
+    if (profiler.enabled) profiler.metal_wait_ns += Profiler::now() - waiting;
     if (commands.status != MTLCommandBufferStatusCompleted) {
         const auto* message = commands.error.localizedDescription.UTF8String;
         throw std::runtime_error(message ? message : "Metal command buffer did not complete");
@@ -569,7 +579,9 @@ fragment float4 tm_clear_pixel(constant float4& color [[buffer(0)]]) { return co
             }
             state = [impl_->device newDepthStencilStateWithDescriptor:ds];
         }
+        const auto began = profiler.clock();
         auto pipeline = [impl_->device newRenderPipelineStateWithDescriptor:desc error:&error];
+        count_pipeline(began);
         if (!pipeline) throw std::runtime_error("Metal clear pipeline unavailable");
         auto commands = [impl_->commands commandBuffer];
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
@@ -771,7 +783,9 @@ Shader Queue::compile(std::string_view source, Stage stage) {
         function->object = [library newFunctionWithName:name];
         if (!function->object) throw std::runtime_error("generated Metal function unavailable");
         if (stage == Stage::Compute) {
+            const auto began = profiler.clock();
             function->compute = [impl_->device newComputePipelineStateWithFunction:function->object error:&error];
+            count_pipeline(began);
             if (!function->compute) {
                 const auto* detail = error.localizedDescription.UTF8String;
                 throw std::runtime_error(detail ? detail : "Metal compute pipeline unavailable");
@@ -1079,7 +1093,9 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             if (!depth_state) throw std::runtime_error("Metal depth state unavailable");
         }
         NSError* error = nil;
+        const auto began = profiler.clock();
         auto pipeline = [impl_->device newRenderPipelineStateWithDescriptor:desc error:&error];
+        count_pipeline(began);
         if (!pipeline) {
             const auto* detail = error.localizedDescription.UTF8String;
             throw std::runtime_error(detail ? detail : "Metal pipeline compilation failed");

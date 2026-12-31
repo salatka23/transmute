@@ -421,6 +421,7 @@ void Runtime::leave(std::uint32_t code) noexcept {
 
 std::uint32_t Runtime::run() try {
     auto stop_workers = [&] {
+        const Profiler::Span ending(profiler.teardown);
         main_.stop = nullptr;
         request_stop();
         threads_.join_all();
@@ -435,15 +436,21 @@ std::uint32_t Runtime::run() try {
         setup_thread(main_,primary);
         threads_.attach(main_);
         const auto context = await_parent();
-        load(main_,"ntdll.dll",true);
-        const auto base = load(main_,options_.image.filename().string(),true,true);
+        Va base;
+        {
+            const Profiler::Span loading(profiler.load);
+            load(main_,"ntdll.dll",true);
+            base = load(main_,options_.image.filename().string(),true,true);
+        }
         auto& exe = modules_.at(base);
         if (options_.cache) {
             if (options_.mode != Mode::Jit) throw std::runtime_error("--cache requires --engine jit");
+            const Profiler::Span reading(profiler.cache_load);
             cache_ = std::make_unique<PersistentCache>(files_,options_.prefix,base,exe.image->size());
             stats_.cache_rejected = cache_->rejected();
             main_.engine.attach(*cache_);
         }
+        const Profiler::Span running(profiler.run);
         // A CLI-only PE32+ may have no native bootstrap. Enter the same
         // service through the ABI so nested P/Invoke sees a valid guest stack.
         const auto entry = exe.image->entry_rva();
@@ -481,6 +488,7 @@ std::uint32_t Runtime::run() try {
     auto& caller = exiting_worker_ ? exiting_worker_->thread : main_;
     const auto code = caller.exited ? caller.exit_code : static_cast<std::uint32_t>(value);
     if (!forced_exit_) {
+        const Profiler::Span ending(profiler.teardown);
         const auto saved = caller.cpu;
         caller.exited = false;
         caller.stop = nullptr;
@@ -494,7 +502,10 @@ std::uint32_t Runtime::run() try {
     }
     if (exiting_worker_) release_worker(*exiting_worker_);
     if (options_.wait_children) stats_.children = process_.finish_children();
-    if (cache_) cache_->save();
+    if (cache_) {
+        const Profiler::Span writing(profiler.cache_save);
+        cache_->save();
+    }
     if (gui_.pending_script()) throw std::runtime_error(std::to_string(gui_.pending_script()) +
         " unconsumed event script messages, guest exit " + std::to_string(code));
     return code;
