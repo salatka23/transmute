@@ -168,7 +168,8 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         if (auto value=crt::strings(name,c,vm_)) return value;
     if (!name.empty() && (name.front()=='_' || name.front()=='a' || name.front()=='s' || name.front()=='w'))
         if (auto value=crt::numbers(name,c,streams_,t.cpu.gs_base)) return value;
-    if (!name.empty() && (name.front()=='_' || name.front()=='i' || name.front()=='t' || name.front()=='w'))
+    if (!name.empty() && (name.front()=='_' || name.front()=='i' || name.front()=='t' || name.front()=='w') &&
+        crt::ctype_export(name))
         if (auto value=crt::ctype(name,c,!crt_locale_.unicode_ctype(t.cpu.gs_base))) return value;
     if (name == "_Thrd_id") return memory_.read<unsigned>(t.cpu.gs_base+0x48);
     if (name == "_Thrd_hardware_concurrency") return 8; // Same virtual CPUs as GetSystemInfo.

@@ -34,11 +34,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -656,6 +658,8 @@ struct CorpusCase {
     Va budget{64};
     bool is_loop{false};
     std::function<void(Cpu&, Memory&)> setup{};
+    // It may fault, as x64 does, and then has to leave the same state.
+    bool may_fault{false};
 };
 
 struct HelperCounts {
@@ -663,6 +667,7 @@ struct HelperCounts {
     std::uint32_t commit_fp{};
     std::uint32_t slow_mem{};
     std::uint32_t other{};
+    std::uint32_t plain{}; // of vector_io and slow_mem, for memory that generated code can access
 
     std::uint32_t total() const noexcept { return vector_io + commit_fp + slow_mem + other; }
 };
@@ -854,8 +859,6 @@ std::pair<std::size_t, std::size_t> split_hot_cold(std::span<const std::uint32_t
 
 HelperCounts count_helpers(std::span<const std::uint32_t> words) {
     HelperCounts h{};
-    constexpr std::size_t kFlatSlowBegin = offsetof(jit::ArenaStubs, flat_slow);
-    constexpr std::size_t kFlatSlowEnd = kFlatSlowBegin + sizeof(jit::ArenaStubs::flat_slow);
     // The offset of the last `ldr xN, [xM, #offset]` among the words before one.
     const auto loaded = [&](std::size_t before, unsigned n, unsigned m, unsigned distance) -> std::size_t {
         for (std::size_t back = 1; back <= distance && before >= back; ++back) {
@@ -868,10 +871,12 @@ HelperCounts count_helpers(std::span<const std::uint32_t> words) {
     for (std::size_t i = 1; i < words.size(); ++i) {
         const unsigned n = (words[i] >> 5) & 31u;
         if ((words[i] & 0xfffffc1fu) != 0xd63f0000u || n < 16 || n > 17) continue; // BLR
-        const auto stub = loaded(i, n, n, 1);
-        if (stub >= kFlatSlowBegin && stub < kFlatSlowEnd) ++h.slow_mem;
-        else if (stub == offsetof(jit::ArenaStubs, vector_slow)) ++h.vector_io;
-        else if (loaded(i, 16, 20, 4) == offsetof(jit::Frame, fp_status)) ++h.commit_fp;
+        // These three do not call C++ unless the memory is special.
+        if (i > 1 && loaded(i - 1, n, 20, 1) == offsetof(jit::Frame, access)) {
+            const auto stub = loaded(i, n, n, 1);
+            if (stub < offsetof(jit::AccessStubs, vector)) ++h.slow_mem;
+            else if (stub == offsetof(jit::AccessStubs, vector)) ++h.vector_io;
+        } else if (loaded(i, 16, 20, 4) == offsetof(jit::Frame, fp_status)) ++h.commit_fp;
         else ++h.other;
     }
     return h;
@@ -1043,6 +1048,7 @@ struct alignas(4096) PageAlignedCpu {
 struct alignas(4096) PageAlignedFrame {
     jit::NativeFrame native{};
     jit::ArenaStubs stubs{};
+    jit::AccessStubs access{};
     Va revision{1};
     std::array<Va, 2> direct_revisions{0, 1};
 };
@@ -1119,6 +1125,22 @@ std::string compare_state(const Cpu& ref, const Cpu& got, const Memory& mem_ref,
     return {};
 }
 
+std::string describe_fault(const std::exception_ptr& error) {
+    if (!error) return "none";
+    std::ostringstream os;
+    os << std::hex;
+    try {
+        std::rethrow_exception(error);
+    } catch (const CpuFault& e) {
+        os << "0x" << e.code << " at 0x" << e.address;
+    } catch (const MemoryFault& e) {
+        os << "memory 0x" << e.address << " access " << e.access << (e.guard ? " guard" : "");
+    } catch (const std::exception& e) {
+        os << e.what();
+    }
+    return os.str();
+}
+
 // Linked words run under the native dispatcher. Their exits back to the start of
 // the block are patched, once with and once without the guard. All others miss
 // in an empty table and leave.
@@ -1153,7 +1175,11 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
         }
     }
 
-    Memory mem_jit, mem_ref;
+    // Clearing 8 MiB each time would take longer than most stress cases.
+    static Memory reused_jit, reused_ref;
+    std::optional<Memory> new_jit, new_ref;
+    Memory& mem_jit = tc.may_fault ? reused_jit : new_jit.emplace();
+    Memory& mem_ref = tc.may_fault ? reused_ref : new_ref.emplace();
     auto cpu_box = std::make_unique<PageAlignedCpu>();
     Cpu cpu_ref{};
 
@@ -1180,39 +1206,43 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
     // A64 guest virtual address layout inside ReferenceEngine
     constexpr std::uint64_t kA64CodeVa    = 0x0000000100000000ULL;
     constexpr std::uint64_t kA64ArenaVa   = 0x0000000110000000ULL;
+    constexpr std::uint64_t kA64ArenaStep = 0x0000000000100000ULL;
     constexpr std::uint64_t kA64CpuVa     = 0x0000000120000000ULL;
     constexpr std::uint64_t kA64FrameVa   = 0x0000000120010000ULL;
     constexpr std::uint64_t kA64X87TabVa  = 0x0000000120020000ULL;
     constexpr std::uint64_t kA64LinksVa   = 0x0000000120030000ULL;
     constexpr std::uint64_t kA64FlatTabVa = 0x0000000200000000ULL;
-    constexpr std::uint64_t kA64FlatMemVa = 0x0000000300000000ULL;
+    constexpr std::uint64_t kA64FlatMemVa = 0x0000001000000000ULL;
 
     const std::size_t code_bytes_padded =
         std::max<std::size_t>(4096, ((words.size() * 4u) + 4095u) & ~std::size_t{4095u});
     std::vector<std::uint8_t> code_buf(code_bytes_padded, 0);
     std::memcpy(code_buf.data(), words.data(), words.size() * 4u);
 
-    // Translate the trampolines, which use the pointers in Frame::stubs.
-    std::byte* arena_host_base = nullptr;
-    std::size_t arena_cap = 0;
-    std::size_t first_off = 0;
-    if (!find_arena_for_ptr(reinterpret_cast<const void*>(real_frame.stubs->chain_runner), arena_host_base,
-                            arena_cap, first_off)) {
-        res.status = ExecStatus::RuntimeError;
-        res.detail = "the trampolines are not in an arena";
-        return res;
-    }
-    using StubPointers = std::array<const void*, sizeof(jit::ArenaStubs) / sizeof(void*)>;
-    auto stub_pointers = std::bit_cast<StubPointers>(*real_frame.stubs);
-    for (auto& stub : stub_pointers) {
-        std::byte* base = nullptr;
-        std::size_t cap = 0, off = 0;
-        if (find_arena_for_ptr(stub, base, cap, off)) stub = reinterpret_cast<const void*>(kA64ArenaVa + off);
-    }
-    frame_box->stubs = std::bit_cast<jit::ArenaStubs>(stub_pointers);
+    // Translate the trampolines, which use the pointers in Frame::stubs and Frame::access.
+    std::vector<ArenaRecord> arenas;
+    const auto translate = [&](const void* stub) -> std::uint64_t {
+        ArenaRecord arena;
+        std::size_t off = 0;
+        if (!find_arena_for_ptr(stub, arena.base, arena.capacity, off))
+            throw std::logic_error("a trampoline is not in an arena");
+        std::size_t i = 0;
+        while (i < arenas.size() && arenas[i].base != arena.base) ++i;
+        if (i == arenas.size()) arenas.push_back(arena);
+        return kA64ArenaVa + i * kA64ArenaStep + off;
+    };
+    const auto translate_all = [&]<class Stubs>(const Stubs& stubs) {
+        auto pointers = std::bit_cast<std::array<const void*, sizeof(Stubs) / sizeof(void*)>>(stubs);
+        for (auto& stub : pointers) stub = reinterpret_cast<const void*>(translate(stub));
+        return std::bit_cast<Stubs>(pointers);
+    };
+    frame_box->stubs = translate_all(*real_frame.stubs);
+    frame_box->access = translate_all(*real_frame.access);
     native.frame.stubs = reinterpret_cast<const jit::ArenaStubs*>(kA64FrameVa + offsetof(PageAlignedFrame, stubs));
+    native.frame.access = reinterpret_cast<const jit::AccessStubs*>(kA64FrameVa + offsetof(PageAlignedFrame, access));
 
-    const std::uint64_t first_pc = linked ? kA64ArenaVa + first_off : kA64CodeVa;
+    const std::uint64_t first_pc =
+        linked ? reinterpret_cast<std::uint64_t>(frame_box->stubs.chain_runner) : kA64CodeVa;
     transmute::ReferenceEngine engine(transmute::ExecutionStart{first_pc, 256 * 1024});
     engine.set_instruction_limit(2'000'000);
     engine.map_external_memory(kA64CodeVa, code_buf.data(), code_buf.size(), false);
@@ -1233,8 +1263,12 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
 
     if (alias == Alias::Open) {
         const auto open = [&](Va base, std::size_t size, bool writable) {
-            engine.map_external_memory(jit::guard_window + base,
-                                       reinterpret_cast<std::uint8_t*>(fv.base) + base, size, writable);
+            unsigned rights = Read | Write; // of all guest pages in the 16 KiB of a host page
+            for (Va at = base; at < base + size; at += page_size) rights &= mem_jit.rights(at);
+            if (rights & Read)
+                engine.map_external_memory(jit::guard_window + base,
+                                           reinterpret_cast<std::uint8_t*>(fv.base) + base, size,
+                                           writable && (rights & Write));
         };
         open(kGuestCodeBase, 0x4000, false);
         open(kGuestStackBase, kGuestStackSize, true);
@@ -1253,8 +1287,11 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
         }
     }
 
-    engine.map_external_memory(kA64ArenaVa, reinterpret_cast<std::uint8_t*>(arena_host_base), arena_cap, false);
-    engine.set_memory_access(kA64ArenaVa, true, false, true);
+    for (std::size_t i = 0; i < arenas.size(); ++i) {
+        const auto at = kA64ArenaVa + i * kA64ArenaStep;
+        engine.map_external_memory(at, reinterpret_cast<std::uint8_t*>(arenas[i].base), arenas[i].capacity, false);
+        engine.set_memory_access(at, true, false, true);
+    }
 
     static std::vector<jit::FastLink> no_links(jit::fast_table_size);
     if (linked) {
@@ -1306,11 +1343,20 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
         return address;
     };
 
+    // Generated code should have done this access itself.
+    const auto count_plain = [&](Va at, unsigned bytes, std::uint8_t rights) {
+        const Va last = at + bytes - 1;
+        if (!real_frame.failed && (at | last) / page_size < kFlatTablePages)
+            res.dyn_helpers.plain += (tab_ptr[at / page_size] & tab_ptr[last / page_size] & rights) == rights;
+    };
     const auto load_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.slow_mem;
+            const Va at = s.x[1];
+            const auto access = static_cast<unsigned>(s.x[2]);
             sync_to_real();
-            s.x[0] = real_frame.load(&real_frame, s.x[1], static_cast<unsigned>(s.x[2]));
+            s.x[0] = real_frame.load(&real_frame, at, access);
+            count_plain(at, access & 15, access & jit::load_for_update ? fast_read | fast_write : fast_read);
             sync_from_real();
         }, 1);
     const auto store_cb = helper(
@@ -1318,6 +1364,7 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
             ++res.dyn_helpers.slow_mem;
             sync_to_real();
             real_frame.store(&real_frame, s.x[1], s.x[2], static_cast<unsigned>(s.x[3]));
+            count_plain(s.x[1], static_cast<unsigned>(s.x[3]), fast_write);
             sync_from_real();
         });
     const auto flags_cb = helper(
@@ -1333,8 +1380,10 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
     const auto vector_io_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.vector_io;
+            const auto access = static_cast<unsigned>(s.x[2]);
             sync_to_real();
-            jit::vector_memory(&real_frame, s.x[1], static_cast<unsigned>(s.x[2]), s.x[3]);
+            jit::vector_memory(&real_frame, s.x[1], access, s.x[3]);
+            count_plain(s.x[1], access & 63, access & 0x80 ? fast_write : fast_read);
             sync_from_real();
         });
     const auto fp_status_cb = helper(
@@ -1480,6 +1529,7 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
                 ++res.guard_faults;
             }
         }
+        if (tc.may_fault) return s;
         if (alias == Alias::Open && res.guard_faults) throw std::runtime_error("the open alias refused an access");
         if (alias == Alias::Closed && !fault_sites.empty() && !res.guard_faults)
             throw std::runtime_error("no guarded access faulted");
@@ -1512,11 +1562,19 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
         } else {
             res.status = ExecStatus::RuntimeError;
         }
+        // Only the start of the access table is mapped here. A random pointer
+        // can lead to the rest.
+        static constexpr std::string_view kOutside = "read outside mapped memory at ";
+        if (const auto at = msg.find(kOutside); tc.may_fault && at != std::string::npos) {
+            const auto address = std::strtoull(msg.c_str() + at + kOutside.size(), nullptr, 16);
+            if (address >= kA64FlatTabVa + kFlatTablePages && address < kA64FlatTabVa + flat_span / page_size)
+                res.status = ExecStatus::Skipped;
+        }
         res.detail = msg;
         return res;
     }
 
-    if (native.frame.failed) {
+    if (native.frame.failed && !tc.may_fault) {
         res.status = ExecStatus::RuntimeError;
         if (jit_error) {
             try {
@@ -1538,8 +1596,27 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
         }
     } catch (const std::exception& e) {
         res.status = ExecStatus::RuntimeError;
-        res.detail = std::string("x64 reference interpreter threw: ") + e.what();
+        res.detail = std::string("x64 reference interpreter threw: ") + e.what() + ", JIT: " + describe_fault(jit_error);
         return res;
+    }
+    if (tc.may_fault) {
+        std::exception_ptr ref_error;
+        if (native.frame.failed) try {
+            const Decoded d = decode(mem_ref, cpu_ref.rip);
+            interpret(cpu_ref, mem_ref, d);
+        } catch (...) {
+            ref_error = std::current_exception();
+        }
+        const auto expected = describe_fault(ref_error), got = describe_fault(native.frame.failed ? jit_error : nullptr);
+        if (expected != got) {
+            res.status = ExecStatus::Mismatch;
+            res.detail = "fault ref=" + expected + " jit=" + got;
+            return res;
+        }
+        for (auto* memory : {&mem_jit, &mem_ref}) { // the comparison reads all pages
+            memory->protect(kGuestStackBase, kGuestStackSize, Read | Write);
+            memory->protect(kGuestDataBase, kGuestDataSize, Read | Write);
+        }
     }
 
     const std::string mismatch = compare_state(cpu_ref, cpu_box->cpu, mem_ref, mem_jit);
@@ -1623,7 +1700,8 @@ void print_disassembly(std::span<const std::uint32_t> words, const std::string& 
         std::cout << "  ; chain_meta = 0x" << std::hex << words[0] << std::dec << "\n";
         code = words.subspan(1);
     }
-    const auto tmp_path = std::filesystem::temp_directory_path() / "jitlab_disasm.o";
+    const auto tmp_path = std::filesystem::temp_directory_path() / // of this process alone
+        ("jitlab_disasm_" + std::to_string(std::random_device{}()) + ".o");
     write_minimal_aarch64_elf(tmp_path, code);
 
     // Wrap whole command in outer quotes for Windows cmd.exe / _popen quoting rules.
@@ -1982,6 +2060,7 @@ struct Options {
     std::string mode{"both"}; // plain | ordered | both
     std::string filter;
     std::string hex_input;
+    std::optional<std::uint64_t> state;
     std::string objdump_path;
 };
 
@@ -1992,6 +2071,7 @@ void print_usage() {
         << "  --mode <plain|ordered|both>  Lowering mode(s) to evaluate (default: both)\n"
         << "  --filter <substr>            Only run corpus blocks matching substring\n"
         << "  --hex <bytes>                Decode, lower & verify custom x64 hex bytes\n"
+        << "  --state <n>                  Start --hex from the random state of a --stress-diff failure\n"
         << "  --json                       Emit machine-readable JSON report\n"
         << "  --disasm                     Disassemble emitted ARM64 via llvm-objdump\n"
         << "  --objdump <path>             Path to llvm-objdump.exe\n"
@@ -2000,6 +2080,11 @@ void print_usage() {
         << "  --guard                      Lower plain linked code for the guarded alias, and run it with\n"
         << "                               the alias open and with every access to it faulting\n"
         << "  --no-exec                    Skip ReferenceEngine differential execution\n"
+        << "  --stress-fit <n>             Lower 64-instruction blocks of every supported instruction form and n\n"
+        << "                               random ones in all modes. Fails if one does not fit\n"
+        << "  --stress-diff <n>            Run n random blocks against the interpreter, with operands that cross\n"
+           "                               pages, some of which are read-only or not accessible\n"
+        << "  --seed <n>                   Seed of the stress modes (default: 1)\n"
         << "  --verbose                    Print decoded x64 ops and failure diagnostics\n"
         << "  --help                       Show this help message\n";
 }
@@ -2274,10 +2359,381 @@ void print_table(const std::vector<BlockReport>& reports, const Options& opt) {
     }
 }
 
+// ============================================================================
+// Part 7: Stress over every supported instruction form
+// ============================================================================
+
+struct Random {
+    std::uint64_t state;
+    std::uint64_t next() {
+        std::uint64_t z = state += 0x9e3779b97f4a7c15ULL;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+    unsigned below(unsigned n) { return static_cast<unsigned>(next() % n); }
+};
+
+struct Form {
+    std::vector<std::uint8_t> bytes;
+    Decoded d;
+};
+
+// One encoding for each supported operation and shape of its operands, found by
+// decoding the opcode maps. Memory operands lie in the mapped data and stack.
+std::vector<Form> instruction_forms(Random& rng) {
+    Memory mem;
+    mem.map(kGuestCodeBase, 0x1000, Read | Write | Execute);
+    std::map<std::array<unsigned, 16>, Form> forms;
+    const auto shape = [](const Operand& o) {
+        const auto& m = o.mem;
+        return static_cast<unsigned>(o.kind) | o.width << 4 | o.high << 16 |
+               (o.kind == Kind::Mem ? (m.base != no_reg) << 17 | (m.index != no_reg) << 18 | m.rip_relative << 19 : 0) |
+               (o.kind == Kind::Reg ? (o.reg >= jit::regs::pinned_count) << 20 : 0);
+    };
+    const auto attempt = [&](std::vector<std::uint8_t> head, unsigned reg, unsigned mode) {
+        static constexpr std::array<std::uint8_t, 4> kPointers{6, 7, 3, 5}; // RSI, RDI, RBX, RBP
+        const auto rm = kPointers[rng.below(4)];
+        const auto field = static_cast<std::uint8_t>(reg << 3);
+        const auto disp = [&](unsigned bytes) {
+            const unsigned value = rng.below(bytes == 1 ? 0x70 : 0xc00);
+            for (unsigned i = 0; i < bytes; ++i) head.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+        };
+        switch (mode) {
+        case 0: head.push_back(static_cast<std::uint8_t>(0xc0 | field | rng.below(8))); break;
+        case 1: head.push_back(0x40 | field | rm); disp(1); break;
+        case 2: head.push_back(0x80 | field | rm); disp(4); break;
+        case 3: head.push_back(0x44 | field); head.push_back(static_cast<std::uint8_t>(0x08 | rm)); disp(1); break; // + RCX
+        default: head.push_back(0x44 | field); head.push_back(0x24); disp(1); break;                              // RSP
+        }
+        for (unsigned i = 0; i < 9; ++i) head.push_back(static_cast<std::uint8_t>(rng.below(256)));
+        head.resize(15);
+        mem.write(kGuestCodeBase, head.data(), head.size());
+        Decoded d;
+        try {
+            d = decode(mem, kGuestCodeBase);
+        } catch (const std::exception&) {
+            return;
+        }
+        if (!jit::supported(d)) return;
+        const unsigned aux = d.op == Op::Simd || d.op == Op::Enter ? static_cast<unsigned>(d.aux.imm & 255) : 0;
+        const std::array<unsigned, 16> key{
+            static_cast<unsigned>(d.op), d.variant, d.simd_map, d.vex, d.rex_w, d.vector_bits, d.lock, d.rep, d.addr32,
+            shape(d.dst), shape(d.src), shape(d.aux), d.op == Op::Simd ? d.cc : 0u, aux & 15u, 0, 0};
+        head.resize(static_cast<std::size_t>(d.next - d.rip));
+        forms.try_emplace(key, Form{std::move(head), d});
+    };
+    static constexpr std::array<int, 4> kPrefixes{-1, 0x66, 0xf2, 0xf3};
+    static constexpr std::array<int, 4> kRex{-1, 0x48, 0x44, 0x41};
+    static constexpr std::array<std::array<int, 2>, 4> kMaps{{{-1, -1}, {0x0f, -1}, {0x0f, 0x38}, {0x0f, 0x3a}}};
+    for (unsigned op = 0; op < 256; ++op)
+        for (unsigned reg = 0; reg < 8; ++reg)
+            for (const unsigned mode : {0u, 1u + rng.below(4)}) {
+                for (const auto& map : kMaps)
+                    for (const int prefix : kPrefixes)
+                        for (const int rex : kRex)
+                            for (const bool lock : {false, true}) {
+                                if (lock && (prefix > 0 || !mode || map[1] > 0)) continue;
+                                std::vector<std::uint8_t> head;
+                                for (const int b : {lock ? 0xf0 : -1, prefix, rex, map[0], map[1], static_cast<int>(op)})
+                                    if (b >= 0) head.push_back(static_cast<std::uint8_t>(b));
+                                attempt(std::move(head), reg, mode);
+                            }
+                for (unsigned vex = 0; vex < 3 * 16; ++vex) { // map, then W, L and pp
+                    const auto low = vex & 15u;
+                    attempt({0xc4, static_cast<std::uint8_t>(0x60 | (rng.below(2) << 7) | (vex / 16 + 1)),
+                             static_cast<std::uint8_t>((low & 8) << 4 | rng.below(16) << 3 | (low & 7)),
+                             static_cast<std::uint8_t>(op)}, reg, mode);
+                    attempt({0xc4, static_cast<std::uint8_t>(0x60 | (rng.below(2) << 7) | (vex / 16 + 1)),
+                             static_cast<std::uint8_t>((low & 8) << 4 | 0x78 | (low & 7)),
+                             static_cast<std::uint8_t>(op)}, reg, mode);
+                }
+            }
+    std::vector<Form> out;
+    out.reserve(forms.size());
+    for (auto& [_, form] : forms) out.push_back(std::move(form));
+    return out;
+}
+
+std::string describe(const Decoded& d) {
+    std::ostringstream os;
+    os << op_name(d.op) << "#" << static_cast<unsigned>(d.op);
+    if (d.op == Op::Simd)
+        os << "[" << (d.vex ? "v" : "") << unsigned{d.simd_map} << ":" << std::hex << d.variant << std::dec << "/"
+           << d.vector_bits << "]";
+    if (d.lock) os << " lock";
+    for (const auto* o : {&d.dst, &d.src, &d.aux}) {
+        static constexpr const char* kKinds[]{"-", "r", "i", "m", "x", "mm"};
+        os << " " << kKinds[static_cast<unsigned>(o->kind)] << o->width;
+    }
+    return os.str();
+}
+
+// Lower blocks of the full 64 instructions in every mode. All of them have to
+// fit, whatever they contain. Careful code keeps nothing from one instruction
+// to the next, so it fits any block if it fits 64 of each form.
+int stress_fit(Random& rng, unsigned random_blocks) {
+    const auto forms = instruction_forms(rng);
+    std::vector<const Form*> inside, last;
+    for (const auto& f : forms) (jit::ends_block(f.d, true) ? last : inside).push_back(&f);
+    std::vector<const Form*> crowded; // vector loads, and FP that starts a group
+    for (const auto* f : inside)
+        if (f->d.op == Op::Simd && f->d.dst.kind == Kind::Xmm && !f->d.mmx()) crowded.push_back(f);
+
+    struct Failure { unsigned count{}; std::string example; };
+    struct Result {
+        std::map<std::string, Failure> failures;
+        std::size_t blocks{}, largest{};
+        std::string largest_name;
+    };
+    const auto lower = [](Result& to, std::span<const Decoded> block, const std::string& name, bool careful) {
+        for (unsigned mode = 0; mode < 8; ++mode) {
+            const bool linked = mode & 1, ordered = mode & 2, guest = mode & 4;
+            if (guest && !linked) continue;
+            for (const auto guard : {jit::Guard::Off, jit::Guard::On}) {
+                if (guard == jit::Guard::On && (!linked || ordered)) continue;
+                ++to.blocks;
+                try {
+                    const auto words = jit::lower(block, linked, ordered, guest, guard, careful);
+                    if (words.size() > to.largest) {
+                        to.largest = words.size();
+                        to.largest_name = name;
+                    }
+                    if (linked) (void)jit::linked_block(words);
+                } catch (const std::exception& e) {
+                    auto& f = to.failures[e.what()];
+                    if (!f.count++) f.example = name + (linked ? " linked" : "") + (ordered ? " ordered" : "") +
+                        (guest ? " guest" : "") + (guard == jit::Guard::On ? " guarded" : "") + (careful ? " careful" : "");
+                }
+            }
+        }
+    };
+    std::vector<std::pair<std::vector<Decoded>, std::string>> work;
+    const auto add = [&](std::vector<Decoded> block, std::string name) {
+        Va pc = kGuestCodeBase;
+        for (auto& d : block) {
+            const Va length = d.next - d.rip;
+            d.rip = pc;
+            d.next = pc += length;
+        }
+        work.emplace_back(std::move(block), std::move(name));
+    };
+    for (const auto* f : inside) // the same instruction again and again
+        add(std::vector<Decoded>(64, f->d), "64x " + describe(f->d));
+    for (const auto* f : last) {
+        std::vector<Decoded> block(63, inside[rng.below(static_cast<unsigned>(inside.size()))]->d);
+        block.push_back(f->d);
+        add(std::move(block), "63x + " + describe(f->d));
+    }
+    for (unsigned i = 0; i < random_blocks; ++i) {
+        const auto& from = i & 1 ? crowded : inside;
+        std::vector<Decoded> block;
+        for (unsigned n = 0; n < 64; ++n) block.push_back(from[rng.below(static_cast<unsigned>(from.size()))]->d);
+        if (i & 2) block.back() = last[rng.below(static_cast<unsigned>(last.size()))]->d;
+        add(std::move(block), "random block " + std::to_string(i) + (i & 1 ? " (vectors)" : ""));
+    }
+    std::vector<Result> results(std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u));
+    {
+        std::atomic<std::size_t> next{};
+        std::vector<std::jthread> threads;
+        for (auto& to : results) threads.emplace_back([&] {
+            for (std::size_t i; (i = next++) < work.size();)
+                for (const bool careful : {false, true}) lower(to, work[i].first, work[i].second, careful);
+        });
+    }
+    Result all;
+    for (const auto& one : results) {
+        all.blocks += one.blocks;
+        if (one.largest > all.largest) {
+            all.largest = one.largest;
+            all.largest_name = one.largest_name;
+        }
+        for (const auto& [what, f] : one.failures) {
+            auto& to = all.failures[what];
+            if (!to.count) to.example = f.example;
+            to.count += f.count;
+        }
+    }
+    const auto& failures = all.failures;
+    std::cout << "[stress-fit] " << forms.size() << " forms, " << all.blocks << " blocks of 64 lowered, largest "
+              << all.largest << " words (" << all.largest_name << ")\n";
+    for (const auto& [what, f] : failures)
+        std::cout << "  FAIL x" << f.count << ": " << what << " <- " << f.example << "\n";
+    std::cout << (failures.empty() ? "[stress-fit] PASS\n" : "[stress-fit] FAIL\n");
+    return failures.empty() ? 0 : 1;
+}
+
+// Pointers just below page boundaries, some of which lead to pages without
+// some rights, and otherwise random state.
+void random_state(std::uint64_t seed, Cpu& cpu, Memory& mem) {
+    Random rng{seed};
+    const auto floating = [&](std::uint8_t* out) {
+        for (unsigned i = 0; i < 4; ++i) {
+            const float value = static_cast<float>(static_cast<int>(rng.below(4096)) - 2048) / 16.0f;
+            std::memcpy(out + 4 * i, &value, 4);
+        }
+        if (rng.below(2)) {
+            const double value = static_cast<double>(rng.below(4096)) / 32.0;
+            std::memcpy(out + 8 * rng.below(2), &value, 8);
+        }
+    };
+    const auto fill = [&](std::uint8_t* out, bool numbers) {
+        if (numbers) return floating(out);
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto value = rng.next();
+            std::memcpy(out + 8 * i, &value, 8);
+        }
+    };
+    const bool numbers = rng.below(4) != 0;
+    std::vector<std::uint8_t> bytes(kGuestDataSize);
+    for (const Va base : {kGuestStackBase, kGuestDataBase}) {
+        for (std::size_t i = 0; i < bytes.size(); i += 16) fill(bytes.data() + i, numbers);
+        mem.write(base, bytes.data(), bytes.size());
+    }
+    for (unsigned i = 0; i < 16; ++i) {
+        fill(cpu.xmm[i], numbers);
+        fill(cpu.ymm_hi[i], numbers);
+        cpu.gpr[i] = rng.next() >> rng.below(64);
+    }
+    const bool aligned = rng.below(4) == 0;
+    const auto pointer = [&](Va base) {
+        const Va at = base + page_size * (1 + rng.below(3)) - rng.below(0xa0);
+        return aligned ? at & ~Va{31} : at;
+    };
+    for (const auto r : {Rsi, Rdi, Rbx, R11, R13, R14, R15}) cpu.gpr[r] = pointer(kGuestDataBase);
+    for (const auto r : {Rsp, Rbp}) cpu.gpr[r] = pointer(kGuestStackBase);
+    if (rng.below(4) == 0) cpu.gpr[Rdi] = cpu.gpr[Rsi] + rng.below(48); // overlapping copies
+    cpu.gpr[Rcx] = rng.below(rng.below(4) ? 16 : 200);
+    cpu.rflags = 0x202 | (rng.next() & 0x8d5) | (rng.below(8) ? 0 : 0x400);
+    cpu.mxcsr = 0x1f80 | rng.below(64);
+    if (rng.below(8) == 0) cpu.mxcsr = (cpu.mxcsr ^ rng.below(0x10000)) | 0x1f80;
+    if (rng.below(2)) {
+        const Va page = (rng.below(4) ? kGuestDataBase : kGuestStackBase) + page_size * rng.below(4);
+        mem.protect(page, page_size, rng.below(2) ? static_cast<unsigned>(Read) : static_cast<unsigned>(None));
+    }
+}
+
+// Run random blocks against the interpreter in random modes.
+int stress_diff(Random& rng, unsigned count) {
+    const auto forms = instruction_forms(rng);
+    // Few blocks would get far if most of them changed their pointers.
+    const auto moves_pointer = [](const Decoded& d) {
+        const auto r = d.dst.reg;
+        return d.dst.kind == Kind::Reg && (r == Rsp || r == Rbp || r == Rsi || r == Rdi || r == Rbx || r == Rcx);
+    };
+    std::vector<const Form*> any, last, strings, vectors, memory;
+    std::array<std::vector<const Form*>, 16> based;
+    for (const auto& f : forms) {
+        const auto& d = f.d;
+        if (d.op == Op::Rdtsc || d.op == Op::Rdtscp || d.op == Op::Cpuid || d.op == Op::Rdpid) continue;
+        if (jit::ends_block(d, true)) {
+            last.push_back(&f);
+            if (d.op == Op::Movs || d.op == Op::Stos) strings.push_back(&f);
+            continue;
+        }
+        any.push_back(&f);
+        if (moves_pointer(d) || d.op == Op::Leave || d.op == Op::Enter || d.op == Op::Div || d.op == Op::Idiv) continue;
+        const bool uses_memory = d.dst.kind == Kind::Mem || (d.src.kind == Kind::Mem && d.op != Op::Lea);
+        if (uses_memory) memory.push_back(&f);
+        if (d.op == Op::Simd && !d.mmx()) vectors.push_back(&f);
+        const auto& m = d.dst.kind == Kind::Mem ? d.dst.mem : d.src.mem;
+        if (uses_memory && m.base != no_reg && m.index == no_reg) based[m.base].push_back(&f);
+        else if (!uses_memory && rng.below(16) == 0)
+            for (auto& forms_of : based) forms_of.push_back(&f);
+    }
+    const auto pick = [&](const std::vector<const Form*>& from) {
+        return from[rng.below(static_cast<unsigned>(from.size()))];
+    };
+
+    struct Mode { bool ordered, checked, careful; Entered entered; Alias alias; };
+    const auto run = [&](const std::vector<const Form*>& block, const Mode& mode, std::uint64_t seed) {
+        CorpusCase tc;
+        for (const auto* f : block) tc.bytes.insert(tc.bytes.end(), f->bytes.begin(), f->bytes.end());
+        tc.budget = 512;
+        tc.may_fault = true;
+        tc.setup = [seed](Cpu& cpu, Memory& mem) { random_state(seed, cpu, mem); };
+        static Memory code;
+        code.map(kGuestCodeBase, 0x4000, Read | Write | Execute);
+        const auto decoded = decode_block_bytes(code, kGuestCodeBase, tc.bytes);
+        const bool linked = mode.entered != Entered::Standalone;
+        std::vector<std::uint32_t> words;
+        try {
+            words = jit::lower(decoded, linked, mode.ordered, false,
+                               mode.alias == Alias::None ? jit::Guard::Off : jit::Guard::On, mode.careful);
+        } catch (const std::exception& e) {
+            DiffResult failed;
+            failed.status = ExecStatus::RuntimeError;
+            failed.detail = e.what();
+            return failed;
+        }
+        return run_differential(tc, words, mode.checked, mode.entered, mode.alias);
+    };
+    std::map<ExecStatus, unsigned> results;
+    std::uint64_t retired = 0, steps = 0;
+    HelperCounts helpers;
+    unsigned shown = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto* from = &any;
+        switch (rng.below(8)) {
+        case 0: break;
+        case 1: from = &memory; break;
+        case 2: case 3: from = &vectors; break;
+        default: from = &based[std::array{Rsi, Rdi, Rbx, Rbp, Rsp}[rng.below(5)]];
+        }
+        std::vector<const Form*> block;
+        for (unsigned n = rng.below(4) ? 1 + rng.below(12) : 1 + rng.below(63); n; --n) block.push_back(pick(*from));
+        if (rng.below(8) == 0) block.assign(1, pick(strings));
+        else if (rng.below(4) == 0) block.push_back(pick(last));
+        Mode mode{rng.below(3) == 0, rng.below(16) == 0, rng.below(8) == 0, static_cast<Entered>(rng.below(3)), Alias::None};
+        if (!mode.ordered && mode.entered != Entered::Standalone && rng.below(3) == 0)
+            mode.alias = rng.below(4) ? Alias::Open : Alias::Closed;
+        const auto seed = rng.next();
+        const auto result = run(block, mode, seed);
+        ++results[result.status];
+        retired += result.jit_retired;
+        steps += result.a64_steps;
+        helpers.slow_mem += result.dyn_helpers.slow_mem;
+        helpers.vector_io += result.dyn_helpers.vector_io;
+        helpers.commit_fp += result.dyn_helpers.commit_fp;
+        helpers.other += result.dyn_helpers.other;
+        helpers.plain += result.dyn_helpers.plain;
+        if (result.status == ExecStatus::Pass || result.status == ExecStatus::Skipped ||
+            result.status == ExecStatus::UnsupportedA64 || ++shown > 12) continue;
+        // Drop whatever is not needed for the failure.
+        auto detail = result.detail;
+        for (std::size_t at = block.size(); at-- > 0 && block.size() > 1;) {
+            auto fewer = block;
+            fewer.erase(fewer.begin() + static_cast<std::ptrdiff_t>(at));
+            const auto again = run(fewer, mode, seed);
+            if (again.status != result.status) continue;
+            block = std::move(fewer);
+            detail = again.detail;
+        }
+        std::cout << "  " << status_name(result.status) << " #" << i << (mode.ordered ? " ordered" : " plain")
+                  << (mode.checked ? " checked" : "") << (mode.careful ? " careful" : "")
+                  << " entered=" << static_cast<int>(mode.entered) << " alias=" << static_cast<int>(mode.alias)
+                  << ": " << detail << "\n    --state " << seed << " --hex ";
+        for (const auto* f : block)
+            for (const auto b : f->bytes) std::cout << std::hex << std::setw(2) << std::setfill('0') << unsigned{b};
+        std::cout << std::dec << std::setfill(' ') << "\n   ";
+        for (const auto* f : block) std::cout << " " << describe(f->d) << ";";
+        std::cout << "\n";
+    }
+    std::cout << "[stress-diff] " << count << " blocks, " << retired << " x64 and " << steps << " A64 instructions, helpers sMm "
+              << helpers.slow_mem << " vIO " << helpers.vector_io << " (" << helpers.plain << " in plain memory) cFP " << helpers.commit_fp << " other "
+              << helpers.other << ":";
+    for (const auto& [status, n] : results) std::cout << " " << status_name(status) << "=" << n;
+    const bool passed = results[ExecStatus::Mismatch] + results[ExecStatus::RuntimeError] + helpers.plain == 0;
+    std::cout << (passed ? "\n[stress-diff] PASS\n" : "\n[stress-diff] FAIL\n");
+    return passed ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     Options opt{};
+    std::optional<unsigned> fit, diff;
+    Random rng{1};
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--json") opt.json = true;
@@ -2300,8 +2756,16 @@ int main(int argc, char** argv) {
             opt.filter = argv[++i];
         } else if (arg == "--hex" && i + 1 < argc) {
             opt.hex_input = argv[++i];
+        } else if (arg == "--state" && i + 1 < argc) {
+            opt.state = std::strtoull(argv[++i], nullptr, 0);
         } else if (arg == "--objdump" && i + 1 < argc) {
             opt.objdump_path = argv[++i];
+        } else if (arg == "--seed" && i + 1 < argc) {
+            rng.state = std::strtoull(argv[++i], nullptr, 0);
+        } else if (arg == "--stress-fit" && i + 1 < argc) {
+            fit = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 0));
+        } else if (arg == "--stress-diff" && i + 1 < argc) {
+            diff = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 0));
         } else {
             std::cerr << "Unknown argument: " << arg << "\n";
             print_usage();
@@ -2310,12 +2774,18 @@ int main(int argc, char** argv) {
     }
 
     try {
+        if (fit) return stress_fit(rng, *fit);
+        if (diff) return stress_diff(rng, *diff);
         std::vector<CorpusCase> cases;
         if (!opt.hex_input.empty()) {
             cases.push_back({
                 "cli_hex", "custom", "User-supplied --hex x64 bytes",
                 parse_hex_bytes(opt.hex_input), 64, false, {}
             });
+            if (opt.state) {
+                cases.back().setup = [seed = *opt.state](Cpu& cpu, Memory& mem) { random_state(seed, cpu, mem); };
+                cases.back().may_fault = true;
+            }
         } else {
             cases = build_corpus();
             if (!opt.filter.empty()) {

@@ -5,6 +5,7 @@
 #include "win64/engine.hpp"
 #include "win64/jit/block.hpp"
 #include "win64/jit/cache.hpp"
+#include "win64/jit/chain.hpp"
 #include "win64/x64/x64.hpp"
 
 #include <algorithm>
@@ -384,8 +385,19 @@ struct Totals {
 // cache on disk.
 class Store final : public jit::CodeCache {
     std::map<std::pair<Va,bool>,jit::CachedBlock> blocks_;
+    bool pending_[2]{};
 
 public:
+    void reopen() { pending_[0] = pending_[1] = true; }
+    void preload(Va pc, bool ordered, const Visitor& visit) override {
+        if (!pending_[ordered]) return;
+        const auto* first = lookup(pc,ordered);
+        if (!first) return;
+        if (!visit(pc,jit::CachedBlock(*first))) return;
+        pending_[ordered] = false;
+        for (const auto& [key,record] : blocks_)
+            if (key.second == ordered && key.first != pc && !visit(key.first,jit::CachedBlock(record))) break;
+    }
     const jit::CachedBlock* lookup(Va pc) const override { return lookup(pc,false); }
     bool remember(Va pc, unsigned length, std::span<const std::uint8_t> source,
                   std::span<const std::uint32_t> words) override {
@@ -406,6 +418,90 @@ public:
         return true;
     }
 };
+
+// Two direct exits (JMP and JE), then an indirect jump. The last PC
+// collided with the first in the old 13-bit table.
+void preload() {
+    constexpr Va branch = image+16, middle = image+page_size, last = image+2*page_size+4;
+    constexpr Va stale = image+3*page_size;
+    if (jit::link_index(image) == jit::link_index(last)) fail("indirect table collision");
+    for (bool ordered : {false,true}) {
+        Memory m;
+        if (ordered) m.order_accesses();
+        m.map(image,8*page_size,rw);
+        const auto put = [&](Va at,std::initializer_list<std::uint8_t> bytes) {
+            m.write(at,bytes.begin(),bytes.size());
+        };
+        put(image,{0xb8,7,0,0,0,0xeb,9}); // MOV EAX,7 / JMP branch
+        put(branch,{0x83,0xf8,7,0x0f,0x84,0xe7,0x0f,0,0}); // CMP EAX,7 / JE middle
+        put(middle,{0xbe,99,0,0,0,0xff,0xe2}); // MOV ESI,99 / JMP RDX
+        put(last,{0xbb,42,0,0,0,0xff,0xe1});   // MOV EBX,42 / JMP RCX
+        for (unsigned i = 0; i < 5; ++i) put(stale+i*page_size,{0xb8,9,0,0,0,0xff,0xe1});
+        m.protect(image,8*page_size,rx);
+        Store store;
+        {
+            Engine cold(m,Mode::Jit);
+            cold.attach(store);
+            for (Va pc : {image,branch,middle,last,stale,stale+page_size,stale+2*page_size,
+                          stale+3*page_size,stale+4*page_size}) {
+                Cpu c;
+                c.rip = pc;
+                cold.step(c,2);
+            }
+            if (cold.counters().persistent_stores != 9) fail("cold image coverage");
+        }
+        write_code(m,stale+1,13);
+        m.protect(stale+page_size,page_size,rx|Guard);
+        m.protect(stale+2*page_size,page_size,rx|Write);
+        m.unmap(stale+3*page_size,2*page_size);
+        m.map(stale+4*page_size,page_size,rw,MappingOrigin::GuestAllocation);
+        put(stale+4*page_size,{0xb8,9,0,0,0,0xff,0xe1});
+        m.protect(stale+4*page_size,page_size,rx);
+        store.reopen();
+        const auto profiling = profiler.enabled;
+        profiler.enabled = true;
+        Engine warm(m,Mode::Jit);
+        profiler.enabled = profiling;
+        warm.attach(store);
+        Cpu c;
+        c.rip = image;
+        c.gpr[Rcx] = service;
+        c.gpr[Rdx] = last;
+        warm.step(c,8,service);
+        const auto& s = warm.counters();
+        const bool bounded = m.flat().base &&
+            (std::getenv("TRANSMUTE_CHAIN_HOPS") || std::getenv("TRANSMUTE_CHAIN_LIMIT"));
+        if (bounded) while (c.rip < service && s.jit_instructions < 8) warm.step(c,8,service);
+        if (c.rip != service || c.gpr[Rsi] != 99 || c.gpr[Rbx] != 42 ||
+            s.persistent_hits != 4 || s.arena_publishes != 1 || s.translations ||
+            s.jit_blocks != 4 || (!bounded && s.native_links != 3) || s.jit_instructions != 8 ||
+            !(m.rights(stale+page_size) & Guard)) fail("batch restore or first chain");
+        c.rip = image;
+        warm.step(c,5,service);
+        if (bounded && c.rip == branch) warm.step(c,3,service);
+        if (c.rip != middle || s.jit_instructions != 12) fail("restored block exceeded budget");
+        warm.step(c,1,service);
+        if (c.rip != middle+5 || s.jit_instructions != 13) fail("restored prefix");
+        write_code(m,middle+1,73);
+        c.rip = image;
+        c.gpr[Rsi] = 0;
+        warm.step(c,8,service);
+        // A guarded image may stop to revalidate the unchanged branch too.
+        if (c.rip == branch) warm.step(c,6,service);
+        if (c.rip != middle || c.gpr[Rsi]) fail("stale prelinked branch");
+        while (c.rip < service && s.jit_instructions < 21) warm.step(c,8,service);
+        if (c.rip != service || c.gpr[Rsi] != 73 || !s.invalidations || s.persistent_hits != 4)
+            fail("replaced batch member");
+        if (!m.ordered()) {
+            m.order_accesses();
+            c.rip = image;
+            const auto before = s.translations;
+            for (unsigned i = 0; i < 4 && c.rip < service; ++i) warm.step(c,8,service);
+            if (c.rip != service || s.translations != before+4 || s.persistent_hits != 4)
+                fail("ordered entry reused a plain batch member");
+        }
+    }
+}
 
 class Lockstep {
     Memory &m_, &oracle_memory_;
@@ -577,7 +673,10 @@ void single(std::uint64_t seed, unsigned calls, Totals& totals) {
     const Settings settings{seed,calls,(seed & 1) != 0,true};
     const bool stored = seed % 3 == 0;
     Lockstep(m,oracle,program,settings,0,stored ? &store : nullptr).run(totals);
-    if (stored) Lockstep(m,oracle,program,settings,1000,&store).run(totals);
+    if (stored) {
+        store.reopen();
+        Lockstep(m,oracle,program,settings,1000,&store).run(totals);
+    }
 }
 
 // The first thread starts alone, in plain mode, and creates the others.
@@ -763,6 +862,7 @@ int main(int argc, char** argv) {
         split_load_in_group();
         trace();
         short_budget();
+        preload();
         for (; seed < first + seeds * stride; seed += stride) {
             if (seed % 6 == 5) threaded(seed,12,totals);
             else single(seed,40,totals);

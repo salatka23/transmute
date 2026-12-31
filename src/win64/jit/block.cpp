@@ -224,17 +224,20 @@ class Emitter final : public IntegerCode {
 public:
     std::vector<DirectExit> exits;
 
-    void compile(std::span<const Decoded> instructions, bool is_linked, bool is_ordered, bool is_guest, Guard guard) {
+    void compile(std::span<const Decoded> instructions, bool is_linked, bool is_ordered, bool is_guest, Guard guard,
+                 bool carefully) {
         block = instructions;
         linked = is_linked;
         ordered = is_ordered;
         guest = is_guest;
-        guard_mode = guard;
         if (guard == Guard::On && (!linked || ordered))
             throw std::logic_error("guarded accesses in the wrong kind of code");
         // A few long or crowded blocks need far branches and no state that
-        // lasts beyond one instruction.
-        for (careful = false;; careful = true) {
+        // lasts beyond one instruction. So if every single instruction fits,
+        // any block does. Such code has no guarded accesses either, whose
+        // positions have just 16 bits.
+        for (careful = carefully;; careful = true) {
+            guard_mode = careful && guard == Guard::On ? Guard::Avoid : guard;
             reset();
             try {
                 return lower_block();
@@ -262,8 +265,8 @@ private:
         bool operator==(const Snapshot&) const = default;
     };
     // A range of guest memory at [lo, hi) from the current value of a guest
-    // register, that one check found to be plain memory in a single page. The
-    // host register has the address of its start, or zero if the check failed.
+    // register, that one check found to be plain memory in one or two pages.
+    // The host register has the address of its start, or zero if it is not.
     // A guarded one may be any memory below guard_bits. If it is not `tested`
     // each access faults after a failed check, and stores have to be aligned.
     struct Window {
@@ -288,8 +291,8 @@ private:
     };
     // A sequence of vector instructions with native floating point. FPSR shows
     // at its end whether x64 could have had another result, more exceptions or
-    // a fault. If so, or if a load needs a call, all of it runs again from the
-    // start in the exact way.
+    // a fault. If so, or if a load is not of plain memory, all of it runs again
+    // from the start in the exact way.
     struct Group {
         std::vector<std::size_t> ops; // indices in the block
         Halves start{};
@@ -297,13 +300,14 @@ private:
         U locks{};                    // vector registers with values that Cpu does not have at the start
         U opened{}, untested{};       // host registers of the windows opened since the start
         bool checks_nan{};           // v18 is all ones unless a result is a NaN
-        std::vector<std::size_t> slow, faults; // branches and guarded accesses
+        std::vector<std::size_t> faults; // guarded accesses
     };
     // Lets the emitters in neon.cpp use the cached vectors.
     struct Hooks final : a64::Code::Vectors {
         Emitter* emitter{};
         bool load(U v, U base, U offset) override { return emitter->load_half(v,base,offset); }
         bool store(U v, U base, U offset) override { return emitter->store_half(v,base,offset); }
+        void constant(U v, const std::array<std::uint8_t,16>& bytes) override { emitter->constant(v,bytes); }
     };
 
     std::span<const Decoded> block;
@@ -336,7 +340,11 @@ private:
     unsigned vector_clock{};
     U vector_locks{}; // until the end of the instruction
     std::optional<Group> group;
+    // Branches from the cold code of the loads in a group, which comes right
+    // before the cold code of that group.
+    std::vector<std::size_t> refused_loads;
     std::array<U,2> scratch_in{}, scratch_out{}; // registers in place of Frame::vector_scratch
+    std::vector<std::pair<std::size_t,std::array<U,4>>> constants; // where each is loaded, and its value
     bool standalone_fp{};
     Hooks hooks;
 
@@ -367,6 +375,8 @@ private:
         vector_clock = 0;
         vector_locks = 0;
         group.reset();
+        refused_loads.clear();
+        constants.clear();
         standalone_fp = false;
         hooks.emitter = this;
     }
@@ -391,10 +401,10 @@ private:
         guard_misses.push_back(jump(0x94000000)); // BL
     }
     void jump_back(std::size_t target) { bind(b(),target); }
-    // Branch if a bit is clear.
-    std::size_t branch_clear(U r, U bit) {
-        if (!careful) return tbz(r,bit);
-        const auto skip = tbnz(r,bit);
+    // Branch to cold code if a bit has the value.
+    std::size_t branch_bit(U r, U bit, bool set) {
+        if (!careful) return set ? tbnz(r,bit) : tbz(r,bit);
+        const auto skip = set ? tbz(r,bit) : tbnz(r,bit);
         const auto far = b();
         fix14(skip,mark());
         return far;
@@ -544,8 +554,7 @@ private:
             // Frame::state has room for just one operation below another. INC
             // and DEC only need CF from below.
             load(9,frame,tag_at);
-            if (steps(first.op) && careful) extract(9,9,1,std::countr_zero(flag_carry));
-            const auto unsettled = steps(first.op) && !careful ? tbnz(9,std::countr_zero(flag_carry)) : cbnz(9);
+            const auto unsettled = steps(first.op) ? branch_bit(9,std::countr_zero(flag_carry),true) : cbnz(9);
             const auto back = mark();
             cold([=,this] {
                 bind(unsettled,mark());
@@ -639,6 +648,7 @@ private:
     // Free x21..x24. NZCV stays.
     void spill_flags() {
         if (!flags.count) return;
+        close_group(); // its cold code can skip what follows
         store_flags(flags);
         flags = {};
     }
@@ -1047,8 +1057,8 @@ private:
         flat();
         extract(16,address,34,12);
         emit(0x38606800u | (16u << 16) | (14u << 5) | 16);  // LDRB w16,[x14,x16]
-        if (rights & writes) slow.add(branch_clear(16,1));
-        if (rights & reads) slow.add(branch_clear(16,0));
+        if (rights & writes) slow.add(branch_bit(16,1,false));
+        if (rights & reads) slow.add(branch_bit(16,0,false));
     }
     // x17 = 0 if the range is below 2^46 and in one page.
     void check_range(U address, U bytes) {
@@ -1117,7 +1127,7 @@ private:
             offset(1,at,lo,17);
             at = 1;
         }
-        Sites slow;
+        Sites slow, misaligned;
         if (guarded) {
             guard();
             if (tested) check_guarded_page(at,static_cast<U>(hi - lo));
@@ -1127,14 +1137,26 @@ private:
             check_range(at,static_cast<U>(hi - lo));
         }
         slow.add(cbnz(17));
-        if (align > 1 && tested) {
-            and_mask(17,at,static_cast<U>(std::countr_zero(align)));
-            slow.add(cbnz(17));
-        }
+        const auto check_alignment = [this,align](U start, Sites& failed) {
+            if (align == 1) return;
+            and_mask(17,start,static_cast<U>(std::countr_zero(align)));
+            failed.add(cbnz(17));
+        };
+        if (tested) check_alignment(at,misaligned);
         add(host,guarded ? guard_base : 15,at);
         const auto back = mark();
-        cold([=,this] {
+        cold([=,this,misaligned = misaligned]() mutable {
             bind(slow);
+            if (tested) { // it may be plain memory in two pages
+                check_alignment(at,misaligned);
+                mov(1,at);
+                imm(16,static_cast<Va>(hi - lo - 1));
+                access_stub(offsetof(AccessStubs,window) + 8 * (rights - 1),17);
+                mov(host,16);
+                jump_back(back);
+                if (!misaligned.count) return;
+                bind(misaligned);
+            }
             no_window(host,tested);
             jump_back(back);
         });
@@ -1222,8 +1244,8 @@ private:
     }
 
     // Branch to the slow path unless the host can do the access. Changes x16
-    // and x17 but not NZCV. An access that is not aligned by its size, up to
-    // eight bytes, takes the trampoline, which tests more exactly.
+    // and x17 but not NZCV. The trampoline there tests more exactly, for an
+    // access to two pages or one that only has to be aligned if ordered.
     void check(const Access& a, unsigned rights, U align, Sites& slow) {
         if (a.window) {
             if (a.tested) slow.add(cbz(a.host));
@@ -1282,9 +1304,12 @@ private:
     static constexpr std::array<U,4> plain_loads{0x39400000,0x79400000,0xb9400000,0xf9400000};
     static constexpr std::array<U,4> plain_stores{0x39000000,0x79000000,0xb9000000,0xf9000000};
 
-    void slow_access(U kind) { // see ArenaStubs::flat_slow
-        trampoline(offsetof(ArenaStubs,flat_slow) + 8 * (kind + (ordered ? 12 : 0)));
+    void access_stub(std::size_t stub, U pointer = 16) {
+        load(pointer,frame,offsetof(Frame,access));
+        load(pointer,pointer,static_cast<U>(stub));
+        call(pointer);
     }
+    void slow_access(U kind) { access_stub(offsetof(AccessStubs,scalar) + 8 * (kind + (ordered ? 12 : 0))); }
 
     // rd = [a], extended to 64 bits, or with zeros above a sign extension to 32.
     void scalar_load(const Access& a, U rd, bool sign = false, bool wide = true, bool update = false) {
@@ -1384,6 +1409,11 @@ private:
         unsigned n = 0;
         for (U v = regs::first_cached_vector; v < 32; ++v) n += evictable(v);
         return n;
+    }
+    // The registers that one more instruction of a group may take.
+    static unsigned room_for(const Decoded& d) {
+        const unsigned count = d.vector_bits / 128u;
+        return 4 * count + 2 + (fp_direct(d) && fp_shape(d).fused ? count : 0);
     }
     U valloc() {
         U best = 0;
@@ -1532,17 +1562,158 @@ private:
         return false;
     }
 
+    // The value comes after all code.
+    void constant(U v, const std::array<std::uint8_t,16>& bytes) {
+        constants.emplace_back(mark(),std::bit_cast<std::array<U,4>>(bytes));
+        emit(0x9c000000 | v); // LDR Qv,literal
+    }
+    void place_constants() {
+        std::vector<std::pair<std::array<U,4>,std::size_t>> placed;
+        for (const auto& [at,value] : constants) {
+            auto known = std::ranges::find_if(placed,[&](const auto& p) { return p.first == value; });
+            if (known == placed.end()) {
+                known = placed.insert(placed.end(),{value,mark()});
+                for (const U w : value) emit(w);
+            }
+            fix19(at,known->second);
+        }
+    }
+
+    // How an instruction of emit_neon() uses vector registers: whether it
+    // reads Vn, Vm and the one after Vn, and what it does with Vd.
+    struct VectorUse {
+        enum State : std::uint8_t { Unknown, None, Read, Write, Update } d{};
+        bool n{}, m{}, pair{};
+    };
+    static VectorUse vector_use(U w) {
+        using enum VectorUse::State;
+        const bool q = w & (1u << 30), u = w & (1u << 29);
+        const U op = (w >> 11) & 31;
+        if ((w & 0x1c000000) == 0x10000000 || (w & 0x0e000000) == 0x0a000000 ||
+            (w & 0x0e000000) == 0x08000000 || (w >> 24) == 0xd5) return {None};                     // GPRs only
+        if ((w >> 24) == 0x9c) return {Write};                                                      // LDR literal
+        if ((w & 0x3f000000) == 0x3d000000) return {w & (1u << 22) ? Write : Read};                 // LDR and STR
+        if ((w & 0xffbffc00) == 0x1e204000 || (w & 0xffe0fc00) == 0x5e000400) return {Write,true};  // FMOV, scalar DUP
+        if ((w & 0xfffffc00) == 0x1e260000 || (w & 0xfffffc00) == 0x9e660000) return {None,true};   // FMOV to a GPR
+        if ((w & 0xfffffc00) == 0x1e270000 || (w & 0xfffffc00) == 0x9e670000) return {Write};       // and from one
+        if ((w & 0x9f800400) == 0x0f000400) {
+            if (!((w >> 19) & 15)) return {(op & 2) && op < 24 ? Update : Write};                   // ORR and BIC, or MOVI
+            const bool inserts = op == 2 || op == 6 || op == 8 || (op == 10 && u) || (op >= 16 && op < 20 && q);
+            return {inserts ? Update : Write,true};                                                 // shifts
+        }
+        if ((w & 0x9f200400) == 0x0e200400) { // three registers. BIT and BSL, SABA, MLA and FMLA add to Vd
+            const bool updates = (op == 3 && u && (w & 0xc00000)) || op == 15 || op == 18 || op == 25;
+            return {updates ? Update : Write,true,true};
+        }
+        if ((w & 0x9f20fc00) == 0x0e20c000) return {Write,true,true};                               // SMULL and UMULL
+        if ((w & 0x9f200c00) == 0x0e200800) { // two registers, or across lanes
+            const U kind = (w >> 17) & 15, code = (w >> 12) & 31;
+            if ((kind && kind != 8) || (!kind && (code == 3 || code == 6))) return {};
+            const bool upper = !kind && q && (code == 18 || code == 20 || code == 22);              // XTN2 and others
+            return {upper ? Update : Write,true};
+        }
+        if ((w & 0x9fe08400) == 0x0e000400) { // INS, SMOV and UMOV, DUP
+            if (u) return {Update,true};
+            switch (op) {
+            case 0: return {Write,true};
+            case 1: return {Write};
+            case 3: return {Update};
+            case 5: case 7: return {None,true};
+            default: return {};
+            }
+        }
+        if ((w & 0xbfe08400) == 0x2e000000) return {Write,true,true};                               // EXT
+        if ((w & 0xbf208c00) == 0x0e000800) return {Write,true,true};                               // ZIP, UZP and TRN
+        if ((w & 0xbfe0cc00) == 0x0e000000)                                                         // TBL and TBX
+            return {w & 0x1000 ? Update : Write,true,true,(w & 0x2000) != 0};
+        return {};
+    }
+    // Let the code of emit_neon() since `start` use the cached registers
+    // instead of copies in v0..v7, which nothing needs afterwards.
+    void merge_copies(std::size_t start) {
+        const std::size_t count = mark() - start;
+        std::array<VectorUse,64> uses;
+        if (count > uses.size()) return;
+        const auto code = std::span(words).subspan(start);
+        for (std::size_t i = 0; i < count; ++i)
+            if ((uses[i] = vector_use(code[i])).d == VectorUse::Unknown) return;
+        const auto vd = [](U w) { return w & 31; };
+        const auto vn = [](U w) { return (w >> 5) & 31; };
+        const auto vm = [](U w) { return (w >> 16) & 31; };
+        const auto copies = [&](U w) { return (w & 0xffe0fc00) == 0x4ea01c00 && vn(w) == vm(w); };
+        const auto reads = [&](std::size_t i, U v) {
+            const auto& u = uses[i];
+            const U w = code[i];
+            return (u.n && vn(w) == v) || (u.m && vm(w) == v) || (u.pair && ((vn(w) + 1) & 31) == v) ||
+                ((u.d == VectorUse::Read || u.d == VectorUse::Update) && vd(w) == v);
+        };
+        const auto writes = [&](std::size_t i, U v) { return uses[i].d >= VectorUse::Write && vd(code[i]) == v; };
+        const auto rename = [&](std::size_t i, auto name) { // of what it only reads
+            U& w = code[i];
+            if (uses[i].n && !uses[i].pair) w = (w & ~(31u << 5)) | name(vn(w)) << 5;
+            if (uses[i].m) w = (w & ~(31u << 16)) | name(vm(w)) << 16;
+        };
+
+        std::array<U,32> same; // the register with the original of a copy
+        for (U v = 0; v < 32; ++v) same[v] = v;
+        for (std::size_t i = 0; i < count; ++i) {
+            rename(i,[&](U v) { return same[v]; });
+            if (uses[i].d < VectorUse::Write) continue;
+            const U d = vd(code[i]);
+            for (U v = 0; v < 32; ++v) if (same[v] == d) same[v] = v;
+            same[d] = d < 8 && copies(code[i]) ? vn(code[i]) : d;
+        }
+        // Compute each result where a copy would put it.
+        for (std::size_t i = 1; i < count; ++i) {
+            const U from = vn(code[i]), to = vd(code[i]);
+            if (!copies(code[i]) || from >= 8 || to < 8) continue;
+            std::size_t first = i;
+            for (bool starts = false; first && !starts;) {
+                const auto& u = uses[--first];
+                starts = writes(first,from) && u.d == VectorUse::Write;
+                if (reads(first,to) || writes(first,to) ||
+                    (!starts && (!first || ((u.pair || u.d == VectorUse::Read) && reads(first,from))))) first = i;
+                if (first == i) break;
+            }
+            for (std::size_t later = i + 1; later < count && first != i; ++later) {
+                if (reads(later,from)) first = i;
+                else if (writes(later,from)) break;
+            }
+            if (first == i) continue;
+            for (std::size_t at = first; at <= i; ++at) {
+                if (at != first) rename(at,[&](U v) { return v == from ? to : v; });
+                if (writes(at,from)) code[at] = (code[at] & ~31u) | to;
+            }
+        }
+        std::uint64_t dropped = 0;
+        U used = ~0xffu;
+        for (std::size_t i = count; i-- > 0;) {
+            const U d = vd(code[i]);
+            if (copies(code[i]) && (vn(code[i]) == d || !(used & (1u << d)))) {
+                dropped |= std::uint64_t{1} << i;
+                continue;
+            }
+            if (uses[i].d == VectorUse::Write) used &= ~(1u << d);
+            for (U v = 0; v < 8; ++v) if (reads(i,v)) used |= 1u << v;
+        }
+        if (!dropped) return;
+        for (auto& [at,value] : constants)
+            if (at >= start) at -= static_cast<std::size_t>(std::popcount(dropped & ((std::uint64_t{1} << (at - start)) - 1)));
+        std::size_t next = start;
+        for (std::size_t i = 0; i < count; ++i) if (!(dropped >> i & 1)) words[next++] = words[start + i];
+        words.resize(next);
+    }
+
     static constexpr std::array<U,5> vector_loads{0x3d400000,0x7d400000,0xbd400000,0xfd400000,0x3dc00000};
     static constexpr std::array<U,5> vector_stores{0x3d000000,0x7d000000,0xbd000000,0xfd000000,0x3d800000};
 
     // Frame::vector_io at x1. The trampoline takes the PC in x17.
     void vector_call(U access, Va rip) {
-        imm(0,access);
+        imm(0,vector_descriptor(access));
         imm(17,rip);
-        load(16,frame,offsetof(Frame,stubs));
-        load(16,16,offsetof(ArenaStubs,vector_slow));
-        call(16);
+        access_stub(offsetof(AccessStubs,vector));
     }
+    U vector_descriptor(U access) const { return access | (ordered ? ordered_vector : 0); }
     void vector_pair(U word, U first, U second, const Access& a, Sites& slow) { // LDP or STP of Q registers
         U base = a.host, at = a.at;
         if (!a.window || (at & 15) || at > 1008) {
@@ -1570,12 +1741,21 @@ private:
             fmov_to_vector(first,0,bytes == 8);
         } else host_access(vector_loads[size],first,a,slow);
         if (ordered && bytes > 8) dmb_ishld();
+        const auto back = mark();
         if (group) {
-            group->slow.insert(group->slow.end(),slow.at.begin(),slow.at.begin() + slow.count);
-            if (slow.fault) group->faults.push_back(slow.fault);
+            if (slow.fault) group->faults.push_back(std::exchange(slow.fault,0));
+            cold([=,this] {
+                bind(slow);
+                form_address(a);
+                imm(0,vector_descriptor(access));
+                access_stub(offsetof(AccessStubs,try_vector));
+                refused_loads.push_back(cbnz(16));
+                mem(0x3dc00000,first,frame,scratch_at,16);
+                if (bytes == 32) mem(0x3dc00000,second,frame,scratch_at + 16,16);
+                jump_back(back);
+            });
             return;
         }
-        const auto back = mark();
         cold([=,this,rip = d.rip] {
             bind(slow);
             form_address(a);
@@ -1656,7 +1836,7 @@ private:
         const auto checked = mark();
         commit();
         const auto done = mark();
-        cold([=,this,end = halves] {
+        cold([=,this,end = halves,held = flags.held,count = flags.count] {
             bind(failed,mark());
             sub_imm(10,9,0x10);
             const auto exact = cbnz(10);
@@ -1664,7 +1844,15 @@ private:
             jump_back(checked);
             if (!g.faults.empty()) guard_miss(g.faults);
             bind(exact,mark());
-            for (auto at : g.slow) bind(at,mark());
+            for (auto at : refused_loads) bind(at,mark());
+            refused_loads.clear();
+            // They may skip a protect() of the group.
+            for (unsigned i = 0; i < count; ++i) {
+                const auto &from = g.flags.held[i], &to = held[i];
+                if (to.lhs != from.lhs) mov(to.lhs,from.lhs);
+                if (to.rhs != from.rhs) mov(to.rhs,from.rhs);
+                if (to.carry != from.carry) mov(to.carry,from.carry);
+            }
             run_exactly(g,end,nzcv);
             jump_back(done);
         });
@@ -1693,10 +1881,11 @@ private:
                 } else emit_neon(*this,d,cpu,frame);
             }
         });
-        // A register can be a whole half and the upper part of another.
-        for (const bool overlaid : {true,false})
+        // A register can be a whole half and the upper part of others. The one
+        // that uses the most of it comes last.
+        for (const unsigned low : {8,4,0})
             for (U h = 0; h < 32; ++h)
-                if (end[h].state == Half::Register && (end[h].low_bytes != 0) == overlaid)
+                if (end[h].state == Half::Register && end[h].low_bytes == low)
                     mem(0x3dc00000,end[h].reg,cpu,half_at(h),16);
         for (U h = 0; h < 32; ++h)
             if (end[h].low_bytes)
@@ -1732,7 +1921,16 @@ private:
         const bool memory = d.src.kind == Kind::Mem;
         const U one = d.vex && !s.compares ? U{d.vvvv} : U{d.dst.reg}, dst = d.dst.reg, src = d.src.reg;
         if (memory) vector_load(d);
-        if (!s.never_raises && !group) open_group();
+        if (!s.never_raises && !group) {
+            // The group keeps each register whose value Cpu does not have yet.
+            // Store those first if too few would be left.
+            open_group();
+            if (available() < room_for(d)) {
+                group.reset();
+                flush();
+                open_group();
+            }
+        }
         if (group) group->ops.push_back(retired);
 
         if (s.compares) {
@@ -1854,8 +2052,8 @@ private:
     void vector(const Decoded& d) {
         const U count = d.vector_bits / 128u;
         const bool direct = fp_direct(d), memory = d.src.kind == Kind::Mem;
-        if (group && ((!direct && (d.dst.kind != Kind::Xmm || simd_touches_flags(d))) ||
-                      available() < 4 * count + 2 + (direct && fp_shape(d).fused ? count : 0))) close_group();
+        if (group && ((!direct && (d.dst.kind != Kind::Xmm || simd_touches_flags(d))) || available() < room_for(d)))
+            close_group();
         if (direct) return floating(d);
         if (group) group->ops.push_back(retired);
         if (vector_move(d)) return;
@@ -1881,11 +2079,15 @@ private:
         std::uint16_t zero_upper = 0;
         for (U r = 0; r < 16; ++r)
             if (halves[r + 16].state == Half::Zero && !halves[r + 16].low_bytes) zero_upper |= static_cast<std::uint16_t>(1u << r);
+        const auto start = mark();
         vectors = &hooks;
         emit_neon(*this,d,cpu,frame,zero_upper);
         vectors = nullptr;
-        close_windows(1u << 11 | 1u << 12);
-        live = Nzcv::None;
+        merge_copies(start);
+        if (changes_windows(d)) {
+            close_windows(1u << 11 | 1u << 12);
+            live = Nzcv::None;
+        }
         if (vector_test(d)) flags_written();
         if (d.dst.kind == Kind::Reg) changed(d.dst.reg);
         if (d.dst.kind == Kind::Mem) vector_store(d,scratch_out[0],scratch_out[1]);
@@ -2239,8 +2441,13 @@ private:
         case Op::Adc: case Op::Sbb: case Op::Rcl: case Op::Rcr: case Op::Cmc: case Op::Lahf: case Op::Pushf:
         case Op::Setcc: case Op::Cmov: case Op::Jcc: case Op::Adcx: case Op::Adox: return true;
         case Op::Loop: return d.cc != 2;
+        case Op::X87: return static_cast<x87::Action>(d.variant) == x87::Action::ConditionalMove;
         default: return false;
         }
+    }
+    static bool writes_flags(const Decoded& d) { // of the x87 instructions, FCOMI and its variants
+        const auto action = static_cast<x87::Action>(d.variant);
+        return action >= x87::Action::CompareFlags && action <= x87::Action::CompareQuietFlagsPop;
     }
     static bool replaces_flags(const Decoded& d) {
         switch (d.op) {
@@ -2704,12 +2911,10 @@ private:
         detach(d,false,true);
         const auto transfer = [&](const Operand& o) {
             address(d,o,1);
-            imm(0,vector_access(d,o));
+            imm(0,vector_descriptor(vector_access(d,o)));
             emit_vector_mask(*this,d,cpu);
             imm(17,d.rip);
-            load(16,frame,offsetof(Frame,stubs));
-            load(16,16,offsetof(ArenaStubs,vector_slow));
-            call(16);
+            access_stub(offsetof(AccessStubs,vector));
             fault(snapshot());
         };
         if (d.enters_mmx()) mmx_wait();
@@ -3066,7 +3271,7 @@ private:
             }
             break;
         case Op::X87:
-            detach(d,false,true);
+            detach(d,writes_flags(d) || reads_flags(d),true);
             floating_stack(d);
             attach();
             break;
@@ -3215,6 +3420,7 @@ private:
         if (careful && !branch(d.op)) {
             close_group();
             settle();
+            drop_vectors();
             clobber();
         }
     }
@@ -3235,7 +3441,7 @@ private:
         const U length = static_cast<U>(block.size()) << 4;
         emit(0xd1400000 | (length << 10) | (regs::budget << 5) | regs::budget); // SUB x28,x28,#length,LSL #12
         add_imm(regs::budget,regs::budget,1);
-        const auto spent = b_at_sign();
+        const auto spent = branch_bit(regs::budget,63,true);
         cold([=,this,pc = block.front().rip] {
             bind(spent,mark());
             sub_imm(regs::budget,regs::budget,1);
@@ -3245,7 +3451,6 @@ private:
             leave_chain(offsetof(ChainContext,leave));
         });
     }
-    std::size_t b_at_sign() { return tbnz(regs::budget,63); }
 
     void lower_block() {
         const auto& last = block.back();
@@ -3297,9 +3502,10 @@ private:
                 load(16,16,offsetof(ArenaStubs,guard_miss));
                 br(16);
             }
+            place_constants();
             if (exits.size() > 255) throw std::logic_error("too many direct exits");
             if (guard_mode == Guard::On) {
-                if (mark() > UINT16_MAX) throw std::logic_error("guarded accesses too far apart");
+                if (mark() > UINT16_MAX) throw Retry{};
                 std::ranges::sort(guard_faults);
                 for (const auto& [at,slow] : guard_faults) emit(static_cast<U>((at - 1) << 16 | (slow - 1)));
                 emit(static_cast<U>(guard_faults.size()));
@@ -3333,6 +3539,7 @@ private:
         ldp(19,20,31,16);
         ldp_post(29,30,31,saved);
         ret();
+        place_constants();
 
         std::vector<U> body;
         body.swap(words);
@@ -3459,7 +3666,7 @@ bool continues(const Decoded& d) {
 }
 
 void lower_into(std::span<const Decoded> block, std::vector<std::uint32_t>& out,
-                bool linked, bool ordered, bool guest, Guard guard) {
+                bool linked, bool ordered, bool guest, Guard guard, bool careful) {
     if (block.empty()) throw std::logic_error("empty translation");
     // Fast FP loops read guest memory directly with plain loads.
     if (!ordered) {
@@ -3469,14 +3676,14 @@ void lower_into(std::span<const Decoded> block, std::vector<std::uint32_t>& out,
         }
     }
     thread_local Emitter emitter;
-    emitter.compile(block, linked, ordered, guest, guard);
+    emitter.compile(block, linked, ordered, guest, guard, careful);
     out.assign(emitter.words.begin(), emitter.words.end());
 }
 
 std::vector<std::uint32_t> lower(std::span<const Decoded> block, bool linked, bool ordered, bool guest,
-                                 Guard guard) {
+                                 Guard guard, bool careful) {
     std::vector<std::uint32_t> out;
-    lower_into(block, out, linked, ordered, guest, guard);
+    lower_into(block, out, linked, ordered, guest, guard, careful);
     return out;
 }
 

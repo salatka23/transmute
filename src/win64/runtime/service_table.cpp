@@ -37,11 +37,10 @@ const CoreOps::Entry* CoreOps::find(std::string_view library, std::string_view n
     return nullptr;
 }
 
-bool CoreOps::dispatch(Runtime& r, std::string_view library, std::string_view name, Call& c, GuestThread& t) {
-    const auto* entry = find(library,name);
-    if (!entry) return false;
-    Context x{r,c,t,library,entry->name,c.memory};
-    const auto result = entry->handler(x);
+bool CoreOps::dispatch_entry(Runtime& r, std::string_view library, std::string_view name,
+                             const Entry& entry, Call& c, GuestThread& t) {
+    Context x{r,c,t,library,entry.name,c.memory};
+    const auto result = entry.handler(x);
     if (x.completed) return true;
     if (x.declined) return false;
     if (r.options_.trace)
@@ -50,6 +49,12 @@ bool CoreOps::dispatch(Runtime& r, std::string_view library, std::string_view na
             static_cast<unsigned long long>(result),c.error());
     if (!t.exited) t.complete(result);
     return true;
+}
+
+bool CoreOps::dispatch(Runtime& r, std::string_view library, std::string_view name, Call& c, GuestThread& t) {
+    const auto* entry = find(library,name);
+    if (!entry) return false;
+    return dispatch_entry(r,library,name,*entry,c,t);
 }
 
 } // namespace transmute::win64

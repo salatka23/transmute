@@ -143,11 +143,68 @@ void shift(Code& a, const Decoded& d) {
 using ByteVector = std::array<std::uint8_t,16>;
 
 void byte_literal(Code& a, U dst, const ByteVector& values) {
+    if (std::ranges::all_of(values,[&](auto v) { return v == values[0]; }))
+        return a.emit(0x4f00e400 | (values[0] >> 5 << 16) | ((values[0] & 31u) << 5) | dst); // MOVI
+    if (a.vectors) return a.vectors->constant(dst,values);
     const auto halves = std::bit_cast<std::array<std::uint64_t,2>>(values);
     a.imm(9,halves[0]);
     a.emit(0x9e670120 | dst); // FMOV Dd,x9
     if (halves[0] != halves[1]) a.imm(9,halves[1]);
     a.emit(0x4e181d20 | dst); // INS Vd.D[1],x9
+}
+
+// The instruction that takes byte i of v`rd` from byte p[i] of v0 (0..15) and
+// v1 (16..31), or zero if one is not enough.
+U arrangement(U rd, const ByteVector& p) {
+    const auto matches = [&p](auto from) {
+        for (U i = 0; i < 16; ++i) if (p[i] != from(i)) return false;
+        return true;
+    };
+    const U first = p[0] & 16u, second = p[15] & 16u, at = p[0] & 15u;
+    const U one = rd | (first << 1), both = one | (second << 12); // Rn and Rm
+    if (matches([=](U i) { return first + i; })) return 0x4ea01c00 | one | (first << 12); // MOV
+    if (at && matches([=](U i) { return i + at < 16 ? first + at + i : second + i + at - 16; }))
+        return 0x6e000000 | both | (at << 11); // EXT
+    for (U size = 4; size-- > 0;) {
+        const U bytes = 1u << size, lanes = 16u >> size;
+        const auto lanewise = [&](auto lane) { // lane(i) is an index in `first`, or in `second` from 16 on
+            return matches([&](U i) {
+                const U from = lane(i >> size);
+                return (from < 16 ? first + (from << size) : second + ((from - 16) << size)) + (i & (bytes - 1));
+            });
+        };
+        const U word = both | (size << 22);
+        if (!(at & (bytes - 1)) && lanewise([=](U) { return at >> size; }))
+            return 0x4e000400 | one | ((2 * (at >> size) + 1) << (16 + size)); // DUP
+        for (const U odd : {0u,1u}) {
+            const U high = odd << 14;
+            if (lanewise([=](U i) { return i / 2 + odd * (lanes / 2) + (i & 1) * 16; })) return 0x4e003800 | word | high; // ZIP
+            if (lanewise([=](U i) { return i < lanes / 2 ? 2 * i + odd : 2 * i - lanes + odd + 16; }))
+                return 0x4e001800 | word | high; // UZP
+            if (lanewise([=](U i) { return (i & ~1u) + odd + (i & 1) * 16; })) return 0x4e002800 | word | high; // TRN
+        }
+        for (const U group : {8u,4u,2u})
+            if (bytes < group && lanewise([=](U i) { return i ^ (group / bytes - 1); }))
+                return (group == 4 ? 0x6e200800u : group == 8 ? 0x4e200800u : 0x4e201800u) | one | (size << 22); // REV
+        if (rd) continue;
+        U changed = lanes, count = 0;
+        for (U i = 0; i < lanes; ++i) if (p[i << size] != i << size) changed = i, ++count;
+        if (count != 1) continue;
+        const U from = p[changed << size];
+        if (!(from & (bytes - 1)) && matches([=](U i) { return (i >> size) == changed ? from + (i & (bytes - 1)) : i; }))
+            return 0x6e000400 | ((from & 16) << 1) | ((2 * changed + 1) << (16 + size)) | ((from & 15) << 11); // INS
+    }
+    return 0;
+}
+
+// Changes v2.
+void arrange(Code& a, U rd, ByteVector p) {
+    if (const U word = arrangement(rd,p)) return a.emit(word);
+    const bool first = std::ranges::all_of(p,[](auto i) { return i < 16; });
+    const bool second = std::ranges::all_of(p,[](auto i) { return i >= 16; });
+    if (second) for (auto& i : p) i -= 16;
+    byte_literal(a,2,p);
+    a.emit((first || second ? 0x4e020000u : 0x4e022000u) | (second ? 1u << 5 : 0u) | rd); // TBL of v0, v1 or both
 }
 
 void blend(Code& a, const Decoded& d, U cpu, U half, U width) {
@@ -156,11 +213,13 @@ void blend(Code& a, const Decoded& d, U cpu, U half, U width) {
         load_vector(a,2,cpu,vector_at(mask,half));
         a.emit(0x4f000442 | ((8*width+1) << 16)); // SSHR to replicate each sign bit.
     } else {
-        ByteVector mask;
+        ByteVector mask, from;
         for (unsigned i = 0; i < 16; ++i) {
             const auto lane = (16*half+i) / width;
             mask[i] = d.aux.imm & (1u << (lane & 7)) ? 255 : 0;
+            from[i] = static_cast<std::uint8_t>(i + (mask[i] & 16));
         }
+        if (const U word = arrangement(0,from)) return a.emit(word);
         byte_literal(a,2,mask);
     }
     a.emit(0x6ea21c20); // BIT v0.16B,v1.16B,v2.16B
@@ -229,9 +288,9 @@ void permute(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_ze
                 const U index = (d.aux.imm >> shift) & (full || width == 4 ? 3 : 1);
                 selectors[i] = width*index + i % width;
             }
-            byte_literal(a,2,selectors);
+            arrange(a,2,selectors);
         }
-        a.emit(full ? 0x4e022002 : 0x4e020002); // TBL v2,{v0[,v1]},v2
+        if (d.simd_map == 2) a.emit(full ? 0x4e022002 : 0x4e020002); // TBL v2,{v0[,v1]},v2
         store_vector(a,2,cpu,vector_at(d.dst.reg,half));
     }
     if (d.vector_bits == 128) zero_ymm_hi(a, cpu, d.dst.reg, ymm_hi_zero);
@@ -239,7 +298,6 @@ void permute(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_ze
 }
 
 void shuffle(Code& a, const Decoded& d, U half) {
-    // TBL addresses bytes 0..15 of v0 followed by bytes 16..31 of v1.
     // SHUFPD selects two bits of the immediate per 128-bit half.
     std::array<std::uint8_t,16> positions;
     const auto imm = static_cast<unsigned>(d.aux.imm);
@@ -255,11 +313,10 @@ void shuffle(Code& a, const Decoded& d, U half) {
             positions[i] = base + 4*((imm >> (2*(i/4))) & 3) + i%4;
         }
     }
-    byte_literal(a,2,positions);
-    a.emit(0x4e022000); // TBL v0.16B,{v0.16B,v1.16B},v2.16B
+    arrange(a,0,positions);
 }
 
-void movemask(Code& a, unsigned half) {
+void movemask(Code& a, unsigned half, U out = 12) {
     // Zero-constant sign-bit reduction: USHR isolates each byte sign bit at bit 0,
     // then three USRA steps pack bits 0..7 into byte 0 and bits 8..15 into byte 8
     // with zero bit overlap or carry propagation.
@@ -268,11 +325,23 @@ void movemask(Code& a, unsigned half) {
     a.emit(0x6f321400); // USRA v0.4S,v0.4S,#14
     a.emit(0x6f641400); // USRA v0.2D,v0.2D,#28
     a.emit(0x6e034400); // INS  v0.B[1],v0.B[8]
-    if (half == 0) a.emit(0x0e023c0c); // UMOV w12,v0.H[0]
+    if (half == 0) a.emit(0x0e023c00 | out); // UMOV w12,v0.H[0]
     else {
         a.emit(0x0e023c09); // UMOV w9,v0.H[0]
-        a.emit(0xaa09418c); // ORR  x12,x12,x9,LSL #16
+        a.rr(0xaa000000 | (16 << 10),out,out,9); // ORR
     }
+}
+// The masks of v1 and v3 together. Pairwise additions gather the bits.
+void movemask_wide(Code& a, U out) {
+    byte_literal(a,2,{1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128});
+    a.emit(0x4e20a821); // CMLT v1.16B,v1.16B,#0
+    a.emit(0x4e20a863);
+    a.emit(0x4e221c21); // AND v1.16B,v1.16B,v2.16B
+    a.emit(0x4e221c63);
+    a.emit(0x4e23bc20); // ADDP v0.16B,v1.16B,v3.16B
+    a.emit(0x4e20bc00);
+    a.emit(0x4e20bc00);
+    a.fmov_from_vector(out,0,false);
 }
 
 bool packed_strings(const Decoded& d) {
@@ -411,7 +480,7 @@ void string_comparison(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t&
     }
 }
 
-void floating_mask(Code& a, bool doubles, unsigned half) {
+void floating_mask(Code& a, bool doubles, unsigned half, U out = 12) {
     // Pack the dword sign bits of each 64-bit lane into its low two
     // bits. The W-register ORR discards the leftover high dword.
     if (doubles) a.emit(0x6f410420); // USHR v0.2D,v1.2D,#63
@@ -421,8 +490,8 @@ void floating_mask(Code& a, bool doubles, unsigned half) {
     }
     a.emit(0x9e660009); // FMOV x9,d0
     a.emit(0x4e183c0a); // UMOV x10,v0.D[1]
-    a.rr(0x2a000000 | ((doubles ? 1u : 2u) << 10), half ? 9 : 12, 9, 10, false);
-    if (half) a.rr(0x2a000000 | ((doubles ? 2u : 4u) << 10), 12, 12, 9, false);
+    a.rr(0x2a000000 | ((doubles ? 1u : 2u) << 10), half ? 9 : out, 9, 10, false);
+    if (half) a.rr(0x2a000000 | ((doubles ? 2u : 4u) << 10), out, out, 9, false);
 }
 
 bool broadcast(const Decoded& d) {
@@ -954,6 +1023,13 @@ bool keeps_vectors(const Decoded& d) {
         !(d.simd_map == 1 && (d.variant == 0xae || d.variant == 0x77));
 }
 
+bool changes_windows(const Decoded& d) {
+    const auto op = d.variant & 255;
+    return saturating(d) || vector_test(d) || shared_count(d) ||
+        (d.simd_map == 1 && (op == 0x52 || op == 0x53 || // reciprocal()
+                             ((op == 0x50 || op == 0xd7) && !regs::pinned(d.dst.reg))));
+}
+
 bool simd_touches_flags(const Decoded& d) {
     if (d.simd_map == 1 && ((d.variant & 255) == 0x2e || (d.variant & 255) == 0x2f)) return true;
     return vector_test(d) || packed_strings(d);
@@ -1027,7 +1103,12 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_
     // Saturation changes the ARM cumulative saturation bit. The guest SIMD
     // integer operations must not leak it into the host floating environment.
     if (saturating(d)) a.emit(0xd53b442b); // MRS x11,FPSR
-    for (U half = 0; half < d.vector_bits / 128u; ++half) {
+    const U out = mask && regs::pinned(dst.reg) ? regs::pin(dst.reg) : 12;
+    if (d.simd_map == 1 && d.variant == 0x66d7 && d.vector_bits == 256) {
+        load_vector(a,1,cpu,vector_at(src.reg,0));
+        load_vector(a,3,cpu,vector_at(src.reg,1));
+        movemask_wide(a,out);
+    } else for (U half = 0; half < d.vector_bits / 128u; ++half) {
         if (dst.kind == Kind::Xmm) {
             const auto first = d.vex ? d.vvvv : dst.reg;
             load_vector(a,0,cpu,vector_at(first,half));
@@ -1037,8 +1118,8 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_
         else load_vector(a,1,frame,scratch + 16 * half,src.width);
 
         if (mask) {
-            if (d.variant == 0x66d7) movemask(a,half);
-            else floating_mask(a,d.variant == 0x6650,half);
+            if (d.variant == 0x66d7) movemask(a,half,out);
+            else floating_mask(a,d.variant == 0x6650,half,out);
             continue;
         }
         if (const auto width = blend_lane_bytes(d)) blend(a,d,cpu,half,width);
@@ -1050,7 +1131,7 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_
         } else store_vector(a,0,frame,scratch + 16 * half,dst.width);
     }
     if (saturating(d)) a.emit(0xd51b442b); // MSR FPSR,x11
-    if (mask) store_gpr(a,12,cpu,dst.reg);
+    if (mask && out == 12) store_gpr(a,12,cpu,dst.reg);
     if (dst.kind == Kind::Xmm) {
         if (d.vector_bits == 256) ymm_hi_zero &= ~static_cast<std::uint16_t>(1u << dst.reg);
         else if (d.vex && d.vector_bits == 128) zero_ymm_hi(a, cpu, dst.reg, ymm_hi_zero);

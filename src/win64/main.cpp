@@ -5,7 +5,6 @@
 #include <charconv>
 #include <cstdio>
 #include <fstream>
-#include <iostream>
 #include <optional>
 #include <sstream>
 #include <string_view>
@@ -213,7 +212,8 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
         report << (i ? ",[" : "[") << reg.sign_exponent << ',' << reg.significand << ']';
     }
     report << "]}}}\n";
-    std::cerr << std::move(report).str();
+    const auto text = std::move(report).str();
+    std::fwrite(text.data(), 1, text.size(), stderr);
 }
 
 // PE import names are byte strings. Escape high bytes too, so even a
@@ -258,7 +258,8 @@ public:
         const auto wall = Profiler::now() - start_;
         const auto& p = profiler;
         const auto& c = counters_;
-        std::ostream& out = file_.is_open() ? static_cast<std::ostream&>(file_) : std::cerr;
+        std::ostringstream buffer;
+        std::ostream& out = file_.is_open() ? static_cast<std::ostream&>(file_) : static_cast<std::ostream&>(buffer);
         out << "{\"host\":\"arm64\",\"exit_code\":" << (code_ ? std::to_string(*code_) : "null")
             << ",\"wall_ns\":" << wall;
         using Field = std::pair<std::string_view, std::uint64_t>;
@@ -303,6 +304,10 @@ public:
             json_bytes(out,value);
         }
         out << "}}\n";
+        if (!file_.is_open()) {
+            const auto text = std::move(buffer).str();
+            std::fwrite(text.data(), 1, text.size(), stderr);
+        }
     }
     Profile(const Profile&) = delete;
     Profile& operator=(const Profile&) = delete;
@@ -310,32 +315,35 @@ public:
 
 int inspect_imports(const std::filesystem::path& path) {
     auto pe = PeImage::load(path);
-    std::cout << "{\"machine\":\"amd64\",\"dll\":" << (pe.is_dll() ? "true" : "false")
-              << ",\"imports\":[";
+    std::ostringstream out;
+    out << "{\"machine\":\"amd64\",\"dll\":" << (pe.is_dll() ? "true" : "false")
+        << ",\"imports\":[";
     bool first = true;
     for (auto& i : pe.imports()) {
         auto binding = Runtime::classify_import(i.dll,i.symbol,i.ordinal);
-        if (!first) std::cout << ',';
+        if (!first) out << ',';
         first = false;
-        std::cout << "{\"dll\":";
-        json_bytes(std::cout,i.dll);
-        std::cout << ",\"symbol\":";
-        json_bytes(std::cout,i.symbol.empty() ? "#" + std::to_string(i.ordinal) : i.symbol);
-        std::cout << ",\"delayed\":" << (i.delayed ? "true" : "false")
-                  << ",\"iat_rva\":" << i.iat_rva << ",\"library\":";
-        json_bytes(std::cout,binding.library);
-        std::cout << ",\"target\":";
-        json_bytes(std::cout,binding.target);
-        std::cout << ",\"binding\":";
+        out << "{\"dll\":";
+        json_bytes(out,i.dll);
+        out << ",\"symbol\":";
+        json_bytes(out,i.symbol.empty() ? "#" + std::to_string(i.ordinal) : i.symbol);
+        out << ",\"delayed\":" << (i.delayed ? "true" : "false")
+            << ",\"iat_rva\":" << i.iat_rva << ",\"library\":";
+        json_bytes(out,binding.library);
+        out << ",\"target\":";
+        json_bytes(out,binding.target);
+        out << ",\"binding\":";
         switch (binding.kind) {
-        case Runtime::ImportBinding::Service: json_bytes(std::cout,"service"); break;
-        case Runtime::ImportBinding::Data: json_bytes(std::cout,"data"); break;
-        case Runtime::ImportBinding::External: json_bytes(std::cout,"external"); break;
-        case Runtime::ImportBinding::Missing: json_bytes(std::cout,"missing"); break;
+        case Runtime::ImportBinding::Service: json_bytes(out,"service"); break;
+        case Runtime::ImportBinding::Data: json_bytes(out,"data"); break;
+        case Runtime::ImportBinding::External: json_bytes(out,"external"); break;
+        case Runtime::ImportBinding::Missing: json_bytes(out,"missing"); break;
         }
-        std::cout << '}';
+        out << '}';
     }
-    std::cout << "]}\n";
+    out << "]}\n";
+    const auto text = std::move(out).str();
+    std::fwrite(text.data(), 1, text.size(), stdout);
     return 0;
 }
 
@@ -385,7 +393,7 @@ void add_d3d_route(Launch& options, std::string_view spec) {
         add(dir, "d3d12core.dll", true);
         if (!options.d3d_libraries.contains("dxgi.dll") &&
             !add(d3d_directory("dxvk", "dxvk", "TRANSMUTE_DXVK", TRANSMUTE_DXVK_DEFAULT), "dxgi.dll", false))
-            std::cerr << "transmute-win64: --d3d vkd3d without DXVK's dxgi.dll: D3D12 swap chains will fail\n";
+            std::fputs("transmute-win64: --d3d vkd3d without DXVK's dxgi.dll: D3D12 swap chains will fail\n", stderr);
     }
     std::error_code error;
     options.d3d_routes.push_back(std::string(dxvk ? "dxvk=" : "vkd3d=") +
@@ -397,7 +405,6 @@ int run(int argc, char** argv) {
     bool show_stats = false, explicit_prefix = false, reboot = false, initialize = false, inspect = false;
     std::uint32_t process_id{};
     std::optional<std::string> profile_path;
-    options.prefix = std::filesystem::absolute(argv[0]).parent_path() / "win64-prefix";
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
         const auto next = [&]() -> std::string_view {
@@ -469,7 +476,7 @@ int run(int argc, char** argv) {
         else if (arg == "--network-group") options.network_group = next(); // from a parent process
         else if (arg == "--d3d") add_d3d_route(options, next());
         else if (arg == "--help") {
-            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--profile[=FILE]] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--trace-children] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--time-zone NAME] [--command-line TEXT] [--process-id N] [--network private|host] [--audio paced|instant] [--controllers none|host|FILE] [--d3d builtin|dxvk[=DIR]|vkd3d[=DIR]]... image.exe [args...]\n"
+            std::fputs("transmute-win64 [--engine jit|interp] [--stats] [--profile[=FILE]] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--trace-children] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--time-zone NAME] [--command-line TEXT] [--process-id N] [--network private|host] [--audio paced|instant] [--controllers none|host|FILE] [--d3d builtin|dxvk[=DIR]|vkd3d[=DIR]]... image.exe [args...]\n"
                          "  --profile[=FILE]   write where the time of this process went, as JSON, to FILE\n"
                          "                     or stderr; for measurement, it slows the program down\n"
                          "  --network private  (default) Winsock stays inside this process tree: loopback only,\n"
@@ -490,11 +497,12 @@ int run(int argc, char** argv) {
                          "transmute-win64 --inspect-imports image.exe|library.dll\n"
                          "transmute-win64 --prefix DIR --prefix-reboot\n"
                          "transmute-win64 --prefix DIR --prefix-init   create the standard Windows folders\n"
-                         "                     (a prefix the runner itself creates already has them)\n";
+                         "                     (a prefix the runner itself creates already has them)\n", stdout);
             return 0;
         } else if (arg.starts_with('-')) throw std::runtime_error("unexpected argument");
         else options.image = arg;
     }
+    if (!explicit_prefix) options.prefix = std::filesystem::absolute(argv[0]).parent_path() / "win64-prefix";
     if (inspect) {
         if (options.image.empty() || !options.arguments.empty() || reboot)
             throw std::runtime_error("--inspect-imports requires exactly one PE file");
@@ -512,8 +520,9 @@ int run(int argc, char** argv) {
             throw std::runtime_error("--prefix-reboot requires an explicit --prefix DIR and no executable");
         Files files(options.prefix);
         const auto result = files.apply_pending_moves();
-        std::cout << "{\"applied\":" << result.applied << ",\"missing\":" << result.missing
-                  << ",\"failed\":" << result.failed << ",\"first_error\":" << result.first_error << "}\n";
+        std::fprintf(stdout, "{\"applied\":%llu,\"missing\":%llu,\"failed\":%llu,\"first_error\":%u}\n",
+                     static_cast<unsigned long long>(result.applied), static_cast<unsigned long long>(result.missing),
+                     static_cast<unsigned long long>(result.failed), result.first_error);
         return result.failed ? 1 : 0;
     }
     if (options.image.empty()) throw std::runtime_error("expected a Windows AMD64 executable");
@@ -547,8 +556,6 @@ int run(int argc, char** argv) {
         owned.reset();
         teardown.reset();
         profile.reset();
-        std::cout.flush();
-        std::cerr.flush();
         std::fflush(nullptr);
         _exit(static_cast<int>(code & 255));
     } catch (const std::exception& error) {
@@ -569,7 +576,7 @@ int run(int argc, char** argv) {
             runtime.leave(*code);
             report_child_exit(*code,tree);
         }
-        std::cerr << "at guest RIP 0x" << std::hex << runtime.main_thread().cpu.rip << std::dec << " ";
+        std::fprintf(stderr, "at guest RIP 0x%llx ", static_cast<unsigned long long>(runtime.main_thread().cpu.rip));
         throw;
     }
 }
@@ -578,6 +585,6 @@ int run(int argc, char** argv) {
 int main(int argc, char** argv) try {
     return run(argc, argv);
 } catch (const std::exception& e) {
-    std::cerr << "transmute-win64: " << e.what() << '\n';
+    std::fprintf(stderr, "transmute-win64: %s\n", e.what());
     return 125;
 }

@@ -418,13 +418,15 @@ jobs:
                   p = r.get("profile") or {}
                   t = p.get("totals") or {}
                   h = p.get("helpers") or {}
+                  ex = sorted(((k[5:], v) for k, v in (p.get("hub_exits") or {}).items() if v), key=lambda x: -x[1])[:2]
+                  top_ex = ",".join(f"{k}:{v}" for k, v in ex)
                   cparts.append(
                       f"{r['name']}({r['status']}):{r['wall_ms']:.0f}ms "
                       f"insns={t.get('jit_instructions',0)//1000}k vIO={h.get('vector_io_calls',0)} "
-                      f"cFP={h.get('commit_fp_calls',0)} sMm={h.get('slow_mem_calls',0)}"
+                      f"cFP={h.get('commit_fp_calls',0)} sMm={h.get('slow_mem_calls',0)} ex=[{top_ex}]"
                   )
-              for i in range(0, len(cparts), 5):
-                  print(f"::notice title=Win64 Corpus {i//5+1}::" + " | ".join(cparts[i:i+5]))
+              for i in range(0, len(cparts), 4):
+                  print(f"::notice title=Win64 Corpus {i//4+1}::" + " | ".join(cparts[i:i+4]))
           PY
 
       - name: Upload reports

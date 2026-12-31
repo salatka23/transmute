@@ -251,7 +251,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
     };
     auto temp_wide = [&](std::u16string_view s) { return temp(std::u16string(s).c_str(),(s.size()+1)*2); };
     auto temp_narrow = [&](std::string_view s) { return temp(std::string(s).c_str(),s.size()+1); };
-    const bool utf8_ctype = crt_locale_.unicode_ctype(teb);
+    auto utf8_ctype = [&] { return crt_locale_.unicode_ctype(teb); };
 
     // ---------------------------------------------------------- conversions
     if (contains(conversions,name)) {
@@ -272,11 +272,11 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
         if (name == "btowc") {
             const auto ch = static_cast<std::int32_t>(c.arg(0));
             if (ch == -1 || ch < 0 || ch > 0xff) return weof;
-            return utf8_ctype && ch >= 0x80 ? weof : Va(ch);
+            return utf8_ctype() && ch >= 0x80 ? weof : Va(ch);
         }
         if (name == "wctob") {
             const auto wc = static_cast<std::uint16_t>(c.arg(0));
-            if (wc <= (utf8_ctype ? 0x7f : 0xff)) return wc;
+            if (wc <= (utf8_ctype() ? 0x7f : 0xff)) return wc;
             return crt_eof;
         }
         if (name == "wcrtomb") {
@@ -287,7 +287,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             auto [value,count,kind] = load(ps);
             if (!out) { store(ps,0,0,0); return 1; }
             auto fail = [&] { store(ps,0,0,0); set_errno(e_ilseq); return ~Va{}; };
-            if (!utf8_ctype) {
+            if (!utf8_ctype()) {
                 if (wc > 0xff) return fail();
                 m.write<char>(out,char(wc));
                 return 1;
@@ -322,7 +322,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
         }
         if (!n) return static_cast<Va>(-2);
         auto fail = [&] { store(ps,0,0,0); set_errno(e_ilseq); return ~Va{}; };
-        if (!utf8_ctype) {
+        if (!utf8_ctype()) {
             const auto byte = m.read<std::uint8_t>(s);
             if (pwc) m.write<char16_t>(pwc,byte);
             return byte ? 1 : 0;
@@ -379,7 +379,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             {
                 std::lock_guard lock(extra_.mutex);
                 auto& state = extra_.wide[file];
-                if (!utf8_ctype && !unicode) {
+                if (!utf8_ctype() && !unicode) {
                     if (wc > 0xff) { set_errno(e_ilseq); return false; }
                     bytes.push_back(char(wc));
                 } else if (state.high) {
@@ -414,7 +414,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
                 if (second < 0) return weof;
                 return Va(first | (second << 8));
             }
-            if (!utf8_ctype || first < 0x80) return Va(first);
+            if (!utf8_ctype() || first < 0x80) return Va(first);
             unsigned size; unsigned char low, high;
             if (!utf8_lead(static_cast<unsigned char>(first),size,low,high)) { set_errno(e_ilseq); return weof; }
             std::uint32_t cp = first & (size == 2 ? 0x1f : size == 3 ? 0x0f : 0x07);
@@ -447,7 +447,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             const auto wc = static_cast<std::uint16_t>(c.arg(0));
             const auto file = c.arg(1);
             if (wc == weof || !file) return weof;
-            if (text_mode(file) && !streams_.unicode_mode(file) && wc <= (utf8_ctype ? 0x7f : 0xff)) {
+            if (text_mode(file) && !streams_.unicode_mode(file) && wc <= (utf8_ctype() ? 0x7f : 0xff)) {
                 if (!failed(stdio("ungetc",{wc,file}))) return wc;
             }
             std::lock_guard lock(extra_.mutex);
@@ -537,7 +537,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
                 process("CloseHandle",{handle});
                 if (ok) return true;
             }
-            const std::string bytes = utf8_ctype ? encode_utf8(wc) : std::string(1,char(wc));
+            const std::string bytes = utf8_ctype() ? encode_utf8(wc) : std::string(1,char(wc));
             const auto p = temp(bytes.data(),bytes.size());
             return !failed(stdio("_write",{1,p,bytes.size()}));
         };
@@ -1464,10 +1464,10 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
         }
         if (name == "__pctype_func") return cell;
         // Locale names per category: NULL in the "C" locale.
-        for (unsigned i = 0; i < 6; ++i) m.write<Va>(cell+8*i,utf8_ctype ? cell+48 : 0);
+        for (unsigned i = 0; i < 6; ++i) m.write<Va>(cell+8*i,utf8_ctype() ? cell+48 : 0);
         return cell;
     }
-    if (name == "___lc_collate_cp_func") return utf8_ctype ? 65001 : 0;
+    if (name == "___lc_collate_cp_func") return utf8_ctype() ? 65001 : 0;
     if (name == "_j0" || name == "_j1" || name == "_y0" || name == "_y1" || name == "log2l") {
         const auto x = c.fp<double>(0);
         const double r = name == "_j0" ? ::j0(x) : name == "_j1" ? ::j1(x) : name == "_y0" ? ::y0(x) :

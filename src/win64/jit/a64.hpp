@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +49,7 @@ public:
     struct Vectors {
         virtual bool load(U v, U base, U offset) = 0;
         virtual bool store(U v, U base, U offset) = 0;
+        virtual void constant(U v, const std::array<std::uint8_t,16>& bytes) = 0;
     protected:
         ~Vectors() = default;
     };

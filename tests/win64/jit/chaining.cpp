@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 using namespace transmute::win64;
@@ -39,6 +40,36 @@ void setup(Memory& m) {
     m.protect(code,page_size,rx);
 }
 
+// Exact dispatch bounds, including the first block when either override
+// is zero. Only guarded entries have to test the hop limit.
+Va extent(const Memory& m, Va budget, Va length, bool guarded = false) {
+    if (budget < length) return budget;
+    if (!m.flat().base) return std::min<Va>(budget/length,32)*length;
+    const char* limit = std::getenv("TRANSMUTE_CHAIN_LIMIT");
+    const char* hops = std::getenv("TRANSMUTE_CHAIN_HOPS");
+    const auto grant = limit ? std::min<Va>(std::strtoull(limit,nullptr,0),65535) : Va{65534};
+    const auto count = hops ? std::strtoull(hops,nullptr,0) : guarded ? Va{16384} : UINT64_MAX;
+    return std::max<Va>(1,std::min<Va>(std::min(budget,grant)/length,count))*length;
+}
+
+void bounds() {
+    // At one instruction per block, even a refused entry must fit x28's
+    // block counter. Also exercise the default guarded-hop bound.
+    for (const bool guarded : {false,true}) {
+        Memory m;
+        m.map(code,page_size,rw,guarded ? MappingOrigin::GuestAllocation : MappingOrigin::Internal);
+        put(m,code,{0xeb,0xfe});
+        m.protect(code,page_size,rx);
+        Engine jit(m,Mode::Jit);
+        auto c=start();
+        jit.step(c,100000,boundary);
+        const auto& s=jit.counters();
+        check(c.rip==code && s.jit_instructions==extent(m,100000,1,guarded) &&
+              s.jit_blocks==s.jit_instructions && s.native_links+1==s.jit_blocks,
+              "one-instruction chain overflow or wrong limit");
+    }
+}
+
 void exercise() {
     Memory m, oracle;
     setup(m);
@@ -60,10 +91,7 @@ void exercise() {
         jit.step(c,limit,boundary);
         const auto count=jit.counters().jit_instructions-before;
         // A successor that does not fit remains for a later prefix decode.
-        // Without flat memory a dispatch follows at most 32 hops under the
-        // VM lock. With it, the bound is 1024 hops (see engine.cpp).
-        const Va hops=m.flat().base ? 1024 : 32;
-        const auto want=limit<3 ? limit : std::min<Va>(limit/3,hops)*3;
+        const auto want=extent(m,limit,3);
         check(count==want,"wrong chain extent or budget");
         for (Va i=0;i<count;++i) interp.step(expected,1);
         check(c.rip==expected.rip && c.rflags==expected.rflags &&
@@ -79,7 +107,10 @@ void exercise() {
     m.write<std::uint8_t>(data+page_size-1,0xab);
     bool faulted=false;
     const auto before=jit.counters().jit_instructions;
-    try { jit.step(c,20,boundary); }
+    try {
+        jit.step(c,20,boundary);
+        if (extent(m,20,3)==3) jit.step(c,17,boundary);
+    }
     catch (const MemoryFault& fault) {
         faulted=fault.access==Write && fault.address==data+page_size;
     }
@@ -137,6 +168,7 @@ void atomic_and_trace() {
 
 int main() try {
     const auto begin=std::chrono::steady_clock::now();
+    bounds();
     exercise();
     patch();
     atomic_and_trace();

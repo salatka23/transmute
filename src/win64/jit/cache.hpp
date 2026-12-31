@@ -2,6 +2,7 @@
 
 #include "win64/memory.hpp"
 
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -24,6 +25,12 @@ public:
     virtual const CachedBlock* lookup(Va pc) const = 0;
     virtual bool remember(Va pc, unsigned length, std::span<const std::uint8_t> source,
                           std::span<const std::uint32_t> words) = 0;
+
+    // Offer distinct disk records for this image and access mode, starting
+    // with pc. A false result stops the scan at the engine's slab budget.
+    // Simple caches keep the on-demand interface.
+    using Visitor = std::function<bool(Va, CachedBlock&&)>;
+    virtual void preload(Va, bool, const Visitor&) {}
 
     // Plain-only clients (including translation-invalidation probes) must
     // never receive an ordered request through the legacy interface.

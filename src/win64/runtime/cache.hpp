@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <string_view>
 
@@ -19,9 +20,8 @@ class Files;
 class PeImage;
 
 // The file is a chain of segments, one for each run that translated
-// something. A segment has an authenticated index and the records themselves.
-// A launch maps the file and reads only the indexes. A record is copied and
-// checked when an engine asks for it.
+// something. Authenticate each segment's index and payload together, on
+// a private snapshot that cannot change underneath a running engine.
 //
 // The loaded segments are immutable until all engines have stopped. Each
 // engine writes only to its own view, including during process detach.
@@ -58,7 +58,6 @@ private:
         Identity identity;
         Va base;
         std::uint32_t rva, ordered, length, source_size, word_count, offset;
-        std::array<std::byte,16> digest;
         Key key() const { return {identity,base,rva,ordered!=0}; }
     };
     struct Segment {
@@ -67,6 +66,7 @@ private:
         const Entry* find(const Key& key) const;
         // Empty when the entry does not fit the segment.
         std::span<const std::byte> record(const Entry& entry) const;
+        jit::CachedBlock copy(const Entry& entry) const;
     };
     using Records = std::map<Key,jit::CachedBlock>;
     struct View final : jit::CodeCache {
@@ -74,6 +74,8 @@ private:
         PersistentCache& owner;
         Records journal;
         mutable Records restored;
+        std::set<Key> preloaded; // one attempt per image and access mode (rva = 0)
+        void preload(Va pc, bool ordered, const Visitor& visit) override;
         const jit::CachedBlock* lookup(Va pc, bool ordered) const override;
         bool remember(Va pc, unsigned length, std::span<const std::uint8_t> source,
                       std::span<const std::uint32_t> words, bool ordered) override;
@@ -85,19 +87,17 @@ private:
     };
     std::optional<Key> key(Va pc, bool ordered, std::size_t size) const;
     std::optional<jit::CachedBlock> restore(const Key& key);
-    // Maps the file of an open state directory, unless it is mapped already.
-    // The caller holds the prefix lock.
+    // Read the file under the prefix lock unless we already have this snapshot.
     void open(int directory);
     bool read_segments();
-    void unmap();
+    void clear_segments();
     std::array<std::byte,32> mac(std::initializer_list<std::span<const std::byte>> parts) const;
-    std::array<std::byte,16> digest(const Entry& entry, std::span<const std::byte> source,
-                                    std::span<const std::byte> words) const;
     Files& files_;
     std::array<std::byte,32> key_{};
     mutable std::shared_mutex modules_mutex_;
     std::map<Va,Module> modules_;
-    std::span<const std::byte> mapped_;
+    std::unique_ptr<std::byte[]> snapshot_;
+    std::size_t snapshot_size_{};
     std::uint64_t inode_{};
     std::vector<Segment> segments_; // the newest is the last
     std::mutex journals_mutex_;

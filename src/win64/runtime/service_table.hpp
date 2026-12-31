@@ -41,6 +41,9 @@ struct CoreOps {
     // False when the table has no such service; otherwise the call is complete.
     static bool dispatch(Runtime& runtime, std::string_view library, std::string_view name, Call& call,
                          GuestThread& thread);
+    // Dispatch an already-resolved entry without repeating the index lookup.
+    static bool dispatch_entry(Runtime& runtime, std::string_view library, std::string_view name,
+                               const Entry& entry, Call& call, GuestThread& thread);
 
     // Call another built-in export as guest code would, with all of its
     // semantics, including the last error.

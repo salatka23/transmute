@@ -55,6 +55,23 @@ inline constexpr unsigned flag_op = 8;           // shift of the Op. Op::Simd: l
 
 struct ArenaStubs;
 
+// Where accesses go that the test inside a block refuses. It wants a single
+// page. These look at both pages of the operand and use it directly if they
+// are plain memory. Only the others call C++, through ArenaStubs. All keep
+// everything but x0, x1, x16, x17, x30, v0 and v1.
+struct AccessStubs {
+    // As ArenaStubs::flat_slow.
+    std::array<const void*,24> scalar{};
+    // As ArenaStubs::vector_slow. x0 also has ordered_vector for such memory.
+    const void* vector{};
+    // The same without the call, for loads. x16 is not zero if it takes one.
+    const void* try_vector{};
+    // x16 = the host address of x1, or zero unless all bytes up to x1 + x16 are
+    // plain memory for reads, for writes or for both. Keeps x0 and x1.
+    std::array<const void*,3> window{};
+};
+inline constexpr unsigned ordered_vector = 0x1000;
+
 // Generated blocks are position independent. Helper addresses are provided
 // by the runner, never embedded in or loaded from the guest address space.
 struct Frame {
@@ -94,6 +111,7 @@ struct Frame {
     // MXCSR.PE is set. See emit_fp_direct.
     Va fp_allowed{};
     Va saved[4]{}; // x11..x13 and NZCV while a block runs vector code again
+    const AccessStubs* access{};
 
     // Only the two operand operations below can retain a lock. All
     // other helpers must go through ordinary() to allow VM reentry.
@@ -200,9 +218,12 @@ bool continues(const Decoded& d);
 // `ordered` emits TSO-preserving LDAPR/STLR for guest memory accesses.
 // `guest` marks code from guest allocations. Direct entries and lookups never
 // cross between it and image code, which are counted apart.
+// `careful` asks for the slower code that otherwise only blocks get which do
+// not fit the usual way. Tests use it.
 std::vector<std::uint32_t> lower(std::span<const Decoded> block, bool linked=false, bool ordered=false,
-                                 bool guest=false, Guard guard=Guard::Off);
+                                 bool guest=false, Guard guard=Guard::Off, bool careful=false);
 void lower_into(std::span<const Decoded> block, std::vector<std::uint32_t>& out,
-                bool linked=false, bool ordered=false, bool guest=false, Guard guard=Guard::Off);
+                bool linked=false, bool ordered=false, bool guest=false, Guard guard=Guard::Off,
+                bool careful=false);
 
 } // namespace transmute::win64::jit

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <unordered_map>
@@ -140,7 +141,21 @@ Va free_address(const Memory& memory, Va first, Va end, Va size, bool from_top =
     return 0;
 }
 
+std::byte* direct_span(Memory& memory, Va address, Va size, std::uint8_t permission) {
+    if (!size || memory.ordered()) return nullptr;
+    const auto view = memory.flat();
+    if (!view.base || address >= flat_span || size > flat_span - address) return nullptr;
+    const auto last = (address + size - 1) / page_size;
+    for (auto page = address / page_size; page <= last; ++page)
+        if ((__atomic_load_n(&view.table[page], __ATOMIC_RELAXED) & permission) != permission) return nullptr;
+    return view.base + address;
+}
+
 void zero_range(Memory& memory, Va address, Va size) {
+    if (auto* dst = direct_span(memory, address, size, fast_write)) {
+        std::memset(dst, 0, size);
+        return;
+    }
     static constexpr std::array<std::byte, 65536> zeros{};
     while (size) {
         const auto n = std::min<Va>(size, zeros.size());
@@ -151,6 +166,12 @@ void zero_range(Memory& memory, Va address, Va size) {
 }
 
 void copy_range(Memory& memory, Va destination, Va source, Va size) {
+    auto* dst = direct_span(memory, destination, size, fast_write);
+    const auto* src = dst ? direct_span(memory, source, size, fast_read) : nullptr;
+    if (dst && src) {
+        std::memmove(dst, src, size);
+        return;
+    }
     std::array<std::byte, 16384> buffer;
     while (size) {
         const auto n = std::min<Va>(size, buffer.size());
@@ -1272,7 +1293,10 @@ std::optional<Va> VirtualMemory::quick(Quick op, Call& call) {
         case Quick::Realloc: {
             const auto bytes = call.arg(1);
             if (!first) return allocate(bytes, false);
-            if (!bytes) return std::nullopt;
+            if (!bytes) {
+                impl_->release(held, first);
+                return 0;
+            }
             const auto address = impl_->resize(held, first, bytes, false, false);
             return address ? std::optional(address) : std::nullopt;
         }

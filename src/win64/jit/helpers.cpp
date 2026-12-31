@@ -1,4 +1,7 @@
 #include "win64/jit/block.hpp"
+
+#include "win64/host/darwin/jit_arena.hpp"
+#include "win64/jit/a64.hpp"
 #include "win64/jit/chain.hpp"
 
 #include <algorithm>
@@ -161,18 +164,28 @@ Va repeat_string(Frame* f, Va to, Va from, Va count, unsigned bytes, unsigned fi
         return std::min(done,n);
     };
     auto n = run(to,count * bytes,fast_write);
-    if (!fill) {
-        n = run(from,n,fast_read);
-        // Ascending iterations read what earlier ones wrote. Stop before that.
-        if (to > from) n = std::min(n,to - from);
-    }
+    if (!fill) n = run(from,n,fast_read);
     const auto done = n / bytes;
     if (!done) return 0;
     auto* out = f->flat_base + to;
     // x64 orders a string instruction as a whole with the accesses around it.
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!fill) {
-        std::memmove(out,f->flat_base + from,done * bytes);
+        const auto* in = f->flat_base + from;
+        const auto size = done * bytes, distance = to - from;
+        // Ascending iterations read what earlier ones wrote, so a copy to
+        // shortly after its source repeats the bytes between them.
+        if (from >= to || distance >= size) {
+            std::memmove(out,in,size);
+        } else if (distance >= bytes) {
+            for (Va at = 0; at < size;) {
+                const auto chunk = std::min(size - at,distance + at);
+                std::memcpy(out + at,in,chunk);
+                at += chunk;
+            }
+        } else {
+            for (Va at = 0; at < size; at += bytes) std::memmove(out + at,in + at,bytes);
+        }
         std::atomic_thread_fence(std::memory_order_acquire);
     } else if (bytes == 1 || from == std::rotr(from,8)) {
         std::memset(out,static_cast<int>(from & 255),done * bytes);
@@ -181,6 +194,181 @@ Va repeat_string(Frame* f, Va to, Va from, Va count, unsigned bytes, unsigned fi
     }
     return done;
 }
+
+namespace {
+
+using Code = a64::Code;
+constexpr Code::U frame_register = regs::frame, zr = Code::zr;
+constexpr unsigned scratch_at = offsetof(Frame,vector_scratch);
+
+void land(Code& c, std::span<const std::size_t> branches) {
+    for (const auto at : branches) {
+        if ((c.words[at] & 0x7e000000) == 0x36000000) c.fix14(at,c.mark());
+        else c.fix19(at,c.mark());
+    }
+}
+
+// Branch away unless the pages of the first byte, at x1, and of the last one,
+// at x17, have all these bits. No operand is longer than a page. Changes x16
+// and x17.
+void test_pages(Code& c, unsigned bits, std::vector<std::size_t>& refused) {
+    c.rr(0x2a000000,16,1,17); // ORR
+    c.lsr(16,16,std::countr_zero(flat_span));
+    refused.push_back(c.cbnz(16));
+    c.load(16,frame_register,offsetof(Frame,flat_table));
+    for (const Code::U at : {17u,1u}) {
+        c.lsr(17,at,12);
+        c.emit(0x38716a11); // LDRB w17,[x16,x17]
+        for (const unsigned bit : {fast_read,fast_write})
+            if (bits & bit) refused.push_back(c.tbz(17,static_cast<Code::U>(std::countr_zero(bit))));
+    }
+}
+
+// Continue at a trampoline for C++.
+void leave_for(Code& c, std::size_t stub) {
+    c.load(16,frame_register,offsetof(Frame,stubs));
+    c.load(16,16,static_cast<Code::U>(stub));
+    c.br(16);
+}
+
+const void* emit_scalar_access(JitArena& arena, unsigned kind) {
+    Code c;
+    const bool ordered = kind >= 12;
+    const unsigned access = kind % 12, size = access & 3;
+    const bool writes = access >= 8, update = access >= 4 && !writes;
+    std::vector<std::size_t> refused;
+    c.add_imm(17,1,(1u << size) - 1);
+    test_pages(c,writes ? fast_write : update ? fast_read | fast_write : fast_read,refused);
+    c.load(17,frame_register,offsetof(Frame,flat_base));
+    if (ordered && writes) c.dmb_ish();
+    c.emit((writes ? 0x38216a20u : 0x38616a20u) | (size << 30)); // STR or LDR x0,[x17,x1]
+    if (ordered && !writes) c.dmb_ishld();
+    c.mov(16,zr);
+    c.ret();
+    land(c,refused);
+    leave_for(c,offsetof(ArenaStubs,flat_slow) + 8 * kind);
+    return arena.publish(c.words);
+}
+
+// The bits of the descriptor in x0 are those of vector_access().
+const void* emit_vector_access(JitArena& arena, bool calls) {
+    Code c;
+    std::vector<std::size_t> refused;
+    const auto finish = [&] {
+        c.mov(16,zr);
+        c.ret();
+    };
+    const auto barrier = [&](bool writes) {
+        const auto plain = c.tbz(0,std::countr_zero(ordered_vector));
+        if (writes) c.dmb_ish();
+        else c.dmb_ishld();
+        c.fix14(plain,c.mark());
+    };
+    c.fmov_to_vector(1,17); // the PC
+    c.extract(17,0,6);
+    c.sub_imm(17,17,1);
+    const auto loose = c.tbz(0,6);
+    c.rr(0x0a000000,16,1,17); // AND
+    refused.push_back(c.cbnz(16));
+    c.fix14(loose,c.mark());
+    c.add(17,17,1);
+    const auto stores = c.tbnz(0,7);
+    for (const bool writes : {false,true}) {
+        if (writes) c.fix14(stores,c.mark());
+        test_pages(c,writes ? fast_write : fast_read,refused);
+        c.load(17,frame_register,offsetof(Frame,flat_base));
+        c.add(17,17,1);
+        if (writes) barrier(true);
+        const auto masked = c.tbnz(0,9);
+        for (int bit = 5; bit >= 0; --bit) {
+            const auto next = bit ? c.tbz(0,static_cast<Code::U>(bit)) : 0;
+            if (bit == 5) {
+                c.ldp_q(0,1,writes ? frame_register : 17,writes ? scratch_at : 0);
+                c.stp_q(0,1,writes ? 17 : frame_register,writes ? 0 : scratch_at);
+            } else {
+                static constexpr std::array<Code::U,5> loads{0x3d400000,0x7d400000,0xbd400000,0xfd400000,0x3dc00000};
+                const auto load_word = loads[static_cast<unsigned>(bit)];
+                if (writes) c.mem(0x3dc00000,0,frame_register,scratch_at,16);
+                c.mem(writes ? load_word - 0x00400000 : load_word,0,17,0,1u << bit);
+                if (!writes) c.mem(0x3d800000,0,frame_register,scratch_at,16);
+            }
+            if (!writes) barrier(false);
+            if (bit == 2 && !writes) { // reserved MXCSR bits fault
+                const auto other = c.tbz(0,8);
+                c.fmov_from_vector(16,0,false);
+                c.lsr(16,16,16,false);
+                refused.push_back(c.cbnz(16));
+                c.fix14(other,c.mark());
+            }
+            finish();
+            if (bit) c.fix14(next,c.mark());
+        }
+        // Only the selected lanes. Stores must not touch the others.
+        c.fix14(masked,c.mark());
+        const auto single = c.tbnz(0,11);
+        if (!writes) refused.push_back(single); // no instruction loads selected bytes
+        const auto wide = c.tbnz(0,10);
+        for (const unsigned width : {4u,8u,1u}) {
+            if (width == 1 && !writes) break;
+            if (width != 4) c.fix14(width == 8 ? wide : single,c.mark());
+            const Code::U load_word = width == 8 ? 0xf9400000 : width == 4 ? 0xb9400000 : 0x39400000;
+            const Code::U store_word = load_word - 0x00400000;
+            for (unsigned at = 0; at < (width == 1 ? 16u : 32u); at += width) {
+                if (!writes) c.mov(16,zr);
+                const auto skip = c.tbz(0,16 + at / width);
+                if (writes) {
+                    c.mem(load_word,16,frame_register,scratch_at + at,width);
+                    c.mem(store_word,16,17,at,width);
+                    c.fix14(skip,c.mark());
+                } else {
+                    c.mem(load_word,16,17,at,width);
+                    c.fix14(skip,c.mark());
+                    c.mem(store_word,16,frame_register,scratch_at + at,width);
+                }
+            }
+            if (!writes) barrier(false);
+            finish();
+        }
+    }
+    land(c,refused);
+    if (calls) {
+        c.fmov_from_vector(17,1);
+        leave_for(c,offsetof(ArenaStubs,vector_slow));
+    } else {
+        c.imm(16,1);
+        c.ret();
+    }
+    return arena.publish(c.words);
+}
+
+const void* emit_window(JitArena& arena, unsigned bits) {
+    Code c;
+    std::vector<std::size_t> refused;
+    c.add(17,1,16);
+    test_pages(c,bits,refused);
+    c.load(16,frame_register,offsetof(Frame,flat_base));
+    c.add(16,16,1);
+    c.ret();
+    land(c,refused);
+    c.mov(16,zr);
+    c.ret();
+    return arena.publish(c.words);
+}
+
+const AccessStubs& access_stubs() {
+    static JitArena arena(64 * 1024);
+    static const AccessStubs stubs = [] {
+        AccessStubs s;
+        for (unsigned kind = 0; kind < s.scalar.size(); ++kind) s.scalar[kind] = emit_scalar_access(arena,kind);
+        s.vector = emit_vector_access(arena,true);
+        s.try_vector = emit_vector_access(arena,false);
+        for (unsigned bits = 1; bits <= 3; ++bits) s.window[bits - 1] = emit_window(arena,bits);
+        return s;
+    }();
+    return stubs;
+}
+
+} // namespace
 
 void Frame::reset_fast_io() noexcept {
     load = transmute::win64::jit::load;
@@ -193,6 +381,7 @@ Frame frame(Memory& memory, std::exception_ptr& error, Va budget) {
     f.flat_base = flat.base;
     f.flat_table = flat.table;
     f.stubs = &chain_stubs();
+    f.access = &access_stubs();
     return f;
 }
 

@@ -133,10 +133,21 @@ void JitArena::publish_batch(std::span<const std::span<const std::uint32_t>> blo
 void JitArena::patch_words(std::span<const Patch> patches) noexcept {
     if (patches.empty()) return;
     pthread_jit_write_protect_np(0);
-    for (const auto& patch : patches)
+    auto* lo = static_cast<std::byte*>(patches[0].site);
+    auto* hi = lo;
+    for (const auto& patch : patches) {
         std::atomic_ref(*static_cast<std::uint32_t*>(patch.site)).store(patch.word, std::memory_order_relaxed);
+        auto* p = static_cast<std::byte*>(patch.site);
+        if (p < lo) lo = p;
+        if (p > hi) hi = p;
+    }
     pthread_jit_write_protect_np(1);
-    for (const auto& patch : patches) sys_icache_invalidate(patch.site, sizeof(patch.word));
+    const auto span = static_cast<std::size_t>(hi - lo) + sizeof(std::uint32_t);
+    if (patches.size() > 1 && span <= patches.size() * 512) {
+        sys_icache_invalidate(lo, span);
+    } else {
+        for (const auto& patch : patches) sys_icache_invalidate(patch.site, sizeof(patch.word));
+    }
 }
 
 } // namespace transmute::win64

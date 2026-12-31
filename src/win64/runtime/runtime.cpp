@@ -535,6 +535,7 @@ std::uint32_t Runtime::run() try {
             if (auto found = modules_.find(*it); found != modules_.end() && found->second.initialized)
                 notify(caller,found->second,0,true);
         }
+        streams_.flush_all();
         caller.cpu = saved;
     }
     if (exiting_worker_) release_worker(*exiting_worker_);
@@ -676,16 +677,20 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
 
 // Most startup slots are never called. Keep route classification off the
 // registration path, including for services reached only by hot handlers.
-// Concurrent first calls can compute the same mask. It publishes no other data.
-Runtime::Routes Runtime::RegisteredService::routes(const Service& effective) const {
-    const auto bits = route_bits.load(std::memory_order_relaxed);
+// Concurrent first calls can compute the same mask and CoreOps pointer.
+Runtime::Routes Runtime::RegisteredService::routes(std::string_view library, std::string_view name,
+                                                   bool is_narrow_alias) const {
+    const auto bits = route_bits.load(std::memory_order_acquire);
     if (bits != unknown) return {bits};
-    const auto result = find_routes(effective.library,effective.name);
-    route_bits.store(result.bits,std::memory_order_relaxed);
+    const void* entry = nullptr;
+    auto result = find_routes(library,name,&entry);
+    if (is_narrow_alias) result.bits |= std::uint64_t{1} << unsigned(Route::NarrowAlias);
+    if (entry) core_entry.store(entry,std::memory_order_relaxed);
+    route_bits.store(result.bits,std::memory_order_release);
     return result;
 }
 
-Runtime::Routes Runtime::find_routes(std::string_view library, std::string_view name) {
+Runtime::Routes Runtime::find_routes(std::string_view library, std::string_view name, const void** core_out) {
     Routes routes;
     const auto add = [&](Route route, bool serves) { routes.bits |= std::uint64_t(serves) << unsigned(route); };
     add(Route::Fibers,fiber_export(library,name));
@@ -725,10 +730,40 @@ Runtime::Routes Runtime::find_routes(std::string_view library, std::string_view 
     add(Route::SystemExtra,system_extra_export(library,name));
     add(Route::Apps,app_export(library,name));
     add(Route::CrtExtra,crt_extra_export(library,name));
-    add(Route::Core,CoreOps::find(library,name) != nullptr);
+    const auto* core = CoreOps::find(library,name);
+    if (core_out) *core_out = core;
+    add(Route::Core,core != nullptr);
     add(Route::LibraryPaths,LibraryPaths::supports(name));
     add(Route::Streams,Streams::supports(name));
     add(Route::Media,library=="media" || Media::exported(library,name)); // see media/
+    static constexpr std::string_view system_api_names[]{
+        "NtReadFile","NtWriteFile","ReadFileEx","WriteFileEx","TerminateProcess","TerminateJobObject",
+        "ExitProcess","exit","_exit","_Exit","SetLastError","GetLastError","GetCurrentProcess",
+        "GetCurrentThread","GetCurrentProcessId","GetCurrentProcessorNumber","GetCurrentProcessorNumberEx",
+        "GetCurrentThreadId","IsThreadAFiber","GetCurrentThreadStackLimits","SetThreadStackGuarantee",
+        "_resetstkoflw","GetCommandLineW","GetCommandLineA"
+    };
+    static constexpr std::string_view library_api_names[]{
+        "LoadLibraryW","LoadLibraryA","LoadLibraryExW","LoadLibraryExA","FreeLibraryAndExitThread",
+        "FreeLibrary","DisableThreadLibraryCalls","RtlPcToFileHeader","GetModuleHandleExW",
+        "GetModuleHandleExA","ImageNtHeader","RtlImageNtHeader","GetModuleFileNameW",
+        "GetModuleFileNameA","GetModuleHandleA","GetModuleHandleW","GetProcAddress"
+    };
+    static constexpr std::string_view exception_api_names[]{
+        "_setjmp","_setjmpex","__intrinsic_setjmp","AddVectoredExceptionHandler",
+        "RtlAddVectoredExceptionHandler","RemoveVectoredExceptionHandler",
+        "RtlRemoveVectoredExceptionHandler","UnhandledExceptionFilter","SetUnhandledExceptionFilter",
+        "RtlCaptureContext","RtlLookupFunctionEntry","RtlLookupFunctionTable","RtlVirtualUnwind"
+    };
+    add(Route::SystemApi,InitOnce::supports(name) || std::ranges::find(system_api_names,name) != std::end(system_api_names));
+    add(Route::LibraryApi,std::ranges::find(library_api_names,name) != std::end(library_api_names));
+    add(Route::ExceptionApi,FunctionTables::supports(name) || std::ranges::find(exception_api_names,name) != std::end(exception_api_names));
+    add(Route::CrtApi,library=="msvcrt.dll" || library=="ucrtbase.dll" || library=="msvcr120.dll" ||
+                      library.starts_with("vcruntime140") || library=="msvcp140.dll" || library=="ntdll.dll" ||
+                      name=="lstrlenA" || name=="lstrlenW");
+    add(Route::TlsApi,name=="ExitThread" || name=="_endthreadex" || name.starts_with("Tls") || name.starts_with("Fls"));
+    add(Route::ShellApi,shell_supports(name));
+    add(Route::CxxSupport,name.starts_with("cxx.") || cxx_support_export(library,name));
     return routes;
 }
 
@@ -753,32 +788,48 @@ void Runtime::dispatch(GuestThread& t) {
             return;
         }
     }
-    Service service = *found;
+    std::string_view library = found->library;
+    std::string_view name = found->name;
     std::optional<CoreOps::TimedResult> timed; // of GetOverlappedResultEx
-    const auto& name = service.name;
-    if (options_.trace) std::fprintf(stderr, "[%llx] %s!%s (%llx, %llx, %llx, %llx) ret=%llx\n",
+    if (options_.trace) std::fprintf(stderr, "[%llx] %.*s!%.*s (%llx, %llx, %llx, %llx) ret=%llx\n",
         static_cast<unsigned long long>(t.cpu.gs_base >> 20),
-        service.library.c_str(),name.c_str(),t.argument(0),t.argument(1),t.argument(2),t.argument(3),
+        int(library.size()),library.data(),int(name.size()),name.data(),
+        t.argument(0),t.argument(1),t.argument(2),t.argument(3),
         memory_.read<Va>(t.cpu.gpr[Rsp]));
-    if (service.unavailable)
-        throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
+    if (found->unavailable)
+        throw std::runtime_error("unimplemented Win64 service " + found->library + "!" + found->name);
     // __chkstk(RAX = frame size) must preserve every register. Guest stacks
     // are committed eagerly, so there are no pages to probe.
     if (name == "__chkstk") {
         t.complete(t.cpu.gpr[Rax]);
         return;
     }
-    const auto narrow_arguments = narrow_alias(t, service);
+    const auto cached_bits = found->route_bits.load(std::memory_order_acquire);
+    const bool check_alias = name.ends_with('A') &&
+        (cached_bits == RegisteredService::unknown || ((cached_bits >> unsigned(Route::NarrowAlias)) & 1));
+    std::optional<Service> rewritten;
+    std::optional<ScratchMapping> narrow_arguments;
+    bool is_narrow_alias = false;
+    if (check_alias) {
+        rewritten.emplace(*found);
+        narrow_arguments.emplace(narrow_alias(t, *rewritten));
+        is_narrow_alias = rewritten->name != found->name;
+        if (is_narrow_alias) {
+            library = rewritten->library;
+            name = rewritten->name;
+        }
+    }
     // Winsock event objects are kernel events with the same wait results.
     if (name == "WSACreateEvent") {
         t.cpu.gpr[Rcx] = 0; t.cpu.gpr[Rdx] = 1; t.cpu.gpr[R8] = 0; t.cpu.gpr[R9] = 0;
-        service.name = "CreateEventW";
-    } else if (service.library == "ddrawex.dll" && name == "DllGetClassObject")
-        service = {"ole32.dll","COM.Factory.Get"};
-    else if (name == "WSACloseEvent") service.name = "CloseHandle";
-    else if (name == "WSASetEvent") service.name = "SetEvent";
-    else if (name == "WSAResetEvent") service.name = "ResetEvent";
-    else if (name == "WSAWaitForMultipleEvents") service.name = "WaitForMultipleObjectsEx";
+        name = "CreateEventW";
+    } else if (library == "ddrawex.dll" && name == "DllGetClassObject") {
+        library = "ole32.dll";
+        name = "COM.Factory.Get";
+    } else if (name == "WSACloseEvent") name = "CloseHandle";
+    else if (name == "WSASetEvent") name = "SetEvent";
+    else if (name == "WSAResetEvent") name = "ResetEvent";
+    else if (name == "WSAWaitForMultipleEvents") name = "WaitForMultipleObjectsEx";
     else if (name == "GetOverlappedResultEx") {
         // (handle, overlapped, bytes, milliseconds, alertable). Any nonzero
         // timeout waits for completion; zero polls like bWait = FALSE.
@@ -790,7 +841,7 @@ void Runtime::dispatch(GuestThread& t) {
             return;
         }
         t.cpu.gpr[R9] = timed->milliseconds != 0;
-        service.name = "GetOverlappedResult";
+        name = "GetOverlappedResult";
     }
     // NtWaitForSingleObject(handle, alertable, timeout) shares the Win32 wait
     // implementation. Volatile argument registers carry the translated call.
@@ -813,7 +864,7 @@ void Runtime::dispatch(GuestThread& t) {
         const auto alertable = t.argument(1) & 0xff;
         t.cpu.gpr[Rdx] = milliseconds;
         t.cpu.gpr[R8] = alertable;
-        service.name = "WaitForSingleObjectEx";
+        name = "WaitForSingleObjectEx";
     }
     // CoWaitForMultipleHandles(flags, timeout, count, handles, index) is the
     // Win32 wait with an HRESULT and an index out-parameter. The stack slot
@@ -834,9 +885,9 @@ void Runtime::dispatch(GuestThread& t) {
         t.cpu.gpr[R8] = flags & wait_all ? 1 : 0;
         t.cpu.gpr[R9] = timeout;
         memory_.write<Va>(t.cpu.gpr[Rsp] + 0x28,flags & alertable ? 1 : 0);
-        service.name = "WaitForMultipleObjectsEx";
+        name = "WaitForMultipleObjectsEx";
     }
-    if (service.library=="mscoree.dll" && name=="_CorDllMain") {
+    if (library=="mscoree.dll" && name=="_CorDllMain") {
         // A pure IL DLL without a managed startup token needs no user
         // entry callback. Its initializers run on first managed access.
         std::lock_guard lock(modules_mutex_);
@@ -844,32 +895,34 @@ void Runtime::dispatch(GuestThread& t) {
         t.complete(module != modules_.end() && t.argument(1) <= 3 && il_library(module->second));
         return;
     }
-    if (service.library=="mscoree.dll" && name=="_CorExeMain") {
+    if (library=="mscoree.dll" && name=="_CorExeMain") {
         const auto result = run_managed(t);
         if (!t.exited) t.complete(result);
         return;
     }
     // All rewrites above select a fixed target for this original slot.
-    const auto routes = found->routes(service);
+    const auto routes = cached_bits != RegisteredService::unknown
+        ? Routes{cached_bits}
+        : found->routes(library,name,is_narrow_alias);
     // Vulkan frames presented by worker threads reach their windows the
     // next time the GUI thread enters the runtime, e.g. in its message loop.
     if (vulkan_.frames_waiting() && pthread_main_np()) vulkan_.flush_frames();
     Call call(t);
-    call.msvcrt = service.library == "msvcrt.dll";
-    call.legacy_crt = call.msvcrt || service.library == "msvcr120.dll";
-    if (service.library == "vulkan-1.dll") {
+    call.msvcrt = library == "msvcrt.dll";
+    call.legacy_crt = call.msvcrt || library == "msvcr120.dll";
+    if (library == "vulkan-1.dll") {
         const auto result = vulkan_.dispatch(name,call);
-        if (!result) throw std::runtime_error("unimplemented Win64 service vulkan-1.dll!" + name);
-        if (options_.trace) std::fprintf(stderr, "[%llx]   -> %s = %llx\n",
-            static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
+        if (!result) throw std::runtime_error("unimplemented Win64 service vulkan-1.dll!" + std::string(name));
+        if (options_.trace) std::fprintf(stderr, "[%llx]   -> %.*s = %llx\n",
+            static_cast<unsigned long long>(t.cpu.gs_base >> 20), int(name.size()), name.data(),
             static_cast<unsigned long long>(*result));
         if (!t.exited) t.complete(*result);
         return;
     }
     if (routes.has(Route::Media)) {
-        const auto result = media_.dispatch(service.library,name,call);
-        if (options_.trace) std::fprintf(stderr, "[%llx]   -> %s = %llx\n",
-            static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
+        const auto result = media_.dispatch(library,name,call);
+        if (options_.trace) std::fprintf(stderr, "[%llx]   -> %.*s = %llx\n",
+            static_cast<unsigned long long>(t.cpu.gs_base >> 20), int(name.size()), name.data(),
             static_cast<unsigned long long>(result.value_or(0)));
         if (!t.exited) t.complete(result.value_or(0));
         return;
@@ -877,8 +930,8 @@ void Runtime::dispatch(GuestThread& t) {
     // Drawing calls are frequent, and no stage before the GUI claims them.
     if (routes.has(Route::Drawing)) {
         const auto result = gui_.dispatch(name,call,true);
-        if (options_.trace && result) std::fprintf(stderr, "[%llx]   -> %s = %llx (error %u)\n",
-            static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
+        if (options_.trace && result) std::fprintf(stderr, "[%llx]   -> %.*s = %llx (error %u)\n",
+            static_cast<unsigned long long>(t.cpu.gs_base >> 20), int(name.size()), name.data(),
             static_cast<unsigned long long>(*result), memory_.read<unsigned>(t.cpu.gs_base + 0x68));
         if (result) { if (!t.exited) t.complete(*result); return; }
     }
@@ -968,9 +1021,14 @@ void Runtime::dispatch(GuestThread& t) {
         }
         return;
     }
-    if (routes.has(Route::Core) && CoreOps::dispatch(*this,service.library,name,call,t)) return;
+    if (routes.has(Route::Core)) {
+        const auto* entry = static_cast<const CoreOps::Entry*>(found->core_entry.load(std::memory_order_relaxed));
+        if (entry ? CoreOps::dispatch_entry(*this,library,name,*entry,call,t)
+                  : CoreOps::dispatch(*this,library,name,call,t))
+            return;
+    }
     std::optional<Va> result;
-    if (service.library == "msvcp140.dll") {
+    if (library == "msvcp140.dll") {
         if (StlSync::supports(name))
             result = stl_sync_.dispatch(name,call,threads_,memory_.read<unsigned>(t.cpu.gs_base+0x48));
         else if (msvcp_api(name,call,t)) return; // completes or raises itself
@@ -986,37 +1044,37 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && routes.has(Route::KernelExtra)) result = kernel_extra_api(name,call,t);
     if (!result && routes.has(Route::Loader)) result = loader_api(name,call,t);
     if (!result && routes.has(Route::NtThreads)) result = nt_thread_api(name,call,t);
-    if (!result && routes.has(Route::SystemExtra)) result = system_extra_api(service.library,name,call,t);
-    if (!result && routes.has(Route::Apps)) result = app_api(service.library,name,call,t);
+    if (!result && routes.has(Route::SystemExtra)) result = system_extra_api(library,name,call,t);
+    if (!result && routes.has(Route::Apps)) result = app_api(library,name,call,t);
     if (!result && routes.has(Route::ShellExec)) result = shell_exec_api(name,call,t);
     if (!result && routes.has(Route::Gl)) result = gl_.dispatch(name,call,t.cpu.gs_base);
-    if (!result && routes.has(Route::Devices)) result = devices_.dispatch(service.library,name,call);
+    if (!result && routes.has(Route::Devices)) result = devices_.dispatch(library,name,call);
     if (!result && name == "NtQueryInformationProcess" && call.arg(0) != ~Va{0}) {
         // A child or another handle to this process (served below as -1).
         result = process_.query_process(call);
         if (!result) t.cpu.gpr[Rcx] = ~Va{0};
     }
-    if (!result && routes.has(Route::System)) result = system_services_.dispatch(service.library,name,call,t.cpu.gs_base);
-    if (!result) result = system_api(name,call,t);
-    if (!result) result = library_api(name,call,t);
-    if (!result) result = exception_api(name,call,t);
+    if (!result && routes.has(Route::System)) result = system_services_.dispatch(library,name,call,t.cpu.gs_base);
+    if (!result && routes.has(Route::SystemApi)) result = system_api(name,call,t);
+    if (!result && routes.has(Route::LibraryApi)) result = library_api(name,call,t);
+    if (!result && routes.has(Route::ExceptionApi)) result = exception_api(name,call,t);
     if (!result && routes.has(Route::ProcessStatus)) result = process_status(name,call);
     if (!result && routes.has(Route::LibraryPaths)) result = library_paths_.dispatch(name,call);
     if (!result && routes.has(Route::Streams)) result = streams_.dispatch(name,call,t.cpu.gs_base);
-    if (!result) result = crt_api(name,call,t,service.library);
-    if (!result) result = tls_api(name,call,t);
-    if (!result) result = shell_api(name,call);
+    if (!result && routes.has(Route::CrtApi)) result = crt_api(name,call,t,library);
+    if (!result && routes.has(Route::TlsApi)) result = tls_api(name,call,t);
+    if (!result && routes.has(Route::ShellApi)) result = shell_api(name,call);
     if (!result && routes.has(Route::Environment)) result = env_.dispatch(name,call);
     if (!result && routes.has(Route::Resources)) result = resources_.dispatch(name,call);
     if (!result && routes.has(Route::Version)) result = version_.dispatch(name,call);
-    if (!result && (service.library=="wininet.dll" || service.library=="winhttp.dll"))
+    if (!result && (library=="wininet.dll" || library=="winhttp.dll"))
         result = Urls::dispatch(name,call);
-    if (!result && service.library=="d2d1.dll") result = d2d_.dispatch(name,call);
-    if (!result && service.library=="gdiplus.dll") result = gdiplus_.dispatch(name,call);
-    if (!result && service.library=="dwrite.dll") result = dwrite_.dispatch(name,call);
-    if (!result && service.library=="usp10.dll") result = uniscribe_.dispatch(name,call);
-    if (!result && (service.library=="d3d11.dll" || service.library=="dxgi.dll" || service.library=="d3d9.dll" ||
-                    service.library=="d3d8.dll" || service.library=="ddraw.dll"))
+    if (!result && library=="d2d1.dll") result = d2d_.dispatch(name,call);
+    if (!result && library=="gdiplus.dll") result = gdiplus_.dispatch(name,call);
+    if (!result && library=="dwrite.dll") result = dwrite_.dispatch(name,call);
+    if (!result && library=="usp10.dll") result = uniscribe_.dispatch(name,call);
+    if (!result && (library=="d3d11.dll" || library=="dxgi.dll" || library=="d3d9.dll" ||
+                    library=="d3d8.dll" || library=="ddraw.dll"))
         result = graphics_.dispatch(name,call);
     if (!result && routes.has(Route::Com)) {
         result = com().dispatch(name,call,t.cpu.gs_base,[&](std::string_view op, std::span<const Va> args) -> Va {
@@ -1081,16 +1139,16 @@ void Runtime::dispatch(GuestThread& t) {
         }
     }
     // Rarely used CRT services come last: the hot handlers above never scan their tables.
-    if (!result && routes.has(Route::CrtExtra)) result = crt_extra_api(name,call,t,service.library);
-    if (!result && cxx_support_api(name,call,t,service.library)) return; // completes or raises itself
-    if (!result) result = fallback_services::dispatch(service.library,name,call);
+    if (!result && routes.has(Route::CrtExtra)) result = crt_extra_api(name,call,t,library);
+    if (!result && routes.has(Route::CxxSupport) && cxx_support_api(name,call,t,library)) return; // completes or raises itself
+    if (!result) result = fallback_services::dispatch(library,name,call);
     // Not a file: the request alone tells the outcome.
     if (!result && name == "GetOverlappedResult") {
         result = CoreOps::overlapped_result(*this,call,t,timed);
         if (t.exited) return;
     }
     // Every handle table declined the handle: report it as invalid.
-    if (!result && (service.library == "kernel32.dll" || service.library == "kernelbase.dll")) {
+    if (!result && (library == "kernel32.dll" || library == "kernelbase.dll")) {
         static constexpr std::string_view handle_services[]{
             "ReadFile","WriteFile","DuplicateHandle","GetHandleInformation","SetHandleInformation",
             "GetFileType","FlushFileBuffers","SetEndOfFile","GetFileInformationByHandle","GetFileSize",
@@ -1104,7 +1162,7 @@ void Runtime::dispatch(GuestThread& t) {
             result = name == "GetFileSize" || name == "SetFilePointer" ? 0xffffffff : 0;
         }
     }
-    if (!result) throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
+    if (!result) throw std::runtime_error("unimplemented Win64 service " + std::string(library) + "!" + std::string(name));
     if (co_wait) {
         const auto value = static_cast<unsigned>(*result);
         if (value == 0x102) result = 0x80010115u; // RPC_S_CALLPENDING
@@ -1120,8 +1178,8 @@ void Runtime::dispatch(GuestThread& t) {
         const auto error = memory_.read<unsigned>(t.cpu.gs_base + 0x68);
         result = error == 6 ? 0xc0000008u : 0xc0000001u;
     }
-    if (options_.trace) std::fprintf(stderr, "[%llx]   -> %s = %llx (error %u)\n",
-        static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
+    if (options_.trace) std::fprintf(stderr, "[%llx]   -> %.*s = %llx (error %u)\n",
+        static_cast<unsigned long long>(t.cpu.gs_base >> 20), int(name.size()), name.data(),
         static_cast<unsigned long long>(*result), memory_.read<unsigned>(t.cpu.gs_base + 0x68));
     if (!t.exited) t.complete(*result);
 }

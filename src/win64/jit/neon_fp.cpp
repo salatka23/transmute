@@ -362,7 +362,7 @@ unsigned packed_integer_fixup(Frame* f, const Cpu* cpu, unsigned tag, Byte* resu
         bool inexact = false;
         const std::uint64_t limit = neg ? 0x80000000ULL : 0x7fffffffULL;
         if (power >= 0) {
-            if (power >= 32 || (static_cast<std::uint64_t>(sig) << power) > limit) {
+            if (power + static_cast<int>(frac_bits) >= 32 || (static_cast<std::uint64_t>(sig) << power) > limit) {
                 raised |= 1;
                 put_lane(0x80000000u);
                 continue;

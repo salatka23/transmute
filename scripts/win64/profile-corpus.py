@@ -334,7 +334,9 @@ def main() -> int:
     results: list[dict] = []
 
     with tempfile.TemporaryDirectory(prefix="win64-prof-") as td:
-        tmp = Path(td)
+        # Resolve symlinks (/var -> /private/var on macOS) so O_NOFOLLOW_ANY
+        # inside transmute-win64 can open application directories in the prefix.
+        tmp = Path(td).resolve()
         fx = make_fixtures(tmp / "fixtures")
 
         def run_with_fresh_prefix(
@@ -350,13 +352,19 @@ def main() -> int:
             if not exe or not exe.is_file():
                 return
             prefix = tmp / f"pfx-{name}"
-            prefix.mkdir(parents=True, exist_ok=True)
+            # Initialize standard Windows folders (Temp, Users\Transmute, System32).
+            subprocess.run(
+                [str(args.runner), "--prefix", str(prefix), "--prefix-init"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             (prefix / "Work").mkdir(parents=True, exist_ok=True)
-            guest_exe = exe
+            guest_exe = exe.resolve()
             cwd = cwd_override
             if copy_dir and copy_dir.is_dir():
                 app_dst = prefix / "Apps" / name
-                shutil.copytree(copy_dir, app_dst)
+                shutil.copytree(copy_dir, app_dst, symlinks=True)
                 guest_exe = app_dst / exe.relative_to(copy_dir)
                 cwd = cwd or "C:\\Work"
             guest_args = build_args(prefix)
@@ -375,6 +383,9 @@ def main() -> int:
                 cwd=cwd,
             )
             print(f"  -> {res['status']} in {res['wall_ms']:.1f} ms", flush=True)
+            if res["status"] != "ok" and res["stderr_tail"]:
+                for line in res["stderr_tail"]:
+                    print(f"     stderr: {line}", flush=True)
             results.append(res)
 
         # 1. ripgrep

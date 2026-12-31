@@ -164,13 +164,14 @@ private:
         Loader, NtThreads, ShellExec, Gl, Devices, HostSocket, System, ProcessStatus, Environment,
         Resources, Version, Com, Clipboard, Gui, Automation, Text, Toolhelp, Platform,
         Process, Threads, Registry, Memory, StreamFiles, Files, SystemExtra, Apps, CrtExtra, Core,
-        LibraryPaths, Streams, Drawing, Media
+        LibraryPaths, Streams, Drawing, Media,
+        SystemApi, LibraryApi, ExceptionApi, CrtApi, TlsApi, ShellApi, CxxSupport, NarrowAlias
     };
     struct Routes {
         std::uint64_t bits{};
         bool has(Route route) const { return bits >> unsigned(route) & 1; }
     };
-    static Routes find_routes(std::string_view library, std::string_view name);
+    static Routes find_routes(std::string_view library, std::string_view name, const void** core_out = nullptr);
     struct Service {
         std::string library, name;
         bool unavailable{};
@@ -179,10 +180,11 @@ private:
         RegisteredService(Service service, HotService handlers) : Service(std::move(service)), hot(handlers) {}
         HotService hot;
         // The effective library and name after alias conversion are fixed
-        // per slot. Cache the complete mask on its first ordinary call.
+        // per slot. Cache the complete mask and CoreOps entry on first call.
         static constexpr std::uint64_t unknown = ~std::uint64_t{};
         mutable std::atomic<std::uint64_t> route_bits{unknown};
-        Routes routes(const Service& effective) const;
+        mutable std::atomic<const void*> core_entry{nullptr};
+        Routes routes(std::string_view library, std::string_view name, bool is_narrow_alias) const;
     };
     // Services by address, found without a lock. They are never removed.
     class ServiceIndex {
