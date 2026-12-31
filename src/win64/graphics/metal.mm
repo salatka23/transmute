@@ -8,6 +8,8 @@
 #include <bit>
 #include <chrono>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 
 namespace transmute::win64::metal {
@@ -35,13 +37,71 @@ public:
     id<MTLBuffer> object;
 };
 
-struct Queue::Impl {
-    id<MTLDevice> device;
-    id<MTLCommandQueue> commands;
-    id<MTLLibrary> clears;
+namespace {
+
+// Only descriptor state belongs here. Retaining the shader wrappers makes
+// their identity stable even after the guest releases its shader handles.
+struct PipelineKey {
+    struct Color {
+        MTLPixelFormat format{};
+        Blend blend;
+        auto operator<=>(const Color&) const = default;
+    };
+    struct Layout {
+        unsigned stride{}, rate{};
+        MTLVertexStepFunction step{};
+        auto operator<=>(const Layout&) const = default;
+    };
+    struct Input {
+        MTLVertexFormat format{};
+        unsigned offset{}, buffer{};
+        auto operator<=>(const Input&) const = default;
+    };
+    Shader vertex, pixel; // Empty pair selects the queue's clear library.
+    NSUInteger samples{1};
+    MTLPixelFormat depth{}, stencil{};
+    std::array<Color,8> colors{};
+    std::array<Layout,31> layouts{};
+    std::array<Input,31> inputs{};
+    auto operator<=>(const PipelineKey&) const = default;
 };
 
-namespace {
+struct DepthKey {
+    Compare compare{Compare::Always};
+    bool write{}, stencil{};
+    StencilFace front, back;
+    unsigned read_mask{}, write_mask{};
+    auto operator<=>(const DepthKey&) const = default;
+};
+
+// Queue-local, accessed under state_mutex. A hit only changes its timestamp.
+// Eviction runs on a cold creation, never on a draw that reuses a state.
+template<class Key, class State, std::size_t Limit>
+class StateCache {
+    struct Entry {
+        State state;
+        std::uint64_t used;
+    };
+    std::map<Key,Entry> entries;
+    std::uint64_t clock{};
+public:
+    template<class Create>
+    State get(const Key& key, Create create) {
+        if (auto it = entries.find(key); it != entries.end()) {
+            it->second.used = ++clock;
+            return it->second.state;
+        }
+        State state = create(); // failures throw and are never cached
+        if (entries.size() == Limit) {
+            auto oldest = std::min_element(entries.begin(),entries.end(),[](const auto& a, const auto& b) {
+                return a.second.used < b.second.used;
+            });
+            entries.erase(oldest);
+        }
+        entries.emplace(key,Entry{state,++clock});
+        return state;
+    }
+};
 
 // A missing alpha channel defaults to 1, including for an out-of-range
 // DXBC ld. Other missing channels default to 0.
@@ -375,6 +435,112 @@ MTLRegion transfer(const Image& image, unsigned level, unsigned layer,
 
 } // namespace
 
+struct Queue::Impl {
+    id<MTLDevice> device;
+    id<MTLCommandQueue> commands;
+    id<MTLLibrary> clears;
+    std::mutex state_mutex;
+    StateCache<PipelineKey,id<MTLRenderPipelineState>,512> pipelines;
+    StateCache<DepthKey,id<MTLDepthStencilState>,128> depth_states;
+
+    id<MTLRenderPipelineState> pipeline(const PipelineKey& key);
+    id<MTLDepthStencilState> depth_state(const DepthKey& key);
+    void clear_functions(MTLRenderPipelineDescriptor* desc, bool color);
+};
+
+void Queue::Impl::clear_functions(MTLRenderPipelineDescriptor* desc, bool color) {
+    NSError* error = nil;
+    if (!clears) {
+        static constexpr const char* source = R"(#include <metal_stdlib>
+using namespace metal;
+struct ClearOut { float4 position [[position]]; };
+vertex ClearOut tm_clear_vertex(uint id [[vertex_id]], constant float4& value [[buffer(0)]]) {
+    const float2 uv = float2((id << 1) & 2, id & 2);
+    return ClearOut{float4(uv * 2 - 1, value.x, 1)};
+}
+fragment float4 tm_clear_pixel(constant float4& color [[buffer(0)]]) { return color; }
+)";
+        clears = [device newLibraryWithSource:@(source) options:nil error:&error];
+        if (!clears) throw std::runtime_error("Metal clear library unavailable");
+    }
+    desc.vertexFunction = [clears newFunctionWithName:@"tm_clear_vertex"];
+    if (color) desc.fragmentFunction = [clears newFunctionWithName:@"tm_clear_pixel"];
+}
+
+id<MTLRenderPipelineState> Queue::Impl::pipeline(const PipelineKey& key) {
+    std::lock_guard lock(state_mutex);
+    return pipelines.get(key,[&]() -> id<MTLRenderPipelineState> {
+        auto* desc = [[MTLRenderPipelineDescriptor alloc] init];
+        if (key.vertex) {
+            desc.vertexFunction = key.vertex->object;
+            desc.fragmentFunction = key.pixel->object;
+        } else clear_functions(desc,key.colors[0].format != MTLPixelFormatInvalid);
+        desc.rasterSampleCount = key.samples;
+        desc.depthAttachmentPixelFormat = key.depth;
+        desc.stencilAttachmentPixelFormat = key.stencil;
+        for (unsigned i = 0; i < key.colors.size(); ++i) {
+            const auto& color = key.colors[i];
+            if (color.format == MTLPixelFormatInvalid) continue;
+            desc.colorAttachments[i].pixelFormat = color.format;
+            apply(desc.colorAttachments[i],color.blend);
+        }
+        // Referenced streams occupy consecutive Metal indices starting at 9.
+        if (key.layouts[9].stride) {
+            auto* inputs = [MTLVertexDescriptor vertexDescriptor];
+            for (unsigned i = 9; i < key.layouts.size() && key.layouts[i].stride; ++i) {
+                auto* layout = inputs.layouts[i];
+                layout.stride = key.layouts[i].stride;
+                layout.stepFunction = key.layouts[i].step;
+                layout.stepRate = key.layouts[i].rate;
+            }
+            for (unsigned i = 0; i < key.inputs.size(); ++i) {
+                const auto& input = key.inputs[i];
+                if (!input.buffer) continue;
+                auto* slot = inputs.attributes[i];
+                slot.format = input.format;
+                slot.offset = input.offset;
+                slot.bufferIndex = input.buffer;
+            }
+            desc.vertexDescriptor = inputs;
+        }
+        NSError* error = nil;
+        const auto began = profiler.clock();
+        auto result = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+        count_pipeline(began);
+        if (!result) {
+            const auto* detail = error.localizedDescription.UTF8String;
+            throw std::runtime_error(detail ? detail : "Metal pipeline compilation failed");
+        }
+        return result;
+    });
+}
+
+id<MTLDepthStencilState> Queue::Impl::depth_state(const DepthKey& key) {
+    std::lock_guard lock(state_mutex);
+    return depth_states.get(key,[&]() -> id<MTLDepthStencilState> {
+        auto* desc = [[MTLDepthStencilDescriptor alloc] init];
+        desc.depthCompareFunction = comparison(key.compare);
+        desc.depthWriteEnabled = key.write;
+        if (key.stencil) {
+            auto face = [&](const StencilFace& f) {
+                auto* d = [[MTLStencilDescriptor alloc] init];
+                d.stencilCompareFunction = comparison(f.compare);
+                d.stencilFailureOperation = stencil_operation(f.fail);
+                d.depthFailureOperation = stencil_operation(f.depth_fail);
+                d.depthStencilPassOperation = stencil_operation(f.pass);
+                d.readMask = key.read_mask;
+                d.writeMask = key.write_mask;
+                return d;
+            };
+            desc.frontFaceStencil = face(key.front);
+            desc.backFaceStencil = face(key.back);
+        }
+        auto result = [device newDepthStencilStateWithDescriptor:desc];
+        if (!result) throw std::runtime_error("Metal depth state unavailable");
+        return result;
+    });
+}
+
 Queue::Queue() : impl_(std::make_unique<Impl>()) {
     @autoreleasepool {
         impl_->device = MTLCreateSystemDefaultDevice();
@@ -529,60 +695,39 @@ std::uint64_t Queue::clear_rect(const Image& color, const Image& depth, unsigned
     height = std::min<unsigned>(height, target->object.height - y);
     const bool stencil = depth && depth->object.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
     @autoreleasepool {
-        NSError* error = nil;
-        if (!impl_->clears) {
-            static constexpr const char* source = R"(#include <metal_stdlib>
-using namespace metal;
-struct ClearOut { float4 position [[position]]; };
-vertex ClearOut tm_clear_vertex(uint id [[vertex_id]], constant float4& value [[buffer(0)]]) {
-    const float2 uv = float2((id << 1) & 2, id & 2);
-    return ClearOut{float4(uv * 2 - 1, value.x, 1)};
-}
-fragment float4 tm_clear_pixel(constant float4& color [[buffer(0)]]) { return color; }
-)";
-            impl_->clears = [impl_->device newLibraryWithSource:@(source) options:nil error:&error];
-            if (!impl_->clears) throw std::runtime_error("Metal clear library unavailable");
-        }
-        auto* desc = [[MTLRenderPipelineDescriptor alloc] init];
-        desc.vertexFunction = [impl_->clears newFunctionWithName:@"tm_clear_vertex"];
+        PipelineKey key;
+        key.samples = target->object.sampleCount;
         auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         if (color) {
-            desc.fragmentFunction = [impl_->clears newFunctionWithName:@"tm_clear_pixel"];
-            desc.colorAttachments[0].pixelFormat = color->object.pixelFormat;
-            desc.colorAttachments[0].writeMask = clear_color ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+            key.colors[0].format = color->object.pixelFormat;
+            key.colors[0].blend.write_mask = clear_color ? 15 : 0;
             pass.colorAttachments[0].texture = color->object;
             pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
             pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         }
         id<MTLDepthStencilState> state = nil;
         if (depth) {
-            desc.depthAttachmentPixelFormat = depth->object.pixelFormat;
+            key.depth = depth->object.pixelFormat;
             pass.depthAttachment.texture = depth->object;
             pass.depthAttachment.loadAction = MTLLoadActionLoad;
             pass.depthAttachment.storeAction = MTLStoreActionStore;
             if (stencil) {
-                desc.stencilAttachmentPixelFormat = depth->object.pixelFormat;
+                key.stencil = key.depth;
                 pass.stencilAttachment.texture = depth->object;
                 pass.stencilAttachment.loadAction = MTLLoadActionLoad;
                 pass.stencilAttachment.storeAction = MTLStoreActionStore;
             }
-            auto* ds = [[MTLDepthStencilDescriptor alloc] init];
-            ds.depthCompareFunction = MTLCompareFunctionAlways;
-            ds.depthWriteEnabled = bool(depth_value);
+            DepthKey ds;
+            ds.write = bool(depth_value);
             if (stencil && stencil_value) {
-                auto* face = [[MTLStencilDescriptor alloc] init];
-                face.stencilCompareFunction = MTLCompareFunctionAlways;
-                face.depthStencilPassOperation = MTLStencilOperationReplace;
-                face.writeMask = 0xff;
-                ds.frontFaceStencil = face;
-                ds.backFaceStencil = face;
+                ds.stencil = true;
+                ds.front.pass = ds.back.pass = StencilOp::Replace;
+                ds.read_mask = ~0u;
+                ds.write_mask = 0xff;
             }
-            state = [impl_->device newDepthStencilStateWithDescriptor:ds];
+            state = impl_->depth_state(ds);
         }
-        const auto began = profiler.clock();
-        auto pipeline = [impl_->device newRenderPipelineStateWithDescriptor:desc error:&error];
-        count_pipeline(began);
-        if (!pipeline) throw std::runtime_error("Metal clear pipeline unavailable");
+        auto pipeline = impl_->pipeline(key);
         auto commands = [impl_->commands commandBuffer];
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (!encoder) throw std::runtime_error("Metal clear encoder unavailable");
@@ -938,7 +1083,10 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
     if (!image || !image->render_target || !vertex || !pixel || !count || !resources.instance_count)
         throw std::invalid_argument("incomplete Metal draw");
     @autoreleasepool {
-        auto* inputs = [MTLVertexDescriptor vertexDescriptor];
+        PipelineKey key;
+        key.vertex = vertex;
+        key.pixel = pixel;
+        key.samples = image->object.sampleCount;
         std::uint64_t last_vertex = std::uint64_t{first} + count - 1;
         std::uint64_t index_offset{};
         if (const auto& indices = resources.indices) {
@@ -1022,26 +1170,18 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
                 if (next_slot >= 31) throw std::invalid_argument("too many Metal vertex streams");
                 const auto index = slots[attr.slot] = next_slot++;
                 offsets[attr.slot] = rebase ? offset : stream.offset;
-                auto* layout = inputs.layouts[index];
+                auto& layout = key.layouts[index];
                 layout.stride = stride ? stride : 2048;
                 if (!stride || (attr.per_instance && !attr.step)) {
-                    layout.stepFunction = MTLVertexStepFunctionConstant;
-                    layout.stepRate = 0;
+                    layout.step = MTLVertexStepFunctionConstant;
+                    layout.rate = 0;
                 } else {
-                    layout.stepFunction = attr.per_instance ? MTLVertexStepFunctionPerInstance :
-                                                              MTLVertexStepFunctionPerVertex;
-                    layout.stepRate = attr.per_instance ? attr.step : 1;
+                    layout.step = attr.per_instance ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+                    layout.rate = attr.per_instance ? attr.step : 1;
                 }
             }
-            auto* slot = inputs.attributes[attr.index];
-            slot.format = attribute_format(attr.format);
-            slot.offset = attr.offset;
-            slot.bufferIndex = slots[attr.slot];
+            key.inputs[attr.index] = {attribute_format(attr.format),attr.offset,slots[attr.slot]};
         }
-        auto* desc = [[MTLRenderPipelineDescriptor alloc] init];
-        if (!attributes.empty()) desc.vertexDescriptor = inputs;
-        desc.vertexFunction = vertex->object;
-        desc.fragmentFunction = pixel->object;
         const auto& raster = resources.raster;
         const bool empty = raster.scissor && (!raster.width || !raster.height);
         if (raster.scissor && !empty &&
@@ -1056,10 +1196,11 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             if (!color->render_target || color->object.width != image->object.width ||
                 color->object.height != image->object.height)
                 throw std::invalid_argument("invalid Metal color attachment");
-            desc.colorAttachments[i].pixelFormat = color->object.pixelFormat;
-            auto blend = resources.blends[i];
-            if (empty) blend.write_mask = 0;
-            apply(desc.colorAttachments[i],blend);
+            auto& target = key.colors[i];
+            target.format = color->object.pixelFormat;
+            const auto& blend = resources.blends[i];
+            if (blend.enabled) target.blend = blend;
+            target.blend.write_mask = empty ? 0 : (blend.write_mask & 15);
         }
         id<MTLDepthStencilState> depth_state = nil;
         bool has_stencil = false;
@@ -1068,38 +1209,22 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             if ((depth->object.pixelFormat != MTLPixelFormatDepth32Float && !has_stencil) ||
                 depth->object.width < image->object.width || depth->object.height < image->object.height)
                 throw std::invalid_argument("invalid Metal depth attachment");
-            desc.depthAttachmentPixelFormat = depth->object.pixelFormat;
-            if (has_stencil) desc.stencilAttachmentPixelFormat = depth->object.pixelFormat;
-            auto* state = [[MTLDepthStencilDescriptor alloc] init];
-            state.depthCompareFunction = resources.depth_test ? comparison(resources.comparison)
-                                                              : MTLCompareFunctionAlways;
-            state.depthWriteEnabled = !empty && resources.depth_test && resources.depth_write;
+            key.depth = depth->object.pixelFormat;
+            if (has_stencil) key.stencil = key.depth;
+            DepthKey ds;
+            if (resources.depth_test) ds.compare = resources.comparison;
+            ds.write = !empty && resources.depth_test && resources.depth_write;
             const auto& stencil = resources.stencil;
             if (has_stencil && stencil.enabled) {
-                auto face = [&](const StencilFace& f) {
-                    auto* d = [[MTLStencilDescriptor alloc] init];
-                    d.stencilCompareFunction = comparison(f.compare);
-                    d.stencilFailureOperation = stencil_operation(f.fail);
-                    d.depthFailureOperation = stencil_operation(f.depth_fail);
-                    d.depthStencilPassOperation = stencil_operation(f.pass);
-                    d.readMask = stencil.read_mask;
-                    d.writeMask = empty ? 0 : stencil.write_mask;
-                    return d;
-                };
-                state.frontFaceStencil = face(stencil.front);
-                state.backFaceStencil = face(stencil.back);
+                ds.stencil = true;
+                ds.front = stencil.front;
+                ds.back = stencil.back;
+                ds.read_mask = stencil.read_mask;
+                ds.write_mask = empty ? 0 : stencil.write_mask;
             }
-            depth_state = [impl_->device newDepthStencilStateWithDescriptor:state];
-            if (!depth_state) throw std::runtime_error("Metal depth state unavailable");
+            depth_state = impl_->depth_state(ds);
         }
-        NSError* error = nil;
-        const auto began = profiler.clock();
-        auto pipeline = [impl_->device newRenderPipelineStateWithDescriptor:desc error:&error];
-        count_pipeline(began);
-        if (!pipeline) {
-            const auto* detail = error.localizedDescription.UTF8String;
-            throw std::runtime_error(detail ? detail : "Metal pipeline compilation failed");
-        }
+        auto pipeline = impl_->pipeline(key);
         auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         id<MTLBuffer> visibility = nil;
         if (passed_samples && !empty) {

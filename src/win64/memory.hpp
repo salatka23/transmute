@@ -155,9 +155,14 @@ public:
 
     // Translation tags must not be reused across writes, protection changes,
     // manual cache flushes or unmap/remap of the same guest code page.
+    // Reading the tag of an executable page also marks it as translated until
+    // its next change, see code_revision().
     CodePage code_page(Va address) const;
-    // Private executable mappings publish changes here. This fast rejection
-    // filter cannot cover shared aliases. Revalidate those on every entry.
+    // Changes of translated private pages are published here. A page whose tag
+    // nobody has read since its last change stays silent. Load the revision
+    // before the tags. Code whose tags still match then stays valid for as
+    // long as the revision does. This cannot cover shared aliases. Revalidate
+    // those on every entry.
     const std::atomic<Va>& code_revision() const noexcept;
 
     // x86 TSO for direct accesses. A single guest thread may use plain host

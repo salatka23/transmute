@@ -33,6 +33,7 @@
 #include "win64/runtime/com.hpp"
 #include "win64/runtime/streams.hpp"
 #include "win64/runtime/crt_locale.hpp"
+#include "win64/runtime/crt_math.hpp"
 #include "win64/runtime/crt_time.hpp"
 #include "win64/runtime/crt_signals.hpp"
 #include "win64/runtime/stl_sync.hpp"
@@ -48,6 +49,7 @@
 #include <shared_mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace transmute::win64 {
@@ -145,7 +147,13 @@ private:
     };
     // Runs a frequent service without the search in dispatch(). False: the
     // call has had no effect and takes the ordinary way.
-    using HotService = bool (*)(Runtime&, GuestThread&);
+    struct HotService {
+        using Handler = bool (*)(Runtime&, GuestThread&);
+        using Ordinary = std::optional<Va> (*)(Runtime&, Call&, std::string_view);
+        Handler handler{};
+        Ordinary ordinary{};
+        crt::Scalar scalar{};
+    };
     friend struct HotServices; // hot_services.cpp
     // The stages of dispatch() that recognize services by name alone.
     enum class Route : unsigned {
@@ -163,24 +171,31 @@ private:
     struct Service {
         std::string library, name;
         bool unavailable{};
-        HotService hot{};
-        Routes routes{};
+    };
+    struct RegisteredService : Service {
+        RegisteredService(Service service, HotService handlers) : Service(std::move(service)), hot(handlers) {}
+        HotService hot;
+        // The effective library and name after alias conversion are fixed
+        // per slot. Cache the complete mask on its first ordinary call.
+        static constexpr std::uint64_t unknown = ~std::uint64_t{};
+        mutable std::atomic<std::uint64_t> route_bits{unknown};
+        Routes routes(const Service& effective) const;
     };
     // Services by address, found without a lock. They are never removed.
     class ServiceIndex {
         static constexpr std::size_t block_size = 4096, block_count = 4096;
-        using Block = std::array<std::atomic<const Service*>,block_size>;
+        using Block = std::array<std::atomic<const RegisteredService*>,block_size>;
         std::array<std::atomic<Block*>,block_count> blocks_{};
     public:
         ~ServiceIndex() { for (auto& block : blocks_) delete block.load(); }
-        const Service* find(Va address) const {
+        const RegisteredService* find(Va address) const {
             const auto index = (address - service_base) / 16;
             if (address % 16 || index >= block_size * block_count) return nullptr;
             const auto* block = blocks_[index / block_size].load(std::memory_order_acquire);
             return block ? (*block)[index % block_size].load(std::memory_order_acquire) : nullptr;
         }
         // One writer at a time.
-        void insert(Va address, const Service* service) {
+        void insert(Va address, const RegisteredService* service) {
             const auto index = (address - service_base) / 16;
             auto& slot = blocks_.at(index / block_size);
             auto* block = slot.load(std::memory_order_relaxed);
@@ -249,7 +264,7 @@ private:
     // the image around one, therefore takes only this lock. No guest code
     // runs under it. Services are never removed.
     std::shared_mutex addresses_mutex_;
-    std::map<Va,Service> services_;
+    std::map<Va,RegisteredService> services_;
     // What a program finds at the address of a service: a short instruction
     // and a jump to the service's second address, 128 MiB further. Nobody
     // runs it until the program makes the page writable, as libraries that
@@ -335,7 +350,7 @@ private:
             unsigned search_flags = 0, Module* importer = nullptr, bool managed_reference = false);
     bool il_library(const Module& module) const;
     Va resolve(GuestThread& thread, Va base, std::string_view name, unsigned ordinal,
-               bool binding, unsigned depth = 0);
+               bool binding, unsigned depth = 0, std::optional<std::uint16_t> hint = {});
     bool unload(GuestThread& thread, Va base);
     Va lookup(std::string_view name);
     Va resident(GuestThread& t, std::string_view name);

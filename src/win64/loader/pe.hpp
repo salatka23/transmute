@@ -28,6 +28,7 @@ struct PeImport {
     std::uint32_t iat_rva{};
     bool delayed{};
     std::uint32_t module_handle_rva{};
+    std::uint16_t hint{}; // Index into the export name table, ignored for ordinals.
 };
 
 struct PeExport {
@@ -65,7 +66,8 @@ public:
 
     const std::vector<PeImport>& imports() const noexcept { return imports_; }
     const std::vector<PeExport>& exports() const noexcept { return exports_; }
-    const PeExport* find_export(std::string_view name, std::uint16_t ordinal = 0) const;
+    const PeExport* find_export(std::string_view name, std::uint16_t ordinal = 0,
+                                std::optional<std::uint16_t> hint = {}) const;
     const std::optional<PeTls>& tls() const noexcept { return tls_; }
     PeDirectory exception_directory() const noexcept { return exception_directory_; }
     PeDirectory cli_directory() const noexcept { return cli_directory_; }
@@ -78,6 +80,8 @@ public:
     void map(Memory& memory, Va base) const;
     void bind(Memory& memory, Va base, const ImportResolver& resolve,
               const ModuleResolver& eager_delay = {}) const;
+    void bind_imports(Memory& memory, Va base, const std::function<Va(const PeImport&)>& resolve,
+                      const ModuleResolver& eager_delay = {}) const;
 
 private:
     friend class PeReader;
@@ -98,6 +102,7 @@ private:
     std::vector<Relocation> relocations_;
     std::vector<PeImport> imports_;
     std::vector<PeExport> exports_;
+    std::size_t first_named_{};
     std::optional<PeTls> tls_;
 };
 

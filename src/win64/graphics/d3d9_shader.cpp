@@ -6,6 +6,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <utility>
 
 namespace transmute::win64::d3d9 {
 namespace {
@@ -373,7 +374,6 @@ public:
                 if (std::find(extras.begin(), extras.end(), e) == extras.end()) extras.push_back(e);
             }
         }
-        if (extras_out) *extras_out = extras;
         std::ostringstream out;
         out << prelude << varyings(extras, link.clip_planes, link.points, false);
         bool any = false;
@@ -418,6 +418,7 @@ public:
             out << "    out.fog = oFog.x;\n";
             if (link.points) out << "    out.psize = " << (writes_point_size ? "oPts.x" : "M.point.x") << ";\n";
         }
+        if (extras_out) *extras_out = std::move(extras);
         out << vertex_epilogue(link.clip_planes, link.points);
         out << "    return out;\n}\n";
         return out.str();

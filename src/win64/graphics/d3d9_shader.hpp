@@ -66,6 +66,7 @@ struct Extra { unsigned usage{}, index{}; bool operator==(const Extra&) const = 
 enum class Attribute : std::uint8_t { Absent, Float, Int, Uint };
 
 struct VertexLink {
+    bool operator==(const VertexLink&) const = default;
     std::array<Attribute,16> inputs{};
     unsigned clip_planes{};
     bool points{};
@@ -76,6 +77,7 @@ struct VertexLink {
 constexpr std::uint8_t ShadowMap = 5;
 
 struct PixelLink {
+    bool operator==(const PixelLink&) const = default;
     std::vector<Extra> extras;               // SM3 vertex outputs beyond the canonical set
     unsigned alpha_func{8};                  // D3DCMP_*, 8 = always
     unsigned fog{};                          // 0 none, 1 vertex factor, 2 exp, 3 exp2, 4 linear (table)

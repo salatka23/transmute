@@ -219,10 +219,14 @@ void code_revision_test() {
     m.map(base,page_size,rw|Execute,MappingOrigin::GuestAllocation);
     m.map(second,page_size,rw);
     auto last=revision.load();
+    m.write(base+5,Va{17});
+    check(revision.load()==last,"untranslated executable page invalidated code");
+    m.generation(base);
     auto changed=[&] {
         const auto value=revision.load();
         check(value>last,"missed private executable mutation");
         last=value;
+        m.generation(base);
     };
     m.write(second+5,Va{17});
     check(revision.load()==last,"nonexecutable data invalidated code");

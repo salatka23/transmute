@@ -68,12 +68,14 @@ class Engine::Translator {
         const void* chain_entry{};
         Va generation{}, last_generation{}, revision{};
         Va last{};
-        unsigned length{}, fast_offset{}, call_cost{};
+        unsigned length{}, fast_offset{}, call_cost{}, rights{};
         jit::LoopRead read{};
         bool budget_prefix{}, guest_allocation{}, shared{};
         bool ordered{}; // emitted for Memory::ordered() direct accesses
         std::uint8_t slab{};
         bool needs_rflags{true};
+        // The x64 bytes of private guest-generated code, see unchanged().
+        std::vector<std::uint8_t> source;
     };
 
     Memory& memory;
@@ -116,16 +118,44 @@ class Engine::Translator {
     }
 
     void update_fast_link(Va pc, const Block& b) {
-        if (!b.chain_entry || !b.revision || b.shared || b.last || b.fast_offset ||
-            b.budget_prefix || b.guest_allocation)
-            return;
-        fast_links[jit::link_index(pc)] = {pc, b.chain_entry, b.revision, b.length,
-                                      b.needs_rflags ? 1u : 0u};
+        if (!b.revision || !linkable(b)) return;
+        fast_links[jit::link_index(pc)] = {pc, b.chain_entry, b.revision, b.length, link_flags(b)};
+    }
+
+    // A shared view can change without a new revision, so its code never
+    // follows a link. Private code can, even when it spans two pages.
+    static bool linkable(const Block& b) {
+        return b.chain_entry && !b.shared && !b.fast_offset && !b.budget_prefix;
+    }
+
+    static std::uint32_t link_flags(const Block& b) {
+        return (b.needs_rflags ? jit::link_needs_rflags : 0u) | (b.guest_allocation ? jit::link_guest_code : 0u);
     }
 
     bool valid(const Block& b, Va pc) const {
         return b.generation && b.generation == memory.generation(pc) &&
             (!b.last || b.last_generation == memory.generation(b.last));
+    }
+
+    // Generated code shares its pages with other functions and with inline
+    // caches, and a protection round trip retags all of them. A new tag alone
+    // does not make this block stale. Compare its own bytes, between two reads
+    // of the tags, and adopt the new tags if nothing changed.
+    bool unchanged(Block& b, Va pc) const {
+        if (b.source.empty()) return false;
+        const auto page = memory.code_page(pc);
+        const auto tail = b.last ? memory.code_page(b.last) : CodePage{};
+        // The rights decide where a block ends. An inaccessible or guarded
+        // page has to fault in the decoder, which knows the exact address.
+        if (page.origin != MappingOrigin::GuestAllocation || memory.rights(pc) != b.rights ||
+            tail.origin == MappingOrigin::MappedView ||
+            (b.last && (memory.rights(b.last) & (Execute|Guard)) != Execute)) return false;
+        std::array<std::uint8_t,64*15> bytes;
+        memory.fetch(pc,bytes.data(),b.source.size());
+        if (!std::equal(b.source.begin(),b.source.end(),bytes.begin())) return false;
+        b.generation = page.generation;
+        b.last_generation = tail.generation;
+        return valid(b,pc);
     }
 
     bool current(Block& b,Va pc) const {
@@ -135,10 +165,10 @@ class Engine::Translator {
         // The switch to ordered memory bumps the revision. Translations with
         // plain loads and stores are never reused after it.
         if (b.ordered != memory.ordered()) return false;
-        if (b.shared || b.last) return valid(b,pc);
+        if (b.shared) return valid(b,pc);
         const auto now=revision.load(std::memory_order_acquire);
         if (b.revision==now) return true;
-        if (!valid(b,pc)) return false;
+        if (!valid(b,pc) && !unchanged(b,pc)) return false;
         b.revision=now;
         return true;
     }
@@ -202,10 +232,12 @@ class Engine::Translator {
         block.generation = page.generation;
         block.guest_allocation = page.origin != MappingOrigin::Internal;
         block.shared = page.origin == MappingOrigin::MappedView;
+        block.rights = memory.rights(pc);
         const auto limit = (pc & ~(page_size - 1)) + page_size;
-        if (limit - pc < 15) block.last_generation = memory.generation(limit);
+        const auto tail = limit - pc < 15 ? memory.code_page(limit) : CodePage{};
+        block.last_generation = tail.generation;
         std::array<std::uint8_t,64*15> source;
-        const bool private_rx = !block.shared && (memory.rights(pc) & (Execute|Write|Guard)) == Execute;
+        const bool private_rx = !block.shared && (block.rights & (Execute|Write|Guard)) == Execute;
         // Persistent words are emitted in plain mode only.
         const bool cacheable = persistent && !block.ordered && !block.guest_allocation && private_rx;
         if (cacheable) {
@@ -244,8 +276,15 @@ class Engine::Translator {
             if (!jit::supported(d)) break;
             ++block.length;
             at = d.next;
-            if (at > limit) block.last = limit;
+            if (at > limit) {
+                block.last = limit;
+                block.shared |= tail.origin == MappingOrigin::MappedView;
+            }
             if (jit::ends_block(d,private_rx)) break;
+        }
+        if (block.guest_allocation && !block.shared) {
+            block.source.resize(at-pc);
+            memory.fetch(pc,block.source.data(),at-pc);
         }
         if (!valid(block, pc)) return std::nullopt;
         if (!block.length) return Block{};
@@ -259,9 +298,11 @@ class Engine::Translator {
         if (!block.ordered) fast = jit::lower_indexed_loop(instructions,block.read);
         if (fast.empty() && !block.last && !block.ordered)
             fast = jit::lower_call_loop(memory,instructions,block.call_cost);
+        // A call loop also contains its callees, outside the block's own bytes.
+        if (block.call_cost) block.source.clear();
         // Special loop exits fall back to a normal AAPCS64 entry. Give
-        // ordinary internal blocks just the compact native chain body.
-        const bool linked = fast.empty() && !block.guest_allocation && !block.last;
+        // ordinary private blocks just the compact native chain body.
+        const bool linked = fast.empty() && !block.shared;
         auto words = jit::lower(instructions,linked,block.ordered);
         if (!fast.empty()) {
             if (!valid(block,pc)) return std::nullopt;
@@ -278,7 +319,7 @@ class Engine::Translator {
         ++counters.translations;
         if (block.guest_allocation) ++counters.guest_jit_blocks;
         if (profile) counters.guest_code_bytes += at-pc;
-        return publish(block,words);
+        return publish(std::move(block),words);
     }
 
     // The checks of the native chain in its own order (jit/chain.cpp), and
@@ -295,8 +336,7 @@ class Engine::Translator {
         const auto found = cache.find(pc);
         if (found == cache.end()) return counters.exit_untranslated;
         const auto& target = found->second;
-        if (target.guest_allocation) return counters.exit_guest_code;
-        if (target.last) return counters.exit_straddling;
+        if (target.shared) return target.last ? counters.exit_straddling : counters.exit_guest_code;
         if (target.fast_offset) return counters.exit_loop;
         if (target.budget_prefix) return counters.exit_budget;
         if (target.revision != revision.load(std::memory_order_acquire)) return counters.exit_stale_rev;
@@ -350,7 +390,7 @@ public:
                 if (profile) counters.decode_lower_ns += Profiler::now() - start - (counters.publish_ns - published);
                 if (result && !result->entry && !result->chain_entry) return false;
                 if (result && current(*result,cpu.rip)) {
-                    block=*result;
+                    block=std::move(*result);
                     break;
                 }
                 ++counters.translation_retries;
@@ -377,6 +417,7 @@ private:
         const auto& stubs=jit::chain_stubs();
         ctx.total_insns = 0;
         ctx.total_blocks = 0;
+        ctx.guest_insns = 0;
         ctx.state.flag_tag = 0;
         if (frame.failed) frame.failed = 0;
         const auto budget_before = ctx.remaining;
@@ -388,6 +429,7 @@ private:
         if (lock_was_released) ctx.tlb_tag_hi = next_tlb_tag_hi();
         counters.jit_blocks += ctx.total_blocks;
         counters.jit_instructions += ctx.total_insns;
+        counters.guest_jit_instructions += ctx.guest_insns;
         if (ctx.total_blocks > 1) {
             counters.cache_hits += ctx.total_blocks - 1;
             counters.native_links += ctx.total_blocks - 1;
@@ -434,7 +476,7 @@ private:
             ctx.remaining = service_limit ? limit : remaining;
             ctx.hops = service_limit ? (flat ? chain_flat_hops : 32) : 1;
             ctx.first_entry = first.chain_entry;
-            ctx.first_flags = first.needs_rflags ? 1u : 0u;
+            ctx.first_flags = link_flags(first);
             run_native_chain(cpu, ctx);
         } else {
             const auto used = execute(cpu, remaining, first);
@@ -458,15 +500,13 @@ private:
                 next = &found->second;
                 links[slot] = {pc, next};
             }
-            if (!next->chain_entry || next->shared || next->last || next->fast_offset ||
-                next->budget_prefix || next->guest_allocation || next->length > ctx.remaining)
-                break;
+            if (!linkable(*next) || next->length > ctx.remaining) break;
             const auto now = revision.load(std::memory_order_acquire);
             if (!next->revision || next->revision != now) break;
             update_fast_link(pc, *next);
             ++counters.cache_hits;
             ctx.first_entry = next->chain_entry;
-            ctx.first_flags = next->needs_rflags ? 1u : 0u;
+            ctx.first_flags = link_flags(*next);
             run_native_chain(cpu, ctx);
         }
         return true;

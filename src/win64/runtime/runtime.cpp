@@ -636,8 +636,17 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
     return once_.dispatch(name,c,t.cpu.gs_base);
 }
 
-// Which stages of dispatch() implement a service. Each answer depends on the
-// names only, so it is found once, when the service is registered.
+// Most startup slots are never called. Keep route classification off the
+// registration path, including for services reached only by hot handlers.
+// Concurrent first calls can compute the same mask. It publishes no other data.
+Runtime::Routes Runtime::RegisteredService::routes(const Service& effective) const {
+    const auto bits = route_bits.load(std::memory_order_relaxed);
+    if (bits != unknown) return {bits};
+    const auto result = find_routes(effective.library,effective.name);
+    route_bits.store(result.bits,std::memory_order_relaxed);
+    return result;
+}
+
 Runtime::Routes Runtime::find_routes(std::string_view library, std::string_view name) {
     Routes routes;
     const auto add = [&](Route route, bool serves) { routes.bits |= std::uint64_t(serves) << unsigned(route); };
@@ -688,8 +697,25 @@ Runtime::Routes Runtime::find_routes(std::string_view library, std::string_view 
 void Runtime::dispatch(GuestThread& t) {
     const auto* found = service_index_.find(t.cpu.rip);
     if (!found) throw MemoryFault(t.cpu.rip,Execute);
-    if (found->hot && found->hot(*this,t)) return;
-    auto service = *found;
+    const auto& hot = found->hot;
+    if (hot.handler && hot.handler(*this,t)) return;
+    if (hot.scalar) {
+        Call call(t);
+        call.msvcrt = call.legacy_crt = found->library == "msvcrt.dll";
+        const auto result = hot.scalar(call,t,streams_);
+        if (!t.exited) t.complete(result);
+        return;
+    }
+    if (hot.ordinary) {
+        // Message pumps and file calls are also presentation points.
+        if (vulkan_.frames_waiting() && pthread_main_np()) vulkan_.flush_frames();
+        Call call(t);
+        if (const auto result = hot.ordinary(*this,call,found->name)) {
+            if (!t.exited) t.complete(*result);
+            return;
+        }
+    }
+    Service service = *found;
     std::optional<CoreOps::TimedResult> timed; // of GetOverlappedResultEx
     const auto& name = service.name;
     if (options_.trace) std::fprintf(stderr, "[%llx] %s!%s (%llx, %llx, %llx, %llx) ret=%llx\n",
@@ -785,8 +811,8 @@ void Runtime::dispatch(GuestThread& t) {
         if (!t.exited) t.complete(result);
         return;
     }
-    // Some services above continue under another name.
-    const auto routes = name == found->name ? service.routes : find_routes(service.library,name);
+    // All rewrites above select a fixed target for this original slot.
+    const auto routes = found->routes(service);
     // Vulkan frames presented by worker threads reach their windows the
     // next time the GUI thread enters the runtime, e.g. in its message loop.
     if (vulkan_.frames_waiting() && pthread_main_np()) vulkan_.flush_frames();

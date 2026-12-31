@@ -370,9 +370,12 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
             ~Restore() { where = std::move(before); }
         } restore{beside_,beside_};
         if (!importer) beside_ = main ? LibraryPaths::Beside{} : LibraryPaths::beside(requested,current.path,search_flags);
-        current.image->bind(memory_,base,[&](std::string_view dll,std::string_view symbol,std::uint16_t ordinal) {
+        current.image->bind_imports(memory_,base,[&](const PeImport& entry) {
+            const auto& dll = entry.dll;
+            const auto& symbol = entry.symbol;
+            const auto ordinal = entry.ordinal;
             const auto target = load(t,kernelbase_advapi(dll,symbol) ? "advapi32.dll" : dll,false,false,0,&current);
-            const auto result = resolve(t,target,symbol,ordinal,true);
+            const auto result = resolve(t,target,symbol,ordinal,true,0,entry.hint);
             if (!result) {
                 const auto item = symbol.empty() ? "#" + std::to_string(ordinal) : std::string(symbol);
                 throw LoadError(target ? 127 : 126,"AMD64 PE: unresolved import " + std::string(dll) + "!" + item);
@@ -532,14 +535,14 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
 }
 
 Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned ordinal,
-                    bool binding, unsigned depth) {
+                    bool binding, unsigned depth, std::optional<std::uint16_t> hint) {
     std::lock_guard lock(modules_mutex_);
     if (depth > 32) throw LoadError(127,"cyclic PE forwarder chain");
     auto found = modules_.find(base);
     if (found == modules_.end() || ordinal > 65535) return 0;
     auto& mod = found->second;
     if (mod.image) {
-        const auto* exp = mod.image->find_export(symbol,ordinal);
+        const auto* exp = mod.image->find_export(symbol,ordinal,hint);
         if (!exp) return 0;
         if (exp->forwarder.empty()) return base + exp->rva;
         std::string_view forwarder = exp->forwarder;
@@ -550,7 +553,7 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
         unsigned number = 0;
         if (name.starts_with('#')) {
             auto [end,error] = std::from_chars(name.data()+1,name.data()+name.size(),number);
-            if (error != std::errc{} || end != name.end()) return 0;
+            if (error != std::errc{} || end != name.data()+name.size()) return 0;
             name = {};
         }
         return resolve(t,target,name,number,binding,depth+1);
@@ -582,9 +585,8 @@ Va Runtime::register_service(std::string_view library, std::string_view name, bo
 }
 
 void Runtime::add_service(Va address, std::string_view library, std::string_view name, bool unavailable) {
-    const auto item = services_.emplace(address,Service{std::string(library),std::string(name),unavailable,
-        unavailable || options_.trace ? nullptr : HotServices::find(library,name),
-        find_routes(library,name)}).first;
+    const auto hot = unavailable || options_.trace ? HotService{} : HotServices::find(library,name);
+    const auto item = services_.try_emplace(address,Service{std::string(library),std::string(name),unavailable},hot).first;
     service_index_.insert(address,&item->second);
     if (address >= service_base+second_address) return;
     auto& stub = stubs_[(address-service_base)/page_size];

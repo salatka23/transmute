@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <map>
 #include <set>
 #include <string>
@@ -682,9 +683,38 @@ struct Chain {
 
 struct PrivateData { std::vector<std::byte> bytes; bool unknown{}; Va object{}; };
 
+// Scoped to one immutable bytecode object (or one fixed-function stage).
+// Keep the most recent variant first. The source cache still deduplicates
+// different keys producing identical MSL, but only on a variant miss.
+template<class Link, class State = std::nullptr_t>
+class ShaderVariants {
+    struct Entry {
+        Link link;
+        State state;
+        metal::Shader shader;
+    };
+    std::list<Entry> entries;
+public:
+    template<class Compile>
+    metal::Shader get(const Link& link, const State& state, Compile compile) {
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->link != link || it->state != state) continue;
+            entries.splice(entries.begin(),entries,it);
+            return entries.front().shader;
+        }
+        auto shader = compile();
+        entries.push_front({link,state,shader});
+        if (entries.size() > 32) entries.pop_back();
+        return shader;
+    }
+};
+
 struct ShaderData {
     Program program;
-    std::map<std::string, metal::Shader> variants;
+    // SM3 extra varyings depend only on the program's output declarations.
+    std::vector<Extra> extras;
+    ShaderVariants<VertexLink> vertices;
+    ShaderVariants<PixelLink> pixels;
 };
 
 struct DeviceData {
@@ -910,6 +940,8 @@ struct Runtime::Impl {
     std::array<Front, std::size_t(Api::Count)> fronts;
     Va scratch{};
     std::unordered_map<std::string, metal::Shader> shaders;
+    ShaderVariants<VertexLink, FixedVertex> fixed_vertices;
+    ShaderVariants<PixelLink, FixedPixel> fixed_pixels;
     std::map<std::array<Dword,8>, metal::Sampling> samplers;
     std::map<int, metal::Image> null_textures;
     std::set<Va> dying;
@@ -3899,14 +3931,11 @@ struct Runtime::Impl {
         vmisc.point = {as_float(rs[RsPointSize]), as_float(rs[RsPointSizeMin]), as_float(rs[RsPointSizeMax]),
                        rs[RsPointScaleEnable] ? 1.f : 0.f};
         vmisc.point_scale = {as_float(rs[RsPointScaleA]), as_float(rs[RsPointScaleB]), as_float(rs[RsPointScaleC]), float(vp.height)};
-        std::vector<Extra> extras;
-        std::string vertex_source;
         std::vector<std::byte> vertex_constants;
         const auto& world = s.transforms[256];
         const auto& view = s.transforms[2];
         const auto& projection = s.transforms[3];
         if (vs) {
-            vertex_source = vertex_msl(vs->shader->program, vlink, &extras);
             auto constants = s.vs_f;
             for (const auto& [reg, value] : vs->shader->program.float_constants) if (reg < 256) constants[reg] = value;
             vertex_constants.resize(sizeof constants);
@@ -3967,7 +3996,6 @@ struct Runtime::Impl {
                     fixed.lights[active++] = std::uint8_t(l.type);
                 }
             }
-            vertex_source = fixed_vertex_msl(fixed, vlink);
             vertex_constants.resize(sizeof u);
             std::memcpy(vertex_constants.data(), &u, sizeof u);
             if (rs[RsFogEnable] && rs[RsFogTableMode] && !fixed.rhw && projection[11] != 0) vmisc.fog[3] = 1;
@@ -3982,7 +4010,6 @@ struct Runtime::Impl {
 
         // Pixel stage.
         PixelLink plink;
-        plink.extras = extras;
         plink.alpha_func = rs[RsAlphaTestEnable] ? rs[RsAlphaFunc] : 8;
         plink.fog_enabled = rs[RsFogEnable];
         if (rs[RsFogEnable]) plink.fog = rs[RsFogTableMode] ? rs[RsFogTableMode] + 1 : 1;
@@ -4004,11 +4031,10 @@ struct Runtime::Impl {
                              as_float(s.stage[t][TssBumpEnvMat10]), as_float(s.stage[t][TssBumpEnvMat11])};
             pmisc.luminance[t] = {as_float(s.stage[t][TssBumpEnvLScale]), as_float(s.stage[t][TssBumpEnvLOffset]), 0, 0};
         }
-        std::string pixel_source;
+        FixedPixel fp{};
         std::vector<std::byte> pixel_constants(sizeof(std::array<float,4>) * 256);
         std::array<std::uint8_t,16> sampled{};
         if (ps) {
-            pixel_source = pixel_msl(ps->shader->program, plink);
             auto constants = std::vector<std::array<float,4>>(256);
             std::copy(s.ps_f.begin(), s.ps_f.end(), constants.begin());
             for (const auto& [reg, value] : ps->shader->program.float_constants) if (reg < 256) constants[reg] = value;
@@ -4026,7 +4052,6 @@ struct Runtime::Impl {
                 for (unsigned i = 0; i < 8; ++i) if (!sampled[i]) sampled[i] = 2;
             }
         } else {
-            FixedPixel fp{};
             for (unsigned t = 0; t < 8; ++t) {
                 auto& st = fp.stages[t];
                 const auto& ss = s.stage[t];
@@ -4045,7 +4070,6 @@ struct Runtime::Impl {
                 sampled[t] = st.texture;
             }
             fp.specular = rs[RsSpecularEnable];
-            pixel_source = fixed_pixel_msl(fp, plink);
         }
 
         // Textures and samplers.
@@ -4158,8 +4182,21 @@ struct Runtime::Impl {
         res.pixel_constants[0] = queue().vertices(pixel_constants);
         res.pixel_constants[1] = queue().vertices(bytes_of(pmisc));
 
-        const auto vertex_shader = compile(vertex_source, metal::Stage::Vertex);
-        const auto pixel_shader = compile(pixel_source, metal::Stage::Fragment);
+        const auto vertex_shader = vs
+            ? vs->shader->vertices.get(vlink, nullptr, [&] {
+                return compile(vertex_msl(vs->shader->program, vlink, &vs->shader->extras), metal::Stage::Vertex);
+            })
+            : fixed_vertices.get(vlink, fixed, [&] {
+                return compile(fixed_vertex_msl(fixed, vlink), metal::Stage::Vertex);
+            });
+        if (vs) plink.extras = vs->shader->extras;
+        const auto pixel_shader = ps
+            ? ps->shader->pixels.get(plink, nullptr, [&] {
+                return compile(pixel_msl(ps->shader->program, plink), metal::Stage::Fragment);
+            })
+            : fixed_pixels.get(plink, fp, [&] {
+                return compile(fixed_pixel_msl(fp, plink), metal::Stage::Fragment);
+            });
         std::uint64_t passed = 0;
         const bool counting = !d.active_queries.empty();
         const auto first = use_indices ? 0u : first_vertex;

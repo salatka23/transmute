@@ -134,8 +134,9 @@ bool preserves_nzcv_and_no_call(const Decoded& d) {
     }
 }
 
-bool reads_no_flags_pure(Op op) {
-    switch (op) {
+bool reads_no_flags_pure(const Decoded& d) {
+    if (d.op == Op::Simd) return !simd_touches_flags(d);
+    switch (d.op) {
     case Op::Nop: case Op::Mov: case Op::Movzx: case Op::Movsx:
     case Op::Cbw: case Op::Cwd: case Op::Xlat: case Op::Lea:
     case Op::Not: case Op::Movbe: case Op::Bswap: case Op::Crc32:
@@ -164,7 +165,7 @@ bool dead_partial_writer(Op op) {
 bool block_needs_rflags(std::span<const Decoded> block) {
     for (std::size_t i = 0; i < block.size(); ++i) {
         const auto& d = block[i];
-        if (reads_no_flags_pure(d.op)) continue;
+        if (reads_no_flags_pure(d)) continue;
         if (defines_status(d.op)) return false;
         if (dead_partial_writer(d.op) && !d.lock && d.dst.kind != Kind::None &&
             !need_flags(block.subspan(i + 1)))
@@ -233,7 +234,17 @@ class Emitter : public IntegerCode {
         SavedDirty dirty{};
     };
 
+    struct EmittedStub {
+        Va rip{};
+        std::size_t retired{};
+        SavedDirty dirty{};
+        std::size_t target{};
+        std::size_t epilogue_branch{};
+    };
+
     std::vector<FaultSite> fault_sites;
+    std::vector<EmittedStub> emitted_stubs;
+    std::vector<FlagsMode> planned_modes;
 
     // An inline flat access branches to a cold stub that calls the shared
     // checked trampoline, then rejoins at back or exits at a fault site.
@@ -242,6 +253,7 @@ class Emitter : public IntegerCode {
         unsigned n14{};
         std::array<std::size_t, 2> b19{};
         unsigned n19{};
+        std::size_t b19_unaligned{};
         std::size_t back{};
         std::size_t island{};
         unsigned kind{};
@@ -251,15 +263,60 @@ class Emitter : public IntegerCode {
         SavedDirty dirty{};
     };
     std::vector<SlowSite> slow_sites;
+
+    struct VecSlowSite {
+        std::size_t b14{};
+        std::size_t b19{};
+        std::size_t back{};
+        std::size_t island{};
+        unsigned access{};
+        U bytes{};
+        bool is_store{};
+        bool pure_move{};
+        bool vex_zero_hi{};
+        U vreg{};
+        Va rip{};
+        std::size_t retired{};
+        SavedDirty dirty{};
+    };
+    std::vector<VecSlowSite> vec_slow_sites;
+    std::vector<std::size_t> vec_bl_sites;
+
     bool islands{};
     // LDAPR/STLR keep x86 TSO between guest threads (see Memory::ordered).
     bool ordered_memory{};
-    Emitter fresh() const { return with_order(ordered_memory); }
-public:
-    static Emitter with_order(bool ordered) {
-        Emitter e;
-        e.ordered_memory = ordered;
-        return e;
+    std::uint16_t ymm_hi_zero{};
+
+    template<class Vec>
+    static void clear_bounded(Vec& v, std::size_t cap_limit) {
+        v.clear();
+        if (v.capacity() > cap_limit) Vec{}.swap(v);
+    }
+
+    void reset(bool ordered) {
+        reset_code();
+        clear_bounded(fault_sites, 256);
+        clear_bounded(emitted_stubs, 256);
+        clear_bounded(planned_modes, 512);
+        clear_bounded(slow_sites, 256);
+        clear_bounded(vec_slow_sites, 256);
+        clear_bounded(vec_bl_sites, 256);
+        islands = false;
+        ordered_memory = ordered;
+        retired = 0;
+        current_rip = 0;
+        is_leaf = false;
+        needs_rflags = false;
+        nzcv = Nzcv::None;
+        slots = {};
+        slot_count = 0;
+        pinned_guest = {-1, -1};
+        ref_count = {};
+        lru_clock = 0;
+        has_deferred_final = false;
+        deferred_op = {};
+        deferred_bits = 0;
+        ymm_hi_zero = 0;
     }
 private:
 
@@ -409,13 +466,41 @@ private:
         nzcv = Nzcv::None;
     }
 
+    void flush_gpr(U g, bool invalidate) {
+        if (int i = find_slot(g); i >= 0) {
+            if (slots[i].dirty) {
+                store(slots[i].host, cpu, reg(g));
+                slots[i].dirty = false;
+            }
+            if (invalidate) slots[i].guest = -1;
+        }
+    }
+
+    void invalidate_gpr(U g) {
+        if (int i = find_slot(g); i >= 0) {
+            slots[i].guest = -1;
+            slots[i].dirty = false;
+        }
+    }
+
+    void emit_dirty_stores(const SavedDirty& dirty) {
+        for (int k = 0; k < dirty.count; ++k) {
+            if (k + 1 < dirty.count && dirty.guest[k + 1] == dirty.guest[k] + 1 &&
+                reg(dirty.guest[k]) <= 504) {
+                stp(dirty.host[k], dirty.host[k + 1], cpu, static_cast<int>(reg(dirty.guest[k])));
+                ++k;
+            } else {
+                store(dirty.host[k], cpu, reg(dirty.guest[k]));
+            }
+        }
+    }
+
     void flush_all_gprs(bool invalidate) {
+        const SavedDirty dirty = capture_saved_dirty(true);
+        emit_dirty_stores(dirty);
         for (unsigned i = 0; i < slot_count; ++i) {
             if (slots[i].guest >= 0) {
-                if (slots[i].dirty) {
-                    store(slots[i].host, cpu, reg(static_cast<U>(slots[i].guest)));
-                    slots[i].dirty = false;
-                }
+                slots[i].dirty = false;
                 if (invalidate) slots[i].guest = -1;
             }
         }
@@ -430,8 +515,16 @@ private:
         SavedDirty d{};
         for (unsigned i = 0; i < (every ? slot_count : 2u); ++i) {
             if (slots[i].guest >= 0 && slots[i].dirty) {
-                d.host[d.count] = slots[i].host;
-                d.guest[d.count] = static_cast<U>(slots[i].guest);
+                const U g = static_cast<U>(slots[i].guest);
+                const U h = slots[i].host;
+                int pos = d.count;
+                while (pos > 0 && d.guest[pos - 1] > g) {
+                    d.guest[pos] = d.guest[pos - 1];
+                    d.host[pos] = d.host[pos - 1];
+                    --pos;
+                }
+                d.guest[pos] = g;
+                d.host[pos] = h;
                 ++d.count;
             }
         }
@@ -479,6 +572,9 @@ private:
     // other case, including faults, guards, code pages and page-crossing
     // operands, takes the exact checked helper out of line. The fast path
     // touches only x16 and x17 and never changes NZCV.
+    static constexpr U ldr_x_ops[4]{0x38606800u, 0x78606800u, 0xb8606800u, 0xf8606800u};
+    static constexpr U str_x_ops[4]{0x38206800u, 0x78206800u, 0xb8206800u, 0xf8206800u};
+
     void flat_access(U reg, U bytes, bool store, bool update) {
         static constexpr U t0 = 16, t1 = 17;
         if (reg == t0 || reg == t1) throw std::logic_error("flat access register");
@@ -499,32 +595,36 @@ private:
         emit(0x38606800u | (t0 << 16) | (t1 << 5) | t0);        // ldrb w16, [x17, x16]
         to_slow(0x36000000u | ((store || update ? 1u : 0u) << 19) | t0); // tbz w16, #read/write
         if (update) to_slow(0x36000000u | t0);                  // tbz w16, #0 (read)
-        lsr(t1, 1, 46);
-        site.b19[site.n19++] = mark();
-        emit(0xb5000000u | t1);                                 // cbnz x17, slow
-        if (bytes > 1 && ordered_memory) {
-            // LDAPR/STLR need natural alignment, which also rules out a
-            // page crossing. Misaligned operands take the checked path.
-            and_mask(t1, 1, size);
+        if (bytes == 1) {
+            lsr(t1, 1, 46);
             site.b19[site.n19++] = mark();
             emit(0xb5000000u | t1);                             // cbnz x17, slow
-        } else if (bytes > 1) {
-            and_mask(t1, 1, 12);
+        } else if (ordered_memory) {
+            // Merged high-address [63:46] + natural-alignment check (2 insns,
+            // NZCV-preserving). Misaligned accesses branch to an inline
+            // FEAT_LSE2 within-16B granule path before falling back to slow.
+            and_hi_low(t1, 1, size);
+            site.b19_unaligned = mark();
+            emit(0xb5000000u | t1);                             // cbnz x17, unaligned_or_hi
+        } else {
+            // Merged high-address [63:46] + 4 KiB page-cross check (4 insns,
+            // 1 branch, NZCV-preserving).
+            and_hi_low(t1, 1, 12);
             add_imm(t1, t1, bytes - 1);
-            to_slow(0x37000000u | (12u << 19) | t1);            // tbnz x17, #12, slow
+            lsr(t1, t1, 12);
+            site.b19[site.n19++] = mark();
+            emit(0xb5000000u | t1);                             // cbnz x17, slow
         }
         load(t1, frame, offsetof(Frame, flat_base));
         // x86 loads are acquires and stores are releases. LDAPR/STLR keep
         // that order between guest threads without the VM lock.
         static constexpr U ldapr[4]{0x38bfc000u, 0x78bfc000u, 0xb8bfc000u, 0xf8bfc000u};
         static constexpr U stlr[4]{0x089ffc00u, 0x489ffc00u, 0x889ffc00u, 0xc89ffc00u};
-        static constexpr U ldr_x[4]{0x38606800u, 0x78606800u, 0xb8606800u, 0xf8606800u};
-        static constexpr U str_x[4]{0x38206800u, 0x78206800u, 0xb8206800u, 0xf8206800u};
         if (ordered_memory) {
             add(t1, t1, 1);
             emit((store ? stlr : ldapr)[size] | (t1 << 5) | reg);
         } else {
-            emit((store ? str_x : ldr_x)[size] | (1u << 16) | (t1 << 5) | reg);
+            emit((store ? str_x_ops : ldr_x_ops)[size] | (1u << 16) | (t1 << 5) | reg);
         }
         if (islands) {
             // Long blocks: keep the 14-bit test branches local.
@@ -544,7 +644,33 @@ private:
 
     void emit_slow_sites() {
         for (const auto& site : slow_sites) {
+            std::size_t to_slow = 0;
+            if (site.b19_unaligned) {
+                // Safe FEAT_LSE2 within-16B unaligned TSO path: single-copy
+                // atomic iff (addr & 15) + bytes <= 16 and addr < 2^46.
+                // 16B-crossing accesses fall through to the serialized helper.
+                fix19(site.b19_unaligned, mark());
+                const unsigned size = site.kind & 3u;
+                const U bytes = 1u << size;
+                and_hi_low(17, 1, 4);
+                add_imm(17, 17, bytes - 1);
+                lsr(17, 17, 4);
+                to_slow = mark();
+                emit(0xb5000011u);                              // cbnz x17, slow_call
+                load(17, frame, offsetof(Frame, flat_base));
+                if (site.kind >= 8) {
+                    dmb_ish();
+                    emit(str_x_ops[size] | (1u << 16) | (17u << 5) | site.reg);
+                } else {
+                    emit(ldr_x_ops[size] | (1u << 16) | (17u << 5) | site.reg);
+                    dmb_ishld();
+                }
+                const auto back = mark();
+                emit(0x14000000u);
+                fix26(back, site.back);
+            }
             const auto at = mark();
+            if (to_slow) fix19(to_slow, at);
             for (unsigned i = 0; i < site.n14; ++i) {
                 const auto delta = static_cast<std::int64_t>(at) - static_cast<std::int64_t>(site.b14[i]);
                 if (delta >= (1 << 13)) throw LongBlock{};
@@ -562,6 +688,223 @@ private:
             const auto back = mark();
             emit(0x14000000);
             fix26(back, site.back);
+        }
+    }
+
+    void load_vec_slot(U vt, U base, U off, U bytes) {
+        if (bytes == 1) mem(0x3d400000u, vt, base, off, 1);
+        else if (bytes == 2) mem(0x7d400000u, vt, base, off, 2);
+        else if (bytes == 4) mem(0xbd400000u, vt, base, off, 4);
+        else if (bytes == 8) mem(0xfd400000u, vt, base, off, 8);
+        else mem(0x3dc00000u, vt, base, off, 16);
+    }
+
+    void store_vec_slot(U vt, U base, U off, U bytes) {
+        if (bytes == 1) mem(0x3d000000u, vt, base, off, 1);
+        else if (bytes == 2) mem(0x7d000000u, vt, base, off, 2);
+        else if (bytes == 4) mem(0xbd000000u, vt, base, off, 4);
+        else if (bytes == 8) mem(0xfd000000u, vt, base, off, 8);
+        else mem(0x3d800000u, vt, base, off, 16);
+    }
+
+    void flat_vector_access(const Decoded& d, const Operand& o,
+                            bool pure_move = false, U vreg = 0, bool vex_zero_hi = false) {
+        static constexpr U t0 = 16, t1 = 17;
+        const unsigned access = vector_access(d, o);
+        const U bytes = access & 63u;
+        const bool is_store = (access & 0x80u) != 0;
+        const bool need_aligned = (access & 0x40u) != 0;
+
+        address(d, o, 1);
+        if ((access & 0x300u) || !(bytes == 1 || bytes == 2 || bytes == 4 ||
+                                   bytes == 8 || bytes == 16 || bytes == 32)) {
+            before_mem_call();
+            mov(0, frame);
+            imm(2, access);
+            emit_vector_mask(*this, d, cpu);
+            imm(3, d.rip);
+            helper(offsetof(Frame, vector_io));
+            check();
+            return;
+        }
+
+        VecSlowSite site{};
+        site.access = access;
+        site.bytes = bytes;
+        site.is_store = is_store;
+        site.pure_move = pure_move;
+        site.vex_zero_hi = vex_zero_hi;
+        site.vreg = vreg;
+        site.rip = current_rip;
+        site.retired = retired;
+        site.dirty = capture_saved_dirty(true);
+
+        extract(t0, 1, 34, 12);                                 // ubfx x16, x1, #12, #34
+        load(t1, frame, offsetof(Frame, flat_table));
+        emit(0x38606800u | (t0 << 16) | (t1 << 5) | t0);        // ldrb w16, [x17, x16]
+        site.b14 = mark();
+        emit(0x36000000u | ((is_store ? 1u : 0u) << 19) | t0);  // tbz w16, #0/1, vec_slow
+
+        if (need_aligned) {
+            const U log_b = static_cast<U>(std::countr_zero(bytes));
+            and_hi_low(t1, 1, log_b);
+            site.b19 = mark();
+            emit(0xb5000000u | t1);                             // cbnz x17, vec_slow
+        } else if (bytes == 1) {
+            lsr(t1, 1, 46);
+            site.b19 = mark();
+            emit(0xb5000000u | t1);                             // cbnz x17, vec_slow
+        } else if (ordered_memory && bytes <= 8) {
+            // Ordered 2/4/8B vector accesses require staying within a 16B granule for LSE2.
+            and_hi_low(t1, 1, 4);
+            add_imm(t1, t1, bytes - 1);
+            lsr(t1, t1, 4);
+            site.b19 = mark();
+            emit(0xb5000000u | t1);                             // cbnz x17, vec_slow
+        } else {
+            and_hi_low(t1, 1, 12);
+            add_imm(t1, t1, bytes - 1);
+            lsr(t1, t1, 12);
+            site.b19 = mark();
+            emit(0xb5000000u | t1);                             // cbnz x17, vec_slow
+        }
+
+        const U xmm_off = offsetof(Cpu, xmm) + 16u * vreg;
+        const U ymm_off = offsetof(Cpu, ymm_hi) + 16u * vreg;
+        constexpr U scratch_off = offsetof(Frame, vector_scratch);
+
+        load(t1, frame, offsetof(Frame, flat_base));
+        if (bytes == 32) {
+            add(t1, t1, 1);
+            if (is_store) {
+                if (pure_move) {
+                    load_vec_slot(0, cpu, xmm_off, 16);
+                    load_vec_slot(1, cpu, ymm_off, 16);
+                } else {
+                    ldp_q(0, 1, frame, static_cast<int>(scratch_off));
+                }
+                if (ordered_memory) dmb_ish();
+                stp_q(0, 1, t1, 0);
+            } else {
+                ldp_q(0, 1, t1, 0);
+                if (ordered_memory) dmb_ishld();
+                if (pure_move) {
+                    store_vec_slot(0, cpu, xmm_off, 16);
+                    store_vec_slot(1, cpu, ymm_off, 16);
+                } else {
+                    stp_q(0, 1, frame, static_cast<int>(scratch_off));
+                }
+            }
+        } else if (is_store) {
+            if (pure_move) load_vec_slot(0, cpu, xmm_off, bytes);
+            else load_vec_slot(0, frame, scratch_off, bytes);
+            if (ordered_memory) dmb_ish();
+            str_v_reg(0, t1, 1, bytes);
+        } else {
+            ldr_v_reg(0, t1, 1, bytes);
+            if (ordered_memory) dmb_ishld();
+            if (pure_move) {
+                store_vec_slot(0, cpu, xmm_off, 16);
+                if (vex_zero_hi) {
+                    emit(0x6f00e400u);                          // movi v0.2d, #0
+                    store_vec_slot(0, cpu, ymm_off, 16);
+                }
+            } else {
+                store_vec_slot(0, frame, scratch_off, bytes);
+            }
+        }
+
+        if (islands) {
+            const auto skip = mark();
+            emit(0x14000000u);
+            site.island = mark();
+            emit(0x14000000u);
+            fix26(skip, mark());
+            fix14(site.b14, site.island);
+            fix19(site.b19, site.island);
+            site.b14 = site.b19 = 0;
+        }
+        site.back = mark();
+        vec_slow_sites.push_back(site);
+        calls_helper = true;
+    }
+
+    void emit_vec_slow_sites() {
+        if (vec_slow_sites.empty()) return;
+        const bool shared_tramp = vec_slow_sites.size() >= 2;
+        constexpr U scratch_off = offsetof(Frame, vector_scratch);
+        for (const auto& site : vec_slow_sites) {
+            const auto at = mark();
+            if (site.b14) {
+                const auto delta = static_cast<std::int64_t>(at) - static_cast<std::int64_t>(site.b14);
+                if (delta >= (1 << 13)) throw LongBlock{};
+                fix14(site.b14, at);
+            }
+            if (site.b19) fix19(site.b19, at);
+            if (site.island) fix26(site.island, at);
+
+            const U xmm_off = offsetof(Cpu, xmm) + 16u * site.vreg;
+            const U ymm_off = offsetof(Cpu, ymm_hi) + 16u * site.vreg;
+            if (site.pure_move && site.is_store) {
+                if (site.bytes == 32) {
+                    load_vec_slot(0, cpu, xmm_off, 16);
+                    load_vec_slot(1, cpu, ymm_off, 16);
+                    stp_q(0, 1, frame, static_cast<int>(scratch_off));
+                } else {
+                    load_vec_slot(0, cpu, xmm_off, site.bytes);
+                    store_vec_slot(0, frame, scratch_off, site.bytes);
+                }
+            }
+            if (shared_tramp) {
+                imm(2, site.access);
+                imm(3, site.rip);
+                vec_bl_sites.push_back(mark());
+                emit(0x94000000u);                              // bl vec_io_trampoline
+            } else {
+                emit(0xa9be17e4u);                              // stp x4, x5, [sp, #-32]!
+                stp(6, 7, 31, 16);
+                mov(0, frame);
+                imm(2, site.access);
+                imm(3, site.rip);
+                load(16, frame, offsetof(Frame, vector_io));
+                call(16);
+                ldp(6, 7, 31, 16);
+                emit(0xa8c217e4u);                              // ldp x4, x5, [sp], #32
+            }
+            load(9, frame, offsetof(Frame, failed));
+            fault_sites.push_back({mark(), site.rip, site.retired, site.dirty});
+            emit(0xb5000009u);                                  // cbnz x9, fault_stub
+            if (site.pure_move && !site.is_store) {
+                if (site.bytes == 32) {
+                    ldp_q(0, 1, frame, static_cast<int>(scratch_off));
+                    store_vec_slot(0, cpu, xmm_off, 16);
+                    store_vec_slot(1, cpu, ymm_off, 16);
+                } else {
+                    load_vec_slot(0, frame, scratch_off, site.bytes);
+                    store_vec_slot(0, cpu, xmm_off, 16);
+                    if (site.vex_zero_hi) {
+                        emit(0x6f00e400u);                      // movi v0.2d, #0
+                        store_vec_slot(0, cpu, ymm_off, 16);
+                    }
+                }
+            }
+            const auto back = mark();
+            emit(0x14000000u);
+            fix26(back, site.back);
+        }
+        if (shared_tramp) {
+            const auto tramp = mark();
+            for (auto at : vec_bl_sites) fix26(at, tramp);
+            emit(0xa9bd13feu);                                  // stp x30, x4, [sp, #-48]!
+            stp(5, 6, 31, 16);
+            store(7, 31, 32);
+            mov(0, frame);
+            load(16, frame, offsetof(Frame, vector_io));
+            call(16);
+            load(7, 31, 32);
+            ldp(5, 6, 31, 16);
+            emit(0xa8c313feu);                                  // ldp x30, x4, [sp], #48
+            ret();
         }
     }
 
@@ -1217,14 +1560,7 @@ private:
     }
 
     void vector_memory_access(const Decoded& d, const Operand& o) {
-        address(d, o, 1);
-        before_mem_call();
-        mov(0, frame);
-        imm(2, vector_access(d, o));
-        emit_vector_mask(*this,d,cpu);
-        imm(3, d.rip);
-        helper(offsetof(Frame, vector_io));
-        check();
+        flat_vector_access(d, o);
     }
     void floating_stack(const Decoded& d) {
         flush_all_gprs(true);
@@ -1321,11 +1657,46 @@ private:
         current_rip = d.rip;
         switch (d.op) {
         case Op::Nop: break;
-        case Op::X87: floating_stack(d); break;
-        case Op::Simd:
-            flush_all_gprs(true);
-            if (vector_gather(d)) { gather(d); break; }
-            if (d.enters_mmx()) mmx_wait();
+        case Op::X87:
+            ymm_hi_zero = 0;
+            floating_stack(d);
+            break;
+        case Op::Simd: {
+            if (vector_gather(d)) {
+                flush_all_gprs(true);
+                gather(d);
+                ymm_hi_zero &= ~static_cast<std::uint16_t>((1u << d.dst.reg) | (1u << d.vvvv));
+                break;
+            }
+            if (!d.enters_mmx() && is_pure_vector_move(d)) {
+                if (d.src.kind == Kind::Mem && d.dst.kind == Kind::Xmm) {
+                    const bool zero_hi = d.vex && d.vector_bits == 128 &&
+                                         !(ymm_hi_zero & (1u << d.dst.reg));
+                    flat_vector_access(d, d.src, true, d.dst.reg, zero_hi);
+                    if (d.vector_bits == 256)
+                        ymm_hi_zero &= ~static_cast<std::uint16_t>(1u << d.dst.reg);
+                    else if (d.vex)
+                        ymm_hi_zero |= static_cast<std::uint16_t>(1u << d.dst.reg);
+                    break;
+                }
+                if (d.dst.kind == Kind::Mem && d.src.kind == Kind::Xmm) {
+                    flat_vector_access(d, d.dst, true, d.src.reg, false);
+                    break;
+                }
+            }
+            const bool pstr = d.simd_map == 3 && d.variant >= 0x6660 && d.variant <= 0x6663;
+            if (d.enters_mmx()) {
+                flush_all_gprs(true);
+                mmx_wait();
+            } else {
+                if (d.src.kind == Kind::Reg) flush_gpr(d.src.reg, false);
+                if (d.dst.kind == Kind::Reg) flush_gpr(d.dst.reg, false);
+                if (pstr) {
+                    flush_gpr(Rax, false);
+                    flush_gpr(Rdx, false);
+                    flush_gpr(Rcx, false);
+                }
+            }
             if (d.src.kind == Kind::Mem) vector_memory_access(d, d.src);
             if (neon_fp(d)) {
                 imm(9, d.rip);
@@ -1337,17 +1708,26 @@ private:
                 before_mem_call(); // fp_status is a C call that clobbers x4..x7
                 emit_neon_fp(*this, d, cpu, frame);
                 check();
+                if (d.dst.kind == Kind::Xmm) {
+                    if (d.vector_bits == 256)
+                        ymm_hi_zero &= ~static_cast<std::uint16_t>(1u << d.dst.reg);
+                    else if (d.vex)
+                        ymm_hi_zero |= static_cast<std::uint16_t>(1u << d.dst.reg);
+                }
             } else {
                 nzcv = Nzcv::None;
-                emit_neon(*this, d, cpu, frame);
+                emit_neon(*this, d, cpu, frame, ymm_hi_zero);
                 if (d.dst.kind == Kind::Mem) vector_memory_access(d, d.dst);
             }
-            // Effective address generation can refill pinned slots after
-            // the initial flush. SIMD may write the same GPR directly to
-            // Cpu, including the implicit ECX result of PCMP[E/I]STRI.
-            flush_all_gprs(true);
-            if (d.enters_mmx()) mmx_commit(d);
+            if (d.enters_mmx()) {
+                flush_all_gprs(true);
+                mmx_commit(d);
+            } else {
+                if (d.dst.kind == Kind::Reg) invalidate_gpr(d.dst.reg);
+                if (pstr && (d.variant & 1)) invalidate_gpr(Rcx);
+            }
             break;
+        }
         case Op::Mov:
             if (d.dst.kind == Kind::Reg && d.src.kind == Kind::Reg) {
                 const U src_r = read_gpr_reg(d.src.reg, result);
@@ -1601,8 +1981,9 @@ private:
         }
     }
 
-    std::vector<FlagsMode> plan_flags(std::span<const Decoded> block) {
-        std::vector<FlagsMode> modes(block.size(), FlagsMode::Materialize);
+    void plan_flags(std::span<const Decoded> block) {
+        planned_modes.assign(block.size(), FlagsMode::Materialize);
+        auto& modes = planned_modes;
         for (std::size_t i = 0; i < block.size(); ++i) {
             const auto& d = block[i];
             if (!need_flags(block.subspan(i + 1))) {
@@ -1654,28 +2035,32 @@ private:
                 }
             }
         }
-        return modes;
     }
 
 public:
     struct LongBlock {};
-    std::vector<U> compile(std::span<const Decoded> block, bool linked, bool allow_leaf = true,
-                           bool use_islands = false) {
-        if (use_islands) return compile_body(block, linked, allow_leaf, true);
-        try {
-            return compile_body(block, linked, allow_leaf, false);
-        } catch (const LongBlock&) {
-            // A cold stub is out of TBZ range. Re-emit with local islands.
-            return fresh().compile_body(block, linked, allow_leaf, true);
+    void compile(std::span<const Decoded> block, bool linked, bool ordered) {
+        bool allow_leaf = true;
+        bool use_islands = false;
+        for (;;) {
+            reset(ordered);
+            try {
+                if (compile_body(block, linked, allow_leaf, use_islands)) return;
+                allow_leaf = false;
+            } catch (const LongBlock&) {
+                if (use_islands) throw;
+                use_islands = true;
+            }
         }
     }
-    std::vector<U> compile_body(std::span<const Decoded> block, bool linked, bool allow_leaf, bool use_islands) {
+
+    bool compile_body(std::span<const Decoded> block, bool linked, bool allow_leaf, bool use_islands) {
         islands = use_islands;
         needs_rflags = block_needs_rflags(block);
-        const auto modes = plan_flags(block);
+        plan_flags(block);
         is_leaf = allow_leaf;
         for (std::size_t i = 0; i < block.size(); ++i) {
-            if (can_call_helper(block[i], modes[i])) { is_leaf = false; break; }
+            if (can_call_helper(block[i], planned_modes[i])) { is_leaf = false; break; }
         }
         init_reg_cache(block);
 
@@ -1726,12 +2111,12 @@ public:
         if (!is_leaf) mov(saved_lr, 30);
 
         for (std::size_t i = 0; i < block.size(); ++i) {
-            instruction(block[i], modes[i]);
+            instruction(block[i], planned_modes[i]);
             ++retired;
         }
         // A new lowering may introduce a call that the prepass did not
         // predict. Re-emit with x25 reserved for LR before publishing it.
-        if (is_leaf && calls_helper) return fresh().compile(block,linked,false,islands);
+        if (is_leaf && calls_helper) return false;
         flush_all_gprs(false);
         if (!branch(block.back().op)) {
             imm(9, block.back().next);
@@ -1742,39 +2127,70 @@ public:
         ret();
 
         emit_slow_sites();
+        emit_vec_slow_sites();
 
         // Cold fault stubs (after RET — never fetched unless a memory access faults).
-        struct EmittedStub {
-            Va rip;
-            std::size_t retired;
-            SavedDirty dirty;
-            std::size_t target;
-        };
-        std::vector<EmittedStub> emitted;
-        for (const auto& site : fault_sites) {
-            std::size_t target = 0;
-            bool found = false;
-            for (const auto& prev : emitted) {
-                if (prev.rip == site.rip && prev.retired == site.retired && prev.dirty == site.dirty) {
-                    target = prev.target;
-                    found = true;
-                    break;
+        if (!fault_sites.empty()) {
+            const Va base_rip = block.front().rip;
+            bool use_base_rel = true;
+            for (const auto& site : fault_sites) {
+                if (site.rip < base_rip || (site.rip - base_rip) >= 65536u) {
+                    use_base_rel = false;
                 }
+                bool found = false;
+                for (const auto& prev : emitted_stubs) {
+                    if (prev.rip == site.rip && prev.retired == site.retired && prev.dirty == site.dirty) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) emitted_stubs.push_back({site.rip, site.retired, site.dirty, 0, 0});
             }
-            if (!found) {
-                target = mark();
-                for (int k = 0; k < site.dirty.count; ++k)
-                    store(site.dirty.host[k], cpu, reg(site.dirty.guest[k]));
-                imm(9, site.rip);
+
+            if (emitted_stubs.size() == 1) {
+                auto& u = emitted_stubs[0];
+                u.target = mark();
+                emit_dirty_stores(u.dirty);
+                imm(9, u.rip);
                 store(9, cpu, rip_at);
-                imm(0, site.retired);
+                imm(0, u.retired);
                 if (!is_leaf) mov(30, saved_lr);
                 ret();
-                emitted.push_back({site.rip, site.retired, site.dirty, target});
+            } else {
+                for (std::size_t idx = 0; idx < emitted_stubs.size(); ++idx) {
+                    auto& u = emitted_stubs[idx];
+                    u.target = mark();
+                    emit_dirty_stores(u.dirty);
+                    imm(9, use_base_rel ? (u.rip - base_rip) : u.rip);
+                    imm(0, u.retired);
+                    if (idx + 1 < emitted_stubs.size()) {
+                        u.epilogue_branch = mark();
+                        emit(0x14000000u); // b fault_epilogue
+                    }
+                }
+                const auto epilogue = mark();
+                for (const auto& u : emitted_stubs) {
+                    if (u.epilogue_branch) fix26(u.epilogue_branch, epilogue);
+                }
+                if (use_base_rel) {
+                    imm(10, base_rip);
+                    add(9, 10, 9);
+                }
+                store(9, cpu, rip_at);
+                if (!is_leaf) mov(30, saved_lr);
+                ret();
             }
-            fix19(site.branch_at, target);
+
+            for (const auto& site : fault_sites) {
+                for (const auto& u : emitted_stubs) {
+                    if (u.rip == site.rip && u.retired == site.retired && u.dirty == site.dirty) {
+                        fix19(site.branch_at, u.target);
+                        break;
+                    }
+                }
+            }
         }
-        return std::move(words);
+        return true;
     }
 };
 
@@ -1830,12 +2246,25 @@ bool ends_block(const Decoded& d, bool private_rx) {
         (d.dst.kind == Kind::Mem && d.op != Op::Cmp && d.op != Op::Test);
 }
 
-std::vector<std::uint32_t> lower(std::span<const Decoded> block, bool linked, bool ordered) {
+void lower_into(std::span<const Decoded> block, std::vector<std::uint32_t>& out,
+                bool linked, bool ordered) {
     if (block.empty()) throw std::logic_error("empty translation");
     // Fast FP loops read guest memory directly with plain loads.
-    if (!ordered)
-        if (auto loop = lower_loop(block); !loop.empty()) return loop;
-    return Emitter::with_order(ordered).compile(block,linked);
+    if (!ordered) {
+        if (auto loop = lower_loop(block); !loop.empty()) {
+            out = std::move(loop);
+            return;
+        }
+    }
+    thread_local Emitter emitter;
+    emitter.compile(block, linked, ordered);
+    out.assign(emitter.words.begin(), emitter.words.end());
+}
+
+std::vector<std::uint32_t> lower(std::span<const Decoded> block, bool linked, bool ordered) {
+    std::vector<std::uint32_t> out;
+    lower_into(block, out, linked, ordered);
+    return out;
 }
 
 } // namespace transmute::win64::jit

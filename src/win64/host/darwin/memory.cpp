@@ -18,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <system_error>
+#include <utility>
 
 namespace transmute::win64 {
 namespace {
@@ -135,6 +136,7 @@ std::string describe(Va address, unsigned access, bool guard) {
 struct Page {
     std::uint64_t generation;
     unsigned rights;
+    bool translated; // a translator holds the current generation
 };
 
 struct Backing {
@@ -147,6 +149,7 @@ struct Backing {
     std::shared_ptr<MemoryView> view;
     Va revision{}, revision_epoch{};
     bool flat{}, host_readonly{};
+    bool code{}; // some page was translated once
 
     Backing(Va base, std::size_t size, Page initial, MappingOrigin origin,
             std::shared_ptr<MemoryView> external = {}, std::byte* placed = nullptr)
@@ -238,6 +241,16 @@ struct Backing {
         Page& state = pages.get()[(address - base) / page_size];
         if (!state.generation) state = initial;
         return state;
+    }
+
+    // Forget the translated marks of pages about to be unmapped. Data never
+    // had any, so large reservations keep their untouched metadata.
+    bool retire(Va lo, Va hi) {
+        bool stale = false;
+        if (code)
+            for (Va a = lo; a < hi; a += page_size)
+                stale |= std::exchange(pages.get()[(a - base) / page_size].translated, false);
+        return stale;
     }
 };
 
@@ -366,9 +379,15 @@ struct Memory::Impl {
     }
 
     // Writers already hold mutex. Publish changes after the bytes and tag.
+    // A clear mark means that no translator has seen the previous tag, so no
+    // block or link can depend on it. code_page() sets the mark under the
+    // same lock as it reads the tag.
+    void invalidated(bool translated) {
+        if (translated) code_revision.store(epoch,std::memory_order_release);
+    }
     void modified(Page& page) {
         page.generation = ++epoch;
-        if (page.rights & Execute) code_revision.store(epoch,std::memory_order_release);
+        invalidated(std::exchange(page.translated,false));
     }
 
     // Positive translations are valid until a segment is split or
@@ -539,7 +558,7 @@ void Memory::map(Va base, std::size_t size, unsigned rights, MappingOrigin origi
             placed = impl_->flat->base + base;
         }
     }
-    auto backing = std::make_shared<Backing>(base, size, Page{++impl_->epoch, rights}, origin,
+    auto backing = std::make_shared<Backing>(base, size, Page{++impl_->epoch, rights, false}, origin,
                                              std::shared_ptr<MemoryView>{}, placed);
     if (placed)
         std::memset(impl_->flat->table + base / page_size, backing->fast_bits(rights), size / page_size);
@@ -574,7 +593,7 @@ void Memory::map_view(Va base, unsigned rights, std::shared_ptr<MemoryView> view
             impl_->flat->fresh(base, base + rounded);
         }
     }
-    auto backing = std::make_shared<Backing>(base, size, Page{++impl_->epoch, rights},
+    auto backing = std::make_shared<Backing>(base, size, Page{++impl_->epoch, rights, false},
                                              MappingOrigin::MappedView, std::move(view), placed);
     backing->host_readonly = readonly;
     if (placed)
@@ -604,6 +623,11 @@ void Memory::unmap(Va base, std::size_t size) {
         if (it->second.storage->flat)
             released.emplace_back(std::max(base, it->first), std::min(end, it->second.end));
     if (last->second.end > end) segments.emplace(end, last->second);
+    bool stale = false;
+    for (auto it = first; it != segments.end() && it->first < end; ++it)
+        stale |= it->second.storage->retire(std::max(base, it->first), std::min(end, it->second.end));
+    ++impl_->epoch;
+    impl_->invalidated(stale);
     if (first->first < base) {
         first->second.end = base;
         ++first;
@@ -611,7 +635,6 @@ void Memory::unmap(Va base, std::size_t size) {
     impl_->translations.fill({});
     segments.erase(first, segments.lower_bound(end));
     for (auto [lo, hi] : released) impl_->release(lo, hi);
-    impl_->code_revision.store(++impl_->epoch,std::memory_order_release);
 }
 
 unsigned Memory::protect(Va base, std::size_t size, unsigned rights) {
@@ -621,11 +644,13 @@ unsigned Memory::protect(Va base, std::size_t size, unsigned rights) {
         if (store.view && (rights & ~(store.initial.rights | Guard))) throw MemoryFault(base, None);
     });
     const auto previous = impl_->find(base)->page(base).rights;
+    bool stale = false;
     impl_->visit(base, size, None, [&](Page& page, std::byte* data, std::size_t, Backing& store) {
-        page = {++impl_->epoch, rights};
+        stale |= page.translated;
+        page = {++impl_->epoch, rights, false};
         if (store.flat) impl_->flat->set(static_cast<Va>(data - impl_->flat->base), store.fast_bits(rights));
     });
-    impl_->code_revision.store(impl_->epoch,std::memory_order_release);
+    impl_->invalidated(stale);
     return previous;
 }
 
@@ -656,13 +681,15 @@ void Memory::discard(Va base, std::size_t size, DiscardMode mode) {
     if (head) std::memset(bytes, 0, head);
     const auto tail = size - head - middle;
     if (tail) std::memset(bytes + head + middle, 0, tail);
+    bool stale = false;
     for (auto page = base; page < base + size; page += page_size) {
         auto& state = store.page(page);
+        stale |= std::exchange(state.translated,false);
         if (mode == DiscardMode::Decommit) state.rights = None;
         state.generation = ++impl_->epoch;
     }
     impl_->publish(store, base, base + size);
-    impl_->code_revision.store(impl_->epoch,std::memory_order_release);
+    impl_->invalidated(stale);
 }
 
 bool Memory::mapped(Va address) const {
@@ -968,7 +995,9 @@ CodePage Memory::code_page(Va address) const {
     std::lock_guard lock(impl_->mutex);
     auto* store = impl_->find(address);
     if (!store) return {};
-    auto tag = store->page(address).generation;
+    auto& page = store->page(address);
+    if (page.rights & Execute) page.translated = store->code = true;
+    auto tag = page.generation;
     if (store->view) {
         // Any shared write can affect code visible through another view,
         // including views in another process. Retire this view's old tags.
@@ -1005,7 +1034,11 @@ Memory::CallSlot Memory::try_call_slot(Va address, Va code, Va generation) {
 
 void Memory::flush(Va address, std::size_t size) {
     std::lock_guard lock(impl_->mutex);
-    auto invalidate = [&](Page& page, std::byte*, std::size_t) { page.generation = ++impl_->epoch; };
+    bool stale = false;
+    auto invalidate = [&](Page& page, std::byte*, std::size_t) {
+        page.generation = ++impl_->epoch;
+        stale |= std::exchange(page.translated,false);
+    };
     if (!address && !size) {
         for (const auto& [base, segment] : impl_->segments)
             impl_->visit(base, segment.end - base, None, invalidate);
@@ -1013,7 +1046,7 @@ void Memory::flush(Va address, std::size_t size) {
         impl_->validate(address, size, None);
         impl_->visit(address, size, None, invalidate);
     }
-    impl_->code_revision.store(impl_->epoch,std::memory_order_release);
+    impl_->invalidated(stale);
 }
 
 } // namespace transmute::win64

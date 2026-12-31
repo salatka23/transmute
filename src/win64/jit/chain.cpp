@@ -264,8 +264,13 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     exits19.push_back(c.mark());
     c.emit(0x54000008); // b.hi exit_chain
 
+    // A plain load is enough in both memory modes. This thread always sees its
+    // own code writes. A guest that learns of another thread's patch does so
+    // by a load, and an ordered guest load is already an acquire that keeps
+    // this one after it. An acquire here would only order what follows, and
+    // the link and the block it selects belong to this thread.
     c.load(12, ctx, offsetof(ChainContext, rev));
-    c.ldar(12, 12);
+    c.load(12, 12, 0);
     c.rr(0x6b000000, a64::Code::zr, 14, 12);
     exits19.push_back(c.mark());
     c.emit(0x54000001); // b.ne exit_chain
@@ -281,6 +286,7 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     const auto skip_cbz = c.mark();
     c.emit(0xb4000001); // cbz x1, call_block
     c.mov(21, 16);
+    c.mov(22, 15);
     c.load(0, cpu, offsetof(Cpu, rflags));
     c.load(2, ctx, offsetof(ChainState, flag_lhs));
     c.ldp(3, 4, ctx, offsetof(ChainState, flag_rhs));
@@ -289,14 +295,29 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     c.call(16);
     c.store(0, cpu, offsetof(Cpu, rflags));
     c.mov(16, 21);
+    c.mov(15, 22);
 
     const auto call_block = c.mark();
     c.fix14(skip_tbz, call_block);
     c.fix19(skip_cbz, call_block);
+    static_assert(link_needs_rflags == 1 && link_guest_code == 2);
+    const auto to_guest = c.mark();
+    c.emit(0x3708000f); // tbnz w15, #1, call_guest
     c.call(16);
     const auto loop_back = c.mark();
     c.emit(0x14000000);
     c.fix26(loop_back, after_block);
+
+    // The return address remembers the kind of block, so image code pays
+    // just the untaken branch above for this subtotal.
+    c.fix14(to_guest, c.mark());
+    c.call(16);
+    c.load(9, ctx, offsetof(ChainContext, guest_insns));
+    c.add(9, 9, 0);
+    c.store(9, ctx, offsetof(ChainContext, guest_insns));
+    const auto guest_back = c.mark();
+    c.emit(0x14000000);
+    c.fix26(guest_back, after_block);
 
     const auto exit_chain = c.mark();
     for (auto at : exits19) c.fix19(at, exit_chain);

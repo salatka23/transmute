@@ -153,7 +153,15 @@ void blend(Code& a, const Decoded& d, U cpu, U half, U width) {
     a.emit(0x6ea21c20); // BIT v0.16B,v1.16B,v2.16B
 }
 
-void permute(Code& a, const Decoded& d, U cpu, U frame) {
+void zero_ymm_hi(Code& a, U cpu, unsigned reg, std::uint16_t& ymm_hi_zero) {
+    const auto bit = static_cast<std::uint16_t>(1u << reg);
+    if (ymm_hi_zero & bit) return;
+    a.emit(0x6f00e400); // MOVI v0.2D,#0
+    store_vector(a, 0, cpu, vector_at(reg, 1));
+    ymm_hi_zero |= bit;
+}
+
+void permute(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_zero) {
     const U op = d.variant & 255;
     const auto& src = d.src;
     const auto input = [&](U v, U half) {
@@ -169,6 +177,7 @@ void permute(Code& a, const Decoded& d, U cpu, U frame) {
             else load_vector(a,half,cpu,vector_at(d.vvvv,control & 1));
         }
         for (U half = 0; half < 2; ++half) store_vector(a,half,cpu,vector_at(d.dst.reg,half));
+        ymm_hi_zero &= ~static_cast<std::uint16_t>(1u << d.dst.reg);
         return;
     }
     const bool full = d.simd_map == 2 ? op == 0x16 || op == 0x36 : op < 2;
@@ -212,10 +221,8 @@ void permute(Code& a, const Decoded& d, U cpu, U frame) {
         a.emit(full ? 0x4e022002 : 0x4e020002); // TBL v2,{v0[,v1]},v2
         store_vector(a,2,cpu,vector_at(d.dst.reg,half));
     }
-    if (d.vector_bits == 128) {
-        a.emit(0x6f00e400);
-        store_vector(a,0,cpu,vector_at(d.dst.reg,1));
-    }
+    if (d.vector_bits == 128) zero_ymm_hi(a, cpu, d.dst.reg, ymm_hi_zero);
+    else ymm_hi_zero &= ~static_cast<std::uint16_t>(1u << d.dst.reg);
 }
 
 void shuffle(Code& a, const Decoded& d, U half) {
@@ -240,14 +247,19 @@ void shuffle(Code& a, const Decoded& d, U half) {
 }
 
 void movemask(Code& a, unsigned half) {
-    a.imm(9, 0x8040201008040201ULL);
-    a.emit(0x4e080d22); // DUP v2.2D,x9
+    // Zero-constant sign-bit reduction: USHR isolates each byte sign bit at bit 0,
+    // then three USRA steps pack bits 0..7 into byte 0 and bits 8..15 into byte 8
+    // with zero bit overlap or carry propagation.
     a.emit(0x6f090420); // USHR v0.16B,v1.16B,#7
-    a.emit(0x4e229c00); // MUL v0.16B,v0.16B,v2.16B
-    for (unsigned i = 0; i < 3; ++i) a.emit(0x4e20bc00); // ADDP reduce signs in each 8-byte lane.
-    a.emit(0x0e023c09); // UMOV w9,v0.H[0]
-    if (half == 0) a.mov(12,9);
-    else a.emit(0xaa09418c); // ORR x12,x12,x9,LSL #16
+    a.emit(0x6f191400); // USRA v0.8H,v0.8H,#7
+    a.emit(0x6f321400); // USRA v0.4S,v0.4S,#14
+    a.emit(0x6f641400); // USRA v0.2D,v0.2D,#28
+    a.emit(0x6e034400); // INS  v0.B[1],v0.B[8]
+    if (half == 0) a.emit(0x0e023c0c); // UMOV w12,v0.H[0]
+    else {
+        a.emit(0x0e023c09); // UMOV w9,v0.H[0]
+        a.emit(0xaa09418c); // ORR  x12,x12,x9,LSL #16
+    }
 }
 
 bool packed_strings(const Decoded& d) {
@@ -341,7 +353,7 @@ void string_matches(Code& a, U control) {
     if (control & 16) a.emit(control & 32 ? 0x6e271c21 : 0x6e205821); // EOR valid or MVN all
 }
 
-void string_comparison(Code& a, const Decoded& d, U cpu, U frame) {
+void string_comparison(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_zero) {
     const auto control = static_cast<U>(d.aux.imm);
     const bool words = control & 1, index = d.variant & 1;
     load_vector(a,4,cpu,vector_at(d.dst.reg,0));
@@ -382,10 +394,7 @@ void string_comparison(Code& a, const Decoded& d, U cpu, U frame) {
             a.emit(0x9e670180); // FMOV d0,x12
             store_vector(a,0,cpu,vector_at(0,0));
         }
-        if (d.vex) {
-            a.emit(0x6f00e400);
-            store_vector(a,0,cpu,vector_at(0,1));
-        }
+        if (d.vex) zero_ymm_hi(a, cpu, 0, ymm_hi_zero);
     }
 }
 
@@ -399,9 +408,8 @@ void floating_mask(Code& a, bool doubles, unsigned half) {
     }
     a.emit(0x9e660009); // FMOV x9,d0
     a.emit(0x4e183c0a); // UMOV x10,v0.D[1]
-    a.rr(0x2a000000 | ((doubles ? 1u : 2u) << 10),9,9,10,false);
-    if (!half) a.mov(12,9);
-    else a.rr(0x2a000000 | ((doubles ? 2u : 4u) << 10),12,12,9,false);
+    a.rr(0x2a000000 | ((doubles ? 1u : 2u) << 10), half ? 9 : 12, 9, 10, false);
+    if (half) a.rr(0x2a000000 | ((doubles ? 2u : 4u) << 10), 12, 12, 9, false);
 }
 
 bool broadcast(const Decoded& d) {
@@ -420,7 +428,7 @@ bool lane_transfer(const Decoded& d) {
 
 // These instructions transfer a lane between the two 128-bit halves.
 // Read every source first to handle destination/source aliasing.
-void transfer(Code& a, const Decoded& d, U cpu, U frame) {
+void transfer(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_zero) {
     const auto index = static_cast<U>(d.aux.imm & 1);
     const auto& src = d.src;
     const auto& dst = d.dst;
@@ -429,8 +437,7 @@ void transfer(Code& a, const Decoded& d, U cpu, U frame) {
         if (dst.kind == Kind::Mem) store_vector(a,0,frame,scratch);
         else {
             store_vector(a,0,cpu,vector_at(dst.reg,0));
-            a.emit(0x6f00e400); // zero upper half
-            store_vector(a,0,cpu,vector_at(dst.reg,1));
+            zero_ymm_hi(a, cpu, dst.reg, ymm_hi_zero);
         }
         return;
     }
@@ -440,12 +447,16 @@ void transfer(Code& a, const Decoded& d, U cpu, U frame) {
         if (src.width == 128) a.emit(0x4ea11c20); // MOV v0,v1
         else a.emit(0x4e000420 | ((src.width/8) << 16)); // DUP v0,v1[0]
         store_vector(a,0,cpu,vector_at(dst.reg,0));
-        if (d.vector_bits == 128) a.emit(0x6f00e400);
-        store_vector(a,0,cpu,vector_at(dst.reg,1));
+        if (d.vector_bits == 128) zero_ymm_hi(a, cpu, dst.reg, ymm_hi_zero);
+        else {
+            store_vector(a,0,cpu,vector_at(dst.reg,1));
+            ymm_hi_zero &= ~static_cast<std::uint16_t>(1u << dst.reg);
+        }
     } else {
         load_vector(a,0,cpu,vector_at(d.vvvv,index ^ 1));
         store_vector(a,0,cpu,vector_at(dst.reg,index ^ 1));
         store_vector(a,1,cpu,vector_at(dst.reg,index));
+        ymm_hi_zero &= ~static_cast<std::uint16_t>(1u << dst.reg);
     }
 }
 
@@ -920,10 +931,41 @@ void vector_memory(Frame* frame, Va address, unsigned access, Va rip) noexcept {
     }
 }
 
+bool simd_touches_flags(const Decoded& d) {
+    if (d.simd_map == 1 && ((d.variant & 255) == 0x2e || (d.variant & 255) == 0x2f)) return true;
+    return vector_test(d) || packed_strings(d);
+}
+
+bool is_pure_vector_move(const Decoded& d) {
+    if (d.mmx() || neon_fp(d) || masked_lane_bytes(d)) return false;
+    const bool mem_to_xmm = d.src.kind == Kind::Mem && d.dst.kind == Kind::Xmm;
+    const bool xmm_to_mem = d.dst.kind == Kind::Mem && d.src.kind == Kind::Xmm;
+    if (!mem_to_xmm && !xmm_to_mem) return false;
+    if (d.simd_map == 2) return d.variant == 0x662a && mem_to_xmm; // MOVNTDQA
+    if (d.simd_map != 1) return false;
+    switch (d.variant) {
+    case 0x0010: case 0x0011: case 0x6610: case 0x6611:
+    case 0x0028: case 0x0029: case 0x6628: case 0x6629:
+    case 0x002b: case 0x662b:
+    case 0x666f: case 0x667f: case 0xf36f: case 0xf37f:
+    case 0x66e7: case 0xf2f0:
+        return true;
+    case 0xf210: case 0xf211: case 0xf310: case 0xf311:
+    case 0x666e: case 0x667e: case 0xf37e: case 0x66d6:
+        return d.vector_bits == 128;
+    default: return false;
+    }
+}
+
 void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
+    std::uint16_t ymm_hi_zero = 0;
+    emit_neon(a, d, cpu, frame, ymm_hi_zero);
+}
+
+void emit_neon(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_zero) {
     if (d.mmx()) return mmx(a,d,cpu,frame);
-    if (packed_strings(d)) return string_comparison(a,d,cpu,frame);
-    if (vector_permute(d)) return permute(a,d,cpu,frame);
+    if (packed_strings(d)) return string_comparison(a,d,cpu,frame,ymm_hi_zero);
+    if (vector_permute(d)) return permute(a,d,cpu,frame,ymm_hi_zero);
     if (d.simd_map == 1 && d.variant == 0xae) {
         if (d.cc == 2) {
             a.mem(0xb9400000,9,frame,scratch,4);
@@ -935,23 +977,24 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
         return;
     }
     if (vector_test(d)) return packed_test(a,d,cpu,frame);
-    if (broadcast(d) || lane_transfer(d)) return transfer(a,d,cpu,frame);
+    if (broadcast(d) || lane_transfer(d)) return transfer(a,d,cpu,frame,ymm_hi_zero);
     if (widening(d) || shared_count(d)) {
         if (widening(d)) widen(a,d,cpu,frame);
         else count_shift(a,d,cpu,frame);
-        if (d.vex && d.vector_bits == 128) {
-            a.emit(0x6f00e400);
-            store_vector(a,0,cpu,vector_at(d.dst.reg,1));
-        }
+        if (d.vector_bits == 256) ymm_hi_zero &= ~static_cast<std::uint16_t>(1u << d.dst.reg);
+        else if (d.vex && d.vector_bits == 128) zero_ymm_hi(a, cpu, d.dst.reg, ymm_hi_zero);
         return;
     }
 
     if (d.simd_map == 1 && d.variant == 0x77) {
-        a.emit(0x6f00e400); // MOVI v0.2D,#0
-        for (unsigned r = 0; r < 16; ++r) {
-            store_vector(a,0,cpu,vector_at(r,1));
-            if (d.vector_bits == 256) store_vector(a,0,cpu,vector_at(r,0));
+        if (d.vector_bits == 256 || ymm_hi_zero != 0xffffu) {
+            a.emit(0x6f00e400); // MOVI v0.2D,#0
+            for (unsigned r = 0; r < 16; ++r) {
+                if (!(ymm_hi_zero & (1u << r))) store_vector(a,0,cpu,vector_at(r,1));
+                if (d.vector_bits == 256) store_vector(a,0,cpu,vector_at(r,0));
+            }
         }
+        ymm_hi_zero = 0xffffu;
         return;
     }
     const auto& src = d.src;
@@ -985,9 +1028,9 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
     }
     if (saturating(d)) a.emit(0xd51b442b); // MSR FPSR,x11
     if (mask) a.store(12,cpu,offsetof(Cpu,gpr) + 8*dst.reg);
-    if (dst.kind == Kind::Xmm && d.vex && d.vector_bits == 128) {
-        a.emit(0x6f00e400);
-        store_vector(a,0,cpu,vector_at(dst.reg,1));
+    if (dst.kind == Kind::Xmm) {
+        if (d.vector_bits == 256) ymm_hi_zero &= ~static_cast<std::uint16_t>(1u << dst.reg);
+        else if (d.vex && d.vector_bits == 128) zero_ymm_hi(a, cpu, dst.reg, ymm_hi_zero);
     }
 }
 

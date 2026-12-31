@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -61,6 +62,7 @@ enum class StencilOp { Keep, Zero, Replace, IncrementClamp, DecrementClamp, Inve
 struct StencilFace {
     Compare compare{Compare::Always};
     StencilOp fail{}, depth_fail{}, pass{};
+    auto operator<=>(const StencilFace&) const = default;
 };
 struct Stencil {
     bool enabled{};
@@ -88,6 +90,7 @@ struct Blend {
     unsigned write_mask{15};
     Factor source{}, destination{}, source_alpha{}, destination_alpha{};
     Combine color_op{}, alpha_op{};
+    auto operator<=>(const Blend&) const = default;
 };
 enum class VertexFormat {
     Float, Float2, Float3, Float4, Half2, Half4,

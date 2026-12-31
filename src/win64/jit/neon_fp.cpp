@@ -37,7 +37,8 @@ enum Format : U {
     division = signal_quiet_nan,
     // These tags are disjoint by operation. FMA needs the sign of
     // the product relative to the addend for tininess after rounding.
-    multiply = order_132, opposite_first = signal_quiet_nan, alternating = integer64
+    multiply = order_132, opposite_first = signal_quiet_nan, alternating = integer64,
+    truncate_packed = order_132
 };
 
 U descriptor(const Decoded& d) {
@@ -87,6 +88,9 @@ U descriptor(const Decoded& d) {
     if (d.variant == 0xf3e6) tag |= from_integer | binary64;
     if (op == 0x5a) tag |= change_precision;
     if (op == 0x2c || op == 0x2d) tag |= d.mmx() ? packed_integer : to_integer;
+    if ((tag & packed_integer) &&
+        (d.variant == 0x66e6 || d.variant == 0xf35b || (d.mmx() && op == 0x2c)))
+        tag |= truncate_packed;
     // The integer operand can be one 64-bit scalar or two packed
     // dwords in a single MMX register. Ignore REX.W on packed forms.
     if (d.mmx() || (d.rex_w && (tag & scalar) && !(tag & fused))) tag |= integer64;
@@ -178,27 +182,35 @@ void multiply_add(Code& a, const Decoded& d, U tag) {
     }
 }
 
-// FCVTZS saturates on ARM, whereas x86 supplies INT32_MIN. Track FPSR
-// independently for each lane so that an invalid rounded lane suppresses
-// its own inexact indication without losing precision from other lanes.
-void packed_convert(Code& a, const Decoded& d, U tag, U half) {
-    const bool wide = tag & binary64;
-    const U count = wide || d.mmx() ? 2 : 4;
-    const U format = wide ? 1u << 22 : 0;
-    const bool truncate = d.variant == 0x66e6 || d.variant == 0xf35b ||
-                          (d.mmx() && (d.variant & 255) == 0x2c);
-    for (U lane = 0; lane < count; ++lane) {
-        const U index = (2 * lane + 1) << (wide ? 3 : 2);
-        a.emit(0xd51b443f); // MSR FPSR,xzr
-        a.emit(0x5e000422 | (index << 16)); // DUP s2/d2,v1[lane]
-        if (!truncate) a.emit(0x1e274042 | format); // FRINTX s2,s2
-        a.emit(0x1e380049 | format); // FCVTZS w9,s2
-        a.emit(0xd53b4430); // MRS x16,FPSR
-        a.emit(0x7200021f); // TST w16,#1
-        a.emit(0x1a891189); // CSEL w9,w12,w9,ne
-        a.emit(0x1a9011b0); // CSEL w16,w13,w16,ne
-        a.emit(0x2a1001ef); // ORR w15,w15,w16
-        a.mem(0xb9000000,9,31,4 * (count * half + lane),4);
+// Vector packed FP-to-int32 conversion (CVTTPS2DQ/CVTPS2DQ/CVTTPD2DQ/CVTPD2DQ
+// and MMX equivalents). Normal in-range lanes run purely in NEON without
+// per-lane MSR/MRS FPSR serialization. If any lane raises IOC or (for doubles)
+// overflows int32, commit_fp runs an exact integer-only per-lane fixup that
+// substitutes 0x80000000 and suppresses inexact on invalid lanes.
+void packed_convert(Code& a, U tag, U half) {
+    const bool wide = (tag & binary64) != 0;
+    const bool truncate = (tag & truncate_packed) != 0;
+    if (!wide) {
+        if (!truncate) {
+            a.emit(0x6e219820u); // FRINTX v0.4S, v1.4S
+            a.emit(0x4ea1b800u); // FCVTZS v0.4S, v0.4S
+        } else {
+            a.emit(0x4ea1b820u); // FCVTZS v0.4S, v1.4S
+        }
+        a.mem(0x3d800000u, 0, 31, 16 * half, 16);
+    } else {
+        if (!truncate) a.emit(0x6e619821u); // FRINTX v1.2D, v1.2D
+        a.emit(0x4ee1b820u); // FCVTZS v0.2D, v1.2D
+        a.emit(0x0ea12802u); // XTN    v2.2S, v0.2D
+        a.emit(0x0f20a443u); // SXTL   v3.2D, v2.2S (SSHLL #0)
+        // Check that every int64 lane round-trips cleanly through int32.
+        if (half == 0) {
+            a.emit(0x6ee08c65u); // CMEQ v5.2D, v3.2D, v0.2D
+        } else {
+            a.emit(0x6ee08c63u); // CMEQ v3.2D, v3.2D, v0.2D
+            a.emit(0x4e231ca5u); // AND  v5.16B, v5.16B, v3.16B
+        }
+        a.mem(0xfd000000u, 2, 31, 8 * half, 8);
     }
 }
 
@@ -300,6 +312,88 @@ template<class T> T bits(const Byte* src) {
     T value;
     std::memcpy(&value,src,sizeof(value));
     return value;
+}
+
+// Pure-integer exact IEEE-754 -> int32 conversion used only when hardware
+// reports IOC or a double->int32 range overflow, preserving exact x86
+// indefinite (0x80000000) and per-lane IE/PE exception semantics.
+template<class T>
+unsigned packed_integer_fixup(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
+    constexpr unsigned frac_bits = sizeof(T) == 4 ? 23 : 52;
+    constexpr int bias = sizeof(T) == 4 ? 127 : 1023;
+    constexpr unsigned exp_mask = sizeof(T) == 4 ? 0xffu : 0x7ffu;
+    constexpr T sign_bit = T{1} << (8 * sizeof(T) - 1);
+    constexpr T frac_mask = (T{1} << frac_bits) - 1;
+    const unsigned source = (tag >> 8) & 15;
+    const bool truncate = (tag & truncate_packed) != 0;
+    const unsigned mode = truncate ? 3u : ((cpu->mxcsr >> 13) & 3u);
+    const bool daz = (cpu->mxcsr & 64) != 0;
+    const unsigned count = (tag & integer64) ? 2u :
+                           (tag & binary64) ? (tag & ymm ? 4u : 2u) :
+                           (tag & ymm ? 8u : 4u);
+    unsigned raised = 0;
+    for (unsigned lane = 0; lane < count; ++lane) {
+        const unsigned off = lane * sizeof(T);
+        const Byte* src = (tag & memory_operand) ? f->vector_scratch + off :
+                          (off < 16 ? cpu->xmm[source] : cpu->ymm_hi[source]) + (off & 15);
+        const T raw = bits<T>(src);
+        const bool neg = (raw & sign_bit) != 0;
+        const unsigned exp = static_cast<unsigned>((raw >> frac_bits) & exp_mask);
+        const T frac = raw & frac_mask;
+        auto put_lane = [&](U v) { std::memcpy(result + 4 * lane, &v, 4); };
+
+        if (exp == exp_mask) {
+            raised |= 1;
+            put_lane(0x80000000u);
+            continue;
+        }
+        if (exp == 0 && (frac == 0 || daz)) {
+            put_lane(0);
+            continue;
+        }
+        const T sig = exp == 0 ? frac : (T{1} << frac_bits) | frac;
+        const int power = (exp == 0 ? 1 : static_cast<int>(exp)) - bias - static_cast<int>(frac_bits);
+        std::uint64_t mag = 0;
+        bool inexact = false;
+        const std::uint64_t limit = neg ? 0x80000000ULL : 0x7fffffffULL;
+        if (power >= 0) {
+            if (power >= 32 || (static_cast<std::uint64_t>(sig) << power) > limit) {
+                raised |= 1;
+                put_lane(0x80000000u);
+                continue;
+            }
+            mag = static_cast<std::uint64_t>(sig) << power;
+        } else {
+            const unsigned shift = static_cast<unsigned>(-power);
+            const std::uint64_t usig = static_cast<std::uint64_t>(sig);
+            mag = shift >= 64 ? 0ULL : (usig >> shift);
+            const std::uint64_t rem = shift >= 64 ? usig : (usig & ((1ULL << shift) - 1));
+            if (rem != 0) {
+                inexact = true;
+                bool inc = false;
+                if (mode == 0) {
+                    if (shift < 64) {
+                        const std::uint64_t half_bit = 1ULL << (shift - 1);
+                        inc = rem > half_bit || (rem == half_bit && (mag & 1ULL));
+                    }
+                } else if (mode == 1) {
+                    inc = neg;
+                } else if (mode == 2) {
+                    inc = !neg;
+                }
+                if (inc) ++mag;
+            }
+            if (mag > limit) {
+                raised |= 1;
+                put_lane(0x80000000u);
+                continue;
+            }
+        }
+        if (inexact) raised |= 32;
+        const U out = neg ? static_cast<U>(0u - static_cast<U>(mag)) : static_cast<U>(mag);
+        put_lane(out);
+    }
+    return raised;
 }
 
 template<class T> constexpr bool subnormal(T value) {
@@ -642,11 +736,6 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
         a.extract(15,13,1,15); // FTZ
         a.rr(0x2a000000,15,15,14); // intermediate output FTZ or next input DAZ
     }
-    if (tag & packed_integer) {
-        a.imm(12,0x80000000u);
-        a.imm(13,1);
-        a.imm(15,0);
-    }
     for (U half = 0; half < (tag & ymm ? 2u : 1u); ++half) {
         const bool memory = !narrow && (tag & memory_operand);
         const U source = memory ? frame : cpu;
@@ -685,7 +774,7 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
             continue;
         }
         if (tag & packed_integer) {
-            packed_convert(a,d,tag,half);
+            packed_convert(a,tag,half);
             continue;
         }
         if (tag & horizontal) {
@@ -709,8 +798,14 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
         else a.mem(0x3d800000,select || (tag & (scalar | fused)) ? 2 : 0,31,16 * half,16);
     }
     if (is_dot) dot_add(a,tag,cpu,frame);
-    if (tag & packed_integer) a.mov(3,15);
-    else a.emit(0xd53b4423); // MRS x3,FPSR
+    a.emit(0xd53b4423); // MRS x3,FPSR
+    if ((tag & packed_integer) && (tag & binary64)) {
+        // Set bit 0 (IOC) if any double lane overflowed int32 range.
+        a.emit(0x6eb1a8a3u); // UMINV s3, v5.4S
+        a.emit(0x1e260069u); // FMOV  w9, s3
+        a.add_imm(9, 9, 1, false); // w9 = 0 if all fit (0xffffffff+1), else 1
+        a.rr(0x2a000000u, 3, 3, 9); // ORR x3, x3, x9
+    }
     a.emit(0xd51b440a); // MSR FPCR,x10
     a.emit(0xd51b442b); // MSR FPSR,x11
     a.mov(0,frame);
@@ -754,6 +849,10 @@ void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) no
         raised |= tag & binary64 ? dot_status<Va>(f,cpu,tag,result,underflow) :
                                    dot_status<U>(f,cpu,tag,result,underflow);
     } else if (tag & packed_integer) {
+        if (fpsr & 1) {
+            raised = (tag & binary64) ? packed_integer_fixup<Va>(f, cpu, tag, result)
+                                      : packed_integer_fixup<U>(f, cpu, tag, result);
+        }
         if (tag & binary64) {
             const unsigned bytes = tag & ymm ? 16 : 8;
             std::memset(result + bytes,0,32 - bytes);

@@ -177,7 +177,8 @@ bool HotServices::math(Runtime& r, GuestThread& t) {
 }
 
 Runtime::HotService HotServices::find(std::string_view library, std::string_view name) {
-    struct Entry { std::string_view name; Runtime::HotService service; };
+    using Hot = Runtime::HotService;
+    struct Entry { std::string_view name; Hot::Handler service; };
     static constexpr Entry system[]{
         {"EnterCriticalSection",synchronize<Op::EnterSection,false>},
         {"LeaveCriticalSection",synchronize<Op::LeaveSection,false>},
@@ -218,14 +219,30 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         {"strncmp",compare<std::uint8_t,true>},{"wcsncmp",compare<std::uint16_t,true>},
         {"_errno",error_cell},
     };
-    const auto lookup = [&](std::span<const Entry> entries) -> Runtime::HotService {
+    const auto lookup = [&](std::span<const Entry> entries) -> Hot::Handler {
         const auto it = std::ranges::find(entries,name,&Entry::name);
         return it == entries.end() ? nullptr : it->service;
     };
-    if (library == "kernel32.dll" || library == "kernelbase.dll" || library == "ntdll.dll") return lookup(system);
-    if (library != "ucrtbase.dll" && library != "msvcrt.dll" && !library.starts_with("vcruntime140")) return nullptr;
-    if (const auto service = lookup(crt_names)) return service;
-    return crt::math_export(name) ? math : nullptr;
+    if (library == "user32.dll" &&
+        (name == "PeekMessageW" || name == "PeekMessageA" || name == "GetMessageW" ||
+         name == "GetMessageA" || name == "DispatchMessageW" || name == "DispatchMessageA")) {
+        return {.ordinary = [](Runtime& r, Call& c, std::string_view op) {
+            return r.gui_.dispatch(op,c,true);
+        }};
+    }
+    if ((library == "kernel32.dll" || library == "kernelbase.dll") &&
+        (name == "SetFilePointer" || name == "SetFilePointerEx")) {
+        return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
+            if (const auto index = r.process_.standard_stream(c.arg(0))) return r.file_api_.stream(op,c,*index);
+            return r.file_api_.dispatch(op,c);
+        }};
+    }
+    if (library == "kernel32.dll" || library == "kernelbase.dll" || library == "ntdll.dll")
+        return {.handler = lookup(system)};
+    if (library != "ucrtbase.dll" && library != "msvcrt.dll" && !library.starts_with("vcruntime140")) return {};
+    if (const auto service = lookup(crt_names)) return {.handler = service};
+    if (const auto scalar = crt::bind_scalar(name)) return {.scalar = scalar};
+    return {.handler = crt::math_export(name) ? math : nullptr};
 }
 
 } // namespace transmute::win64

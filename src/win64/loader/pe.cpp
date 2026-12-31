@@ -96,13 +96,21 @@ private:
     // into an unbounded allocation.
     std::size_t name_budget_ = 32u << 20;
     bool il_only_ = false;
+    // headers() finishes sorting and validating non-overlapping sections
+    // before the first lookup. The vector is immutable from then on.
+    mutable const pe::PeSection* last_section_{};
 
     const pe::PeSection& section(Va rva, Va size, string_view what) const {
+        if (const auto* s = last_section_; s && rva >= s->rva && rva - s->rva < extent(*s) &&
+            contains(extent(*s), rva - s->rva, size)) return *s;
         auto after = std::upper_bound(h_.sections.begin(), h_.sections.end(), rva,
             [](Va address, const auto& s) { return address < s.rva; });
         if (after != h_.sections.begin()) {
             const auto& s = *std::prev(after);
-            if (contains(extent(s), rva - s.rva, size)) return s;
+            if (contains(extent(s), rva - s.rva, size)) {
+                last_section_ = &s;
+                return s;
+            }
         }
         fail(std::string(what) + " outside mapped section");
     }
@@ -363,7 +371,7 @@ void PeReader::imports(bool delayed) {
                 item.ordinal = static_cast<Ordinal>(target);
             } else {
                 if (target > 0x7fffffffu) fail("invalid import name RVA");
-                bytes(target, 2, "import hint");
+                item.hint = number<Ordinal>(bytes(target, 2, "import hint"));
                 item.symbol = name(target + 2, "import symbol");
             }
             image_.imports_.push_back(std::move(item));
@@ -430,6 +438,9 @@ void PeReader::exports() {
     }
     std::erase_if(out, [](const auto& e) { return !e.rva && e.forwarder.empty(); });
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+    // Ordinal-only entries sort before the PE name table. Aliases have
+    // their own entry even when two names select the same ordinal.
+    image_.first_named_ = out.size() - named;
     for (std::size_t i = 1; i < out.size(); ++i)
         if (!out[i].name.empty() && out[i - 1].name == out[i].name) fail("duplicate export name");
 }
@@ -542,13 +553,18 @@ PeImage PeImage::load(const std::filesystem::path& path) {
     return parse(file);
 }
 
-const PeExport* PeImage::find_export(string_view name, Ordinal ordinal) const {
+const PeExport* PeImage::find_export(string_view name, Ordinal ordinal, std::optional<Ordinal> hint) const {
     if (name.empty()) {
         for (const auto& e : exports_)
             if (e.ordinal == ordinal) return &e;
         return nullptr;
     }
-    const auto it = std::lower_bound(exports_.begin(), exports_.end(), name,
+    if (first_named_ >= exports_.size()) return nullptr;
+    if (hint && *hint < exports_.size() - first_named_) {
+        const auto& candidate = exports_[first_named_ + *hint];
+        if (candidate.name == name) return &candidate;
+    }
+    const auto it = std::lower_bound(exports_.begin() + first_named_, exports_.end(), name,
         [](const auto& e, string_view n) { return e.name < n; });
     return it != exports_.end() && it->name == name ? &*it : nullptr;
 }
@@ -585,6 +601,13 @@ void PeImage::map(Memory& memory, Va base) const {
 
 void PeImage::bind(Memory& memory, Va base, const ImportResolver& resolve,
                    const ModuleResolver& eager_delay) const {
+    bind_imports(memory, base, [&](const PeImport& item) {
+        return resolve(item.dll, item.symbol, item.ordinal);
+    }, eager_delay);
+}
+
+void PeImage::bind_imports(Memory& memory, Va base, const std::function<Va(const PeImport&)>& resolve,
+                           const ModuleResolver& eager_delay) const {
     check_base(base, size_);
     std::map<Rva, Va> patches;
     std::map<Va, unsigned> pages;
@@ -603,7 +626,7 @@ void PeImage::bind(Memory& memory, Va base, const ImportResolver& resolve,
                 patch(item.module_handle_rva, handle);
             }
         }
-        const auto value = resolve(item.dll, item.symbol, item.ordinal);
+        const auto value = resolve(item);
         if (!value) {
             const auto symbol = item.symbol.empty() ? "#" + std::to_string(item.ordinal) : item.symbol;
             fail("unresolved import " + item.dll + "!" + symbol);

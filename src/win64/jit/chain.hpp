@@ -20,12 +20,16 @@ inline std::size_t link_index(Va pc) noexcept {
     return (pc ^ (pc >> 11)) & (fast_table_size - 1);
 }
 
+// FastLink::flags and ChainContext::first_flags.
+constexpr std::uint32_t link_needs_rflags = 1;
+constexpr std::uint32_t link_guest_code = 2; // retired instructions also count as guest-generated
+
 struct FastLink {
     Va pc{};
     const void* entry{};
     Va revision{};
     std::uint32_t length{};
-    std::uint32_t flags{}; // bit 0 = needs_rflags
+    std::uint32_t flags{};
 };
 static_assert(sizeof(FastLink) == 32);
 static_assert(offsetof(FastLink, pc) == 0);
@@ -63,6 +67,7 @@ struct ChainContext {
     Va tlb_tag_hi{};              // +120
     SlowLoadFn slow_load{};       // +128
     SlowStoreFn slow_store{};     // +136
+    Va guest_insns{};             // +144, the part of total_insns from link_guest_code blocks
 };
 static_assert(offsetof(ChainContext, state) == 0);
 static_assert(offsetof(ChainContext, table) == 32);
@@ -79,6 +84,7 @@ static_assert(offsetof(ChainContext, write_tlb) == 112);
 static_assert(offsetof(ChainContext, tlb_tag_hi) == 120);
 static_assert(offsetof(ChainContext, slow_load) == 128);
 static_assert(offsetof(ChainContext, slow_store) == 136);
+static_assert(offsetof(ChainContext, guest_insns) == 144);
 
 using ChainRunner = void (*)(Cpu*, Frame*, ChainContext*);
 

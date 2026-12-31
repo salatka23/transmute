@@ -101,5 +101,7 @@ bool ends_block(const Decoded& d);
 bool ends_block(const Decoded& d, bool private_rx);
 // `ordered` emits TSO-preserving LDAPR/STLR for guest memory accesses.
 std::vector<std::uint32_t> lower(std::span<const Decoded> block, bool linked=false, bool ordered=false);
+void lower_into(std::span<const Decoded> block, std::vector<std::uint32_t>& out,
+                bool linked=false, bool ordered=false);
 
 } // namespace transmute::win64::jit

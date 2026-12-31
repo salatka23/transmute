@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 #pragma STDC FENV_ACCESS ON
 
@@ -170,6 +171,47 @@ unsigned classify(T x) {
     return neg ? 8 : 256;
 }
 
+Va finish_math(Call& c,GuestThread& t,Streams& streams,Va result,bool single,bool is_unary) {
+    const int flags=std::fetestexcept(FE_INVALID|FE_DIVBYZERO|FE_OVERFLOW);
+    unsigned error=errno==EDOM || (flags&FE_INVALID) ? 33 :
+        errno==ERANGE || (flags&(FE_DIVBYZERO|FE_OVERFLOW)) ? 34 : 0;
+    if (!error && c.legacy_crt && is_unary && (single ? std::isnan(c.fp<float>(0)) : std::isnan(c.fp<double>(0))))
+        error=33; // these libraries report a NaN argument
+    if (error) c.memory.write<unsigned>(streams.dispatch("_errno",c,t.cpu.gs_base).value(),error);
+    return result;
+}
+
+template<class T>
+void apply_unary(Call& c,T (*fn)(T)) {
+    const auto x=c.fp<T>(0);
+    // The host's default NaN loses the sign and the payload.
+    c.return_float(std::isnan(x) ? x+x : fn(x));
+}
+
+template<class T,auto fn>
+Va invoke_scalar(Call& c,GuestThread& t,Streams& streams) {
+    FloatingEnvironment env(t.cpu.mxcsr);
+    constexpr bool is_unary=std::is_invocable_v<decltype(fn),T>;
+    if constexpr (is_unary) apply_unary(c,fn);
+    else if constexpr (std::is_invocable_v<decltype(fn),T,T>) c.return_float(fn(c.fp<T>(0),c.fp<T>(1)));
+    else c.return_float(fn(c.fp<T>(0),c.fp<T>(1),c.fp<T>(2)));
+    return finish_math(c,t,streams,0,std::is_same_v<T,float>,is_unary);
+}
+
+// Generate the bindings from the same tables as the ordinary CRT path.
+template<class T,auto& ops,std::size_t... I>
+Scalar bind_table(Name name,std::index_sequence<I...>) {
+    static constexpr Operation<Scalar> bound[]{{ops[I].name,invoke_scalar<T,ops[I].fn>}...};
+    return lookup(name,bound);
+}
+
+template<class T>
+Scalar bind_operation(Name name) {
+    if (name=="fma") return invoke_scalar<T,static_cast<T(*)(T,T,T)>(std::fma)>;
+    if (auto fn=bind_table<T,unary<T>>(name,std::make_index_sequence<std::size(unary<T>)>{})) return fn;
+    return bind_table<T,binary<T>>(name,std::make_index_sequence<std::size(binary<T>)>{});
+}
+
 template<class T>
 Va calculate(Name name, Call& c) {
     const auto x=c.fp<T>(0);
@@ -190,11 +232,7 @@ Va calculate(Name name, Call& c) {
         if (wide) return static_cast<Va>(static_cast<std::int64_t>(y));
         return static_cast<unsigned>(static_cast<std::int32_t>(y));
     }
-    if (auto fn=lookup(name,unary<T>)) {
-        // The host's default NaN loses the sign and the payload.
-        if (std::isnan(x)) c.return_float(x+x);
-        else c.return_float(fn(x));
-    }
+    if (auto fn=lookup(name,unary<T>)) apply_unary(c,fn);
     else if (auto fn=lookup(name,binary<T>)) c.return_float(fn(x,c.fp<T>(1)));
     else if (name=="ldexp" || name=="scalbn") c.return_float(std::ldexp(x,static_cast<int>(c.arg(1))));
     else if (name=="_chgsign") c.return_float(-x);
@@ -221,6 +259,12 @@ Va calculate(Name name, Call& c) {
 
 } // namespace
 
+Scalar bind_scalar(Name name) {
+    if (name.ends_with('f') && name!="modf") return bind_operation<float>(name.substr(0,name.size()-1));
+    if (std::ranges::find(long_double,name)!=std::end(long_double)) name.remove_suffix(1);
+    return bind_operation<double>(name);
+}
+
 bool math_export(Name name) {
     return scalar(name) || (name.ends_with('f') && scalar(name.substr(0,name.size()-1))) ||
            std::ranges::find(conversions,name)!=std::end(conversions) ||
@@ -239,13 +283,7 @@ std::optional<Va> math(Name name,Call& c,GuestThread& t,Streams& streams) {
     if (!scalar(name) && name!="__std_smf_hypot3") return std::nullopt;
     FloatingEnvironment env(t.cpu.mxcsr);
     const auto result=single ? calculate<float>(name,c) : calculate<double>(name,c);
-    const int flags=std::fetestexcept(FE_INVALID|FE_DIVBYZERO|FE_OVERFLOW);
-    unsigned error=errno==EDOM || (flags&FE_INVALID) ? 33 :
-        errno==ERANGE || (flags&(FE_DIVBYZERO|FE_OVERFLOW)) ? 34 : 0;
-    if (!error && c.legacy_crt && lookup(name,unary<double>) && (single ? std::isnan(c.fp<float>(0)) : std::isnan(c.fp<double>(0))))
-        error=33; // these libraries report a NaN argument
-    if (error) c.memory.write<unsigned>(streams.dispatch("_errno",c,t.cpu.gs_base).value(),error);
-    return result;
+    return finish_math(c,t,streams,result,single,c.legacy_crt && lookup(name,unary<double>));
 }
 
 } // namespace transmute::win64::crt
