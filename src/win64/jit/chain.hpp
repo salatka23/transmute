@@ -24,8 +24,12 @@ inline std::size_t link_index(Va pc) noexcept {
 constexpr std::uint32_t link_needs_rflags = 1;
 constexpr std::uint32_t link_guest_code = 2; // retired instructions also count as guest-generated
 
+// An empty slot must not match any branch target, including zero. Targets are
+// checked to be canonical before a lookup.
+constexpr Va empty_link = Va{1} << 63;
+
 struct FastLink {
-    Va pc{};
+    Va pc{empty_link};
     const void* entry{};
     Va revision{};
     std::uint32_t length{};
@@ -54,37 +58,41 @@ struct ChainContext {
     ChainState state{};      // +0..31 (x28 points here)
     const FastLink* table{};      // +32
     const std::atomic<Va>* rev{}; // +40
-    Va service_limit{};           // +48
+    // The revision that each direct entry was last validated for, or zero.
+    const Va* direct_revisions{}; // +48
+    // Every block leaves its retired instructions and one hop here, on both
+    // the dispatcher and the direct path. The difference to the values at
+    // entry is therefore the exact count of a chain, including a failed exit.
     Va remaining{};               // +56
     Va hops{};                    // +64
-    Va total_insns{};             // +72
-    Va total_blocks{};            // +80
-    const void* first_entry{};    // +88
-    std::uint32_t first_flags{};  // +96
-    std::uint32_t pad{};          // +100
-    TlbEntry* read_tlb{};         // +104
-    TlbEntry* write_tlb{};        // +112
-    Va tlb_tag_hi{};              // +120
-    SlowLoadFn slow_load{};       // +128
-    SlowStoreFn slow_store{};     // +136
-    Va guest_insns{};             // +144, the part of total_insns from link_guest_code blocks
+    Va service_limit{};           // +72
+    const void* first_entry{};    // +80
+    std::uint32_t first_flags{};  // +88
+    std::uint32_t pad{};          // +92
+    TlbEntry* read_tlb{};         // +96
+    TlbEntry* write_tlb{};        // +104
+    Va tlb_tag_hi{};              // +112
+    SlowLoadFn slow_load{};       // +120
+    SlowStoreFn slow_store{};     // +128
+    Va guest_insns{};             // +136, retired by link_guest_code blocks
+    Va guest_start{};             // +144, `remaining` when the dispatcher last entered such a block
 };
 static_assert(offsetof(ChainContext, state) == 0);
 static_assert(offsetof(ChainContext, table) == 32);
 static_assert(offsetof(ChainContext, rev) == 40);
-static_assert(offsetof(ChainContext, service_limit) == 48);
+static_assert(offsetof(ChainContext, direct_revisions) == 48);
 static_assert(offsetof(ChainContext, remaining) == 56);
 static_assert(offsetof(ChainContext, hops) == 64);
-static_assert(offsetof(ChainContext, total_insns) == 72);
-static_assert(offsetof(ChainContext, total_blocks) == 80);
-static_assert(offsetof(ChainContext, first_entry) == 88);
-static_assert(offsetof(ChainContext, first_flags) == 96);
-static_assert(offsetof(ChainContext, read_tlb) == 104);
-static_assert(offsetof(ChainContext, write_tlb) == 112);
-static_assert(offsetof(ChainContext, tlb_tag_hi) == 120);
-static_assert(offsetof(ChainContext, slow_load) == 128);
-static_assert(offsetof(ChainContext, slow_store) == 136);
-static_assert(offsetof(ChainContext, guest_insns) == 144);
+static_assert(offsetof(ChainContext, service_limit) == 72);
+static_assert(offsetof(ChainContext, first_entry) == 80);
+static_assert(offsetof(ChainContext, first_flags) == 88);
+static_assert(offsetof(ChainContext, read_tlb) == 96);
+static_assert(offsetof(ChainContext, write_tlb) == 104);
+static_assert(offsetof(ChainContext, tlb_tag_hi) == 112);
+static_assert(offsetof(ChainContext, slow_load) == 120);
+static_assert(offsetof(ChainContext, slow_store) == 128);
+static_assert(offsetof(ChainContext, guest_insns) == 136);
+static_assert(offsetof(ChainContext, guest_start) == 144);
 
 using ChainRunner = void (*)(Cpu*, Frame*, ChainContext*);
 

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -170,8 +171,32 @@ public:
         if (delta < -(1 << 25) || delta >= (1 << 25)) throw std::logic_error("A64 unconditional branch distance");
         words.at(at) |= static_cast<U>(delta) & 0x03ffffffu;
     }
+    // Conditional compares. If cond holds, NZCV is that of rn - operand,
+    // otherwise it is the given constant (N=8, Z=4, C=2, V=1).
+    void ccmp(U rn, U rm, U nzcv, U cond) {
+        emit(0xfa400000u | (rm << 16) | (cond << 12) | (rn << 5) | nzcv);
+    }
+    void ccmp_imm(U rn, U imm5, U nzcv, U cond) {
+        if (imm5 >= 32) throw std::logic_error("A64 ccmp immediate");
+        emit(0xfa400800u | (imm5 << 16) | (cond << 12) | (rn << 5) | nzcv);
+    }
+    void ldr_index(U rt, U rn, U rm) { emit(0xf8607800u | (rm << 16) | (rn << 5) | rt); } // [rn, rm, lsl #3]
     void call(U reg) { calls_helper = true; emit(0xd63f0000 | (reg << 5)); }
     void ret() { emit(0xd65f03c0); }
+    void br(U reg) { emit(0xd61f0000 | (reg << 5)); }
 };
+
+inline constexpr std::uint32_t nop = 0xd503201fu;
+
+// Encodings for patching a published branch. The distance is in words, and
+// no value means that the target is out of range (128 MiB and 1 MiB).
+inline std::optional<std::uint32_t> branch_to(std::int64_t distance) {
+    if (distance < -(1 << 25) || distance >= (1 << 25)) return {};
+    return 0x14000000u | (static_cast<std::uint32_t>(distance) & 0x03ffffffu);
+}
+inline std::optional<std::uint32_t> branch_to(std::uint32_t cond, std::int64_t distance) {
+    if (distance < -(1 << 18) || distance >= (1 << 18)) return {};
+    return 0x54000000u | ((static_cast<std::uint32_t>(distance) & 0x7ffffu) << 5) | cond;
+}
 
 } // namespace transmute::win64::a64

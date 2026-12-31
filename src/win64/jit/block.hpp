@@ -95,13 +95,68 @@ struct ChainState {
 // A self-contained loop or standalone entry starts with an ARM64 prologue.
 inline constexpr std::uint32_t chain_meta_magic = 0x54e00000u;
 inline constexpr std::uint32_t chain_meta_needs_rflags = 1u;
+inline constexpr std::uint32_t chain_meta_direct = 2u;
+inline constexpr std::uint32_t chain_meta_site_lookup = 4u;
+inline constexpr std::uint32_t chain_meta_options = chain_meta_direct | chain_meta_site_lookup;
+inline constexpr std::uint32_t chain_meta_exit_shift = 4u; // two bits, the number of direct exits
+
+// How linked blocks reach each other without the shared dispatcher. The
+// environment turns either off for measurement, separated by commas:
+// TRANSMUTE_WIN64_OPT=nodirect,nositeic
+struct LinkOptions {
+    bool direct{true};      // patched branches for constant JMP and Jcc targets
+    bool site_lookup{true}; // a link table lookup at each indirect JMP and CALL
+    std::uint32_t meta() const {
+        return (direct ? chain_meta_direct : 0u) | (site_lookup ? chain_meta_site_lookup : 0u);
+    }
+};
+const LinkOptions& link_options() noexcept;
+
+// An exit to a constant guest PC. Offsets are bytes from the start of the
+// published code. The owner may patch a branch to the target's direct entry
+// over `offset`. If that is a B.cond which cannot reach it, the NOP at
+// `fallback_offset`, where the B.cond leads, takes an unconditional branch.
+// Unpatched, both store the guest PC and return to the dispatcher.
+struct DirectExit {
+    Va target{};
+    std::uint32_t offset{};
+    std::uint32_t fallback_offset{};
+    bool conditional{};
+};
+
+// With either option on, linked code starts with a direct entry that does the
+// dispatcher's checks and accounting for the previous block (retired count in
+// x0) and then falls into the block. A failed check changes nothing. It stores
+// the block's own PC and returns to the dispatcher in x30, as if the previous
+// block had exited there. The direct entry never materializes deferred flags.
+inline constexpr std::size_t direct_entry_words = 14;
+// MOVZ x13, #index. The entry is dead until index names a slot of
+// ChainContext::direct_revisions that holds the current code revision.
+inline constexpr std::size_t direct_index_word = 2;
+// A block that ignores the incoming flags has this many NOPs to skip.
+inline constexpr std::size_t direct_entry_padding = 2;
+
+// The parts of linked words. Exits follow the code and are never published.
+struct LinkedBlock {
+    std::span<const std::uint32_t> code;
+    bool needs_rflags{}, direct_entry{};
+    std::array<DirectExit,2> exits{};
+    unsigned exit_count{};
+};
+bool has_chain_meta(std::span<const std::uint32_t> words) noexcept;
+LinkedBlock linked_block(std::span<const std::uint32_t> words);
+// False for persistent words lowered under other link options.
+bool matches_link_options(std::span<const std::uint32_t> words) noexcept;
 
 bool supported(const Decoded& d);
 bool ends_block(const Decoded& d);
 bool ends_block(const Decoded& d, bool private_rx);
 // `ordered` emits TSO-preserving LDAPR/STLR for guest memory accesses.
-std::vector<std::uint32_t> lower(std::span<const Decoded> block, bool linked=false, bool ordered=false);
+// `guest` marks code from guest allocations. Direct entries and lookups never
+// cross between it and image code, which are counted apart.
+std::vector<std::uint32_t> lower(std::span<const Decoded> block, bool linked=false, bool ordered=false,
+                                 bool guest=false);
 void lower_into(std::span<const Decoded> block, std::vector<std::uint32_t>& out,
-                bool linked=false, bool ordered=false);
+                bool linked=false, bool ordered=false, bool guest=false);
 
 } // namespace transmute::win64::jit

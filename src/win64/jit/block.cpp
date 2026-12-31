@@ -1,5 +1,6 @@
 #include "win64/jit/integer.hpp"
 #include "win64/jit/block.hpp"
+#include "win64/jit/chain.hpp"
 #include "win64/jit/neon.hpp"
 #include "win64/jit/loop.hpp"
 #include "win64/x64/x87.hpp"
@@ -9,6 +10,7 @@
 #include <array>
 #include <bit>
 #include <cstdlib>
+#include <string_view>
 #include <utility>
 
 namespace transmute::win64::jit {
@@ -282,6 +284,12 @@ class Emitter : public IntegerCode {
     std::vector<VecSlowSite> vec_slow_sites;
     std::vector<std::size_t> vec_bl_sites;
 
+    // The final branch of a linked block may leave without the dispatcher.
+    bool direct_exit{}, site_exit{};
+    bool guest_code{};
+    std::vector<DirectExit> exits;
+    std::size_t direct_miss{};
+
     bool islands{};
     // LDAPR/STLR keep x86 TSO between guest threads (see Memory::ordered).
     bool ordered_memory{};
@@ -301,6 +309,9 @@ class Emitter : public IntegerCode {
         clear_bounded(slow_sites, 256);
         clear_bounded(vec_slow_sites, 256);
         clear_bounded(vec_bl_sites, 256);
+        direct_exit = site_exit = false;
+        exits.clear();
+        direct_miss = 0;
         islands = false;
         ordered_memory = ordered;
         retired = 0;
@@ -1934,7 +1945,7 @@ private:
                 imm(rhs, d.next);
                 push(rhs, 8);
             }
-            store(lhs, cpu, rip_at);
+            if (!site_exit) store(lhs, cpu, rip_at);
             break;
         case Op::Ret:
             pop(result, 8, d.src.imm, Rsp, true);
@@ -2037,9 +2048,98 @@ private:
         }
     }
 
+    // See direct_entry_words. x0 is the retired count of the previous block
+    // and x30 returns to the dispatcher. All checks merge into one branch.
+    void emit_direct_entry(std::size_t length) {
+        const auto start = mark();
+        if (needs_rflags) {
+            load(14, chain_state, offsetof(ChainState, flag_tag));
+            ldp(9, 10, chain_state, offsetof(ChainContext, remaining));
+        } else {
+            for (std::size_t i = 0; i < direct_entry_padding; ++i) emit(a64::nop);
+        }
+        if (mark() - start != direct_index_word) throw std::logic_error("direct entry layout");
+        emit(0xd280000d); // movz x13, #index
+        if (!needs_rflags) ldp(9, 10, chain_state, offsetof(ChainContext, remaining));
+        ldp(11, 12, chain_state, offsetof(ChainContext, rev));
+        static_assert(offsetof(ChainContext, direct_revisions) == offsetof(ChainContext, rev) + 8);
+        load(11, 11, 0);                                        // a plain load, as in the dispatcher
+        ldr_index(12, 12, 13);
+        rr(0x4b000000, 9, 9, 0);                                // sub x9, x9, x0
+        sub_imm(10, 10, 1);
+        sub_imm(zr, 9, static_cast<U>(length), true, true);     // cmp remaining, #length
+        ccmp_imm(10, 0, 4, 2);                                  // hs: NE if hops are left
+        ccmp(11, 12, 0, 1);                                     // ne: EQ if still validated
+        if (needs_rflags) ccmp_imm(14, 0, 0, 0);                // eq: EQ if no deferred flags
+        direct_miss = mark();
+        emit(0x54000001);                                       // b.ne direct_miss
+        stp(9, 10, chain_state, offsetof(ChainContext, remaining));
+        if (mark() - start != direct_entry_words) throw std::logic_error("direct entry layout");
+    }
+
+    void store_rip(Va pc) {
+        imm(9, pc);
+        store(9, cpu, rip_at);
+    }
+
+    // Leave to constant targets. Guest registers are flushed, x0 and x30 are
+    // set, and nothing below changes NZCV before the branch that tests it.
+    void emit_direct_exit(const Decoded& d) {
+        const auto offset_of = [](std::size_t word) {           // the chain marker is not published
+            return static_cast<std::uint32_t>((word - 1) * sizeof(U));
+        };
+        if (d.op == Op::Jmp) {
+            exits.push_back({d.dst.imm, offset_of(mark()), offset_of(mark() + 1), false});
+            emit(a64::nop);
+            store_rip(d.dst.imm);
+            ret();
+            return;
+        }
+        const U taken = test_condition(d.cc);
+        const auto branch_at = mark();
+        emit(0x54000000 | taken);                               // b.taken
+        exits.push_back({d.next, offset_of(mark()), offset_of(mark() + 1), false});
+        emit(a64::nop);
+        store_rip(d.next);
+        ret();
+        fix19(branch_at, mark());
+        exits.push_back({d.dst.imm, offset_of(branch_at), offset_of(mark()), true});
+        emit(a64::nop);
+        store_rip(d.dst.imm);
+        ret();
+    }
+
+    // Look up the canonical target in lhs and enter it directly. Each site has
+    // its own indirect branch and so its own prediction. The direct entry
+    // checks the revision, the budget and the flags. Every linkable block has
+    // one, at a fixed distance before the entry in its link.
+    void emit_site_lookup() {
+        rr(0x4a400000 | (11u << 10), 12, lhs, lhs);             // eor x12, x21, x21, lsr #11
+        and_mask(12, 12, static_cast<U>(fast_table_bits));
+        load(13, chain_state, offsetof(ChainContext, table));
+        add(13, 13, 12, 5);
+        ldp(14, 16, 13, offsetof(FastLink, pc));
+        load(12, chain_state, offsetof(ChainContext, service_limit));
+        rr(0x6b000000, zr, lhs, 12);                            // cmp target, service_limit
+        ccmp(14, lhs, 0, 3);                                    // lo: EQ if the slot has this target
+        const auto miss = mark();
+        emit(0x54000001);                                       // b.ne miss
+        mem(0xb9400000, 15, 13, offsetof(FastLink, flags), 4);
+        static_assert(link_guest_code == 2);
+        const auto other_kind = mark();
+        emit((guest_code ? 0x36080000u : 0x37080000u) | 15);    // tbz/tbnz w15, #1, miss
+        sub_imm(16, 16, static_cast<U>(direct_entry_words * sizeof(U)));
+        br(16);
+        fix19(miss, mark());
+        fix14(other_kind, mark());
+        store(lhs, cpu, rip_at);
+        ret();
+    }
+
 public:
     struct LongBlock {};
-    void compile(std::span<const Decoded> block, bool linked, bool ordered) {
+    void compile(std::span<const Decoded> block, bool linked, bool ordered, bool guest) {
+        guest_code = guest;
         bool allow_leaf = true;
         bool use_islands = false;
         for (;;) {
@@ -2064,10 +2164,17 @@ public:
         }
         init_reg_cache(block);
 
+        const auto& last = block.back();
         if (linked) {
+            const auto& options = link_options();
+            const bool constant = last.dst.kind == Kind::Imm;
+            direct_exit = options.direct && constant && canonical_address(last.dst.imm) &&
+                (last.op == Op::Jmp || last.op == Op::Jcc);
+            site_exit = options.site_lookup && !constant && (last.op == Op::Jmp || last.op == Op::Call);
             // The marker is part of the serialized block. The dispatcher
             // consumes it before publishing the aligned ARM64 entry.
-            emit(chain_meta_magic | (needs_rflags ? chain_meta_needs_rflags : 0u));
+            emit(chain_meta_magic | (needs_rflags ? chain_meta_needs_rflags : 0u) | options.meta());
+            if (options.meta()) emit_direct_entry(block.size());
         } else {
             // Standalone calls need an AAPCS64 frame, including a private
             // ChainState for a final deferred status computation.
@@ -2111,20 +2218,24 @@ public:
         if (!is_leaf) mov(saved_lr, 30);
 
         for (std::size_t i = 0; i < block.size(); ++i) {
-            instruction(block[i], planned_modes[i]);
+            if (!direct_exit || i + 1 < block.size()) instruction(block[i], planned_modes[i]);
             ++retired;
         }
         // A new lowering may introduce a call that the prepass did not
         // predict. Re-emit with x25 reserved for LR before publishing it.
         if (is_leaf && calls_helper) return false;
         flush_all_gprs(false);
-        if (!branch(block.back().op)) {
-            imm(9, block.back().next);
-            store(9, cpu, rip_at);
-        }
+        if (!branch(last.op)) store_rip(last.next);
         imm(0, retired);
         if (!is_leaf) mov(30, saved_lr);
-        ret();
+        if (direct_exit) emit_direct_exit(last);
+        else if (site_exit) emit_site_lookup();
+        else ret();
+        if (direct_miss) {
+            fix19(direct_miss, mark());
+            store_rip(block.front().rip);
+            ret();
+        }
 
         emit_slow_sites();
         emit_vec_slow_sites();
@@ -2190,6 +2301,13 @@ public:
                 }
             }
         }
+        words[0] |= static_cast<U>(exits.size()) << chain_meta_exit_shift; // none unless linked
+        for (const auto& exit : exits) {
+            emit(static_cast<U>(exit.target));
+            emit(static_cast<U>(exit.target >> 32));
+            emit(exit.offset | (exit.conditional ? 1u : 0u));
+            emit(exit.fallback_offset);
+        }
         return true;
     }
 };
@@ -2199,6 +2317,44 @@ public:
 const X87Entry* x87_entries() noexcept {
     static constexpr auto table = make_x87_entries(std::make_index_sequence<x87::count>{});
     return table.data();
+}
+
+const LinkOptions& link_options() noexcept {
+    static const LinkOptions options = [] {
+        LinkOptions o;
+        const char* v = std::getenv("TRANSMUTE_WIN64_OPT");
+        for (std::string_view rest = v ? v : ""; !rest.empty();) {
+            const auto token = rest.substr(0, rest.find(','));
+            if (token == "nodirect") o.direct = false;
+            else if (token == "nositeic") o.site_lookup = false;
+            rest.remove_prefix(std::min(token.size() + 1, rest.size()));
+        }
+        return o;
+    }();
+    return options;
+}
+
+bool has_chain_meta(std::span<const std::uint32_t> words) noexcept {
+    return words.size() > 1 && (words.front() & 0xffff0000u) == chain_meta_magic;
+}
+
+LinkedBlock linked_block(std::span<const std::uint32_t> words) {
+    const auto meta = words.front();
+    LinkedBlock b;
+    b.needs_rflags = (meta & chain_meta_needs_rflags) != 0;
+    b.direct_entry = (meta & chain_meta_options) != 0;
+    b.exit_count = (meta >> chain_meta_exit_shift) & 3;
+    const auto tail = words.last(4 * b.exit_count);
+    b.code = words.subspan(1, words.size() - 1 - tail.size());
+    for (unsigned i = 0; i < b.exit_count; ++i) {
+        const auto w = tail.subspan(4 * i, 4);
+        b.exits[i] = {w[0] | (Va{w[1]} << 32), w[2] & ~3u, w[3], (w[2] & 1) != 0};
+    }
+    return b;
+}
+
+bool matches_link_options(std::span<const std::uint32_t> words) noexcept {
+    return !has_chain_meta(words) || (words.front() & chain_meta_options) == link_options().meta();
 }
 
 bool supported(const Decoded& d) {
@@ -2247,7 +2403,7 @@ bool ends_block(const Decoded& d, bool private_rx) {
 }
 
 void lower_into(std::span<const Decoded> block, std::vector<std::uint32_t>& out,
-                bool linked, bool ordered) {
+                bool linked, bool ordered, bool guest) {
     if (block.empty()) throw std::logic_error("empty translation");
     // Fast FP loops read guest memory directly with plain loads.
     if (!ordered) {
@@ -2257,13 +2413,13 @@ void lower_into(std::span<const Decoded> block, std::vector<std::uint32_t>& out,
         }
     }
     thread_local Emitter emitter;
-    emitter.compile(block, linked, ordered);
+    emitter.compile(block, linked, ordered, guest);
     out.assign(emitter.words.begin(), emitter.words.end());
 }
 
-std::vector<std::uint32_t> lower(std::span<const Decoded> block, bool linked, bool ordered) {
+std::vector<std::uint32_t> lower(std::span<const Decoded> block, bool linked, bool ordered, bool guest) {
     std::vector<std::uint32_t> out;
-    lower_into(block, out, linked, ordered);
+    lower_into(block, out, linked, ordered, guest);
     return out;
 }
 

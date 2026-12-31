@@ -284,15 +284,18 @@ void Surface::write(Rect r, std::span<const Color> pixels) {
     ++impl_->revision;
     auto* data = static_cast<std::uint8_t*>(CGBitmapContextGetData(impl_->context));
     const auto stride = CGBitmapContextGetBytesPerRow(impl_->context);
-    auto* in = pixels.data();
-    for (auto y = r.top; y < r.bottom; ++y) {
-        auto* p = data + y * stride + r.left * 4;
-        for (auto x = r.left; x < r.right; ++x, p += 4) {
-            auto color = *in++;
-            p[0] = color;
-            p[1] = color >> 8;
-            p[2] = color >> 16;
-            p[3] = 255;
+    // Darwin is little-endian. Force opaque alpha in one packed store
+    // per pixel. memcpy also handles byte-backed presentation frames.
+    const auto* in = std::as_bytes(pixels).data();
+    const auto row = std::size_t(r.right-r.left)*sizeof(Color);
+    const auto bytes = row == stride ? pixels.size_bytes() : row;
+    for (std::size_t offset = 0, y = r.top; offset < pixels.size_bytes(); offset += bytes, ++y) {
+        auto* out = data + y*stride + r.left*4;
+        for (std::size_t i = 0; i < bytes; i += sizeof(Color)) {
+            Color c;
+            std::memcpy(&c, in + offset + i, sizeof c);
+            c |= 0xff000000u;
+            std::memcpy(out + i, &c, sizeof c);
         }
     }
 }

@@ -24,6 +24,16 @@ public:
     virtual const CachedBlock* lookup(Va pc) const = 0;
     virtual bool remember(Va pc, unsigned length, std::span<const std::uint8_t> source,
                           std::span<const std::uint32_t> words) = 0;
+
+    // Plain-only clients (including translation-invalidation probes) must
+    // never receive an ordered request through the legacy interface.
+    virtual const CachedBlock* lookup(Va pc, bool ordered) const {
+        return ordered ? nullptr : lookup(pc);
+    }
+    virtual bool remember(Va pc, unsigned length, std::span<const std::uint8_t> source,
+                          std::span<const std::uint32_t> words, bool ordered) {
+        return !ordered && remember(pc,length,source,words);
+    }
 };
 
 } // namespace transmute::win64::jit

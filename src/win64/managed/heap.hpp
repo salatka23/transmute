@@ -37,7 +37,7 @@ struct Value {
 
 struct Context {
     std::vector<Type> method, owner;
-    bool operator==(const Context&) const = default;
+    auto operator<=>(const Context&) const = default;
     Type bind(Type t) const {
         const auto var = t.element ? t.element : t.kind;
         if (var != MethodVar && var != Var) return t;

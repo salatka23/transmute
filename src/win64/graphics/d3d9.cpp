@@ -1073,6 +1073,7 @@ struct Runtime::Impl {
     void free_object(Va p) {
         if (trace_enabled()) std::fprintf(stderr, "d3d9: free %llx kind %u\n", (unsigned long long)p, unsigned(get(p).kind));
         auto& o = get(p);
+        if (o.image || o.buffer || o.target_view || o.kind == Device) host.flush();
         if (o.memory) host.vm.release(o.memory);
         if (o.lock) host.vm.release(o.lock);
         const auto data = std::move(o.private_data);
@@ -1564,10 +1565,8 @@ struct Runtime::Impl {
         const auto loc = locate(s);
         const auto plain = queue().texture(s.width, s.height, metal::Format::R32F, false);
         std::vector<float> values(std::size_t(s.width) * s.height);
-        host.stats.metal_ns += queue().copy_region(plain, {}, loc.owner->image, {loc.level, loc.layer, 0, 0}, s.width, s.height);
-        ++host.stats.metal_commands;
-        queue().read(plain, std::as_writable_bytes(std::span(values)), std::size_t(s.width) * 4);
-        host.stats.readback_bytes += values.size() * 4;
+        queue().copy_region(plain, {}, loc.owner->image, {loc.level, loc.layer, 0, 0}, s.width, s.height);
+        host.stats.readback_bytes += queue().read(plain, std::as_writable_bytes(std::span(values)), std::size_t(s.width) * 4);
         return values;
     }
 
@@ -1575,8 +1574,7 @@ struct Runtime::Impl {
         const auto loc = locate(s);
         const auto plain = queue().texture(s.width, s.height, metal::Format::R32F, false);
         queue().upload(plain, std::as_bytes(values), std::size_t(s.width) * 4);
-        host.stats.metal_ns += queue().copy_region(loc.owner->image, {loc.level, loc.layer, 0, 0}, plain, {}, s.width, s.height);
-        ++host.stats.metal_commands;
+        queue().copy_region(loc.owner->image, {loc.level, loc.layer, 0, 0}, plain, {}, s.width, s.height);
     }
 
     // Writes or reads one 2D subresource between guest D3D layout and storage.
@@ -1599,8 +1597,7 @@ struct Runtime::Impl {
         const auto rows = row_count(*f, h);
         const auto in_pitch = storage_pitch(*f, w);
         std::vector<std::byte> in(std::size_t(in_pitch) * rows), out(std::size_t(pitch) * rows);
-        queue().read(image, in, in_pitch, level, layer);
-        host.stats.readback_bytes += in.size();
+        host.stats.readback_bytes += queue().read(image, in, in_pitch, level, layer);
         for (Dword y = 0; y < rows; ++y) from_storage(*f, in.data() + std::size_t(y) * in_pitch, out.data() + std::size_t(y) * pitch, w);
         memory.write(target, out.data(), out.size());
     }
@@ -1648,13 +1645,34 @@ struct Runtime::Impl {
             }
         } else if (!(f->flags & DepthFormat)) {
             const auto in_pitch = storage_pitch(*f, s.width);
+            if (f->convert == Convert::None && in_pitch == pitch) {
+                host.stats.readback_bytes += queue().read(loc.owner->image, bytes, pitch, loc.level, loc.layer);
+                return bytes;
+            }
             std::vector<std::byte> in(std::size_t(in_pitch) * rows);
-            queue().read(loc.owner->image, in, in_pitch, loc.level, loc.layer);
-            host.stats.readback_bytes += in.size();
+            host.stats.readback_bytes += queue().read(loc.owner->image, in, in_pitch, loc.level, loc.layer);
             for (Dword y = 0; y < rows; ++y)
                 from_storage(*f, in.data() + std::size_t(y) * in_pitch, bytes.data() + std::size_t(y) * pitch, s.width);
         }
         return bytes;
+    }
+
+    // LockRect and GetRenderTargetData can copy native-layout pixels
+    // straight into each guest destination, including on the first read.
+    std::span<const std::byte> read_surface(Object& s, std::vector<std::byte>& scratch_bytes) {
+        const auto loc = locate(s);
+        const auto& f = *format_info(s.format);
+        if (!loc.owner->memory && f.convert == Convert::None && !(f.flags & DepthFormat) &&
+            row_pitch(f,s.width) == storage_pitch(f,s.width)) {
+            const auto saved = queue().snapshot(loc.owner->image,loc.level,loc.layer);
+            if (!saved.bytes.empty()) {
+                host.stats.readback_bytes += saved.transferred;
+                return saved.bytes;
+            }
+        }
+        Dword pitch{};
+        scratch_bytes = surface_bytes(s,pitch);
+        return scratch_bytes;
     }
 
     void store_surface(Object& s, std::span<const std::byte> bytes) {
@@ -1721,6 +1739,7 @@ struct Runtime::Impl {
         if (s.lock_count) return invalid_call;
         if ((f->flags & DepthFormat) && !(f->flags & LockableDepth) && s.pool != 2) return invalid_call;
         if (!s.lockable) return invalid_call;
+        host.flush();
         Rect r{0, 0, std::int32_t(s.width), std::int32_t(s.height)};
         if (area) {
             r = memory.read<Rect>(area);
@@ -1743,8 +1762,8 @@ struct Runtime::Impl {
             if (!s.lock) s.lock = allocate(size);
             base = s.lock;
             if (!(flags & 0x2000)) {
-                Dword p{};
-                auto bytes = surface_bytes(s, p);
+                std::vector<std::byte> scratch_bytes;
+                const auto bytes = read_surface(s, scratch_bytes);
                 memory.write(base, bytes.data(), bytes.size());
             }
         }
@@ -1890,6 +1909,7 @@ struct Runtime::Impl {
                 memory.write(out, Va{});
                 return invalid_call;
             }
+            host.flush();
             ++o.lock_count;
             memory.write(out, o.memory + offset);
             o.dirty = true;
@@ -2044,8 +2064,7 @@ struct Runtime::Impl {
     void generate(Object& t) {
         if (!t.image || t.levels < 2) return;
         try {
-            host.stats.metal_ns += queue().generate_mips(t.image);
-            ++host.stats.metal_commands;
+            queue().generate_mips(t.image);
         } catch (const std::exception& e) { trace(std::string("mip generation failed: ") + e.what()); }
     }
 
@@ -2146,6 +2165,7 @@ struct Runtime::Impl {
         if (!out) return invalid_call;
         memory.write(out, LockedBox{});
         if (v.lock_count || !v.lockable) return invalid_call;
+        host.flush();
         auto& owner = get(v.container);
         const auto* f = format_info(v.format);
         const auto row = row_pitch(*f, v.width), slice = row * row_count(*f, v.height);
@@ -2247,7 +2267,8 @@ struct Runtime::Impl {
             }
             return out;
         }
-        queue().read(loc.owner->image, out, std::size_t(w) * 4, loc.level, loc.layer);
+        // Swap-chain buffers are single-level, single-layer images.
+        queue().read_region(loc.owner->image, 0, 0, w, h, out, std::size_t(w) * 4);
         host.stats.readback_bytes += out.size();
         return out;
     }
@@ -2255,12 +2276,15 @@ struct Runtime::Impl {
     Va present_chain(Object& chain_object, Va window_override) {
         auto& ch = *chain_object.chain;
         auto& back = get(ch.back_buffers[0]);
+        host.flush();
         auto bytes = frame(back);
         unsigned w = back.width, h = back.height;
         const auto window = window_override ? window_override : ch.window;
         if (host.present) host.present(window, w, h, true, bytes);
         ch.front = std::move(bytes);
         // The contents move forward; the surfaces themselves stay in place.
+        if (ch.back_buffers.size() > 1)
+            for (auto id : ch.back_buffers) queue().invalidate(get(id).image);
         for (std::size_t i = 1; i < ch.back_buffers.size(); ++i) {
             auto &a = get(ch.back_buffers[i - 1]), &b = get(ch.back_buffers[i]);
             std::swap(a.image, b.image);
@@ -2924,7 +2948,10 @@ struct Runtime::Impl {
             return ok;
         }
         if (op == "Reset" || op == "ResetEx") return reset(self, d, c.arg(1));
-        if (op == "TestCooperativeLevel") return d.lost ? device_not_reset : ok;
+        if (op == "TestCooperativeLevel" || op == "CheckDeviceState" || op == "WaitForVBlank") {
+            host.flush();
+            return op == "TestCooperativeLevel" && d.lost ? device_not_reset : ok;
+        }
         if (op == "SetCursorProperties") {
             const auto it = objects.find(c.arg(3));
             if (it == objects.end() || it->second.kind != Surface || it->second.format != A8R8G8B8) return invalid_call;
@@ -2946,8 +2973,7 @@ struct Runtime::Impl {
                     for (Dword layer = 0; layer < (o.kind == CubeTexture ? 6u : 1u); ++layer) upload_managed(o, 0, layer);
             return ok;
         }
-        if (op == "CheckDeviceState" ||
-            op == "SetDialogBoxMode" || op == "WaitForVBlank" ||
+        if (op == "SetDialogBoxMode" ||
             op == "SetConvolutionMonoKernel" || op == "SetGPUThreadPriority" || op == "CheckResourceResidency")
             return ok;
         if (op == "SetCursorPosition") return 0;
@@ -3174,13 +3200,16 @@ struct Runtime::Impl {
             if (flags & 1) {
                 std::erase(d.active_queries, self);
                 o.query_state = 2;
-                if (o.query_type == 10)
+                if (o.query_type == 10) {
+                    host.flush();
                     o.query_result = std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now().time_since_epoch()).count());
+                }
             }
             return ok;
         }
         if (op == "GetData") {
+            host.flush();
             const auto data = c.arg(1);
             const auto bytes = Dword(c.arg(2));
             if (o.query_state == 1) return invalid_call;
@@ -3343,9 +3372,8 @@ struct Runtime::Impl {
         if (!src || !dst || src == dst) return invalid_call;
         if (dst->pool != 2 || src->pool != 0 || src->format != dst->format || src->width != dst->width ||
             src->height != dst->height || is_depth(src->format)) return invalid_call;
-        Dword pitch{};
-        auto bytes = surface_bytes(*src, pitch);
-        store_surface(*dst, bytes);
+        std::vector<std::byte> scratch_bytes;
+        store_surface(*dst, read_surface(*src, scratch_bytes));
         return ok;
     }
 
@@ -3388,9 +3416,8 @@ struct Runtime::Impl {
             if (src == dst) return ok;
             const auto from = locate(*src), to = locate(*dst);
             if (src->width == dst->width && src->height == dst->height) {
-                host.stats.metal_ns += queue().copy_region(to.owner->image, {to.level, to.layer, 0, 0}, from.owner->image,
-                                                           {from.level, from.layer, 0, 0}, src->width, src->height);
-                ++host.stats.metal_commands;
+                queue().copy_region(to.owner->image, {to.level, to.layer, 0, 0}, from.owner->image,
+                                    {from.level, from.layer, 0, 0}, src->width, src->height);
                 return ok;
             }
             const auto values = read_depth(*src);
@@ -3529,6 +3556,7 @@ struct Runtime::Impl {
 
     Va reset(Va self, DeviceData& d, Va params) {
         if (!params) return invalid_call;
+        host.flush();
         d.lost = !d.ex; // until a reset succeeds
         const auto busy = get(self).api == Api::D3D8 ? device_lost : invalid_call;
         for (const auto& [p, o] : objects) {
@@ -3546,6 +3574,9 @@ struct Runtime::Impl {
         }
         auto pp = memory.read<PresentParameters>(params);
         if (auto r = validate_params(pp, d.creation.focus); r != ok) return r;
+        // Ex devices can keep both default-pool resources and old buffers.
+        for (const auto& [id, resource] : objects)
+            if (resource.device == self && resource.image) queue().invalidate(resource.image);
         if (d.recording) {
             release_state(d.recording->state, &d.recording->mask);
             d.recording.reset();
@@ -3691,7 +3722,6 @@ struct Runtime::Impl {
         const auto rgba = unpack_color(color);
         const std::array<float,4> value{rgba[0], rgba[1], rgba[2], rgba[3]};
         const bool srgb = d.state.render[RsSrgbWriteEnable];
-        auto run = [&](std::uint64_t ns) { host.stats.metal_ns += ns; ++host.stats.metal_commands; };
         try {
             for (const auto& r : list) {
                 if (r.left >= r.right || r.top >= r.bottom) continue;
@@ -3701,9 +3731,9 @@ struct Runtime::Impl {
                         if (!d.targets[i]) continue;
                         auto& t = get(d.targets[i]);
                         auto image = surface_image(t, srgb);
-                        if (whole_color && t.width == rt.width && t.height == rt.height) run(queue().clear(image, value));
-                        else run(queue().clear_rect(image, {}, Dword(r.left), Dword(r.top), Dword(r.right - r.left),
-                                                    Dword(r.bottom - r.top), value, true, std::nullopt, std::nullopt));
+                        if (whole_color && t.width == rt.width && t.height == rt.height) queue().clear(image, value);
+                        else queue().clear_rect(image, {}, Dword(r.left), Dword(r.top), Dword(r.right - r.left),
+                                                Dword(r.bottom - r.top), value, true, std::nullopt, std::nullopt);
                     }
                 }
                 if (flags & 6) {
@@ -3711,11 +3741,11 @@ struct Runtime::Impl {
                     const bool whole = r.left == 0 && r.top == 0 && Dword(r.right) >= depth->width && Dword(r.bottom) >= depth->height;
                     const bool has_stencil = format_info(depth->format)->flags & StencilFormat;
                     if (whole && (flags & 2) && (!has_stencil || !(flags & 4)) && !has_stencil)
-                        run(queue().clear_depth(image, z));
-                    else run(queue().clear_rect({}, image, Dword(r.left), Dword(r.top), Dword(r.right - r.left),
-                                                Dword(r.bottom - r.top), value, false,
-                                                (flags & 2) ? std::optional(z) : std::nullopt,
-                                                (flags & 4) ? std::optional(std::uint8_t(stencil)) : std::nullopt));
+                        queue().clear_depth(image, z);
+                    else queue().clear_rect({}, image, Dword(r.left), Dword(r.top), Dword(r.right - r.left),
+                                            Dword(r.bottom - r.top), value, false,
+                                            (flags & 2) ? std::optional(z) : std::nullopt,
+                                            (flags & 4) ? std::optional(std::uint8_t(stencil)) : std::nullopt);
                 }
             }
         } catch (const std::exception& e) {
@@ -3931,15 +3961,16 @@ struct Runtime::Impl {
         vmisc.point = {as_float(rs[RsPointSize]), as_float(rs[RsPointSizeMin]), as_float(rs[RsPointSizeMax]),
                        rs[RsPointScaleEnable] ? 1.f : 0.f};
         vmisc.point_scale = {as_float(rs[RsPointScaleA]), as_float(rs[RsPointScaleB]), as_float(rs[RsPointScaleC]), float(vp.height)};
-        std::vector<std::byte> vertex_constants;
+        // Keep the register files alive until Metal copies them at encode.
+        decltype(s.vs_f) vertex_constants;
+        FixedUniforms fixed_constants{};
         const auto& world = s.transforms[256];
         const auto& view = s.transforms[2];
         const auto& projection = s.transforms[3];
         if (vs) {
-            auto constants = s.vs_f;
-            for (const auto& [reg, value] : vs->shader->program.float_constants) if (reg < 256) constants[reg] = value;
-            vertex_constants.resize(sizeof constants);
-            std::memcpy(vertex_constants.data(), constants.data(), sizeof constants);
+            vertex_constants = s.vs_f;
+            for (const auto& [reg, value] : vs->shader->program.float_constants) if (reg < 256) vertex_constants[reg] = value;
+            res.vertex_constants[0].bytes = std::as_bytes(std::span(vertex_constants));
             vmisc.i = s.vs_i;
             vmisc.b = s.vs_b;
             for (unsigned k = 0; k < planes.size(); ++k) vmisc.clip[k] = s.clip_planes[planes[k]];
@@ -3964,7 +3995,7 @@ struct Runtime::Impl {
             }
             if (rs[RsFogEnable] && !rs[RsFogTableMode]) fixed.vertex_fog = rs[RsFogVertexMode];
             fixed.clip_planes = vlink.clip_planes;
-            FixedUniforms u{};
+            auto& u = fixed_constants;
             const auto wv = multiply(world, view);
             const auto vpm = multiply(view, projection);
             u.world_view = wv;
@@ -3996,8 +4027,7 @@ struct Runtime::Impl {
                     fixed.lights[active++] = std::uint8_t(l.type);
                 }
             }
-            vertex_constants.resize(sizeof u);
-            std::memcpy(vertex_constants.data(), &u, sizeof u);
+            res.vertex_constants[0].bytes = std::as_bytes(std::span(&u, 1));
             if (rs[RsFogEnable] && rs[RsFogTableMode] && !fixed.rhw && projection[11] != 0) vmisc.fog[3] = 1;
             // Fixed-function clip planes are in world space; move them to clip space.
             const auto inv = inverse(vpm);
@@ -4032,13 +4062,11 @@ struct Runtime::Impl {
             pmisc.luminance[t] = {as_float(s.stage[t][TssBumpEnvLScale]), as_float(s.stage[t][TssBumpEnvLOffset]), 0, 0};
         }
         FixedPixel fp{};
-        std::vector<std::byte> pixel_constants(sizeof(std::array<float,4>) * 256);
+        std::array<std::array<float,4>,256> pixel_constants{};
         std::array<std::uint8_t,16> sampled{};
         if (ps) {
-            auto constants = std::vector<std::array<float,4>>(256);
-            std::copy(s.ps_f.begin(), s.ps_f.end(), constants.begin());
-            for (const auto& [reg, value] : ps->shader->program.float_constants) if (reg < 256) constants[reg] = value;
-            std::memcpy(pixel_constants.data(), constants.data(), pixel_constants.size());
+            std::copy(s.ps_f.begin(), s.ps_f.end(), pixel_constants.begin());
+            for (const auto& [reg, value] : ps->shader->program.float_constants) if (reg < 256) pixel_constants[reg] = value;
             pmisc.i = s.ps_i;
             pmisc.b = s.ps_b;
             const auto& program = ps->shader->program;
@@ -4171,16 +4199,9 @@ struct Runtime::Impl {
         const metal::Viewport viewport{float(vp.x), float(vp.y), float(vp.width), float(vp.height), vp.min_z,
                                        vp.max_z > vp.min_z ? vp.max_z : vp.min_z + 0.001f};
 
-        // Uniform buffers.
-        auto bytes_of = [](const auto& value) {
-            std::vector<std::byte> b(sizeof value);
-            std::memcpy(b.data(), &value, sizeof value);
-            return b;
-        };
-        res.vertex_constants[0] = queue().vertices(vertex_constants);
-        res.vertex_constants[1] = queue().vertices(bytes_of(vmisc));
-        res.pixel_constants[0] = queue().vertices(pixel_constants);
-        res.pixel_constants[1] = queue().vertices(bytes_of(pmisc));
+        res.vertex_constants[1].bytes = std::as_bytes(std::span(&vmisc, 1));
+        res.pixel_constants[0].bytes = std::as_bytes(std::span(pixel_constants));
+        res.pixel_constants[1].bytes = std::as_bytes(std::span(&pmisc, 1));
 
         const auto vertex_shader = vs
             ? vs->shader->vertices.get(vlink, nullptr, [&] {
@@ -4200,11 +4221,8 @@ struct Runtime::Impl {
         std::uint64_t passed = 0;
         const bool counting = !d.active_queries.empty();
         const auto first = use_indices ? 0u : first_vertex;
-        const auto ns = queue().draw(res.colors[0], vertex_shader, pixel_shader, attributes, viewport, first, draw_count, res,
-                                     counting ? &passed : nullptr);
-        host.stats.metal_ns += ns;
-        ++host.stats.metal_commands;
-        ++host.stats.metal_draws;
+        queue().draw(res.colors[0], vertex_shader, pixel_shader, attributes, viewport, first, draw_count, res,
+                     counting ? &passed : nullptr);
         for (auto q : d.active_queries) if (auto* o = find(q)) o->query_result += passed;
         (void)device;
     }

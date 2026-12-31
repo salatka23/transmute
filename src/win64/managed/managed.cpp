@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <locale>
 #include <sstream>
+#include <unordered_map>
 
 namespace transmute::win64::managed {
 namespace {
@@ -169,34 +170,90 @@ bool compare(unsigned op, Value a, Value b) {
 
 #include "codecs.inc"
 
-// ECMA-335 III.1.7.5. A branch may not enter the operand of a CIL
-// instruction. Decode the structural boundaries once per method.
-std::vector<bool> boundaries(Bytes code) {
-    std::vector<bool> starts(code.size());
-    Reader in{code};
-    while (in.pos < code.size()) {
-        starts[in.pos] = true;
-        const auto op = in.byte();
-        if (op == 0xfe) {
-            const auto ext = in.byte();
-            if (ext >= 9 && ext <= 14) in.pos += 2;
-            if (ext == 0x12 || ext == 0x19) ++in.pos;
-            if (ext == 6 || ext == 7 || ext == 0x15 || ext == 0x16 || ext == 0x1c) in.pos += 4;
-        } else if ((op >= 0x0e && op <= 0x13) || op == 0x1f ||
-                   (op >= 0x2b && op <= 0x37) || op == 0xde) ++in.pos;
-        else if (op == 0x21 || op == 0x23) in.pos += 8;
-        else if (op == 0x45) {
-            const auto count = in.number(4);
-            in.pos += Va{count} * 4;
-        } else if (op == 0x20 || op == 0x22 || (op >= 0x27 && op <= 0x29) ||
-                   (op >= 0x38 && op <= 0x44) || (op >= 0x6f && op <= 0x75) ||
-                   (op == 0x79 || (op >= 0x7b && op <= 0x81)) || op == 0x8c || op == 0x8d || op == 0x8f ||
-                   (op >= 0xa3 && op <= 0xa5) || op == 0xc2 || op == 0xc6 || op == 0xd0 || op == 0xdd)
-            in.pos += 4;
+// Keep original IL byte offsets throughout dispatch, exception search,
+// stack traces and branch validation. A zero next offset marks an operand,
+// never a valid instruction (ECMA-335 III.1.7.5).
+struct Instruction {
+    Word op{}, next{};
+    Va operand{};
+};
+
+Instruction decode(Bytes code, std::size_t offset) {
+    Reader in{code,offset};
+    Word op = in.byte();
+    unsigned width = 0;
+    if (op == 0xfe) {
+        const auto ext = in.byte();
+        op = 0xfe00 | ext;
+        if (ext >= 9 && ext <= 14) width = 2;
+        if (ext == 0x12 || ext == 0x19) width = 1;
+        if (ext == 6 || ext == 7 || ext == 0x15 || ext == 0x16 || ext == 0x1c) width = 4;
+    } else if ((op >= 0x0e && op <= 0x13) || op == 0x1f ||
+               (op >= 0x2b && op <= 0x37) || op == 0xde) width = 1;
+    else if (op == 0x21 || op == 0x23) width = 8;
+    else if (op == 0x45) {
+        const auto count = in.number(4);
+        in.pos += Va{count} * 4;
         if (in.pos > code.size()) fail("truncated CIL operand");
-    }
-    return starts;
+        return {op,static_cast<Word>(in.pos),count};
+    } else if (op == 0x20 || op == 0x22 || (op >= 0x27 && op <= 0x29) ||
+               (op >= 0x38 && op <= 0x44) || (op >= 0x6f && op <= 0x75) ||
+               op == 0x79 || (op >= 0x7b && op <= 0x81) || op == 0x8c || op == 0x8d || op == 0x8f ||
+               (op >= 0xa3 && op <= 0xa5) || op == 0xc2 || op == 0xc6 || op == 0xd0 || op == 0xdd)
+        width = 4;
+    if (width > code.size()-in.pos) fail("truncated CIL operand");
+    Va operand = in.number(std::min(width,4u));
+    if (width == 8) operand |= Va{in.number(4)} << 32;
+    return {op,static_cast<Word>(in.pos),operand};
 }
+
+struct DecodedBody {
+    std::vector<Instruction> instructions;
+    std::vector<bool> boundaries;
+
+    DecodedBody(const Method& method, std::size_t& available) {
+        const Bytes code = method.code;
+        // A legal body may be 16 MiB. Bound host expansion independently
+        // of the managed heap and retain just the boundary map on overflow.
+        if (code.size() <= available/sizeof(Instruction)) {
+            instructions.resize(code.size());
+            available -= code.size()*sizeof(Instruction);
+        } else boundaries.resize(code.size());
+        for (std::size_t at=0; at<code.size();) {
+            const auto ins = decode(code,at);
+            if (instructions.empty()) boundaries[at] = true;
+            else {
+                instructions[at] = ins;
+                // Switch displacements occupy operand slots. Leave next
+                // zero there so no branch can enter the table.
+                if (ins.op == 0x45) {
+                    Reader table{code,at+5};
+                    for (Word i=0; i<ins.operand; ++i)
+                        instructions[at+5+4*i].operand = table.number(4);
+                }
+            }
+            at = ins.next;
+        }
+        auto valid = [&](Word pos) { return pos == code.size() || starts(pos); };
+        for (const auto& c : method.clauses) {
+            if (!valid(c.start) || !valid(c.end) || !valid(c.handler) || !valid(c.finish) ||
+                (c.kind == Clause::Filter && !valid(c.value))) fail("invalid exception range boundary");
+        }
+    }
+
+    bool starts(std::size_t pos) const {
+        return instructions.empty() ? pos<boundaries.size() && boundaries[pos] :
+                                      pos<instructions.size() && instructions[pos].next;
+    }
+    Instruction at(Bytes code, std::size_t pos) const {
+        return instructions.empty() ? decode(code,pos) : instructions[pos];
+    }
+    std::int32_t displacement(Bytes code, std::size_t pos) const {
+        const Word bits = instructions.empty() ? Reader{code,pos}.number(4) :
+                                                static_cast<Word>(instructions[pos].operand);
+        return std::bit_cast<std::int32_t>(bits);
+    }
+};
 
 class Machine {
     Metadata program_;
@@ -226,7 +283,53 @@ class Machine {
     };
     std::deque<ClosedType> classes_;
     std::map<std::pair<Type,std::vector<Type>>,Word> class_ids_;
-    std::map<const Method*,std::vector<bool>> starts_;
+    std::size_t decode_budget_ = 32u << 20;
+    std::map<const Method*,DecodedBody> bodies_;
+    // Metadata and closed class IDs are stable for this Machine. Descriptors
+    // must never capture a Value, receiver, interior address or frame.
+    struct MethodSite {
+        const Method* target;
+        Context bound;
+        Word receiver{};
+        const Method* override_method{};
+    };
+    struct FieldSite {
+        const Metadata* image;
+        Token token;
+        Word owner;
+        bool shared;
+        Word slot{};
+        Type type{};
+    };
+    struct Descriptors {
+        std::unordered_map<Token,MethodSite> methods;
+        std::unordered_map<Token,FieldSite> fields;
+        std::unordered_map<Token,Type> types;
+        // A missing numeric value denotes String.Empty. Recreate the
+        // managed value at use time so no descriptor retains a GC root.
+        std::unordered_map<Token,std::optional<Word>> constants;
+    };
+    std::map<std::pair<const Metadata*,Context>,Descriptors> descriptors_;
+    Descriptors& descriptors(const Metadata& image, const Context& context) {
+        auto [it,inserted] = descriptors_.try_emplace({&image,context});
+        if (inserted) heap_.keep(sizeof(Descriptors)+128+
+            sizeof(Type)*(context.owner.size()+context.method.size()));
+        return it->second;
+    }
+
+    MethodSite& resolve_method(Descriptors& sites, const Metadata& image, Token token, const Context& context) {
+        if (auto it = sites.methods.find(token); it != sites.methods.end()) return it->second;
+        Context bound;
+        const auto open = image.method_spec(token,bound.method);
+        const auto member = image.member(open,false,bound.owner);
+        for (auto& t : bound.method) t = context.bind(t);
+        for (auto& t : bound.owner) t = context.bind(t);
+        const auto& target = assemblies_.method(image,member);
+        if (bound.owner.empty() && target.image->arity(target.owner)) bound.owner = context.owner;
+        heap_.keep(sizeof(MethodSite)+64+sizeof(Type)*(bound.owner.size()+bound.method.size()));
+        return sites.methods.emplace(token,MethodSite{&target,std::move(bound)}).first->second;
+    }
+
     struct Frame {
         std::vector<Value> args, locals;
         const Method* method{};
@@ -429,17 +532,27 @@ class Machine {
             }
         }
     }
-    Value field_address(const Metadata& source, Token reference, bool shared, Value ref,
-                        unsigned depth, const Context& context) {
+    FieldSite& resolve_field(Descriptors& sites, const Metadata& source, Token reference,
+                             bool shared, const Context& context) {
+        if (auto it = sites.fields.find(reference); it != sites.fields.end()) {
+            if (it->second.shared != shared) fail("invalid field");
+            return it->second;
+        }
         Context bound;
         const auto local = source.member(reference,true,bound.owner);
         const auto [image,token] = assemblies_.field(source,local);
         for (auto& t : bound.owner) t = context.bind(t);
-        const auto rid = token & 0xffffff;
-        if ((token >> 24) != 4 || !!(image->cell(4,rid,0)&16) != shared) fail("invalid field");
+        if ((token >> 24) != 4 || !!(image->cell(4,token&0xffffff,0)&16) != shared) fail("invalid field");
         const auto owner = image->owner(token);
         if (bound.owner.empty() && image->arity(owner)) bound.owner = context.owner;
         const auto id = class_id(*image,owner,bound.owner);
+        heap_.keep(sizeof(FieldSite)+64);
+        return sites.fields.emplace(reference,FieldSite{image,token,id,shared}).first->second;
+    }
+    Value field_address(FieldSite& field, Value ref, unsigned depth) {
+        const auto id = field.owner;
+        const auto& owner = classes_.at(id-1);
+        const auto shared = field.shared;
         if (shared) initialize(id,true,depth);
         else {
             if (ref.address()) {
@@ -447,22 +560,39 @@ class Machine {
                 ref = slot.kind == Kind::Record ? storage(slot) : slot;
             } else if (ref.kind == Kind::Record) ref = storage(ref);
             const auto actual = object(ref,Item::Instance).type;
-            if (actual != id && (!bound.owner.empty() ||
-                !assemblies_.assignable(classes_.at(actual-1).type(),{Class,0,owner,image})))
+            if (actual != id && (!owner.arguments.empty() ||
+                !assemblies_.assignable(classes_.at(actual-1).type(),owner.type())))
                 fail("invalid field owner");
         }
         auto& fields = shared ? classes_.at(id-1).fields : object(ref).fields;
-        const auto slot = field_id(*image,token);
-        if (!fields.contains(slot)) {
-            Reader sig{image->blob(image->cell(4,rid,2))};
-            if (sig.byte() != 6) fail("invalid field signature");
+        if (!field.slot) field.slot = field_id(*field.image,field.token);
+        if (!fields.contains(field.slot)) {
+            if (!field.type.kind) {
+                Reader sig{field.image->blob(field.image->cell(4,field.token&0xffffff,2))};
+                if (sig.byte() != 6) fail("invalid field signature");
+                field.type = Context{{},owner.arguments}.bind(field.image->type(sig));
+            }
             if (shared) heap_.keep(64);
             else heap_.grow(ref,64);
-            fields[slot] = initial(bound.bind(image->type(sig)));
+            fields[field.slot] = initial(field.type);
         }
-        return Value::address(shared ? Kind::Static : Kind::Field,shared ? id : ref.bits,slot);
+        return Value::address(shared ? Kind::Static : Kind::Field,shared ? id : ref.bits,field.slot);
+    }
+    Value field_address(const Metadata& source, Token token, bool shared, Value ref,
+                        unsigned depth, const Context& context) {
+        auto& sites = descriptors(source,context);
+        return field_address(resolve_field(sites,source,token,shared,context),ref,depth);
     }
     Type resolve_type(const Metadata& image, Token token, const Context& context) {
+        return resolve_type(descriptors(image,context),image,token,context);
+    }
+    Type resolve_type(Descriptors& sites, const Metadata& image, Token token, const Context& context) {
+        if (const auto it = sites.types.find(token); it != sites.types.end()) return it->second;
+        const auto type = bind_type(image,token,context);
+        heap_.keep(sizeof(Type)+64);
+        return sites.types.emplace(token,type).first->second;
+    }
+    Type bind_type(const Metadata& image, Token token, const Context& context) {
         if ((token >> 24) == 27) return assemblies_.definition(context.bind(image.type_spec(token)));
         auto t = assemblies_.definition({Class,0,token,&image});
         if ((t.token >> 24) != 1) {
@@ -584,7 +714,7 @@ class Machine {
         return kind == U1 || kind == U2 || kind == U4 || kind == U8 || kind == NativeUInt;
     }
 
-    // ECMA-335 III.3.28–29. The .un suffix describes how to interpret the
+    // ECMA-335 III.3.28Р Р†Р вЂљРІР‚Сљ29. The .un suffix describes how to interpret the
     // input bits, independently of the signedness of the result. Comparing
     // floating inputs against exact powers of two avoids rounding INT64_MAX
     // or UINT64_MAX up to the first unrepresentable result.
@@ -657,8 +787,8 @@ class Machine {
         const bool negative = !s.empty() && s.front() == '-';
         if (negative || (!s.empty() && s.front() == '+')) s.remove_prefix(1);
         Va magnitude{};
-        const auto parsed = std::from_chars(s.begin(),s.end(),magnitude);
-        if (parsed.ec == std::errc::invalid_argument || parsed.ptr != s.end()) {
+        const auto parsed = std::from_chars(s.data(),s.data()+s.size(),magnitude);
+        if (parsed.ec == std::errc::invalid_argument || parsed.ptr != s.data()+s.size()) {
             if (strict) fault("System.FormatException","integer format");
             return {};
         }
@@ -808,16 +938,25 @@ class Machine {
         return heap_.pointer(method,context,receiver);
     }
     const Function& function(Value address) const { return heap_.function(address); }
-    const Method& virtual_method(const Method& target, Value self, Context& next) {
+    const Method& virtual_method(const Method& target, Value self, Context& next, MethodSite* site = nullptr) {
         const auto id = object(self,Item::Instance).type;
         const auto& receiver = classes_.at(id-1);
         if (!matches(self,{Class,0,target.owner,target.image}) || target.image != receiver.image ||
             (target.owner == receiver.definition && next.owner != receiver.arguments))
             fail("virtual receiver type mismatch");
-        const auto& resolved = target.image->method(target.image->virtual_target(target,receiver.definition));
-        if (resolved.signature != target.signature) fail("mismatched virtual slot");
-        if (resolved.owner == receiver.definition) next.owner = receiver.arguments;
-        return resolved;
+        // The site fixes the declared target and closed caller context.
+        // Validate every receiver, including hits, before applying its slot.
+        const Method* resolved = site && site->receiver == id ? site->override_method : nullptr;
+        if (!resolved) {
+            resolved = &target.image->method(target.image->virtual_target(target,receiver.definition));
+            if (resolved->signature != target.signature) fail("mismatched virtual slot");
+            if (site) {
+                site->receiver = id;
+                site->override_method = resolved;
+            }
+        }
+        if (resolved->owner == receiver.definition) next.owner = receiver.arguments;
+        return *resolved;
     }
     static Signature bound_signature(Signature signature, const Context& context) {
         signature.instance = false;
@@ -1151,15 +1290,7 @@ class Machine {
                 initialize(class_id(*m.image,m.owner,context.owner),false,depth);
             if (!m.dll.empty()) return native(m,incoming);
             if ((m.token >> 24) == 10) return external(m,incoming,constraint,context,depth);
-            if (!starts_.contains(&m)) {
-                const auto starts = boundaries(m.code);
-                auto valid = [&](Word pos) { return pos == starts.size() || (pos < starts.size() && starts[pos]); };
-                for (const auto& c : m.clauses) {
-                    if (!valid(c.start) || !valid(c.end) || !valid(c.handler) || !valid(c.finish) ||
-                        (c.kind == Clause::Filter && !valid(c.value))) fail("invalid exception range boundary");
-                }
-                starts_.emplace(&m,std::move(starts));
-            }
+            const auto& body = bodies_.try_emplace(&m,m,decode_budget_).first->second;
             const auto frame_id = ++next_frame_;
             const auto slots = incoming.size() + m.locals.size() + m.max_stack;
             if (!frame_id || frame_slots_+slots > (1u << 20)) fail("managed frame limit");
@@ -1179,9 +1310,9 @@ class Machine {
             for (const auto& t : m.locals) current.locals.push_back(initial(context.bind(t)));
             current.filter = [&](const Clause& clause, Value object) {
                 std::size_t offset = clause.value;
-                return evaluate(m,current,frame_id,depth,context,offset,&clause,object).bits != 0;
+                return evaluate(m,body,current,frame_id,depth,context,offset,&clause,object).bits != 0;
             };
-            return evaluate(m,current,frame_id,depth,context,ip,nullptr,{});
+            return evaluate(m,body,current,frame_id,depth,context,ip,nullptr,{});
         } catch (const Error& e) {
             throw std::runtime_error("managed method 0x" + hex(m.token) + " IL_" + hex(ip,4) + ": " + e.what());
         }
@@ -1227,10 +1358,10 @@ class Machine {
         return event;
     }
 
-    Value evaluate(const Method& m, Frame& current, Word frame_id, unsigned depth, const Context& context,
-                   std::size_t& ip, const Clause* filter, Value exception_object) {
-        const auto& starts = starts_.at(&m);
-        Reader in{m.code,ip};
+    Value evaluate(const Method& m, const DecodedBody& body, Frame& current, Word frame_id, unsigned depth,
+                   const Context& context, std::size_t& ip, const Clause* filter, Value exception_object) {
+        auto& sites = descriptors(*m.image,context);
+        std::size_t position = ip;
         auto& args = current.args;
         auto& locals = current.locals;
         std::vector<Value> stack;
@@ -1245,10 +1376,10 @@ class Machine {
             stack.push_back(value);
         };
         auto branch = [&](std::int64_t relative) {
-            const auto target = static_cast<std::int64_t>(in.pos)+relative;
-            if (target < 0 || static_cast<Va>(target) >= starts.size() || !starts[target])
+            const auto target = static_cast<std::int64_t>(position)+relative;
+            if (target < 0 || !body.starts(static_cast<std::size_t>(target)))
                 fail("invalid branch target");
-            in.pos = static_cast<std::size_t>(target);
+            position = static_cast<std::size_t>(target);
         };
 
         // A transfer can suspend for several nested cleanup clauses.
@@ -1295,17 +1426,17 @@ class Machine {
         if (filter) push(exception_object);
         Type constraint_type{};
         Byte constrained{};
-        while (advance || in.pos < in.bytes.size()) {
+        while (advance || position < m.code.size()) {
             if (advance) {
                 advance = false;
                 constrained = 0;
                 stack.clear();
                 auto& work = pending.back();
                 if (work.next < work.cleanup.size()) {
-                    in.pos = work.cleanup[work.next++]->handler;
+                    position = work.cleanup[work.next++]->handler;
                 } else {
                     if (work.destination == UINT32_MAX) throw *work.exception;
-                    in.pos = work.destination;
+                    position = work.destination;
                     if (work.exception) {
                         caught[work.exception->target] = work.exception->object;
                         push(work.exception->object);
@@ -1313,7 +1444,7 @@ class Machine {
                     pending.pop_back();
                 }
             }
-            ip = in.pos;
+            ip = position;
             if (!filter) current.ip = ip;
             if (filter && ip >= filter->handler) fail("filter falls through without endfilter");
             try {
@@ -1322,16 +1453,18 @@ class Machine {
                 if (heap_.due()) heap_.collect();
                 ++result_.instructions;
                 if (!(result_.instructions & 1023)) progress();
-                unsigned op = in.byte();
-                if (op == 0xfe) op = 0xfe00 | in.byte();
+                const auto ins = body.at(m.code,ip);
+                position = ins.next;
+                auto op = ins.op;
+                const auto operand = static_cast<Word>(ins.operand);
                 if (op >= 2 && op <= 5) { push(copy(slot(args,op-2))); continue; }
                 if (op >= 6 && op <= 9) { push(copy(slot(locals,op-6))); continue; }
                 if (op >= 10 && op <= 13) { assign(slot(locals,op-10),pop()); continue; }
                 if (op >= 0x15 && op <= 0x1e) { push(Value::i4(op-0x16)); continue; }
                 if (op >= 0x2b && op <= 0x44) {
                     const bool short_form = op < 0x38;
-                    const auto delta = short_form ? static_cast<std::int8_t>(in.byte()) :
-                                                   std::bit_cast<std::int32_t>(in.number(4));
+                    const auto delta = short_form ? static_cast<std::int8_t>(operand) :
+                                                   std::bit_cast<std::int32_t>(operand);
                     if (!short_form) op -= 13;
                     bool take = op == 0x2b;
                     if (op == 0x2c || op == 0x2d) take = !!pop().bits == (op == 0x2d);
@@ -1405,40 +1538,40 @@ class Machine {
                 }
                 switch (op) {
                 case 0x00: break;
-                case 0x0e: case 0xfe09: push(copy(slot(args,in.number(op == 0x0e ? 1 : 2)))); break;
+                case 0x0e: case 0xfe09: push(copy(slot(args,operand))); break;
                 case 0x0f: case 0x12: case 0xfe0a: case 0xfe0d: {
                     const bool local = op == 0x12 || op == 0xfe0d;
-                    const auto index = in.number(op < 0x100 ? 1 : 2);
+                    const auto index = operand;
                     slot(local ? locals : args,index);
                     push(Value::address(local ? Kind::Local : Kind::Argument,frame_id,index));
                     break;
                 }
-                case 0x10: case 0xfe0b: assign(slot(args,in.number(op == 0x10 ? 1 : 2)),pop()); break;
-                case 0x11: case 0xfe0c: push(copy(slot(locals,in.number(op == 0x11 ? 1 : 2)))); break;
-                case 0x13: case 0xfe0e: assign(slot(locals,in.number(op == 0x13 ? 1 : 2)),pop()); break;
+                case 0x10: case 0xfe0b: assign(slot(args,operand),pop()); break;
+                case 0x11: case 0xfe0c: push(copy(slot(locals,operand))); break;
+                case 0x13: case 0xfe0e: assign(slot(locals,operand),pop()); break;
                 case 0x14: push(Value::ref()); break;
-                case 0x1f: push(Value::i4(static_cast<std::int8_t>(in.byte()))); break;
-                case 0x20: push(Value::i4(in.number(4))); break;
+                case 0x1f: push(Value::i4(static_cast<std::int8_t>(operand))); break;
+                case 0x20: push(Value::i4(operand)); break;
                 case 0x21: case 0x23: {
-                    const auto lo = in.number(4);
-                    push({lo | (Va{in.number(4)} << 32),op == 0x21 ? Kind::Long : Kind::Float});
+                    push({ins.operand,op == 0x21 ? Kind::Long : Kind::Float});
                     break;
                 }
-                case 0x22: push(Value::fp(std::bit_cast<float>(in.number(4)))); break;
+                case 0x22: push(Value::fp(std::bit_cast<float>(operand))); break;
                 case 0x25: { const auto v = pop(); push(v); push(copy(v)); break; }
                 case 0x26: pop(); break;
                 case 0x28: case 0x6f: case 0x73: case 0xfe06: case 0xfe07: {
-                    Context next;
-                    const auto open = m.image->method_spec(in.number(4),next.method);
-                    const auto token = m.image->member(open,false,next.owner);
-                    for (auto& t : next.method) t = context.bind(t);
-                    for (auto& t : next.owner) t = context.bind(t);
-                    const auto& target = assemblies_.method(*m.image,token);
-                    if (next.owner.empty() && target.image->arity(target.owner)) next.owner = context.owner;
+                    auto& site = resolve_method(sites,*m.image,operand,context);
+                    const auto& target = *site.target;
+                    // Virtual dispatch can substitute the receiver's owner
+                    // arguments. Keep that change private to this invocation.
+                    Context dispatch;
+                    const bool dynamic = op == 0x6f || op == 0xfe07;
+                    if (dynamic) dispatch = site.bound;
+                    const auto& next = dynamic ? dispatch : site.bound;
                     if (op == 0xfe06 || op == 0xfe07) {
                         if (op == 0xfe07 && !target.signature.instance) fail("ldvirtftn of static method");
                         const auto self = op == 0xfe07 ? pop() : Value::ref();
-                        const auto& fn = op == 0xfe07 ? virtual_method(target,self,next) : target;
+                        const auto& fn = op == 0xfe07 ? virtual_method(target,self,dispatch,&site) : target;
                         push(pointer(fn,next,self));
                         break;
                     }
@@ -1518,14 +1651,14 @@ class Machine {
                     const bool get_type = target.type == "System.Object" && target.name == "GetType";
                     if (op == 0x6f && constrained == ValueType && !get_type) {
                         auto& record = dereference(actual.front());
-                        if (!iterator_value(record)) resolved = &virtual_method(target,storage(record),next);
+                        if (!iterator_value(record)) resolved = &virtual_method(target,storage(record),dispatch,&site);
                     } else if (op == 0x6f && !get_type && actual.front().kind == Kind::Ref) {
                         auto& receiver = object(actual.front());
                         const auto tag = receiver.tag;
-                        if (tag == Item::Instance) resolved = &virtual_method(target,actual.front(),next);
+                        if (tag == Item::Instance) resolved = &virtual_method(target,actual.front(),dispatch,&site);
                         else if (tag == Item::Box && receiver.content.kind == ValueType &&
                                  !enumeration(receiver.content)) {
-                            resolved = &virtual_method(target,storage(receiver.elements.at(0)),next);
+                            resolved = &virtual_method(target,storage(receiver.elements.at(0)),dispatch,&site);
                             actual.front() = Value::address(Kind::Box,actual.front().bits,0);
                         } else if ((target.token >> 24) == 6 && (tag != Item::Delegate || target.name != "Invoke"))
                             fail("virtual receiver type mismatch");
@@ -1546,14 +1679,8 @@ class Machine {
                     return value;
                 }
                 case 0x45: {
-                    const auto count = in.number(4);
                     const auto index = pop().bits;
-                    Reader offsets{range(in.bytes,in.pos,Va{count}*4)};
-                    in.pos += Va{count}*4;
-                    if (index < count) {
-                        offsets.pos = index*4;
-                        branch(std::bit_cast<std::int32_t>(offsets.number(4)));
-                    }
+                    if (index < operand) branch(body.displacement(m.code,ip+5+index*4));
                     break;
                 }
                 case 0x65: case 0x66: {
@@ -1563,14 +1690,14 @@ class Machine {
                     break;
                 }
                 case 0x72: {
-                    const auto token = in.number(4);
+                    const auto token = operand;
                     const LocalToken key{m.image,token};
                     if (!literals_.contains(key)) literals_[key] = text(m.image->user_string(token));
                     push(literals_.at(key));
                     break;
                 }
                 case 0x74: case 0x75: {
-                    const auto type = resolve_type(*m.image,in.number(4),context);
+                    const auto type = resolve_type(sites,*m.image,operand,context);
                     const auto value = pop();
                     if (!value.bits || matches(value,type)) push(value);
                     else if (op == 0x75) push(Value::ref());
@@ -1584,7 +1711,7 @@ class Machine {
                     break;
                 }
                 case 0x70: case 0x71: case 0x81: case 0xfe15: {
-                    const auto type = resolve_type(*m.image,in.number(4),context);
+                    const auto type = resolve_type(sites,*m.image,operand,context);
                     if (op == 0xfe15) store_ref(pop(),initial(type));
                     else if (op == 0x71) push(copy(load_ref(pop())));
                     else {
@@ -1609,7 +1736,7 @@ class Machine {
                     throw Signal{caught.at(active),{},{},true};
                 }
                 case 0xfe11: {
-                    if (!filter || in.pos != filter->handler) fail("endfilter outside filter");
+                    if (!filter || position != filter->handler) fail("endfilter outside filter");
                     const auto accepted = pop();
                     if (accepted.kind != Kind::Int || accepted.bits > 1 || !stack.empty())
                         fail("invalid filter result");
@@ -1624,15 +1751,24 @@ class Machine {
                 }
                 case 0xdd: case 0xde: {
                     if (filter) fail("leave inside filter");
-                    const auto delta = op == 0xde ? static_cast<std::int8_t>(in.byte()) :
-                                                   std::bit_cast<std::int32_t>(in.number(4));
+                    const auto delta = op == 0xde ? static_cast<std::int8_t>(operand) :
+                                                   std::bit_cast<std::int32_t>(operand);
                     branch(delta);
-                    transfer(static_cast<Word>(in.pos),{});
+                    transfer(static_cast<Word>(position),{});
                     break;
                 }
                 case 0x7b: case 0x7c: case 0x7d: case 0x7e: case 0x7f: case 0x80: {
-                    const auto token = in.number(4);
-                    if (op == 0x7e && (token>>24) == 10) {
+                    const auto token = operand;
+                    if (op == 0x7e && (token>>24) == 10 && !sites.fields.contains(token)) {
+                        if (auto it = sites.constants.find(token); it != sites.constants.end()) {
+                            push(it->second ? Value::i4(*it->second) : text({}));
+                            break;
+                        }
+                        auto constant = [&](std::optional<Word> value) {
+                            heap_.keep(64);
+                            sites.constants.emplace(token,value);
+                            push(value ? Value::i4(*value) : text({}));
+                        };
                         const auto name = m.image->string(m.image->cell(10,token&0xffffff,1));
                         const auto path_char = path_field(name);
                         if (name == "Empty" || name == "IsLittleEndian" || path_char) {
@@ -1643,19 +1779,19 @@ class Machine {
                                 if (name == "Empty" && owner == "System.String") {
                                     if (signature.size() != 2 || signature[0] != 6 || signature[1] != String)
                                         fail("invalid String.Empty field");
-                                    push(text({}));
+                                    constant(std::nullopt);
                                     break;
                                 }
                                 if (name == "IsLittleEndian" && owner == "System.BitConverter") {
                                     if (signature.size() != 2 || signature[0] != 6 || signature[1] != Boolean)
                                         fail("invalid BitConverter.IsLittleEndian field");
-                                    push(Value::i4(1));
+                                    constant(1);
                                     break;
                                 }
                                 if (path_char && owner == "System.IO.Path") {
                                     if (signature.size() != 2 || signature[0] != 6 || signature[1] != Char)
                                         fail("invalid Path character field");
-                                    push(Value::i4(*path_char));
+                                    constant(*path_char);
                                     break;
                                 }
                             }
@@ -1664,14 +1800,16 @@ class Machine {
                     const bool shared = op >= 0x7e, store = op == 0x7d || op == 0x80;
                     const auto value = store ? pop() : Value{};
                     suspended = value;
-                    const auto ref = field_address(*m.image,token,shared,shared ? Value{} : pop(),depth,context);
+                    const auto receiver = shared ? Value{} : pop();
+                    auto& field = resolve_field(sites,*m.image,token,shared,context);
+                    const auto ref = field_address(field,receiver,depth);
                     if (value.address()) fail("storing a managed address");
                     if (store) assign(dereference(ref),value);
                     else push(op == 0x7c || op == 0x7f ? ref : copy(dereference(ref)));
                     break;
                 }
                 case 0x8c: {
-                    const auto type = resolve_type(*m.image,in.number(4),context);
+                    const auto type = resolve_type(sites,*m.image,operand,context);
                     const auto v = pop();
                     if (v.kind == Kind::Ref) { push(v); break; }
                     if (v.address() || v.kind == Kind::Function) fail("cannot box a managed address");
@@ -1685,13 +1823,13 @@ class Machine {
                     break;
                 }
                 case 0x8d: {
-                    const auto type = resolve_type(*m.image,in.number(4),context);
+                    const auto type = resolve_type(sites,*m.image,operand,context);
                     push(sequence(static_cast<Va>(pop().integer()),type));
                     break;
                 }
                 case 0x8e: push({object(pop(),Item::Sequence).length(),Kind::Native}); break;
                 case 0x8f: case 0xa3: case 0xa4: {
-                    const auto type = resolve_type(*m.image,in.number(4),context);
+                    const auto type = resolve_type(sites,*m.image,operand,context);
                     const auto value = op == 0xa4 ? pop() : Value{};
                     const auto index = pop(), array = pop();
                     auto& target = object(array,Item::Sequence);
@@ -1707,7 +1845,7 @@ class Machine {
                     break;
                 }
                 case 0x79: case 0xa5: {
-                    const auto type = resolve_type(*m.image,in.number(4),context);
+                    const auto type = resolve_type(sites,*m.image,operand,context);
                     const auto ref = pop();
                     if (op == 0xa5 && reference_type(type)) {
                         if (!matches(ref,type)) fault("System.InvalidCastException","invalid managed cast");
@@ -1721,14 +1859,15 @@ class Machine {
                     break;
                 }
                 case 0xd0: {
-                    const auto token = in.number(4);
+                    const auto token = operand;
                     if ((token>>24) == 1 || (token>>24) == 2 || (token>>24) == 27) {
-                        const auto ref = type_object(resolve_type(*m.image,token,context));
+                        const auto ref = type_object(resolve_type(sites,*m.image,token,context));
                         push({ref.bits,Kind::Handle,1});
                         break;
                     }
                     if ((token >> 24) != 4) fail("unsupported ldtoken operand");
-                    m.image->owner(token); // validate the field before publishing the handle
+                    // A previously assigned slot already validated the FieldDef.
+                    if (!field_ids_.contains({m.image,token})) m.image->owner(token);
                     push({field_id(*m.image,token),Kind::Handle});
                     break;
                 }
@@ -1737,9 +1876,9 @@ class Machine {
                 case 0xd3: push(convert(pop(),NativeInt)); break;
                 case 0xe0: push(convert(pop(),NativeUInt)); break;
                 case 0xfe16: // constrained. type, immediately followed by callvirt
-                    constraint_type = resolve_type(*m.image,in.number(4),context);
+                    constraint_type = resolve_type(sites,*m.image,operand,context);
                     constrained = constraint_type.kind;
-                    if (!constrained || in.pos >= in.bytes.size() || in.bytes[in.pos] != 0x6f)
+                    if (!constrained || position >= m.code.size() || body.at(m.code,position).op != 0x6f)
                         fail("invalid constrained prefix");
                     break;
                 case 0xfe01: case 0xfe02: case 0xfe03: case 0xfe04: case 0xfe05: {

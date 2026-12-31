@@ -436,6 +436,13 @@ std::uint32_t Runtime::run() try {
         setup_thread(main_,primary);
         threads_.attach(main_);
         const auto context = await_parent();
+        if (options_.cache) {
+            if (options_.mode != Mode::Jit) throw std::runtime_error("--cache requires --engine jit");
+            const Profiler::Span reading(profiler.cache_load);
+            cache_ = std::make_unique<PersistentCache>(files_,options_.prefix);
+            stats_.cache_rejected = cache_->rejected();
+            main_.engine.attach(cache_->new_view());
+        }
         Va base;
         {
             const Profiler::Span loading(profiler.load);
@@ -443,13 +450,6 @@ std::uint32_t Runtime::run() try {
             base = load(main_,options_.image.filename().string(),true,true);
         }
         auto& exe = modules_.at(base);
-        if (options_.cache) {
-            if (options_.mode != Mode::Jit) throw std::runtime_error("--cache requires --engine jit");
-            const Profiler::Span reading(profiler.cache_load);
-            cache_ = std::make_unique<PersistentCache>(files_,options_.prefix,base,exe.image->size());
-            stats_.cache_rejected = cache_->rejected();
-            main_.engine.attach(*cache_);
-        }
         const Profiler::Span running(profiler.run);
         // A CLI-only PE32+ may have no native bootstrap. Enter the same
         // service through the ABI so nested P/Invoke sees a valid guest stack.

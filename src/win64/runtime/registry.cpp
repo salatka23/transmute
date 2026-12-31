@@ -696,20 +696,45 @@ struct Registry::Impl {
     Expand expand;
     Impl(Files& files, Expand fn) : files(files), expand(std::move(fn)) {}
 
-    // The registry as last read. The prefix lock, held throughout
-    // update_state, guards it. Only operations that leave the store alone may
-    // use it: one that changes it and then fails would leave its traces.
-    struct { Bytes bytes; std::unique_ptr<Store> store; } parsed;
-    Store& current(const Bytes& bytes) {
-        if (!parsed.store || parsed.bytes != bytes) {
-            parsed.store.reset();
-            parsed.store = std::make_unique<Store>(bytes);
-            parsed.bytes = bytes;
+    // The registry mutex protects the parsed store. Files checks its
+    // generation under the interprocess lock and returns the new identity
+    // only after publishing a replacement. A failed edit or fsync must
+    // discard every partial mutation, even when the file is unchanged.
+    Files::StateGeneration generation;
+    std::optional<Store> parsed;
+
+    bool access(bool read_only, auto&& operation) {
+        bool committed = false;
+        try {
+            files.update_state("registry-v1",state_limit,generation,[&](Bytes& bytes,bool unchanged) {
+                if (!unchanged) parsed.emplace(bytes);
+                const auto before = parsed->next_id;
+                if (!operation(*parsed)) {
+                    // A redirected query can materialize WOW6432Node in
+                    // its temporary view without committing that change.
+                    if (parsed->next_id != before) {
+                        parsed.reset();
+                        generation = {};
+                    }
+                    return false;
+                }
+                parsed->publish(bytes);
+                // Match Store's per-machine overlay on a subsequent reload.
+                parsed->enter_zone();
+                committed = true;
+                return true;
+            });
+        } catch (...) {
+            if (!read_only || !parsed) {
+                generation = {};
+                parsed.reset();
+            }
+            throw;
         }
-        return *parsed.store;
+        return committed;
     }
     static bool reads_only(std::string_view op, const Call& call) {
-        constexpr std::string_view names[]{"RegOpenKey","RegQueryValueEx","RegQueryValue","RegEnumKey","RegEnumKeyEx",
+        constexpr std::string_view names[]{"RegOpenKey","RegQueryValueEx","RegEnumKey","RegEnumKeyEx",
                                            "RegEnumValue","RegQueryInfoKey","RegFlushKey"};
         // Opening the 32-bit view may create its key.
         return std::ranges::find(names,op) != std::end(names) ||
@@ -798,9 +823,8 @@ struct Registry::Impl {
                 const bool activity = watcher->wait();
                 lock.lock();
                 if (!activity || stopping || pending.empty()) continue;
-                files.update_state("registry-v1",state_limit,[&](Bytes& bytes) {
+                access(true,[&](const Store& store) {
                     ++snapshots;
-                    const Store& store = current(bytes);
                     finish(ready,[&](const Watch& w) { return w.changed(store); });
                     return false;
                 });
@@ -841,8 +865,7 @@ struct Registry::Impl {
             w->filter = it->second.filter;
             w->subtree = it->second.subtree;
         }
-        files.update_state("registry-v1",state_limit,[&](Bytes& bytes) {
-            const Store& store = current(bytes);
+        access(true,[&](const Store& store) {
             w->key = lookup(store,token);
             w->key.require(key_notify);
             const auto& key = store.keys.at(w->key.path);
@@ -971,11 +994,7 @@ struct Registry::Impl {
         std::optional<OpenKey> opened;
         Va token{}, result{}, disposition{};
         Dword action{};
-        std::optional<Store> committed;
-        files.update_state("registry-v1", state_limit, [&](Bytes& bytes) {
-            std::optional<Store> own;
-            if (!reads_only(op,call)) own.emplace(bytes);
-            Store& store = own ? *own : current(bytes);
+        const bool committed = access(reads_only(op,call),[&](Store& store) {
             // RegOpenKey(NULL, NULL) succeeds with a null key.
             if (op == "RegOpenKey" && !h && !arg(1) && arg(2)) { result = arg(2); return false; }
             if (op == "RegRenameKey" && !arg(1) && !arg(2)) throw FileError(87, "missing registry key name");
@@ -1140,8 +1159,6 @@ struct Registry::Impl {
                 }
                 store.change(base.path,last_set);
             }
-            store.publish(bytes);
-            if (!pending.empty()) committed.emplace(std::move(store));
             return true;
         });
         if (result) {
@@ -1149,7 +1166,7 @@ struct Registry::Impl {
             m.write(result, token);
             if (disposition) m.write(disposition, action);
         }
-        if (committed) finish(ready,[&](const Watch& w) { return w.changed(*committed); });
+        if (committed) finish(ready,[&](const Watch& w) { return w.changed(*parsed); });
         lock.unlock();
         deliver(ready);
     }
@@ -1317,8 +1334,8 @@ std::optional<std::u16string> Registry::class_string(
     const auto path = fold_case(key), name = fold_case(value);
     std::optional<std::u16string> result;
     bool expand = false;
-    impl_->files.update_state("registry-v1", state_limit, [&](Bytes& bytes) {
-        const Store& store = impl_->current(bytes);
+    std::unique_lock lock(impl_->mutex);
+    impl_->access(true,[&](const Store& store) {
         constexpr std::u16string_view sources[]{
             u"hkcu\\software\\classes\\", u"hkcr\\", u"hklm\\software\\classes\\"
         };
@@ -1338,14 +1355,15 @@ std::optional<std::u16string> Registry::class_string(
         }
         return false;
     });
+    lock.unlock();
     if (expand && impl_->expand) return impl_->expand(*result);
     return result;
 }
 
 std::map<std::u16string,std::u16string> Registry::strings(std::u16string_view key) const {
     std::map<std::u16string,std::u16string> result;
-    impl_->files.update_state("registry-v1", state_limit, [&](Bytes& bytes) {
-        const Store& store = impl_->current(bytes);
+    std::unique_lock lock(impl_->mutex);
+    impl_->access(true,[&](const Store& store) {
         const auto found = store.keys.find(std::u16string(key));
         if (found == store.keys.end()) return false;
         for (const auto& [name,value] : found->second.values) {
@@ -1364,8 +1382,7 @@ std::map<std::u16string,std::u16string> Registry::strings(std::u16string_view ke
 std::u16string Registry::key_path(Va handle) const {
     std::lock_guard lock(impl_->mutex);
     std::u16string result;
-    impl_->files.update_state("registry-v1",state_limit,[&](Bytes& bytes) {
-        const Store& store = impl_->current(bytes);
+    impl_->access(true,[&](const Store& store) {
         const auto key = impl_->lookup(store,handle);
         // Keys are found by folded paths but keep the spelling of their names.
         const auto root = key.path.substr(0,key.path.find(u'\\'));

@@ -522,13 +522,13 @@ struct Graphics::Impl {
     mutable std::mutex mutex;
     RegisterService register_service;
     Present present;
+    GraphicsStats stats; // outlives queue, including its final drain
     std::unique_ptr<metal::Queue> queue;
     std::array<metal::Image,6> null_textures;
     metal::Sampling null_sampler;
     metal::Vertices null_buffer;
     std::array<Va, KindCount> tables{};
     std::map<Va, Object> objects;
-    GraphicsStats stats;
     Va allocated_bytes{};
     std::unique_ptr<d3d9::Runtime> d3d9;
     std::unique_ptr<d3d8::Runtime> d3d8;
@@ -547,9 +547,10 @@ struct Graphics::Impl {
             d3d9 = std::make_unique<d3d9::Runtime>(d3d9::Host{
                 memory, vm,
                 [this]() -> metal::Queue& {
-                    if (!queue) queue = std::make_unique<metal::Queue>();
+                    if (!queue) queue = std::make_unique<metal::Queue>(&stats);
                     return *queue;
                 },
+                [this] { if (queue) queue->flush(); },
                 [this](std::string_view name) { return register_service("d3d11.dll", name); }, presenter(), stats});
         return *d3d9;
     }
@@ -620,6 +621,8 @@ struct Graphics::Impl {
 
     Dword release(Va p) {
         auto& o = get(p);
+        if (o.references == 1 && queue && (o.texture || o.buffer || o.kind == Context || o.kind == SwapChain))
+            queue->flush();
         if (--o.references) return o.references;
         const auto owner = o.resource ? o.resource : o.device;
         const auto parent = o.parent;
@@ -751,7 +754,7 @@ struct Graphics::Impl {
         if (flags & ~1u) return invalid;
         if (flags) return 0x887a002d; // DXGI debug layer unavailable
         if (!accepts(DxgiFactory,memory.read<Guid>(c.arg(base)))) return no_interface;
-        if (!queue) queue = std::make_unique<metal::Queue>();
+        if (!queue) queue = std::make_unique<metal::Queue>(&stats);
         memory.write(out,create(DxgiFactory));
         return 0;
     }
@@ -969,7 +972,7 @@ struct Graphics::Impl {
                 if (auto status = check_chain(desc)) return status;
             }
         }
-        if (!queue) queue = std::make_unique<metal::Queue>();
+        if (!queue) queue = std::make_unique<metal::Queue>(&stats);
         if (!out_device && !out_context && !out_chain) {
             if (out_level) memory.write(out_level, level);
             return 0;
@@ -1021,13 +1024,16 @@ struct Graphics::Impl {
         if (interval > 4 || (flags & ~0x4bu) || ((flags & 0x40) && !state.restricted)) return invalid_call;
         unsigned width{}, height{};
         if (!present || !present(desc.window,width,height,false,{})) return invalid_call;
+        queue->flush();
         if (flags & 1) return 0; // TEST performs no readback, rotation or unbinding.
         const auto& image = get(o.resource,Texture,o.device);
         const auto pitch = desc.width*4u;
         std::vector<std::byte> bytes;
         if (!params.count && !params.scroll && !params.offset) {
             bytes.resize(image.desc.size());
-            queue->read(image.texture,bytes,pitch);
+            // Streaming presents go directly to the compositor's frame,
+            // without populating the readback cache on every swap.
+            queue->read_region(image.texture,0,0,desc.width,desc.height,bytes,pitch);
             stats.readback_bytes += bytes.size();
         } else {
             using offscreen::Rect;
@@ -1506,6 +1512,7 @@ struct Graphics::Impl {
             size = pitch * desc.rows(desc.mip_height(level));
         }
         if (obj.maps.contains(index)) return invalid_call;
+        queue->flush();
         // Guest memory is isolated. Its pitch need not match physical Metal
         // storage and no returned pointer can alias Darwin memory.
         const auto ptr = allocate(size);
@@ -1516,8 +1523,7 @@ struct Graphics::Impl {
                     queue->read_buffer(obj.buffer, data);
                     if (obj.buffer_desc.usage == staging) stats.readback_bytes += size;
                 } else {
-                    queue->read(obj.texture,data,pitch,level,layer);
-                    stats.readback_bytes += obj.desc.mip_bytes(level);
+                    stats.readback_bytes += queue->read(obj.texture,data,pitch,level,layer);
                 }
                 memory.write(ptr, data.data(), size);
             }
@@ -1874,7 +1880,7 @@ struct Graphics::Impl {
     }
 
     void bind_constants(Object& ctx, const dxbc::Program& program, const std::array<Va,14>& slots,
-                        std::array<metal::Vertices,8>& buffers) {
+                        std::array<metal::Uniform,8>& buffers) {
         for (unsigned i = 0; i < buffers.size(); ++i) {
             if (!program.constants[i]) continue;
             const auto guest = program.constant_slots[i];
@@ -1884,12 +1890,12 @@ struct Graphics::Impl {
                 return std::string(stage) + " constant buffer b" + std::to_string(guest);
             };
             if (!slots[guest]) {
-                buffers[i] = zero_buffer();
+                buffers[i].buffer = zero_buffer();
                 continue;
             }
             const auto& obj = get(slots[guest],Buffer,ctx.device);
             if (!obj.maps.empty()) throw std::runtime_error("D3D11 mapped " + label());
-            buffers[i] = obj.buffer;
+            buffers[i].buffer = obj.buffer;
         }
     }
 
@@ -2011,9 +2017,7 @@ struct Graphics::Impl {
                 throw std::runtime_error("D3D11 incompatible compute UAV u" + std::to_string(i));
             resources.outputs[i] = view.texture;
         }
-        stats.metal_ns += queue->dispatch(fn,resources);
-        ++stats.metal_commands;
-        ++stats.metal_dispatches;
+        queue->dispatch(fn,resources);
     }
 
     void draw(Object& ctx, Dword count, Dword first, bool indexed = false, std::int32_t base = 0,
@@ -2100,12 +2104,9 @@ struct Graphics::Impl {
         auto pixel_fn = bind_textures(ctx,ps,state.resources,state.samplers,resources.pixel);
         std::uint64_t samples{};
         auto* counter = covered && !ctx.active_queries.empty() ? &samples : nullptr;
-        stats.metal_ns += queue->draw(target.texture, vertex_fn, pixel_fn,
+        queue->draw(target.texture, vertex_fn, pixel_fn,
             attributes, vp, first, count, resources, counter);
         for (auto id : ctx.active_queries) get(id).query_result += samples;
-        ++stats.metal_commands;
-        ++stats.metal_draws;
-        if (indirect) ++stats.metal_indirect_draws;
     }
 
     void draw_indirect(Object& ctx, Call& c, bool indexed) {
@@ -2118,8 +2119,8 @@ struct Graphics::Impl {
             size > args.buffer_desc.size-offset)
             throw std::runtime_error("D3D11 invalid indirect argument range");
         // Validate vertex/index/instance fetches with the same bounds as a
-        // direct draw. The queue is synchronous and the dispatch lock keeps
-        // the GPU buffer stable until Metal has consumed the argument record.
+        // direct draw. read_buffer drains GPU writers and subsequent CPU
+        // updates drain any draws still consuming the argument record.
         std::array<Dword,5> words{};
         queue->read_buffer(args.buffer,std::as_writable_bytes(std::span(words)).first(size),offset);
         draw(ctx,words[0],words[2],indexed,indexed ? std::bit_cast<std::int32_t>(words[3]) : 0,
@@ -2271,10 +2272,7 @@ struct Graphics::Impl {
     }
 
     void copy_buffer(Object& dst, Dword to, const Object& src, Dword from, Dword size) {
-        if (auto elapsed = queue->copy_buffer(dst.buffer,to,src.buffer,from,size)) {
-            stats.metal_ns += *elapsed;
-            ++stats.metal_commands;
-        }
+        queue->copy_buffer(dst.buffer,to,src.buffer,from,size);
     }
 
     Va copy_region(Object& ctx, Call& c) {
@@ -2315,10 +2313,9 @@ struct Graphics::Impl {
                 throw std::runtime_error("D3D11 misaligned compressed texture copy");
             if (((src.desc.bind | dst.desc.bind) & depth_target) && (c.arg(8) || x || y || dw != sw || dh != sh))
                 throw std::runtime_error("D3D11 depth copy requires a whole subresource");
-            stats.metal_ns += queue->copy_region(
+            queue->copy_region(
                 dst.texture,{to % dst.desc.mips,to / dst.desc.mips,x,y},
                 src.texture,{from % src.desc.mips,from / src.desc.mips,box.left,box.top},width,height);
-            ++stats.metal_commands;
         }
         return 0;
     }
@@ -2379,7 +2376,7 @@ struct Graphics::Impl {
         const auto id = create(predicate ? Predicate : Query,device);
         auto& obj = get(id);
         obj.query = desc;
-        // Creation starts signaled. Every queue submission is synchronous.
+        // Creation starts signaled. GetData drains pending work.
         obj.query_result = desc.kind == query_event;
         memory.write(out,id);
         return 0;
@@ -2406,6 +2403,7 @@ struct Graphics::Impl {
         auto& obj = get(id,KindCount,ctx.device);
         if (obj.kind != Query && obj.kind != Predicate) return invalid;
         if (op == "GetData") {
+            queue->flush();
             const auto out = c.arg(2);
             if (obj.query.flags || Dword(c.arg(4)) > 1 || Dword(c.arg(3)) != (out ? obj.query.size() : 0))
                 return invalid;
@@ -2440,29 +2438,27 @@ struct Graphics::Impl {
             op == "ClearRenderTargetView" || op == "ClearDepthStencilView" ||
             op == "UpdateSubresource" || op == "GenerateMips") &&
             bool(get(state.predicate).query_result) == bool(state.predicate_value)) return 0;
-        if (op == "Flush" || op == "GetType" || op == "GetContextFlags") return 0;
+        if (op == "Flush") { queue->flush(); return 0; }
+        if (op == "GetType" || op == "GetContextFlags") return 0;
         if (op == "ClearDepthStencilView") {
             auto& view = get(c.arg(1), DepthView, ctx.device);
             auto& target = get(view.resource, Texture, ctx.device);
             if (Dword(c.arg(2)) != 1) throw std::runtime_error("D3D11 D32_FLOAT only supports clearing depth");
             const auto z = c.fp<float>(3);
             if (std::isnan(z)) throw std::runtime_error("D3D11 NaN depth clear");
-            stats.metal_ns += queue->clear_depth(target.texture, std::clamp(z, 0.f, 1.f));
-            ++stats.metal_commands;
+            queue->clear_depth(target.texture, std::clamp(z, 0.f, 1.f));
             return 0;
         }
         if (op == "ClearRenderTargetView") {
             auto& view = get(c.arg(1), View, ctx.device);
             auto color = memory.read<std::array<float, 4>>(c.arg(2));
-            stats.metal_ns += queue->clear(view.texture, color);
-            ++stats.metal_commands;
+            queue->clear(view.texture, color);
             return 0;
         }
         if (op == "GenerateMips") {
             auto& view = get(c.arg(1),ShaderView,ctx.device);
             if (!(view.desc.misc & generate_mips) || view.range.levels <= 1) return 0;
-            stats.metal_ns += queue->generate_mips(view.texture);
-            ++stats.metal_commands;
+            queue->generate_mips(view.texture);
             return 0;
         }
         if (op == "UpdateSubresource") return update_subresource(ctx, c);
@@ -2486,8 +2482,7 @@ struct Graphics::Impl {
             if (src.desc.width != dst.desc.width || src.desc.height != dst.desc.height ||
                 src.desc.layers != dst.desc.layers || src.desc.mips != dst.desc.mips ||
                 dst.desc.usage == 1 || type_family(src.desc.format) != type_family(dst.desc.format)) return invalid;
-            stats.metal_ns += queue->copy(dst.texture, src.texture);
-            ++stats.metal_commands;
+            queue->copy(dst.texture, src.texture);
             return 0;
         }
         return invalid;
@@ -2517,7 +2512,7 @@ struct Graphics::Impl {
                 return capabilities(op,c,o.level);
             if (op == "GetFeatureLevel") return o.level;
             if (op == "GetCreationFlags") return o.flags;
-            if (op == "GetDeviceRemovedReason") return 0;
+            if (op == "GetDeviceRemovedReason") { queue->flush(); return 0; }
             if (op == "CreateTexture2D") return create_texture(self, c);
             if (op == "CreateBuffer") return create_buffer(self, c);
             if (op == "CreateInputLayout") return create_layout(self, c);
@@ -2637,6 +2632,7 @@ unsigned Graphics::create(const ClassId& id, const ClassId& iid, Va out) {
 
 GraphicsStats Graphics::statistics() const {
     std::lock_guard lock(impl_->mutex);
+    if (impl_->queue) impl_->queue->flush();
     auto result = impl_->stats;
     result.live_objects = impl_->objects.size() + (impl_->d3d9 ? impl_->d3d9->live() : 0) + (impl_->ddraw ? impl_->ddraw->live() : 0);
     return result;

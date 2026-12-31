@@ -179,6 +179,15 @@ private:
     // returns true to atomically replace the previous state.
     void update_state(std::string_view name, std::size_t limit,
                       const std::function<bool(std::vector<std::byte>&)>& edit);
+    // A nonempty state file is replaced atomically. Only a client holding
+    // the corresponding parsed state may supply a nonzero generation.
+    struct StateGeneration {
+        std::uint64_t inode{}, size{};
+        std::int64_t seconds{}, nanos{};
+        bool operator==(const StateGeneration&) const = default;
+    };
+    void update_state(std::string_view name, std::size_t limit, StateGeneration& generation,
+                      const std::function<bool(std::vector<std::byte>&,bool unchanged)>& edit);
     std::vector<FileInfo> enumerate_directory(int dir, bool root, std::u16string_view glob, bool dots) const;
     using Path = std::vector<std::u16string>;
     static Path resolve(std::u16string_view path, const Path& cwd, bool pattern = false,

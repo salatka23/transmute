@@ -1272,6 +1272,16 @@ void Files::StateWatch::interrupt() noexcept {
 
 void Files::update_state(std::string_view name, std::size_t limit,
                          const std::function<bool(std::vector<std::byte>&)>& edit) {
+    StateGeneration ignored;
+    update_state(name,limit,ignored,[&](auto& bytes,bool) { return edit(bytes); });
+}
+
+void Files::update_state(std::string_view name, std::size_t limit, StateGeneration& generation,
+                         const std::function<bool(std::vector<std::byte>&,bool)>& edit) {
+    auto identify = [](const struct stat& st) -> StateGeneration {
+        return {st.st_ino,static_cast<std::uint64_t>(st.st_size),
+                st.st_mtimespec.tv_sec,st.st_mtimespec.tv_nsec};
+    };
     if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != name.npos)
         throw std::invalid_argument("invalid prefix state name");
     Descriptor dir(state_directory());
@@ -1283,20 +1293,25 @@ void Files::update_state(std::string_view name, std::size_t limit,
 
     std::vector<std::byte> bytes;
     const auto file = lookup(dir.get(), utf16(name), impl_->device);
+    const auto current = file.exists ? identify(file.status) : StateGeneration{};
+    const bool unchanged = file.exists && generation == current;
     if (file.exists) {
         if (!S_ISREG(file.status.st_mode) || file.status.st_size <= 0 ||
             static_cast<std::uint64_t>(file.status.st_size) > limit) throw FileError(1009, "invalid prefix state");
         auto fd = checked(dir.get(), file.name.c_str(), file.status, O_RDONLY);
-        bytes.resize(static_cast<std::size_t>(file.status.st_size));
-        for (std::size_t pos = 0; pos < bytes.size();) {
-            auto n = ::read(fd.get(), bytes.data() + pos, bytes.size() - pos);
-            if (n < 0 && errno == EINTR) continue;
-            if (n < 0) fail("read prefix state");
-            if (!n) throw FileError(1009, "truncated prefix state");
-            pos += static_cast<std::size_t>(n);
+        if (!unchanged) {
+            bytes.resize(static_cast<std::size_t>(file.status.st_size));
+            for (std::size_t pos = 0; pos < bytes.size();) {
+                auto n = ::read(fd.get(), bytes.data() + pos, bytes.size() - pos);
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0) fail("read prefix state");
+                if (!n) throw FileError(1009, "truncated prefix state");
+                pos += static_cast<std::size_t>(n);
+            }
         }
     }
-    if (!edit(bytes)) return;
+    generation = current;
+    if (!edit(bytes,unchanged)) return;
     if (bytes.size() > limit) throw FileError(8, "prefix state too large");
     const auto tmp = std::string(name) + "." + std::to_string(arc4random());
     Descriptor fd(openat(dir.get(), tmp.c_str(), safe_open | O_CREAT | O_EXCL | O_WRONLY, 0600));
@@ -1309,8 +1324,11 @@ void Files::update_state(std::string_view name, std::size_t limit,
             if (!n) throw FileError(112, "short prefix write");
             pos += static_cast<std::size_t>(n);
         }
-        if (fsync(fd.get()) || renameat(dir.get(), tmp.c_str(), dir.get(), file.name.c_str()))
+        if (fsync(fd.get())) fail("sync prefix state");
+        const auto published = identify(details(fd.get()));
+        if (renameat(dir.get(), tmp.c_str(), dir.get(), file.name.c_str()))
             fail("publish prefix state");
+        generation = published;
     } catch (...) {
         unlinkat(dir.get(), tmp.c_str(), 0);
         throw;

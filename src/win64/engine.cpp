@@ -1,6 +1,7 @@
 #include "win64/engine.hpp"
 
 #include "win64/host/darwin/jit_arena.hpp"
+#include "win64/jit/a64.hpp"
 #include "win64/jit/block.hpp"
 #include "win64/jit/cache.hpp"
 #include "win64/jit/chain.hpp"
@@ -63,6 +64,12 @@ void counted_slow_store(jit::Frame* f, Va address, Va value, unsigned bytes, jit
 } // namespace
 
 class Engine::Translator {
+    // While `patched` is set, that word of the source branches straight to
+    // the direct entry of the target's current translation.
+    struct Exit : jit::DirectExit {
+        std::uint32_t* patched{};
+        std::uint32_t original{};
+    };
     struct Block {
         jit::Entry entry{};
         const void* chain_entry{};
@@ -74,6 +81,10 @@ class Engine::Translator {
         bool ordered{}; // emitted for Memory::ordered() direct accesses
         std::uint8_t slab{};
         bool needs_rflags{true};
+        std::uint16_t direct_index{}; // into direct_revisions, zero without a live direct entry
+        std::uint8_t exit_count{};
+        std::array<Exit,2> exits{};
+        std::uint32_t* code{}; // of a linked block
         // The x64 bytes of private guest-generated code, see unchanged().
         std::vector<std::uint8_t> source;
     };
@@ -97,6 +108,21 @@ class Engine::Translator {
     struct Link { Va pc{}; Block* target{}; };
     std::array<Link, jit::fast_table_size> links{};
     std::array<jit::FastLink, jit::fast_table_size> fast_links{};
+    // Every direct exit of a cached block, patched or not, by its target PC.
+    // The sources are nodes of the cache and leave this map with it.
+    struct Inbound { Block* source; unsigned exit; };
+    std::unordered_map<Va, std::vector<Inbound>> inbound;
+    // The code revision each direct entry was last validated for. A direct
+    // branch survives a change of the revision, but it does not get past the
+    // target's entry until C++ has validated the target again. Slot zero is
+    // never valid, and a slot is reused only after nothing branches to it.
+    std::vector<Va> direct_revisions{0};
+    std::vector<std::uint16_t> free_direct;
+    std::vector<JitArena::Patch> patches;
+    std::vector<std::uint32_t> indexed_words;
+    // Direct branches skip the dispatcher's test, so none leads to or past
+    // the lowest service token.
+    Va direct_limit{};
     std::array<jit::TlbEntry, jit::read_tlb_size> read_tlb{};
     std::array<jit::TlbEntry, jit::write_tlb_size> write_tlb{};
     Va tlb_gen{1};
@@ -120,6 +146,111 @@ class Engine::Translator {
     void update_fast_link(Va pc, const Block& b) {
         if (!b.revision || !linkable(b)) return;
         fast_links[jit::link_index(pc)] = {pc, b.chain_entry, b.revision, b.length, link_flags(b)};
+        if (b.direct_index) direct_revisions[b.direct_index] = b.revision;
+    }
+
+    std::uint16_t take_direct_index() {
+        if (!free_direct.empty()) {
+            const auto index = free_direct.back();
+            free_direct.pop_back();
+            return index;
+        }
+        if (direct_revisions.size() > UINT16_MAX) return 0;
+        direct_revisions.push_back(0);
+        return static_cast<std::uint16_t>(direct_revisions.size() - 1);
+    }
+
+    void drop_direct_index(Block& b) {
+        if (!b.direct_index) return;
+        direct_revisions[b.direct_index] = 0;
+        free_direct.push_back(std::exchange(b.direct_index,0));
+    }
+
+    // Queue the branch from an exit to its target, if both blocks may link.
+    // They count toward the same totals and order their accesses alike.
+    void link_exit(const Block& source, Exit& exit, const Block& target) {
+        if (exit.patched || !target.direct_index || exit.target >= direct_limit ||
+            source.ordered != target.ordered || source.guest_allocation != target.guest_allocation) return;
+        const auto* entry = target.code + (target.needs_rflags ? 0 : jit::direct_entry_padding);
+        // The blocks may be in different slabs of the one process mapping.
+        const auto distance = [&](const std::uint32_t* site) {
+            return (std::bit_cast<std::intptr_t>(entry) - std::bit_cast<std::intptr_t>(site)) /
+                static_cast<std::intptr_t>(sizeof(std::uint32_t));
+        };
+        auto* site = source.code + exit.offset / sizeof(std::uint32_t);
+        auto branch = exit.conditional ? a64::branch_to(*site & 15,distance(site)) : a64::branch_to(distance(site));
+        if (!branch && exit.conditional) {
+            site = source.code + exit.fallback_offset / sizeof(std::uint32_t);
+            branch = a64::branch_to(distance(site));
+        }
+        if (!branch) return;
+        exit.original = *site;
+        exit.patched = site;
+        patches.push_back({site,*branch});
+    }
+
+    void unlink_exit(Exit& exit) {
+        patches.push_back({std::exchange(exit.patched,nullptr),exit.original});
+    }
+
+    void apply_patches() {
+        JitArena::patch_words(patches);
+        patches.clear();
+    }
+
+    // Join a block that just entered the cache to its translated successors
+    // and predecessors.
+    void connect(Va pc, Block& b) {
+        for (unsigned i = 0; i < b.exit_count; ++i) {
+            inbound[b.exits[i].target].push_back({&b,i});
+            if (const auto target = cache.find(b.exits[i].target); target != cache.end())
+                link_exit(b,b.exits[i],target->second);
+        }
+        if (const auto found = inbound.find(pc); found != inbound.end())
+            for (const auto [source,i] : found->second) link_exit(*source,source->exits[i],b);
+        apply_patches();
+    }
+
+    // The only way out of the cache. Restores every branch into the block, so
+    // that its predecessors return to the dispatcher until connect() finds a
+    // new translation. A recycled slab loses all its blocks and needs no
+    // patches of its own. The caller applies the patches.
+    void retire(std::unordered_map<Va,Block>::iterator it, bool recycled = false) {
+        const auto pc = it->first;
+        auto& b = it->second;
+        if (const auto found = inbound.find(pc); found != inbound.end()) {
+            for (const auto [source,i] : found->second) {
+                auto& exit = source->exits[i];
+                if (!exit.patched) continue;
+                if (recycled && source->slab == b.slab) exit.patched = nullptr;
+                else unlink_exit(exit);
+            }
+        }
+        for (unsigned i = 0; i < b.exit_count; ++i) {
+            const auto found = inbound.find(b.exits[i].target);
+            std::erase_if(found->second,[&](const Inbound& in) { return in.source == &b && in.exit == i; });
+            if (found->second.empty()) inbound.erase(found);
+        }
+        drop_direct_index(b);
+        const auto slot = jit::link_index(pc);
+        if (links[slot].pc == pc) links[slot] = {};
+        if (fast_links[slot].pc == pc) fast_links[slot] = {};
+        cache.erase(it);
+    }
+
+    void limit_direct_targets(Va limit) {
+        direct_limit = limit;
+        for (auto& [pc,b] : cache) {
+            for (unsigned i = 0; i < b.exit_count; ++i) {
+                auto& exit = b.exits[i];
+                if (exit.patched) {
+                    if (exit.target >= limit) unlink_exit(exit);
+                } else if (const auto target = cache.find(exit.target); target != cache.end()) {
+                    link_exit(b,exit,target->second);
+                }
+            }
+        }
+        apply_patches();
     }
 
     // A shared view can change without a new revision, so its code never
@@ -193,8 +324,9 @@ class Engine::Translator {
         fast_links.fill({});
         for (auto pc : old.sites) {
             auto it=cache.find(pc);
-            if (it!=cache.end() && it->second.slab==current_slab) cache.erase(it);
+            if (it!=cache.end() && it->second.slab==current_slab) retire(it,true);
         }
+        apply_patches();
         old.sites.clear();
         old.code->reset();
     }
@@ -205,10 +337,21 @@ class Engine::Translator {
             next_slab();
         block.slab=static_cast<std::uint8_t>(current_slab);
         auto& arena = *slabs[current_slab].code;
-        if (words.size()>1 && (words.front() & ~jit::chain_meta_needs_rflags)==jit::chain_meta_magic) {
-            block.needs_rflags = (words.front() & jit::chain_meta_needs_rflags) != 0;
-            words = words.subspan(1);
-            block.chain_entry = arena.publish(words);
+        if (jit::has_chain_meta(words)) {
+            const auto linked = jit::linked_block(words);
+            block.needs_rflags = linked.needs_rflags;
+            words = linked.code;
+            // Persistent words are shared between engines. Name this
+            // engine's revision slot in a copy.
+            if (linked.direct_entry && !block.budget_prefix && (block.direct_index = take_direct_index())) {
+                indexed_words.assign(words.begin(),words.end());
+                indexed_words[jit::direct_index_word] |= std::uint32_t{block.direct_index} << 5;
+                words = indexed_words;
+            }
+            block.code = static_cast<std::uint32_t*>(const_cast<void*>(arena.publish(words)));
+            block.chain_entry = block.code + (linked.direct_entry ? jit::direct_entry_words : 0);
+            block.exit_count = static_cast<std::uint8_t>(linked.exit_count);
+            for (unsigned i = 0; i < linked.exit_count; ++i) block.exits[i] = {linked.exits[i]};
         } else {
             block.entry = std::bit_cast<jit::Entry>(arena.publish(words));
         }
@@ -238,14 +381,13 @@ class Engine::Translator {
         block.last_generation = tail.generation;
         std::array<std::uint8_t,64*15> source;
         const bool private_rx = !block.shared && (block.rights & (Execute|Write|Guard)) == Execute;
-        // Persistent words are emitted in plain mode only.
-        const bool cacheable = persistent && !block.ordered && !block.guest_allocation && private_rx;
+        const bool cacheable = persistent && !block.guest_allocation && private_rx;
         if (cacheable) {
-            const auto* hit=persistent->lookup(pc);
+            const auto* hit=persistent->lookup(pc,block.ordered);
             // Never fetch beyond the current executable page or skip a
             // prefix-only budget. A changed instruction forces translation.
             if (hit && hit->length<=remaining && hit->source.size()<=source.size() &&
-                hit->source.size()<=limit-pc) {
+                hit->source.size()<=limit-pc && jit::matches_link_options(hit->words)) {
                 memory.fetch(pc,source.data(),hit->source.size());
                 if (std::equal(hit->source.begin(),hit->source.end(),source.begin()) && valid(block,pc)) {
                     block.length=hit->length;
@@ -303,7 +445,7 @@ class Engine::Translator {
         // Special loop exits fall back to a normal AAPCS64 entry. Give
         // ordinary private blocks just the compact native chain body.
         const bool linked = fast.empty() && !block.shared;
-        auto words = jit::lower(instructions,linked,block.ordered);
+        auto words = jit::lower(instructions,linked,block.ordered,block.guest_allocation);
         if (!fast.empty()) {
             if (!valid(block,pc)) return std::nullopt;
             while (words.size() % 4) words.push_back(0xd503201f);
@@ -313,7 +455,7 @@ class Engine::Translator {
         if (cacheable && !block.budget_prefix && !block.fast_offset && !block.last && at>pc && at-pc<=source.size()) {
             memory.fetch(pc,source.data(),at-pc);
             if (!valid(block,pc)) return std::nullopt;
-            if (persistent->remember(pc,block.length,std::span(source.data(),at-pc),words))
+            if (persistent->remember(pc,block.length,std::span(source.data(),at-pc),words,block.ordered))
                 ++counters.persistent_stores;
         }
         ++counters.translations;
@@ -323,12 +465,12 @@ class Engine::Translator {
     }
 
     // The checks of the native chain in its own order (jit/chain.cpp), and
-    // then what kept the target out of the link table.
+    // then what kept the target out of the link table. A single step also has
+    // no hops left, see dispatch().
     std::uint64_t& exit_reason(const Cpu& cpu, const jit::ChainContext& ctx) {
         const auto pc = cpu.rip;
-        if (frame.failed) return counters.exit_trap_or_fault;
+        if (frame.failed || (cpu.rflags & 0x100)) return counters.exit_trap_or_fault;
         if (!ctx.hops) return counters.exit_hops;
-        if (cpu.rflags & 0x100) return counters.exit_trap_or_fault;
         if (pc >= ctx.service_limit) return counters.exit_service;
         if (!ctx.remaining) return counters.exit_budget;
         const auto& link = fast_links[jit::link_index(pc)];
@@ -340,7 +482,7 @@ class Engine::Translator {
         if (target.fast_offset) return counters.exit_loop;
         if (target.budget_prefix) return counters.exit_budget;
         if (target.revision != revision.load(std::memory_order_acquire)) return counters.exit_stale_rev;
-        return link.pc ? counters.exit_slot_conflict : counters.exit_unlinked;
+        return link.pc != jit::empty_link ? counters.exit_slot_conflict : counters.exit_unlinked;
     }
 
 public:
@@ -355,6 +497,8 @@ public:
 
     bool run(Cpu& cpu, Va remaining, Va service_limit) {
         if (profile) probe = {&counters,plain_flags};
+        // A caller without a limit runs one block and never links.
+        if (service_limit && service_limit != direct_limit) limit_direct_targets(service_limit);
         const auto pc = cpu.rip;
         const auto slot=jit::link_index(pc);
         auto& link=links[slot];
@@ -367,9 +511,8 @@ public:
         }
         if (target) {
             if (!current(*target,pc)) {
-                link = {};
-                if (fast_links[slot].pc==pc) fast_links[slot]={};
-                cache.erase(pc);
+                retire(cache.find(pc));
+                apply_patches();
                 ++counters.invalidations;
             } else if (target->length <= remaining &&
                        (!target->budget_prefix || target->length == remaining)) {
@@ -393,6 +536,7 @@ public:
                     block=std::move(*result);
                     break;
                 }
+                if (result) drop_direct_index(*result);
                 ++counters.translation_retries;
                 // Bound host work under continuous code churn. A real
                 // single-step fallback here is still counted by Engine.
@@ -404,10 +548,13 @@ public:
             // Record the site before inserting a live entry. An allocation
             // failure must not leave an untracked pointer into the arena.
             slabs[block.slab].sites.push_back(pc);
-            const auto cached = block.budget_prefix ? cache.try_emplace(pc,block)
-                                                    : cache.insert_or_assign(pc,block);
+            if (!block.budget_prefix) {
+                if (const auto old = cache.find(pc); old != cache.end()) retire(old);
+            }
+            const auto cached = cache.try_emplace(pc,block);
             link = {pc,&cached.first->second};
             update_fast_link(pc,cached.first->second);
+            if (!block.budget_prefix) connect(pc,cached.first->second);
         }
         return dispatch(cpu,remaining,block,service_limit);
     }
@@ -415,31 +562,29 @@ public:
 private:
     void run_native_chain(Cpu& cpu, jit::ChainContext& ctx) {
         const auto& stubs=jit::chain_stubs();
-        ctx.total_insns = 0;
-        ctx.total_blocks = 0;
+        ctx.direct_revisions = direct_revisions.data();
         ctx.guest_insns = 0;
         ctx.state.flag_tag = 0;
         if (frame.failed) frame.failed = 0;
-        const auto budget_before = ctx.remaining;
+        const auto budget_before = ctx.remaining, hops_before = ctx.hops;
         frame.load = stubs.fast_load;
         frame.store = stubs.fast_store;
         stubs.chain_runner(&cpu, &frame, &ctx);
         const bool lock_was_released = frame.load != stubs.fast_load;
         frame.reset_fast_io();
         if (lock_was_released) ctx.tlb_tag_hi = next_tlb_tag_hi();
-        counters.jit_blocks += ctx.total_blocks;
-        counters.jit_instructions += ctx.total_insns;
+        const auto insns = budget_before - ctx.remaining, blocks = hops_before - ctx.hops;
+        counters.jit_blocks += blocks;
+        counters.jit_instructions += insns;
         counters.guest_jit_instructions += ctx.guest_insns;
-        if (ctx.total_blocks > 1) {
-            counters.cache_hits += ctx.total_blocks - 1;
-            counters.native_links += ctx.total_blocks - 1;
-        }
+        counters.cache_hits += blocks - 1;
+        counters.native_links += blocks - 1;
         if (profile) ++exit_reason(cpu,ctx);
         if (failure) {
             frame.failed = 0;
             std::rethrow_exception(std::exchange(failure, {}));
         }
-        if (!ctx.total_insns || ctx.total_insns > budget_before)
+        if (!insns || insns > budget_before)
             throw std::logic_error("invalid JIT progress");
     }
 
@@ -474,7 +619,10 @@ private:
 
         if (first.chain_entry) {
             ctx.remaining = service_limit ? limit : remaining;
-            ctx.hops = service_limit ? (flat ? chain_flat_hops : 32) : 1;
+            // Direct branches do not test TF. Only POPF sets it in generated
+            // code, and that returns to the dispatcher.
+            const bool single = !service_limit || (cpu.rflags & 0x100);
+            ctx.hops = single ? 1 : flat ? chain_flat_hops : 32;
             ctx.first_entry = first.chain_entry;
             ctx.first_flags = link_flags(first);
             run_native_chain(cpu, ctx);

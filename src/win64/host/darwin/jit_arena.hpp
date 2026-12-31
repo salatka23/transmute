@@ -10,7 +10,8 @@
 namespace transmute::win64 {
 
 // One process-wide MAP_JIT mapping, partitioned into independently owned
-// arenas. Entries are immutable. Retire all users before destroying an arena.
+// arenas. Entries are immutable except for branch words that their owner
+// patches. Retire all users before destroying an arena.
 class JitArena {
 public:
     struct Exhausted : std::runtime_error {
@@ -22,6 +23,23 @@ public:
     JitArena& operator=(const JitArena&) = delete;
 
     const void* publish(std::span<const std::uint32_t> words);
+    // Publish several blocks under one write window and one I-cache range.
+    // entries[i] receives the 16-byte aligned entry of blocks[i]. Nothing is
+    // written unless all blocks fit.
+    void publish_batch(std::span<const std::span<const std::uint32_t>> blocks,
+                       std::span<const void*> entries);
+
+    // Replace single instructions in published code. Only the thread that
+    // executes the arena may patch it, and never from inside generated code.
+    struct Patch {
+        void* site;
+        std::uint32_t word;
+    };
+    static void patch_words(std::span<const Patch> patches) noexcept;
+    static void patch_word(void* site, std::uint32_t word) noexcept {
+        const Patch patch{site, word};
+        patch_words({&patch, 1});
+    }
     // The owner must first retire every published entry and link.
     void reset();
     std::size_t capacity() const noexcept { return capacity_; }

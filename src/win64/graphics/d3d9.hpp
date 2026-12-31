@@ -77,6 +77,8 @@ struct Host {
     Memory& memory;
     VirtualMemory& vm;
     std::function<metal::Queue&()> queue;
+    // A CPU-only device may have no Metal queue yet.
+    std::function<void()> flush;
     std::function<Va(std::string_view)> register_service;
     std::function<bool(Va, unsigned&, unsigned&, bool, std::span<const std::byte>)> present;
     GraphicsStats& stats;

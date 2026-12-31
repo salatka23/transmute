@@ -203,6 +203,9 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
     memory_.order_accesses();
     auto owner=std::make_unique<Worker>(memory_,options_,id);
     auto& t=owner->thread;
+    // The cache owns this view through join and process detach, even if
+    // this worker becomes the thread which executes DLL_PROCESS_DETACH.
+    if (cache_) t.engine.attach(cache_->new_view());
     t.stop = &stopping_;
     setup_thread(t,id);
     const auto teb = owner->teb = t.cpu.gs_base;

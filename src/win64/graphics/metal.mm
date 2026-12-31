@@ -1,5 +1,6 @@
 #include "win64/graphics/metal.hpp"
 #include "win64/engine.hpp"
+#include "win64/graphics/graphics.hpp"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -7,7 +8,10 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <utility>
+#include <vector>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -19,6 +23,9 @@ public:
     id<MTLTexture> object;
     Format format{};
     bool render_target{};
+    // All mip, face, sRGB and swizzle views invalidate the same backing.
+    std::shared_ptr<std::uint64_t> mutation_generation;
+    void mutate() { ++*mutation_generation; }
 };
 
 class Function {
@@ -35,9 +42,22 @@ public:
 class Buffer {
 public:
     id<MTLBuffer> object;
+    std::uint64_t write_batch{};
 };
 
 namespace {
+
+bool disabled(std::string_view token) {
+    const auto* env = std::getenv("TRANSMUTE_WIN64_OPT");
+    std::string_view options = env ? env : "";
+    while (!options.empty()) {
+        const auto end = options.find_first_of(",; ");
+        if (options.substr(0,end) == token) return true;
+        if (end == options.npos) break;
+        options.remove_prefix(end+1);
+    }
+    return false;
+}
 
 // Only descriptor state belongs here. Retaining the shader wrappers makes
 // their identity stable even after the guest releases its shader handles.
@@ -126,13 +146,16 @@ std::uint32_t implicit_alpha(const std::array<Image,8>& textures, unsigned loads
 // Shared buffer(0) wire layout with the DXBC lowering. Recompute lengths
 // for every submission, as rebinding never recompiles a D3D shader.
 using StageInfo = std::array<std::uint32_t,11>;
-std::optional<StageInfo> stage_info(const TextureBindings& input, const std::array<Vertices,8>& constants,
+std::size_t length(const Vertices& value) { return value ? value->object.length : 0; }
+std::size_t length(const Uniform& value) { return value.bytes.empty() ? length(value.buffer) : value.bytes.size(); }
+
+std::optional<StageInfo> stage_info(const TextureBindings& input, const std::array<Uniform,8>& constants,
                                     bool generated_ids = false) {
     if (!generated_ids && !input.loads &&
-        std::none_of(constants.begin(),constants.end(),[](const auto& value) { return bool(value); })) return {};
+        std::none_of(constants.begin(),constants.end(),[](const auto& value) { return length(value) != 0; })) return {};
     StageInfo info{0,0,implicit_alpha(input.textures,input.loads)};
     for (unsigned i = 0; i < constants.size(); ++i)
-        if (constants[i]) info[i+3] = static_cast<std::uint32_t>(constants[i]->object.length/16);
+        info[i+3] = static_cast<std::uint32_t>(length(constants[i])/16);
     return info;
 }
 
@@ -190,12 +213,18 @@ MTLBlitOption depth_option(const Image& image) {
 // family. Metal distinguishes color and depth planes. Use GPU-private
 // scratch in one blit encoder to preserve the raw bits in both directions.
 // A 64 KiB strip fits even the widest allowed 32-bit texture row.
-void copy_depth(id<MTLBlitCommandEncoder> blit, const Image& dst, ImageOrigin to,
+id<MTLBuffer> depth_scratch(const Image& src, NSUInteger width, NSUInteger height) {
+    const NSUInteger row = (width*4 + 255) & ~NSUInteger{255};
+    auto scratch = [src->object.device newBufferWithLength:std::min(NSUInteger{65536},row*height)
+                                                    options:MTLResourceStorageModePrivate];
+    if (!scratch) throw std::bad_alloc();
+    return scratch;
+}
+
+void copy_depth(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> scratch, const Image& dst, ImageOrigin to,
                 const Image& src, ImageOrigin from, NSUInteger width, NSUInteger height) {
     const NSUInteger row = (width*4 + 255) & ~NSUInteger{255};
-    const NSUInteger rows = std::min(height, NSUInteger{65536}/row);
-    auto scratch = [src->object.device newBufferWithLength:row*rows options:MTLResourceStorageModePrivate];
-    if (!scratch) throw std::bad_alloc();
+    const NSUInteger rows = std::min(height, scratch.length/row);
     for (NSUInteger y = 0; y < height; y += rows) {
         const auto size = MTLSizeMake(width,std::min(rows,height-y),1);
         [blit copyFromTexture:src->object sourceSlice:from.layer sourceLevel:from.level
@@ -439,6 +468,57 @@ struct Queue::Impl {
     id<MTLDevice> device;
     id<MTLCommandQueue> commands;
     id<MTLLibrary> clears;
+    GraphicsStats* stats{};
+    bool batch{}, snapshots{!disabled("nortsnapshot")};
+    // Graphics holds its dispatch mutex across encoding and all CPU access.
+    // commandBuffer (not commandBufferWithUnretainedReferences) retains all
+    // encoded resources, including transient UP streams and copy views.
+    id<MTLCommandBuffer> pending;
+    std::uint64_t batch_id{1};
+    struct Work {
+        unsigned commands{}, draws{}, indirect{}, dispatches{};
+    } work;
+    struct Snapshot {
+        std::weak_ptr<Texture> image;
+        std::uint64_t generation{};
+        unsigned level{}, layer{};
+        std::vector<std::byte> bytes;
+    } snapshot;
+
+    id<MTLCommandBuffer> begin() {
+        if (!pending) pending = [commands commandBuffer];
+        if (!pending) throw std::runtime_error("Metal command buffer unavailable");
+        return pending;
+    }
+
+    std::uint64_t flush() {
+        if (!pending) return 0;
+        auto buffer = pending;
+        pending = nil;
+        ++batch_id;
+        const auto completed = std::exchange(work, Work{});
+        const auto elapsed = complete(buffer);
+        if (stats) {
+            // The public counters count completed logical operations even
+            // when several encoders share a single commit and wait.
+            stats->metal_ns += elapsed;
+            stats->metal_commands += completed.commands;
+            stats->metal_draws += completed.draws;
+            stats->metal_indirect_draws += completed.indirect;
+            stats->metal_dispatches += completed.dispatches;
+        }
+        return elapsed;
+    }
+
+    std::uint64_t finish(bool wait = false) {
+        ++work.commands;
+        return !batch || wait || work.commands >= 64 ? flush() : 0;
+    }
+
+    void before_cpu_read(const Vertices& buffer) {
+        if (buffer && buffer->write_batch == batch_id) flush();
+    }
+
     std::mutex state_mutex;
     StateCache<PipelineKey,id<MTLRenderPipelineState>,512> pipelines;
     StateCache<DepthKey,id<MTLDepthStencilState>,128> depth_states;
@@ -541,7 +621,9 @@ id<MTLDepthStencilState> Queue::Impl::depth_state(const DepthKey& key) {
     });
 }
 
-Queue::Queue() : impl_(std::make_unique<Impl>()) {
+Queue::Queue(GraphicsStats* stats) : impl_(std::make_unique<Impl>()) {
+    impl_->stats = stats;
+    impl_->batch = stats && !disabled("nometalbatch");
     @autoreleasepool {
         impl_->device = MTLCreateSystemDefaultDevice();
         if (!impl_->device) throw std::runtime_error("macOS did not provide a Metal device");
@@ -550,7 +632,19 @@ Queue::Queue() : impl_(std::make_unique<Impl>()) {
         if (!impl_->commands) throw std::runtime_error("Metal command queue unavailable");
     }
 }
-Queue::~Queue() = default;
+Queue::~Queue() {
+    // All observable barriers propagate errors. Teardown must not throw.
+    try { flush(); } catch (const std::exception&) {}
+}
+
+void Queue::flush() {
+    if (!impl_->pending) return;
+    @autoreleasepool { impl_->flush(); }
+}
+
+void Queue::invalidate(const Image& image) {
+    if (image) image->mutate();
+}
 
 std::string Queue::device_name() const {
     @autoreleasepool { return impl_->device.name.UTF8String; }
@@ -594,6 +688,7 @@ Image Queue::texture(unsigned width, unsigned height, Format format, bool render
         image->object = [impl_->device newTextureWithDescriptor:desc];
         if (!image->object) throw std::bad_alloc();
         image->format = format;
+        image->mutation_generation = std::make_shared<std::uint64_t>(1);
         image->render_target = render_target;
         return image;
     }
@@ -625,6 +720,7 @@ Image Queue::view(const Image& image, unsigned first_level, unsigned levels,
         if (!result->object) throw std::runtime_error("Metal texture view unavailable");
         result->format = encoding;
         result->render_target = image->render_target;
+        result->mutation_generation = image->mutation_generation;
         return result;
     }
 }
@@ -633,12 +729,13 @@ std::uint64_t Queue::generate_mips(const Image& image) {
     if (!image || !image->render_target || image->object.mipmapLevelCount < 2)
         throw std::invalid_argument("invalid Metal mipmap generation");
     @autoreleasepool {
-        auto commands = [impl_->commands commandBuffer];
+        auto commands = impl_->begin();
         auto blit = [commands blitCommandEncoder];
         if (!blit) throw std::runtime_error("Metal mipmap encoder unavailable");
         [blit generateMipmapsForTexture:image->object];
         [blit endEncoding];
-        return complete(commands);
+        image->mutate();
+        return impl_->finish();
     }
 }
 
@@ -651,11 +748,12 @@ std::uint64_t Queue::clear(const Image& image, const std::array<float, 4>& rgba)
         color.loadAction = MTLLoadActionClear;
         color.storeAction = MTLStoreActionStore;
         color.clearColor = MTLClearColorMake(rgba[0], rgba[1], rgba[2], rgba[3]);
-        auto commands = [impl_->commands commandBuffer];
+        auto commands = impl_->begin();
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (!encoder) throw std::runtime_error("Metal render encoder unavailable");
         [encoder endEncoding];
-        return complete(commands);
+        image->mutate();
+        return impl_->finish();
     }
 }
 
@@ -674,11 +772,12 @@ std::uint64_t Queue::clear_depth(const Image& image, float value) {
             pass.stencilAttachment.loadAction = MTLLoadActionLoad;
             pass.stencilAttachment.storeAction = MTLStoreActionStore;
         }
-        auto commands = [impl_->commands commandBuffer];
+        auto commands = impl_->begin();
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (!encoder) throw std::runtime_error("Metal depth encoder unavailable");
         [encoder endEncoding];
-        return complete(commands);
+        image->mutate();
+        return impl_->finish();
     }
 }
 
@@ -728,7 +827,7 @@ std::uint64_t Queue::clear_rect(const Image& color, const Image& depth, unsigned
             state = impl_->depth_state(ds);
         }
         auto pipeline = impl_->pipeline(key);
-        auto commands = [impl_->commands commandBuffer];
+        auto commands = impl_->begin();
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (!encoder) throw std::runtime_error("Metal clear encoder unavailable");
         [encoder setRenderPipelineState:pipeline];
@@ -741,7 +840,9 @@ std::uint64_t Queue::clear_rect(const Image& color, const Image& depth, unsigned
         [encoder setScissorRect:MTLScissorRect{x, y, width, height}];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [encoder endEncoding];
-        return complete(commands);
+        invalidate(color);
+        invalidate(depth);
+        return impl_->finish();
     }
 }
 
@@ -769,6 +870,7 @@ Image Queue::swizzle(const Image& image, std::array<std::uint8_t,4> sources) {
         if (!result->object) throw std::runtime_error("Metal swizzle view unavailable");
         result->format = image->format;
         result->render_target = false;
+        result->mutation_generation = image->mutation_generation;
         return result;
     }
 }
@@ -793,6 +895,7 @@ Image Queue::volume(unsigned width, unsigned height, unsigned depth, Format form
         image->object = [impl_->device newTextureWithDescriptor:desc];
         if (!image->object) throw std::bad_alloc();
         image->format = format;
+        image->mutation_generation = std::make_shared<std::uint64_t>(1);
         return image;
     }
 }
@@ -815,6 +918,8 @@ void Queue::upload_volume(const Image& image, unsigned level, std::span<const st
                           std::size_t row_pitch, std::size_t slice_pitch) {
     const auto rect = volume_region(image,level,source.size(),row_pitch,slice_pitch);
     @autoreleasepool {
+        flush();
+        image->mutate();
         [image->object replaceRegion:rect mipmapLevel:level slice:0 withBytes:source.data()
                          bytesPerRow:row_pitch bytesPerImage:slice_pitch];
     }
@@ -824,6 +929,7 @@ void Queue::read_volume(const Image& image, unsigned level, std::span<std::byte>
                         std::size_t row_pitch, std::size_t slice_pitch) {
     const auto rect = volume_region(image,level,destination.size(),row_pitch,slice_pitch);
     @autoreleasepool {
+        flush();
         [image->object getBytes:destination.data() bytesPerRow:row_pitch bytesPerImage:slice_pitch
                      fromRegion:rect mipmapLevel:level slice:0];
     }
@@ -836,20 +942,26 @@ std::uint64_t Queue::copy(const Image& dst, const Image& src) {
         src->object.arrayLength != dst->object.arrayLength)
         throw std::invalid_argument("incompatible Metal texture copy");
     @autoreleasepool {
-        auto commands = [impl_->commands commandBuffer];
+        // Resolve views and allocate scratch before opening the encoder.
+        // A failed copy must leave earlier pending operations committable.
+        if (dst->mutation_generation == src->mutation_generation) flush();
+        auto scratch = depth_transfer(dst,src) ? depth_scratch(src,src->object.width,src->object.height) : nil;
+        auto source = scratch ? nil : copy_source(dst,src);
+        auto commands = impl_->begin();
         auto blit = [commands blitCommandEncoder];
         if (!blit) throw std::runtime_error("Metal blit encoder unavailable");
-        if (depth_transfer(dst,src)) {
+        if (scratch) {
             for (unsigned layer = 0; layer < src->object.arrayLength; ++layer) {
                 for (unsigned level = 0; level < src->object.mipmapLevelCount; ++level) {
                     const ImageOrigin origin{level,layer,0,0};
-                    copy_depth(blit,dst,origin,src,origin,std::max<NSUInteger>(1,src->object.width >> level),
+                    copy_depth(blit,scratch,dst,origin,src,origin,std::max<NSUInteger>(1,src->object.width >> level),
                                std::max<NSUInteger>(1,src->object.height >> level));
                 }
             }
-        } else [blit copyFromTexture:copy_source(dst,src) toTexture:dst->object];
+        } else [blit copyFromTexture:source toTexture:dst->object];
         [blit endEncoding];
-        return complete(commands);
+        dst->mutate();
+        return impl_->finish();
     }
 }
 
@@ -867,18 +979,22 @@ std::uint64_t Queue::copy_region(const Image& dst, ImageOrigin to, const Image& 
         (src == dst && from.layer == to.layer && from.level == to.level))
         throw std::invalid_argument("invalid Metal texture copy region");
     @autoreleasepool {
-        auto commands = [impl_->commands commandBuffer];
+        if (dst->mutation_generation == src->mutation_generation) flush();
+        auto scratch = depth_transfer(dst,src) ? depth_scratch(src,width,height) : nil;
+        auto source = scratch ? nil : copy_source(dst,src);
+        auto commands = impl_->begin();
         auto blit = [commands blitCommandEncoder];
         if (!blit) throw std::runtime_error("Metal blit encoder unavailable");
-        if (depth_transfer(dst,src)) copy_depth(blit,dst,to,src,from,width,height);
+        if (scratch) copy_depth(blit,scratch,dst,to,src,from,width,height);
         else {
-            [blit copyFromTexture:copy_source(dst,src) sourceSlice:from.layer sourceLevel:from.level
+            [blit copyFromTexture:source sourceSlice:from.layer sourceLevel:from.level
                      sourceOrigin:MTLOriginMake(from.x,from.y,0) sourceSize:MTLSizeMake(width,height,1)
                         toTexture:dst->object destinationSlice:to.layer destinationLevel:to.level
                 destinationOrigin:MTLOriginMake(to.x,to.y,0)];
         }
         [blit endEncoding];
-        return complete(commands);
+        dst->mutate();
+        return impl_->finish();
     }
 }
 
@@ -889,18 +1005,19 @@ std::optional<std::uint64_t> Queue::copy_buffer(const Vertices& dst, unsigned to
         throw std::invalid_argument("invalid Metal buffer copy region");
     if ((from | to | size) & 3) {
         // Metal on macOS requires byte offsets and length divisible by four.
-        // All buffers here are shared and prior commands have completed.
+        flush();
         std::memcpy(static_cast<std::byte*>(dst->object.contents) + to,
                     static_cast<const std::byte*>(src->object.contents) + from, size);
         return std::nullopt;
     }
     @autoreleasepool {
-        auto commands = [impl_->commands commandBuffer];
+        auto commands = impl_->begin();
         auto blit = [commands blitCommandEncoder];
         if (!blit) throw std::runtime_error("Metal blit encoder unavailable");
         [blit copyFromBuffer:src->object sourceOffset:from toBuffer:dst->object destinationOffset:to size:size];
         [blit endEncoding];
-        return complete(commands);
+        dst->write_batch = impl_->batch_id;
+        return impl_->finish();
     }
 }
 
@@ -951,17 +1068,19 @@ Vertices Queue::vertices(std::span<const std::byte> bytes) {
     }
 }
 
-// Every command completes before returning to the guest. The process owns
-// the only mappings and copies through guest memory, never Metal pointers.
+// Guest mappings never expose Metal pointers. Drain pending GPU access
+// before touching shared storage from the CPU.
 void Queue::read_buffer(const Vertices& buffer, std::span<std::byte> bytes, unsigned offset) {
     if (!buffer || offset > buffer->object.length || bytes.size() > buffer->object.length-offset)
         throw std::invalid_argument("invalid Metal buffer read range");
+    flush();
     std::memcpy(bytes.data(), static_cast<const std::byte*>(buffer->object.contents) + offset, bytes.size());
 }
 
 void Queue::update_buffer(const Vertices& buffer, unsigned offset, std::span<const std::byte> bytes) {
     if (!buffer || offset > buffer->object.length || bytes.size() > buffer->object.length - offset)
         throw std::invalid_argument("invalid Metal buffer write range");
+    flush();
     std::memcpy(static_cast<std::byte*>(buffer->object.contents) + offset, bytes.data(), bytes.size());
 }
 
@@ -994,6 +1113,20 @@ Sampling Queue::sampler(bool min_linear, bool mag_linear, Address u, Address v, 
     }
 }
 
+// set*Bytes takes its own copy during encoding. A still-pending GPU
+// producer must stay a GPU binding, never snapshot stale shared contents.
+Uniform Queue::prepare(const Uniform& uniform) {
+    constexpr std::size_t inline_limit = 4096;
+    if (!uniform.bytes.empty()) {
+        if (impl_->batch && uniform.bytes.size() <= inline_limit) return uniform;
+        return {vertices(uniform.bytes), {}};
+    }
+    const auto& buffer = uniform.buffer;
+    if (!impl_->batch || !buffer || buffer->write_batch == impl_->batch_id || length(buffer) > inline_limit)
+        return uniform;
+    return {{}, {static_cast<const std::byte*>(buffer->object.contents), length(buffer)}};
+}
+
 std::uint64_t Queue::dispatch(const Shader& shader, const ComputeResources& resources) {
     const auto [x,y,z] = resources.threads;
     const auto [gx,gy,gz] = resources.groups;
@@ -1005,6 +1138,7 @@ std::uint64_t Queue::dispatch(const Shader& shader, const ComputeResources& reso
     if (resources.indirect) {
         static_assert(sizeof(MTLDispatchThreadgroupsIndirectArguments) == 12);
         const auto offset = resources.indirect_offset;
+        impl_->before_cpu_read(resources.indirect);
         const auto args = resources.indirect->object;
         if ((offset & 3) || offset > args.length || args.length-offset < 12 ||
             std::memcmp(static_cast<const std::byte*>(args.contents)+offset,resources.groups.data(),12))
@@ -1043,12 +1177,15 @@ std::uint64_t Queue::dispatch(const Shader& shader, const ComputeResources& reso
             bounds[i+8] = {unsigned(width),unsigned(height),unsigned(plane.pitch/4),0};
             has_storage = true;
         }
-        auto commands = [impl_->commands commandBuffer];
+        const auto info = stage_info(resources.input,resources.constants);
+        std::array<Uniform,8> constants;
+        std::ranges::transform(resources.constants,constants.begin(),[&](const Uniform& u) { return prepare(u); });
+        auto commands = impl_->begin();
         if (resources.texture_atomics) transfer_planes(commands,resources,planes,true);
         auto encoder = [commands computeCommandEncoder];
         if (!encoder) throw std::runtime_error("Metal compute encoder unavailable");
         [encoder setComputePipelineState:shader->compute];
-        if (const auto info = stage_info(resources.input,resources.constants))
+        if (info)
             [encoder setBytes:info->data() length:sizeof(StageInfo) atIndex:0];
         // SRV and UAV registers use separate Metal texture ranges.
         for (unsigned i = 0; i < resources.input.textures.size(); ++i) {
@@ -1056,7 +1193,9 @@ std::uint64_t Queue::dispatch(const Shader& shader, const ComputeResources& reso
             if (planes[i].data) [encoder setBuffer:planes[i].data offset:0 atIndex:17+i];
             else if (const auto& output = resources.outputs[i]) [encoder setTexture:output->object atIndex:i+8];
             if (const auto& sampler = resources.input.samplers[i]) [encoder setSamplerState:sampler->object atIndex:i];
-            if (const auto& buffer = resources.constants[i]) [encoder setBuffer:buffer->object offset:0 atIndex:i+1];
+            const auto& uniform = constants[i];
+            if (!uniform.bytes.empty()) [encoder setBytes:uniform.bytes.data() length:uniform.bytes.size() atIndex:i+1];
+            else if (uniform.buffer) [encoder setBuffer:uniform.buffer->object offset:0 atIndex:i+1];
         }
         if (has_storage) {
             for (unsigned i = 0; i < resources.storage.size(); ++i)
@@ -1072,7 +1211,12 @@ std::uint64_t Queue::dispatch(const Shader& shader, const ComputeResources& reso
         } else [encoder dispatchThreadgroups:MTLSizeMake(gx,gy,gz) threadsPerThreadgroup:threads];
         [encoder endEncoding];
         if (resources.texture_atomics) transfer_planes(commands,resources,planes,false);
-        return complete(commands);
+        for (const auto& image : resources.outputs) invalidate(image);
+        for (unsigned i = 8; i < resources.storage.size(); ++i)
+            if (const auto& buffer = resources.storage[i].buffer) buffer->write_batch = impl_->batch_id;
+        ++impl_->work.dispatches;
+        // A single atomic dispatch may retain up to 512 MiB of scratch.
+        return impl_->finish(resources.texture_atomics != 0);
     }
 }
 
@@ -1095,8 +1239,9 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             if ((size != 2 && size != 4) || index_offset % size ||
                 index_offset + std::uint64_t{count} * size > indices->object.length)
                 throw std::invalid_argument("index fetch outside Metal buffer");
-            // Submitted work is synchronous and the caller serializes buffer
-            // writes. Validate every signed base-vertex sum before submission.
+            // Earlier draws only read indices. A GPU copy or UAV write
+            // must finish before validating signed base-vertex sums.
+            impl_->before_cpu_read(indices);
             const auto* values = static_cast<const std::byte*>(indices->object.contents) + index_offset;
             last_vertex = 0;
             for (std::uint64_t i = 0; i < count; ++i) {
@@ -1123,6 +1268,7 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
                                                  std::uint32_t(resources.base_vertex),0};
             expected[arg_count-1] = resources.first_instance;
             const auto bytes = arg_count * sizeof(std::uint32_t);
+            impl_->before_cpu_read(resources.indirect);
             arguments = resources.indirect->object;
             if ((arguments_offset & 3) || arguments_offset > arguments.length ||
                 bytes > arguments.length-arguments_offset ||
@@ -1252,7 +1398,15 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
                 pass.stencilAttachment.storeAction = MTLStoreActionStore;
             }
         }
-        auto commands = [impl_->commands commandBuffer];
+        const auto primitive = primitive_type(resources.primitive);
+        auto vertex_info = stage_info(resources.vertex,resources.vertex_constants,resources.generated_ids);
+        const auto pixel_info = stage_info(resources.pixel,resources.pixel_constants);
+        std::array<Uniform,8> vs, ps;
+        for (unsigned i = 0; i < vs.size(); ++i) {
+            vs[i] = prepare(resources.vertex_constants[i]);
+            ps[i] = prepare(resources.pixel_constants[i]);
+        }
+        auto commands = impl_->begin();
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (!encoder) throw std::runtime_error("Metal draw encoder unavailable");
         [encoder setRenderPipelineState:pipeline];
@@ -1269,27 +1423,26 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         if (raster.wireframe) [encoder setTriangleFillMode:MTLTriangleFillModeLines];
         if (raster.depth_bias || raster.slope_bias)
             [encoder setDepthBias:raster.depth_bias slopeScale:raster.slope_bias clamp:0];
-        const auto primitive = primitive_type(resources.primitive);
         [encoder setFrontFacingWinding:raster.counter_clockwise ? MTLWindingCounterClockwise : MTLWindingClockwise];
         [encoder setCullMode:raster.cull == Cull::None ? MTLCullModeNone :
                              raster.cull == Cull::Front ? MTLCullModeFront : MTLCullModeBack];
         [encoder setDepthClipMode:raster.depth_clip ? MTLDepthClipModeClip : MTLDepthClipModeClamp];
         if (raster.scissor && !empty)
             [encoder setScissorRect:MTLScissorRect{raster.x, raster.y, raster.width, raster.height}];
-        if (auto info = stage_info(resources.vertex,resources.vertex_constants,resources.generated_ids)) {
+        if (vertex_info) {
             // D3D11 IDs are relative to the draw or raw index. Metal has
             // already added vertexStart/baseVertex and baseInstance.
-            (*info)[0] = resources.indices ? std::uint32_t(resources.base_vertex) : first;
-            (*info)[1] = rebase ? 0u : resources.first_instance;
-            [encoder setVertexBytes:info->data() length:sizeof(StageInfo) atIndex:0];
+            (*vertex_info)[0] = resources.indices ? std::uint32_t(resources.base_vertex) : first;
+            (*vertex_info)[1] = rebase ? 0u : resources.first_instance;
+            [encoder setVertexBytes:vertex_info->data() length:sizeof(StageInfo) atIndex:0];
         }
-        if (const auto info = stage_info(resources.pixel,resources.pixel_constants))
-            [encoder setFragmentBytes:info->data() length:sizeof(StageInfo) atIndex:0];
+        if (pixel_info)
+            [encoder setFragmentBytes:pixel_info->data() length:sizeof(StageInfo) atIndex:0];
         for (unsigned i = 0; i < resources.pixel.textures.size(); ++i) {
-            if (const auto& constants = resources.vertex_constants[i])
-                [encoder setVertexBuffer:constants->object offset:0 atIndex:i+1];
-            if (const auto& constants = resources.pixel_constants[i])
-                [encoder setFragmentBuffer:constants->object offset:0 atIndex:i+1];
+            if (!vs[i].bytes.empty()) [encoder setVertexBytes:vs[i].bytes.data() length:vs[i].bytes.size() atIndex:i+1];
+            else if (vs[i].buffer) [encoder setVertexBuffer:vs[i].buffer->object offset:0 atIndex:i+1];
+            if (!ps[i].bytes.empty()) [encoder setFragmentBytes:ps[i].bytes.data() length:ps[i].bytes.size() atIndex:i+1];
+            else if (ps[i].buffer) [encoder setFragmentBuffer:ps[i].buffer->object offset:0 atIndex:i+1];
             if (const auto& tex = resources.vertex.textures[i])
                 [encoder setVertexTexture:tex->object atIndex:i];
             if (const auto& sampler = resources.vertex.samplers[i])
@@ -1323,7 +1476,11 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
                        instanceCount:resources.instance_count];
         }
         [encoder endEncoding];
-        const auto elapsed = complete(commands);
+        for (const auto& target : resources.colors) invalidate(target);
+        invalidate(resources.depth);
+        ++impl_->work.draws;
+        if (resources.indirect) ++impl_->work.indirect;
+        const auto elapsed = impl_->finish(passed_samples != nullptr);
         if (passed_samples) {
             *passed_samples = 0;
             if (visibility) std::memcpy(passed_samples,visibility.contents,sizeof(*passed_samples));
@@ -1332,13 +1489,52 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
     }
 }
 
-void Queue::read(const Image& image, std::span<std::byte> destination, std::size_t row_pitch,
-                 unsigned level, unsigned layer) {
+Queue::Readback Queue::snapshot(const Image& image, unsigned level, unsigned layer) {
+    if (!impl_->snapshots || !image || !image->render_target || depth_plane(image)) return {};
+    const auto rect = region(image,level,layer);
+    const auto row = std::size_t(rect.size.width) * element_bytes(image->format);
+    const auto size = row * rect.size.height;
+    // Keep at most one tightly packed color subresource per queue. The
+    // view identity distinguishes different base mips, slices and encodings.
+    if (size > 64u*1024*1024) return {};
+    flush();
+    auto& saved = impl_->snapshot;
+    if (saved.generation == *image->mutation_generation && saved.level == level &&
+        saved.layer == layer && saved.image.lock() == image)
+        return {saved.bytes, 0};
+
+    try { saved.bytes.resize(size); }
+    catch (const std::bad_alloc&) { return {}; }
+    saved.image.reset();
+    @autoreleasepool {
+        [image->object getBytes:saved.bytes.data() bytesPerRow:row bytesPerImage:0
+                     fromRegion:rect mipmapLevel:level slice:layer];
+    }
+    saved.image = image;
+    saved.generation = *image->mutation_generation;
+    saved.level = level;
+    saved.layer = layer;
+    return {saved.bytes, size};
+}
+
+std::size_t Queue::read(const Image& image, std::span<std::byte> destination, std::size_t row_pitch,
+                        unsigned level, unsigned layer) {
     const auto rect = transfer(image,level,layer,destination.size(),row_pitch);
+    const auto row = std::size_t(elements(image->format,rect.size.width)) * element_bytes(image->format);
+    const auto rows = elements(image->format,rect.size.height);
+    if (auto saved = snapshot(image,level,layer); !saved.bytes.empty()) {
+        // Padding belongs to the caller, even on a hit with a new pitch.
+        if (row_pitch == row) std::memcpy(destination.data(),saved.bytes.data(),saved.bytes.size());
+        else for (unsigned y = 0; y < rows; ++y)
+            std::memcpy(destination.data()+y*row_pitch,saved.bytes.data()+y*row,row);
+        return saved.transferred;
+    }
+    flush();
     @autoreleasepool {
         [image->object getBytes:destination.data() bytesPerRow:row_pitch bytesPerImage:0
                      fromRegion:rect mipmapLevel:level slice:layer];
     }
+    return row * rows;
 }
 
 void Queue::read_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,
@@ -1355,6 +1551,7 @@ void Queue::read_region(const Image& image, unsigned x, unsigned y, unsigned wid
         elements(format,height)-1 > (destination.size()-row)/row_pitch)
         throw std::invalid_argument("invalid Metal texture read region");
     @autoreleasepool {
+        flush();
         [image->object getBytes:destination.data() bytesPerRow:row_pitch bytesPerImage:0
                      fromRegion:MTLRegionMake2D(x,y,width,height) mipmapLevel:0 slice:0];
     }
@@ -1364,16 +1561,28 @@ void Queue::rotate(std::span<const Image> buffers) {
     if (buffers.size() < 2) throw std::invalid_argument("incomplete Metal flip chain");
     // All uses of a swap-chain buffer share its single-level, single-layer
     // image. Rotate the storage in place so retained D3D11 views follow it.
+    flush();
+    // Distinct format views still alias the physical storage. Move its
+    // counter with it and advance past every pre-rotation generation.
+    std::uint64_t latest{};
+    for (const auto& image : buffers) latest = std::max(latest,*image->mutation_generation);
+    for (const auto& image : buffers) *image->mutation_generation = latest + 1;
     auto first = buffers.front()->object;
-    for (std::size_t i = 1; i < buffers.size(); ++i)
+    auto generation = buffers.front()->mutation_generation;
+    for (std::size_t i = 1; i < buffers.size(); ++i) {
         buffers[i-1]->object = buffers[i]->object;
+        buffers[i-1]->mutation_generation = buffers[i]->mutation_generation;
+    }
     buffers.back()->object = first;
+    buffers.back()->mutation_generation = std::move(generation);
 }
 
 void Queue::upload(const Image& image, std::span<const std::byte> source, std::size_t row_pitch,
                    unsigned level, unsigned layer) {
     const auto rect = transfer(image,level,layer,source.size(),row_pitch);
     @autoreleasepool {
+        flush();
+        image->mutate();
         [image->object replaceRegion:rect mipmapLevel:level slice:layer withBytes:source.data()
                          bytesPerRow:row_pitch bytesPerImage:0];
     }
@@ -1391,6 +1600,8 @@ void Queue::upload_region(const Image& image, unsigned x, unsigned y, unsigned w
     if (source.size() != std::size_t(row)*elements(format,height))
         throw std::invalid_argument("invalid Metal subresource upload");
     @autoreleasepool {
+        flush();
+        image->mutate();
         [image->object replaceRegion:MTLRegionMake2D(x,y,width,height) mipmapLevel:level slice:layer
                            withBytes:source.data() bytesPerRow:row bytesPerImage:0];
     }

@@ -10,6 +10,8 @@
 #include <string>
 #include <string_view>
 
+namespace transmute::win64 { struct GraphicsStats; }
+
 namespace transmute::win64::metal {
 
 enum class Format {
@@ -123,6 +125,12 @@ struct TextureBindings {
     std::array<Image,8> textures{};
     std::array<Sampling,8> samplers{};
 };
+// Borrowed bytes need only survive the call to draw. D3D11 resources
+// instead supply a persistent buffer, which can also be a GPU copy target.
+struct Uniform {
+    Vertices buffer;
+    std::span<const std::byte> bytes;
+};
 struct DrawResources {
     std::array<VertexStream, 32> streams{};
     unsigned first_instance{}, instance_count{1};
@@ -135,7 +143,7 @@ struct DrawResources {
     std::array<float, 4> blend_color{1,1,1,1};
     bool generated_ids{};
     TextureBindings vertex, pixel;
-    std::array<Vertices, 8> vertex_constants{}, pixel_constants{};
+    std::array<Uniform, 8> vertex_constants{}, pixel_constants{};
     Vertices indices, indirect;
     unsigned index_offset{}, index_size{}, indirect_offset{};
     std::int32_t base_vertex{};
@@ -158,7 +166,7 @@ struct ComputeResources {
     TextureBindings input;
     std::array<Image,8> outputs{};
     std::uint8_t texture_atomics{};
-    std::array<Vertices,8> constants{};
+    std::array<Uniform,8> constants{};
     Vertices indirect;
     unsigned indirect_offset{};
 };
@@ -169,7 +177,11 @@ struct Viewport { float left, top, width, height, near_z, far_z; };
 // drawable is created. All host Metal pointers stay inside metal.mm.
 class Queue {
 public:
-    Queue();
+    // Standalone callers get synchronous per-operation timings. Graphics
+    // serializes the shared queue and receives completed work at flush.
+    explicit Queue(GraphicsStats* stats = nullptr);
+    void flush();
+    void invalidate(const Image& image);
     ~Queue();
     Queue(const Queue&) = delete;
     Queue& operator=(const Queue&) = delete;
@@ -206,7 +218,15 @@ public:
     // Unaligned macOS transfers use shared storage without submitting a blit.
     std::optional<std::uint64_t> copy_buffer(const Vertices& dst, unsigned to, const Vertices& src,
                                              unsigned from, unsigned size);
-    void read(const Image& image, std::span<std::byte> destination, std::size_t row_pitch,
+    // A packed, read-only view, valid until the next queue operation.
+    // Empty for uncached resources. A hit transfers zero bytes from Metal.
+    struct Readback {
+        std::span<const std::byte> bytes;
+        std::size_t transferred{};
+    };
+    Readback snapshot(const Image& image, unsigned level, unsigned layer);
+    // Returns the number of bytes fetched from Metal, excluding padding.
+    std::size_t read(const Image& image, std::span<std::byte> destination, std::size_t row_pitch,
               unsigned level = 0, unsigned layer = 0);
     void read_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,
                      std::span<std::byte> destination, std::size_t row_pitch);
@@ -229,6 +249,7 @@ public:
                        std::span<const std::byte> source, unsigned level = 0, unsigned layer = 0);
 
 private:
+    Uniform prepare(const Uniform& uniform);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

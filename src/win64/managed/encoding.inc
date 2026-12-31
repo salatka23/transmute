@@ -77,7 +77,7 @@
         const auto start = nonnegative(range[0]), count = nonnegative(range[1]);
         if (start > data.size() || count > data.size()-start)
             fault("System.ArgumentOutOfRangeException","encoding range exceeds source length");
-        return Span(data.begin()+start,count);
+        return Span(data.data()+start,count);
     }
     template<class Span>
     Value encoding_output(Span data, Byte kind, Codec codec, std::span<const Value> destination) {

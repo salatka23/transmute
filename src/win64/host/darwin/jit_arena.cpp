@@ -78,18 +78,47 @@ void JitArena::reset() {
 }
 
 const void* JitArena::publish(std::span<const std::uint32_t> words) {
+    const void* entry{};
+    publish_batch({&words, 1}, {&entry, 1});
+    return entry;
+}
+
+void JitArena::publish_batch(std::span<const std::span<const std::uint32_t>> blocks,
+                             std::span<const void*> entries) {
+    if (blocks.size() != entries.size()) throw std::logic_error("JIT batch without its entries");
+    if (blocks.empty()) return;
     std::lock_guard lock(mutex_);
-    const auto offset = (used() + 15) & ~std::size_t{15};
-    if (words.empty() || offset > capacity_ || words.size() > (capacity_ - offset) / sizeof(words[0]))
-        throw std::runtime_error("empty or oversized JIT publication");
-    auto* entry = base_ + offset;
+    const auto align = [](std::size_t at) { return (at + 15) & ~std::size_t{15}; };
+    const auto first = align(used());
+    auto end = first;
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        const auto offset = align(end);
+        const auto words = blocks[i];
+        if (words.empty() || offset > capacity_ || words.size() > (capacity_ - offset) / sizeof(words[0]))
+            throw std::runtime_error("empty or oversized JIT publication");
+        entries[i] = base_ + offset;
+        end = offset + words.size_bytes();
+    }
     // No calls to guest code, allocation or throwing operations while writable.
     pthread_jit_write_protect_np(0);
-    std::memcpy(entry, words.data(), words.size_bytes());
+    auto offset = first;
+    for (const auto words : blocks) {
+        offset = align(offset);
+        std::memcpy(base_ + offset, words.data(), words.size_bytes());
+        offset += words.size_bytes();
+    }
     pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(entry, words.size_bytes());
-    used_.store(offset + words.size_bytes(), std::memory_order_relaxed);
-    return entry;
+    sys_icache_invalidate(base_ + first, end - first);
+    used_.store(end, std::memory_order_relaxed);
+}
+
+void JitArena::patch_words(std::span<const Patch> patches) noexcept {
+    if (patches.empty()) return;
+    pthread_jit_write_protect_np(0);
+    for (const auto& patch : patches)
+        std::atomic_ref(*static_cast<std::uint32_t*>(patch.site)).store(patch.word, std::memory_order_relaxed);
+    pthread_jit_write_protect_np(1);
+    for (const auto& patch : patches) sys_icache_invalidate(patch.site, sizeof(patch.word));
 }
 
 } // namespace transmute::win64

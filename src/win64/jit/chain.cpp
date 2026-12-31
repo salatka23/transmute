@@ -215,10 +215,14 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     c.emit(0x14000000); // b dispatch_entry
 
     const auto after_block = c.mark();
-    c.ldp(9, 10, ctx, offsetof(ChainContext, total_insns));
-    c.add(9, 9, 0);
-    c.add_imm(10, 10, 1);
-    c.stp(9, 10, ctx, offsetof(ChainContext, total_insns));
+    // Account for the block before any exit. One that retired more than its
+    // budget wraps `remaining`, and the engine rejects the difference.
+    c.ldp(9, 10, ctx, offsetof(ChainContext, remaining));
+    c.rr(0x6b000000, 9, 9, 0); // subs x9, x9, x0
+    c.sub_imm(10, 10, 1);
+    c.stp(9, 10, ctx, offsetof(ChainContext, remaining));
+    exits19.push_back(c.mark());
+    c.emit(0x54000003); // b.lo exit_chain
 
     c.load(11, frame, offsetof(Frame, failed));
     exits19.push_back(c.mark());
@@ -226,15 +230,8 @@ ChainRunner emit_chain_runner(JitArena& arena) {
 
     exits19.push_back(c.mark());
     c.emit(0xb4000000); // cbz x0, exit_chain
-
-    c.ldp(9, 10, ctx, offsetof(ChainContext, remaining));
-    c.rr(0x6b000000, 9, 9, 0); // subs x9, x9, x0
     exits19.push_back(c.mark());
-    c.emit(0x54000003); // b.lo exit_chain
-    c.sub_imm(10, 10, 1, true, true); // subs x10, x10, #1
-    c.stp(9, 10, ctx, offsetof(ChainContext, remaining));
-    exits19.push_back(c.mark());
-    c.emit(0x54000000); // b.eq exit_chain
+    c.emit(0xb400000a); // cbz x10, exit_chain
 
     c.load(11, cpu, offsetof(Cpu, rflags));
     exits14.push_back(c.mark());
@@ -309,10 +306,17 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     c.fix26(loop_back, after_block);
 
     // The return address remembers the kind of block, so image code pays
-    // just the untaken branch above for this subtotal.
+    // just the untaken branch above for this subtotal. Direct entries never
+    // change the kind, so all blocks up to this return belong to it. The last
+    // one is still in x0.
     c.fix14(to_guest, c.mark());
+    c.load(9, ctx, offsetof(ChainContext, remaining));
+    c.store(9, ctx, offsetof(ChainContext, guest_start));
     c.call(16);
-    c.load(9, ctx, offsetof(ChainContext, guest_insns));
+    c.ldp(9, 10, ctx, offsetof(ChainContext, guest_insns));
+    c.load(11, ctx, offsetof(ChainContext, remaining));
+    c.add(9, 9, 10);
+    c.rr(0x4b000000, 9, 9, 11); // sub x9, x9, x11
     c.add(9, 9, 0);
     c.store(9, ctx, offsetof(ChainContext, guest_insns));
     const auto guest_back = c.mark();

@@ -49,6 +49,7 @@
 #include "win64/gui/raw_input.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -10567,19 +10568,43 @@ bool Gui::present_window(Va window, unsigned& width, unsigned& height, bool bgra
     if (!width || !height || width > 16384 || height > 16384 ||
         data.size() != std::size_t(width) * height * 4 || impl_->update_lock == window)
         return false;
-    // The guest swap chain and client area can differ during a resize.
-    // Nearest-neighbor sampling maps pixel centers without reading padding.
-    std::vector<Color> row(target.right);
-    for (int y = 0; y < target.bottom; ++y) {
-        const auto sy = (2*y+1) * height / (2*target.bottom);
-        for (int x = 0; x < target.right; ++x) {
-            const auto sx = (2*x+1) * width / (2*target.right);
-            const auto* p = data.data() + 4*(sy*width + sx);
-            row[x] = std::to_integer<Word>(p[bgra ? 2 : 0]) |
-                     (std::to_integer<Word>(p[1]) << 8) |
-                     (std::to_integer<Word>(p[bgra ? 0 : 2]) << 16);
+    if (width == unsigned(target.right) && height == unsigned(target.bottom)) {
+        // COLORREF has RGBA byte order on Darwin. The bitmap writer ignores
+        // source alpha and consumes the entire packed frame in one call.
+        if (!bgra && reinterpret_cast<std::uintptr_t>(data.data()) % alignof(Color) == 0) {
+            win->surface->write(target, {reinterpret_cast<const Color*>(data.data()), data.size()/4});
+        } else {
+            // Convert BGRA (or an unaligned source) in bounded stack tiles.
+            // No frame-sized allocation or pixel-coordinate divisions.
+            std::array<Color,1024> tile;
+            const auto* src = data.data();
+            for (int y = 0; y < target.bottom; ++y) {
+                for (int x = 0; x < target.right; x += int(tile.size())) {
+                    const auto n = std::min(int(tile.size()), target.right-x);
+                    for (int i = 0; i < n; ++i, src += 4) {
+                        Color c;
+                        std::memcpy(&c, src, sizeof c);
+                        tile[i] = bgra ? ((c & 255) << 16) | (c & 0xff00) | ((c >> 16) & 255) : c;
+                    }
+                    win->surface->write({x,y,x+n,y+1}, std::span(tile).first(n));
+                }
+            }
         }
-        win->surface->write({0,y,target.right,y+1}, row);
+    } else {
+        // The guest swap chain and client area can differ during a resize.
+        // Nearest-neighbor sampling maps pixel centers without reading padding.
+        std::vector<Color> row(target.right);
+        for (int y = 0; y < target.bottom; ++y) {
+            const auto sy = (2*y+1) * height / (2*target.bottom);
+            for (int x = 0; x < target.right; ++x) {
+                const auto sx = (2*x+1) * width / (2*target.right);
+                const auto* p = data.data() + 4*(sy*width + sx);
+                row[x] = std::to_integer<Word>(p[bgra ? 2 : 0]) |
+                         (std::to_integer<Word>(p[1]) << 8) |
+                         (std::to_integer<Word>(p[bgra ? 0 : 2]) << 16);
+            }
+            win->surface->write({0,y,target.right,y+1}, row);
+        }
     }
     win->surface->present();
     if (offscreen::main_thread()) impl_->publish();

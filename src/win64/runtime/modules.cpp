@@ -382,6 +382,9 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
             }
             return result;
         });
+        // Register only bound PE images, before activation can run guest
+        // TLS callbacks or DllMain (including circular dependencies).
+        if (cache_) cache_->register_image(base,current.path,*current.image);
         link(current);
         if (!importer || importer->initialized) {
             std::optional<Profiler::Span> attaching;
@@ -712,6 +715,7 @@ void Runtime::ldr_unlink(Module& m) {
 
 void Runtime::discard_module(Va base) {
     auto& m = modules_.at(base);
+    if (cache_) cache_->discard_image(base);
     ldr_unlink(m);
     if (m.tls_index < static_tls_.size()) {
         for (const auto& [teb,storage] : m.tls_storage) {
