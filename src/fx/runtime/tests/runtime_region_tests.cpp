@@ -1844,3 +1844,127 @@ FX_TEST(fast_lookup_empty_keys_never_collide_at_16k_slots) {
         FX_CHECK(fast_lookup_index(empty) != slot);
     }
 }
+
+FX_TEST(flat_map_backward_shift_and_churn) {
+    init();
+    FX_CHECK(rt::flat_map_self_test_for_tests());
+}
+
+FX_TEST(install_bulk_regions_links_metadata_and_invalidation) {
+    init();
+    constexpr std::size_t kCount = 256;
+    constexpr std::size_t kBytes = 0x4000;   // 4 pages (4,096 A64 words)
+    GuestCode code({}, kBytes);
+    for (std::size_t i = 0; i < kCount * 4; ++i) code.words()[i] = kRet;
+    std::vector<std::uint64_t> pcs(kCount);
+    for (std::size_t i = 0; i < kCount; ++i) pcs[i] = code.at(i * 4);
+    for (std::size_t i = 0; i < kCount; ++i) {
+        set_region_factory(pcs[i], [&, i](std::uint64_t pc) {
+            RegionBuilder b(pc);
+            b.entry(pc);
+            add_x0(b, 1);
+            const auto fault_begin = b.as().size();
+            b.as().nop();
+            const auto fault_end = b.as().size();
+            b.fault_site(fault_begin, fault_end, pc);
+            if (i + 1 < kCount) b.direct_exit(pcs[i + 1]);
+            else b.return_via_x30();
+            // Exercise unsorted multi-page range deduplication in LocalPages.
+            b.cover(pc, pc + 16);
+            if (i > 0) b.cover(pcs[0], pcs[0] + 4);
+            return b.finish();
+        });
+    }
+    const std::size_t pending_before = rt::exit_refs_for_tests(nullptr);
+    // Install in forward order: each region's exit to pcs[i + 1] starts pending,
+    // then immediately resolves via link_pending when pcs[i + 1] installs.
+    for (std::size_t i = 0; i < kCount; ++i) {
+        const void* host = rt::translate_and_install(pcs[i]);
+        FX_REQUIRE(host != nullptr);
+    }
+    FX_CHECK_EQ(rt::exit_refs_for_tests(nullptr), pending_before);
+    // Verify packed metadata and fault-site lookup on the first and last regions.
+    const void* first_host = rt::find_entry(pcs.front());
+    const void* last_host = rt::find_entry(pcs.back());
+    FX_REQUIRE(first_host && last_host);
+    std::vector<FaultSite> faults;
+    FX_REQUIRE(rt::region_fault_sites(reinterpret_cast<std::uint64_t>(first_host), faults));
+    FX_REQUIRE(faults.size() == 1);
+    rt::FaultInfo fi{};
+    FX_REQUIRE(rt::find_fault_site(reinterpret_cast<std::uint64_t>(first_host) + faults[0].host_begin, fi));
+    FX_CHECK_EQ(fi.site.guest_pc, pcs.front());
+    FX_CHECK(fi.pins.empty());
+    FX_CHECK(fi.map.empty());
+    // Execute the full linked chain: 256 increments with a single return exit.
+    const auto s0 = runtime_stats();
+    const std::uint64_t args[] = {100};
+    FX_CHECK_EQ(call_guest(pcs.front(), args), 100u + kCount);
+    const auto d = delta(s0, runtime_stats());
+    FX_CHECK_EQ(d.exits[kLink], 0u);
+    FX_CHECK_EQ(d.exits[kReturn], 1u);
+    for (std::size_t i = 0; i < kCount; ++i) set_region_factory(pcs[i], nullptr);
+    invalidate_guest_code(code.base(), kBytes);
+    FX_CHECK(rt::find_entry(pcs.front()) == nullptr);
+    FX_CHECK(rt::find_entry(pcs.back()) == nullptr);
+}
+
+FX_TEST(table_shadow_wide_switch_1024_entries_fill_scrub_and_destroy) {
+    init();
+    constexpr std::size_t kHandlers = 64;
+    constexpr std::size_t kSwitchEntries = 1024;
+    constexpr std::size_t kBytes = 0x4000;
+    GuestCode code({}, kBytes);
+    for (std::size_t i = 0; i < kHandlers * 4; ++i) code.words()[i] = kRet;
+    std::vector<std::uint64_t> handler_pcs(kHandlers);
+    std::vector<const void*> handler_hosts(kHandlers);
+    for (std::size_t i = 0; i < kHandlers; ++i) {
+        handler_pcs[i] = code.at(i * 4);
+        set_region_factory(handler_pcs[i], [i](std::uint64_t pc) { return tier1_region(pc, static_cast<std::int32_t>(i + 1)); });
+        handler_hosts[i] = rt::translate_and_install(handler_pcs[i]);
+        FX_REQUIRE(handler_hosts[i] != nullptr);
+    }
+
+    GuestContext ctx{};
+    rt::table_shadow_init_context(ctx);
+    const std::uint64_t table_base = 0x700012340ull;
+    ctx.table_shadow_base = table_base;
+    const auto miss_addr = reinterpret_cast<std::uint64_t>(rt::g_stubs.table_shadow_miss);
+
+    // Fill all 1,024 slots (slot 0 allocates the shadow; slots 1..1023 hit the fast refill path).
+    for (std::size_t slot = 0; slot < kSwitchEntries; ++slot) {
+        const std::size_t h = slot % kHandlers;
+        rt::table_shadow_miss(ctx, slot, handler_pcs[h]);
+    }
+    FX_REQUIRE(ctx.table_shadow != nullptr);
+    FX_CHECK_EQ(ctx.table_shadow[-1], miss_addr);   // ABI contract: [rax - 8] == table_shadow_miss
+    for (std::size_t slot = 0; slot < kSwitchEntries; ++slot) {
+        const std::size_t h = slot % kHandlers;
+        FX_CHECK_EQ(ctx.table_shadow[2 * slot], handler_pcs[h]);
+        FX_CHECK_EQ(ctx.table_shadow[2 * slot + 1], reinterpret_cast<std::uint64_t>(handler_hosts[h]));
+    }
+
+    // Scrub handler 0: every slot holding handler_hosts[0] resets to miss_addr, others stay intact.
+    rt::table_shadow_scrub(handler_hosts[0]);
+    for (std::size_t slot = 0; slot < kSwitchEntries; ++slot) {
+        const std::size_t h = slot % kHandlers;
+        const std::uint64_t expected_host = h == 0 ? miss_addr : reinterpret_cast<std::uint64_t>(handler_hosts[h]);
+        FX_CHECK_EQ(ctx.table_shadow[2 * slot + 1], expected_host);
+    }
+    // Refill scrubbed slot 0 cleanly with the same target.
+    rt::table_shadow_miss(ctx, 0, handler_pcs[0]);
+    FX_CHECK_EQ(ctx.table_shadow[0], handler_pcs[0]);
+    FX_CHECK_EQ(ctx.table_shadow[1], reinterpret_cast<std::uint64_t>(handler_hosts[0]));
+
+    // Exceeding kMaxSlotUpdates on slot 1 disables only slot 1 (pc == 1, host == miss_addr).
+    for (std::size_t u = 1; u <= 10; ++u) {
+        rt::table_shadow_miss(ctx, 1, handler_pcs[(1 + u) % kHandlers]);
+    }
+    FX_CHECK_EQ(ctx.table_shadow[2 * 1], 1u);
+    FX_CHECK_EQ(ctx.table_shadow[2 * 1 + 1], miss_addr);
+    FX_CHECK_EQ(ctx.table_shadow[2 * 2 + 1], reinterpret_cast<std::uint64_t>(handler_hosts[2]));
+
+    rt::table_shadow_destroy_context(ctx);
+    FX_CHECK_EQ(ctx.table_shadow_base, 0u);
+    for (std::size_t i = 0; i < kHandlers; ++i) set_region_factory(handler_pcs[i], nullptr);
+    invalidate_guest_code(code.base(), kBytes);
+}

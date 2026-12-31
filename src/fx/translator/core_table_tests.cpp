@@ -11,9 +11,11 @@
 #include "fx/runtime/runtime.hpp"   // kTableShadowSlots
 #include "fx/testing/harness.hpp"
 #include "fx/testing/test.hpp"
+#include "fx/translator/core_isel.hpp"   // set_p2_knobs_for_testing
 #include "fx/translator/core_test_encode.hpp"
 #include "fx/translator/core_test_gen.hpp"
 #include "fx/translator/core_test_machine.hpp"
+#include "fx/translator/region_emitter.hpp"   // ScopedDispatchPolicyForTesting
 #include "fx/translator/region_plan.hpp"
 #include "fx/translator/translator.hpp"
 
@@ -787,9 +789,11 @@ FX_TEST(table_dispatch_wide_interpreter) {
         core::PlanOverrides opts{};
         core::build_plan(base, code, {}, opts, plan);
         FX_CHECK_EQ(plan.tables.size(), cases == 8 ? 1u : 0u);
+        FX_CHECK_EQ(plan.wide_switches.size(), cases == 8 ? 0u : 1u);
         opts.table_exits = true;
         core::build_plan(base, code, {}, opts, plan);
         FX_CHECK_EQ(plan.tables.size(), 1u);
+        FX_CHECK_EQ(plan.wide_switches.size(), 0u);
     }
 }
 
@@ -1286,6 +1290,437 @@ FX_TEST(table_dispatch_hoisted_guarded) {
     ctx2.x[15] = 1;
     FX_CHECK(r.run(w, ctx2, "hoisted guarded fallback swap"));
     if (tables_enabled()) FX_CHECK(r.last.lookups >= 1u);
+}
+
+// ---- switches too wide for a host table (Plan::wide_switches) ---------------------
+
+namespace {
+
+struct WideShape {
+    bool absolute{};            // Go: a table of handler addresses; else CPython: (handler - base) / 4
+    unsigned entries{}, handlers{};
+    unsigned handler_words{};   // each handler is padded to this many words
+    unsigned gap{};             // extra words after handler 9
+    bool index_dead{};          // absolute only: the load overwrites its index
+    bool hoisted{};             // absolute only: x1 is set up before the loop, tst x5, #1 in its place
+};
+
+struct WideProgram {
+    std::vector<std::uint32_t> words;
+    std::size_t load{}, br{}, deflt{}, table{};   // word indices
+    std::vector<std::size_t> handler_at;
+    WideShape shape;
+    [[nodiscard]] std::size_t handler_of(unsigned entry) const { return handler_at[entry % shape.handlers]; }
+};
+
+// mov w12, #iterations
+// dispatch, CPython 3.11 (_PyEval_EvalFrameDefault):
+//   add w23, w23, #3; uxtb w23, w23
+//   adr x11, table; ldrsw x8, [x11, w23, uxtw #2]; adr x11, base; add x8, x11, x8, lsl #2; br x8
+// dispatch, Go:
+//   add x5, x5, #7; and x0, x5, #511; cmp x0, #entries-1; b.hi default
+//   adrp x1, table; add x1, x1, #lo12; ldr x27, [x1, x0, lsl #3]; br x27      (index_dead: ldr x0, ...; br x0)
+// handler k: add x2, x2, #k+1; csel x3, x2, x3, ne; eor x4, x4, x2; b tail; nops
+// default:   add x2, x2, #4000
+// tail:      subs w12, w12, #1; b.ne dispatch; b end
+// table:     entry k is handler k % handlers
+WideProgram make_wide_switch(std::uint64_t program_base, const WideShape& shape, unsigned iterations) {
+    using namespace a64;
+    WideProgram s;
+    s.shape = shape;
+    auto& w = s.words;
+    const auto rel = [](std::size_t from, std::size_t to) {
+        return static_cast<std::int32_t>(to) - static_cast<std::int32_t>(from);
+    };
+    w.push_back(movw(false, 2, 0, iterations, 12));
+    std::size_t to_default = SIZE_MAX, table_def = w.size(), base_def = 0;
+    if (shape.hoisted) w.insert(w.end(), 2, 0);                               // adrp x1; add x1 (patched)
+    const auto dispatch = w.size();
+    if (shape.absolute) {
+        w.push_back(add_imm(true, false, false, 5, 5, 7));
+        w.push_back(logic_imm(true, 0, 1, 0, 8, 5, 0));                       // and x0, x5, #511
+        w.push_back(add_imm(true, true, true, 31, 0, shape.entries - 1));     // cmp x0, #entries-1
+        to_default = w.size();
+        w.push_back(0);                                                        // b.hi default (patched)
+        if (shape.hoisted) {
+            w.push_back(logic_imm(true, 3, 1, 0, 0, 5, 31));                   // tst x5, #1: read by the handlers only
+        } else {
+            table_def = w.size();
+            w.insert(w.end(), 2, 0);                                           // adrp x1; add x1 (patched)
+        }
+        const unsigned target = shape.index_dead ? 0 : 27;
+        s.load = w.size();
+        w.push_back(ldst_reg(3, 1, 0, 3, true, 1, target));
+        s.br = w.size();
+        w.push_back(br(target));
+    } else {
+        w.push_back(add_imm(false, false, false, 23, 23, 3));
+        w.push_back(bitfield(false, 2, 0, 7, 23, 23));                        // uxtb w23, w23
+        table_def = w.size();
+        w.push_back(0);                                                        // adr x11, table (patched)
+        s.load = w.size();
+        w.push_back(ldst_reg(2, 2, 23, 2, true, 11, 8));
+        base_def = w.size();
+        w.push_back(0);                                                        // adr x11, base (patched)
+        w.push_back(add_shift(true, false, false, 0, 8, 2, 11, 8));
+        s.br = w.size();
+        w.push_back(br(8));
+    }
+    std::vector<std::size_t> to_tail;
+    for (unsigned k = 0; k < shape.handlers; ++k) {
+        s.handler_at.push_back(w.size());
+        w.push_back(add_imm(true, false, false, 2, 2, k + 1));
+        w.push_back(csel(true, false, 3, 1, 0, 2, 3));                        // reads the dispatch's flags
+        w.push_back(logic_shift(true, 2, 0, false, 2, 0, 4, 4));
+        to_tail.push_back(w.size());
+        w.push_back(0);
+        w.insert(w.end(), shape.handler_words - 4 + (k == 9 ? shape.gap : 0), nop());
+    }
+    s.deflt = w.size();
+    w.push_back(add_imm(true, false, false, 2, 2, 4000));
+    const auto tail = w.size();
+    w.push_back(add_imm(false, true, true, 12, 12, 1));                       // subs w12, w12, #1
+    w.push_back(bcond(1, rel(w.size(), dispatch)));
+    const auto to_end = w.size();
+    w.push_back(0);
+    if (w.size() & 1) w.push_back(0);   // 8-byte aligned entries
+    s.table = w.size();
+    for (unsigned k = 0; k < shape.entries; ++k) {
+        if (shape.absolute) {
+            const auto target = program_base + 4 * s.handler_of(k);
+            w.push_back(static_cast<std::uint32_t>(target));
+            w.push_back(static_cast<std::uint32_t>(target >> 32));
+        } else {
+            w.push_back(static_cast<std::uint32_t>(rel(s.handler_at[0], s.handler_of(k))));
+        }
+    }
+    for (const auto at : to_tail) w[at] = b(rel(at, tail));
+    w[to_end] = b(rel(to_end, w.size()));
+    if (shape.absolute) {
+        const auto table_pc = program_base + 4 * s.table, def_pc = program_base + 4 * table_def;
+        w[to_default] = bcond(8, rel(to_default, s.deflt));
+        w[table_def] = adr(true, static_cast<std::int32_t>((table_pc >> 12) - (def_pc >> 12)), 1);
+        w[table_def + 1] = add_imm(true, false, false, 1, 1, static_cast<unsigned>(table_pc & 0xfff));
+    } else {
+        w[table_def] = adr(false, 4 * rel(table_def, s.table), 11);
+        w[base_def] = adr(false, 4 * rel(base_def, s.handler_at[0]), 11);
+    }
+    return s;
+}
+
+// 27 KiB of handlers, as CPython 3.11's switch.
+constexpr WideShape kCPython{false, 256, 182, 37};
+
+// The default knobs, whatever TRANSMUTE_FX_CORE says about tables.
+struct WideKnobs {
+    core::PlanOverrides overrides = core::default_plan_overrides();
+    core::ScopedDispatchPolicyForTesting policy{""};
+    explicit WideKnobs(bool no_wide_switch = false) {
+        overrides.no_tables = overrides.table_exits = false;
+        overrides.no_shadows = true;   // else a heap table's shadow can take the Go form
+        overrides.no_wide_switch = no_wide_switch;
+        core::set_overrides_for_testing(&overrides);
+    }
+    ~WideKnobs() { core::set_overrides_for_testing(nullptr); }
+};
+
+// Writes the program (and BRK) for a run without DiffRunner::run's reset.
+BufferCode place(DiffRunner& r, const WideProgram& s) {
+    auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(r.program_base()));
+    std::memcpy(program, s.words.data(), s.words.size() * 4);
+    program[s.words.size()] = a64::brk(0xdead);
+    return BufferCode(r.code_base(), r.program_base() + (s.words.size() + 1) * 4);
+}
+
+// The program in memory from `start` (pc included) on the translations and
+// shadows the machine has, against the oracle.
+RunResult rerun(DiffRunner& r, const WideProgram& s, const BufferCode& code, const GuestContext& start, const std::string& label) {
+    const auto end = r.program_base() + s.words.size() * 4;
+    auto expect = start, got = start;
+    r.reset_memory();
+    for (unsigned steps = 0; expect.pc != end; ++steps) {
+        std::uint32_t word = 0;
+        if (steps == 200000 || !code.read(expect.pc, word) || !testing::oracle_step(expect, word)) {
+            testing::report_failure(__FILE__, __LINE__, label + ": oracle failed");
+            return {};
+        }
+    }
+    r.reset_memory();
+    const auto res = r.machine.run(got, code, kReturnToHostPc);
+    FX_CHECK(res.ok && res.reason == ExitReason::brk && res.arg == 0xdead);
+    got.pc = end;
+    testing::compare_contexts(expect, got, label);
+    return res;
+}
+
+const core::PlanInst* find_br(const core::Plan& plan, std::uint64_t pc) {
+    for (const auto& pi : plan.insts)
+        if (pi.pc == pc && !pi.segment) return &pi;
+    return nullptr;
+}
+
+// The dispatch is planned as a wide switch and its region holds nothing per handler.
+void check_wide_region(DiffRunner& r, const WideProgram& s, const core::PlanOverrides& overrides, const std::string& label) {
+    const auto base = r.program_base();
+    const auto code = place(r, s);
+    core::Plan plan;
+    core::build_plan(base, code, {}, overrides, plan);
+    FX_CHECK(plan.tables.empty());
+    FX_REQUIRE(plan.wide_switches.size() == 1);
+    FX_CHECK_EQ(plan.wide_switches[0].table, base + 4 * s.table);
+    FX_CHECK_EQ(plan.wide_switches[0].count, s.shape.entries);
+    FX_CHECK_EQ(plan.wide_switches[0].handlers, s.shape.handlers);
+    const auto* br = find_br(plan, base + 4 * s.br);
+    FX_REQUIRE(br);
+    FX_CHECK_EQ(br->wide_switch, 0);
+    FX_CHECK_EQ(br->shadow_base, -1);
+    FX_CHECK_EQ(br->shadow_index, s.shape.index_dead ? -1 : s.shape.absolute ? 0 : 23);
+    const auto region = translate_region(base, code);
+    for (const auto& e : region.exits) {
+        FX_CHECK_EQ(e.ic_offset, 0u);
+        for (const auto at : s.handler_at) FX_CHECK(e.target_pc != base + 4 * at);
+    }
+    if (region.code.size() > 1024)
+        testing::report_failure(__FILE__, __LINE__, label + ": " + std::to_string(region.code.size()) + " bytes of code");
+}
+
+} // namespace
+
+// CPython's bytecode switch: every entry goes through the table shadow, with
+// no lookup, no inline cache and no exit per handler. A second run on the
+// same translations misses once (its first BR makes the shadow the thread's).
+FX_TEST(table_dispatch_wide_shadow_cpython) {
+    auto& r = runner();
+    const WideKnobs knobs;
+    const auto s = make_wide_switch(r.program_base(), kCPython, 600);
+    check_wide_region(r, s, knobs.overrides, "cpython switch");
+    auto start = r.context(0xc311);
+    start.pc = r.program_base();
+    FX_CHECK(r.run(s.words, start, "cpython switch"));
+    FX_CHECK_EQ(r.last.shadow_misses, s.shape.entries);
+    FX_CHECK_EQ(r.last.lookups, 0u);
+    FX_CHECK_EQ(r.last.ic_fills, 0u);
+    const auto code = place(r, s);
+    auto res = rerun(r, s, code, start, "cpython switch again");
+    FX_CHECK_EQ(res.shadow_misses, 1u);
+    FX_CHECK_EQ(res.lookups, 0u);
+    FX_CHECK_EQ(res.translations, 0u);
+    // The table rewritten under the translations: entries moved by one, and
+    // one into the middle of a handler.
+    auto* table = reinterpret_cast<std::int32_t*>(static_cast<std::uintptr_t>(r.program_base())) + s.table;
+    for (unsigned k = 0; k < s.shape.entries; ++k)
+        table[k] = static_cast<std::int32_t>(s.handler_of(k + 1)) - static_cast<std::int32_t>(s.handler_at[0]);
+    table[7] = static_cast<std::int32_t>(s.handler_at[3] + 1) - static_cast<std::int32_t>(s.handler_at[0]);
+    rerun(r, s, code, start, "cpython switch rewritten");
+    rerun(r, s, code, start, "cpython switch rewritten again");
+}
+
+// Go's switches: a table of 300 handler addresses after `cmp; b.hi`, both
+// under and over the span a dense host table can cover, also with a first
+// cluster of cases far from the rest; few handlers very far apart; and the
+// table address set up before the loop.
+// Indices past the table take the default without touching the shadow.
+FX_TEST(table_dispatch_wide_shadow_go) {
+    auto& r = runner();
+    const WideKnobs knobs;
+    for (const WideShape& shape : {WideShape{true, 300, 300, 5}, WideShape{true, 300, 300, 16},
+                                   WideShape{true, 300, 300, 5, 1000}, WideShape{true, 300, 300, 16, 1000},
+                                   WideShape{true, 40, 40, 128}, WideShape{true, 300, 300, 16, 0, false, true}}) {
+        const auto label = "go switch " + std::to_string(shape.handlers) + "x" + std::to_string(shape.handler_words) +
+                           "+" + std::to_string(shape.gap) + (shape.hoisted ? " hoisted" : "");
+        const auto s = make_wide_switch(r.program_base(), shape, 600);
+        check_wide_region(r, s, knobs.overrides, label);
+        auto start = r.context(0x6060);
+        start.pc = r.program_base();
+        FX_CHECK(r.run(s.words, start, label));
+        FX_CHECK_EQ(r.last.shadow_misses, shape.entries);
+        FX_CHECK_EQ(r.last.lookups, 0u);
+        FX_CHECK_EQ(r.last.ic_fills, 0u);
+        const auto code = place(r, s);
+        const auto res = rerun(r, s, code, start, label + " again");
+        FX_CHECK_EQ(res.shadow_misses, 1u);
+        FX_CHECK_EQ(res.lookups, 0u);
+        FX_CHECK_EQ(res.translations, 0u);
+        // abiflags,brdeadflags: the handlers still get the dispatch's flags (no ADR in the hoisted form's block).
+        core::set_p2_knobs_for_testing(core::codegen_p2_knob_bits() | core::knob_abi_flags | core::knob_br_flags_dead);
+        const bool same = r.run(s.words, start, label + " brdeadflags");
+        core::set_p2_knobs_for_testing(~0u);
+        FX_CHECK(same);
+    }
+}
+
+// Entered at the load, past the bound check: any 64-bit index stays inside
+// the shadow (it is masked to a slot), and two entries that share a slot
+// each reach their own handler.
+FX_TEST(table_dispatch_wide_shadow_any_index) {
+    auto& r = runner();
+    const WideKnobs knobs;
+    const auto s = make_wide_switch(r.program_base(), {true, 300, 300, 16}, 1);
+    const auto code = place(r, s);
+    r.machine.reset();
+    core::Plan plan;
+    core::build_plan(r.program_base() + 4 * s.load, code, {}, knobs.overrides, plan);
+    const auto* br = find_br(plan, r.program_base() + 4 * s.br);
+    FX_REQUIRE(br);
+    FX_CHECK_EQ(br->shadow_index, 0);
+    const auto run = [&](std::uint64_t index, unsigned entry) {
+        auto start = r.context(0x9000 + entry);
+        start.pc = r.program_base() + 4 * s.load;
+        start.x[0] = index;
+        start.x[1] = r.program_base() + 4 * s.table + 8 * entry - 8 * index;
+        start.x[12] = 1;
+        return rerun(r, s, code, start, "index " + std::to_string(index) + " entry " + std::to_string(entry));
+    };
+    FX_CHECK_EQ(run(5, 5).shadow_misses, 1u);
+    FX_CHECK_EQ(run(kTableShadowSlots + 5, 5).lookups, 0u);
+    for (const auto index : {std::uint64_t{5}, std::uint64_t{kTableShadowSlots} + 5, (std::uint64_t{1} << 40) + 5,
+                             ~std::uint64_t{0}, std::uint64_t{1} << 63, std::uint64_t{kTableShadowSlots} - 1})
+        for (const unsigned entry : {5u, 6u, 299u, 0u}) run(index, entry);
+}
+
+// One dispatch at a time on a shadow made by hand: the target is compared
+// exactly (null, 1 and the inside of an instruction never match), a slot of
+// another table's shadow that holds the target is as good as one's own, and
+// a disabled slot or another table's shadow goes to the lookup.
+FX_TEST(table_dispatch_wide_shadow_exact_target) {
+    auto& r = runner();
+    const WideKnobs knobs;
+    const auto s = make_wide_switch(r.program_base(), {true, 300, 300, 16}, 1);
+    const auto base = r.program_base();
+    const auto code = place(r, s);
+    r.machine.reset();
+    const auto* host = r.machine.entry_for(base + 4 * s.load, code);
+    const auto handler = base + 4 * s.handler_at[17];
+    const auto* handler_host = r.machine.entry_for(handler, code);
+    const auto other = base + 4 * s.handler_at[18];
+    const auto* other_host = r.machine.entry_for(other, code);
+    FX_REQUIRE(host && handler_host && other_host);
+    constexpr std::uint64_t kSlot = 42;
+    const auto key = base + 4 * s.table;
+    std::vector<std::uint64_t> shadow(2 + 2 * kTableShadowSlots);
+    // One BR to `target`; the slot holds {pc, entry} (null: the miss stub), in the shadow of `table`.
+    const auto once = [&](std::uint64_t target, std::uint64_t pc, const void* entry, std::uint64_t table, unsigned retry) {
+        r.reset_memory();
+        auto ctx = r.context(0x4242);
+        r.machine.prepare(ctx);
+        const auto miss = ctx.table_shadow[-1];
+        shadow[1] = miss;
+        shadow[2 + 2 * kSlot] = pc;
+        shadow[2 + 2 * kSlot + 1] = entry ? reinterpret_cast<std::uint64_t>(entry) : miss;
+        ctx.table_shadow = shadow.data() + 2;
+        ctx.table_shadow_base = table;
+        ctx.table_shadow_retry = retry;
+        std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(r.data_base())), &target, 8);
+        ctx.x[0] = kSlot;
+        ctx.x[1] = r.data_base() - 8 * kSlot;
+        ctx.x[2] = 0;
+        ctx.x[12] = 1;
+        ctx.pc = base + 4 * s.load;
+        r.machine.enter(ctx, host);
+        return ctx;
+    };
+    const auto reason = [](const GuestContext& ctx) { return static_cast<ExitReason>(ctx.exit_reason); };
+    // Hits, in its own shadow and in another table's.
+    for (const auto table : {key, std::uint64_t{0x1234}}) {
+        const auto ctx = once(handler, handler, handler_host, table, 9);
+        FX_CHECK_EQ(ctx.x[2], 18u);
+        FX_CHECK_EQ(ctx.x[27], handler);
+        FX_CHECK_EQ(ctx.table_shadow_retry, 9u);
+    }
+    // An empty slot, another target and a dead entry: the miss stub gets the target and the slot.
+    for (const auto pc : {std::uint64_t{0}, other, handler}) {
+        const auto ctx = once(handler, pc, pc == other ? other_host : nullptr, key, 9);
+        FX_CHECK(reason(ctx) == ExitReason::table_shadow);
+        FX_CHECK_EQ(ctx.pc, handler);
+        FX_CHECK_EQ(ctx.exit_arg, kSlot);
+        FX_CHECK_EQ(ctx.x[2], 0u);
+    }
+    // Targets that are no instruction, also against the marks of empty (0) and disabled (1) slots.
+    for (const auto target : {std::uint64_t{0}, std::uint64_t{1}, handler + 1, handler + 2, handler + (std::uint64_t{1} << 32)})
+        for (const auto pc : {std::uint64_t{0}, std::uint64_t{1}, handler}) {
+            const auto ctx = once(target, pc, pc == handler ? handler_host : nullptr, key, 9);
+            const bool lookup = pc == 1 && target != 1;   // disabled
+            FX_CHECK(reason(ctx) == (lookup ? ExitReason::lookup_miss : ExitReason::table_shadow));
+            FX_CHECK_EQ(ctx.pc, target);
+            FX_CHECK_EQ(ctx.x[2], 0u);
+        }
+    // A disabled slot, and another table's shadow: the lookup finds the handler.
+    auto ctx = once(handler, 1, nullptr, key, 9);
+    FX_CHECK_EQ(ctx.x[2], 18u);
+    ctx = once(handler, other, other_host, 0x1234, 9);
+    FX_CHECK_EQ(ctx.x[2], 18u);
+    FX_CHECK_EQ(ctx.table_shadow_base, std::uint64_t{0x1234});
+    FX_CHECK_EQ(ctx.table_shadow_retry, 8u);
+    // Often enough, and this table becomes the thread's.
+    ctx = once(handler, other, other_host, 0x1234, 1);
+    FX_CHECK(reason(ctx) == ExitReason::table_shadow);
+    FX_CHECK_EQ(ctx.table_shadow_base, key);
+    FX_CHECK_EQ(ctx.pc, handler);
+    FX_CHECK_EQ(ctx.exit_arg, kSlot);
+}
+
+// Without its index at the BR (ldr x0, [x1, x0, lsl #3]) a wide switch goes
+// straight to the lookup. A site's own ic<n>@<pc> still decides.
+FX_TEST(table_dispatch_wide_index_overwritten) {
+    auto& r = runner();
+    const WideKnobs knobs;
+    const auto s = make_wide_switch(r.program_base(), {true, 300, 300, 16, 0, true}, 600);
+    check_wide_region(r, s, knobs.overrides, "index overwritten");
+    FX_CHECK(r.run(s.words, r.context(0xdead), "index overwritten"));
+    FX_CHECK_EQ(r.last.shadow_misses, 0u);
+    FX_CHECK_EQ(r.last.ic_fills, 0u);
+    if (knobs.overrides.no_inline_cache) return;
+    char token[32];
+    std::snprintf(token, sizeof token, "ic1@%llx", static_cast<unsigned long long>(r.program_base() + 4 * s.br));
+    const core::ScopedDispatchPolicyForTesting policy(token);
+    unsigned caches = 0;
+    for (const auto& e : translate_region(r.program_base(), place(r, s)).exits) caches += e.ic_offset != 0;
+    FX_CHECK_EQ(caches, 1u);
+}
+
+// nowideswitch: ordinary BRs again.
+FX_TEST(table_dispatch_wide_switch_off) {
+    auto& r = runner();
+    const WideKnobs knobs(true);
+    for (const WideShape& shape : {kCPython, WideShape{true, 300, 300, 16}, WideShape{true, 300, 300, 16, 0, true}}) {
+        const auto s = make_wide_switch(r.program_base(), shape, 600);
+        const auto code = place(r, s);
+        core::Plan plan;
+        core::build_plan(r.program_base(), code, {}, knobs.overrides, plan);
+        FX_CHECK(plan.wide_switches.empty());
+        FX_CHECK(plan.tables.empty());
+        const auto* br = find_br(plan, r.program_base() + 4 * s.br);
+        FX_REQUIRE(br);
+        FX_CHECK(br->wide_switch < 0 && br->shadow_index < 0);
+        FX_CHECK(r.run(s.words, r.context(0x0ff), "nowideswitch"));
+        FX_CHECK_EQ(r.last.shadow_misses, 0u);
+        if (!knobs.overrides.no_inline_cache) FX_CHECK(r.last.ic_fills > 0u);
+    }
+}
+
+// Every DispatchPolicy token that changes the code changes the persistent
+// cache's fingerprint; the defaults keep it.
+FX_TEST(table_dispatch_policy_fingerprint) {
+    const auto fingerprint = [](std::string_view knobs) {
+        const core::ScopedDispatchPolicyForTesting policy(knobs);
+        return translator_family_fingerprint();
+    };
+    const auto normal = fingerprint("");
+    FX_CHECK_EQ(fingerprint("nosharedtail,noliverefill,ic1@3,ic3@140001000"), normal);   // as without a runtime; not sites
+    std::vector<std::uint64_t> seen{normal};
+    for (const auto* knobs : {"adaptiveic", "noedgecmp", "adaptiveic,noedgecmp", "ic0@140001000", "ic1@140001000",
+                              "ic2@140001000", "ic1@140001004", "ic1@240001000", "ic1@140001000,ic1@140001004",
+                              "ic1@140001000,adaptiveic"}) {
+        const auto h = fingerprint(knobs);
+        FX_CHECK_EQ(fingerprint(knobs), h);
+        for (const auto other : seen) FX_CHECK(h != other);
+        seen.push_back(h);
+    }
+    const auto with_runtime = [](std::string_view knobs) {
+        const core::ScopedDispatchPolicyForTesting policy(knobs, true);
+        return translator_family_fingerprint();
+    };
+    FX_CHECK(with_runtime("nosharedtail") != with_runtime("noliverefill"));
 }
 
 // Wave U2: 32-bit `CMP wI, #3; B.HI` guarding 64-bit `LDRSW xO, [xT, xI, LSL #2]`

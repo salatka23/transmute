@@ -80,6 +80,11 @@ struct PlanInst {
     bool inline_call{};
     bool inline_ret{};
     bool back_target{};               // target of at least one backward CFG edge (to <= from)
+    // A recognised switch too wide for a JumpTable (index into
+    // Plan::wide_switches, else -1). shadow_index >= 0 with shadow_base < 0:
+    // dispatched through the table shadow, keyed by WideSwitch::table. Both
+    // -1: the index is not usable at the BR, which takes the inline lookup.
+    std::int16_t wide_switch{-1};
 };
 
 // A BR whose target comes from a jump table (MSVC ARM64 switch lowering):
@@ -104,6 +109,21 @@ struct JumpTable {
     bool guard_index64{};             // 64-bit LSL/SXTX index guarded by 32-bit CMP: emit `cmp rdx, count; jae generic`
     std::int8_t table_reg{-1};        // >= 0: hoisted table address register guarded against table_addr
     std::uint64_t table_addr{};       // expected immutable table address when table_reg >= 0
+};
+
+// A BR through a recognised jump table with too many handlers, too far apart,
+// for a JumpTable: CPython's 256-entry, 182-handler bytecode switch, or a Go
+// switch over a table of absolute pointers. A host table with an exit per
+// handler would cost several KiB in every region that holds a copy of the
+// dispatch, and an inline cache misses nearly always. The thread's table
+// shadow (runtime.hpp) serves them instead: one slot per index, shared by
+// every copy, and the slot's guest pc is compared with the BR's target. So,
+// as for a JumpTable, a wrong match, bound or key only costs speed. No
+// handler becomes an edge or an exit of the region.
+struct WideSwitch {
+    std::uint64_t table;              // guest table address: the shadow's key
+    std::uint32_t count;              // entries
+    std::uint32_t handlers;           // distinct aligned targets
 };
 
 struct PlanEntry {
@@ -221,6 +241,7 @@ struct Plan {
     std::vector<JumpTable> tables;
     std::vector<std::uint64_t> table_pcs;
     std::vector<std::int32_t> table_targets;
+    std::vector<WideSwitch> wide_switches;   // PlanInst::wide_switch
 
     // Calls fn(successor index) for every internal successor of insts[i]
     // (taken, fall-through, jump-table targets; duplicates possible).
@@ -315,6 +336,10 @@ struct PlanOverrides {
     // TRANSMUTE_FX_CORE=noshadows: BRs through heap tables take the inline
     // lookup only (no table shadow, PlanInst::shadow_base).
     bool no_shadows{};
+    // TRANSMUTE_FX_CORE=nowideswitch: switches too wide for a JumpTable are
+    // ordinary BRs (inline cache, then lookup), not Plan::wide_switches.
+    // Independent of no_shadows, which is about tables in the heap.
+    bool no_wide_switch{};
     // TRANSMUTE_FX_CORE=noflagskip: direct exits always store host-form flags
     // (no RegionExit::skip_rel32_offset).
     bool no_flag_skip{};

@@ -125,7 +125,8 @@ inline constexpr VexOp vbroadcastss{1, 2, 0x18, false};   // AVX: m32 source; AV
 // cmpps predicates (0..7 legacy, higher predicates VEX only).
 enum Pred : std::uint8_t {
     pred_eq = 0, pred_lt = 1, pred_le = 2, pred_unord = 3, pred_neq = 4, pred_nlt = 5, pred_nle = 6,
-    pred_ord = 7, pred_eq_uq = 8, pred_ge_os = 13, pred_gt_os = 14, pred_nlt_uq = 0x15,
+    pred_ord = 7, pred_eq_uq = 8, pred_ge_os = 13, pred_gt_os = 14, pred_lt_oq = 0x11, pred_nlt_uq = 0x15,
+    pred_gt_oq = 0x1e,
 };
 
 // FMA3 forms (VEX.66.0F38, W1 for pd/sd).
@@ -275,6 +276,11 @@ public:
     void movd(Gp d, Xmm s);
     void movq(Gp d, Xmm s);
     void movq(Xmm d, Xmm s);                                   // zero upper 64
+    void movmskps(Gp d, Xmm s);
+    void movmskpd(Gp d, Xmm s);
+    void movups_store(const Mem& m, Xmm s);
+    void movq_store(const Mem& m, Xmm s);
+    void pextr(unsigned bits, Gp d, Xmm s, std::uint8_t lane);
     // Copy lane 0 (32 bits) of s into d and zero d's other lanes.
     void ins0(Xmm d, Xmm s);
     void cvtsi2s(bool dbl, Xmm d, Gp s, unsigned bits);        // d[0] = (float)s (upper from d)

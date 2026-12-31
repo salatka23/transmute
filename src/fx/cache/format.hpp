@@ -33,7 +33,11 @@ inline constexpr std::uint32_t kRecordMagic = 0x4752'5846u;             // "FXRG
 //    DiskExit::skip_rel32_offset = RegionExit::skip_rel32_offset).
 // 7: BLR inline caches (DiskExit::ic_offset = RegionExit::ic_offset; such an
 //    exit has target_rva 0: its target is found at run time).
-inline constexpr std::uint32_t kFormatVersion = 7;
+// 8: AES-NI record checksum. Hosts without AES-NI keep writing format 7
+//    (xxHash64). Both use xxHash64 for keys, file headers and guest bytes,
+//    so a merger can identify and leave the other format alone.
+inline constexpr std::uint32_t kAesFormatVersion = 8;
+extern const std::uint32_t kFormatVersion;  // selected once for this host
 // RecordHeader::flags
 inline constexpr std::uint32_t kRecordPinned = 1;  // usable only with the module at pinned_base
 // A tier-0 (provisional, counted) region (TranslatedRegion::tier == 0). Lookups
@@ -96,7 +100,7 @@ struct IndexEntry {
 struct RecordHeader {
     std::uint32_t magic;
     std::uint32_t size;             // whole record, multiple of 8
-    std::uint64_t checksum;         // hash64 of bytes [16, size)
+    std::uint64_t checksum;         // record checksum of bytes [16, size), including padding
     std::uint32_t start_rva;
     std::uint32_t code_size;
     std::uint64_t guest_hash;       // hash of guest bytes over `ranges`

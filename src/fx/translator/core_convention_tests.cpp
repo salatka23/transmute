@@ -13,12 +13,14 @@
 #include "fx/translator/core_test_encode.hpp"
 #include "fx/translator/core_test_gen.hpp"
 #include "fx/translator/core_test_machine.hpp"
+#include "fx/translator/region_emitter.hpp"
 #include "fx/translator/region_plan.hpp"
 #include "fx/translator/translator.hpp"
 
 #include <windows.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -125,6 +127,48 @@ FX_TEST(convention_pin_selection) {
     FX_CHECK_EQ(plan.evicted & ((1u << 19) | (1u << 20) | (1u << 29) | (1u << 30) | (1u << 31)), 0u);
 }
 
+FX_TEST(convention_pinned_source_copies) {
+    using namespace a64;
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    const auto copy = [](unsigned d, unsigned n) { return logic_shift(true, 1, 0, false, n, 0, 31, d); };
+    const std::vector<std::uint32_t> w{
+        copy(26, 20), copy(25, 19), copy(10, 20), copy(27, 19), copy(9, 20), copy(24, 19),
+        copy(11, 26),                                // transitive copy
+        add_shift(true, false, false, 0, 25, 0, 10, 0),
+        add_imm(true, false, false, 20, 20, 7),      // copies must retain old x20
+        copy(19, 9),                                 // overwrite the other owner from a copy
+        add_shift(true, false, false, 0, 11, 0, 24, 1),
+    };
+    std::vector<core::InstructionMapEntry> map;
+    core::instruction_map_sink() = &map;
+    const bool ok = r.run(w, r.context(0xb303), "pinned dispatch copies and owner writes");
+    core::instruction_map_sink() = nullptr;
+    FX_REQUIRE(ok && r.last.interprets == 0 && !r.machine.regions.empty());
+    if (!std::getenv("TRANSMUTE_FX_CORE") && (conv().guest_mask & (3u << 19)) == (3u << 19)) {
+        std::uint32_t pins = 0;
+        for (const auto& p : r.machine.regions.front().pins)
+            if (!p.vector) pins |= 1u << p.guest;
+        FX_REQUIRE(map.size() >= 7 && (pins & (3u << 19)) == (3u << 19));
+        unsigned aliases = 0;
+        for (unsigned i = 0; i < 6; ++i) {
+            if ((pins >> (w[i] & 31)) & 1u) continue;
+            FX_CHECK_EQ(map[i].begin, map[i + 1].begin);   // no scratch MOV or spill
+            ++aliases;
+        }
+        FX_CHECK(aliases >= 2);
+    }
+    // A pin has no cache owner to promote. BLR must take its input
+    // before replacing LR, including when LR itself owns the copy.
+    for (const auto transfer : {br(9), blr(9), ret(9)}) {
+        auto ctx = r.context(0xb304);
+        ctx.x[30] = r.program_base() + 12;
+        FX_CHECK(r.run({copy(9, 30), transfer, movw(true, 2, 0, 42, 0), add_imm(true, false, false, 1, 1, 1)},
+                       ctx, "indirect through LR copy"));
+        FX_CHECK_EQ(r.last.interprets, 0u);
+    }
+}
+
 // Calls and returns between regions that evict different convention
 // registers: linked and unlinked exits, inline lookups on and off, inlining
 // on and off (the default inlines nothing here: f calls g).
@@ -176,24 +220,10 @@ LONG CALLBACK convention_fault_handler(EXCEPTION_POINTERS* info) {
 }
 } // namespace
 
-// A fault inside the hot loop of a region that evicted convention registers
-// (and writes x19 / x29 there): the rebuilt state matches the reference.
-FX_TEST(convention_fault_with_evictions) {
+static void check_convention_fault(DiffRunner& r, const std::vector<std::uint32_t>& w, std::size_t fault_at) {
     using namespace a64;
-    auto& r = runner();
     auto* guard = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS));
     FX_REQUIRE(guard);
-    std::vector<std::uint32_t> w;
-    w.push_back(movw(false, 2, 0, 9, 12));                        // mov w12, #9
-    const auto loop = w.size();
-    for (unsigned k = 0; k < 12; ++k) w.push_back(add_shift(true, false, false, 0, (k + 3) % 12, 1, (k + 1) % 12, k));
-    w.push_back(add_imm(true, false, false, 19, 19, 1));          // add x19, x19, #1
-    w.push_back(add_imm(true, false, false, 29, 29, 2));          // add x29, x29, #2
-    w.push_back(add_imm(true, true, true, 12, 12, 1));            // subs x12, x12, #1
-    w.push_back(bcond(1, static_cast<std::int32_t>(loop) - static_cast<std::int32_t>(w.size())));
-    const auto fault_at = w.size();
-    w.push_back(ldst_uimm(3, 1, 0, 13, 15));                      // ldr x15, [x13]  -> faults
-    w.push_back(add_imm(true, false, false, 0, 0, 1));
     auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(r.program_base()));
     std::memcpy(program, w.data(), w.size() * 4);
     program[w.size()] = brk(0xdead);
@@ -229,5 +259,112 @@ FX_TEST(convention_fault_with_evictions) {
         if (value != expect.x[g]) std::fprintf(stderr, "    x%u = %llx, reference %llx\n", g,
                                                static_cast<unsigned long long>(value), static_cast<unsigned long long>(expect.x[g]));
         FX_CHECK_EQ(value, expect.x[g]);
+    }
+}
+
+// A region that evicts convention registers and writes x19 / x29 in a loop.
+FX_TEST(convention_fault_with_evictions) {
+    using namespace a64;
+    std::vector<std::uint32_t> w;
+    w.push_back(movw(false, 2, 0, 9, 12));                        // mov w12, #9
+    const auto loop = w.size();
+    for (unsigned k = 0; k < 12; ++k) w.push_back(add_shift(true, false, false, 0, (k + 3) % 12, 1, (k + 1) % 12, k));
+    w.push_back(add_imm(true, false, false, 19, 19, 1));          // add x19, x19, #1
+    w.push_back(add_imm(true, false, false, 29, 29, 2));          // add x29, x29, #2
+    w.push_back(add_imm(true, true, true, 12, 12, 1));            // subs x12, x12, #1
+    w.push_back(bcond(1, static_cast<std::int32_t>(loop) - static_cast<std::int32_t>(w.size())));
+    const auto fault_at = w.size();
+    w.push_back(ldst_uimm(3, 1, 0, 13, 15));                      // ldr x15, [x13]  -> faults
+    w.push_back(add_imm(true, false, false, 0, 0, 1));
+    check_convention_fault(runner(), w, fault_at);
+}
+
+FX_TEST(convention_pinned_source_fault) {
+    using namespace a64;
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    const auto copy = [](unsigned d, unsigned n) { return logic_shift(true, 1, 0, false, n, 0, 31, d); };
+    for (bool flush : {false, true}) {
+        core::PlanOverrides o{};
+        o.no_fault_maps = flush;
+        core::set_overrides_for_testing(&o);
+        check_convention_fault(r, {copy(9, 19), copy(10, 20), copy(11, 9), ldst_uimm(3, 1, 0, 13, 15)}, 3);
+        core::set_overrides_for_testing(nullptr);
+        FX_REQUIRE(g_cf.hit && !r.machine.regions.empty());
+        if (flush) {
+            FX_CHECK_EQ(g_cf.in_host & (7u << 9), 0u);
+        } else if (!std::getenv("TRANSMUTE_FX_CORE") && (conv().guest_mask & (3u << 19)) == (3u << 19)) {
+            std::uint32_t shared = 0;
+            for (const auto& reg : r.machine.regions.front().fault_map_regs)
+                if (!reg.vector && reg.host == conv().host[reg.guest == 10 ? 20 : 19]) shared |= 1u << reg.guest;
+            FX_CHECK_EQ(shared & (7u << 9), 7u << 9);
+        }
+    }
+    // The faulting instruction itself is trying to overwrite the owner.
+    check_convention_fault(r, {copy(9, 19), copy(10, 9), ldst_uimm(3, 1, 0, 13, 19)}, 2);
+}
+
+FX_TEST(convention_recycled_hosts_at_fault) {
+    using namespace a64;
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    core::PlanOverrides o{};
+    o.no_pins = true;
+    std::vector<std::uint32_t> w;
+    for (unsigned g = 0; g < 9; ++g) w.push_back(movw(true, 2, 0, 100 + g, g));
+    w.push_back(ldst_uimm(3, 1, 0, 13, 15));
+    core::set_overrides_for_testing(&o);
+    check_convention_fault(r, w, 9);
+    core::set_overrides_for_testing(nullptr);
+    FX_REQUIRE(g_cf.hit && !r.machine.regions.empty());
+    std::uint32_t hosts = 0;
+    for (const auto& reg : r.machine.regions.front().fault_map_regs)
+        if (!reg.vector && reg.host < 16) hosts |= 1u << reg.host;
+    FX_CHECK_EQ(hosts & 0x5000u, 0x5000u);   // r12 and r14, both holding dirty guests
+}
+
+FX_TEST(convention_pressure_lending) {
+    using namespace a64;
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    std::vector<std::uint32_t> w;
+    // Keep SP, FP and LR hot enough outside the loop to survive region
+    // pin selection. Only x19/x20 are referenced inside it.
+    for (unsigned i = 0; i < 40; ++i) {
+        w.push_back(add_ext(true, false, false, 29, 3, 0, 31, 29));
+        w.push_back(add_shift(true, false, false, 0, 30, 0, 20, 20));
+    }
+    w.push_back(movw(false, 2, 0, 9, 12));
+    const auto loop = w.size();
+    for (unsigned i = 0; i < 12; ++i)
+        w.push_back(add_shift(true, false, false, 0, i, 0, 19 + (i & 1), 19 + (i & 1)));
+    w.push_back(add_imm(true, true, true, 12, 12, 1));
+    w.push_back(bcond(1, static_cast<int>(loop) - static_cast<int>(w.size())));
+    w.push_back(add_shift(true, false, false, 0, 30, 0, 29, 0));   // both must have been restored
+    for (const bool may_fault : {false, true}) {
+        if (may_fault) w[loop] = ldst_uimm(3, 1, 0, 16, 0);
+        core::PlanOverrides o{};
+        o.t2_lend = true;
+        core::set_overrides_for_testing(&o);
+        const bool ok = r.run(w, r.context(0xb305), "FP and LR after a high-pressure leaf loop");
+        core::set_overrides_for_testing(nullptr);
+        FX_REQUIRE(ok && r.last.interprets == 0 && r.machine.regions.size() == 1);
+        if ((conv().guest_mask >> 29) != 7u) continue;
+        const auto& region = r.machine.regions.front();
+        for (const unsigned g : {29u, 30u, 31u}) {
+            const auto h = static_cast<unsigned>(conv().host[g]);
+            bool kept = false, saved = false, restored = false;
+            for (const auto& p : region.pins) kept |= !p.vector && p.guest == g && p.host == h;
+            FX_CHECK(kept);
+            for (std::size_t i = 0; i + 3 < region.stats.hot_bytes; ++i) {
+                const auto* p = region.code.data() + i;
+                if (p[0] != (h < 8 ? 0x49 : 0x4d) || p[2] != (0x47 | ((h & 7) << 3)) ||
+                    p[3] != static_cast<std::uint8_t>(x_disp(g))) continue;
+                saved |= p[1] == 0x89;
+                restored |= p[1] == 0x8b;
+            }
+            FX_CHECK_EQ(saved, !may_fault && g != 31);
+            FX_CHECK_EQ(restored, !may_fault && g != 31);
+        }
     }
 }

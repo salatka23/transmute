@@ -339,6 +339,7 @@ constexpr std::uint32_t addv_4s(unsigned d, unsigned n) { return 0x4eb1b800u | (
 constexpr std::uint32_t fmov_ws(unsigned d, unsigned n) { return 0x1e260000u | (n << 5) | d; }
 constexpr std::uint32_t ushl_4s(unsigned d, unsigned n, unsigned m) { return 0x6ea04400u | (m << 16) | (n << 5) | d; }
 constexpr std::uint32_t and_16b(unsigned d, unsigned n, unsigned m) { return 0x4e201c00u | (m << 16) | (n << 5) | d; }
+constexpr std::uint32_t orr_16b(unsigned d, unsigned n, unsigned m) { return 0x4ea01c00u | (m << 16) | (n << 5) | d; }
 constexpr std::uint32_t bic_16b(unsigned d, unsigned n, unsigned m) { return 0x4e601c00u | (m << 16) | (n << 5) | d; }
 
 } // namespace
@@ -500,5 +501,538 @@ FX_TEST(neon_fusion_addv_extract) {
         if (!check_facts(ctx, same, {.dead = 1u << 4}, "addv + fmov, in place")) return;
         const std::uint32_t sink[] = {addv_4s(4, 3), fmov_ws(31, 4)};
         if (!check_facts(ctx, sink, {.dead = 1u << 4}, "addv + fmov wzr")) return;
+    }
+}
+
+namespace {
+
+constexpr std::uint32_t shrn_8b_4(unsigned d, unsigned n) { return 0x0f0c8400u | (n << 5) | d; }
+constexpr std::uint32_t fmov_xd(unsigned d, unsigned n) { return 0x9e660000u | (n << 5) | d; }
+constexpr std::uint32_t umov_xd0(unsigned d, unsigned n) { return 0x4e083c00u | (n << 5) | d; }
+constexpr std::uint32_t cmeq_16b(unsigned d, unsigned n, unsigned m) { return 0x6e208c00u | (m << 16) | (n << 5) | d; }
+// TST Xn, #0x8888888888888888 (ANDS XZR, Xn, N=0, immr=1, imms=0x38)
+constexpr std::uint32_t tst_x_88(unsigned n) { return 0xf201e01fu | (n << 5); }
+// ANDS Xd, Xn, #0x8888888888888888
+constexpr std::uint32_t ands_x_88(unsigned d, unsigned n) { return 0xf201e000u | (n << 5) | d; }
+// AND Xd, Xn, #0x8888888888888888
+constexpr std::uint32_t and_x_88(unsigned d, unsigned n) { return 0x9201e000u | (n << 5) | d; }
+// TST Xn, #0xff (ANDS XZR, Xn, N=1, immr=0, imms=7 -> fits signed int32)
+constexpr std::uint32_t tst_x_ff(unsigned n) { return 0xf2401c1fu | (n << 5); }
+// TST Xn, Xn (ANDS XZR, Xn, Xn)
+constexpr std::uint32_t tst_x_self(unsigned n) { return 0xea00001fu | (n << 16) | (n << 5); }
+// CMP Xn, #0 (SUBS XZR, Xn, #0)
+constexpr std::uint32_t cmp_x_0(unsigned n) { return 0xf100001fu | (n << 5); }
+// CBNZ Xn, #16
+constexpr std::uint32_t cbnz_x(unsigned n) { return 0xb5000080u | n; }
+// ADD Xd, Xn, #16
+constexpr std::uint32_t add_x_16(unsigned d, unsigned n) { return 0x91004000u | (n << 5) | d; }
+// MOVZ Xd, #imm16 / MOVK Xd, #imm16
+constexpr std::uint32_t movz_x(unsigned d, unsigned imm16) { return 0xd2800000u | ((imm16 & 0xffffu) << 5) | d; }
+constexpr std::uint32_t movk_x(unsigned d, unsigned imm16) { return 0xf2800000u | ((imm16 & 0xffffu) << 5) | d; }
+// B.NE #imm / B #imm / LDR Xt, [Xn]
+constexpr std::uint32_t b_ne(unsigned imm19) { return 0x54000001u | ((imm19 & 0x7ffffu) << 5); }
+constexpr std::uint32_t b_imm(unsigned imm26) { return 0x14000000u | (imm26 & 0x03ffffffu); }
+constexpr std::uint32_t ldr_x0(unsigned t, unsigned n) { return 0xf9400000u | (n << 5) | t; }
+
+class DeferredFactContext final : public EmitContext {
+public:
+    DeferredFactContext(x64::Assembler& as, const GuestContext& start, const Facts& facts, bool defer = true,
+                        unsigned scratch_avail = 6, bool alias_vecs = false)
+        : base_(as, start.pc), facts_(facts), defer_(defer), scratch_avail_(scratch_avail), alias_vecs_(alias_vecs) {
+        base_.begin_instruction(start.pc);
+    }
+    void end() { base_.end_instruction(); }
+
+    x64::Assembler& as() override { return base_.as(); }
+    [[nodiscard]] std::uint64_t pc() const override { return base_.pc(); }
+    x64::Gp read_gpr(unsigned index, bool sp) override { return base_.read_gpr(index, sp); }
+    x64::Gp write_gpr(unsigned index, bool sp) override {
+        if (index < 32u) gpr_writes |= 1u << index;
+        return base_.write_gpr(index, sp);
+    }
+    x64::Gp copy_gpr(unsigned index, bool sp) override { return base_.copy_gpr(index, sp); }
+    x64::Gp temp_gpr() override { return base_.temp_gpr(); }
+    x64::Xmm read_vec(unsigned index) override {
+        return alias_vecs_ ? x64::xmm(index & 15u) : base_.read_vec(index);
+    }
+    x64::Xmm write_vec(unsigned index) override {
+        return alias_vecs_ ? x64::xmm(index & 15u) : base_.write_vec(index);
+    }
+    x64::Xmm temp_vec() override { return base_.temp_vec(); }
+    void clobber_host_flags() override { flags_clobbered = true; base_.clobber_host_flags(); }
+    void set_flags(FlagsProducer producer) override { base_.set_flags(producer); }
+    void set_nzcv(x64::Gp value) override { base_.set_nzcv(value); }
+    x64::Gp get_nzcv() override { return base_.get_nzcv(); }
+    x64::Cond condition(unsigned c) override { return base_.condition(c); }
+    void mark_may_fault() override { base_.mark_may_fault(); }
+    x64::Gp call_helper(unsigned id, std::initializer_list<HelperArg> args, HelperEffects effects) override {
+        return base_.call_helper(id, args, effects);
+    }
+    [[nodiscard]] unsigned vec_scratch_avail() const override { return scratch_avail_; }
+    [[nodiscard]] bool vec_dead_after(unsigned, unsigned index) const override { return ((facts_.dead >> index) & 1u) != 0; }
+    [[nodiscard]] bool host_flags_live() const override { return facts_.flags_live; }
+    [[nodiscard]] bool can_defer_cold() const override { return defer_; }
+    void defer_cold(std::function<void()> fn) override { cold.push_back(std::move(fn)); }
+
+    std::vector<std::function<void()>> cold;
+    bool flags_clobbered{};
+    std::uint32_t gpr_writes{};
+
+private:
+    testing::MemoryEmitContext base_;
+    Facts facts_;
+    bool defer_{true};
+    unsigned scratch_avail_{6};
+    bool alias_vecs_{false};
+};
+
+bool check_shrn_run(const GuestContext& start, std::span<const std::uint32_t> words,
+                    unsigned expected_consumed, const Facts& facts, bool defer, const char* label) {
+    GuestContext expected = start;
+    for (unsigned i = 0; i < expected_consumed; ++i)
+        if (!testing::oracle_step(expected, words[i])) {
+            testing::report_failure(__FILE__, __LINE__, std::string(label) + ": oracle lacks word");
+            return false;
+        }
+    for (const int level : levels()) {
+        if (level < 1) continue;
+        neon_set_feature_level(level);
+        x64::Assembler as;
+        as.sub(64, x64::Gp::rsp, 40);
+        DeferredFactContext ctx(as, start, facts, defer);
+        const auto got = emit_neon(ctx, words);
+        if (got != expected_consumed) {
+            testing::report_failure(__FILE__, __LINE__, std::string(label) + ": unexpected consumed count");
+            return false;
+        }
+        ctx.end();
+        as.add(64, x64::Gp::rsp, 40);
+        as.ret();
+        for (auto& fn : ctx.cold) fn();
+        as.finalize();
+        GuestContext actual = start;
+        testing::Snippet(as.bytes()).run(actual);
+        actual.pc += 4u * expected_consumed;
+        for (unsigned r = 0; r < 32; ++r)
+            if ((facts.dead >> r) & 1u) std::copy_n(expected.v[r], 2, actual.v[r]);
+        const std::string tag = std::string(label) + (defer ? " [deferred" : " [inline") +
+                                " level " + std::to_string(level) + "]";
+        if (!testing::compare_contexts(expected, actual, tag)) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+FX_TEST(neon_fusion_shrn_movemask_spans) {
+    KnobGuard guard;
+    neon_set_feature_level(1);
+    if (!neon::features().avx) return;
+    neon::neon_set_knobs_for_testing(0);
+
+    const std::uint32_t tst_seq[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), tst_x_88(13)};
+    FX_CHECK_EQ(consumed(tst_seq), 3u);
+    const std::uint32_t umov_seq[] = {shrn_8b_4(0, 15), umov_xd0(13, 0), tst_x_88(13)};
+    FX_CHECK_EQ(consumed(umov_seq), 3u);
+    const std::uint32_t ands_seq[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), ands_x_88(14, 13)};
+    FX_CHECK_EQ(consumed(ands_seq), 3u);
+    const std::uint32_t and_seq[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), and_x_88(14, 13)};
+    FX_CHECK_EQ(consumed_with(and_seq, {.flags_live = true}), 1u);   // AND must not clobber live flags
+    FX_CHECK_EQ(consumed_with(and_seq, {.flags_live = false}), 3u);
+    const std::uint32_t and_sp[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), and_x_88(31, 13)};
+    FX_CHECK_EQ(consumed_with(and_sp, {.flags_live = false}), 1u);   // Rd=31 is SP for AND, never fuse
+    const std::uint32_t self_seq[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), tst_x_self(13)};
+    FX_CHECK_EQ(consumed(self_seq), 3u);
+    const std::uint32_t cmp_seq[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), cmp_x_0(13)};
+    FX_CHECK_EQ(consumed(cmp_seq), 3u);
+    const std::uint32_t peek_cbnz[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), cbnz_x(13)};
+    FX_CHECK_EQ(consumed_with(peek_cbnz, {.flags_live = false}), 2u);   // branch is peeked, never consumed
+    const std::uint32_t peek_sched[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), add_x_16(8, 8), cbnz_x(13)};
+    FX_CHECK_EQ(consumed_with(peek_sched, {.flags_live = false}), 2u);
+    const std::uint32_t dead_vd[] = {shrn_8b_4(0, 15), fmov_xd(13, 0)};
+    FX_CHECK_EQ(consumed_with(dead_vd, {.dead = 0u, .flags_live = true}), 1u);
+    FX_CHECK_EQ(consumed_with(dead_vd, {.dead = 1u << 0, .flags_live = true}), 2u);
+
+    // Prefix AND.16B and CMEQ.16B fusions (ripgrep packedpair / memchr / teddy).
+    const std::uint32_t and_pref[] = {and_16b(15, 15, 14), shrn_8b_4(0, 15), fmov_xd(13, 0), tst_x_88(13)};
+    FX_CHECK_EQ(consumed_with(and_pref, {.dead = 0u}), 1u);            // v15 live after: keep AND separate
+    FX_CHECK_EQ(consumed_with(and_pref, {.dead = 1u << 15}), 4u);      // v15 dead: vptest v15, v14
+    const std::uint32_t and_same[] = {and_16b(0, 15, 14), shrn_8b_4(0, 0), fmov_xd(13, 0), tst_x_88(13)};
+    FX_CHECK_EQ(consumed_with(and_same, {.dead = 0u}), 4u);            // vc == vd: overwritten by SHRN
+    const std::uint32_t cmeq_pref[] = {cmeq_16b(15, 15, 13), shrn_8b_4(0, 15), fmov_xd(12, 0), tst_x_88(12)};
+    FX_CHECK_EQ(consumed_with(cmeq_pref, {.dead = 0u}), 4u);           // CMEQ fuses even with vc live
+
+    // Reject wrong shift, SHRN2, XZR, and nomaskfusion knob.
+    const std::uint32_t wrong_shift[] = {0x0f0d8400u | (15u << 5), fmov_xd(13, 0), tst_x_88(13)};   // SHRN #3
+    FX_CHECK_EQ(consumed(wrong_shift), 1u);
+    const std::uint32_t shrn2[] = {0x4f0c8400u | (15u << 5), fmov_xd(13, 0), tst_x_88(13)};
+    FX_CHECK_EQ(consumed(shrn2), 1u);
+    const std::uint32_t xzr[] = {shrn_8b_4(0, 15), fmov_xd(31, 0), tst_x_88(31)};
+    FX_CHECK_EQ(consumed(xzr), 1u);
+    neon::neon_set_knobs_for_testing(neon::neon_no_mask_fusion);
+    FX_CHECK_EQ(consumed(tst_seq), 1u);
+    FX_CHECK_EQ(consumed_with(and_pref, {.dead = 1u << 15}), 1u);
+    FX_CHECK_EQ(consumed_with(cmeq_pref, {.dead = 0u}), 1u);
+}
+
+FX_TEST(neon_fusion_shrn_movemask_matches_oracle) {
+    KnobGuard guard;
+    neon_set_feature_level(1);
+    if (!neon::features().avx) return;
+    neon::neon_set_knobs_for_testing(0);
+
+    // Zero (hot path), low-nibble-only (shifts out to 0), byte-lane masks, Teddy bucket masks, arbitrary bytes.
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 8> vecs = {{
+        {0ULL, 0ULL},
+        {0x0001000200030004ULL, 0x0005000600070008ULL},
+        {0x000000ff00000000ULL, 0x0000000000000000ULL},
+        {0x0000000000000000ULL, 0xff00000000000000ULL},
+        {0xffffffffffffffffULL, 0xffffffffffffffffULL},
+        {0x0102040810204080ULL, 0x8040201008040201ULL},
+        {0x0008000000000010ULL, 0x0000800000000000ULL},
+        {0xfedcba9876543210ULL, 0x0123456789abcdefULL},
+    }};
+
+    for (std::size_t idx = 0; idx < vecs.size(); ++idx) {
+        auto ctx = special_context(static_cast<std::uint64_t>(idx) + 4200, 2);
+        ctx.v[15][0] = vecs[idx].first;
+        ctx.v[15][1] = vecs[idx].second;
+        ctx.v[14][0] = (idx % 2 == 0) ? ~vecs[idx].first : vecs[idx].first;
+        ctx.v[14][1] = (idx % 2 == 0) ? ~vecs[idx].second : vecs[idx].second;
+        ctx.v[13][0] = (idx % 3 == 0) ? vecs[idx].first ^ 0x0101010101010101ULL : vecs[idx].first;
+        ctx.v[13][1] = (idx % 3 == 0) ? vecs[idx].second ^ 0x0101010101010101ULL : vecs[idx].second;
+
+        // Standalone SHRN + FMOV/UMOV + tails (both inline check_sequence and deferred cold stubs).
+        const std::vector<std::vector<std::uint32_t>> seqs = {
+            {shrn_8b_4(0, 15), fmov_xd(13, 0), tst_x_88(13)},
+            {shrn_8b_4(15, 15), umov_xd0(13, 15), tst_x_88(13)},          // vd == vn
+            {shrn_8b_4(0, 15), fmov_xd(13, 0), tst_x_ff(13)},             // 32-bit imm
+            {shrn_8b_4(0, 15), fmov_xd(13, 0), ands_x_88(13, 13)},        // xd2 == xd
+            {shrn_8b_4(0, 15), fmov_xd(13, 0), ands_x_88(14, 13)},        // xd2 != xd
+            {shrn_8b_4(0, 15), fmov_xd(13, 0), tst_x_self(13)},
+            {shrn_8b_4(0, 15), fmov_xd(13, 0), cmp_x_0(13)},
+            {cmeq_16b(15, 15, 13), shrn_8b_4(0, 15), fmov_xd(12, 0), tst_x_88(12)},
+            {cmeq_16b(0, 15, 13), shrn_8b_4(0, 0), fmov_xd(12, 0), ands_x_88(14, 12)},
+            {and_16b(0, 15, 14), shrn_8b_4(0, 0), fmov_xd(12, 0), tst_x_88(12)},
+        };
+        for (const auto& s : seqs) {
+            for (const bool defer : {false, true}) {
+                if (!check_shrn_run(ctx, s, static_cast<unsigned>(s.size()), {.dead = 0u, .flags_live = true}, defer,
+                                    "shrn movemask live"))
+                    return;
+                if (!check_shrn_run(ctx, s, static_cast<unsigned>(s.size()),
+                                    {.dead = (1u << 0) | (1u << 15), .flags_live = false}, defer,
+                                    "shrn movemask dead"))
+                    return;
+            }
+        }
+        // Prefix AND.16B with distinct dead vc + dead/live vd.
+        const std::uint32_t and_dead[] = {and_16b(12, 15, 14), shrn_8b_4(0, 12), fmov_xd(11, 0), tst_x_88(11)};
+        for (const bool defer : {false, true}) {
+            if (!check_shrn_run(ctx, and_dead, 4u, {.dead = 1u << 12, .flags_live = false}, defer, "and+shrn live vd"))
+                return;
+            if (!check_shrn_run(ctx, and_dead, 4u, {.dead = (1u << 12) | (1u << 0), .flags_live = false}, defer,
+                                "and+shrn dead vd"))
+                return;
+            // Non-flag-setting AND and peeked CBNZ (flags_live = false).
+            const std::uint32_t and_nf[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), and_x_88(14, 13)};
+            if (!check_shrn_run(ctx, and_nf, 3u, {.dead = 1u << 0, .flags_live = false}, defer, "shrn+and noflags"))
+                return;
+            const std::uint32_t peek[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), cbnz_x(13)};
+            if (!check_shrn_run(ctx, peek, 2u, {.dead = 1u << 0, .flags_live = false}, defer, "shrn+fmov peek cbnz"))
+                return;
+        }
+        // Flag-free dead-Vd 2-word SHRN + FMOV with live host flags preserved (AVX+ levels).
+        const std::uint32_t pair[] = {shrn_8b_4(0, 15), fmov_xd(13, 0)};
+        if (!check_facts(ctx, pair, {.dead = 1u << 0, .flags_live = true, .keeps_flags = true},
+                         "shrn+fmov dead vd keeps flags", true))
+            return;
+    }
+}
+
+FX_TEST(neon_fusion_movemask_uses_vex_on_avx) {
+    KnobGuard guard;
+    neon_set_feature_level(2);
+    if (!neon::features().avx2) return;
+    neon::neon_set_knobs_for_testing(0);
+
+    auto start = special_context(77, 2);
+    start.v[0][0] = start.v[0][1] = 0x0000000100000001ull;
+    start.v[1][0] = 0x0000000100000000ull;
+    start.v[1][1] = 0x0000000300000002ull;
+    const std::uint32_t words[] = {and_16b(2, 3, 0), ushl_4s(2, 2, 1), addv_4s(2, 2), fmov_ws(9, 2)};
+    x64::Assembler as;
+    FactContext ctx(as, start, {.dead = 1u << 2, .lanes = 1u << 3, .values = true});
+    FX_CHECK_EQ(emit_neon(ctx, words), 4u);
+    ctx.end();
+    as.finalize();
+    const auto bytes = as.bytes();
+    bool found_legacy_movmskps = false;
+    for (std::size_t i = 0; i + 1 < bytes.size(); ++i) {
+        if (bytes[i] == 0x0fu && bytes[i + 1] == 0x50u) found_legacy_movmskps = true;
+    }
+    FX_CHECK(!found_legacy_movmskps);
+}
+
+FX_TEST(neon_fusion_shrn_cmeq2_spans) {
+    KnobGuard guard;
+    neon_set_feature_level(1);
+    if (!neon::features().avx) return;
+    neon::neon_set_knobs_for_testing(0);
+
+    // Exact ripgrep packedpair shape (rg.exe+0x159538): CMEQ + CMEQ + AND + SHRN + FMOV + ANDS.
+    const std::uint32_t rg_seq[] = {cmeq_16b(2, 2, 0), cmeq_16b(3, 3, 1), and_16b(2, 2, 3),
+                                    shrn_8b_4(2, 2),  fmov_xd(15, 2),    ands_x_88(1, 15)};
+    FX_CHECK_EQ(consumed_with(rg_seq, {.dead = 0u}), 6u);
+
+    // memchr2 shape: CMEQ + CMEQ + ORR (swapped operands) + SHRN + FMOV + TST.
+    const std::uint32_t orr_seq[] = {cmeq_16b(4, 2, 0), cmeq_16b(5, 3, 1), orr_16b(6, 5, 4),
+                                     shrn_8b_4(2, 6),   fmov_xd(12, 2),    tst_x_88(12)};
+    FX_CHECK_EQ(consumed_with(orr_seq, {.dead = 0u}), 1u);           // v6 live != vd: reject
+    FX_CHECK_EQ(consumed_with(orr_seq, {.dead = 1u << 6}), 6u);      // v6 dead: fuse all 6
+
+    // Reject dependent second CMEQ, same CMEQ destination, ORR MOV, no tail, tight XMM pool, and knob.
+    const std::uint32_t dep_cmeq[] = {cmeq_16b(4, 2, 0), cmeq_16b(5, 4, 1), and_16b(2, 4, 5),
+                                      shrn_8b_4(2, 2),   fmov_xd(12, 2),    tst_x_88(12)};
+    FX_CHECK_EQ(consumed_with(dep_cmeq, {.dead = ~0u}), 1u);
+    const std::uint32_t same_vc[] = {cmeq_16b(4, 2, 0), cmeq_16b(4, 3, 1), and_16b(2, 4, 4),
+                                     shrn_8b_4(2, 2),   fmov_xd(12, 2),    tst_x_88(12)};
+    FX_CHECK_EQ(consumed_with(same_vc, {.dead = ~0u}), 1u);
+    const std::uint32_t orr_mov[] = {cmeq_16b(4, 2, 0), cmeq_16b(5, 3, 1), orr_16b(2, 4, 4),
+                                     shrn_8b_4(2, 2),   fmov_xd(12, 2),    tst_x_88(12)};
+    FX_CHECK_EQ(consumed_with(orr_mov, {.dead = ~0u}), 1u);
+    const std::uint32_t no_tail[] = {cmeq_16b(2, 2, 0), cmeq_16b(3, 3, 1), and_16b(2, 2, 3),
+                                     shrn_8b_4(2, 2),   fmov_xd(15, 2)};
+    FX_CHECK_EQ(consumed_with(no_tail, {.dead = ~0u, .flags_live = true}), 1u);
+
+    // Scratch XMM budget guard: 2 pair loads + 2 temps = 4 > 3 -> decline cleanly.
+    {
+        const auto start = special_context(1, 2);
+        x64::Assembler as;
+        DeferredFactContext tight(as, start, {.dead = (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6)}, true, 3);
+        FX_CHECK_EQ(emit_neon(tight, orr_seq), 1u);
+    }
+
+    neon::neon_set_knobs_for_testing(neon::neon_no_mask_fusion);
+    FX_CHECK_EQ(consumed_with(rg_seq, {.dead = 0u}), 1u);
+    FX_CHECK_EQ(consumed_with(orr_seq, {.dead = 1u << 6}), 1u);
+}
+
+FX_TEST(neon_fusion_shrn_cmeq2_matches_oracle) {
+    KnobGuard guard;
+    neon_set_feature_level(1);
+    if (!neon::features().avx) return;
+    neon::neon_set_knobs_for_testing(0);
+
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 8> vecs = {{
+        {0ULL, 0ULL},
+        {0x0001000200030004ULL, 0x0005000600070008ULL},
+        {0x6162636465666768ULL, 0x696a6b6c6d6e6f70ULL},
+        {0x000000ff00000000ULL, 0x0000000000000000ULL},
+        {0xffffffffffffffffULL, 0xffffffffffffffffULL},
+        {0x0102040810204080ULL, 0x8040201008040201ULL},
+        {0x6161616161616161ULL, 0x6161616161616161ULL},
+        {0xfedcba9876543210ULL, 0x0123456789abcdefULL},
+    }};
+
+    for (std::size_t idx = 0; idx < vecs.size(); ++idx) {
+        auto ctx = special_context(static_cast<std::uint64_t>(idx) + 8400, 2);
+        ctx.v[0][0] = ctx.v[0][1] = 0x6161616161616161ULL;   // needle byte 0 ('a')
+        ctx.v[1][0] = ctx.v[1][1] = 0x6262626262626262ULL;   // needle byte 1 ('b')
+        ctx.v[2][0] = vecs[idx].first;
+        ctx.v[2][1] = vecs[idx].second;
+        ctx.v[3][0] = (idx % 2 == 0) ? vecs[idx].first ^ 0x0303030303030303ULL : vecs[idx].first;
+        ctx.v[3][1] = (idx % 2 == 0) ? vecs[idx].second ^ 0x0303030303030303ULL : vecs[idx].second;
+
+        struct Case {
+            std::vector<std::uint32_t> words;
+            unsigned expected_consumed;
+            std::uint32_t dead;
+            bool flags_live;
+        };
+        const std::vector<Case> cases = {
+            // ripgrep packedpair: v2=vc=vd live, v3=vc2 live.
+            {{cmeq_16b(2, 2, 0), cmeq_16b(3, 3, 1), and_16b(2, 2, 3), shrn_8b_4(2, 2), fmov_xd(15, 2),
+              ands_x_88(1, 15)},
+             6u, 0u, true},
+            // Same with v3 dead and v2 dead.
+            {{cmeq_16b(2, 2, 0), cmeq_16b(3, 3, 1), and_16b(2, 2, 3), shrn_8b_4(2, 2), fmov_xd(15, 2),
+              ands_x_88(1, 15)},
+             6u, (1u << 2) | (1u << 3), false},
+            // memchr2 ORR with both vc1 and vc2 live, vd dead (tests keep_vc1 && keep_vc2 && drop_vd).
+            {{cmeq_16b(4, 2, 0), cmeq_16b(5, 3, 1), orr_16b(6, 4, 5), shrn_8b_4(6, 6), fmov_xd(12, 6),
+              tst_x_88(12)},
+             6u, 1u << 6, true},
+            // vd aliases va2 (v3), vc1 dead, vc2 dead, vd live (tests !aliases_cmeq2(dst) fallback).
+            {{cmeq_16b(4, 2, 0), cmeq_16b(5, 3, 1), orr_16b(4, 5, 4), shrn_8b_4(3, 4), umov_xd0(12, 3),
+              tst_x_self(12)},
+             6u, (1u << 4) | (1u << 5), true},
+            // vc2 aliases va1 (v2), both vc1 and vc2 dead, cmp_zero tail.
+            {{cmeq_16b(4, 2, 0), cmeq_16b(2, 3, 1), and_16b(4, 4, 2), shrn_8b_4(4, 4), fmov_xd(12, 4),
+              cmp_x_0(12)},
+             6u, 1u << 2, true},
+            // Non-flag AND tail and peeked CBNZ tail.
+            {{cmeq_16b(2, 2, 0), cmeq_16b(3, 3, 1), orr_16b(2, 2, 3), shrn_8b_4(2, 2), fmov_xd(12, 2),
+              and_x_88(14, 12)},
+             6u, 1u << 3, false},
+            {{cmeq_16b(2, 2, 0), cmeq_16b(3, 3, 1), and_16b(2, 2, 3), shrn_8b_4(2, 2), fmov_xd(12, 2),
+              cbnz_x(12)},
+             5u, 1u << 3, false},
+        };
+        for (const auto& c : cases) {
+            for (const bool defer : {false, true}) {
+                if (!check_shrn_run(ctx, c.words, c.expected_consumed,
+                                    {.dead = c.dead, .flags_live = c.flags_live}, defer, "cmeq2 shrn movemask"))
+                    return;
+            }
+        }
+    }
+}
+
+FX_TEST(neon_fusion_shrn_dead_gpr_flags_and_inplace) {
+    KnobGuard guard;
+    neon_set_feature_level(1);
+    if (!neon::features().avx) return;
+    neon::neon_set_knobs_for_testing(0);
+
+    const auto hot_emit = [](std::span<const std::uint32_t> words, const Facts& facts,
+                             std::uint32_t& gpr_writes_out, bool alias_vecs = false) -> std::vector<std::uint8_t> {
+        const auto start = special_context(19, 2);
+        x64::Assembler as;
+        neon_begin_region(as);
+        DeferredFactContext ctx(as, start, facts, true, 6, alias_vecs);
+        const auto n = emit_neon(ctx, words);
+        FX_CHECK(n >= 3u);
+        const std::size_t hot_end = as.size();
+        ctx.end();
+        for (auto& fn : ctx.cold) fn();
+        neon_end_region(as);
+        as.finalize();
+        gpr_writes_out = ctx.gpr_writes;
+        const auto bytes = as.bytes();
+        return std::vector<std::uint8_t>(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(hot_end));
+    };
+
+    // 1. In-place SHRN V15.8B, V15.8H, #4 (vd == vn) skips hot vpxor even when V15 is live.
+    const std::uint32_t out_of_place[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), tst_x_88(13)};
+    const std::uint32_t in_place[] = {shrn_8b_4(15, 15), fmov_xd(13, 15), tst_x_88(13)};
+    std::uint32_t w0 = 0, w1 = 0;
+    const auto hot_oop = hot_emit(out_of_place, {.dead = 0u}, w0, true);
+    const auto hot_ip = hot_emit(in_place, {.dead = 0u}, w1, true);
+    FX_CHECK(hot_ip.size() < hot_oop.size());
+
+    // 2. Dead xd + dead xd2 + dead flags skip both write_gpr calls and both hot xors.
+    const std::uint32_t live_ands[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), ands_x_88(14, 13)};
+    const std::uint32_t dead_ands[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), ands_x_88(14, 13),
+                                       movz_x(13, 0),   movz_x(14, 0),  cmp_x_0(8)};
+    std::uint32_t wl = 0, wd = 0;
+    const auto hot_live_ands = hot_emit(live_ands, {.dead = 1u << 0}, wl);
+    const auto hot_dead_ands = hot_emit(dead_ands, {.dead = 1u << 0}, wd);
+    FX_CHECK_EQ(wl & ((1u << 13) | (1u << 14)), (1u << 13) | (1u << 14));
+    FX_CHECK_EQ(wd & ((1u << 13) | (1u << 14)), 0u);
+    FX_CHECK(hot_dead_ands.size() < hot_live_ands.size());
+
+    // 3. B.NE followed by CMP (flags_dead_or_zf_only) skips the flag-fixing xor too;
+    //    live flags after dead xd keeps the flag-fixing xor (exact CF=0) without writing xd.
+    const std::uint32_t dead_xd_live_flags[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), tst_x_88(13),
+                                                movz_x(13, 0),   b_imm(4)};
+    const std::uint32_t dead_xd_zf_only[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), tst_x_88(13),
+                                             b_ne(8),          add_x_16(8, 8), cmp_x_0(8)};
+    const std::uint32_t dead_xd_and_zf[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), tst_x_88(13),
+                                            movz_x(13, 0),    b_ne(8),        cmp_x_0(8)};
+    std::uint32_t wlf = 0, wzf = 0, wdz = 0;
+    const auto hot_lf = hot_emit(dead_xd_live_flags, {.dead = 1u << 0}, wlf);
+    const auto hot_zf = hot_emit(dead_xd_zf_only, {.dead = 1u << 0}, wzf);
+    const auto hot_dz = hot_emit(dead_xd_and_zf, {.dead = 1u << 0}, wdz);
+    FX_CHECK_EQ(wlf & (1u << 13), 0u);         // xd skipped, but xor emitted on temp for CF=0
+    FX_CHECK_EQ(wzf & (1u << 13), 1u << 13);   // B.NE stops gpr_dead_in_block: xd stays live!
+    FX_CHECK_EQ(wdz & (1u << 13), 0u);         // xd dead before B.NE, flags ZF-only -> 0 xors!
+    FX_CHECK(hot_dz.size() < hot_lf.size());
+    (void)hot_zf;
+
+    // 4. MOVK (reads Rd) and foldable ADD before LDR (may fault) must NOT treat xd as dead.
+    const std::uint32_t movk_after[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), tst_x_88(13), movk_x(13, 1), b_imm(4)};
+    const std::uint32_t fold_ldr[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), tst_x_88(13), add_x_16(13, 8), ldr_x0(9, 13)};
+    std::uint32_t wmk = 0, wfl = 0;
+    (void)hot_emit(movk_after, {.dead = 1u << 0}, wmk);
+    (void)hot_emit(fold_ldr, {.dead = 1u << 0}, wfl);
+    FX_CHECK_EQ(wmk & (1u << 13), 1u << 13);
+    FX_CHECK_EQ(wfl & (1u << 13), 1u << 13);
+
+    // 5. Execution checks: dead-xd2 ANDS preserves xd + exact NZCV on both zero and non-zero inputs;
+    //    dead-xd with live flags preserves exact NZCV (CF=0) on zero input!
+    const std::uint32_t dead_xd2_only[] = {shrn_8b_4(0, 15), fmov_xd(13, 0), ands_x_88(14, 13),
+                                           movz_x(14, 0),   b_imm(4)};
+    for (const std::pair<std::uint64_t, std::uint64_t> vec :
+         {std::pair{0ULL, 0ULL}, std::pair{0x000000ff00000000ULL, 0x0000000000000000ULL},
+          std::pair{0x0008000000000010ULL, 0x0000800000000000ULL}}) {
+        auto ctx = special_context(vec.first ^ 0x99u, 2);
+        ctx.v[15][0] = vec.first;
+        ctx.v[15][1] = vec.second;
+        for (const bool defer : {false, true}) {
+            // dead_xd_live_flags: compare everything except x13 (dead); NZCV must match bit-exact!
+            {
+                GuestContext expected = ctx;
+                for (unsigned i = 0; i < 3u; ++i) FX_REQUIRE(testing::oracle_step(expected, dead_xd_live_flags[i]));
+                x64::Assembler as;
+                as.sub(64, x64::Gp::rsp, 40);
+                DeferredFactContext dctx(as, ctx, {.dead = 1u << 0}, defer);
+                FX_CHECK_EQ(emit_neon(dctx, dead_xd_live_flags), 3u);
+                dctx.end();
+                as.add(64, x64::Gp::rsp, 40);
+                as.ret();
+                for (auto& fn : dctx.cold) fn();
+                as.finalize();
+                GuestContext actual = ctx;
+                testing::Snippet(as.bytes()).run(actual);
+                actual.pc += 12u;
+                actual.x[13] = expected.x[13];
+                std::copy_n(expected.v[0], 2, actual.v[0]);
+                if (!testing::compare_contexts(expected, actual, "dead xd live flags")) return;
+            }
+            // dead_xd2_only: x13 is live (unmasked SHRN), x14 is dead, NZCV is live (masked ANDS)!
+            {
+                GuestContext expected = ctx;
+                for (unsigned i = 0; i < 3u; ++i) FX_REQUIRE(testing::oracle_step(expected, dead_xd2_only[i]));
+                x64::Assembler as;
+                as.sub(64, x64::Gp::rsp, 40);
+                DeferredFactContext dctx(as, ctx, {.dead = 0u}, defer);
+                FX_CHECK_EQ(emit_neon(dctx, dead_xd2_only), 3u);
+                dctx.end();
+                as.add(64, x64::Gp::rsp, 40);
+                as.ret();
+                for (auto& fn : dctx.cold) fn();
+                as.finalize();
+                GuestContext actual = ctx;
+                testing::Snippet(as.bytes()).run(actual);
+                actual.pc += 12u;
+                actual.x[14] = expected.x[14];
+                if (!testing::compare_contexts(expected, actual, "dead xd2 live xd+nzcv")) return;
+            }
+            // dead_xd_and_zf: on zero path ZF==1; on non-zero path ALL 4 NZCV bits match exact!
+            {
+                GuestContext expected = ctx;
+                for (unsigned i = 0; i < 3u; ++i) FX_REQUIRE(testing::oracle_step(expected, dead_xd_and_zf[i]));
+                x64::Assembler as;
+                as.sub(64, x64::Gp::rsp, 40);
+                DeferredFactContext dctx(as, ctx, {.dead = 1u << 0}, defer);
+                FX_CHECK_EQ(emit_neon(dctx, dead_xd_and_zf), 3u);
+                dctx.end();
+                as.add(64, x64::Gp::rsp, 40);
+                as.ret();
+                for (auto& fn : dctx.cold) fn();
+                as.finalize();
+                GuestContext actual = ctx;
+                testing::Snippet(as.bytes()).run(actual);
+                actual.pc += 12u;
+                actual.x[13] = expected.x[13];
+                std::copy_n(expected.v[0], 2, actual.v[0]);
+                if (vec.first == 0ULL && vec.second == 0ULL) {
+                    FX_CHECK_EQ((actual.nzcv >> 30) & 1u, 1u);   // ZF == 1 on hot zero path
+                    actual.nzcv = expected.nzcv;
+                }
+                if (!testing::compare_contexts(expected, actual, "dead xd + zf-only flags")) return;
+            }
+        }
     }
 }

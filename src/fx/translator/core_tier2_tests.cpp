@@ -8,6 +8,7 @@
 #include "fx/translator/core_test_encode.hpp"
 #include "fx/translator/core_test_gen.hpp"
 #include "fx/translator/core_test_machine.hpp"
+#include "fx/translator/region_emitter.hpp"
 #include "fx/translator/region_plan.hpp"
 #include "fx/translator/translator.hpp"
 
@@ -805,6 +806,143 @@ FX_TEST(core_tier2_interrupt_checks_header_chain) {
         FX_CHECK(r.last.interrupts >= 1u);
     }
     r.machine.options.optimize = -1;
+}
+
+// Count mov r64, [r15 + disp8] for an unpinned guest slot.
+static unsigned slot_loads(const TranslatedRegion& region, unsigned g, std::size_t begin, std::size_t end) {
+    unsigned loads = 0;
+    const auto& bytes = region.code;
+    for (auto i = begin; i + 3 < end; ++i)
+        if ((bytes[i] & 0xfb) == 0x49 && bytes[i + 1] == 0x8b && (bytes[i + 2] & 0xc7) == 0x47 &&
+            bytes[i + 3] == static_cast<std::uint8_t>(x_disp(g))) ++loads;
+    return loads;
+}
+
+FX_TEST(core_tier2_short_header_invariants) {
+    register_families();
+    using namespace a64;
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    core::PlanOverrides o{};
+    o.no_pins = true;   // make retention depend solely on the cache
+    std::vector<std::uint32_t> w{movw(false, 2, 0, 9, 5), cbz(false, false, 0, 5)};
+    w.insert(w.end(), 40, nop());   // beyond the old header's 32-word window
+    w.push_back(ldst_reg(3, 1, 12, 3, false, 16, 0));   // ldr x0, [x16, x12]
+    w.push_back(ldst_reg(3, 1, 13, 3, false, 16, 1));
+    w.push_back(add_shift(true, false, false, 0, 1, 0, 0, 2));
+    w.push_back(add_imm(false, true, false, 5, 5, 1));
+    w.push_back(b(1 - static_cast<int>(w.size())));
+    w[1] = cbz(false, false, static_cast<int>(w.size()) - 1, 5);
+    w.push_back(nop());
+    auto ctx = r.context(0xb301);
+    ctx.x[12] = 8;
+    ctx.x[13] = 32;
+    std::vector<core::InstructionMapEntry> map;
+    core::set_overrides_for_testing(&o);
+    core::instruction_map_sink() = &map;
+    const bool ok = r.run(w, ctx, "short loop header with invariant offsets");
+    core::instruction_map_sink() = nullptr;
+    core::set_overrides_for_testing(nullptr);
+    FX_REQUIRE(ok && r.last.interprets == 0 && r.machine.regions.size() == 1 && map.size() >= 2);
+    FX_REQUIRE(map[1].pc == r.program_base() + 4 && map[1].leader);
+    const auto& region = r.machine.regions.front();
+    for (const unsigned g : {12u, 13u}) {
+        FX_CHECK_EQ(slot_loads(region, g, 0, map[1].label), 1u);
+        FX_CHECK_EQ(slot_loads(region, g, map[1].label, region.stats.hot_bytes), 0u);
+    }
+}
+
+// Neither the preheader nor the full pass-1 latch cache supplies the
+// offsets. The two back edges target adjacent headers, so a reload moved
+// from the indexed loads to either header would still run in the loop.
+FX_TEST(core_tier2_loop_hoist_under_pressure) {
+    register_families();
+    using namespace a64;
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    core::PlanOverrides o{};
+    o.no_pins = true;
+    std::vector<std::uint32_t> w{
+        movw(false, 2, 0, 9, 5), nop(), cbz(false, false, 0, 5),
+        ldst_reg(3, 1, 12, 3, false, 16, 0), ldst_reg(3, 1, 13, 3, false, 16, 1),
+        add_shift(true, false, false, 0, 1, 0, 0, 2),
+    };
+    // Fill every scratch host with a distinct observable result in pass 1.
+    for (unsigned g : {3u, 4u, 6u, 7u, 8u, 9u, 10u, 11u, 14u, 15u})
+        w.push_back(add_imm(true, false, false, g, 2, g));
+    w.push_back(add_imm(false, true, false, 5, 5, 1));
+    w.push_back(tbz(false, 0, 1 - static_cast<int>(w.size()), 5));
+    w.push_back(b(2 - static_cast<int>(w.size())));
+    w[2] = cbz(false, false, static_cast<int>(w.size()) - 2, 5);
+    w.push_back(nop());
+    auto ctx = r.context(0xb401);
+    ctx.x[12] = 8;
+    ctx.x[13] = 32;
+    std::vector<core::InstructionMapEntry> map;
+    core::set_overrides_for_testing(&o);
+    core::instruction_map_sink() = &map;
+    const bool ok = r.run(w, ctx, "clean invariant offsets across both loop headers");
+    core::instruction_map_sink() = nullptr;
+    core::set_overrides_for_testing(nullptr);
+    FX_REQUIRE(ok && r.last.interprets == 0 && r.machine.regions.size() == 1 && map.size() >= 3);
+    FX_REQUIRE(map[1].leader && map[2].leader && map[1].pc == r.program_base() + 4);
+    const auto& region = r.machine.regions.front();
+    for (const unsigned g : {12u, 13u}) {
+        FX_CHECK_EQ(slot_loads(region, g, 0, map[1].label), 1u);
+        // Include out-of-line edge stubs so a reload on a taken latch fails too.
+        FX_CHECK_EQ(slot_loads(region, g, map[1].label, region.code.size()), 0u);
+    }
+
+    // IC IALLU emits a pure helper call. Even with precise guest read/write
+    // masks the host cache is lost. Translate only, without invoking it.
+    w[6] = 0xd508751fu;
+    std::memcpy(reinterpret_cast<void*>(r.program_base()), w.data(), w.size() * 4);
+    BufferCode code(r.code_base(), r.program_base() + w.size() * 4);
+    core::set_overrides_for_testing(&o);
+    core::instruction_map_sink() = &map;
+    const auto helper = translate_region(r.program_base(), code, r.machine.options);
+    core::instruction_map_sink() = nullptr;
+    core::set_overrides_for_testing(nullptr);
+    FX_REQUIRE(map.size() >= 3 && map[1].leader && map[2].leader && !helper.stats.interpreted_instructions);
+    for (const unsigned g : {12u, 13u}) {
+        FX_CHECK_EQ(slot_loads(helper, g, 0, map[2].label), 0u);
+        FX_CHECK_EQ(slot_loads(helper, g, map[2].label, helper.stats.hot_bytes), 1u);
+    }
+}
+
+FX_TEST(core_tier2_vector_diamond_swap) {
+    register_families();
+    using namespace a64;
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    core::PlanOverrides o{};
+    o.vector_pin_limit = 0;
+    // Both arms produce dirty v0 and v1, in opposite host order. The
+    // subtract makes the permutation observable on each arm.
+    const std::vector<std::uint32_t> w{
+        movw(false, 2, 0, 10, 12), tbz(false, 0, 4, 12),
+        ldr_q(0, 16, 0), ldr_q(1, 16, 16), b(3),
+        ldr_q(1, 16, 32), ldr_q(0, 16, 48),
+        sub4s(2, 0, 1), add4s(3, 3, 2),
+        add_imm(false, true, true, 12, 12, 1), bcond(1, -9), nop(),
+    };
+    core::set_overrides_for_testing(&o);
+    const bool ok = r.run(w, r.context(0xb302), "opposite XMM placements at a loop merge");
+    core::set_overrides_for_testing(nullptr);
+    FX_REQUIRE(ok && r.last.interprets == 0 && r.machine.regions.size() == 1);
+    const auto& bytes = r.machine.regions.front().code;
+    bool swap = false;
+    for (std::size_t i = 0; i + 8 < bytes.size(); ++i) {
+        // movaps tmp,a / movaps a,b / movaps b,tmp (all low XMMs here).
+        const auto move = [&](unsigned k) {
+            return bytes[i + k] == 0x0f && bytes[i + k + 1] == 0x28 && bytes[i + k + 2] >= 0xc0;
+        };
+        if (!move(0) || !move(3) || !move(6)) continue;
+        const auto tmp = (bytes[i + 2] >> 3) & 7, a = bytes[i + 2] & 7, b = bytes[i + 5] & 7;
+        swap |= a != b && tmp != a && tmp != b && ((bytes[i + 5] >> 3) & 7) == a &&
+                ((bytes[i + 8] >> 3) & 7) == b && (bytes[i + 8] & 7) == tmp;
+    }
+    FX_CHECK(swap);
 }
 
 // Tier-2 in-loop forward diamond merge presets (Wave F2): both arms of an

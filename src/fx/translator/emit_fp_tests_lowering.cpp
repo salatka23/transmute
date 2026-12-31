@@ -561,3 +561,221 @@ FX_TEST(fp_lowering_masks_special_pairs) {
         }
     });
 }
+
+namespace {
+
+bool has_legacy_movups(const std::vector<std::uint8_t>& code, std::size_t from) {
+    for (std::size_t i = from; i + 2 < code.size(); ++i) {
+        if (code[i] == 0x0f && (code[i + 1] == 0x10 || code[i + 1] == 0x11)) {
+            const bool vex2 = i >= 2 && code[i - 2] == 0xc5;
+            const bool vex3 = i >= 3 && code[i - 3] == 0xc4;
+            if (!vex2 && !vex3) return true;
+        }
+    }
+    return false;
+}
+
+struct Wave3DeferredFp final : EmitContext {
+    using Gp = x64::Gp;
+    using Xmm = x64::Xmm;
+    testing::MemoryEmitContext mem;
+    const GuestContext& input;
+    std::vector<std::function<void()>> cold;
+    bool flags_live{};
+    bool quiet_inputs{};
+    bool sz_dead{};
+    std::uint32_t const_mask{};
+
+    Wave3DeferredFp(x64::Assembler& a, const GuestContext& c) : mem(a, c.pc), input(c) {}
+    x64::Assembler& as() override { return mem.as(); }
+    std::uint64_t pc() const override { return mem.pc(); }
+    Gp read_gpr(unsigned i, bool sp) override { return mem.read_gpr(i, sp); }
+    Gp write_gpr(unsigned i, bool sp) override { return mem.write_gpr(i, sp); }
+    Gp copy_gpr(unsigned i, bool sp) override { return mem.copy_gpr(i, sp); }
+    Gp temp_gpr() override { return mem.temp_gpr(); }
+    Gp temp_gpr_prefer(Gp preferred) override { return preferred == Gp::rcx ? preferred : Gp::none; }
+    Xmm read_vec(unsigned i) override { return mem.read_vec(i); }
+    Xmm write_vec(unsigned i) override { return mem.write_vec(i); }
+    Xmm temp_vec() override { return mem.temp_vec(); }
+    void clobber_host_flags() override { mem.clobber_host_flags(); }
+    void set_flags(FlagsProducer p) override { mem.set_flags(p); }
+    void set_nzcv(Gp g) override { mem.set_nzcv(g); }
+    Gp get_nzcv() override { return mem.get_nzcv(); }
+    x64::Cond condition(unsigned c) override { return mem.condition(c); }
+    void mark_may_fault() override { mem.mark_may_fault(); }
+    Gp call_helper(unsigned id, std::initializer_list<HelperArg> args, HelperEffects effects) override {
+        return mem.call_helper(id, args, effects);
+    }
+    bool host_flags_live() const override { return flags_live; }
+    bool vec_fp_quiet(unsigned, unsigned) override { return quiet_inputs; }
+    bool vec_sz_dead_after(unsigned, unsigned, unsigned) const override { return sz_dead; }
+    bool can_defer_cold() const override { return true; }
+    void defer_cold(std::function<void()> fn) override { cold.push_back(std::move(fn)); }
+    unsigned vec_scratch_avail() const override { return 16; }
+    bool vec_fp_const(unsigned i, unsigned es, unsigned width, std::uint64_t& bits, unsigned) override {
+        if (!((const_mask >> i) & 1u)) return false;
+        if (width == 128 && input.v[i][0] != input.v[i][1]) return false;
+        if (width >= 64 && es == 32 && (input.v[i][0] >> 32) != static_cast<std::uint32_t>(input.v[i][0])) return false;
+        bits = input.v[i][0] & (es == 64 ? ~0ULL : 0xffffffffu);
+        return true;
+    }
+};
+
+void check_wave3_deferred(const std::vector<std::uint32_t>& words, GuestContext ctx, bool flags_live,
+                          bool quiet_inputs, bool sz_dead, std::uint32_t const_mask, const char* label,
+                          bool check_no_zero_guard = false) {
+    const auto opt = with_fpsr(exact_opt());
+    ctx.fpsr = 0x08000002u;
+    GuestContext expected = ctx;
+    for (const auto w : words) {
+        if ((w & 0xff000000u) == 0x1e000000u) {
+            FX_REQUIRE(ref_scalar_minmax(w, expected));
+            expected.pc += 4;
+        } else {
+            FX_REQUIRE(testing::oracle_step(expected, w));
+        }
+    }
+    constexpr std::uint32_t mrs = 0xd53b443cu;   // mrs x28, fpsr
+    FX_REQUIRE(testing::oracle_step(expected, mrs));
+    x64::Assembler a;
+    Wave3DeferredFp emit(a, ctx);
+    emit.flags_live = flags_live;
+    emit.quiet_inputs = quiet_inputs;
+    emit.sz_dead = sz_dead;
+    emit.const_mask = const_mask;
+    a.sub(64, x64::Gp::rsp, 40);
+    if (flags_live) a.cmp(32, x64::Gp::rax, x64::Gp::rax);
+    const auto start = a.size();
+    FX_REQUIRE(fp_emit(emit, words) == words.size());
+    const auto hot_end = a.size();
+    if (flags_live) {
+        const auto res = emit.mem.write_gpr(27);
+        a.mov_imm(res, 0);
+        a.setcc(x64::Cond::e, res);
+        expected.x[27] = 1;
+    }
+    emit.mem.end_instruction();
+    emit.mem.begin_instruction(ctx.pc + words.size() * 4);
+    FX_REQUIRE(fp_emit(emit.mem, std::span(&mrs, 1)) == 1);
+    emit.mem.end_instruction();
+    a.add(64, x64::Gp::rsp, 40);
+    a.ret();
+    const auto cold_start = a.size();
+    for (auto& fn : emit.cold) fn();
+    a.finalize();
+    FX_CHECK(!has_legacy_movups(a.bytes(), cold_start));
+    if (check_no_zero_guard) {
+        unsigned zero_guards = 0;
+        for (auto i = start; i + 6 < hot_end; ++i)
+            if (a.data()[i] == 0xc2 && (a.data()[i + 1] & 0xc7) == 5 && a.data()[i + 6] == fpx::pred_eq_uq)
+                ++zero_guards;
+        FX_CHECK_EQ(zero_guards, 0u);
+    }
+    const auto mxcsr = fp_mxcsr_for_state(ctx.fpcr, ctx.fpsr);
+    ctx.fpsr &= ~0x1fu;
+    testing::Snippet(a.bytes()).run(ctx, mxcsr);
+    ctx.pc += (words.size() + 1) * 4;
+    expected.x[28] &= ~0x80ULL;
+    if (sz_dead) {
+        // When sign-of-zero is declared unobservable, normalize -0.0 -> +0.0 in
+        // both expected and actual vector outputs while keeping all other bits exact.
+        const unsigned es = ((words[0] >> 22) & 1u) ? 64u : 32u;
+        const std::uint64_t sign = 1ULL << (es - 1);
+        for (unsigned r = 0; r < 32; ++r) {
+            for (unsigned i = 0; i < 128 / es; ++i) {
+                const unsigned per = 64 / es;
+                const unsigned shift = (i % per) * es;
+                const std::uint64_t mask = es == 64 ? ~0ULL : 0xffffffffULL;
+                const std::uint64_t ev = (expected.v[r][i / per] >> shift) & mask;
+                const std::uint64_t av = (ctx.v[r][i / per] >> shift) & mask;
+                if ((ev & ~sign) == 0 && (av & ~sign) == 0) {
+                    set_lane(expected, r, es, i, 0);
+                    set_lane(ctx, r, es, i, 0);
+                }
+            }
+        }
+    }
+    FX_CHECK(compare_fp(expected, ctx, opt, ctx.fpcr, label));
+}
+
+} // namespace
+
+FX_TEST(fp_wave3_minmax_zero_spill_cold_and_vex) {
+    if (!fp_host_features().avx) return;
+    const KnobScope knobs(0);
+    for (const unsigned ft : {0u, 1u}) {
+        const unsigned es = ft ? 64u : 32u;
+        const auto sign = 1ULL << (es - 1);
+        const auto one = ft ? d2b(1) : f2b(1);
+        const auto two = ft ? d2b(2) : f2b(2);
+        const auto inf = ft ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+        const auto qnan = inf | (ft ? 1ULL << 51 : 1ULL << 22) | 5u;
+        const auto snan = sign | inf | 9u;
+        const std::uint64_t vals[] = {0, sign, 1, sign | 1, one, sign | one, inf, qnan, snan};
+        for (const auto fpcr : {0u, 1u << 24, 3u << 22}) {
+            GuestContext base = testing::random_context(fpcr + es + 77);
+            base.fpcr = fpcr;
+            for (const auto a : vals) {
+                for (const auto b : vals) {
+                    auto ctx = base;
+                    for (unsigned i = 0; i < 128 / es; ++i) {
+                        set_lane(ctx, 1, es, i, a);
+                        set_lane(ctx, 2, es, i, b);
+                        set_lane(ctx, 3, es, i, i == 0 ? a : two);
+                        set_lane(ctx, 4, es, i, b);
+                    }
+                    const bool quiet = !is_snan(a, es) && !is_snan(b, es);
+                    for (const bool flags_live : {false, true}) {
+                        // Single deferred scalar and vector FMAX/FMIN/FMAXNM/FMINNM (distinct & aliased).
+                        for (const unsigned op : {4u, 5u, 6u, 7u}) {
+                            check_wave3_deferred({enc::fp2(op, ft, 3, 1, 2)}, ctx, flags_live, quiet, false, 0,
+                                                 "w3 deferred scalar");
+                            check_wave3_deferred({enc::fp2(op, ft, 1, 1, 2)}, ctx, flags_live, quiet, false, 0,
+                                                 "w3 deferred scalar alias");
+                        }
+                        for (const unsigned op : {0x18u, 0x1eu}) {
+                            for (const unsigned hi : {0u, 2u}) {
+                                check_wave3_deferred({enc::v3(1, 0, ft + hi, op, 3, 1, 2)}, ctx, flags_live, quiet,
+                                                     false, 0, "w3 deferred vec");
+                                check_wave3_deferred({enc::v3(1, 0, ft + hi, op, 1, 1, 2)}, ctx, flags_live, quiet,
+                                                     true, 0, "w3 deferred vec alias sz_dead");
+                            }
+                        }
+                    }
+                    // Constant-operand deferred single (V1 constant, V2 dynamic).
+                    if (!is_nan(a, es) && (a == 0 || a == sign || a == one)) {
+                        check_wave3_deferred({enc::fp2(6, ft, 3, 2, 1)}, ctx, false, false, false, 1u << 1,
+                                             "w3 const scalar fmaxnm");
+                        check_wave3_deferred({enc::v3(1, 0, ft + 2, 0x18, 3, 2, 1)}, ctx, false, false, false, 1u << 1,
+                                             "w3 const vec fminnm");
+                        check_wave3_deferred({enc::v3(1, 0, ft, 0x1e, 2, 2, 1)}, ctx, false, false, false, 1u << 1,
+                                             "w3 const vec fmax alias");
+                    }
+                    FX_REQUIRE(!testing::current_failures());
+                }
+            }
+            // Embree BVH4-style 4-op FMINNM/FMAXNM slab chain: no zero_guard, VEX cold stub, exact on +-0/qNaN/sNaN.
+            const std::uint64_t chain_vals[] = {0, sign, one, sign | one, qnan, snan};
+            for (const auto a : chain_vals) {
+                for (const auto b : chain_vals) {
+                    auto ctx = base;
+                    for (unsigned i = 0; i < 128 / es; ++i) {
+                        set_lane(ctx, 4, es, i, a);
+                        set_lane(ctx, 5, es, i, b);
+                        set_lane(ctx, 6, es, i, i & 1 ? sign : one);
+                        set_lane(ctx, 7, es, i, i & 1 ? 0 : two);
+                    }
+                    const std::vector<std::uint32_t> chain = {
+                        enc::v3(1, 0, ft + 2, 0x18, 3, 4, 5),   // FMINNM v3, v4, v5
+                        enc::v3(1, 0, ft,     0x18, 8, 4, 5),   // FMAXNM v8, v4, v5
+                        enc::v3(1, 0, ft + 2, 0x18, 3, 3, 6),   // FMINNM v3, v3, v6
+                        enc::v3(1, 0, ft,     0x18, 8, 8, 7),   // FMAXNM v8, v8, v7
+                    };
+                    check_wave3_deferred(chain, ctx, false, false, false, 0, "w3 embree chain flags_dead", true);
+                    check_wave3_deferred(chain, ctx, true, false, false, 0, "w3 embree chain flags_live", true);
+                    FX_REQUIRE(!testing::current_failures());
+                }
+            }
+        }
+    }
+}

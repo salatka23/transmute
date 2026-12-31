@@ -2543,3 +2543,301 @@ FX_TEST(core_galias_resolve_preserves_lit_base) {
     }
     r.machine.options.optimize = saved_opt;
 }
+
+// Narrow load (LDRB/LDRH) + CMP/TST/CBZ/CBNZ guard fusion: exact ZF/CF fusion,
+// negative tests where N/V are observed or immediate exceeds narrow range,
+// live-flags preservation across LDRB+CBZ, and precise fault PC.
+FX_TEST(core_narrow_load_guard_fusion) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved_opt = r.machine.options.optimize;
+    const auto kill_w8 = movw(false, 2, 0, 0, 8);
+    const auto kill_flags = add_imm(false, true, true, 31, 0, 0);   // cmp w0, #0 (makes prior NZCV dead)
+
+    // 1. LDRB + CMP #imm (ZF/CF-only consumers: EQ, HS, HI) with dead w8.
+    const std::vector<std::uint32_t> ldrb_cmp_eq_hs = {
+        ldst_uimm(0, 1, 0, 1, 8),                           // ldrb w8, [x1]
+        add_imm(false, true, true, 31, 8, 0x80),            // cmp w8, #0x80
+        bcond(2, 2),                                        // b.hs +2 (takes when byte >= 0x80)
+        add_imm(true, false, false, 0, 0, 11),              // x0 += 11
+        kill_w8,
+        kill_flags,
+        ldst_uimm(0, 1, 1, 1, 8),                           // ldrb w8, [x1, #1]
+        add_imm(true, true, true, 31, 8, 0),                // cmp x8, #0
+        bcond(0, 2),                                        // b.eq +2
+        add_imm(true, false, false, 0, 0, 23),              // x0 += 23
+        kill_w8,
+        kill_flags,
+        nop(),
+    };
+
+    // 2. LDRH + CMP #imm (HI/LS) and LDRB/LDRH + TST #imm (both sign-bit-clear and sign-bit-set).
+    const std::vector<std::uint32_t> ldrh_cmp_and_tst = {
+        ldst_uimm(1, 1, 1, 1, 8),                           // ldrh w8, [x1, #2]
+        add_imm(false, true, true, 31, 8, 0x0500),          // cmp w8, #0x500
+        bcond(8, 2),                                        // b.hi +2
+        add_imm(true, false, false, 0, 0, 31),
+        kill_w8,
+        kill_flags,
+        // LDRB + TST #0x0f (sign bit clear -> exact full NZCV even with live flags out!)
+        ldst_uimm(0, 1, 0, 1, 8),                           // ldrb w8, [x1]
+        logic_imm(false, 3, false, 0, 3, 8, 31),            // tst w8, #0x0f
+        bcond(1, 2),                                        // b.ne +2
+        add_imm(true, false, false, 0, 0, 41),
+        kill_w8,
+        // LDRB + TST #0x80 (sign bit set -> fuses only for ZF/CF consumer EQ/NE)
+        ldst_uimm(0, 1, 0, 1, 8),                           // ldrb w8, [x1]
+        logic_imm(false, 3, false, 25, 0, 8, 31),           // tst w8, #0x80 (ror 25 of 1 = 0x80)
+        bcond(0, 2),                                        // b.eq +2
+        add_imm(true, false, false, 0, 0, 53),
+        kill_w8,
+        kill_flags,
+        // LDRH + TST #0x8000 (sign bit set, ZF/CF consumer NE)
+        ldst_uimm(1, 1, 1, 1, 8),                           // ldrh w8, [x1, #2]
+        logic_imm(false, 3, false, 17, 0, 8, 31),           // tst w8, #0x8000 (ror 17 of 1 = 0x8000)
+        bcond(1, 2),                                        // b.ne +2
+        add_imm(true, false, false, 0, 0, 67),
+        kill_w8,
+        kill_flags,
+        nop(),
+    };
+
+    // 3. Negative cases: N/V consumers and out-of-range immediate MUST NOT mis-fuse!
+    const std::vector<std::uint32_t> narrow_negative_nv = {
+        // byte=0x00 vs 0x80: 32-bit CMP gives N=1,V=0; 8-bit cmp gives SF=1,OF=1!
+        ldst_uimm(0, 1, 0, 1, 8),                           // ldrb w8, [x1]
+        add_imm(false, true, true, 31, 8, 0x80),            // cmp w8, #0x80
+        bcond(11, 2),                                       // b.lt +2 (reads N^V!)
+        add_imm(true, false, false, 0, 0, 101),
+        // byte=0xff vs 1: 32-bit CMP gives N=0; 8-bit cmp gives SF=1!
+        ldst_uimm(0, 1, 0, 1, 8),                           // ldrb w8, [x1]
+        add_imm(false, true, true, 31, 8, 1),               // cmp w8, #1
+        bcond(4, 2),                                        // b.mi +2 (reads N!)
+        add_imm(true, false, false, 0, 0, 103),
+        // byte=0x80 TST #0x80: 32-bit TST gives N=0; 8-bit test gives SF=1!
+        ldst_uimm(0, 1, 0, 1, 8),                           // ldrb w8, [x1]
+        logic_imm(false, 3, false, 25, 0, 8, 31),           // tst w8, #0x80
+        bcond(4, 2),                                        // b.mi +2 (reads N!)
+        add_imm(true, false, false, 0, 0, 107),
+        // Out-of-range immediate for LDRB (#0x100): must never truncate to 0!
+        ldst_uimm(0, 1, 0, 1, 8),                           // ldrb w8, [x1]
+        add_imm(false, true, true, 31, 8, 0x100),           // cmp w8, #0x100
+        bcond(0, 2),                                        // b.eq +2 (always false!)
+        add_imm(true, false, false, 0, 0, 109),
+        kill_w8,
+        kill_flags,
+        nop(),
+    };
+
+    // 4. LDRB/LDRH + CBZ/CBNZ (including live flags preserved across LDRB + CBZ!).
+    const std::vector<std::uint32_t> narrow_cbz = {
+        add_imm(false, true, true, 31, 2, 5),               // cmp w2, #5 (flags live across LDRB+CBZ!)
+        ldst_uimm(0, 1, 0, 1, 8),                           // ldrb w8, [x1]
+        cbz(false, false, 2, 8),                            // cbz w8, +2
+        add_imm(true, false, false, 0, 0, 7),
+        kill_w8,
+        csel(true, false, 3, 1, 0, 4, 5),                   // csel x5, x4, x3, eq (observes live cmp w2, #5!)
+        ldst_uimm(1, 1, 1, 1, 8),                           // ldrh w8, [x1, #2]
+        cbz(true, true, 2, 8),                              // cbnz x8, +2
+        add_imm(true, false, false, 0, 0, 13),
+        kill_w8,
+        nop(),
+    };
+
+    const std::uint8_t byte_vals[] = {0x00, 0x01, 0x7f, 0x80, 0xff};
+    const std::uint16_t half_vals[] = {0x0000, 0x0500, 0x0501, 0x7fff, 0x8000, 0xffff};
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        for (std::size_t i = 0; i < std::size(byte_vals); ++i) {
+            auto* mem = reinterpret_cast<std::uint8_t*>(r.data_base());
+            mem[0] = byte_vals[i];
+            mem[1] = (i & 1) ? 0x00 : 0x42;
+            const std::uint16_t h = half_vals[i % std::size(half_vals)];
+            std::memcpy(mem + 2, &h, 2);
+            auto ctx = r.context(0x17000 + static_cast<unsigned>(opt) * 32 + static_cast<unsigned>(i));
+            ctx.x[1] = r.data_base();
+            ctx.x[2] = (i & 1) ? 5u : 9u;
+            ctx.x[8] = 0xfeedfacecafebeefULL;
+            FX_CHECK(r.run(ldrb_cmp_eq_hs, ctx, "narrow ldrb cmp opt=" + std::to_string(opt)));
+            FX_CHECK(r.run(ldrh_cmp_and_tst, ctx, "narrow ldrh cmp/tst opt=" + std::to_string(opt)));
+            FX_CHECK(r.run(narrow_negative_nv, ctx, "narrow negative N/V opt=" + std::to_string(opt)));
+            FX_CHECK(r.run(narrow_cbz, ctx, "narrow ldrb/ldrh cbz opt=" + std::to_string(opt)));
+        }
+    }
+    r.machine.options.optimize = saved_opt;
+
+    // Fault-PC exactness: faults on fused narrow CMP/TST/CBZ report the load PC with w8 unchanged.
+    // Run under optimize = 1 so region-wide liveness enables LDRB+CBZ fusion and verifies that
+    // live host flags from CMP are materialized to ctx->nzcv before the faulting compare.
+    if (core::isel_on(core::isel_no_fold)) {
+        r.machine.options.optimize = 1;
+        check_fold_fault({ldst_uimm(0, 1, 0, 9, 8), add_imm(false, true, true, 31, 8, 0x41), bcond(0, 2),
+                          add_imm(true, false, false, 0, 0, 1), kill_w8, kill_flags},
+                         0, "fault on fused ldrb + cmp", true);
+        check_fold_fault({ldst_uimm(0, 1, 0, 9, 8), logic_imm(false, 3, false, 0, 3, 8, 31), bcond(1, 2),
+                          add_imm(true, false, false, 0, 0, 1), kill_w8, kill_flags},
+                         0, "fault on fused ldrb + tst", true);
+        check_fold_fault({add_imm(false, true, true, 31, 2, 5), ldst_uimm(0, 1, 0, 9, 8), cbz(false, false, 2, 8),
+                          add_imm(true, false, false, 0, 0, 1), kill_w8},
+                         1, "fault on fused ldrb + cbz with live flags", true);
+        r.machine.options.optimize = saved_opt;
+    }
+}
+
+// Single-predecessor and unanimous-merge constant & ADRP reuse (while clearing
+// at non-unanimous merges and never caching mutable GOT loads).
+FX_TEST(core_single_pred_constant_and_adrp_reuse) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved_opt = r.machine.options.optimize;
+    const auto add = [](unsigned rd, unsigned rn, unsigned imm) {
+        return add_imm(true, false, false, rd, rn, imm);
+    };
+
+    // 1. Single-pred constant propagation + unanimous merge vs non-unanimous merge.
+    const std::vector<std::uint32_t> const_single_pred = {
+        movw(true, 2, 0, 0x55, 14),                         // 0: x14 = 0x55
+        cbz(true, false, 3, 1),                             // 1: cbz x1, 4 (single-pred block!)
+        add_shift(true, false, false, 0, 14, 0, 2, 2),      // 2: x2 += x14
+        b(2),                                               // 3: b 5
+        add_shift(true, false, false, 0, 14, 0, 3, 3),      // 4: (single pred=1) x3 += x14
+        nop(),                                              // 5: merge
+    };
+    const std::vector<std::uint32_t> const_unanimous_merge = {
+        movw(true, 2, 0, 0x77, 14),                         // 0: x14 = 0x77
+        cbz(true, false, 2, 1),                             // 1: cbz x1, 3
+        add(4, 4, 1),                                       // 2: doesn't touch x14
+        add_shift(true, false, false, 0, 14, 0, 2, 2),      // 3: merge (both preds have x14=0x77)
+        nop(),
+    };
+    const std::vector<std::uint32_t> const_divergent_merge = {
+        movw(true, 2, 0, 0x55, 14),                         // 0: x14 = 0x55
+        cbz(true, false, 2, 1),                             // 1: cbz x1, 3
+        movw(true, 2, 0, 0xaa, 14),                         // 2: x14 = 0xaa (divergent!)
+        add_shift(true, false, false, 0, 14, 0, 2, 2),      // 3: merge (must NOT assume 0x55 or 0xaa!)
+        nop(),
+    };
+
+    // 2. Single-pred ADRP reuse & delta LEA (only 1 guest_address_imm64 fixup).
+    const std::vector<std::uint32_t> adrp_single_pred = {
+        adr(true, 3, 8),                                    // 0: adrp x8, page+3
+        cbz(true, false, 3, 1),                             // 1: cbz x1, 4 (single-pred)
+        add(2, 8, 0x10),                                    // 2: x2 = x8 + 0x10
+        b(3),                                               // 3: b 6
+        adr(true, 3, 8),                                    // 4: redundant adrp x8, page+3 (elided!)
+        adr(true, 5, 9),                                    // 5: adrp x9, page+5 (lea from x8!)
+        nop(),                                              // 6
+    };
+
+    // 3. Non-unanimous ADRP merge must NOT elide the merge's ADRP.
+    const std::vector<std::uint32_t> adrp_divergent_merge = {
+        adr(true, 3, 8),                                    // 0: adrp x8, page+3
+        cbz(true, false, 2, 1),                             // 1: cbz x1, 3
+        adr(true, 7, 8),                                    // 2: adrp x8, page+7
+        adr(true, 3, 8),                                    // 3: merge -> MUST still set x8 = page+3!
+        nop(),
+    };
+
+    // 4. GOT-like load overwrites ADRP register: must NEVER cache the load as an ADRP!
+    const std::vector<std::uint32_t> adrp_got_load = {
+        adr(true, 3, 8),                                    // 0: adrp x8, page+3
+        ldst_uimm(3, 1, 0, 1, 8),                           // 1: ldr x8, [x1] (overwrites x8 with memory!)
+        adr(true, 3, 9),                                    // 2: adrp x9, page+3 (must NOT reuse x8!)
+        add_shift(true, false, false, 0, 9, 0, 8, 0),       // 3: x0 = x8 + x9
+        nop(),
+    };
+
+    // 5. Folded ADRP+ADD into other reg must NOT let a later ADRP read the unwritten temp!
+    const std::vector<std::uint32_t> adrp_folded_temp = {
+        adr(true, 3, 8),                                    // 0: adrp x8, page+3 (folded into x10!)
+        add(10, 8, 0x164),                                  // 1: add x10, x8, #0x164
+        adr(true, 5, 8),                                    // 2: adrp x8, page+5 (kills x8; must NOT read stale x8!)
+        add_shift(true, false, false, 0, 10, 0, 8, 0),      // 3: x0 = x8 + x10
+        nop(),
+    };
+
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        for (std::uint64_t branch : {0ull, 1ull}) {
+            auto ctx = r.context(0x17200 + static_cast<unsigned>(opt) * 8 + static_cast<unsigned>(branch));
+            ctx.x[1] = branch;
+            FX_CHECK(r.run(const_single_pred, ctx, "const single-pred"));
+            FX_CHECK(r.run(const_unanimous_merge, ctx, "const unanimous merge"));
+            FX_CHECK(r.run(const_divergent_merge, ctx, "const divergent merge"));
+            FX_CHECK(r.run(adrp_single_pred, ctx, "adrp single-pred"));
+            FX_CHECK(r.run(adrp_divergent_merge, ctx, "adrp divergent merge"));
+            ctx.x[1] = r.data_base();
+            *reinterpret_cast<std::uint64_t*>(r.data_base()) = 0x123456789abcdef0ULL ^ branch;
+            FX_CHECK(r.run(adrp_got_load, ctx, "adrp got load non-cached"));
+            FX_CHECK(r.run(adrp_folded_temp, ctx, "adrp folded temp non-reuse"));
+        }
+    }
+    r.machine.options.optimize = saved_opt;
+
+    // Verify fixup reduction on adrp_single_pred when folding is enabled.
+    if (core::isel_on(core::isel_no_fold)) {
+        const auto reg = translate_words(adrp_single_pred, false);
+        std::size_t adr_fixups = 0;
+        for (const auto& f : reg.fixups)
+            if (f.kind == FixupKind::guest_address_imm64 && f.value >= (r.program_base() & ~0xfffULL) + 3 * 4096)
+                ++adr_fixups;
+        FX_CHECK_EQ(adr_fixups, 1u);
+    }
+}
+
+// CSEL/CSINC/CSINV/CSNEG destructive destination (Rd == Rm, Rd == Rn, Rd == Rn == Rm,
+// Rn == XZR, dead-source handoff) for both 32-bit (upper-half zeroing) and 64-bit,
+// pinned and unpinned registers, host and context flags.
+FX_TEST(core_csel_csinc_destructive_dest) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved_opt = r.machine.options.optimize;
+
+    for (const bool wide : {false, true}) {
+        const std::vector<std::uint32_t> prog = {
+            // Heat x4, x5, x6 so some are pinned while x10, x11, x12 stay unpinned cached.
+            add_imm(wide, false, false, 4, 4, 1),
+            add_imm(wide, false, false, 5, 5, 2),
+            add_imm(wide, false, false, 6, 6, 3),
+            add_imm(wide, false, false, 10, 10, 5),
+            add_imm(wide, false, false, 11, 11, 7),
+            // Host flags: Rd == Rm, Rd == Rn, Rd == Rn == Rm, Rn == XZR (pinned + unpinned)
+            add_shift(true, true, true, 0, 2, 0, 1, 31),       // cmp x1, x2
+            csel(wide, false, 5, 0, 0, 4, 5),                  // csel x5, x4, x5, eq   (Rd == Rm)
+            csel(wide, false, 6, 1, 0, 4, 4),                  // csel x4, x4, x6, ne   (Rd == Rn)
+            csel(wide, false, 5, 12, 0, 31, 6),                // csel x6, xzr, x5, gt  (Rn == XZR, cond >= 8)
+            csel(wide, false, 10, 2, 0, 10, 10),               // csel x10, x10, x10, hs (Rd == Rn == Rm)
+            csel(wide, false, 11, 13, 0, 10, 11),              // csel x11, x10, x11, le (unpinned Rd == Rm)
+            csel(wide, false, 11, 8, 1, 10, 11),               // csinc x11, x10, x11, hi (unpinned Rd == Rm)
+            csel(wide, false, 10, 9, 1, 10, 10),               // csinc x10, x10, x10, ls (unpinned CINC Rd == Rn == Rm)
+            csel(wide, true, 11, 0, 0, 10, 11),                // csinv x11, x10, x11, eq (unpinned Rd == Rm)
+            csel(wide, true, 11, 1, 1, 10, 11),                // csneg x11, x10, x11, ne (unpinned Rd == Rm)
+            // Dead-source handoff: x10, x11 overwritten next -> handoff to x12, x13
+            csel(wide, false, 11, 12, 0, 10, 12),              // csel x12, x10, x11, gt
+            csel(wide, false, 10, 11, 1, 4, 13),               // csinc x13, x4, x10, lt
+            movw(true, 2, 0, 0, 10),
+            movw(true, 2, 0, 0, 11),
+            // Force context flags via a shift before CSEL with cond >= 8.
+            add_shift(true, true, true, 0, 2, 0, 1, 31),       // cmp x1, x2
+            logic_shift(true, 2, 0, false, 6, 0, 5, 7),        // eor x7, x5, x6
+            csel(wide, false, 12, 12, 0, 13, 12),              // csel x12, x13, x12, gt (ctx flags, Rd == Rm)
+            csel(wide, false, 13, 13, 0, 12, 12),              // csel x12, x12, x13, le (ctx flags, Rd == Rn)
+            csel(wide, false, 13, 11, 1, 31, 14),              // csinc x14, xzr, x13, lt (ctx flags, Rn == XZR)
+            nop(),
+        };
+        for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+            r.machine.options.optimize = opt;
+            const std::uint64_t pairs[][2] = {{10, 10}, {10, 20}, {20, 10}, {~0ull, 1}};
+            for (std::size_t k = 0; k < std::size(pairs); ++k) {
+                auto ctx = r.context(0x17400 + (wide ? 64u : 0u) + static_cast<unsigned>(opt) * 16 + static_cast<unsigned>(k));
+                ctx.x[1] = pairs[k][0];
+                ctx.x[2] = pairs[k][1];
+                // Dirty high 32 bits to verify 32-bit CSEL/CSINC unconditionally zeroes upper half!
+                for (unsigned reg : {4u, 5u, 6u, 10u, 11u, 12u, 13u, 14u})
+                    ctx.x[reg] = 0xdeadbeef00000000ULL | (reg * 0x1111u + k);
+                FX_CHECK(r.run(prog, ctx, std::string("csel/csinc destructive ") + (wide ? "64" : "32")));
+            }
+        }
+    }
+    r.machine.options.optimize = saved_opt;
+}

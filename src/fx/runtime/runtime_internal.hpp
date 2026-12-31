@@ -349,6 +349,8 @@ bool tier_up_stop(unsigned wait_ms);
 bool region_locks_free() noexcept;
 // Tests: pending (unlinked, live) exit references; *linked = linked ones.
 std::size_t exit_refs_for_tests(std::size_t* linked);
+// Tests: exercises FlatMap backward-shift erase, take, wrap-around, and growth.
+bool flat_map_self_test_for_tests();
 // Tests: called with the region pc under the exclusive map lock during install.
 void set_install_hook_for_tests(void (*hook)(std::uint64_t pc));
 // A guest thread installed the cached region of `pc` itself: the preloader

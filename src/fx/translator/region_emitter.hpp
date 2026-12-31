@@ -83,7 +83,7 @@ std::vector<InstructionMapEntry>*& instruction_map_sink();
 // Code generation policy, fixed for the process except for scoped test
 // overrides. A site override is a complete guest branch PC, never a hash.
 struct DispatchPolicy {
-    bool live_refill{}, shared_tail{}, adaptive_ic{}, fuse_compare{true};
+    bool live_refill{}, shared_tail{}, adaptive_ic{}, fuse_compare{true}, loop_hoist{true};
     std::vector<std::pair<std::uint64_t, unsigned>> sites;
     DispatchPolicy(std::string_view knobs, bool runtime);
 };
@@ -262,9 +262,14 @@ private:
     x64::Label label_of(std::int32_t index);
 
     // ---- scratch registers ---------------------------------------------------
+    // Both the runtime and TestMachine save r12/r14 around translated code.
+    // Region pins take precedence. Keep Win64 volatility separate from capacity.
+    static constexpr std::uint32_t kVolatileGprs = 0x0f07u;   // r8-r11, rcx, rdx, rax
+    static constexpr std::uint32_t kCacheGprs = kVolatileGprs | (1u << 12) | (1u << 14);
     Gp alloc();
     [[nodiscard]] std::uint64_t evict_cost(unsigned g, bool dirty, bool vec, std::uint32_t stamp);
     void batch_next_use(bool vec, std::uint32_t current_reads);
+    [[nodiscard]] std::uint32_t loop_invariants(bool vec) const;
     bool belady_{true};   // victims by next use (TRANSMUTE_FX_CORE=lru: least recently used)
     // Per instruction and register bank. A zero score means no reload.
     std::int32_t next_use_index_[2]{-1, -1};
@@ -371,18 +376,23 @@ private:
     void slot_stored(unsigned guest, unsigned host); // the guest's slot now holds host's value
     void alias_guard() const;                        // aliases must be resolved here (else retry)
     // ---- tier 2: GPR copy aliases (block-local) ----------------------------------
-    // MOV Xd, Xn (ORR Xd, XZR, Xn) between unpinned registers emits nothing
-    // when Xn is in a cache register: Xd becomes another name of that host
+    // MOV Xd, Xn (ORR Xd, XZR, Xn) into an unpinned register emits nothing
+    // when Xn is cached or pinned: Xd becomes another name of that host
     // (dirty: its context slot is older; fault maps list it). Aliases are
     // resolved (copied into a free scratch register as Xd's own entry, else
     // stored) before control flow, block ends, family and interpreted
     // instructions, and any instruction that writes Xd or Xn; evicting the
-    // host stores them. TRANSMUTE_FX_CORE=t2nogalias disables them.
+    // host stores them. A pin cannot change owners: its aliases store directly
+    // from the pin. TRANSMUTE_FX_CORE=t2nogalias disables all GPR aliases.
     std::int8_t galias_host_[32];
     std::uint32_t galias_of_[16]{};     // host -> alias guests
     std::uint32_t galias_dirty_{};      // alias guests whose slot is stale
     unsigned galias_count_{};
     bool galiasing_{};
+    // A branch can still read its operand from a pin after the alias has
+    // been committed for the outgoing edges. Never part of a snapshot.
+    Gp branch_alias_pin_{Gp::none};
+    std::uint8_t branch_alias_guest_{};
     bool emit_gpr_copy(const PlanInst& pi);
     void galias_resolve();                           // every alias becomes an entry of its own or is stored
     void galias_promote(unsigned g);                 // alias g owns its host's entry, the owner becomes the alias
@@ -899,6 +909,12 @@ private:
             std::int32_t from, to, snap;
         };
         std::vector<EdgeRec> edge_recs;       // pass 1 (cleared by run)
+        struct ScratchUse {
+            std::uint64_t loads;              // guest slots actually loaded in pass 1
+            std::uint32_t fixed;              // implicit GPR uses, all bits for a helper
+        };
+        std::vector<ScratchUse> scratch_use;
+        std::vector<std::uint64_t> invariants; // loop header -> clean guests to retain in pass 2
         std::vector<CacheSnapshot> presets;   // pass 2 entry states (built between the passes)
         std::vector<std::int32_t> preset_of;  // leader -> presets index, -1
         // p3: V zero-above facts after each instruction (this pass; pass 1's

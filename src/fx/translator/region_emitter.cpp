@@ -49,6 +49,7 @@ DispatchPolicy::DispatchPolicy(std::string_view knobs, bool runtime)
         if (token == "nosharedtail") shared_tail = false;
         else if (token == "noliverefill") live_refill = false;
         else if (token == "noedgecmp") fuse_compare = false;
+        else if (token == "noloophoist") loop_hoist = false;
         else if (token == "adaptiveic") adaptive_ic = true;
         else if (token.size() > 4 && token.starts_with("ic") && token[2] >= '0' && token[2] <= '2' && token[3] == '@') {
             // External profiles can supply e.g. ic0@140001234,ic1@140002abc.
@@ -99,8 +100,7 @@ using x64::ptr;
 
 namespace {
 
-constexpr Gp kScratch[] = {Gp::r8, Gp::r9, Gp::r10, Gp::r11, Gp::rcx, Gp::rdx, Gp::rax};
-constexpr std::uint32_t kScratchMask = (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 1) | (1u << 2) | 1u;
+constexpr Gp kScratch[] = {Gp::r8, Gp::r9, Gp::r10, Gp::r11, Gp::rcx, Gp::rdx, Gp::rax, Gp::r12, Gp::r14};
 constexpr unsigned kRaxSaveSlot = 63;
 constexpr unsigned kFcmpConstSlot = 62;
 constexpr unsigned kHelperArgSlot = 56;
@@ -167,7 +167,7 @@ RegionEmitter::RegionEmitter(const Plan& plan, const TranslateOptions& options, 
 // ---- scratch registers ------------------------------------------------------
 
 void RegionEmitter::reset_scratch() {
-    free_gpr_ = (kScratchMask & ~plan_.pin_hosts) | lent_hosts_;   // tier 2: lent pin hosts too
+    free_gpr_ = (kCacheGprs & ~plan_.pin_hosts) | lent_hosts_;   // tier 2: lent pin hosts too
     free_xmm_ = (0xffffu & ~plan_.vpin_hosts) | lent_vhosts_;
 }
 
@@ -232,7 +232,7 @@ Gp RegionEmitter::alloc() {
         }
     };
     for (const auto r : kScratch) consider(r);
-    for (auto m = lent_hosts_ & candidates; m; m &= m - 1)
+    for (auto m = candidates & ~kCacheGprs; m; m &= m - 1)
         consider(x64::gp(static_cast<unsigned>(std::countr_zero(m))));
     // Prefer evicting a clean dead cached GPR (cost 0: no store, no reload) over
     // clobbering lit_base_reg_, so consecutive literal-pool loads reuse [reg+disp].
@@ -250,6 +250,7 @@ Gp RegionEmitter::alloc() {
 }
 
 void RegionEmitter::take(Gp r) {
+    if (alloc_pass_ == 1) s_.scratch_use[index_].fixed |= 1u << x64::id(r);
     if (r == Gp::rax && flags_saved_) materialize();   // save_flags_around, then an implicit rax user
                                                            // (SMULH/UMULH): the flags go to ctx->nzcv after all
     if (!is_free(r)) throw std::logic_error("RegionEmitter::take: register in use");
@@ -409,24 +410,24 @@ void RegionEmitter::flush_dirty(bool edge) {
     fault_reopen();
 }
 
-// Tier 2: adds to keep_g/keep_v the hosts whose dirty entry `e` keeps dirty
-// in the same host.
+// Tier 2: keep a dirty value until reconciliation even when the target
+// wants it in a different host. reconcile_class orders the register moves.
 void RegionEmitter::keep_matching(const CacheSnapshot& e, std::uint32_t& keep_g, std::uint32_t& keep_v) const {
     for (auto m = gc_.dirty; m; m &= m - 1) {
         const auto h = static_cast<unsigned>(std::countr_zero(m));
-        if (e.gpr.host[static_cast<unsigned>(gc_.guest[h])] == static_cast<std::int8_t>(h) && ((e.gpr.dirty >> h) & 1u))
-            keep_g |= 1u << h;
+        const auto dest = e.gpr.host[static_cast<unsigned>(gc_.guest[h])];
+        if (dest >= 0 && ((e.gpr.dirty >> dest) & 1u)) keep_g |= 1u << h;
     }
     for (auto m = vc_.dirty; m; m &= m - 1) {
         const auto h = static_cast<unsigned>(std::countr_zero(m));
-        if (e.vec.host[static_cast<unsigned>(vc_.guest[h])] == static_cast<std::int8_t>(h) && ((e.vec.dirty >> h) & 1u))
-            keep_v |= 1u << h;
+        const auto dest = e.vec.host[static_cast<unsigned>(vc_.guest[h])];
+        if (dest >= 0 && ((e.vec.dirty >> dest) & 1u)) keep_v |= 1u << h;
     }
 }
 
 // Tier 2: the loop-carried dirty values at instruction `index`: those the
-// entry state of its innermost loop's header (a pass-2 preset) keeps dirty
-// in the same host. They stay in registers inside the loop and are stored
+// entry state of its innermost loop's header (a pass-2 preset) keeps dirty.
+// They stay in registers inside the loop and are stored
 // on the way out of it.
 void RegionEmitter::carried_dirty(std::int32_t index, std::uint32_t& keep_g, std::uint32_t& keep_v) const {
     if (alloc_pass_ != 2 || index < 0) return;
@@ -517,7 +518,7 @@ void RegionEmitter::flush_dirty_except(std::uint32_t keep_g, std::uint32_t keep_
 Gp RegionEmitter::cached_gpr(unsigned g) {
     auto h = gc_.host[g];
     if (h < 0) h = galias_host_[g];   // tier 2: a copy alias of another guest's host
-    if (h < 0) return Gp::none;
+    if (h < 0) return g == branch_alias_guest_ ? branch_alias_pin_ : Gp::none;
     gc_.used[h] = ++cache_clock_;
     return x64::gp(static_cast<unsigned>(h));
 }
@@ -530,6 +531,7 @@ Gp RegionEmitter::borrow_gpr(unsigned g) {
 
 Gp RegionEmitter::read_unpinned(unsigned g) {
     if (const auto r = borrow_gpr(g); r != Gp::none) return r;
+    if (alloc_pass_ == 1) s_.scratch_use[index_].loads |= 1ull << g;
     const bool cacheable = may_cache();
     const auto t = alloc();
     a_.mov(64, t, gmem(g));
@@ -672,7 +674,7 @@ Gp RegionEmitter::reusable_gpr(unsigned index) const {
                          k == Kind::logic_imm || k == Kind::logic_shift;
     if (((cur_->reads >> index) & 1u) && !rmw_alu) return Gp::none;
     const auto h = gc_.host[index];
-    const bool ok_host = (h >= 8 && h <= 11) || (rmw_alu && (h == 1 || h == 2 || (h == 0 && !keep_flags())));
+    const bool ok_host = (h >= 8 && h <= 12) || h == 14 || (rmw_alu && (h == 1 || h == 2 || (h == 0 && !keep_flags())));
     if (!ok_host) return Gp::none;
     const auto r = x64::gp(static_cast<unsigned>(h));
     if (!is_free(r) || galias_of_[static_cast<unsigned>(h)] != 0) return Gp::none;
@@ -688,8 +690,8 @@ bool RegionEmitter::gpr_dead_after(std::int32_t at, unsigned g) const {
 
 // For a non-faulting, unshifted ALU `dst_g = op(src_g, other)` whose unpinned
 // destination is not already one of its sources: if unpinned cached `src_g` is
-// dead after this instruction and occupies a free scratch host `h` with no
-// copy aliases, hand `h` directly to `dst_g` so x64 runs in-place without a
+// dead after this instruction or worth spilling under loop pressure, hand
+// its free, unaliased host directly to `dst_g` so x64 runs in-place without a
 // `mov` (e.g. V8 `LDR w7, [obj]; ORR x6, x28, x7` -> `or rax, r11`).
 Gp RegionEmitter::handoff_dead_src(unsigned dst_g, unsigned src_g) {
     if (!codegen_on(knob_no_gpr_reuse) || family_mode_ || !cur_ || !may_cache() || !write_back_) return Gp::none;
@@ -700,9 +702,21 @@ Gp RegionEmitter::handoff_dead_src(unsigned dst_g, unsigned src_g) {
     const auto uh = static_cast<unsigned>(h);
     const auto r = x64::gp(uh);
     if (!is_free(r) || galias_of_[uh] != 0) return Gp::none;
-    if (!gpr_dead_after(index_, src_g)) return Gp::none;
-    gc_.dirty &= ~(1u << uh);
-    cache_drop_host(gc_, uh);
+    if (gpr_dead_after(index_, src_g)) {
+        gc_.dirty &= ~(1u << uh);
+        cache_drop_host(gc_, uh);
+    } else {
+        // A temporary can still be observable at a fault or exit after
+        // its last use. Store it here and reuse its host in-place instead
+        // of evicting an invariant just to copy the temporary.
+        const auto carry = loop_invariants(false);
+        const auto clean = free_gpr_ & ~gc_.dirty & ~(1u << uh);
+        if (!carry || !clean || (carry & (1u << src_g)) || (free_gpr_ & ~gc_.mask) ||
+            gc_.host[dst_g] >= 0 || gpr_read_soon(src_g)) return Gp::none;
+        for (auto m = clean; m; m &= m - 1)
+            if (!(carry & (1u << gc_.guest[std::countr_zero(m)]))) return Gp::none;
+        evict_gpr(uh);
+    }
     free_gpr_ &= ~(1u << uh);
     note_write(dst_g);
     pending_gpr_[pending_gpr_count_++] = {static_cast<std::uint8_t>(dst_g), r};
@@ -811,7 +825,7 @@ std::uint32_t RegionEmitter::pins_dead_at_entry(std::int32_t index) const {
 
 void RegionEmitter::compute_pin_need() {
     s_.pin_need_in.clear();
-    pin_unloaded_any_ = 0;
+    s_.pin_unloaded_any = pin_unloaded_any_ = 0;
     if (!codegen_on(knob_no_dead_pin_loads) || !fault_maps_ || !fault_flush_) return;
     const std::uint64_t non_global =
         static_cast<std::uint64_t>(plan_.pinned & ~plan_.globals) | (static_cast<std::uint64_t>(plan_.vpinned) << 32);
@@ -1033,7 +1047,7 @@ bool RegionEmitter::park_single_reader_bool() {
     if (!codegen_on(knob_no_flag_save) || !in_instruction_ || family_mode_ || !cur_ || is_fcmp(flags_)) return false;
     if (cur_reads_flags_ || cur_writes_flags_ || cur_->may_fault || cur_->flow != Flow::normal || cur_->conservative_writes)
         return false;
-    if ((free_gpr_ & kScratchMask) == 0) return false;
+    if (!free_gpr_) return false;
     const auto n = static_cast<std::int32_t>(plan_.insts.size());
     std::int32_t reader = -1;
     for (std::int32_t j = index_ + 1; j < n && j <= index_ + 32; ++j) {
@@ -1126,7 +1140,10 @@ void RegionEmitter::materialize(bool raw) {
         free_gpr_ |= 1u << x64::id(Gp::rax);
     }
     const bool save = !is_free(Gp::rax);
-    if (!save && !known_zero_result(flags_)) evict_gpr(x64::id(Gp::rax));
+    if (!save && !known_zero_result(flags_)) {
+        if (alloc_pass_ == 1) s_.scratch_use[index_].fixed |= 1u;
+        evict_gpr(x64::id(Gp::rax));
+    }
     materialize_state(flags_, save, raw);
     flags_ = FlagsState::ctx;
 }
@@ -1633,6 +1650,7 @@ void RegionEmitter::edge_inline(std::int32_t target) {
     if (!t.leader) {
         if (from != to) {
             // Cache entries in hosts that become pins again: stored (unless dead), dropped.
+            clear_lit_base();   // the returned host may also hold a literal base
             const auto keep = cache_hosts_at(target);
             const auto dead = dead_at(target);
             for (auto m = gc_.mask & ~static_cast<std::uint32_t>(keep); m; m &= m - 1) {
@@ -2047,10 +2065,8 @@ Label RegionEmitter::pending_edge(std::int32_t target, std::int32_t from, FlagsS
 // edges need no code. Relevant: inside the innermost loop when the block
 // is in a loop body (edges entering the loop in the middle come from colder
 // code and reconcile in a stub), and never the region-start edge when
-// others exist (it can load anything). Loop headers keep only registers
-// their first block reads before writing (the back edges reload evicted
-// ones; those loads replace the header's own), dirty if the loop writes
-// them. rax never stays (flag materialization on edges clobbers it).
+// others exist (it can load anything). Tier 2 also preserves invariants
+// used beyond a short header, so pass 1 can see their back-edge placements.
 void RegionEmitter::merge_entry(std::int32_t target, bool with_current, CacheSnapshot& e) {
     const auto loop = s_.loop_of[static_cast<std::size_t>(target)];
     const bool body = loop >= 0 && loop != target;
@@ -2112,6 +2128,10 @@ void RegionEmitter::merge_entry(std::int32_t target, bool with_current, CacheSna
             if (pj.flow != Flow::normal || (j > target && plan_.insts[j + 1 < n ? j + 1 : j].leader)) break;
         }
         const auto& li = loop_info(target);
+        if (plan_.optimize) {
+            use |= li.exposed & ~li.writes;
+            vuse |= li.vexposed & ~li.vwrites;
+        }
         const auto keep = [](RegCache& c, std::uint32_t used, std::uint32_t loop_writes) {
             for (auto m = c.mask; m; m &= m - 1) {
                 const auto h = static_cast<unsigned>(std::countr_zero(m));
@@ -2158,7 +2178,7 @@ void RegionEmitter::reconcile(const CacheSnapshot& e, bool keep_rest, std::uint6
 // Current cache `c` -> entry state `t`: store dirty entries `t` does not
 // keep dirty (tier 2: drop those in `dead`, which no path observes again),
 // then fill t's registers by moves (ordered so no source is overwritten
-// first; cycles go through the context) and context loads.
+// first; break cycles with XCHG or a spare XMM) and context loads.
 void RegionEmitter::reconcile_class(RegCache& c, const RegCache& t, bool vec, bool keep_rest, std::uint32_t dead) {
     if (!vec) clear_lit_base();
     const auto store = [&](unsigned g, unsigned h) {
@@ -2212,7 +2232,7 @@ void RegionEmitter::reconcile_class(RegCache& c, const RegCache& t, bool vec, bo
             --left;
             progress = true;
         }
-        if (!progress) {   // a cycle of moves: GPRs use xchg (no spill/reload stall), vectors go through the context
+        if (!progress) {
             for (unsigned i = 0; i < n; ++i) {
                 if (mv[i].done || mv[i].src < 0) continue;
                 const auto src = static_cast<unsigned>(mv[i].src);
@@ -2233,8 +2253,18 @@ void RegionEmitter::reconcile_class(RegCache& c, const RegCache& t, bool vec, bo
                     }
                     break;
                 }
-                if ((c.dirty >> src) & 1u) store(mv[i].g, src);
-                mv[i].src = -1;
+                // Edge stubs may run with a different lending set from the
+                // body. Exclude every pin and both snapshots (keep_rest can
+                // preserve even a source not used by the target).
+                const auto spare = free_xmm_ & ~(plan_.vpin_hosts | c.mask | t.mask) & 0xffffu;
+                if (spare) {
+                    const auto tmp = static_cast<unsigned>(std::countr_zero(spare));
+                    a_.movaps(x64::xmm(tmp), x64::xmm(src));
+                    mv[i].src = static_cast<std::int8_t>(tmp);
+                } else {
+                    if ((c.dirty >> src) & 1u) store(mv[i].g, src);
+                    mv[i].src = -1;
+                }
                 break;
             }
         }
@@ -2293,6 +2323,11 @@ void RegionEmitter::begin_instruction(std::int32_t index) {
 }
 
 void RegionEmitter::end_instruction() {
+    // A longer fusion must not silently overwrite an owner or alias beyond
+    // the lookahead in emit_instruction. Retry with copy aliases disabled.
+    if (galias_count_ && (written_ & ~cur_->writes) && (written_ & galias_touched()))
+        throw RetryTranslation{pc_, false, RetryTranslation::Resource::aliases};
+    branch_alias_pin_ = Gp::none;
     if (flags_saved_) {   // save_flags_around: OF from al (al + 0x7f overflows iff al == 1), SF ZF CF from ah
         a_.alu(Alu::add, 8, Gp::rax, 0x7f);
         a_.sahf();
@@ -2481,7 +2516,8 @@ void RegionEmitter::emit_fallthrough(std::int32_t index, unsigned consumed) {
     }
     // tier 2: copy aliases stay inside the block.
     if (alias_count_ != 0 && (!adjacent || pi.flow == Flow::interpret || plan_.insts[next].leader)) alias_resolve();
-    if (galias_count_ != 0 && (!adjacent || pi.flow == Flow::interpret || plan_.insts[next].leader)) galias_resolve();
+    if (galias_count_ != 0 && (!adjacent || pi.flow == Flow::interpret || plan_.insts[next].leader ||
+                               lent_at(next) != lent_)) galias_resolve();
     if (adjacent && pi.flow != Flow::interpret && plan_.insts[next].leader) record_edges(index, next);   // tier 2, pass 1
     // Leaving the region (or entering an entry stub): store the dirty cache.
     // Edges into leaders reconcile it (edge_inline); without carry it is
@@ -2546,20 +2582,28 @@ void RegionEmitter::emit_instruction(std::int32_t index) {
     }
     if (galias_count_ != 0) {
         const auto touched = galias_touched();
-        bool resolve = pi.flow != Flow::normal || pi.inst.kind == Kind::unknown || pi.conservative_writes ||
+        bool resolve = pi.flow != Flow::normal || pi.inline_call || pi.inline_ret ||
+                       pi.inst.kind == Kind::unknown || pi.conservative_writes ||
                        (pi.writes & touched) != 0;
         for (std::int32_t j = index + 1; !resolve && j <= index + 4 && j < static_cast<std::int32_t>(plan_.insts.size()) &&
                                          !plan_.insts[static_cast<std::size_t>(j)].leader;
              ++j)
-            resolve = (plan_.insts[static_cast<std::size_t>(j)].writes & touched) != 0 ||
-                      plan_.insts[static_cast<std::size_t>(j)].flow != Flow::normal;
+            resolve = (plan_.insts[static_cast<std::size_t>(j)].writes & touched) != 0;
         if (resolve) {
-            // An aliased BR/BLR/RET target takes its host's entry over first: with no
-            // spare register the resolve would store the alias and the exit reload it.
+            // A cached indirect target can take over its host's entry. A
+            // pinned owner must stay in place, even for BLR through a copy
+            // of LR: take_value reads the target before BLR overwrites LR.
             const auto k = pi.inst.kind;
-            if ((k == Kind::branch_reg || k == Kind::branch_link_reg || k == Kind::ret) && pi.inst.rn < 31 &&
-                galias_host_[pi.inst.rn] >= 0 && codegen_on(knob_no_alias_target))
-                galias_promote(pi.inst.rn);
+            const bool indirect = k == Kind::branch_reg || k == Kind::branch_link_reg || k == Kind::ret;
+            const bool test = k == Kind::compare_branch || k == Kind::test_branch;
+            const auto g = indirect ? pi.inst.rn : pi.inst.rd;
+            if ((indirect || test) && g < 31 && galias_host_[g] >= 0 && codegen_on(knob_no_alias_target)) {
+                const auto h = static_cast<unsigned>(galias_host_[g]);
+                if (gc_.guest[h] < 0) {
+                    branch_alias_pin_ = x64::gp(h);
+                    branch_alias_guest_ = g;
+                } else if (indirect) galias_promote(g);
+            }
             galias_resolve();
         }
     }
@@ -2868,6 +2912,7 @@ void RegionEmitter::run() {
     after_last_ = 0;
     locked_begin_ = locked_end_ = -1;
     s_.edge_recs.clear();
+    if (alloc_pass_ == 1) s_.scratch_use.assign(static_cast<std::size_t>(n), {});
     set_lent(0);
     fault_flush_ = plan_.wb_fault_flush;
     fault_maps_ = write_back_ && plan_.fault_maps;
@@ -3106,6 +3151,9 @@ void RegionEmitter::run() {
         r.resize(k + 1);
         core_counters().inlined_calls.fetch_add(plan_.inlined_calls, std::memory_order_relaxed);
     }
+    // Region-wide fault metadata must not depend on which cold stub was
+    // emitted last. Only a site's kFaultMapContext entries override pins.
+    set_lent(0);
     out_.pins.clear();
     for (unsigned g = 0; g < 32; ++g)
         if (pinned(g)) out_.pins.push_back({static_cast<std::uint8_t>(g), static_cast<std::uint8_t>(x64::id(pin(g))), false});
@@ -3177,6 +3225,7 @@ x64::Xmm RegionEmitter::read_vec(unsigned index) {
         return x;
     }
     const auto x = alloc_vec();
+    if (alloc_pass_ == 1) s_.scratch_use[index_].loads |= 1ull << (32 + index);
     vmove(x, ptr(Gp::r15, v_disp(index)));
     vslot_[x64::id(x)] = 1u << index;
     if (cacheable) cache_set(vc_, index, x64::id(x));
@@ -4083,9 +4132,10 @@ Gp RegionEmitter::guest_address(std::uint64_t address) {
 }
 
 Gp RegionEmitter::temp_gpr_prefer(Gp preferred) {
-    if (preferred == Gp::none || x64::id(preferred) >= 16 || !((kScratchMask >> x64::id(preferred)) & 1u))
+    if (preferred == Gp::none || x64::id(preferred) >= 16 || !((kCacheGprs >> x64::id(preferred)) & 1u))
         return Gp::none;
     if (!is_free(preferred)) {
+        if (alloc_pass_ == 1) s_.scratch_use[index_].fixed |= 1u << x64::id(preferred);
         // A borrowed cached register the caller may now save, clobber and
         // restore around an implicit use: stop serving it from the cache.
         evict_gpr(x64::id(preferred));
@@ -4122,6 +4172,7 @@ Gp RegionEmitter::call_helper(unsigned id, std::initializer_list<HelperArg> args
     if (afold_.active) throw RetryTranslation{pc_, true};   // neon (additive): no helpers in a folded access
     if (args.size() > 3) throw std::logic_error("call_helper supports at most 3 arguments");
     if (effects == HelperEffects::reads_writes_state) facts_helper_ = true;   // see run(): flag facts
+    if (alloc_pass_ == 1) s_.scratch_use[index_].fixed = ~0u;
     forget_vec_zero();   // fp/neon: helpers may change guest vector state
     flush_dirty();       // helpers may read guest state from the context
     cache_clear();       // volatile registers and (maybe) guest state change
@@ -4155,7 +4206,7 @@ Gp RegionEmitter::call_helper(unsigned id, std::initializer_list<HelperArg> args
     }
     // Pins in volatile host registers (r10/r11, xmm0..xmm5) do not survive the
     // Win64 call: their context slots receive dirty values and they are reloaded.
-    const std::uint32_t volatile_pins = plan_.pin_hosts & kScratchMask;
+    const std::uint32_t volatile_pins = plan_.pin_hosts & kVolatileGprs;
     const std::uint32_t volatile_vpins = plan_.vpin_hosts & 0x3fu;
     if (effects != HelperEffects::pure) {
         flush_pins(current_dirty());

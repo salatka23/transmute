@@ -54,6 +54,12 @@ bool bounded_counter(const Plan& plan, std::int32_t h, std::int32_t e, std::vect
 
 } // namespace
 
+std::uint32_t RegionEmitter::loop_invariants(bool vec) const {
+    if (alloc_pass_ != 2 || !dispatch_.loop_hoist) return 0;
+    const auto h = s_.loop_of[index_];
+    return h < 0 ? 0u : static_cast<std::uint32_t>(s_.invariants[h] >> (vec ? 32 : 0));
+}
+
 // One lookahead for all eligible victims of this allocation. Further
 // allocations at the same instruction can free more hosts, so only memoize
 // the guest registers actually queried. Current reads are scored separately.
@@ -75,6 +81,7 @@ void RegionEmitter::batch_next_use(bool vec, std::uint32_t current_reads) {
 
     constexpr std::int32_t kLookahead = 64;
     const auto end = std::min(static_cast<std::int32_t>(plan_.uses.size()), index_ + kLookahead + 1);
+    const auto carry = loop_invariants(vec);
     unsigned reload = 2;
     for (auto j = index_ + 1; pending && j < end; ++j) {
         const auto& u = plan_.uses[j];
@@ -89,6 +96,10 @@ void RegionEmitter::batch_next_use(bool vec, std::uint32_t current_reads) {
         pending &= ~(reads | writes);
         if (!(u.bits & kUseStraight)) break;
     }
+    // The next iteration needs these even when straight-line lookahead
+    // stops at a branch. Prefer recycling a temporary with no next read.
+    for (auto m = pending & carry; m; m &= m - 1)
+        score[std::countr_zero(m)] = (2u << 16) | 1u;
 }
 
 // Loop depth, interrupt checks covered by other headers, and liveness.
@@ -268,7 +279,7 @@ void RegionEmitter::compute_tier2() {
     // Pin lending (see "pin lending" below): innermost loops first, ranges
     // that do not overlap; no switch dispatch in the region (its multiway
     // edges have no stubs to lend or return pins).
-    if (!plan_.t2_lend || !plan_.tables.empty() || (plan_.pinned | plan_.vpinned) == 0) {
+    if (!plan_.t2_lend || !fault_maps_ || !fault_flush_ || !plan_.tables.empty() || (plan_.pinned | plan_.vpinned) == 0) {
         s_.lent.clear();
     } else {
         s_.lent.assign(static_cast<std::size_t>(n), 0);
@@ -282,14 +293,18 @@ void RegionEmitter::compute_tier2() {
         std::stable_sort(loops.begin(), loops.end(), [](const Loop& a, const Loop& b) { return a.e - a.h < b.e - b.h; });
         thread_local std::vector<std::uint8_t> chosen;
         chosen.assign(static_cast<std::size_t>(n), 0);
-        const auto free_g = static_cast<unsigned>(std::popcount(0x0f07u & ~plan_.pin_hosts));
+        const auto free_g = static_cast<unsigned>(std::popcount(kCacheGprs & ~plan_.pin_hosts));
         const auto free_v = static_cast<unsigned>(std::popcount(0xffffu & ~plan_.vpin_hosts));
         for (const auto& l : loops) {
-            bool skip = false;
+            bool skip = false, leaf = true;
             std::uint32_t ref = 0, vref = 0;
             for (std::int32_t i = l.h; i <= l.e && !skip; ++i) {
                 const auto& pi = insts[static_cast<std::size_t>(i)];
-                skip = chosen[static_cast<std::size_t>(i)] || pi.flow == Flow::interpret || pi.conservative_writes;
+                skip = chosen[static_cast<std::size_t>(i)] || pi.conservative_writes || pi.inline_call || pi.inline_ret ||
+                       (pi.flow != Flow::normal && pi.flow != Flow::jump && pi.flow != Flow::cond);
+                // Family code can call helpers. Reserve GPR pins throughout
+                // any range that can fault or leave the simple integer fast path.
+                if (pi.may_fault || pi.inst.kind == Kind::unknown) leaf = false;
                 ref |= pi.reads | pi.writes;
                 vref |= pi.vreads | pi.vwrites;
             }
@@ -299,10 +314,19 @@ void RegionEmitter::compute_tier2() {
             for (const auto& o : loops)
                 if (o.h <= l.e && o.e >= l.h && !(o.h >= l.h && o.e <= l.e) && !(o.h <= l.h && o.e >= l.e)) skip = true;
             if (skip) continue;
-            std::uint64_t lend = 0;
-            if (static_cast<unsigned>(std::popcount(ref & ~plan_.pinned)) + 1 > free_g) lend |= plan_.pinned & ~ref;
-            if (static_cast<unsigned>(std::popcount(vref & ~plan_.vpinned)) > free_v)
-                lend |= static_cast<std::uint64_t>(plan_.vpinned & ~vref) << 32;
+            // Pay an entry store/exit reload only for the actual shortfall.
+            // Reserve one GPR for temporaries. SP is never available to lend.
+            const auto borrow = [](std::uint32_t unused, unsigned demand, unsigned capacity) {
+                std::uint32_t mask = 0;
+                for (; unused && demand > capacity; --demand) {
+                    mask |= unused & (0u - unused);
+                    unused &= unused - 1;
+                }
+                return mask;
+            };
+            const auto unused = leaf ? plan_.pinned & ~ref & ~(1u << 31) : 0u;
+            const auto lend = pack(borrow(unused, std::popcount(ref & ~plan_.pinned) + 1u, free_g),
+                                   borrow(plan_.vpinned & ~vref, std::popcount(vref & ~plan_.vpinned), free_v));
             // Diagnostics: TRANSMUTE_FX_TRACE_LEND=1 prints each loop's decision.
             static const bool trace = std::getenv("TRANSMUTE_FX_TRACE_LEND") != nullptr;
             if (trace)
@@ -470,7 +494,7 @@ void RegionEmitter::set_lent(std::uint64_t lent) {
 }
 
 std::uint64_t RegionEmitter::cache_hosts_at(std::int32_t index) const {
-    std::uint32_t gpr = 0x0f07u & ~plan_.pin_hosts;   // r8-r11, rcx, rdx, rax (kScratchMask)
+    std::uint32_t gpr = kCacheGprs & ~plan_.pin_hosts;
     std::uint32_t vec = 0xffffu & ~plan_.vpin_hosts;
     for (auto m = lent_at(index); m; m &= m - 1) {
         const auto b = static_cast<unsigned>(std::countr_zero(m));
@@ -528,22 +552,26 @@ void RegionEmitter::record_edges(std::int32_t from, std::int32_t only) {
 
 // Between the passes: the entry state of every block that pass 1 could not
 // take from a single predecessor laid out before it (merge points, loop
-// headers, blocks only reached by back edges). Each guest register goes to
-// the host it occupies on the heaviest incoming edges (weight 8^loop depth of
-// the edge's source), if those edges carry at least half the block's
-// incoming weight and its value is still read there (or, dirty, still
-// observed: keeping it avoids a store). Dirty if dirty on at least half of
-// that weight. rax never (edge flag materialization clobbers it).
+// headers, blocks only reached by back edges). Weight by 8^loop depth of
+// the source. Price register moves separately from stores and reloads:
+// disagreements about placement shouldn't force a spill on every arm.
 void RegionEmitter::build_presets() {
     const auto n = static_cast<std::int32_t>(plan_.insts.size());
     auto& recs = s_.edge_recs;
     s_.preset_of.assign(static_cast<std::size_t>(n), -1);
     s_.presets.clear();
+    if (dispatch_.loop_hoist) s_.invariants.assign(static_cast<std::size_t>(n), 0);
     std::stable_sort(recs.begin(), recs.end(), [](const Scratch::EdgeRec& a, const Scratch::EdgeRec& b) { return a.to < b.to; });
     const auto weight = [&](std::int32_t from) -> std::uint32_t {
         return 1u << (3u * std::min<unsigned>(s_.depth[static_cast<std::size_t>(from)], 6u));
     };
-    std::uint32_t score[32][16], dscore[32][16];
+    const auto place = [](RegCache& c, unsigned g, unsigned h) {
+        c.host[g] = static_cast<std::int8_t>(h);
+        c.guest[h] = static_cast<std::int8_t>(g);
+        c.used[h] = 0;
+        c.mask |= 1u << h;
+    };
+    std::int64_t same[32][16];
     for (std::size_t a = 0; a < recs.size();) {
         std::size_t b = a;
         while (b < recs.size() && recs[b].to == recs[a].to) ++b;
@@ -553,87 +581,174 @@ void RegionEmitter::build_presets() {
                                    s_.loop_of[static_cast<std::size_t>(t)] >= 0;
         const bool need = pt.loop_header || pt.first_pred >= t || in_loop_merge;
         if (need) {
-            std::uint32_t total = 0;
+            std::int64_t total = 0;
             for (auto k = a; k < b; ++k) total += weight(recs[k].from);
             CacheSnapshot e{};
             reset_cache(e.gpr);
             reset_cache(e.vec);
             for (const bool vec : {false, true}) {
-                std::memset(score, 0, sizeof score);
-                std::memset(dscore, 0, sizeof dscore);
+                std::memset(same, 0, sizeof same);
+                std::int64_t present[32]{}, dirty[32]{};
+                std::uint32_t occupied = 0, incoming = 0;
                 for (auto k = a; k < b; ++k) {
                     const auto& snap = s_.cache_snaps[static_cast<std::size_t>(recs[k].snap)];
                     const auto& c = vec ? snap.vec : snap.gpr;
                     const auto w = weight(recs[k].from);
+                    occupied |= c.mask;
                     for (auto m = c.mask; m; m &= m - 1) {
                         const auto h = static_cast<unsigned>(std::countr_zero(m));
                         const auto g = static_cast<unsigned>(c.guest[h]);
-                        score[g][h] += w;
-                        if ((c.dirty >> h) & 1u) dscore[g][h] += w;
+                        incoming |= 1u << g;
+                        same[g][h] += w;
+                        present[g] += w;
+                        if ((c.dirty >> h) & 1u) dirty[g] += w;
                     }
                 }
                 const unsigned shift = vec ? 32u : 0u;
                 const auto rlive_all = static_cast<std::uint32_t>(s_.rlive_in[static_cast<std::size_t>(t)] >> shift);
                 const auto olive_all = static_cast<std::uint32_t>(s_.olive_in[static_cast<std::size_t>(t)] >> shift);
-                auto rlive = rlive_all;
-                // Like tier 1's loop-header rule: registers the header's block
-                // reads before writing them (keeping everything live there, or
-                // what the loop reads, added pressure and measured worse),
-                // nearest first; at most all but two of the cache's hosts.
-                // For in-loop forward diamond merges, keep only unanimous entries
-                // (zero moves/reloads on every incoming edge) that remain live or
-                // dirty-observed, eliminating redundant diamond-arm flushes.
+                // The first block may consist of just a bounds check. Scan
+                // through internal branches, but don't count a nested loop's
+                // reads against this one's budget. Layout order ranks demand
+                // only: liveness and edge reconciliation still follow the CFG.
+                const auto loop = s_.loop_of[static_cast<std::size_t>(t)];
+                const auto end = loop >= 0 ? s_.loop_end[static_cast<std::size_t>(loop)] + 1 : n;
+                const auto limit = std::min(end, t + (loop >= 0 ? 192 : 32));
                 std::int32_t first_read[32];
                 std::fill(std::begin(first_read), std::end(first_read), 1 << 20);
-                {
-                    std::uint32_t wr = 0, seen = 0;
-                    for (std::int32_t j = t; j < n && j < t + 32; ++j) {
-                        const auto& pj = plan_.insts[static_cast<std::size_t>(j)];
-                        if (pj.flow == Flow::interpret || pj.conservative_writes) break;
-                        for (auto m = (vec ? pj.vreads : pj.reads) & ~wr & ~seen; m; m &= m - 1)
-                            first_read[std::countr_zero(m)] = j - t;
-                        seen |= (vec ? pj.vreads : pj.reads) & ~wr;
-                        wr |= vec ? pj.vwrites : pj.writes;
-                        if (pj.flow != Flow::normal || (j + 1 < n && plan_.insts[static_cast<std::size_t>(j) + 1].leader)) break;
+                std::uint32_t wr = 0, seen = 0, loaded = 0, fixed = 0, early = 0;
+                bool prefix = pt.loop_header && !pt.entry && dispatch_.loop_hoist;
+                auto j = t;
+                for (; j < limit; ++j) {
+                    const auto& pj = plan_.insts[static_cast<std::size_t>(j)];
+                    if (pj.conservative_writes || pj.inline_call ||
+                        (pj.flow != Flow::normal && pj.flow != Flow::cond && pj.flow != Flow::jump)) break;
+                    if (loop < 0 && j != t && pj.leader) break;
+                    if (pt.loop_header) {
+                        fixed |= s_.scratch_use[j].fixed;
+                        if (pj.inline_ret || pj.entry || lent_at(j) != lent_at(t)) fixed = ~0u;
                     }
-                    if (!in_loop_merge) rlive &= seen;
-                }
-                struct Cand {
-                    std::uint32_t score;
-                    std::uint8_t g, h;
-                };
-                Cand cands[64];
-                unsigned nc = 0;
-                for (unsigned g = 0; g < 32; ++g) {
-                    unsigned best = 16;
-                    for (unsigned h = 0; h < 16; ++h)
-                        if (score[g][h] != 0 && (best == 16 || score[g][h] > score[g][best])) best = h;
-                    if (best == 16 || (!vec && best == 0 && pt.flags_live_in)) continue;
-                    if (in_loop_merge) {
-                        if (score[g][best] < total) continue;   // unanimous across all incoming edges: 0 moves/reloads
-                        const bool keep_live = ((rlive_all >> g) & 1u) != 0 ||
-                                               (dscore[g][best] != 0 && ((olive_all >> g) & 1u) != 0);
-                        if (!keep_live || nc == 64) continue;
-                    } else {
-                        if (2u * score[g][best] < total) continue;
-                        if (!((rlive >> g) & 1u) || nc == 64) continue;   // not read there before written
+                    if (s_.loop_of[static_cast<std::size_t>(j)] == loop) {
+                        const auto reads = (vec ? pj.vreads : pj.reads) & ~wr;
+                        for (auto m = reads & ~seen; m; m &= m - 1) first_read[std::countr_zero(m)] = j - t;
+                        seen |= reads;
+                        if (prefix) {
+                            early |= reads;
+                            loaded |= static_cast<std::uint32_t>(s_.scratch_use[j].loads >> shift);
+                        }
                     }
-                    cands[nc++] = {score[g][best], static_cast<std::uint8_t>(g), static_cast<std::uint8_t>(best)};
+                    if (pj.taken >= 0 && pj.taken <= j) prefix = false;
+                    wr |= vec ? pj.vwrites : pj.writes;
+                    if (loop < 0 && pj.flow != Flow::normal) break;
                 }
-                std::stable_sort(cands, cands + nc, [&](const Cand& x, const Cand& y) {
-                    return x.score != y.score ? x.score > y.score : first_read[x.g] < first_read[y.g];
-                });
-                auto& out = vec ? e.vec : e.gpr;
-                const auto hosts = static_cast<std::uint32_t>(cache_hosts_at(t) >> shift);   // pin lending
+                const auto demand = rlive_all & seen;
+                const auto pins = vec ? plan_.vpinned : plan_.pinned;
+                // Require a complete scan even though only the prefix up
+                // to the first back edge contributes loads. A later write
+                // or helper still rules out hoisting.
+                const auto invariant = pt.loop_header && j == end && fixed != ~0u
+                    ? demand & ~wr & ~pins & (vec ? ~0u : 0x7fffffffu) : 0u;
+                const auto hoist = invariant & loaded & early;
+                // A folded operand may be absent from every snapshot. For
+                // those speculative preloads keep the unused-host rule.
+                const auto seed = invariant & ~incoming;
+                auto hosts = static_cast<std::uint32_t>(cache_hosts_at(t) >> shift);
                 const auto cap = std::max(1, std::popcount(hosts) - (in_loop_merge ? 1 : 2));
-                for (unsigned k = 0; k < nc && std::popcount(out.mask) < cap; ++k) {
-                    const auto g = cands[k].g, h = cands[k].h;
-                    if (out.host[g] >= 0 || out.guest[h] >= 0 || !((hosts >> h) & 1u)) continue;
-                    out.host[g] = static_cast<std::int8_t>(h);
-                    out.guest[h] = static_cast<std::int8_t>(g);
-                    out.used[h] = 0;
-                    out.mask |= 1u << h;
-                    if (2u * dscore[g][h] >= score[g][h]) out.dirty |= 1u << h;
+                if (!vec && pt.flags_live_in) hosts &= ~1u;   // edge materialization clobbers RAX
+                auto& out = vec ? e.vec : e.gpr;
+                const auto live = demand | (in_loop_merge ? olive_all : 0u);
+                auto candidates = ((live & incoming) | seed) & ~pins;
+                // Don't crowd out the short cycle for a clean value used
+                // only on the long path after its back edge.
+                if (std::popcount(hoist) >= cap)
+                    candidates &= ~(invariant & ~early);
+                std::uint32_t carried = 0;
+                // Greedy bounded matching, at most 16 rounds. A host claimed
+                // by another guest only loses its placement bonus: the next
+                // round can still choose a different, profitable host.
+                while (hosts && candidates && std::popcount(out.mask) < cap) {
+                    std::int64_t best = 0;
+                    unsigned g = 32, h = 16;
+                    for (auto m = candidates; m; m &= m - 1) {
+                        const auto x = static_cast<unsigned>(std::countr_zero(m));
+                        const auto bit = 1u << x;
+                        const auto available = (seed & bit) ? hosts & ~occupied & (vec ? ~0u : ~fixed) : hosts;
+                        if (!available) continue;
+                        const bool read = (demand & bit) != 0;
+                        const bool store = dirty[x] && 2 * dirty[x] >= present[x];
+                        // Reload = 3, store = 2, move = 1. Charge one more
+                        // for speculative loads on paths missing this value.
+                        const auto missing = total - present[x];
+                        const auto gain = (read ? 3 * total : 0) + (store ? 2 * dirty[x] : 0) -
+                                          4 * missing - present[x];
+                        for (auto hm = available; hm; hm &= hm - 1) {
+                            const auto y = static_cast<unsigned>(std::countr_zero(hm));
+                            auto value = gain + same[x][y];
+                            // Lowest priority: speculative preloads and free
+                            // carry-through of a value used beyond this scan.
+                            if (seed & bit) value = 1;
+                            else if (!read && !store && same[x][y] == total && (rlive_all & bit)) value = 1;
+                            if (value > best || (value == best && g < 32 && first_read[x] < first_read[g])) {
+                                best = value;
+                                g = x;
+                                h = y;
+                            }
+                        }
+                    }
+                    if (g == 32) break;
+                    candidates &= ~(1u << g);
+                    hosts &= ~(1u << h);
+                    place(out, g, h);
+                    if (dirty[g] && 2 * dirty[g] >= present[g]) out.dirty |= 1u << h;
+                    else if ((hoist & (1u << g)) && (vec || !(fixed & (1u << h)))) carried |= 1u << g;
+                }
+                // A short back edge can have much less weight than a sibling
+                // loop's edges. Give missing invariants the unused header
+                // hosts, even if pass 1 held unrelated temporaries there.
+                if (!hoist) continue;
+                auto extra = hoist & candidates;
+                const auto& li = loop_info(t);
+                const auto* count = vec ? li.vweight : li.weight;
+                // Leave two working registers. One can be the dirty GPR
+                // we already carry, which is reusable after its last read.
+                const auto capacity = cap + (!vec && out.dirty ? 1 : 0);
+                if (!vec) hosts &= ~fixed;
+                while (hosts && extra && std::popcount(out.mask) < capacity) {
+                    auto g = std::countr_zero(extra);
+                    for (auto m = extra; m; m &= m - 1) {
+                        const auto x = std::countr_zero(m);
+                        if (count[x] > count[g] || (count[x] == count[g] && first_read[x] < first_read[g])) g = x;
+                    }
+                    auto h = std::countr_zero(hosts);
+                    for (auto m = hosts; m; m &= m - 1) {
+                        const auto y = std::countr_zero(m);
+                        if (same[g][y] > same[g][h]) h = y;
+                    }
+                    extra &= ~(1u << g);
+                    carried |= 1u << g;
+                    hosts &= ~(1u << h);
+                    place(out, g, h);
+                }
+                s_.invariants[t] |= static_cast<std::uint64_t>(carried) << shift;
+                // A short latch may jump to a one-instruction header that
+                // falls straight through to this one. Preserve the same
+                // placements there, or that hot edge would reload them.
+                if (carried && t > 0 && s_.preset_of[t - 1] >= 0) {
+                    const auto& prev = plan_.insts[t - 1];
+                    if (!prev.loop_header || prev.entry || prev.flow != Flow::normal || prev.fall != t ||
+                        prev.loop_end >= end || prev.conservative_writes || prev.inline_call || prev.inline_ret ||
+                        s_.scratch_use[t - 1].fixed == ~0u || lent_at(t - 1) != lent_at(t)) continue;
+                    auto& p = s_.presets[s_.preset_of[t - 1]];
+                    auto& c = vec ? p.vec : p.gpr;
+                    const auto fixed_prev = vec ? 0u : (s_.scratch_use[t - 1].fixed | (prev.flags_live_in ? 1u : 0u));
+                    for (auto m = carried & ~(vec ? prev.vwrites : prev.writes); m; m &= m - 1) {
+                        if (std::popcount(c.mask) >= cap) break;
+                        const auto g = std::countr_zero(m);
+                        const auto h = out.host[g];
+                        if (c.host[g] >= 0 || ((c.mask | fixed_prev) & (1u << h))) continue;
+                        place(c, g, h);
+                        s_.invariants[t - 1] |= 1ull << (g + shift);
+                    }
                 }
             }
             if (in_loop_merge && e.gpr.mask == 0 && e.vec.mask == 0) {
@@ -643,8 +758,8 @@ void RegionEmitter::build_presets() {
             // Diagnostics: TRANSMUTE_FX_TRACE_PRESETS=1 prints every chosen entry state.
             static const bool trace = std::getenv("TRANSMUTE_FX_TRACE_PRESETS") != nullptr;
             if (trace) {
-                std::fprintf(stderr, "preset %llx (%u edges, total %u):", static_cast<unsigned long long>(pt.pc),
-                             static_cast<unsigned>(b - a), total);
+                std::fprintf(stderr, "preset %llx (%u edges, total %lld):", static_cast<unsigned long long>(pt.pc),
+                             static_cast<unsigned>(b - a), static_cast<long long>(total));
                 for (unsigned h = 0; h < 16; ++h)
                     if ((e.gpr.mask >> h) & 1u) std::fprintf(stderr, " x%d@%u%s", e.gpr.guest[h], h, ((e.gpr.dirty >> h) & 1u) ? "*" : "");
                 for (unsigned h = 0; h < 16; ++h)
@@ -670,16 +785,32 @@ void RegionEmitter::build_presets() {
 namespace transmute::fx::core {
 
 // ---- GPR copy aliases --------------------------------------------------------------------
-// MOV Xd, Xn into an unpinned register, Xn in a cache register: no code
+// MOV Xd, Xn into an unpinned register, Xn in a cache register or pin: no code
 // (region_emitter.hpp, "GPR copy aliases").
 bool RegionEmitter::emit_gpr_copy(const PlanInst& pi) {
     const auto& d = pi.inst;
     if (d.kind != Kind::logic_shift || d.op != 1 || d.s || d.invert || !d.sf || d.rn != 31 || d.amount != 0)
         return false;
     const unsigned dst = d.rd, src = d.rm;
-    if (dst == 31 || src == 31 || dst == src || pinned(dst) || pinned(src) || !may_cache() || pi.conservative_writes)
+    if (dst == 31 || src == 31 || dst == src || pinned(dst) || !may_cache() || pi.conservative_writes)
         return false;
-    const int h = gc_.host[src] >= 0 ? gc_.host[src] : galias_host_[src];
+    int h = gc_.host[src] >= 0 ? gc_.host[src] : galias_host_[src];
+    if (pinned(src)) {
+        // Emission-only A/B switch. Use fresh translations for comparisons.
+        static const bool enabled = [] {
+            const auto* env = std::getenv("TRANSMUTE_FX_CORE");
+            std::string_view knobs = env ? env : "";
+            while (!knobs.empty()) {
+                const auto end = knobs.find(',');
+                if (knobs.substr(0, end) == "nopinalias") return false;
+                if (end == knobs.npos) break;
+                knobs.remove_prefix(end + 1);
+            }
+            return true;
+        }();
+        if (!enabled) return false;
+        h = plan_.pin_host[src];
+    }
     if (h < 0) return false;   // Xn only in its slot: an ordinary copy
     gc_.used[h] = ++cache_clock_;
     if (galias_host_[dst] == h || gc_.host[dst] == h) return true;   // Xd already names that value
@@ -718,6 +849,12 @@ bool RegionEmitter::emit_gpr_copy(const PlanInst& pi) {
 
 std::uint32_t RegionEmitter::galias_touched() const {
     std::uint32_t m = 0;
+    // Pinned owners do not have a gc_.guest entry. A lent host, on the
+    // other hand, belongs to its cache entry until the loan ends.
+    for (auto pins = plan_.pinned & ~static_cast<std::uint32_t>(lent_); pins; pins &= pins - 1) {
+        const auto g = std::countr_zero(pins);
+        if (galias_of_[plan_.pin_host[g]]) m |= 1u << g;
+    }
     for (unsigned h = 0; h < 16; ++h)
         if (galias_of_[h]) m |= galias_of_[h] | (gc_.guest[h] >= 0 ? 1u << static_cast<unsigned>(gc_.guest[h]) : 0u);
     return m;
@@ -763,7 +900,16 @@ void RegionEmitter::galias_promote(unsigned g) {
 void RegionEmitter::galias_resolve() {
     if (galias_count_ == 0) return;
     if (a_.control_flow_count() != cf_mark_) throw RetryTranslation{pc_, false, RetryTranslation::Resource::aliases};
+    // Nothing carries cache entries through an exit. The branch target,
+    // if aliased, has already been promoted or captured from its pin.
+    const bool exiting = in_instruction_ && (cur_->flow == Flow::call || cur_->flow == Flow::trap ||
+                                            cur_->flow == Flow::svc || cur_->flow == Flow::interpret ||
+                                            (cur_->flow == Flow::indirect && cur_->table < 0));
     for (unsigned h = 0; h < 16; ++h) {
+        if (galias_of_[h] && (gc_.guest[h] < 0 || exiting)) {
+            galias_drop_host(h);   // never allocate scratch just to spill a copy
+            continue;
+        }
         for (auto m = galias_of_[h]; m; m &= m - 1) {
             const auto g = static_cast<unsigned>(std::countr_zero(m));
             const bool dirty = ((galias_dirty_ >> g) & 1u) != 0;

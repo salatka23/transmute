@@ -2,6 +2,7 @@
 
 #include "fx/runtime/runtime.hpp"          // kFastLookupBits (cache fingerprint)
 #include "fx/translator/core_isel.hpp"   // codegen_p2_knob_bits (fingerprint, flags at BR)
+#include "fx/translator/region_emitter.hpp"   // dispatch_policy (fingerprint)
 
 #include <algorithm>
 #include <atomic>
@@ -10,6 +11,8 @@
 #include <cstdlib>
 #include <mutex>
 #include <stdexcept>
+
+extern "C" bool fx_runtime_dispatch_stubs() noexcept;   // false without the runtime (region_emitter.cpp)
 
 namespace transmute::fx {
 
@@ -73,6 +76,23 @@ std::uint64_t translator_family_fingerprint() {
     }
     mix(0xf9);   // per-thread fast_lookup table width baked into emit_indirect_jump
     mix(static_cast<unsigned char>(kFastLookupBits));
+    mix(0xf8);   // the slot mask baked into wide switches (a larger one than the runtime's reads past its shadow)
+    mix(static_cast<unsigned char>(std::countr_zero(kTableShadowSlots)));
+    {   // DispatchPolicy tokens (region_emitter.hpp): what differs from the defaults of this process
+        const auto& policy = core::dispatch_policy();
+        const bool runtime = fx_runtime_dispatch_stubs();
+        const auto bits = static_cast<unsigned char>((policy.adaptive_ic ? 1u : 0u) | (policy.fuse_compare ? 0u : 2u) |
+                                                     (policy.live_refill != runtime ? 4u : 0u) |
+                                                     (policy.shared_tail != runtime ? 8u : 0u));
+        if (bits != 0 || !policy.sites.empty()) {
+            mix(0xf7);
+            mix(bits);
+            for (const auto& [pc, entries] : policy.sites) {   // ic<n>@<pc>
+                for (unsigned b = 0; b < 64; b += 8) mix(static_cast<unsigned char>(pc >> b));
+                mix(static_cast<unsigned char>(entries));
+            }
+        }
+    }
     return h;
 }
 
@@ -271,6 +291,9 @@ struct TableMatch {
     std::int8_t table_reg{-1};   // >= 0: hoisted table address reg guarded against `table`
     std::uint64_t bound_pc;
     const char* fail;    // diagnostics: the step that did not match
+    bool index_live;     // the index register is not written from the load to the BR
+    bool byte_index;     // the index register holds a byte offset (8 * entry)
+    bool compared;       // the bound is a cmp + b.hi/b.hs (not the index's own range)
 };
 
 // Decodes the straight-line instruction at `pc` (false: unreadable or not core).
@@ -368,7 +391,7 @@ bool far_adr_value(const CodeSource& code, std::uint64_t pc, unsigned r, std::ui
 // the table load at `ld_pc` (at most `limit` instructions back): cmp + b.hi/b.hs
 // past the default, or the index's own range. 0: none found.
 unsigned scan_bound(const CodeSource& code, std::uint64_t ld_pc, unsigned limit, unsigned ri,
-                    std::uint64_t* bound_pc = nullptr, bool* bound_64 = nullptr) {
+                    std::uint64_t* bound_pc = nullptr, bool* bound_64 = nullptr, bool* compared = nullptr) {
     std::uint64_t pc = ld_pc;
     unsigned count = 0;
     for (unsigned k = 0; k < limit && count == 0; ++k) {
@@ -398,6 +421,7 @@ unsigned scan_bound(const CodeSource& code, std::uint64_t ld_pc, unsigned limit,
                     count = static_cast<unsigned>(std::min<std::uint64_t>(d.cond == 8 ? imm + 1 : imm, kMaxTableEntries + 1));
                     if (bound_pc) *bound_pc = pc - 4u * c;
                     if (bound_64) *bound_64 = f.sf;
+                    if (compared) *compared = true;
                     break;
                 }
                 if (u.writes_flags || ((u.write >> ri) & 1u)) break;
@@ -427,9 +451,11 @@ unsigned scan_bound(const CodeSource& code, std::uint64_t ld_pc, unsigned limit,
 // A label table (computed goto: `goto *labels[i]`, or a dispatch table):
 //   [adrp xT, labels; add xT, xT, :lo12:labels]  ...  ldr xN, [xT, xI, lsl #3];  br xN
 // with absolute 8-byte entries in read-only data (CodeSource::read_data). It
-// dispatches on the target (by_target). With no bound the caller sizes it from
-// its contents. A table whose address is not an ADR/ADRP+ADD (V8's Ignition
-// dispatch table, in the heap) is not one.
+// dispatches on the target (by_target), or through the table shadow if it is
+// too wide for that and xI is still there at the BR (WideSwitch: Go's
+// switches, `cmp xI, #n; b.hi; adrp; add; ldr x27, [xT, xI, lsl #3]; br x27`).
+// With no bound the caller sizes it from its contents. A table whose address
+// is not an ADR/ADRP+ADD (V8's Ignition dispatch table, in the heap) is not one.
 bool match_label_table(const Inst* insts, const std::uint32_t* fam_writes, int lo, int ld, std::uint64_t br_pc,
                        const CodeSource& code, TableMatch& m) {
     const auto& l = insts[ld];
@@ -455,11 +481,15 @@ bool match_label_table(const Inst* insts, const std::uint32_t* fam_writes, int l
     m.base = 0;
     m.absolute = true;
     m.by_target = true;
+    m.index_live = true;
+    for (int j = ld; j < static_cast<int>(kTableScan); ++j)
+        if (writes_scan(insts[j], fam_writes ? fam_writes[j] : 0u, ri)) m.index_live = false;
+    m.byte_index = l.amount == 0;
     int first = tdef >= 0 ? std::min(ld, tdef) : ld;
     if (first > 0 && insts[first].kind == Kind::add_sub_imm) --first;
     m.count = scan_bound(code, br_pc - 4u * (kTableScan - static_cast<unsigned>(ld)),
-                         kTableBoundScan + static_cast<unsigned>(ld - first), ri);
-    if (l.amount == 0) m.count = (m.count + 7) / 8;   // a byte-offset bound
+                         kTableBoundScan + static_cast<unsigned>(ld - first), ri, nullptr, nullptr, &m.compared);
+    if (m.byte_index) m.count = (m.count + 7) / 8;   // a byte-offset bound
     return m.count <= kMaxTableEntries;   // 0: sized from the contents (build_plan)
 }
 
@@ -685,9 +715,10 @@ bool match_table(std::uint64_t br_pc, unsigned rn, const CodeSource& code, Table
     // register is unmodified until the BR: e_table_branch checks wI < count AND
     // xN == target_k, so any non-zero upper 32 bits in xI safely take the exact
     // fallback. This keeps wide-span Clang/LLVM switches compact and in-region.
-    bool by_target = l.shift != 2 && l.shift != 3;
+    m.index_live = true;
     for (int j = ld; j < static_cast<int>(kTableScan); ++j)
-        if (writes_scan(insts[j], fam_writes[j], ri)) by_target = true;
+        if (writes_scan(insts[j], fam_writes[j], ri)) m.index_live = false;
+    bool by_target = (l.shift != 2 && l.shift != 3) || !m.index_live;
     // The table address: ADR xT (or ADRP+ADD) before the load, xT unchanged in
     // between; or, with no writer in the window, set up further back.
     int tdef = -1;
@@ -1365,12 +1396,22 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         std::uint8_t rshift, sub_stride;
     };
     thread_local std::vector<FoundShadow> found_shadows;
+    // Switches too wide for a host table (Plan::wide_switches).
+    struct FoundWide {
+        std::uint64_t br_pc;
+        std::int8_t index;            // -1: not usable at the BR
+        std::uint8_t rshift;
+        WideSwitch info;
+    };
+    thread_local std::vector<FoundWide> found_wide;
     found_shadows.clear();
+    found_wide.clear();
     found_tables.clear();
     found_pcs.clear();
     plan.tables.clear();
     plan.table_pcs.clear();
     plan.table_targets.clear();
+    plan.wide_switches.clear();
     constexpr unsigned kTableRegionScale = 4;
     constexpr unsigned kTableRegionMax = 16384;
     std::size_t insn_limit = max_insts;
@@ -1550,14 +1591,24 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                         // the next pointer is separated by a large gap. Target
                         // dispatch still checks the loaded PC and falls back
                         // to the normal lookup for any omitted case.
+                        // A compare against the entry count (Go's switches)
+                        // leaves no doubt about the size: there, a cluster of
+                        // under half the entries is only the first few cases,
+                        // and the whole table is kept.
+                        const bool sized = m.compared && m.index_live && !overrides.no_wide_switch;
+                        unsigned cluster = 0;   // entries before the first large gap (0: none)
                         std::uint64_t lo = pc, hi = pc;
                         for (std::uint64_t t = 0; k < limit; ++k) {
                             if (!table_target(code, m, k, t) || (t & 3) != 0 || !code.read(t, tbl_word)) break;
-                            if (k >= 2 && hi - lo <= kInlineCaseSpan &&
-                                ((t > hi && t - hi > kInlineCaseSpan) || (t < lo && lo - t > kInlineCaseSpan))) break;
+                            if (cluster == 0 && k >= 2 && hi - lo <= kInlineCaseSpan &&
+                                ((t > hi && t - hi > kInlineCaseSpan) || (t < lo && lo - t > kInlineCaseSpan))) {
+                                cluster = k;
+                                if (!sized) break;
+                            }
                             lo = std::min(lo, t);
                             hi = std::max(hi, t);
                         }
+                        if (cluster != 0 && (k != m.count || cluster * 2 >= m.count)) k = cluster;
                         m.count = k >= 2 ? k : 0;
                         if (trace_tables && m.count == 0)
                             std::fprintf(stderr, "table: br %llx: label table without code entries\n", static_cast<unsigned long long>(pc));
@@ -1592,49 +1643,44 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                             found_pcs.resize(first);
                             break;
                         }
-                        if (m.by_target) {   // the dense host table spans the aligned case pcs
-                            std::uint64_t lo_t = ~0ULL, hi_t = 0;
-                            for (unsigned k = 0; k < m.count; ++k) {
-                                const auto t = found_pcs[first + k];
-                                if ((t & 3) != 0) continue;
-                                lo_t = std::min(lo_t, t);
-                                hi_t = std::max(hi_t, t);
-                            }
-                            if (lo_t > hi_t || hi_t - lo_t >= kMaxTargetSpan) {
-                                if (trace_tables)
-                                    std::fprintf(stderr, "table: br %llx: cases span too far\n", static_cast<unsigned long long>(pc));
-                                found_pcs.resize(first);
-                                break;
-                            }
+                        thread_local std::vector<std::uint64_t> uniq_cases;
+                        uniq_cases.clear();
+                        uniq_cases.reserve(m.count);
+                        for (unsigned k = 0; k < m.count; ++k)
+                            if (const auto t = found_pcs[first + k]; (t & 3) == 0) uniq_cases.push_back(t);
+                        std::sort(uniq_cases.begin(), uniq_cases.end());
+                        uniq_cases.erase(std::unique(uniq_cases.begin(), uniq_cases.end()), uniq_cases.end());
+                        const std::uint64_t case_span = uniq_cases.empty() ? 0 : uniq_cases.back() - uniq_cases.front();
+                        // Large interpreter switches can recur in many regions.
+                        // A table plus one linkable exit per distinct handler
+                        // costs several KiB each time. Such a switch goes through
+                        // the thread's table shadow (WideSwitch), or, with
+                        // nowideswitch, is an ordinary BR on the computed guest PC.
+                        // Small target sets and compact in-region loops still
+                        // benefit from the table, even with many repeated entries.
+                        const bool wide = case_span > kInlineCaseSpan;
+                        const bool many = wide && uniq_cases.size() > kMaxWideCaseExits;
+                        // by_target: the dense host table spans the aligned case pcs.
+                        const bool too_far = m.by_target && (uniq_cases.empty() || case_span >= kMaxTargetSpan);
+                        const bool shadowed = m.index_live && !overrides.no_wide_switch;
+                        if (too_far || (many && !overrides.table_exits && (!m.by_target || shadowed))) {
+                            if (trace_tables)
+                                std::fprintf(stderr, "table: br %llx: %zu handlers over %llu bytes: %s\n",
+                                             static_cast<unsigned long long>(pc), uniq_cases.size(),
+                                             static_cast<unsigned long long>(case_span),
+                                             shadowed ? "table shadow" : "no host table");
+                            // Without its index at the BR (the load overwrote it) a switch
+                            // with this many handlers still skips the inline cache.
+                            if (!overrides.no_wide_switch && !uniq_cases.empty() && (m.index_live || many))
+                                found_wide.push_back({pc, static_cast<std::int8_t>(m.index_live ? m.index_reg : -1),
+                                                      static_cast<std::uint8_t>(m.byte_index ? 3 : 0),
+                                                      {m.table, m.count, static_cast<std::uint32_t>(uniq_cases.size())}});
+                            found_pcs.resize(first);
+                            break;
                         }
                         found_tables.push_back({pc, first, m.count, m.index_reg, m.by_target, m.straight_bound,
                                                 m.need_zext32, m.table_reg, m.table, m.bound_pc});
                         if (overrides.table_exits) break;   // every entry a linkable direct exit (cases are own regions)
-                        std::uint64_t lo_case = ~0ULL, hi_case = 0;
-                        thread_local std::vector<std::uint64_t> uniq_cases;
-                        uniq_cases.clear();
-                        uniq_cases.reserve(m.count);
-                        for (unsigned k = 0; k < m.count; ++k) {
-                            const auto t = found_pcs[first + k];
-                            if ((t & 3) != 0) continue;
-                            lo_case = std::min(lo_case, t);
-                            hi_case = std::max(hi_case, t);
-                            uniq_cases.push_back(t);
-                        }
-                        std::sort(uniq_cases.begin(), uniq_cases.end());
-                        uniq_cases.erase(std::unique(uniq_cases.begin(), uniq_cases.end()), uniq_cases.end());
-                        // Large interpreter switches can recur in many regions.
-                        // A table plus one linkable exit per distinct handler
-                        // costs several KiB each time. For a wide indexed switch
-                        // use the ordinary BR lookup on the computed guest PC.
-                        // Small target sets and compact in-region loops still
-                        // benefit from the table, even with many repeated entries.
-                        const bool wide = lo_case <= hi_case && hi_case - lo_case > kInlineCaseSpan;
-                        if (!m.by_target && wide && uniq_cases.size() > kMaxWideCaseExits) {
-                            found_tables.pop_back();
-                            found_pcs.resize(first);
-                            break;
-                        }
                         std::uint64_t max_case_gap = 0;
                         for (std::size_t k = 1; k < uniq_cases.size(); ++k)
                             max_case_gap = std::max(max_case_gap, uniq_cases[k] - uniq_cases[k - 1]);
@@ -1840,6 +1886,18 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         pi.shadow_rshift = fs.rshift;
         pi.shadow_sub_stride = fs.sub_stride;
     }
+    for (const auto& fw : found_wide) {   // over a shadow found for the same load (its key is a register)
+        const auto br = find_index(fw.br_pc);
+        if (br < 0) continue;
+        auto& pi = plan.insts[static_cast<std::size_t>(br)];
+        pi.wide_switch = static_cast<std::int16_t>(plan.wide_switches.size());
+        plan.wide_switches.push_back(fw.info);
+        pi.shadow_base = -1;
+        pi.shadow_index = fw.index;
+        pi.shadow_index32 = false;   // only the slot bits are used
+        pi.shadow_rshift = fw.rshift;
+        pi.shadow_sub_stride = 0;
+    }
 
     thread_local std::vector<BackEdge> backward;
     backward.clear();
@@ -1992,7 +2050,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     // tables, computed gotos) keeps them live.
     const bool br_flags_dead = !strict_flags && (core::codegen_p2_knob_bits() & core::knob_br_flags_dead) != 0;
     const auto br_live = [&](std::int32_t i) {
-        if (!br_flags_dead || plan.insts[i].table >= 0) return true;
+        if (!br_flags_dead || plan.insts[i].table >= 0 || plan.insts[i].wide_switch >= 0) return true;
         for (std::int32_t j = i; j >= 0; --j) {
             if (plan.insts[j].inst.kind == Kind::adr) return true;
             if (plan.insts[j].leader) break;

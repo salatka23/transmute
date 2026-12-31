@@ -32,6 +32,9 @@
 // the shifted form's operands inline.
 #include "fx/translator/emit_neon_internal.hpp"
 
+#include <algorithm>
+#include <bit>
+#include <climits>
 #include <cstdlib>
 #include <string>
 
@@ -164,13 +167,51 @@ bool modified_immediate_value(std::uint32_t w, Value& value) {
     return true;
 }
 
+// VEX-aware move/extract helpers so AVX hosts stay cleanly in VEX space.
+void emit_vmovd_to_gpr(x64::Assembler& a, bool avx, Gp d, Xmm s) {
+    if (avx) a.vex_rr({1, 1, 0x7e, false}, false, x64::id(s), 0, x64::id(d));
+    else a.movd(d, s);
+}
+void emit_vmovd_from_gpr(x64::Assembler& a, bool avx, Xmm d, Gp s) {
+    if (avx) a.vex_rr({1, 1, 0x6e, false}, false, x64::id(d), 0, x64::id(s));
+    else a.movd(d, s);
+}
+void emit_vmovq_to_gpr(x64::Assembler& a, bool avx, Gp d, Xmm s) {
+    if (avx) a.vex_rr({1, 1, 0x7e, true}, false, x64::id(s), 0, x64::id(d));
+    else a.movq(d, s);
+}
+void emit_vpmovmskb(x64::Assembler& a, bool avx, Gp d, Xmm s) {
+    if (avx) a.vex_rr({1, 1, 0xd7, false}, false, x64::id(d), 0, x64::id(s));
+    else a.pmovmskb(d, s);
+}
+void emit_vmovmskps(x64::Assembler& a, bool avx, Gp d, Xmm s) {
+    if (avx) a.vex_rr({0, 1, 0x50, false}, false, x64::id(d), 0, x64::id(s));
+    else a.movmskps(d, s);
+}
+void emit_vmovdqu_load(x64::Assembler& a, bool avx, Xmm d, const Mem& m) {
+    if (avx) a.vex_rm({2, 1, 0x6f, false}, false, x64::id(d), 0, m);
+    else a.movdqu(d, m);
+}
+void emit_vmovdqu_store(x64::Assembler& a, bool avx, const Mem& m, Xmm s) {
+    if (avx) a.vex_rm({2, 1, 0x7f, false}, false, x64::id(s), 0, m);
+    else a.movdqu(m, s);
+}
+void emit_vmovups_load(x64::Assembler& a, bool avx, Xmm d, const Mem& m) {
+    if (avx) a.vex_rm({0, 1, 0x10, false}, false, x64::id(d), 0, m);
+    else a.movups(d, m);
+}
+void emit_vmovups_store(x64::Assembler& a, bool avx, const Mem& m, Xmm s) {
+    if (avx) a.vex_rm({0, 1, 0x11, false}, false, x64::id(s), 0, m);
+    else a.movups(m, s);
+}
+
 // t = (src == value) per 32-bit lane (all ones / zeros), src in a register or memory.
 void lanes_equal(V& v, Xmm t, const Src& src, const Value& value) {
     if (!src.is_mem) {
         v.op(op::pcmpeqd, t, src.reg, v.k(Const128{value.lo, value.hi}));
         return;
     }
-    v.a.movdqa(t, v.k(Const128{value.lo, value.hi}));
+    v.un(op::movdqa, t, v.k(Const128{value.lo, value.hi}));
     v.op(op::pcmpeqd, t, t, src.mem);
 }
 
@@ -380,7 +421,7 @@ void mask_fact_check(EmitContext& ctx, Xmm reg, bool in_reg, const Mem& slot, co
     src.reg = reg;
     src.mem = slot;
     lanes_equal(v, t, src, value);
-    as.pmovmskb(r, t);
+    emit_vpmovmskb(as, v.avx, r, t);
     as.lea(32, r, x64::ptr(r, 1));
     as.mov(16, flag, r);
     flush_instruction_constants(as);
@@ -407,7 +448,7 @@ void tbl_derive(EmitContext& ctx, Xmm src, unsigned kind, const Mem& out) {
         v.op(op::psubb, t, src, splat8(static_cast<std::uint8_t>(16 * kind)));
         v.op(op::paddusb, t, t, splat8(0x70));
     }
-    as.movdqu(out, t);
+    emit_vmovdqu_store(as, v.avx, out, t);
     flush_instruction_constants(as);
 }
 
@@ -511,7 +552,7 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
             v.not_(t0, x);
             x = t0;
         }
-        a.movmskps(out, x);
+        emit_vmovmskps(a, v.avx, out, x);
     };
 
     if (!exact) {
@@ -526,7 +567,7 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
                 if (inline_counts) v.pand(t0, t0, t1);
                 else v.mov(t0, t1);
             }
-            a.movmskps(guard, t0);
+            emit_vmovmskps(a, v.avx, guard, t0);
             if (counter != Gp::none) a.lea(64, counter, x64::ptr(counter, -15));
             else a.cmp(32, guard, 15);
         }
@@ -543,7 +584,7 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
             short_form();
             a.bind(done);
             if (!drop_vd) {
-                a.movd(dst, out);   // every source is consumed
+                emit_vmovd_from_gpr(a, v.avx, dst, out);   // every source is consumed
                 ctx.note_vec_zero_above(m.rd, 32);
             }
 
@@ -576,10 +617,10 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
                 };
                 as->bind(cold);
                 if (!weighted) {
-                    as->movups(vspill(28), ct0);
-                    as->movups(vspill(29), ct1);
+                    emit_vmovups_store(*as, true, vspill(28), ct0);
+                    emit_vmovups_store(*as, true, vspill(29), ct1);
                 }
-                if (!use_dst) as->movups(vspill(30), ct2);
+                if (!use_dst) emit_vmovups_store(*as, true, vspill(30), ct2);
 
                 if (ushr) {
                     as->vex_rr({1, 1, 0x72, false}, false, 2, x64::id(ct2), x64::id(n));   // vpsrld ct2, n, 31
@@ -591,7 +632,7 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
                 }
                 if (!weighted) {
                     Xmm c = ct1;
-                    if (counts.is_mem) as->movdqu(c, counts.mem);
+                    if (counts.is_mem) emit_vmovdqu_load(*as, true, c, counts.mem);
                     else c = counts.reg;
                     as->vex_rr({1, 1, 0x72, false}, false, 6, x64::id(ct1), x64::id(c));     // vpslld ct1, c, 24
                     as->db(24);
@@ -604,12 +645,12 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
                 }
                 as->vex_rr({1, 2, 0x02, false}, false, x64::id(ct2), x64::id(ct2), x64::id(ct2));   // vphaddd
                 as->vex_rr({1, 2, 0x02, false}, false, x64::id(ct2), x64::id(ct2), x64::id(ct2));   // vphaddd
-                as->movd(out, ct2);
+                emit_vmovd_to_gpr(*as, true, out, ct2);
 
-                if (!use_dst) as->movups(ct2, vspill(30));
+                if (!use_dst) emit_vmovups_load(*as, true, ct2, vspill(30));
                 if (!weighted) {
-                    as->movups(ct1, vspill(29));
-                    as->movups(ct0, vspill(28));
+                    emit_vmovups_load(*as, true, ct1, vspill(29));
+                    emit_vmovups_load(*as, true, ct0, vspill(28));
                 }
                 as->jmp(done);
             });
@@ -622,7 +663,7 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
         if (m.ushr) v.psrld(t2, n, 31);
         else v.op(m.inv ? op::pandn : op::pand, t2, n, mask);
         Xmm c = t1;   // signed low bytes of the counts
-        if (counts.is_mem) a.movdqu(c, counts.mem);
+        if (counts.is_mem) emit_vmovdqu_load(a, v.avx, c, counts.mem);
         else c = counts.reg;
         v.pslld(t1, c, 24);
         v.psrad(t1, t1, 24);
@@ -632,14 +673,14 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
         v.por(t2, t2, t0);                          // count 0: x | x
         v.op(op::phaddd, t2, t2, t2);
         v.op(op::phaddd, t2, t2, t2);
-        a.movd(out, t2);
+        emit_vmovd_to_gpr(a, v.avx, out, t2);
         a.jmp_short(done);
         a.bind(fast);
     }
     short_form();
     a.bind(done);
     if (!drop_vd) {
-        a.movd(dst, out);   // every source is consumed
+        emit_vmovd_from_gpr(a, v.avx, dst, out);   // every source is consumed
         ctx.note_vec_zero_above(m.rd, 32);
     }
     return consumed;
@@ -668,15 +709,15 @@ unsigned emit_mask_count(EmitContext& ctx, std::span<const std::uint32_t> words)
         v.op(op::pandn, t, t, Const128{rep8(0x80), 0});
         v.op(op::psadbw, t, t, Const128{0, 0});
         v.psrld(t, t, 7);
-        v.a.movd(out, t);
+        emit_vmovd_to_gpr(v.a, v.avx, out, t);
         v.a.lea(32, out, x64::ptr(out, -8));
     } else {
-        v.a.pmovmskb(out, t);
+        emit_vpmovmskb(v.a, v.avx, out, t);
         v.a.popcnt(32, out, out);
         v.a.neg(32, out);
     }
     if (!drop_vd) {
-        v.a.movd(d, out);
+        emit_vmovd_from_gpr(v.a, v.avx, d, out);
         ctx.note_vec_zero_above(m.rd, 32);
     }
     return m.consumed;
@@ -693,8 +734,602 @@ unsigned emit_addv_extract(EmitContext& ctx, std::span<const std::uint32_t> word
     const Gp out = ctx.write_gpr(words[1] & 31u);
     const Xmm t = v.temp();
     hsum32(v, t, n);
-    v.a.movd(out, t);
+    emit_vmovd_to_gpr(v.a, v.avx, out, t);
     return 2;
+}
+
+// ARM64 64-bit logical bitmask immediate decoder (AND/ANDS/TST X-forms).
+bool decode_bitmask64(std::uint32_t w, std::uint64_t& mask) {
+    const unsigned n = (w >> 22) & 1u;
+    const unsigned immr = (w >> 16) & 0x3fu;
+    const unsigned imms = (w >> 10) & 0x3fu;
+    const unsigned pattern = (n << 6) | (~imms & 0x3fu);
+    if (pattern == 0) return false;
+    const unsigned len = static_cast<unsigned>(std::bit_width(pattern)) - 1;
+    if (len < 1 || len > 6u) return false;
+    const unsigned esize = 1u << len;
+    const unsigned levels = esize - 1;
+    const unsigned s = imms & levels, r = immr & levels;
+    if (s == levels) return false;
+    const std::uint64_t emask = esize == 64 ? ~0ULL : (1ULL << esize) - 1;
+    const std::uint64_t welem = (s + 1 == 64) ? ~0ULL : (1ULL << (s + 1)) - 1;
+    const std::uint64_t elem = r == 0 ? welem : (((welem >> r) | (welem << (esize - r))) & emask);
+    std::uint64_t result = 0;
+    for (unsigned b = 0; b < 64u; b += esize) result |= elem << b;
+    mask = result;
+    return true;
+}
+
+// Conservative straight-line A64 decoder for pure, non-faulting, non-branching
+// GPR instructions. Used only to prove a GPR or NZCV is overwritten before any
+// read, fault, branch, or region exit inside `words` (which never crosses a
+// branch target / leader).
+struct PureGprOp {
+    std::uint32_t read_mask{};
+    std::uint32_t write_mask{};
+    bool reads_flags{};
+    bool writes_flags{};
+    bool foldable{};   // non-flag ADD/SUB or MOVZ/MOVN that core may fold into a following load
+};
+
+bool decode_pure_gpr(std::uint32_t w, PureGprOp& op) {
+    op = {};
+    const unsigned rd = w & 31u;
+    const unsigned rn = (w >> 5) & 31u;
+    const unsigned rm = (w >> 16) & 31u;
+    const bool sf = ((w >> 31) & 1u) != 0;
+
+    // Move wide immediate: MOVN (opc=0), MOVZ (opc=2), MOVK (opc=3; reads Rd).
+    if ((w & 0x1f800000u) == 0x12800000u) {
+        const unsigned opc = (w >> 29) & 3u;
+        const unsigned hw = (w >> 21) & 3u;
+        if (opc == 1u || (!sf && (hw & 2u))) return false;
+        if (rd < 31u) {
+            op.write_mask = 1u << rd;
+            if (opc == 3u) op.read_mask = 1u << rd;
+        }
+        op.foldable = true;
+        return true;
+    }
+    // Add/subtract immediate: ADD/ADDS/SUB/SUBS.
+    if ((w & 0x1f800000u) == 0x11000000u) {
+        const bool s = ((w >> 29) & 1u) != 0;
+        if (rn < 31u) op.read_mask = 1u << rn;
+        if (rd < 31u) op.write_mask = 1u << rd;
+        op.writes_flags = s;
+        op.foldable = !s;
+        return true;
+    }
+    // Add/subtract shifted register: ADD/ADDS/SUB/SUBS.
+    if ((w & 0x1f200000u) == 0x0b000000u) {
+        const unsigned shift = (w >> 22) & 3u;
+        const unsigned imm6 = (w >> 10) & 0x3fu;
+        if (shift == 3u || (!sf && (imm6 & 0x20u))) return false;
+        const bool s = ((w >> 29) & 1u) != 0;
+        if (rn < 31u) op.read_mask |= 1u << rn;
+        if (rm < 31u) op.read_mask |= 1u << rm;
+        if (rd < 31u) op.write_mask = 1u << rd;
+        op.writes_flags = s;
+        op.foldable = !s;
+        return true;
+    }
+    // Logical immediate: AND/ORR/EOR/ANDS (validate bitmask encoding).
+    if ((w & 0x1f800000u) == 0x12000000u) {
+        const bool n = ((w >> 22) & 1u) != 0;
+        std::uint64_t dummy = 0;
+        if ((!sf && n) || !decode_bitmask64(w, dummy)) return false;
+        const unsigned opc = (w >> 29) & 3u;
+        if (rn < 31u) op.read_mask = 1u << rn;
+        if (rd < 31u) op.write_mask = 1u << rd;
+        op.writes_flags = opc == 3u;
+        return true;
+    }
+    // Logical shifted register: AND/BIC/ORR/ORN/EOR/EON/ANDS/BICS.
+    if ((w & 0x1f000000u) == 0x0a000000u) {
+        const unsigned imm6 = (w >> 10) & 0x3fu;
+        if (!sf && (imm6 & 0x20u)) return false;
+        const unsigned opc = (w >> 29) & 3u;
+        if (rn < 31u) op.read_mask |= 1u << rn;
+        if (rm < 31u) op.read_mask |= 1u << rm;
+        if (rd < 31u) op.write_mask = 1u << rd;
+        op.writes_flags = opc == 3u;
+        return true;
+    }
+    // Data-processing 1-source: RBIT, REV16, REV32/REV, CLZ, CLS.
+    if ((w & 0x7fff0000u) == 0x5ac00000u) {
+        const unsigned opcode = (w >> 10) & 0x3fu;
+        if (opcode > 5u || (opcode == 3u && !sf)) return false;
+        if (rn < 31u) op.read_mask = 1u << rn;
+        if (rd < 31u) op.write_mask = 1u << rd;
+        return true;
+    }
+    // Scalar FP-to-GPR move: FMOV Wd, Sn / FMOV Xd, Dn.
+    if ((w & 0xfffffc00u) == 0x1e260000u || (w & 0xfffffc00u) == 0x9e660000u) {
+        if (rd < 31u) op.write_mask = 1u << rd;
+        return true;
+    }
+    return false;
+}
+
+bool is_known_non_faulting_or_branch(std::uint32_t w) {
+    PureGprOp next{};
+    if (decode_pure_gpr(w, next)) return true;
+    if ((w & 0xfc000000u) == 0x14000000u) return true;   // B #imm
+    if ((w & 0xff000010u) == 0x54000000u) return true;   // B.cond #imm
+    if ((w & 0x7e000000u) == 0x34000000u) return true;   // CBZ / CBNZ
+    if ((w & 0x7e000000u) == 0x36000000u) return true;   // TBZ / TBNZ
+    return false;
+}
+
+bool gpr_dead_in_block(std::span<const std::uint32_t> words, unsigned start, unsigned reg) {
+    if (reg >= 31u || start >= words.size()) return false;
+    const std::uint32_t bit = 1u << reg;
+    const unsigned lim = static_cast<unsigned>(std::min<std::size_t>(words.size(), start + 16u));
+    for (unsigned k = start; k < lim; ++k) {
+        PureGprOp op{};
+        if (!decode_pure_gpr(words[k], op)) return false;
+        if (op.read_mask & bit) return false;
+        if (op.write_mask & bit) {
+            if (op.foldable && !(k + 1u < words.size() && is_known_non_faulting_or_branch(words[k + 1u])))
+                return false;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool flags_dead_in_block(std::span<const std::uint32_t> words, unsigned start) {
+    if (start >= words.size()) return false;
+    const unsigned lim = static_cast<unsigned>(std::min<std::size_t>(words.size(), start + 16u));
+    for (unsigned k = start; k < lim; ++k) {
+        PureGprOp op{};
+        if (!decode_pure_gpr(words[k], op)) return false;
+        if (op.reads_flags) return false;
+        if (op.writes_flags) return true;
+    }
+    return false;
+}
+
+// True when NZCV produced on the hot zero path is overwritten before any read,
+// fault, or exit: either directly in straight-line code, or after pure non-flag
+// ops and a B.NE (which is never taken when ZF==1, falling straight through to
+// a non-leader block that overwrites NZCV; the cold non-zero path sets exact CF).
+bool flags_dead_or_zf_only(std::span<const std::uint32_t> words, unsigned start) {
+    if (start >= words.size()) return false;
+    const unsigned lim = static_cast<unsigned>(std::min<std::size_t>(words.size(), start + 16u));
+    for (unsigned k = start; k < lim; ++k) {
+        if (k + 1u < words.size() && (words[k] & 0xff00001fu) == 0x54000001u)
+            return flags_dead_in_block(words, k + 1u);
+        PureGprOp op{};
+        if (!decode_pure_gpr(words[k], op)) return false;
+        if (op.reads_flags) return false;
+        if (op.writes_flags) return true;
+    }
+    return false;
+}
+
+// Rust memchr / packedpair / teddy NEON 4-bit-per-byte movemask idiom:
+//   [CMEQ Vc1.16B, Va1, Vb1; CMEQ Vc2.16B, Va2, Vb2; (AND|ORR) Vc.16B, Vc1, Vc2 |
+//    AND  Vc.16B, Va.16B, Vb.16B | CMEQ Vc.16B, Va.16B, Vb.16B]
+//   SHRN  Vd.8B, Vn.8H, #4
+//   FMOV  Xd, Dd                 (or UMOV Xd, Vd.D[0])
+//   [TST  Xd, #imm64 | ANDS Xd2, Xd, #imm64 | AND Xd2, Xd, #imm64 |
+//    TST  Xd, Xd     | CMP  Xd, #0          | peeked CBZ/CBNZ/TST on Xd]
+//
+// In search loops (ripgrep), the input vector is all-zero on 99.9% of
+// iterations:
+//  * For single or dual CMEQ.16B [+ AND/ORR] + SHRN + FMOV [+ tail], every
+//    byte of Vc is 0x00 or 0xFF, so VPMOVMSKB out32, Vc; TEST out32, out32;
+//    JNE cold leaves exact out = 0, exact Vd = 0 (when Vc aliases Vd), and
+//    exact EFLAGS (ZF=1, SF=0, CF=0, OF=0) with zero dead zero-path clears.
+//  * For AND.16B (with Vc dead or overwritten by Vd) + SHRN + FMOV [+ tail],
+//    VPTEST Va, Vb; JNE cold skips VPAND, VPSRLW, VPSHUFB, VMOVQ and MOVABS
+//    on the hot path for arbitrary 128-bit inputs (including Teddy masks).
+//  * For standalone SHRN + FMOV [+ tail], VPTEST Vn, Vn; JNE cold short-circuits
+//    all-zero chunks identically (skipping VPXOR when Vd == Vn, and skipping
+//    dead GPR/flag clears when proven overwritten before any observation).
+// Any non-zero input jumps to the exact cold path, preserving bit-exact Vd,
+// Xd, Xd2 and NZCV for every possible 128-bit vector.
+unsigned emit_shrn_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    if (!neon_on(neon_no_mask_fusion) || words.size() < 2) return 0;
+    V v(ctx);
+    if (!v.avx) return 0;
+
+    enum class Prefix : std::uint8_t { none, and16, cmeq16, cmeq2_and16, cmeq2_orr16 };
+    enum class Tail : std::uint8_t { none, tst_imm, ands_imm, and_imm, tst_self, cmp_zero, peek_test };
+
+    struct Match {
+        Prefix prefix{Prefix::none};
+        Tail tail{Tail::none};
+        unsigned p_vc{}, p_va{}, p_vb{};
+        unsigned p_vc1{}, p_vc2{}, p_va2{}, p_vb2{};
+        unsigned vd{}, vn{}, xd{}, xd2{31};
+        unsigned consumed{};
+        std::uint64_t imm64{};
+    };
+
+    const auto is_xd_test_or_cbz = [](std::uint32_t wt, unsigned xd) -> bool {
+        if ((wt & 0xfe00001fu) == (0xb4000000u | xd)) return true;                     // CBZ / CBNZ Xd
+        if ((wt & 0xff80001fu) == 0xf200001fu && ((wt >> 5) & 31u) == xd) return true; // TST Xd, #imm
+        if ((wt & 0xffe0fc1fu) == 0xea00001fu && ((wt >> 5) & 31u) == xd && ((wt >> 16) & 31u) == xd) return true;
+        if (wt == (0xf100001fu | (xd << 5))) return true;                              // CMP Xd, #0
+        return false;
+    };
+
+    const auto try_match = [&](Prefix prefix, Match& m) -> bool {
+        const bool is_cmeq2 = prefix == Prefix::cmeq2_and16 || prefix == Prefix::cmeq2_orr16;
+        const unsigned shrn_idx = is_cmeq2 ? 3u : (prefix == Prefix::none ? 0u : 1u);
+        if (words.size() < shrn_idx + 2u) return false;
+        const auto ws = words[shrn_idx];
+        if ((ws & 0xfffffc00u) != 0x0f0c8400u) return false;   // SHRN Vd.8B, Vn.8H, #4
+        const unsigned vd = ws & 31u, vn = (ws >> 5) & 31u;
+        m.p_vc1 = m.p_vc2 = m.p_va2 = m.p_vb2 = 0u;
+        if (is_cmeq2) {
+            const auto w0 = words[0], w1 = words[1], w2 = words[2];
+            if ((w0 & 0xffe0fc00u) != 0x6e208c00u || (w1 & 0xffe0fc00u) != 0x6e208c00u) return false;
+            const std::uint32_t comb = prefix == Prefix::cmeq2_and16 ? 0x4e201c00u : 0x4ea01c00u;
+            if ((w2 & 0xffe0fc00u) != comb) return false;
+            const unsigned vc1 = w0 & 31u, va1 = (w0 >> 5) & 31u, vb1 = (w0 >> 16) & 31u;
+            const unsigned vc2 = w1 & 31u, va2 = (w1 >> 5) & 31u, vb2 = (w1 >> 16) & 31u;
+            const unsigned vc = w2 & 31u, vca = (w2 >> 5) & 31u, vcb = (w2 >> 16) & 31u;
+            if (vc1 == vc2 || va2 == vc1 || vb2 == vc1) return false;
+            if (!((vca == vc1 && vcb == vc2) || (vca == vc2 && vcb == vc1))) return false;
+            if (vn != vc) return false;
+            m.p_vc = vc;
+            m.p_vc1 = vc1;
+            m.p_va = va1;
+            m.p_vb = vb1;
+            m.p_vc2 = vc2;
+            m.p_va2 = va2;
+            m.p_vb2 = vb2;
+        } else if (prefix != Prefix::none) {
+            const auto wp = words[0];
+            if (prefix == Prefix::and16 && (wp & 0xffe0fc00u) != 0x4e201c00u) return false;
+            if (prefix == Prefix::cmeq16 && (wp & 0xffe0fc00u) != 0x6e208c00u) return false;
+            const unsigned vc = wp & 31u;
+            if (vn != vc) return false;
+            m.p_vc = vc;
+            m.p_va = (wp >> 5) & 31u;
+            m.p_vb = (wp >> 16) & 31u;
+        }
+        const auto wf = words[shrn_idx + 1u];
+        const bool is_fmov = (wf & 0xfffffc00u) == 0x9e660000u;   // FMOV Xd, Dd
+        const bool is_umov = (wf & 0xfffffc00u) == 0x4e083c00u;   // UMOV Xd, Vd.D[0]
+        if ((!is_fmov && !is_umov) || ((wf >> 5) & 31u) != vd) return false;
+        const unsigned xd = wf & 31u;
+        if (xd >= 31u) return false;
+
+        m.prefix = prefix;
+        m.vd = vd;
+        m.vn = vn;
+        m.xd = xd;
+        m.xd2 = 31u;
+        m.tail = Tail::none;
+        m.consumed = shrn_idx + 2u;
+        m.imm64 = 0;
+
+        const unsigned tail_idx = shrn_idx + 2u;
+        const bool flags_live = ctx.host_flags_live();
+        if (words.size() > tail_idx) {
+            const auto wt = words[tail_idx];
+            std::uint64_t mask = 0;
+            if ((wt & 0xff80001fu) == 0xf200001fu && ((wt >> 5) & 31u) == xd && decode_bitmask64(wt, mask)) {
+                m.tail = Tail::tst_imm;
+                m.imm64 = mask;
+                m.consumed = tail_idx + 1u;
+            } else if ((wt & 0xff800000u) == 0xf2000000u && ((wt >> 5) & 31u) == xd && (wt & 31u) < 31u &&
+                       decode_bitmask64(wt, mask)) {
+                m.tail = Tail::ands_imm;
+                m.xd2 = wt & 31u;
+                m.imm64 = mask;
+                m.consumed = tail_idx + 1u;
+            } else if (!flags_live && (wt & 0xff800000u) == 0x92000000u && ((wt >> 5) & 31u) == xd &&
+                       (wt & 31u) < 31u && decode_bitmask64(wt, mask)) {
+                m.tail = Tail::and_imm;
+                m.xd2 = wt & 31u;
+                m.imm64 = mask;
+                m.consumed = tail_idx + 1u;
+            } else if ((wt & 0xffe0fc1fu) == 0xea00001fu && ((wt >> 5) & 31u) == xd && ((wt >> 16) & 31u) == xd) {
+                m.tail = Tail::tst_self;
+                m.consumed = tail_idx + 1u;
+            } else if (wt == (0xf100001fu | (xd << 5))) {
+                m.tail = Tail::cmp_zero;
+                m.consumed = tail_idx + 1u;
+            } else if (!flags_live) {
+                // Peek up to 4 instructions ahead for CBZ/CBNZ/TST on Xd (LLVM
+                // often schedules a pointer ADD between FMOV and CBNZ/TST).
+                const unsigned lim = static_cast<unsigned>(std::min<std::size_t>(words.size(), tail_idx + 4u));
+                for (unsigned k = tail_idx; k < lim; ++k) {
+                    if (is_xd_test_or_cbz(words[k], xd)) {
+                        m.tail = Tail::peek_test;
+                        break;
+                    }
+                }
+            }
+        }
+        if ((prefix == Prefix::and16 || is_cmeq2) && m.p_vc != vd && !ctx.vec_dead_after(m.consumed, m.p_vc))
+            return false;
+        if (m.tail == Tail::none && (prefix != Prefix::none || !ctx.vec_dead_after(m.consumed, vd))) return false;
+        if (is_cmeq2) {
+            // Ensure all unpinned operands + scratch temps fit without overflowing
+            // the scratch XMM pool and forcing a region retry. Each commutative
+            // CMEQ pair loads at most one unpinned source (the second stays in
+            // memory via vsrc() unless a free register is spare).
+            const bool pair1_need = !ctx.vec_pinned(m.p_va) && !ctx.vec_pinned(m.p_vb);
+            const bool pair2_shared =
+                m.p_va2 == m.p_va || m.p_va2 == m.p_vb || m.p_vb2 == m.p_va || m.p_vb2 == m.p_vb;
+            const bool pair2_need = !pair2_shared && !ctx.vec_pinned(m.p_va2) && !ctx.vec_pinned(m.p_vb2);
+            const bool drop_vd_chk = ctx.vec_dead_after(m.consumed, vd);
+            const bool keep1_chk = m.p_vc != m.p_vc1 && vd != m.p_vc1 && !ctx.vec_dead_after(m.consumed, m.p_vc1);
+            const bool keep2_chk = m.p_vc != m.p_vc2 && vd != m.p_vc2 && !ctx.vec_dead_after(m.consumed, m.p_vc2);
+            unsigned need_xmm = (pair1_need ? 1u : 0u) + (pair2_need ? 1u : 0u);
+            if (!drop_vd_chk && !ctx.vec_pinned(vd)) ++need_xmm;
+            if (keep1_chk && !ctx.vec_pinned(m.p_vc1)) ++need_xmm;
+            if (keep2_chk && !ctx.vec_pinned(m.p_vc2)) ++need_xmm;
+            if (drop_vd_chk) need_xmm += (!keep1_chk && !keep2_chk) ? 2u : 1u;
+            else if (!keep1_chk || !keep2_chk) ++need_xmm;
+            if (need_xmm > ctx.vec_scratch_avail()) return false;
+        }
+        return true;
+    };
+
+    Match m;
+    if (!try_match(Prefix::cmeq2_and16, m) && !try_match(Prefix::cmeq2_orr16, m) &&
+        !try_match(Prefix::and16, m) && !try_match(Prefix::cmeq16, m) && !try_match(Prefix::none, m))
+        return 0;
+
+    static const Const128 kTruncate0 =
+        bytes_const({0, 2, 4, 6, 8, 10, 12, 14, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80});
+    auto& a = v.a;
+    const bool drop_vd = ctx.vec_dead_after(m.consumed, m.vd);
+    const bool is_cmeq2 = m.prefix == Prefix::cmeq2_and16 || m.prefix == Prefix::cmeq2_orr16;
+
+    // 2-word SHRN.8B #4 + FMOV with dead Vd and no following test/branch:
+    // flag-free narrowing extract directly into Xd without writing Vd.
+    if (m.tail == Tail::none) {
+        const Xmm n = ctx.read_vec(m.vn);
+        const Xmm t = v.temp();
+        const Gp out = ctx.write_gpr(m.xd);
+        v.psrlw(t, n, 4);
+        v.pshufb(t, t, kTruncate0);
+        emit_vmovq_to_gpr(a, true, out, t);
+        return m.consumed;
+    }
+
+    const bool sets_flags =
+        m.tail == Tail::tst_imm || m.tail == Tail::ands_imm || m.tail == Tail::tst_self || m.tail == Tail::cmp_zero;
+    if (!sets_flags) ctx.clobber_host_flags();
+
+    const bool defer = ctx.can_defer_cold();
+    const bool write_and = m.tail == Tail::ands_imm || m.tail == Tail::and_imm;
+    const bool drop_xd = m.tail != Tail::peek_test && gpr_dead_in_block(words, m.consumed, m.xd);
+    const bool drop_xd2 = write_and && (m.xd2 == m.xd ? drop_xd : gpr_dead_in_block(words, m.consumed, m.xd2));
+    const bool effective_write_and = write_and && !drop_xd2;
+    const bool need_tail_imm = m.tail == Tail::tst_imm || m.tail == Tail::ands_imm || effective_write_and;
+    const bool imm_fits32 = !need_tail_imm || (static_cast<std::int64_t>(m.imm64) >= INT32_MIN &&
+                                               static_cast<std::int64_t>(m.imm64) <= INT32_MAX);
+    const bool need_imm_gpr = need_tail_imm && !imm_fits32;
+    const bool drop_vc = m.prefix == Prefix::none || m.p_vc == m.vd || ctx.vec_dead_after(m.consumed, m.p_vc);
+    const bool keep_vc1 =
+        is_cmeq2 && m.p_vc != m.p_vc1 && m.vd != m.p_vc1 && !ctx.vec_dead_after(m.consumed, m.p_vc1);
+    const bool keep_vc2 =
+        is_cmeq2 && m.p_vc != m.p_vc2 && m.vd != m.p_vc2 && !ctx.vec_dead_after(m.consumed, m.p_vc2);
+
+    // Rule 5: allocate every operand and temp before the first label.
+    Xmm n_reg{}, a_reg{}, a2_reg{};
+    Src b_src{}, b2_src{};
+    if (m.prefix == Prefix::none) {
+        n_reg = ctx.read_vec(m.vn);
+    } else {
+        const auto ops1 = bin_operands(ctx, source(ctx, m.p_va), source(ctx, m.p_vb), true);
+        a_reg = ops1.first;
+        b_src = ops1.second;
+        if (is_cmeq2) {
+            const auto ops2 = bin_operands(ctx, source(ctx, m.p_va2), source(ctx, m.p_vb2), true);
+            a2_reg = ops2.first;
+            b2_src = ops2.second;
+        }
+    }
+    Xmm vc_reg{}, vc1_reg{}, vc2_reg{};
+    if (m.prefix == Prefix::cmeq16) {
+        if (!drop_vc) vc_reg = ctx.write_vec(m.p_vc);
+        else if (drop_vd) vc_reg = ctx.temp_vec();
+    }
+    const Xmm dst = drop_vd ? Xmm{} : ctx.write_vec(m.vd);
+    if (m.prefix == Prefix::cmeq16 && drop_vc && !drop_vd) {
+        vc_reg = dst;
+    } else if (is_cmeq2) {
+        const auto aliases_cmeq2 = [&](Xmm r) { return r == a2_reg || (!b2_src.is_mem && r == b2_src.reg); };
+        if (keep_vc1) vc1_reg = ctx.write_vec(m.p_vc1);
+        else if (!drop_vd && !aliases_cmeq2(dst)) vc1_reg = dst;
+        else vc1_reg = ctx.temp_vec();
+
+        if (keep_vc2) vc2_reg = ctx.write_vec(m.p_vc2);
+        else if (!drop_vd && vc1_reg != dst) vc2_reg = dst;
+        else vc2_reg = ctx.temp_vec();
+
+        if (!drop_vd) vc_reg = dst;
+        else if (!keep_vc1) vc_reg = vc1_reg;
+        else if (!keep_vc2) vc_reg = vc2_reg;
+        else vc_reg = ctx.temp_vec();
+    }
+
+    const Gp out = drop_xd ? ctx.temp_gpr() : ctx.write_gpr(m.xd);
+    const Gp out2 = effective_write_and ? (m.xd2 == m.xd ? out : ctx.write_gpr(m.xd2)) : Gp::none;
+
+    // Pick cold scratch XMM (only needed when Vd is dead and no temp XMM is owned).
+    const bool reuse_dst = !drop_vd;
+    const bool reuse_temp_vc = !reuse_dst && ((m.prefix == Prefix::cmeq16 && drop_vc) || is_cmeq2);
+    bool spill_ct0 = false;
+    Xmm ct0{};
+    if (reuse_dst) {
+        ct0 = dst;
+    } else if (reuse_temp_vc) {
+        ct0 = vc_reg;
+    } else if (!defer) {
+        ct0 = ctx.temp_vec();
+    } else {
+        std::uint32_t used = 0;
+        if (m.prefix == Prefix::none) {
+            used |= 1u << x64::id(n_reg);
+        } else {
+            used |= 1u << x64::id(a_reg);
+            if (!b_src.is_mem) used |= 1u << x64::id(b_src.reg);
+            if (m.prefix == Prefix::cmeq16) used |= 1u << x64::id(vc_reg);
+        }
+        for (unsigned r = 0; r < 16; ++r) {
+            if (!((used >> r) & 1u)) {
+                ct0 = x64::xmm(r);
+                break;
+            }
+        }
+        spill_ct0 = true;
+    }
+
+    Gp cgpr = Gp::none;
+    if (need_imm_gpr) {
+        if (!defer) {
+            cgpr = ctx.temp_gpr();
+        } else {
+            for (const Gp cand : {Gp::rax, Gp::rcx, Gp::rdx}) {
+                if (cand != out && cand != out2) {
+                    cgpr = cand;
+                    break;
+                }
+            }
+        }
+    }
+
+    const Mem k_trunc = v.k(kTruncate0);
+    const auto cold = a.new_label(), done = a.new_label();
+
+    // Hot path: short-circuit all-zero chunks without VPSRLW/VPSHUFB/VMOVQ/MOVABS.
+    if (is_cmeq2) {
+        v.op(op::pcmpeqb, vc1_reg, a_reg, b_src, true);
+        v.op(op::pcmpeqb, vc2_reg, a2_reg, b2_src, true);
+        v.op(m.prefix == Prefix::cmeq2_and16 ? op::pand : op::por, vc_reg, vc1_reg, vc2_reg, true);
+        emit_vpmovmskb(a, true, out, vc_reg);
+        a.test(32, out, out);
+        if (defer) a.jcc(x64::Cond::ne, cold);
+        else a.jcc_short(x64::Cond::ne, cold);
+        if (effective_write_and && out2 != out) a.xor_(32, out2, out2);
+    } else if (m.prefix == Prefix::cmeq16) {
+        v.op(op::pcmpeqb, vc_reg, a_reg, b_src, true);
+        emit_vpmovmskb(a, true, out, vc_reg);
+        a.test(32, out, out);
+        if (defer) a.jcc(x64::Cond::ne, cold);
+        else a.jcc_short(x64::Cond::ne, cold);
+        if (effective_write_and && out2 != out) a.xor_(32, out2, out2);
+        if (!drop_vd && dst != vc_reg)
+            a.vex_rr({1, 1, 0xef, false}, false, x64::id(dst), x64::id(dst), x64::id(dst));
+    } else {
+        if (m.prefix == Prefix::and16) {
+            if (b_src.is_mem) a.vex_rm({1, 2, 0x17, false}, false, x64::id(a_reg), 0, b_src.mem);
+            else a.vex_rr({1, 2, 0x17, false}, false, x64::id(a_reg), 0, x64::id(b_src.reg));
+        } else {
+            a.vex_rr({1, 2, 0x17, false}, false, x64::id(n_reg), 0, x64::id(n_reg));
+        }
+        if (defer) a.jcc(x64::Cond::ne, cold);
+        else a.jcc_short(x64::Cond::ne, cold);
+        bool flags_cleared = false;
+        if (!drop_xd) {
+            a.xor_(32, out, out);
+            flags_cleared = true;
+        }
+        if (effective_write_and && out2 != out) {
+            a.xor_(32, out2, out2);
+            flags_cleared = true;
+        }
+        if (sets_flags && !flags_cleared && !flags_dead_or_zf_only(words, m.consumed))
+            a.xor_(32, out, out);
+        if (!drop_vd && (m.prefix != Prefix::none || dst != n_reg))
+            a.vex_rr({1, 1, 0xef, false}, false, x64::id(dst), x64::id(dst), x64::id(dst));
+    }
+
+    auto* const as = &a;
+    const Prefix prefix = m.prefix;
+    const Tail tail = m.tail;
+    const std::uint64_t imm64 = m.imm64;
+    const Xmm shrn_src = (prefix == Prefix::cmeq16 || is_cmeq2) ? vc_reg : n_reg;
+    const auto emit_cold = [=]() {
+        const auto vspill = [](unsigned slot) {
+            return x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, vspill) + 16u * slot));
+        };
+        as->bind(cold);
+        if (spill_ct0) emit_vmovups_store(*as, true, vspill(31), ct0);
+        if (prefix == Prefix::and16) {
+            if (b_src.is_mem) as->vex_rm({1, 1, 0xdb, false}, false, x64::id(ct0), x64::id(a_reg), b_src.mem);
+            else as->vex_rr({1, 1, 0xdb, false}, false, x64::id(ct0), x64::id(a_reg), x64::id(b_src.reg));
+            as->vex_rr({1, 1, 0x71, false}, false, 2, x64::id(ct0), x64::id(ct0));
+            as->db(4);
+        } else {
+            as->vex_rr({1, 1, 0x71, false}, false, 2, x64::id(ct0), x64::id(shrn_src));
+            as->db(4);
+        }
+        as->vex_rm({1, 2, 0x00, false}, false, x64::id(ct0), x64::id(ct0), k_trunc);
+        emit_vmovq_to_gpr(*as, true, out, ct0);
+        if (spill_ct0) emit_vmovups_load(*as, true, ct0, vspill(31));
+
+        switch (tail) {
+        case Tail::tst_self:
+            as->test(64, out, out);
+            break;
+        case Tail::cmp_zero:
+            as->cmp(64, out, 0);
+            break;
+        case Tail::tst_imm:
+            if (imm_fits32) {
+                as->test(64, out, static_cast<std::int32_t>(imm64));
+            } else {
+                if (defer) as->mov(64, vspill(30), cgpr);
+                as->mov_imm64(cgpr, imm64);
+                as->test(64, out, cgpr);
+                if (defer) as->mov(64, cgpr, vspill(30));
+            }
+            break;
+        case Tail::ands_imm:
+        case Tail::and_imm:
+            if (effective_write_and) {
+                if (out2 != out) as->mov(64, out2, out);
+                if (imm_fits32) {
+                    as->and_(64, out2, static_cast<std::int32_t>(imm64));
+                } else {
+                    if (defer) as->mov(64, vspill(30), cgpr);
+                    as->mov_imm64(cgpr, imm64);
+                    as->and_(64, out2, cgpr);
+                    if (defer) as->mov(64, cgpr, vspill(30));
+                }
+            } else if (tail == Tail::ands_imm) {
+                if (imm_fits32) {
+                    as->test(64, out, static_cast<std::int32_t>(imm64));
+                } else {
+                    if (defer) as->mov(64, vspill(30), cgpr);
+                    as->mov_imm64(cgpr, imm64);
+                    as->test(64, out, cgpr);
+                    if (defer) as->mov(64, cgpr, vspill(30));
+                }
+            }
+            break;
+        default:
+            break;
+        }
+    };
+
+    if (defer) {
+        a.bind(done);
+        ctx.defer_cold([=]() {
+            emit_cold();
+            as->jmp(done);
+        });
+    } else {
+        a.jmp_short(done);
+        emit_cold();
+        a.bind(done);
+    }
+
+    if (!drop_vd) ctx.note_vec_zero_above(m.vd, 64);
+    if (sets_flags) ctx.set_flags(tail == Tail::cmp_zero ? FlagsProducer::sub : FlagsProducer::logic);
+    return m.consumed;
 }
 
 // SQXTN|SQXTUN Vd.4H, Vn.4S + SQXTN2|SQXTUN2 Vd.8H, Vm.4S (or .8B/.16B from
@@ -721,6 +1356,7 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
     if (const auto n = emit_movemask(ctx, words)) return n;
     if (const auto n = emit_mask_count(ctx, words)) return n;
     if (const auto n = emit_addv_extract(ctx, words)) return n;
+    if (const auto n = emit_shrn_movemask(ctx, words)) return n;
     return emit_narrow_pair(ctx, words);
 }
 

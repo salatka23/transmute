@@ -64,10 +64,58 @@ unsigned narrow_facts(unsigned bits, bool sign) {
     return (bits <= 32 ? ext_zero32 : 0u) | (bits <= 31 ? ext_sign32 : 0u);
 }
 
-bool known_constant_at(const Plan& plan, std::int32_t index, unsigned g, std::uint64_t& value, unsigned depth) {
-    if (g >= 31 || depth > 4) return false;
-    const auto j = last_writer(plan, index, g);
-    if (j < 0) return false;
+// Walks backward from before `index` across straight-line instructions and
+// proven acyclic single-predecessor block edges. Returns the writer instruction
+// index (>= 0) if found; otherwise returns -1 and, if the walk stopped at an
+// acyclic multi-predecessor merge leader, sets `merge_leader` to it.
+std::int32_t find_writer_or_merge(const Plan& plan, std::int32_t index, unsigned g, std::int32_t& merge_leader) {
+    merge_leader = -1;
+    const auto bit = 1u << g;
+    std::int32_t cur = index;
+    for (std::int32_t steps = 0; cur > 0 && steps < kScanBack; ++steps) {
+        const auto& pc = plan.insts[static_cast<std::size_t>(cur)];
+        std::int32_t prev = cur - 1;
+        if (pc.leader) {
+            if (pc.entry) return -1;
+            if (pc.preds != 1) {
+                if (!pc.back_target && pc.preds >= 2 && pc.first_pred >= 0 && pc.first_pred < cur)
+                    merge_leader = cur;
+                return -1;
+            }
+            if (pc.first_pred < 0 || pc.first_pred >= cur) return -1;
+            prev = pc.first_pred;
+        }
+        const auto& pj = plan.insts[static_cast<std::size_t>(prev)];
+        if (pj.flow == Flow::interpret || pj.flow == Flow::call || pj.flow == Flow::svc || pj.conservative_writes)
+            return -1;
+        if (pj.writes & bit) return prev;
+        cur = prev;
+    }
+    return -1;
+}
+
+bool collect_acyclic_preds(const Plan& plan, std::int32_t leader, std::int32_t (&preds)[4], unsigned& count) {
+    count = 0;
+    if (leader <= 0) return false;
+    const auto& pl = plan.insts[static_cast<std::size_t>(leader)];
+    if (!pl.leader || pl.entry || pl.back_target || pl.preds < 2 || pl.first_pred < 0 || pl.first_pred >= leader)
+        return false;
+    if (leader - pl.first_pred > kScanBack) return false;
+    for (std::int32_t p = pl.first_pred; p < leader; ++p) {
+        const auto& pp = plan.insts[static_cast<std::size_t>(p)];
+        if (pp.table >= 0) return false;
+        if (pp.fall == leader || pp.taken == leader) {
+            if (count >= 4) return false;
+            preds[count++] = p;
+        }
+    }
+    return count >= 2;
+}
+
+bool known_constant_at(const Plan& plan, std::int32_t index, unsigned g, std::uint64_t& value, unsigned depth);
+
+bool known_constant_from_writer(const Plan& plan, std::int32_t j, unsigned g, std::uint64_t& value, unsigned depth) {
+    if (j < 0 || g >= 31 || depth > 4) return false;
     const auto& d = plan.insts[static_cast<std::size_t>(j)].inst;
     const auto mask = ones(d.sf ? 64 : 32);
     if (d.kind == Kind::move_wide) {
@@ -88,8 +136,128 @@ bool known_constant_at(const Plan& plan, std::int32_t index, unsigned g, std::ui
         value = static_cast<std::uint64_t>(d.imm) & mask;
         return true;
     }
-    if (d.kind == Kind::logic_shift && d.op == 1 && d.rn == 31 && d.rm == 31 && !d.invert) {
-        value = 0;   // MOV Wd, WZR or MOV Xd, XZR
+    if (d.kind == Kind::logic_shift && d.op == 1 && d.rn == 31 && !d.invert && d.amount == 0) {
+        if (d.rm == 31) {
+            value = 0;   // MOV Wd, WZR or MOV Xd, XZR
+            return true;
+        }
+        std::uint64_t prev = 0;
+        if (known_constant_at(plan, j, d.rm, prev, depth + 1)) {
+            value = prev & mask;
+            return true;
+        }
+    }
+    if (d.kind == Kind::add_sub_imm && d.rn < 31) {   // ADD/SUB Xd, Xn, #imm (never SP)
+        std::uint64_t prev = 0;
+        if (known_constant_at(plan, j, d.rn, prev, depth + 1)) {
+            const auto imm = static_cast<std::uint64_t>(d.imm);
+            value = (d.op ? (prev - imm) : (prev + imm)) & mask;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool known_constant_after(const Plan& plan, std::int32_t pred, unsigned g, std::uint64_t& value, unsigned depth) {
+    const auto& pp = plan.insts[static_cast<std::size_t>(pred)];
+    if (pp.flow == Flow::interpret || pp.flow == Flow::call || pp.flow == Flow::svc || pp.conservative_writes)
+        return false;
+    if (pp.writes & (1u << g)) return known_constant_from_writer(plan, pred, g, value, depth);
+    return known_constant_at(plan, pred, g, value, depth);
+}
+
+bool known_constant_at(const Plan& plan, std::int32_t index, unsigned g, std::uint64_t& value, unsigned depth) {
+    if (g >= 31 || depth > 4) return false;
+    std::int32_t merge_leader = -1;
+    const auto j = find_writer_or_merge(plan, index, g, merge_leader);
+    if (j >= 0) return known_constant_from_writer(plan, j, g, value, depth);
+    if (merge_leader > 0 && depth < 3) {
+        std::int32_t preds[4]{};
+        unsigned count = 0;
+        if (!collect_acyclic_preds(plan, merge_leader, preds, count)) return false;
+        std::uint64_t common = 0;
+        if (!known_constant_after(plan, preds[0], g, common, depth + 1)) return false;
+        for (unsigned k = 1; k < count; ++k) {
+            std::uint64_t other = 0;
+            if (!known_constant_after(plan, preds[k], g, other, depth + 1) || other != common) return false;
+        }
+        value = common;
+        return true;
+    }
+    return false;
+}
+
+// True when `j` is an ADR/ADRP into `g` whose write e_adr folds away into
+// `j + 1` (ADD Xd, Xg, #lo12 with Xd != Xg and dead_after(j + 1, g)).
+// Queries strictly after `j + 1` must not treat `g` as holding `j`'s address.
+bool adr_folded_away(const Plan& plan, std::int32_t j, std::int32_t query_index, unsigned g) {
+    if (query_index <= j + 1) return false;
+    const auto n = static_cast<std::int32_t>(plan.insts.size());
+    if (j + 1 >= n) return false;
+    const auto& pj = plan.insts[static_cast<std::size_t>(j)];
+    const auto& nxt = plan.insts[static_cast<std::size_t>(j) + 1];
+    const auto& b = nxt.inst;
+    return !nxt.leader && nxt.pc == pj.pc + 4 && b.kind == Kind::add_sub_imm && b.op == 0 && !b.s && b.sf &&
+           b.rn == g && b.rd != 31 && b.rd != g && isel_on(isel_no_fold) && dead_after(plan, j + 1, g);
+}
+
+bool known_adr_at(const Plan& plan, std::int32_t index, unsigned g, std::uint64_t& value, unsigned depth,
+                  bool allow_merge = true);
+
+// Tracks pure relocatable ADR/ADRP (+ ADD/SUB #imm / register MOV) values
+// across a block, proven single-predecessor edges, and (when `allow_merge` is
+// true) unanimous acyclic merges. Never tracks loads (so mutable GOT loads are
+// never cached).
+bool known_adr_from_writer(const Plan& plan, std::int32_t j, std::int32_t query_index, unsigned g,
+                           std::uint64_t& value, unsigned depth, bool allow_merge) {
+    if (j < 0 || g >= 31 || depth > 4) return false;
+    const auto& d = plan.insts[static_cast<std::size_t>(j)].inst;
+    if (d.kind == Kind::adr && d.rd == g) {
+        if (adr_folded_away(plan, j, query_index, g)) return false;
+        value = static_cast<std::uint64_t>(d.imm);
+        return true;
+    }
+    if (d.kind == Kind::add_sub_imm && d.sf && !d.s && d.rd == g && d.rn < 31) {
+        std::uint64_t base = 0;
+        if (!known_adr_at(plan, j, d.rn, base, depth + 1, allow_merge)) return false;
+        const auto imm = static_cast<std::uint64_t>(d.imm);
+        value = d.op ? (base - imm) : (base + imm);
+        return true;
+    }
+    if (d.kind == Kind::logic_shift && d.sf && d.op == 1 && !d.invert && d.amount == 0 &&
+        d.rd == g && d.rn == 31 && d.rm < 31) {
+        return known_adr_at(plan, j, d.rm, value, depth + 1, allow_merge);
+    }
+    return false;
+}
+
+bool known_adr_after(const Plan& plan, std::int32_t pred, std::int32_t query_index, unsigned g,
+                     std::uint64_t& value, unsigned depth, bool allow_merge) {
+    const auto& pp = plan.insts[static_cast<std::size_t>(pred)];
+    if (pp.flow == Flow::interpret || pp.flow == Flow::call || pp.flow == Flow::svc || pp.conservative_writes)
+        return false;
+    if (pp.writes & (1u << g)) return known_adr_from_writer(plan, pred, query_index, g, value, depth, allow_merge);
+    return known_adr_at(plan, pred, g, value, depth, allow_merge);
+}
+
+bool known_adr_at(const Plan& plan, std::int32_t index, unsigned g, std::uint64_t& value, unsigned depth,
+                  bool allow_merge) {
+    if (g >= 31 || depth > 4) return false;
+    std::int32_t merge_leader = -1;
+    const auto j = find_writer_or_merge(plan, index, g, merge_leader);
+    if (j >= 0) return known_adr_from_writer(plan, j, index, g, value, depth, allow_merge);
+    if (allow_merge && merge_leader > 0 && depth < 3) {
+        std::int32_t preds[4]{};
+        unsigned count = 0;
+        if (!collect_acyclic_preds(plan, merge_leader, preds, count)) return false;
+        std::uint64_t common = 0;
+        if (!known_adr_after(plan, preds[0], index, g, common, depth + 1, allow_merge)) return false;
+        for (unsigned k = 1; k < count; ++k) {
+            std::uint64_t other = 0;
+            if (!known_adr_after(plan, preds[k], index, g, other, depth + 1, allow_merge) || other != common)
+                return false;
+        }
+        value = common;
         return true;
     }
     return false;
@@ -146,14 +314,8 @@ std::uint32_t codegen_p2_knob_bits() {
 }
 
 std::int32_t last_writer(const Plan& plan, std::int32_t index, unsigned g) {
-    const auto bit = 1u << g;
-    for (std::int32_t j = index - 1; j >= 0 && index - j <= kScanBack; --j) {
-        if (plan.insts[static_cast<std::size_t>(j) + 1].leader) return -1;   // j + 1 starts the block
-        const auto& pj = plan.insts[static_cast<std::size_t>(j)];
-        if (pj.flow == Flow::interpret || pj.conservative_writes) return -1;
-        if (pj.writes & bit) return j;
-    }
-    return -1;
+    std::int32_t merge_leader = -1;
+    return find_writer_or_merge(plan, index, g, merge_leader);
 }
 
 unsigned ext_facts(const Plan& plan, std::int32_t index, unsigned g) {
@@ -181,11 +343,11 @@ unsigned ext_facts(const Plan& plan, std::int32_t index, unsigned g) {
         if (d.op == 0 || d.op == 3)   // AND: no bit above the mask's highest
             return narrow_facts(64u - static_cast<unsigned>(std::countl_zero(imm)), false);
         std::uint64_t v = 0;
-        return known_constant_at(plan, j + 1, g, v, 0) ? value_facts(v) : 0u;
+        return known_constant_from_writer(plan, j, g, v, 0) ? value_facts(v) : 0u;
     }
     case Kind::move_wide: {
         std::uint64_t v = 0;
-        if (known_constant_at(plan, j + 1, g, v, 0)) return value_facts(v);
+        if (known_constant_from_writer(plan, j, g, v, 0)) return value_facts(v);
         return d.sf ? 0u : ext_zero32;
     }
     case Kind::bitfield: {
@@ -1327,6 +1489,66 @@ unsigned RegionEmitter::e_adr(const PlanInst& pi) {
             consumed = 2;
         }
     }
+    // Reuse a proven relocatable ADR/ADRP value across the block, single-pred
+    // edges, or unanimous acyclic merges (never GOT loads). Module-relative
+    // deltas are AOT relocation-invariant, so mov/lea avoids 10-byte movabs
+    // and fixup entries without sacrificing relocatability.
+    // Safety against write-back dead-store elimination and pin lending:
+    //  - Never elide writing `rd` unless `rd` physically holds `value` right now
+    //    in a live host register (and for unpinned `rd`, always route through
+    //    `dst(rd)` so `gc_.dirty` / write-through memory is updated!).
+    //  - For any dead register (not in `s_.olive_in[index_]`, including `rd`
+    //    itself), never cross a merge (reconcile_cache may reload from stale
+    //    memory) and never read a pinned register that is lent in any block.
+    if (rd < 31 && isel_on(isel_no_fold)) {
+        std::uint64_t ever_lent = 0;
+        for (const auto l : s_.lent) ever_lent |= l;
+        const std::uint64_t live_in =
+            dead_on_ && index_ >= 0 && static_cast<std::size_t>(index_) < s_.olive_in.size()
+                ? s_.olive_in[static_cast<std::size_t>(index_)]
+                : ~0ULL;
+        unsigned best_g = 31;
+        std::int64_t best_delta = 0;
+        int best_rank = 4;   // 0: delta==0, 1: |delta|<=127, 2: in-place rd, 3: disp32
+        constexpr std::int64_t kMaxAdrDelta = 0x0fffffffLL;
+        for (unsigned g = 0; g < 31; ++g) {
+            const bool is_pin = pinned(g);
+            if (!is_pin && cached_gpr(g) == Gp::none) continue;
+            const bool is_live = ((live_in >> g) & 1u) != 0;
+            if (is_pin && !is_live && ((ever_lent >> g) & 1u) != 0) continue;
+            std::uint64_t src_val = 0;
+            if (!known_adr_at(plan_, index_, g, src_val, 0, is_live)) continue;
+            const std::int64_t delta = static_cast<std::int64_t>(value - src_val);
+            if (delta < -kMaxAdrDelta || delta > kMaxAdrDelta) continue;
+            const int rank = delta == 0 ? 0 : (delta >= -128 && delta <= 127 ? 1 : (g == rd ? 2 : 3));
+            if (rank < best_rank || (rank == best_rank && g == rd)) {
+                best_rank = rank;
+                best_g = g;
+                best_delta = delta;
+                if (rank == 0 && g == rd) break;
+            }
+        }
+        if (best_g < 31) {
+            const Gp src_h = pinned(best_g) ? pin(best_g) : cached_gpr(best_g);
+            if (best_g == rd && (pinned(rd) || reusable_gpr(rd) == src_h)) {
+                // Calling dst(rd) for unpinned rd re-marks `src_h` dirty (or
+                // writes through) with zero instructions emitted when delta == 0.
+                const Gp t = dst(rd);
+                if (best_delta != 0) a_.lea(64, t, ptr(t, static_cast<std::int32_t>(best_delta)));
+                return consumed;
+            }
+            const Gp sr = pinned(best_g) ? pin(best_g) : borrow_gpr(best_g);
+            if (sr != Gp::none) {
+                const Gp t = dst(rd);
+                if (best_delta == 0) {
+                    if (t != sr) a_.mov(64, t, sr);
+                } else {
+                    a_.lea(64, t, ptr(sr, static_cast<std::int32_t>(best_delta)));
+                }
+                return consumed;
+            }
+        }
+    }
     const auto t = dst(rd);
     fixup_imm64(t, value);
     return consumed;
@@ -2258,12 +2480,13 @@ unsigned RegionEmitter::e_csel(const Inst& d) {
             }
         }
     }
-    const auto dd = dst(d.rd);
     if (d.cond >= 14) {
+        const auto dd = dst(d.rd);
         load(bits, dd, n);
         return 1;
     }
     if (d.op == 1 && n.is_zero() && m.is_zero() && !pair) {   // CSET
+        const auto dd = dst(d.rd);
         a_.mov_imm(dd, 0);
         const auto c = condition(d.cond);
         a_.setcc(x64::invert(c), dd);
@@ -2275,6 +2498,7 @@ unsigned RegionEmitter::e_csel(const Inst& d) {
         return 1;
     }
     if (d.op == 2 && n.is_zero() && m.is_zero() && !pair) {   // CSETM
+        const auto dd = dst(d.rd);
         const auto t = alloc();
         a_.mov_imm(dd, 0);
         mov_literal(t, ones(bits));
@@ -2287,16 +2511,133 @@ unsigned RegionEmitter::e_csel(const Inst& d) {
         }
         return 1;
     }
+    // Claim an unpinned guest's own cached host register in-place so CSEL/CSINC
+    // with Rd == Rm or Rd == Rn updates the register directly without a mov.
+    const auto reuse_own_cached = [&](unsigned g) -> Gp {
+        if (!codegen_on(knob_no_gpr_reuse) || family_mode_ || !cur_ || !may_cache()) return Gp::none;
+        if (g >= 31 || pinned(g) || pending_gpr_count_ >= std::size(pending_gpr_)) return Gp::none;
+        const auto h = gc_.host[g];
+        if (h < 0) return Gp::none;
+        const auto uh = static_cast<unsigned>(h);
+        const auto r = x64::gp(uh);
+        if (!is_free(r) || galias_of_[uh] != 0) return Gp::none;
+        free_gpr_ &= ~(1u << uh);
+        note_write(g);
+        pending_gpr_[pending_gpr_count_++] = {static_cast<std::uint8_t>(g), r};
+        return r;
+    };
+    const auto emit_cmov_val = [&](Cond c, Gp dest, const Val& v, Gp zr) {
+        if (v.is_zero()) a_.cmov(c, bits, dest, zr);
+        else if (v.is_reg()) a_.cmov(c, bits, dest, v.r);
+        else if (const auto h = cached_gpr(v.g); h != Gp::none) a_.cmov(c, bits, dest, h);
+        else a_.cmov(c, bits, dest, gmem(v.g));
+    };
+
+    // Pure CSEL with identical operands (CSEL Xd, Xn, Xn, cond): always Rn.
+    if (!pair && d.op == 0 && d.rn == d.rm) {
+        if (bool_reader_ == index_) {
+            bool_reader_ = -1;
+            bool_in_slot_ = false;
+            flags_ = FlagsState::ctx;
+        }
+        if (d.rd == 31) return 1;
+        if (d.rd == d.rn) {
+            if (const Gp dd = pinned(d.rd) ? dst(d.rd) : reuse_own_cached(d.rd); dd != Gp::none) {
+                if (bits == 32) a_.mov(32, dd, dd);
+                return 1;
+            }
+        }
+        const auto dd = dst(d.rd);
+        if (n.is_zero()) a_.mov_imm(dd, 0);
+        else load(bits, dd, n);
+        return 1;
+    }
+
+    Gp dd = Gp::none;
+    bool dd_holds_n = false;
+    bool dd_holds_m = false;
+    if (!pair && d.rd < 31) {
+        if (pinned(d.rd)) {
+            dd = dst(d.rd);
+            dd_holds_n = d.rd == d.rn;
+            dd_holds_m = d.rd == d.rm;
+        } else if (d.rd == d.rm || d.rd == d.rn) {
+            if (const Gp r = reuse_own_cached(d.rd); r != Gp::none) {
+                dd = r;
+                dd_holds_n = d.rd == d.rn;
+                dd_holds_m = d.rd == d.rm;
+            }
+        } else if (d.rn != d.rm) {
+            // Hand off a dead cached source: prefer Rm (in-place for CSEL,
+            // CSINC, CSINV and CSNEG), else Rn for pure CSEL (invert cond).
+            if (const Gp rm_r = handoff_dead_src(d.rd, d.rm); rm_r != Gp::none) {
+                dd = rm_r;
+                dd_holds_m = true;
+            } else if (d.op == 0) {
+                if (const Gp rn_r = handoff_dead_src(d.rd, d.rn); rn_r != Gp::none) {
+                    dd = rn_r;
+                    dd_holds_n = true;
+                }
+            }
+        }
+    }
+    if (dd == Gp::none) {
+        dd = dst(d.rd);
+        dd_holds_n = n.is_reg() && n.r == dd;
+        dd_holds_m = m.is_reg() && m.r == dd;
+    }
+
+    // Fast non-pair CSEL paths: eliminate extra moves and scratch registers by
+    // keeping Rn or Rm in `dd` (or zeroing `dd` when Rn == XZR) and inverting
+    // the condition when `dd` holds Rn. (32-bit x86 cmov unconditionally
+    // zeroes bits 63..32 of `dd`, even when the condition is false.)
+    if (!pair && d.op == 0) {
+        if (dd_holds_n) {
+            Gp zr = Gp::none;
+            if (m.is_zero()) {
+                zr = alloc();
+                a_.mov_imm(zr, 0);
+            }
+            const auto c = x64::invert(condition(d.cond));
+            emit_cmov_val(c, dd, m, zr);
+            return 1;
+        }
+        if (dd_holds_m) {
+            Gp zr = Gp::none;
+            if (n.is_zero()) {
+                zr = alloc();
+                a_.mov_imm(zr, 0);
+            }
+            const auto c = condition(d.cond);
+            emit_cmov_val(c, dd, n, zr);
+            return 1;
+        }
+        if (n.is_zero()) {
+            a_.mov_imm(dd, 0);
+            const auto c = x64::invert(condition(d.cond));
+            if (!m.is_zero()) emit_cmov_val(c, dd, m, Gp::none);
+            return 1;
+        }
+    }
+
     // x = else-value f(m)
-    const bool dd_is_n = n.is_reg() && n.r == dd;
+    const bool dd_is_n = dd_holds_n;
     const Gp x = dd_is_n ? alloc() : dd;
     switch (d.op) {
     case 0:
-        if (m.is_zero()) a_.mov_imm(x, 0);
-        else load(bits, x, m);
+        if (dd_holds_m) {
+            if (x != dd) a_.mov(bits, x, dd);
+            else if (bits == 32 && pair) a_.mov(32, x, dd);
+        } else if (m.is_zero()) {
+            a_.mov_imm(x, 0);
+        } else {
+            load(bits, x, m);
+        }
         break;
     case 1:
-        if (m.is_zero()) {
+        if (dd_holds_m) {
+            a_.lea(bits, x, ptr(dd, 1));
+        } else if (m.is_zero()) {
             a_.mov_imm(x, 1);
         } else {
             const auto mv = resolve(m);   // a cached source needs no copy
@@ -2309,6 +2650,11 @@ unsigned RegionEmitter::e_csel(const Inst& d) {
         }
         break;
     case 2:
+        if (dd_holds_m) {
+            if (x != dd) a_.mov(bits, x, dd);
+            a_.not_(bits, x);
+            break;
+        }
         if (m.is_zero() && isel_on(isel_no_srcreg)) {   // ~XZR: all ones
             mov_literal(x, ones(bits));
             break;
@@ -2318,6 +2664,12 @@ unsigned RegionEmitter::e_csel(const Inst& d) {
         a_.not_(bits, x);
         break;
     default:
+        if (dd_holds_m) {
+            if (x != dd) a_.mov(bits, x, dd);
+            a_.not_(bits, x);
+            a_.lea(bits, x, ptr(x, 1));
+            break;
+        }
         if (m.is_zero() && isel_on(isel_no_srcreg)) {   // -XZR: zero
             a_.mov_imm(x, 0);
             break;
@@ -2365,10 +2717,7 @@ unsigned RegionEmitter::e_csel(const Inst& d) {
         a_.mov_imm(zr, 0);
     }
     const auto c = condition(d.cond);
-    if (n.is_zero()) a_.cmov(c, bits, x, zr);
-    else if (n.is_reg()) a_.cmov(c, bits, x, n.r);
-    else if (const auto h = cached_gpr(n.g); h != Gp::none) a_.cmov(c, bits, x, h);
-    else a_.cmov(c, bits, x, gmem(n.g));
+    emit_cmov_val(c, x, n, zr);
     return 1;
 }
 

@@ -1,12 +1,18 @@
 #include "fx/cache/format.hpp"
 
 #include "fx/cache/cache_internal.hpp"
+#include "fx/common/cpu_features.hpp"
+
+#include <immintrin.h>
 
 #include <algorithm>
 #include <cstdlib>
 #include <limits>
 
 namespace transmute::fx::cachefmt {
+
+const std::uint32_t kFormatVersion = cpu_features().aes ? kAesFormatVersion : 7;
+
 namespace {
 
 constexpr std::uint64_t P1 = 0x9E3779B185EBCA87ULL;
@@ -34,6 +40,49 @@ inline std::uint64_t round(std::uint64_t acc, std::uint64_t input) noexcept {
 inline std::uint64_t merge_round(std::uint64_t acc, std::uint64_t value) noexcept {
     acc ^= round(0, value);
     return acc * P1 + P4;
+}
+
+// Format 8 uses AESENC as a fast mixing instruction for a non-cryptographic
+// checksum. Feed the block as the round key, then diffuse it before the
+// next block. Independent lanes hide the latency on large host-code records.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("aes")))
+#endif
+inline __m128i mix_block(__m128i state, __m128i block) noexcept {
+    return _mm_aesenc_si128(_mm_aesenc_si128(state, block), _mm_setzero_si128());
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("aes")))
+#endif
+std::uint64_t aes_checksum(const std::uint8_t* p, std::size_t size) noexcept {
+    auto load = [](const std::uint8_t* b) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(b)); };
+    __m128i a = _mm_set_epi64x(size, -1), b = _mm_set_epi64x(size, -2);
+    __m128i c = _mm_set_epi64x(size, -3), d = _mm_set_epi64x(size, -4);
+    while (size >= 64) {
+        a = mix_block(a, load(p));
+        b = mix_block(b, load(p + 16));
+        c = mix_block(c, load(p + 32));
+        d = mix_block(d, load(p + 48));
+        p += 64;
+        size -= 64;
+    }
+    // Record lengths are multiples of eight. Never read a partial block
+    // across the end of a mapping (even for the last record of a journal).
+    if (size >= 32) {
+        a = mix_block(a, load(p));
+        b = mix_block(b, load(p + 16));
+        p += 32;
+        size -= 32;
+    }
+    if (size >= 16) {
+        c = mix_block(c, load(p));
+        p += 16;
+        size -= 16;
+    }
+    if (size) d = mix_block(d, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)));
+    const __m128i combined = mix_block(mix_block(a, b), mix_block(c, d));
+    return _mm_cvtsi128_si64(mix_block(combined, _mm_setzero_si128()));
 }
 
 constexpr std::uint64_t align8(std::uint64_t v) noexcept { return (v + 7) & ~std::uint64_t{7}; }
@@ -71,12 +120,12 @@ std::uint64_t hash64(const void* data, std::size_t size, std::uint64_t seed) noe
         h = seed + P5;
     }
     h += size;
-    while (p + 8 <= end) {
+    while (end - p >= 8) {
         h ^= round(0, read64(p));
         h = rotl(h, 27) * P1 + P4;
         p += 8;
     }
-    if (p + 4 <= end) {
+    if (end - p >= 4) {
         h ^= static_cast<std::uint64_t>(read32(p)) * P1;
         h = rotl(h, 23) * P2 + P3;
         p += 4;
@@ -92,6 +141,10 @@ std::uint64_t hash64(const void* data, std::size_t size, std::uint64_t seed) noe
     h *= P3;
     h ^= h >> 32;
     return h;
+}
+
+std::uint64_t record_checksum(const std::uint8_t* data, std::size_t size) noexcept {
+    return kFormatVersion == kAesFormatVersion ? aes_checksum(data + 16, size - 16) : hash64(data + 16, size - 16);
 }
 
 bool encode_record(const TranslatedRegion& region, std::uint64_t base, std::uint64_t span,
@@ -239,7 +292,7 @@ bool encode_record(const TranslatedRegion& region, std::uint64_t base, std::uint
         std::memcpy(code + d.offset, &d.rva, 8);
     }
     std::memcpy(record, &header, sizeof(header));
-    header.checksum = hash64(record + 16, static_cast<std::size_t>(size) - 16);
+    header.checksum = record_checksum(record, static_cast<std::size_t>(size));
     std::memcpy(record + 8, &header.checksum, 8);
     return true;
 }
@@ -330,7 +383,7 @@ const RecordHeader* peek_record(const std::uint8_t* data, std::size_t avail) noe
 bool decode_record(const std::uint8_t* data, std::size_t avail, bool verify_checksum, RecordView& out) {
     const RecordHeader* const h = peek_record(data, avail);
     if (!h) return false;
-    if (verify_checksum && hash64(data + 16, h->size - 16) != h->checksum) return false;
+    if (verify_checksum && record_checksum(data, h->size) != h->checksum) return false;
 
     std::size_t pos = sizeof(RecordHeader);
     out.header = h;
@@ -391,41 +444,73 @@ bool decode_record(const std::uint8_t* data, std::size_t avail, bool verify_chec
 void rebuild_region(const RecordView& record, std::uint64_t base, TranslatedRegion& out) {
     const RecordHeader& h = *record.header;
     out.guest_start = base + h.start_rva;
+    // The JIT and preload threads reuse out. Size each array once, then
+    // write its fields in place. In particular MSVC otherwise stages padded
+    // FaultSite temporaries on the stack and reloads them for every site.
     out.guest_ranges.resize(h.n_ranges);
-    for (std::uint32_t i = 0; i < h.n_ranges; ++i)
-        out.guest_ranges[i] = {base + record.ranges[i].begin_rva, base + record.ranges[i].end_rva};
+    auto* ranges = out.guest_ranges.data();
+    for (std::uint32_t i = 0; i < h.n_ranges; ++i) {
+        ranges[i].first = base + record.ranges[i].begin_rva;
+        ranges[i].second = base + record.ranges[i].end_rva;
+    }
     out.code.assign(record.code, record.code + h.code_size);
     out.entries.resize(h.n_entries);
-    for (std::uint32_t i = 0; i < h.n_entries; ++i)
-        out.entries[i] = {base + record.entries[i].rva, record.entries[i].offset,
-                          (record.entries[i].flags & kEntryFlagsDead) != 0};
+    auto* entries = out.entries.data();
+    for (std::uint32_t i = 0; i < h.n_entries; ++i) {
+        const DiskEntry& d = record.entries[i];
+        entries[i].guest_pc = base + d.rva;
+        entries[i].offset = d.offset;
+        entries[i].flags_dead = (d.flags & kEntryFlagsDead) != 0;
+    }
     out.exits.resize(h.n_exits);
-    for (std::uint32_t i = 0; i < h.n_exits; ++i)
-        out.exits[i] = {record.exits[i].rel32_offset, record.exits[i].ic_offset ? 0 : base + record.exits[i].target_rva,
-                        record.exits[i].skip_rel32_offset, record.exits[i].ic_offset};
+    auto* exits = out.exits.data();
+    for (std::uint32_t i = 0; i < h.n_exits; ++i) {
+        const DiskExit& d = record.exits[i];
+        exits[i].rel32_offset = d.rel32_offset;
+        exits[i].target_pc = d.ic_offset ? 0 : base + d.target_rva;
+        exits[i].skip_rel32_offset = d.skip_rel32_offset;
+        exits[i].ic_offset = d.ic_offset;
+    }
     out.fixups.resize(h.n_fixups);
+    auto* fixups = out.fixups.data();
+    auto* code = out.code.data();
     for (std::uint32_t i = 0; i < h.n_fixups; ++i) {
         const DiskFixup& d = record.fixups[i];
         const bool literal = d.kind == static_cast<std::uint32_t>(FixupKind::literal_imm64);
         const std::uint64_t value = literal ? d.rva : base + d.rva;
         // A literal's slot already holds its constant (encode_record).
-        if (!literal) std::memcpy(out.code.data() + d.offset, &value, 8);
-        out.fixups[i] = {d.offset, literal ? FixupKind::literal_imm64 : FixupKind::guest_address_imm64, value};
+        if (!literal) std::memcpy(code + d.offset, &value, 8);
+        fixups[i].offset = d.offset;
+        fixups[i].kind = static_cast<FixupKind>(d.kind);
+        fixups[i].value = value;
     }
     out.faults.resize(h.n_faults);
+    auto* faults = out.faults.data();
     for (std::uint32_t i = 0; i < h.n_faults; ++i) {
         const DiskFault& d = record.faults[i];
-        out.faults[i] = {d.host_begin, d.host_end, base + d.guest_rva, static_cast<FlagsLocation>(d.flags),
-                         d.flags_register, d.map};
+        faults[i].host_begin = d.host_begin;
+        faults[i].host_end = d.host_end;
+        faults[i].guest_pc = base + d.guest_rva;
+        faults[i].flags = static_cast<FlagsLocation>(d.flags);
+        faults[i].flags_register = d.flags_register;
+        faults[i].map = d.map;
     }
     out.fault_maps.resize(h.n_maps);
-    for (std::uint32_t i = 0; i < h.n_maps; ++i) out.fault_maps[i] = {record.maps[i].begin, record.maps[i].count};
-    out.fault_map_regs.resize(h.n_map_regs);
-    for (std::uint32_t i = 0; i < h.n_map_regs; ++i)
-        out.fault_map_regs[i] = {record.map_regs[i].guest, record.map_regs[i].host, record.map_regs[i].vector != 0};
-    out.pins.resize(h.n_pins);
-    for (std::uint32_t i = 0; i < h.n_pins; ++i)
-        out.pins[i] = {record.pins[i].guest, record.pins[i].host, record.pins[i].vector != 0};
+    static_assert(sizeof(FaultMap) == sizeof(DiskFaultMap) &&
+                  offsetof(FaultMap, begin) == offsetof(DiskFaultMap, begin) &&
+                  offsetof(FaultMap, count) == offsetof(DiskFaultMap, count));
+    if (h.n_maps) std::memcpy(out.fault_maps.data(), record.maps, sizeof(DiskFaultMap) * h.n_maps);
+    auto pins = [](std::vector<PinnedRegister>& dst, const DiskPin* src, std::uint32_t n) {
+        dst.resize(n);
+        auto* p = dst.data();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            p[i].guest = src[i].guest;
+            p[i].host = src[i].host;
+            p[i].vector = src[i].vector != 0;
+        }
+    };
+    pins(out.fault_map_regs, record.map_regs, h.n_map_regs);
+    pins(out.pins, record.pins, h.n_pins);
     out.stats.guest_instructions = h.guest_instructions;
     out.stats.interpreted_instructions = h.interpreted_instructions;
     out.stats.blocks = h.blocks;

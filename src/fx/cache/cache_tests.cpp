@@ -128,6 +128,33 @@ FX_TEST(cache_hash64_reference) {
     FX_CHECK(fmt::hash64(data.data(), data.size(), 5) != h);
 }
 
+FX_TEST(cache_record_checksum_at_page_end) {
+    // Two full stripes followed by each possible tail. Pin the persisted
+    // values independently of encode/decode agreeing with one another.
+    constexpr std::uint64_t aes[] = {
+        0xc5e05bca6eb3623bULL, 0xf1ee244a504ef0bdULL, 0x96da01a53f073f2cULL, 0x54a2eb90daf3f2eeULL,
+        0xc194ee23a2d8c0acULL, 0x441655f791351904ULL, 0x927f58b63fa78ba4ULL, 0x285a8b70c4d39078ULL,
+    };
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    FakeModule memory(2ull * info.dwPageSize, 1);
+    auto* end = memory.bytes() + info.dwPageSize;
+    DWORD old = 0;
+    FX_REQUIRE(VirtualProtect(end, info.dwPageSize, PAGE_NOACCESS, &old));
+    for (std::size_t tail = 0; tail < std::size(aes); ++tail) {
+        const std::size_t size = 16 + 128 + tail * 8;
+        auto* record = end - size;
+        for (std::size_t i = 0; i < size; ++i) record[i] = static_cast<std::uint8_t>(i * 31 + 17);
+        const auto expected = fmt::kFormatVersion == 8 ? aes[tail] : fmt::hash64(record + 16, size - 16);
+        FX_CHECK_EQ(fmt::record_checksum(record, size), expected);
+        for (std::size_t i = 16; i < size; ++i) {
+            record[i] ^= 0x80;
+            FX_CHECK(fmt::record_checksum(record, size) != expected);
+            record[i] ^= 0x80;
+        }
+    }
+}
+
 FX_TEST(cache_record_round_trip_and_rebase) {
     FakeModule m(1u << 20, 1);
     FakeModule other(m, 0);
@@ -679,7 +706,7 @@ FX_TEST(cache_rejects_corrupt_truncated_and_mismatched_files) {
     bad[40] ^= 0x10;
     FX_CHECK_EQ(run_with(bad, &misses), 0u);
     // Version mismatch with a self-consistent header (e.g. older translator ABI).
-    for (int field = 0; field < 4; ++field) {
+    for (int field = 0; field < 5; ++field) {
         bad = good;
         fmt::FileHeader h;
         std::memcpy(&h, bad.data(), sizeof(h));
@@ -687,6 +714,7 @@ FX_TEST(cache_rejects_corrupt_truncated_and_mismatched_files) {
         if (field == 1) h.key.format_version += 1;
         if (field == 2) h.key.cpu_features ^= 1;
         if (field == 3) h.key.format_version = 5;   // a format 5 file: no flag-skip fields in its records
+        if (field == 4) h.key.format_version = fmt::kFormatVersion == 8 ? 7 : 8;  // different record checksum
         h.header_checksum = fmt::header_checksum(h);
         std::memcpy(bad.data(), &h, sizeof(h));
         FX_CHECK_EQ(run_with(bad, &misses), 0u);
@@ -703,6 +731,15 @@ FX_TEST(cache_rejects_corrupt_truncated_and_mismatched_files) {
         const unsigned hits = run_with(bad, &misses);
         FX_CHECK(hits > 0 && misses > 0 && misses <= 4);
         FX_CHECK(cache_stats().records_rejected >= 1);
+        // A valid record spilling past the declared record area is unusable,
+        // even if the bytes beyond that boundary are still mapped.
+        bad = good;
+        h.records_size -= 8;
+        h.header_checksum = fmt::header_checksum(h);
+        std::memcpy(bad.data(), &h, sizeof(h));
+        const auto& last = regions.back();
+        const auto last_entries = make_region(a.base(), last.rva, last.instructions, 3).entries.size();
+        FX_CHECK_EQ(run_with(bad, &misses), total_entries - last_entries);
         // Garbage index: lookups may miss, never return a wrong region.
         bad = good;
         for (std::uint64_t i = h.index_offset; i < h.bucket_offset; ++i) bad[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(i * 7);
@@ -754,6 +791,47 @@ FX_TEST(cache_detects_changed_guest_code) {
     FakeModule original(a, 0);
     cache_module_loaded(original.info(kImageHash));
     FX_CHECK(cache_lookup(original.base() + regions[5].rva, got));
+    cache_detail::testing_reset(false);
+}
+
+FX_TEST(cache_rechecks_live_guest_ranges_after_warm_hits) {
+    TempDir dir(L"live");
+    FakeModule m(1u << 16, 11);
+    auto full = make_region(m.base(), 0x1000, 33, 42);   // code and a disjoint literal pool
+    full.guest_ranges.emplace_back(m.base() + 0x3001, m.base() + 0x3022);  // unaligned, 33 bytes
+    TranslatedRegion small;
+    small.guest_start = m.base() + 0x4000;
+    small.entries.push_back({small.guest_start, 0});
+    small.guest_ranges.emplace_back(small.guest_start, small.guest_start + 4);
+    small.code = {0xc3};
+    start_session(dir);
+    cache_module_loaded(m.info(kImageHash));
+    cache_store(full);
+    cache_store(small);
+    cache_flush();
+
+    start_session(dir);
+    cache_module_loaded(m.info(kImageHash));
+    TranslatedRegion got;
+    const auto secondary = full.entries.back().guest_pc;
+    FX_REQUIRE(cache_lookup(full.guest_start, got));
+    FX_CHECK(regions_equal(got, full));
+    std::uint64_t mismatches = 0;
+    for (const auto& [begin, end] : full.guest_ranges) {
+        for (auto address : {begin, begin + (end - begin) / 2, end - 1}) {
+            auto& byte = m.bytes()[address - m.base()];
+            byte ^= 1;
+            FX_CHECK(!cache_lookup(secondary, got));
+            ++mismatches;
+            FX_CHECK_EQ(cache_stats().guest_mismatches, mismatches);
+            byte ^= 1;
+            // Reuse the same destination across a shrink and a grow.
+            FX_REQUIRE(cache_lookup(small.guest_start, got));
+            FX_CHECK(regions_equal(got, small));
+            FX_REQUIRE(cache_lookup(secondary, got));
+            FX_CHECK(regions_equal(got, full));
+        }
+    }
     cache_detail::testing_reset(false);
 }
 

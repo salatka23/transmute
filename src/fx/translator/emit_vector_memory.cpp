@@ -53,16 +53,30 @@ struct Mover {
         case 1:
             ctx.mark_may_fault();
             a.movzx(32, gpr, m, 8);
-            a.movd(d, gpr);
+            if (v.avx) a.vex_rr({1, 1, 0x6e, false}, false, x64::id(d), 0, x64::id(gpr));
+            else a.movd(d, gpr);
             break;
         case 2:
             ctx.mark_may_fault();
             a.movzx(32, gpr, m, 16);
-            a.movd(d, gpr);
+            if (v.avx) a.vex_rr({1, 1, 0x6e, false}, false, x64::id(d), 0, x64::id(gpr));
+            else a.movd(d, gpr);
             break;
-        case 4: ctx.mark_may_fault(); a.movd(d, m); break;
-        case 8: ctx.mark_may_fault(); a.movq(d, m); break;
-        default: ctx.mark_may_fault(); a.movdqu(d, m); break;
+        case 4:
+            ctx.mark_may_fault();
+            if (v.avx) a.vex_rm({1, 1, 0x6e, false}, false, x64::id(d), 0, m);
+            else a.movd(d, m);
+            break;
+        case 8:
+            ctx.mark_may_fault();
+            if (v.avx) a.vex_rm({2, 1, 0x7e, false}, false, x64::id(d), 0, m);
+            else a.movq(d, m);
+            break;
+        default:
+            ctx.mark_may_fault();
+            if (v.avx) a.vex_rm({2, 1, 0x6f, false}, false, x64::id(d), 0, m);
+            else a.movdqu(d, m);
+            break;
         }
     }
     // Code-byte hygiene (see emit_load_store.cpp): a disp32 followed by a zero
@@ -73,7 +87,8 @@ struct Mover {
     static bool disp32(const Mem& m) { return neon_on(neon_no_fold) && (m.disp < -128 || m.disp > 127); }
     void store_low_via_gpr(unsigned bytes, const Mem& m, Xmm x) {
         const Gp t = ctx.temp_gpr();
-        a.movd(t, x);
+        if (v.avx) a.vex_rr({1, 1, 0x7e, false}, false, x64::id(x), 0, x64::id(t));
+        else a.movd(t, x);
         ctx.mark_may_fault();
         a.mov(bytes * 8, m, t);
     }
@@ -84,11 +99,28 @@ struct Mover {
         }
         ctx.mark_may_fault();
         switch (bytes) {
-        case 1: a.sse_raw(kPextrbMem, false, x64::id(x), m, 1); a.db(0); break;
-        case 2: a.sse_raw(kPextrwMem, false, x64::id(x), m, 1); a.db(0); break;
-        case 4: a.movd(m, x); break;
-        case 8: a.movq(m, x); break;
-        default: a.movdqu(m, x); break;
+        case 1:
+            if (v.avx) a.vex_rm({1, 3, 0x14, false}, false, x64::id(x), 0, m, 1);
+            else a.sse_raw(kPextrbMem, false, x64::id(x), m, 1);
+            a.db(0);
+            break;
+        case 2:
+            if (v.avx) a.vex_rm({1, 3, 0x15, false}, false, x64::id(x), 0, m, 1);
+            else a.sse_raw(kPextrwMem, false, x64::id(x), m, 1);
+            a.db(0);
+            break;
+        case 4:
+            if (v.avx) a.vex_rm({1, 1, 0x7e, false}, false, x64::id(x), 0, m);
+            else a.movd(m, x);
+            break;
+        case 8:
+            if (v.avx) a.vex_rm({1, 1, 0xd6, false}, false, x64::id(x), 0, m);
+            else a.movq(m, x);
+            break;
+        default:
+            if (v.avx) a.vex_rm({2, 1, 0x7f, false}, false, x64::id(x), 0, m);
+            else a.movdqu(m, x);
+            break;
         }
     }
     // d = dold with lane `lane` (element size `size`) loaded from m.
@@ -115,15 +147,34 @@ struct Mover {
         }
         ctx.mark_may_fault();
         switch (size) {
-        case 0: a.sse_raw(kPextrbMem, false, x64::id(x), m, 1); a.db(static_cast<std::uint8_t>(lane)); break;
-        case 1: a.sse_raw(kPextrwMem, false, x64::id(x), m, 1); a.db(static_cast<std::uint8_t>(lane)); break;
+        case 0:
+            if (v.avx) a.vex_rm({1, 3, 0x14, false}, false, x64::id(x), 0, m, 1);
+            else a.sse_raw(kPextrbMem, false, x64::id(x), m, 1);
+            a.db(static_cast<std::uint8_t>(lane));
+            break;
+        case 1:
+            if (v.avx) a.vex_rm({1, 3, 0x15, false}, false, x64::id(x), 0, m, 1);
+            else a.sse_raw(kPextrwMem, false, x64::id(x), m, 1);
+            a.db(static_cast<std::uint8_t>(lane));
+            break;
         case 2:
-            if (lane == 0) a.movd(m, x);
-            else { a.sse_raw(kPextrdMem, false, x64::id(x), m, 1); a.db(static_cast<std::uint8_t>(lane)); }
+            if (lane == 0) {
+                if (v.avx) a.vex_rm({1, 1, 0x7e, false}, false, x64::id(x), 0, m);
+                else a.movd(m, x);
+            } else {
+                if (v.avx) a.vex_rm({1, 3, 0x16, false}, false, x64::id(x), 0, m, 1);
+                else a.sse_raw(kPextrdMem, false, x64::id(x), m, 1);
+                a.db(static_cast<std::uint8_t>(lane));
+            }
             break;
         default:
-            if (lane == 0) a.movq(m, x);
-            else a.sse(op::movhps_store, m, x);
+            if (lane == 0) {
+                if (v.avx) a.vex_rm({1, 1, 0xd6, false}, false, x64::id(x), 0, m);
+                else a.movq(m, x);
+            } else {
+                if (v.avx) a.vex_rm({0, 1, 0x17, false}, false, x64::id(x), 0, m);
+                else a.sse(op::movhps_store, m, x);
+            }
             break;
         }
     }
@@ -747,7 +798,7 @@ unsigned single(EmitContext& ctx, std::uint32_t w) {
             if (size == 3) {
                 ctx.mark_may_fault();
                 if (q) v.un(op::movddup, d, em);
-                else ctx.as().movq(d, em);
+                else v.un(op::movq_load, d, em);
                 return;
             }
             if (v.avx2) {

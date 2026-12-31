@@ -340,8 +340,6 @@ bool emit_minmax_const(FpEmit& e, const Inst& in, Shape s, unsigned w) {
     }
     if (match == Match::deferred_single) {
         e.ctx.clobber_host_flags();
-        const Xmm a = (xr == in.rn) ? x : cv;
-        const Xmm b = (xr == in.rm) ? x : cv;
         const Xmm t0 = e.tmp();
         const Gp g = (!s.scalar && w == 64) ? e.gtmp() : Gp::none;
         const Xmm d = e.dest(in.rd);
@@ -370,10 +368,11 @@ bool emit_minmax_const(FpEmit& e, const Inst& in, Shape s, unsigned w) {
         const bool zero = s.scalar ? (e.zero_above(in.rn, w) && e.zero_above(in.rm, w)) : w == 128;
         if (!zero) e.zero_upper(d, w);
 
-        const Mem quiet = e.ksplat(es, dbl ? 0x0008000000000000ull : 0x00400000ull);
-        const Mem one = nm ? e.ksplat(es, dbl ? 0x3ff0000000000000ull : 0x3f800000ull) : Mem{};
-        const bool alias = d == a || d == b;
-        std::uint32_t used = (1u << x64::id(a)) | (1u << x64::id(b)) | (1u << x64::id(d)) | (1u << x64::id(t0));
+        const Mem quiet = s.scalar ? e.kscalar(es, dbl ? 0x0008000000000000ull : 0x00400000ull)
+                                   : e.ksplat(es, dbl ? 0x0008000000000000ull : 0x00400000ull);
+        const Mem scalar_sign = s.scalar ? e.kscalar(es, FpEmit::sign_bits(es)) : Mem{};
+        const bool alias = d == x || d == cv;
+        std::uint32_t used = (1u << x64::id(x)) | (1u << x64::id(cv)) | (1u << x64::id(d)) | (1u << x64::id(t0));
         const auto pick_free = [&]() {
             for (unsigned r = 0; r < 16; ++r) {
                 if (!((used >> r) & 1u)) {
@@ -383,26 +382,28 @@ bool emit_minmax_const(FpEmit& e, const Inst& in, Shape s, unsigned w) {
             }
             throw std::logic_error("fp: no free xmm for cold const minmax stub");
         };
-        const Xmm t1 = pick_free(), t2 = pick_free();
-        const Xmm T = alias ? pick_free() : d;
-        const Xmm t3 = !s.scalar ? pick_free() : Xmm{};
+        const Xmm t1 = !s.scalar ? pick_free() : Xmm{};
         auto* const as = &e.as;
         const std::uint8_t shift = dbl ? 12 : 9;
-        const SseOp mul_op = s.pick(fops::mul);
 
         e.ctx.defer_cold([=]() {
             const auto vspill = [](unsigned slot) {
                 return x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, vspill) + 16u * slot));
+            };
+            const auto vload = [as](Xmm dst, const Mem& m) {
+                as->vex_rm(vex_of(op::movups), false, x64::id(dst), 0, m);
+            };
+            const auto vstore = [as](const Mem& m, Xmm src) {
+                as->vex_rm(VexOp{0, 1, 0x11, false}, false, x64::id(src), 0, m);
+            };
+            const auto vmov = [as](Xmm dst, Xmm src) {
+                if (dst != src) as->vex_rr(vex_of(op::movaps), false, x64::id(dst), 0, x64::id(src));
             };
             const auto vop_rr = [as](SseOp o, Xmm dst, Xmm s1, Xmm s2) {
                 as->vex_rr(vex_of(o), false, x64::id(dst), x64::id(s1), x64::id(s2));
             };
             const auto vop_rm = [as](SseOp o, Xmm dst, Xmm s1, const Mem& s2) {
                 as->vex_rm(vex_of(o), false, x64::id(dst), x64::id(s1), s2);
-            };
-            const auto vop_rri = [as](SseOp o, Xmm dst, Xmm s1, Xmm s2, std::uint8_t imm) {
-                as->vex_rr(vex_of(o), false, x64::id(dst), x64::id(s1), x64::id(s2));
-                as->db(imm);
             };
             const auto vshl = [as, dbl, shift](Xmm dst, Xmm src) {
                 as->vex_rr(VexOp{1, 1, static_cast<std::uint8_t>(dbl ? 0x73 : 0x72), false}, false, 6, x64::id(dst),
@@ -411,45 +412,65 @@ bool emit_minmax_const(FpEmit& e, const Inst& in, Shape s, unsigned w) {
             };
 
             as->bind(cold);
-            as->movups(vspill(28), t1);
-            as->movups(vspill(29), t2);
-            if (alias) as->movups(vspill(30), T);
-            if (!s.scalar) as->movups(vspill(31), t3);
-
-            vop_rri(cmp, t0, a, a, pred_unord);
-            vop_rri(cmp, t1, b, b, pred_unord);
-            vshl(t2, b);
-            vop_rr(andn, t2, t2, t1);
-            vop_rr(andn, t2, t2, nm ? t1 : t0);
-            vshl(T, a);
-            vop_rr(andn, T, T, t0);
-            vop_rr(or_, t2, t2, T);
-            vop_rm(and_, T, t0, quiet);
-            vop_rr(or_, T, T, a);
-            vop_rr(or_, t0, t0, t1);
-            vop_rm(and_, t1, t1, quiet);
-            vop_rr(or_, t1, t1, b);
-            as->vex_is4(dbl ? vop::vblendvpd : vop::vblendvps, t1, t1, T, t2);
-            // Multiply by 1.0 instead of vmax(t1, t1) to flush denormals under
-            // DAZ/FTZ without raising MXCSR.IE on a quiet NaN.
-            if (nm) vop_rm(mul_op, t1, t1, one);
             if (s.scalar) {
-                as->vex_rr(vex_of(op::movaps), false, x64::id(d), 0, x64::id(t1));
-            } else {
-                // Mask NaN lanes to +0.0 so vmax/vmin never sees a quiet NaN.
-                vop_rr(andn, T, t0, a);
-                vop_rr(andn, t2, t0, b);
-                vop_rr(mm, t3, t2, T);
-                vop_rr(mm, T, T, t2);
-                vop_rr(is_max ? and_ : or_, T, T, t3);
-                as->vex_is4(dbl ? vop::vblendvpd : vop::vblendvps, T, T, t1, t0);
-                if (alias) as->vex_rr(vex_of(op::movaps), false, x64::id(d), 0, x64::id(T));
+                // c is finite normal or +-0.0 (never NaN, never denormal), x is NaN:
+                // zero spills — test x's quiet bit directly via vpslld/q + vptest.
+                const auto snan = as->new_label();
+                vshl(t0, x);
+                as->vex_rm(vex_of(op::ptest), false, x64::id(t0), 0, scalar_sign);
+                as->jcc_short(Cond::e, snan);
+                vmov(d, nm ? cv : x);
+                as->jmp(done);
+                as->bind(snan);
+                vop_rm(or_, d, x, quiet);
+                as->jmp(done);
+                return;
             }
-
-            if (!s.scalar) as->movups(t3, vspill(31));
-            if (alias) as->movups(T, vspill(30));
-            as->movups(t2, vspill(29));
-            as->movups(t1, vspill(28));
+            // Vector: t0 already holds vcmpunord(x, x) and c is finite non-denormal.
+            const auto blend = dbl ? vop::vblendvpd : vop::vblendvps;
+            if (!nm) {
+                // FMAX/FMIN: numeric lanes use mm(x_clean, cv); NaN lanes take x | quiet.
+                vstore(vspill(28), t1);
+                vop_rr(andn, t1, t0, x);
+                vop_rr(mm, t1, c_second ? t1 : cv, c_second ? cv : t1);
+                vop_rm(or_, d, x, quiet);
+                as->vex_is4(blend, d, t1, d, t0);
+                vload(t1, vspill(28));
+                as->jmp(done);
+                return;
+            }
+            // FMAXNM/FMINNM: replace NaN lanes of x with cv, run mm (flushes denormals
+            // on non-NaN lanes, yields cv on qNaN lanes without IE), then fix sNaN only
+            // when (~x & na) has any quiet bit set.
+            if (!alias) {
+                as->vex_is4(blend, d, x, cv, t0);
+                vop_rr(mm, d, c_second ? d : cv, c_second ? cv : d);
+                vop_rr(andn, t0, x, t0);
+                as->vex_rm(vex_of(op::ptest), false, x64::id(t0), 0, quiet);
+                as->jcc(Cond::e, done);
+                vstore(vspill(28), t1);
+                vshl(t0, t0);
+                vop_rm(or_, t1, x, quiet);
+                as->vex_is4(blend, d, d, t1, t0);
+                vload(t1, vspill(28));
+                as->jmp(done);
+                return;
+            }
+            const auto no_snan = as->new_label(), restore = as->new_label();
+            vstore(vspill(28), t1);
+            as->vex_is4(blend, t1, x, cv, t0);
+            vop_rr(mm, t1, c_second ? t1 : cv, c_second ? cv : t1);
+            vop_rr(andn, t0, x, t0);
+            as->vex_rm(vex_of(op::ptest), false, x64::id(t0), 0, quiet);
+            as->jcc_short(Cond::e, no_snan);
+            vshl(t0, t0);
+            vop_rm(or_, d, x, quiet);
+            as->vex_is4(blend, d, t1, d, t0);
+            as->jmp_short(restore);
+            as->bind(no_snan);
+            vmov(d, t1);
+            as->bind(restore);
+            vload(t1, vspill(28));
             as->jmp(done);
         });
         return true;
@@ -519,7 +540,7 @@ void tiny_before_fixup(FpEmit& e, unsigned es, bool scalar, unsigned width, Xmm 
         e.un(op::ptest, t0, t0);
         a.jcc(x64::Cond::e, done);
     } else {
-        a.movmskps(guard.reg, t0);
+        e.movmskps(guard.reg, t0);
         if (guard.jrcxz) {
             const auto fast = a.new_label(), slow = a.new_label();
             a.jrcxz_short(fast);
@@ -542,14 +563,14 @@ void tiny_before_fixup(FpEmit& e, unsigned es, bool scalar, unsigned width, Xmm 
     e.un(op::movss, t0, Opnd::at(slot));
     e.un_i(op::pshufd, t0, t0, 0x00);                                   // A in every lane
     e.op(op::orps, t0, t0, Opnd::at(e.kconst(0x6000, 0)));              // lane 0: RC = toward zero
-    a.movq(slot, t0);                                                   // [A | RZ, A]
+    e.movq_store(slot, t0);                                             // [A | RZ, A]
     a.ldmxcsr(slot);
     compute(t0);
     a.stmxcsr(slot);                                                    // [B, A]
     e.un(op::movsd, t0, Opnd::at(slot));
     e.op(op::andps, t0, t0, Opnd::at(e.kconst(0xffffffef00000010ull, 0)));   // B & UE, A & ~UE
     e.op(op::phaddd, t0, t0, t0);                                       // lane 0: A | (B & UE)
-    a.movq(slot, t0);
+    e.movq_store(slot, t0);
     a.ldmxcsr(slot);
     a.mov(64, slot, guard.reg);
     a.bind(done);
@@ -656,13 +677,13 @@ void minmax_exact_core(FpEmit& e, K kind, Shape s, unsigned width, Xmm T, Xmm a,
         } else {
             // Mask NaN lanes to +0.0 before vmax/vmin so quiet NaNs never raise MXCSR.IE.
             const Mem spill = x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, vspill) + 16u * 31u));
-            e.as.movups(spill, t1);
+            e.movups_store(spill, t1);
             e.op(andn, T, t0, a);
             e.op(andn, t2, t0, b);
             e.op(mm, t1, t2, T);
             e.op(mm, T, T, t2);
             e.op(is_max ? and_ : or_, T, T, t1);
-            e.as.movups(t1, spill);
+            e.un(op::movups, t1, Opnd::at(spill));
             e.blend(dbl, T, T, t1, t0, t0);
         }
     };
@@ -675,7 +696,7 @@ void minmax_exact_core(FpEmit& e, K kind, Shape s, unsigned width, Xmm T, Xmm a,
     } else if (width == 64) {
         e.movq(guard.reg, t0);
     } else {
-        e.as.movmskps(guard.reg, t0);
+        e.movmskps(guard.reg, t0);
     }
     const auto fast = e.as.new_label(), done = e.as.new_label();
     if (guard.jrcxz) {
@@ -726,7 +747,7 @@ void minmax_nan_guard(FpEmit& e, Shape s, unsigned width, Xmm a, Xmm b, Xmm t0,
         } else if (width == 64) {
             e.movq(guard.reg, t0);
         } else {
-            e.as.movmskps(guard.reg, t0);
+            e.movmskps(guard.reg, t0);
         }
         if (guard.jrcxz) {
             const auto fast = e.as.new_label();
@@ -744,9 +765,12 @@ void minmax_nan_guard(FpEmit& e, Shape s, unsigned width, Xmm a, Xmm b, Xmm t0,
 // Fast path checks NaN first (leaving a, b intact) and runs numeric min/max
 // using ONLY 1 XMM temp (t0), 0 alias moves, 0 taken branches, and 0 GPRs
 // when host flags are dead (scalar: vucomiss/sd + jp; 128-bit vector: vptest
-// + jnz). Cold stub saves/restores 2-3 XMMs to GuestContext::vspill[28..30].
+// + jnz). When host flags are dead, the cold stub avoids 4-XMM spills on quiet
+// NaNs: scalar uses 0 spills, non-aliasing vector uses 0 spills, and aliasing
+// vector spills at most 1 XMM (full VEX); only signaling NaNs (or live flags)
+// spill the remaining scratch XMMs.
 void minmax_exact_deferred(FpEmit& e, K kind, Shape s, unsigned width, Xmm d, Xmm a, Xmm b, Xmm t0,
-                           bool flags_live, const LaneGuard& guard, bool sz_dead = false) {
+                           bool flags_live, const LaneGuard& guard, bool sz_dead = false, bool both_quiet = false) {
     const bool nm = kind == K::fmaxnm || kind == K::fminnm;
     const bool is_max = kind == K::fmax || kind == K::fmaxnm;
     const bool dbl = s.dbl();
@@ -765,8 +789,12 @@ void minmax_exact_deferred(FpEmit& e, K kind, Shape s, unsigned width, Xmm d, Xm
     }
     e.as.bind(done);
 
-    const Mem quiet = e.ksplat(s.es, dbl ? 0x0008000000000000ull : 0x00400000ull);
-    const Mem one = nm ? e.ksplat(s.es, dbl ? 0x3ff0000000000000ull : 0x3f800000ull) : Mem{};
+    const bool fast_cold = !flags_live;
+    const Mem quiet = (s.scalar && fast_cold)
+                          ? e.kscalar(s.es, dbl ? 0x0008000000000000ull : 0x00400000ull)
+                          : e.ksplat(s.es, dbl ? 0x0008000000000000ull : 0x00400000ull);
+    const Mem scalar_sign = (s.scalar && fast_cold && !both_quiet) ? e.kscalar(s.es, FpEmit::sign_bits(s.es)) : Mem{};
+    const Mem one = (nm || (!s.scalar && fast_cold)) ? e.ksplat(s.es, dbl ? 0x3ff0000000000000ull : 0x3f800000ull) : Mem{};
     const bool alias = d == a || d == b;
     std::uint32_t used = (1u << x64::id(a)) | (1u << x64::id(b)) | (1u << x64::id(d)) | (1u << x64::id(t0));
     const auto pick_free = [&]() {
@@ -778,16 +806,28 @@ void minmax_exact_deferred(FpEmit& e, K kind, Shape s, unsigned width, Xmm d, Xm
         }
         throw std::logic_error("fp: no free xmm for cold minmax stub");
     };
-    const Xmm t1 = pick_free(), t2 = pick_free();
-    const Xmm T = alias ? pick_free() : d;
-    const Xmm t3 = !s.scalar ? pick_free() : Xmm{};
+    const bool need_snan_regs = !fast_cold || (!s.scalar && !both_quiet);
+    const Xmm t1 = (need_snan_regs || (!s.scalar && alias)) ? pick_free() : Xmm{};
+    const Xmm t2 = need_snan_regs ? pick_free() : Xmm{};
+    const Xmm T = (need_snan_regs && alias) ? pick_free() : d;
+    const Xmm t3 = (need_snan_regs && !s.scalar) ? pick_free() : Xmm{};
     auto* const as = &e.as;
     const std::uint8_t shift = dbl ? 12 : 9;
     const SseOp mul_op = s.pick(fops::mul);
+    const SseOp ucomi_op = dbl ? op::ucomisd : op::ucomiss;
 
     e.ctx.defer_cold([=]() {
         const auto vspill = [](unsigned slot) {
             return x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, vspill) + 16u * slot));
+        };
+        const auto vload = [as](Xmm dst, const Mem& m) {
+            as->vex_rm(vex_of(op::movups), false, x64::id(dst), 0, m);
+        };
+        const auto vstore = [as](const Mem& m, Xmm src) {
+            as->vex_rm(VexOp{0, 1, 0x11, false}, false, x64::id(src), 0, m);
+        };
+        const auto vmov = [as](Xmm dst, Xmm src) {
+            if (dst != src) as->vex_rr(vex_of(op::movaps), false, x64::id(dst), 0, x64::id(src));
         };
         const auto vop_rr = [as](SseOp o, Xmm dst, Xmm s1, Xmm s2) {
             as->vex_rr(vex_of(o), false, x64::id(dst), x64::id(s1), x64::id(s2));
@@ -800,15 +840,115 @@ void minmax_exact_deferred(FpEmit& e, K kind, Shape s, unsigned width, Xmm d, Xm
             as->db(imm);
         };
         const auto vshl = [as, dbl, shift](Xmm dst, Xmm src) {
-            as->vex_rr(VexOp{1, 1, static_cast<std::uint8_t>(dbl ? 0x73 : 0x72), false}, false, 6, x64::id(dst), x64::id(src));
+            as->vex_rr(VexOp{1, 1, static_cast<std::uint8_t>(dbl ? 0x73 : 0x72), false}, false, 6, x64::id(dst),
+                       x64::id(src));
             as->db(shift);
         };
 
         as->bind(cold);
-        as->movups(vspill(28), t1);
-        as->movups(vspill(29), t2);
-        if (alias) as->movups(vspill(30), T);
-        if (!s.scalar) as->movups(vspill(31), t3);
+        if (s.scalar && fast_cold) {
+            // Zero-spill scalar NaN handler (fast path vucomis(a, b) already set
+            // MXCSR.IE iff either operand is sNaN).
+            const auto a_not_nan = as->new_label();
+            const auto a_snan = both_quiet ? Label{} : as->new_label();
+            const auto b_snan = both_quiet ? Label{} : as->new_label();
+            as->vex_rr(vex_of(ucomi_op), false, x64::id(a), 0, x64::id(a));
+            as->jcc_short(Cond::np, a_not_nan);
+            // a is NaN.
+            if (!both_quiet) {
+                vshl(t0, a);
+                as->vex_rm(vex_of(op::ptest), false, x64::id(t0), 0, scalar_sign);
+                as->jcc_short(Cond::e, a_snan);
+            }
+            // a is qNaN.
+            if (nm) {
+                const auto a_qnan_b_num = as->new_label();
+                as->vex_rr(vex_of(ucomi_op), false, x64::id(b), 0, x64::id(b));
+                as->jcc_short(Cond::np, a_qnan_b_num);
+                if (!both_quiet) {
+                    vshl(t0, b);
+                    as->vex_rm(vex_of(op::ptest), false, x64::id(t0), 0, scalar_sign);
+                    as->jcc_short(Cond::e, b_snan);
+                }
+                vmov(d, a);
+                as->jmp(done);
+                as->bind(a_qnan_b_num);
+                vop_rm(mul_op, d, b, one);
+                as->jmp(done);
+            } else {
+                if (!both_quiet) {
+                    const auto b_done = as->new_label();
+                    as->vex_rr(vex_of(ucomi_op), false, x64::id(b), 0, x64::id(b));
+                    as->jcc_short(Cond::np, b_done);
+                    vshl(t0, b);
+                    as->vex_rm(vex_of(op::ptest), false, x64::id(t0), 0, scalar_sign);
+                    as->jcc_short(Cond::e, b_snan);
+                    as->bind(b_done);
+                }
+                vmov(d, a);
+                as->jmp(done);
+            }
+            as->bind(a_not_nan);
+            // a is a number, so b must be NaN.
+            if (!both_quiet) {
+                vshl(t0, b);
+                as->vex_rm(vex_of(op::ptest), false, x64::id(t0), 0, scalar_sign);
+                as->jcc_short(Cond::e, b_snan);
+            }
+            if (nm) vop_rm(mul_op, d, a, one);
+            else vmov(d, b);
+            as->jmp(done);
+            if (!both_quiet) {
+                as->bind(a_snan);
+                vop_rm(or_, d, a, quiet);
+                as->jmp(done);
+                as->bind(b_snan);
+                vop_rm(or_, d, b, quiet);
+                as->jmp(done);
+            }
+            return;
+        }
+
+        const auto snan_slow = (!s.scalar && fast_cold && !both_quiet) ? as->new_label() : Label{};
+        if (!s.scalar && fast_cold) {
+            // Vector zero-spill (!alias) / 1-spill (alias) quiet-NaN path:
+            // quiet ordered compares + vblendv + vmul(*1.0) never raise IE on qNaN
+            // and flush denormals under DAZ/FTZ with bit-exact +-0 and qNaN rules.
+            const Xmm s1 = alias ? t1 : d;
+            if (alias) vstore(vspill(28), t1);
+            if (!both_quiet) {
+                vop_rri(cmp, t0, a, a, pred_unord);
+                vop_rr(andn, t0, a, t0);             // bit 22/51 = 1 iff a lane is sNaN
+                vop_rri(cmp, s1, b, b, pred_unord);
+                vop_rr(andn, s1, b, s1);             // bit 22/51 = 1 iff b lane is sNaN
+                vop_rr(or_, t0, t0, s1);
+                as->vex_rm(vex_of(op::ptest), false, x64::id(t0), 0, quiet);
+                as->jcc(Cond::ne, snan_slow);
+            }
+            if (sz_dead) {
+                vop_rri(cmp, t0, a, b, is_max ? pred_gt_oq : pred_lt_oq);
+                vop_rri(cmp, s1, nm ? b : a, nm ? b : a, pred_unord);
+                vop_rr(or_, t0, t0, s1);
+            } else {
+                vop_rri(cmp, t0, a, b, pred_eq);
+                vop_rr(is_max ? andn : and_, t0, a, t0);   // min: a & eq; max: ~a & eq
+                vop_rri(cmp, s1, a, b, is_max ? pred_gt_oq : pred_lt_oq);
+                vop_rr(or_, t0, t0, s1);
+                vop_rri(cmp, s1, nm ? b : a, nm ? b : a, pred_unord);
+                vop_rr(or_, t0, t0, s1);
+            }
+            as->vex_is4(dbl ? vop::vblendvpd : vop::vblendvps, d, b, a, t0);
+            vop_rm(mul_op, d, d, one);
+            if (alias) vload(t1, vspill(28));
+            as->jmp(done);
+            if (both_quiet) return;
+            as->bind(snan_slow);
+        }
+
+        if (!(!s.scalar && fast_cold && alias)) vstore(vspill(28), t1);
+        vstore(vspill(29), t2);
+        if (alias) vstore(vspill(30), T);
+        if (!s.scalar) vstore(vspill(31), t3);
 
         vop_rri(cmp, t0, a, a, pred_unord);   // na
         vop_rri(cmp, t1, b, b, pred_unord);   // nb
@@ -828,7 +968,7 @@ void minmax_exact_deferred(FpEmit& e, K kind, Shape s, unsigned width, Xmm d, Xm
         // DAZ/FTZ without raising MXCSR.IE on a quiet NaN.
         if (nm) vop_rm(mul_op, t1, t1, one);
         if (s.scalar) {
-            as->vex_rr(vex_of(op::movaps), false, x64::id(d), 0, x64::id(t1));
+            vmov(d, t1);
         } else {
             // Mask NaN lanes to +0.0 so vmax/vmin never sees a quiet NaN.
             vop_rr(andn, T, t0, a);
@@ -837,13 +977,13 @@ void minmax_exact_deferred(FpEmit& e, K kind, Shape s, unsigned width, Xmm d, Xm
             vop_rr(mm, T, T, t2);
             vop_rr(is_max ? and_ : or_, T, T, t3);
             as->vex_is4(dbl ? vop::vblendvpd : vop::vblendvps, T, T, t1, t0);
-            if (alias) as->vex_rr(vex_of(op::movaps), false, x64::id(d), 0, x64::id(T));
+            if (alias) vmov(d, T);
         }
 
-        if (!s.scalar) as->movups(t3, vspill(31));
-        if (alias) as->movups(T, vspill(30));
-        as->movups(t2, vspill(29));
-        as->movups(t1, vspill(28));
+        if (!s.scalar) vload(t3, vspill(31));
+        if (alias) vload(T, vspill(30));
+        vload(t2, vspill(29));
+        vload(t1, vspill(28));
         as->jmp(done);
     });
 }
@@ -862,7 +1002,9 @@ void emit_minmax_exact(FpEmit& e, const Inst& in, Shape s, unsigned w) {
         const Xmm t0 = e.tmp();
         const Xmm d = e.dest(in.rd);
         const bool sz_dead = !s.scalar && (s.es == 32 || s.es == 64) && e.ctx.vec_sz_dead_after(1, in.rd, s.es);
-        minmax_exact_deferred(e, in.k, s, w, d, a, b, t0, flags_live, guard, sz_dead);
+        const bool both_quiet = (s.es == 32 || s.es == 64) && e.ctx.vec_fp_quiet(in.rn, s.es) &&
+                                e.ctx.vec_fp_quiet(in.rm, s.es);
+        minmax_exact_deferred(e, in.k, s, w, d, a, b, t0, flags_live, guard, sz_dead, both_quiet);
         if (!zero) e.zero_upper(d, w);
         return;
     }
@@ -1153,34 +1295,17 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         }
     }
     const std::uint32_t orig_nan_inputs = nan_inputs;
-    bool has_fneg = false;
-    unsigned non_sz_dead = 0;
-    for (unsigned i = 0; i < len; ++i) {
-        if (chain[i].k == K::fneg) has_fneg = true;
-        if (is_vec128_mm(chain[i]) && !sz_dead[i]) ++non_sz_dead;
-    }
     // Drop inputs proven non-NaN (from SCVTF/UCVTF, FMAXNM/FMINNM, or a non-NaN constant).
-    // FZ is dynamic. Any exponent-zero constant can act as a signed zero
-    // under DAZ. Positive zeros alone are safe unless FNEG can flip the sign.
-    const std::uint64_t sign_bit = FpEmit::sign_bits(es);
     const std::uint64_t exponent = dbl ? 0x7ff0000000000000ull : 0x7f800000u;
-    bool can_zero_guard = e.avx() && non_sz_dead >= 2;
-    std::uint32_t zero_check_mask = 0;
     for (std::uint32_t m = orig_nan_inputs; m; m &= m - 1) {
         const auto g = static_cast<unsigned>(std::countr_zero(m));
         std::uint64_t cbits = 0;
         if (e.ctx.vec_fp_const(g, es, 128, cbits, first_mm_use[g])) {
             const bool is_nan = (cbits & FpEmit::abs_bits(es)) > exponent;
-            if (!is_nan) {
-                nan_inputs &= ~(1u << g);
-                if (!(cbits & exponent) && ((cbits & sign_bit) || has_fneg)) can_zero_guard = false;
-                continue;
-            }
-            can_zero_guard = false;
+            if (!is_nan) nan_inputs &= ~(1u << g);
             continue;
         }
         if (e.ctx.vec_fp_non_nan(g, es, first_mm_use[g])) nan_inputs &= ~(1u << g);
-        zero_check_mask |= 1u << g;
     }
 
     // Count how many times each initial input is read before being overwritten.
@@ -1240,21 +1365,14 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
             }
         }
     }
-    const unsigned n_zero = static_cast<unsigned>(std::popcount(zero_check_mask));
-    const unsigned zero_mem_extra = static_cast<unsigned>(std::popcount(zero_check_mask & mem_cand));
-    const unsigned nan_guard_cost = n_nan_total ? ((n_nan_total + 1) / 2) * 2 - 1 : 0;
-    const unsigned zero_guard_cost = (n_zero ? 2 * n_zero - 1 : 0) + zero_mem_extra;
     const bool need_t1 = has_two_mem(len, mem_cand) || (n_nan_total > 2 && pure_dests == 0);
-    // When a chain has >= 2 non-sz_dead minmax steps, checking all dynamic
-    // inputs against 0.0 with _CMP_EQ_UQ (isnan(x) || x == +-0.0) rules out
-    // BOTH NaNs and opposite-signed zeros, reducing every FMIN/FMAX in the
-    // fast path to a single vmin/vmax instruction.
-    const bool zero_guard = can_zero_guard && (n_zero <= 1 || need_t1 || pure_dests != 0) &&
-                            zero_guard_cost < nan_guard_cost + 2 * non_sz_dead;
-    const unsigned n_guard_total = zero_guard ? n_zero : n_nan_total;
+    // Pure NaN guard (pred_unord) instead of zero_guard: finite zeros (such as
+    // Embree's ray.tnear = 0.0f) and +0.0/-0.0 ties stay on the inline numeric
+    // fast path with zero cold-stub jumps and zero spills.
+    const unsigned n_guard_total = n_nan_total;
 
     // A loop's SUBS can precede the entire chain. As for a single min/max,
-    // use MOVMSKPS/JRCXZ when RCX is free so the backedge still sees SUBS.
+    // use VMOVMSKPS/JRCXZ when RCX is free so the backedge still sees SUBS.
     const bool preserve_flags = n_guard_total && e.ctx.host_flags_live() && e.ctx.temp_gpr_prefer(Gp::rcx) == Gp::rcx;
     if (n_guard_total && !preserve_flags) e.ctx.clobber_host_flags();
 
@@ -1279,7 +1397,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         in_op[g] = Opnd::at(slot);
     }
 
-    Opnd nan_list[16]{};
+    std::array<Opnd, 16> nan_list{};
     unsigned n_nan = 0;
     for (std::uint32_t m = nan_inputs; m; m &= m - 1) {
         const auto g = static_cast<unsigned>(std::countr_zero(m));
@@ -1314,7 +1432,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
     // opposite signed zeros, including subnormals treated as zero by DAZ.
     // The pair shortcut's cold equality path uses VPTEST, which writes flags.
     const bool strict_pair =
-        !zero_guard && !preserve_flags && len == 2 && n_nan == 4 && !mem_cand && !sz_dead[0] && !sz_dead[1];
+        !preserve_flags && len == 2 && n_nan == 4 && !mem_cand && !sz_dead[0] && !sz_dead[1];
     const bool pair_guard = strict_pair && (fp_knob_bits() & fp_pair_guard);
     if (strict_pair && !pair_guard) {
         nan_list[0] = steps[0].a;
@@ -1323,12 +1441,11 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         nan_list[3] = steps[1].b;
     }
 
-    // Batched NaN (or zero+NaN) check over all unique minmax initial inputs
-    // BEFORE any write.
+    // Batched NaN check over all unique minmax initial inputs BEFORE any write.
     if (pair_guard) {
         // For (a,b), (c,d), prove b and c ordered and nonzero (including
         // DAZ), then check a and d together for NaNs. Equal nonzero values
-        // have identical bits. The old cold path still repairs zero ties.
+        // have identical bits. The cold path still repairs zero ties.
         const Opnd zero = Opnd::at(e.ksplat(es, 0));
         e.op_i(cmp, t0, steps[0].b.reg, zero, pred_eq_uq);
         e.op_i(cmp, t1, steps[1].a.reg, zero, pred_eq_uq);
@@ -1337,34 +1454,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         e.op(or_, t0, t0, t1);
         e.as.vex_rr(vex_of(op::ptest), false, x64::id(t0), 0, x64::id(t0));
         e.as.jcc(x64::Cond::ne, cold);
-    } else if (zero_guard && n_zero > 0) {
-        const Mem zero_mem = e.ksplat(es, 0);
-        const Opnd zop = Opnd::at(zero_mem);
-        bool first = true;
-        for (std::uint32_t m = zero_check_mask; m; m &= m - 1) {
-            const auto g = static_cast<unsigned>(std::countr_zero(m));
-            const Opnd& x = in_op[g];
-            const Xmm dst = first ? t0 : t1;
-            if (x.is_mem) {
-                e.un(op::movups, dst, x);
-                e.op_i(cmp, dst, dst, zop, pred_eq_uq);
-            } else {
-                e.op_i(cmp, dst, x.reg, zop, pred_eq_uq);
-            }
-            if (!first) e.op(or_, t0, t0, t1);
-            first = false;
-        }
-        if (preserve_flags) {
-            const auto fast = e.as.new_label();
-            e.as.movmskps(Gp::rcx, t0);
-            e.as.jrcxz_short(fast);
-            e.as.jmp(cold);
-            e.as.bind(fast);
-        } else {
-            e.as.vex_rr(vex_of(op::ptest), false, x64::id(t0), 0, x64::id(t0));
-            e.as.jcc(x64::Cond::ne, cold);
-        }
-    } else if (!zero_guard && n_nan > 0) {
+    } else if (n_nan > 0) {
         const auto pred = strict_pair ? pred_eq_uq : pred_unord;
         const auto emit_unord_pair = [&](Xmm dst, const Opnd& x, const Opnd& y) {
             if (!x.is_mem) {
@@ -1383,7 +1473,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         }
         if (preserve_flags) {
             const auto fast = e.as.new_label();
-            e.as.movmskps(Gp::rcx, t0);
+            e.movmskps(Gp::rcx, t0);
             e.as.jrcxz_short(fast);
             e.as.jmp(cold);
             e.as.bind(fast);
@@ -1426,7 +1516,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         }
         const bool is_max = st.kind == K::fmax || st.kind == K::fmaxnm;
         const SseOp mm = is_max ? max_op : min_op;
-        if (strict_pair || zero_guard || sz_dead[i]) {
+        if (strict_pair || sz_dead[i]) {
             if (!st.a.is_mem) {
                 e.op(mm, st.d, st.a.reg, st.b);
             } else if (!st.b.is_mem) {
@@ -1468,7 +1558,51 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
     auto* const as = &e.as;
     const std::uint8_t shift = dbl ? 12 : 9;
     std::array<Step, kMaxChain> cold_steps{};
-    for (unsigned i = 0; i < len; ++i) cold_steps[i] = steps[i];
+    std::array<bool, kMaxChain> cold_sz_dead{};
+    std::uint32_t chain_regs = (1u << x64::id(t0)) | (need_t1 ? (1u << x64::id(t1)) : 0u);
+    bool any_mem_a = false, any_mem_b = false;
+    for (unsigned i = 0; i < len; ++i) {
+        cold_steps[i] = steps[i];
+        cold_sz_dead[i] = sz_dead[i];
+        chain_regs |= 1u << x64::id(steps[i].d);
+        if (!steps[i].a.is_mem) chain_regs |= 1u << x64::id(steps[i].a.reg);
+        else any_mem_a = true;
+        if (steps[i].kind != K::fneg && steps[i].kind != K::fabs) {
+            if (!steps[i].b.is_mem) chain_regs |= 1u << x64::id(steps[i].b.reg);
+            else any_mem_b = true;
+        }
+    }
+    for (unsigned p = 0; p < n_nan; ++p)
+        if (!nan_list[p].is_mem) chain_regs |= 1u << x64::id(nan_list[p].reg);
+        else any_mem_a = true;
+
+    // Pick hoisted scratch XMMs for the quiet-NaN fast path in cold (0 spills
+    // when need_t1 && !mem, else 1-3 VEX spills ONCE for the whole chain).
+    bool have_qnan_fast = !preserve_flags;
+    Xmm q_s1{};
+    bool spill_q_s1 = false;
+    Xmm q_sa{}, q_sb{};
+    if (have_qnan_fast) {
+        std::uint32_t q_used = chain_regs;
+        const auto pick_q = [&](Xmm& out) -> bool {
+            for (unsigned r = 0; r < 16; ++r) {
+                if (!((q_used >> r) & 1u)) {
+                    q_used |= 1u << r;
+                    out = x64::xmm(r);
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (need_t1) {
+            q_s1 = t1;
+        } else {
+            have_qnan_fast = pick_q(q_s1);
+            spill_q_s1 = have_qnan_fast;
+        }
+        if (have_qnan_fast && any_mem_a) have_qnan_fast = pick_q(q_sa);
+        if (have_qnan_fast && any_mem_b) have_qnan_fast = pick_q(q_sb);
+    }
 
     e.ctx.defer_cold([=]() {
         const auto vspill = [](unsigned slot) {
@@ -1490,6 +1624,9 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         };
         const auto vload = [as](Xmm dst, const Mem& m) {
             as->vex_rm(vex_of(op::movups), false, x64::id(dst), 0, m);
+        };
+        const auto vstore = [as](const Mem& m, Xmm src) {
+            as->vex_rm(VexOp{0, 1, 0x11, false}, false, x64::id(src), 0, m);
         };
         const auto vshl = [as, dbl, shift](Xmm dst, Xmm src) {
             as->vex_rr(VexOp{1, 1, static_cast<std::uint8_t>(dbl ? 0x73 : 0x72), false}, false, 6, x64::id(dst),
@@ -1520,6 +1657,105 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
             as->jmp(done);
             as->bind(nan);
         }
+
+        if (have_qnan_fast) {
+            // Hoisted-spill quiet-NaN chain: check once across all unique
+            // minmax inputs whether any lane is an sNaN (via vmovmskps/pd so
+            // no extra vptest is emitted). If none is sNaN (100% of real
+            // workloads), replay the whole chain with 5-8 VEX insns/step and
+            // 0-1 hoisted VEX spills instead of 4-6 spills + 25 insns/step.
+            const auto snan_slow = as->new_label();
+            if (spill_q_s1) vstore(vspill(28), q_s1);
+            if (any_mem_a) vstore(vspill(27), q_sa);
+            if (any_mem_b) vstore(vspill(26), q_sb);
+
+            for (unsigned p = 0; p < n_nan; ++p) {
+                Xmm rx = nan_list[p].reg;
+                if (nan_list[p].is_mem) {
+                    vload(q_sa, nan_list[p].mem);
+                    rx = q_sa;
+                }
+                const Xmm acc = p == 0 ? t0 : q_s1;
+                vop_rri(cmp, acc, rx, rx, pred_unord);
+                vop_rr(andn, acc, rx, acc);   // bit 22/51 = 1 iff lane is sNaN
+                if (p > 0) vop_rr(or_, t0, t0, q_s1);
+            }
+            vshl(t0, t0);                     // sign bit = 1 iff any lane is sNaN
+            as->mov(64, vspill(25), Gp::rax);
+            as->vex_rr(VexOp{static_cast<std::uint8_t>(dbl ? 1 : 0), 1, 0x50, false}, false, x64::id(Gp::rax), 0,
+                       x64::id(t0));
+            as->test(32, Gp::rax, Gp::rax);
+            as->mov(64, Gp::rax, vspill(25));
+            as->jcc(Cond::ne, snan_slow);
+
+            for (unsigned i = 0; i < len; ++i) {
+                const auto& st = cold_steps[i];
+                if (st.kind == K::fneg) {
+                    if (st.a.is_mem) {
+                        vload(t0, st.a.mem);
+                        vop_rm(xor_, st.d, t0, sign_mem);
+                    } else {
+                        vop_rm(xor_, st.d, st.a.reg, sign_mem);
+                    }
+                    continue;
+                }
+                if (st.kind == K::fabs) {
+                    if (st.a.is_mem) {
+                        vload(t0, st.a.mem);
+                        vop_rm(and_, st.d, t0, abs_mem);
+                    } else {
+                        vop_rm(and_, st.d, st.a.reg, abs_mem);
+                    }
+                    continue;
+                }
+                if (st.kind == K::fcmeq || st.kind == K::fcmge || st.kind == K::fcmgt) {
+                    const auto pred = st.kind == K::fcmeq ? pred_eq : st.kind == K::fcmge ? pred_ge_os : pred_gt_os;
+                    Xmm lhs = st.a.reg;
+                    if (st.a.is_mem) {
+                        vload(t0, st.a.mem);
+                        lhs = t0;
+                    }
+                    if (st.b.is_mem) vop_rmi(cmp, st.d, lhs, st.b.mem, pred);
+                    else vop_rri(cmp, st.d, lhs, st.b.reg, pred);
+                    continue;
+                }
+                const bool nm = st.kind == K::fmaxnm || st.kind == K::fminnm;
+                const bool is_max = st.kind == K::fmax || st.kind == K::fmaxnm;
+                Xmm ra = st.a.reg, rb = st.b.reg;
+                if (st.a.is_mem) {
+                    vload(q_sa, st.a.mem);
+                    ra = q_sa;
+                }
+                if (st.b.is_mem) {
+                    vload(q_sb, st.b.mem);
+                    rb = q_sb;
+                }
+                if (cold_sz_dead[i]) {
+                    vop_rri(cmp, t0, ra, rb, is_max ? pred_gt_oq : pred_lt_oq);
+                    vop_rri(cmp, q_s1, nm ? rb : ra, nm ? rb : ra, pred_unord);
+                    vop_rr(or_, t0, t0, q_s1);
+                } else {
+                    vop_rri(cmp, t0, ra, rb, pred_eq);
+                    vop_rr(is_max ? andn : and_, t0, ra, t0);
+                    vop_rri(cmp, q_s1, ra, rb, is_max ? pred_gt_oq : pred_lt_oq);
+                    vop_rr(or_, t0, t0, q_s1);
+                    vop_rri(cmp, q_s1, nm ? rb : ra, nm ? rb : ra, pred_unord);
+                    vop_rr(or_, t0, t0, q_s1);
+                }
+                as->vex_is4(dbl ? vop::vblendvpd : vop::vblendvps, st.d, rb, ra, t0);
+                vop_rm(mul_op, st.d, st.d, one);
+            }
+            if (any_mem_b) vload(q_sb, vspill(26));
+            if (any_mem_a) vload(q_sa, vspill(27));
+            if (spill_q_s1) vload(q_s1, vspill(28));
+            as->jmp(done);
+
+            as->bind(snan_slow);
+            if (any_mem_b) vload(q_sb, vspill(26));
+            if (any_mem_a) vload(q_sa, vspill(27));
+            if (spill_q_s1) vload(q_s1, vspill(28));
+        }
+
         for (unsigned i = 0; i < len; ++i) {
             const auto& st = cold_steps[i];
             if (st.kind == K::fneg) {
@@ -1571,16 +1807,16 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
             const Xmm T = alias ? pick_free() : st.d;
             const Xmm ra = st.a.is_mem ? pick_free() : st.a.reg;
             const Xmm rb = st.b.is_mem ? pick_free() : st.b.reg;
-            as->movups(vspill(28), s1);
-            as->movups(vspill(29), s2);
-            as->movups(vspill(31), s3);
-            if (alias) as->movups(vspill(30), T);
+            vstore(vspill(28), s1);
+            vstore(vspill(29), s2);
+            vstore(vspill(31), s3);
+            if (alias) vstore(vspill(30), T);
             if (st.a.is_mem) {
-                as->movups(vspill(27), ra);
+                vstore(vspill(27), ra);
                 vload(ra, st.a.mem);
             }
             if (st.b.is_mem) {
-                as->movups(vspill(26), rb);
+                vstore(vspill(26), rb);
                 vload(rb, st.b.mem);
             }
 
@@ -1610,12 +1846,12 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
             as->vex_is4(dbl ? vop::vblendvpd : vop::vblendvps, T, T, s1, t0);
             if (alias) as->vex_rr(vex_of(op::movaps), false, x64::id(st.d), 0, x64::id(T));
 
-            if (st.b.is_mem) as->movups(rb, vspill(26));
-            if (st.a.is_mem) as->movups(ra, vspill(27));
-            if (alias) as->movups(T, vspill(30));
-            as->movups(s3, vspill(31));
-            as->movups(s2, vspill(29));
-            as->movups(s1, vspill(28));
+            if (st.b.is_mem) vload(rb, vspill(26));
+            if (st.a.is_mem) vload(ra, vspill(27));
+            if (alias) vload(T, vspill(30));
+            vload(s3, vspill(31));
+            vload(s2, vspill(29));
+            vload(s1, vspill(28));
         }
         as->jmp(done);
     });
@@ -2176,7 +2412,7 @@ void fp_fact_derive(EmitContext& ctx, Xmm src, unsigned kind, const Mem& out) {
     } else {
         return;
     }
-    e.as.movups(out, t);
+    e.movups_store(out, t);
 }
 
 } // namespace
@@ -3002,7 +3238,7 @@ bool emit_move(FpEmit& e, const Inst& in) {
         } else if (s.es == 32) {
             e.movd(g, n.reg);
         } else {
-            a.pextr(16, g, n.reg, 0);
+            e.pextr(16, g, n.reg, 0);
         }
         return true;
     }
@@ -3037,7 +3273,7 @@ bool emit_move(FpEmit& e, const Inst& in) {
             hi.disp += 8;
             a.mov(64, g, hi);
         } else {
-            a.pextr(64, g, n.reg, 1);
+            e.pextr(64, g, n.reg, 1);
         }
         return true;
     }

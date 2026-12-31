@@ -337,6 +337,37 @@ void FpEmit::movq(Gp d, Xmm s) {
 }
 void FpEmit::movq(Xmm d, Xmm s) { un(op::movq_xx, d, s); }
 
+void FpEmit::movmskps(Gp d, Xmm s) {
+    if (avx()) as.vex_rr(VexOp{0, 1, 0x50, false}, false, x64::id(d), 0, x64::id(s));
+    else as.movmskps(d, s);
+}
+
+void FpEmit::movmskpd(Gp d, Xmm s) {
+    if (avx()) as.vex_rr(VexOp{1, 1, 0x50, false}, false, x64::id(d), 0, x64::id(s));
+    else as.movmskpd(d, s);
+}
+
+void FpEmit::movups_store(const Mem& m, Xmm s) {
+    if (avx()) as.vex_rm(VexOp{0, 1, 0x11, false}, false, x64::id(s), 0, m);
+    else as.movups(m, s);
+}
+
+void FpEmit::movq_store(const Mem& m, Xmm s) {
+    if (avx()) as.vex_rm(VexOp{1, 1, 0xd6, false}, false, x64::id(s), 0, m);
+    else as.movq(m, s);
+}
+
+void FpEmit::pextr(unsigned bits, Gp d, Xmm s, std::uint8_t lane) {
+    if (avx()) {
+        if (bits == 16) as.vex_rr(VexOp{1, 1, 0xc5, false}, false, x64::id(d), 0, x64::id(s));
+        else as.vex_rr(VexOp{1, 3, static_cast<std::uint8_t>(bits == 8 ? 0x14 : 0x16), bits == 64}, false,
+                       x64::id(s), 0, x64::id(d));
+        as.db(lane);
+        return;
+    }
+    as.pextr(bits, d, s, lane);
+}
+
 void FpEmit::ins0(Xmm d, Xmm s) {
     if (avx()) {
         as.vex_rr(vex_of(op::insertps), false, x64::id(d), x64::id(s), x64::id(s));
@@ -356,13 +387,15 @@ void FpEmit::cvtsi2s(bool dbl, Xmm d, Gp s, unsigned bits) {
 
 void FpEmit::ucomi(bool dbl, Xmm a, Xmm b, bool signal) {
     const SseOp o = signal ? (dbl ? op::comisd : op::comiss) : (dbl ? op::ucomisd : op::ucomiss);
-    as.sse_raw(o, false, x64::id(a), x64::id(b));
+    if (avx()) as.vex_rr(vex_of(o), false, x64::id(a), 0, x64::id(b));
+    else as.sse_raw(o, false, x64::id(a), x64::id(b));
 }
 
 void FpEmit::ucomi(bool dbl, Xmm a, const Opnd& b, bool signal) {
     if (!b.is_mem) { ucomi(dbl, a, b.reg, signal); return; }
     const SseOp o = signal ? (dbl ? op::comisd : op::comiss) : (dbl ? op::ucomisd : op::ucomiss);
-    as.sse_raw(o, false, x64::id(a), b.mem);   // reads the low 4/8 bytes only
+    if (avx()) as.vex_rm(vex_of(o), false, x64::id(a), 0, b.mem);
+    else as.sse_raw(o, false, x64::id(a), b.mem);   // reads the low 4/8 bytes only
 }
 
 void FpEmit::cvtph2ps(Xmm d, Xmm s) {
@@ -1325,7 +1358,7 @@ const FamilyEmitter& fp_family() {
         if (b & fpx::fp_select_mask) n += "+selectmask";
         // The core keeps V zero-above facts across labels (Plan::vzero_join; its
         // knob novzjoin is in the layout bits): cached fp code must follow it.
-        n += "+vzj+fpdrv+ws+ucvt";
+        n += "+vzj+fpdrv+ws+ucvt+w3";
         return n;
     }();
     static const FamilyEmitter family{name.c_str(), &fp_emit, &fp_describe, nullptr, fpx::fp_family_facts()};

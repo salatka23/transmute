@@ -17,6 +17,10 @@ namespace transmute::fx::cachefmt {
 // that decode_record validates before they are used.
 const RecordHeader* peek_record(const std::uint8_t* data, std::size_t avail) noexcept;
 
+// Checksum of a complete record, excluding its first 16 bytes (magic,
+// size and checksum). The caller has checked the size and 8-byte padding.
+std::uint64_t record_checksum(const std::uint8_t* data, std::size_t size) noexcept;
+
 } // namespace transmute::fx::cachefmt
 
 namespace transmute::fx::cache_detail {

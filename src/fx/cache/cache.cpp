@@ -716,9 +716,11 @@ bool try_record(Global& g, const CacheModule& m, const std::uint8_t* data, std::
         return false;
     }
     const cachefmt::RecordHeader& h = *v.header;
-    bool is_entry = false;
-    for (std::uint32_t i = 0; i < h.n_entries && !is_entry; ++i) is_entry = v.entries[i].rva == rva;
-    if (!is_entry) return false;
+    // decode_record already matched entry zero to start_rva. Preload walks
+    // starts, and only a lookup of a secondary entry needs a search.
+    if (rva != h.start_rva && std::none_of(v.entries + 1, v.entries + h.n_entries,
+                                           [rva](const auto& entry) { return entry.rva == rva; }))
+        return false;
     // Pinned code embeds addresses of the base it was translated at.
     if (!cachefmt::usable_at(h, m.base) || (t_copy_lookup && (h.flags & cachefmt::kRecordPinned) != 0)) {
         g.pinned_mismatches.fetch_add(1, std::memory_order_relaxed);
@@ -780,8 +782,9 @@ bool lookup_files(Global& g, const CacheModule& m, const ModuleFiles& f, std::ui
     if (f.has_main) {
         std::uint64_t offsets[kMaxCandidates];
         const unsigned n = cachefmt::main_find(f.main, rva, offsets, kMaxCandidates);
+        const auto end = f.main.records_offset + f.main.records_size;
         for (unsigned i = 0; i < n; ++i)
-            if (try_record(g, m, f.main.data + offsets[i], f.main.size - offsets[i], rva, out)) return true;
+            if (try_record(g, m, f.main.data + offsets[i], end - offsets[i], rva, out)) return true;
     }
     // Background translations of an external module (external_aot.cpp): used
     // records go to the journal like cold hits, and the guest's path seeds
@@ -808,9 +811,10 @@ bool lookup_files(Global& g, const CacheModule& m, const ModuleFiles& f, std::ui
     if (const ColdFile* cold = f.cold.load(std::memory_order_acquire)) {
         std::uint64_t offsets[kMaxCandidates];
         const unsigned n = cachefmt::main_find(cold->view, rva, offsets, kMaxCandidates);
+        const auto end = cold->view.records_offset + cold->view.records_size;
         for (unsigned i = 0; i < n; ++i) {
             RecordView used;
-            if (try_record(g, m, cold->view.data + offsets[i], cold->view.size - offsets[i], rva, out, &used)) {
+            if (try_record(g, m, cold->view.data + offsets[i], end - offsets[i], rva, out, &used)) {
                 g.cold_hits.fetch_add(1, std::memory_order_relaxed);
                 // The records after this one hold the code next to it, which the guest is likely to reach soon.
                 warm_window(g, *cold, offsets[i] - cold->view.records_offset + used.header->size);
@@ -838,8 +842,9 @@ bool already_cached(const CacheModule& m, const ModuleFiles& f, std::uint32_t rv
     if (f.has_main) {
         std::uint64_t offsets[kMaxCandidates];
         const unsigned n = cachefmt::main_find(f.main, rva, offsets, kMaxCandidates);
+        const auto end = f.main.records_offset + f.main.records_size;
         for (unsigned i = 0; i < n; ++i)
-            if (matches(f.main.data + offsets[i], f.main.size - offsets[i])) return true;
+            if (matches(f.main.data + offsets[i], end - offsets[i])) return true;
     }
     return false;
 }

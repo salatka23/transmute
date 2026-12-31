@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,8 +38,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -51,112 +54,170 @@ constexpr std::uint64_t kHwRsbPoison = 1;   // rejected by both hardware return 
 std::atomic<std::uint64_t> g_install_seq{0};
 
 struct MapEntry {
-    const void* host;
-    Region* region;          // nullptr: registered host entry
-    bool flags_dead = false; // RegionEntry::flags_dead: exits may link past their flag store
+    const void* host{};
+    // Bit 0 encodes RegionEntry::flags_dead (exits may link past their flag
+    // store); upper bits hold Region* (nullptr for registered host entries).
+    std::uintptr_t region_and_flags{};
+
+    MapEntry() = default;
+    MapEntry(const void* h, Region* r, bool fd = false) noexcept
+        : host(h), region_and_flags(reinterpret_cast<std::uintptr_t>(r) | (fd ? std::uintptr_t{1} : 0)) {
+        static_assert(alignof(Region) >= 2);
+        assert((reinterpret_cast<std::uintptr_t>(r) & std::uintptr_t{1}) == 0);
+    }
+    [[nodiscard]] Region* region() const noexcept {
+        return reinterpret_cast<Region*>(region_and_flags & ~std::uintptr_t{1});
+    }
+    [[nodiscard]] bool flags_dead() const noexcept { return (region_and_flags & std::uintptr_t{1}) != 0; }
 };
+static_assert(sizeof(MapEntry) == 16);
 struct ExitRef {
     Region* region;
     std::uint32_t index;
 };
 
 // Open-addressing hash map keyed by guest pcs or guest pages (linear probing,
-// power-of-two capacity, Fibonacci hashing). Installing a region inserts a
-// handful of keys under the exclusive map lock; a node-based map spends most
-// of that lock hold in the allocator. kEmpty/kErased are never valid keys
-// (pcs are 4-byte aligned, pages 4 KiB aligned). Readers may call find()
-// concurrently with each other (shared map lock).
-template <typename V>
+// power-of-two capacity, Fibonacci hashing). Backed by host::vm::allocate so
+// growth bypasses the CRT heap and OS-zeroed pages represent empty slots
+// directly (keys are stored bitwise-inverted so enc_key == 0 means empty and
+// even key == 0 is valid; only ~0ULL is reserved). Deletion uses backward-shift
+// (Knuth Algorithm R) so tombstones never accumulate and g.pending never
+// suffers rehash storms under churn. Readers may call find() concurrently
+// under the shared map lock; all mutators hold the exclusive map lock.
+template <typename V, unsigned KeyShift = 2, std::size_t InitialCapacity = 4096>
 class FlatMap {
 public:
+    static_assert(std::is_trivially_copyable_v<V>);
+    static_assert((InitialCapacity & (InitialCapacity - 1)) == 0 && InitialCapacity >= 16);
     static constexpr std::uint64_t kEmpty = ~std::uint64_t{0};
-    static constexpr std::uint64_t kErased = ~std::uint64_t{1};
+
+    FlatMap() = default;
+    ~FlatMap() {
+        if (slots_) host::vm::release(slots_);
+    }
+    FlatMap(const FlatMap&) = delete;
+    FlatMap& operator=(const FlatMap&) = delete;
 
     V* find(std::uint64_t key) noexcept {
-        if (slots_.empty()) return nullptr;
+        if (!slots_) return nullptr;
+        const std::uint64_t enc = ~key;
         for (std::size_t i = home(key);; i = (i + 1) & mask_) {
             Slot& s = slots_[i];
-            if (s.key == key) return &s.value;
-            if (s.key == kEmpty) return nullptr;
+            if (s.enc_key == enc) return &s.value;
+            if (s.enc_key == 0) return nullptr;
         }
     }
     const V* find(std::uint64_t key) const noexcept { return const_cast<FlatMap*>(this)->find(key); }
+    void ensure_capacity(std::size_t min_live) {
+        if (min_live * 4 > capacity_ * 3) grow(min_live);
+    }
     // Inserts `value` unless `key` is present. Returns the stored value and
-    // whether it was inserted. Pointers stay valid until the next insertion.
+    // whether it was inserted. Pointers stay valid until the next mutation.
     std::pair<V*, bool> insert(std::uint64_t key, V value) {
-        if ((used_ + 1) * 4 > slots_.size() * 3) grow();
-        std::size_t erased = SIZE_MAX;
+        if ((live_ + 1) * 4 > capacity_ * 3) grow(live_ + 1);
+        const std::uint64_t enc = ~key;
         for (std::size_t i = home(key);; i = (i + 1) & mask_) {
             Slot& s = slots_[i];
-            if (s.key == key) return {&s.value, false};
-            if (s.key == kErased && erased == SIZE_MAX) erased = i;
-            if (s.key == kEmpty) {
-                Slot& target = erased != SIZE_MAX ? slots_[erased] : s;
-                if (erased == SIZE_MAX) ++used_;
-                target.key = key;
-                target.value = std::move(value);
+            if (s.enc_key == enc) return {&s.value, false};
+            if (s.enc_key == 0) {
+                s.enc_key = enc;
+                s.value = value;
                 ++live_;
-                return {&target.value, true};
+                return {&s.value, true};
             }
         }
     }
     bool erase(std::uint64_t key) noexcept {
-        if (slots_.empty()) return false;
+        if (!slots_) return false;
+        const std::uint64_t enc = ~key;
         for (std::size_t i = home(key);; i = (i + 1) & mask_) {
-            Slot& s = slots_[i];
-            if (s.key == key) {
-                s.key = kErased;
-                s.value = V{};
-                --live_;
+            const std::uint64_t cur = slots_[i].enc_key;
+            if (cur == enc) {
+                erase_at(i);
                 return true;
             }
-            if (s.key == kEmpty) return false;
+            if (cur == 0) return false;
+        }
+    }
+    // Single-probe find + erase (for ExitRefs::take).
+    bool take(std::uint64_t key, V& out) noexcept {
+        if (!slots_) return false;
+        const std::uint64_t enc = ~key;
+        for (std::size_t i = home(key);; i = (i + 1) & mask_) {
+            const std::uint64_t cur = slots_[i].enc_key;
+            if (cur == enc) {
+                out = slots_[i].value;
+                erase_at(i);
+                return true;
+            }
+            if (cur == 0) return false;
         }
     }
     [[nodiscard]] std::size_t size() const noexcept { return live_; }
+    [[nodiscard]] bool empty() const noexcept { return live_ == 0; }
+    [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
     template <typename F>
     void for_each_key(F&& fn) const {
-        for (const Slot& s : slots_)
-            if (s.key != kEmpty && s.key != kErased) fn(s.key);
+        for (std::size_t i = 0; i < capacity_; ++i)
+            if (slots_[i].enc_key != 0) fn(~slots_[i].enc_key);
     }
 
 private:
     struct Slot {
-        std::uint64_t key = kEmpty;
-        V value{};
+        std::uint64_t enc_key;   // 0 = empty; otherwise ~key
+        V value;
     };
     std::size_t home(std::uint64_t key) const noexcept {
-        return static_cast<std::size_t>(((key >> 2) * 0x9E3779B97F4A7C15ull) >> shift_);
+        return static_cast<std::size_t>(((key >> KeyShift) * 0x9E3779B97F4A7C15ull) >> shift_);
     }
-    void grow() {
-        // Rehash into four times the live size (erased slots are dropped).
-        std::size_t capacity = std::size_t{1} << 12;
-        while (capacity * 3 < (live_ + 1) * 4 * 4) capacity <<= 1;
-        // Construct empty slots in place. Filling from a single Slot{} can
-        // turn into an overlapping REP MOVSQ on MSVC, serializing a large
-        // copy while the exclusive map lock is held.
-        auto old = std::exchange(slots_, std::vector<Slot>(capacity));
-        mask_ = capacity - 1;
-        shift_ = 64;
-        for (std::size_t c = capacity; c > 1; c >>= 1) --shift_;
-        used_ = live_ = 0;
-        for (Slot& s : old) {
-            if (s.key == kEmpty || s.key == kErased) continue;
-            for (std::size_t i = home(s.key);; i = (i + 1) & mask_) {
-                if (slots_[i].key == kEmpty) {
-                    slots_[i].key = s.key;
-                    slots_[i].value = std::move(s.value);
-                    ++used_;
-                    ++live_;
-                    break;
-                }
+    void erase_at(std::size_t hole) noexcept {
+        --live_;
+        for (std::size_t cur = (hole + 1) & mask_;; cur = (cur + 1) & mask_) {
+            const std::uint64_t enc = slots_[cur].enc_key;
+            if (enc == 0) {
+                slots_[hole].enc_key = 0;
+                slots_[hole].value = V{};
+                return;
+            }
+            const std::size_t h = home(~enc);
+            if (((hole - h) & mask_) < ((cur - h) & mask_)) {
+                slots_[hole] = slots_[cur];
+                hole = cur;
             }
         }
     }
-    std::vector<Slot> slots_;
+    void grow(std::size_t min_live) {
+        std::size_t new_cap = capacity_ ? capacity_ << 1 : InitialCapacity;
+        while (new_cap * 3 < min_live * 8) new_cap <<= 1;
+        const std::size_t bytes = (new_cap * sizeof(Slot) + kPage - 1) & ~(kPage - 1);
+        auto* fresh = static_cast<Slot*>(host::vm::allocate(nullptr, bytes, host::vm::kReadWrite));
+        if (!fresh) throw std::bad_alloc();
+        const std::size_t new_mask = new_cap - 1;
+        const unsigned new_shift = 64u - static_cast<unsigned>(std::countr_zero(new_cap));
+        Slot* const old_slots = slots_;
+        const std::size_t old_cap = capacity_;
+        slots_ = fresh;
+        capacity_ = new_cap;
+        mask_ = new_mask;
+        shift_ = new_shift;
+        if (old_slots) {
+            for (std::size_t j = 0; j < old_cap; ++j) {
+                const std::uint64_t enc = old_slots[j].enc_key;
+                if (enc == 0) continue;
+                for (std::size_t i = home(~enc);; i = (i + 1) & mask_) {
+                    if (slots_[i].enc_key == 0) {
+                        slots_[i] = old_slots[j];
+                        break;
+                    }
+                }
+            }
+            host::vm::release(old_slots);
+        }
+    }
+    Slot* slots_ = nullptr;
+    std::size_t capacity_ = 0;
     std::size_t mask_ = 0;
     unsigned shift_ = 64;
-    std::size_t used_ = 0;   // live + erased
     std::size_t live_ = 0;
 };
 
@@ -167,8 +228,21 @@ private:
 // exits in O(1). A popular target (a V8 builtin trampoline) has thousands of
 // exits waiting for it; a list walk per removal made every SMC kill of V8 code
 // quadratic (a third of a Speedometer renderer's main thread).
+template <std::size_t InitialHeads = 16384, std::size_t InitialNodes = 16384>
 class ExitRefs {
 public:
+    void reserve_additional(std::size_t extra) {
+        if (extra == 0) return;
+        heads_.ensure_capacity(heads_.size() + extra);
+        if (free_count_ < extra) {
+            const std::size_t need = nodes_.size() + (extra - free_count_);
+            if (need > nodes_.capacity()) {
+                std::size_t cap = std::max(nodes_.capacity() * 2, InitialNodes);
+                while (cap < need) cap *= 2;
+                nodes_.reserve(cap);
+            }
+        }
+    }
     void add(std::uint64_t key, ExitRef ref) {
         const std::uint32_t node = allocate(ref);
         auto [head, inserted] = heads_.insert(key, node);
@@ -180,16 +254,15 @@ public:
         ref.region->exits[ref.index].ref_node = node;
     }
     [[nodiscard]] bool contains(std::uint64_t key) const noexcept { return heads_.find(key) != nullptr; }
+    [[nodiscard]] bool empty() const noexcept { return heads_.empty(); }
     // Number of references (diagnostics and tests).
     [[nodiscard]] std::size_t size() const noexcept { return nodes_.size() - free_count_; }
     // Removes the list of `key` and calls fn(ref) for each reference; fn may
     // add references (to any key).
     template <typename F>
     void take(std::uint64_t key, F&& fn) {
-        const std::uint32_t* head = heads_.find(key);
-        if (!head) return;
-        std::uint32_t node = *head;
-        heads_.erase(key);
+        std::uint32_t node = kNone;
+        if (!heads_.take(key, node)) return;
         while (node != kNone) {
             const Node n = nodes_[node];
             release(node);
@@ -229,11 +302,12 @@ private:
         if (node != kNone) {
             free_ = nodes_[node].next;
             --free_count_;
-        } else {
-            node = static_cast<std::uint32_t>(nodes_.size());
-            nodes_.push_back({});
+            nodes_[node] = {ref, kNone, kNone};
+            return node;
         }
-        nodes_[node] = {ref, kNone, kNone};
+        if (nodes_.empty()) nodes_.reserve(InitialNodes);
+        node = static_cast<std::uint32_t>(nodes_.size());
+        nodes_.push_back({ref, kNone, kNone});
         return node;
     }
     void release(std::uint32_t node) {
@@ -241,7 +315,7 @@ private:
         free_ = node;
         ++free_count_;
     }
-    FlatMap<std::uint32_t> heads_;
+    FlatMap<std::uint32_t, 2, InitialHeads> heads_;
     std::vector<Node> nodes_;
     std::uint32_t free_ = kNone;
     std::size_t free_count_ = 0;
@@ -254,15 +328,26 @@ private:
 // flushes quadratic otherwise).
 class PageLists {
 public:
+    void reserve_additional(std::size_t extra) {
+        if (extra == 0) return;
+        heads_.ensure_capacity(heads_.size() + extra);
+        if (free_ == kNone && nodes_.size() + extra > nodes_.capacity()) {
+            const std::size_t need = nodes_.size() + extra;
+            std::size_t cap = std::max<std::size_t>(nodes_.capacity() * 2, 4096);
+            while (cap < need) cap *= 2;
+            nodes_.reserve(cap);
+        }
+    }
     void add(std::uint64_t page, Region* region) {
         std::uint32_t node = free_;
         if (node != kNone) {
             free_ = nodes_[node].next;
+            nodes_[node] = {region, page, kNone, kNone, region->page_list_head};
         } else {
+            if (nodes_.empty()) nodes_.reserve(4096);
             node = static_cast<std::uint32_t>(nodes_.size());
-            nodes_.push_back({});
+            nodes_.push_back({region, page, kNone, kNone, region->page_list_head});
         }
-        nodes_[node] = {region, page, kNone, kNone, region->page_list_head};
         region->page_list_head = node;
         auto [head, inserted] = heads_.insert(page, node);
         if (!inserted) {
@@ -317,7 +402,7 @@ private:
         std::uint32_t prev;
         std::uint32_t next_in_region;
     };
-    FlatMap<std::uint32_t> heads_;
+    FlatMap<std::uint32_t, 12, 4096> heads_;
     std::vector<Node> nodes_;
     std::uint32_t free_ = kNone;
 };
@@ -325,12 +410,12 @@ private:
 struct State {
     host::RwLock map;
     std::mutex translate;
-    FlatMap<MapEntry> entries;
+    FlatMap<MapEntry, 2, 32768> entries;
     // Code address -> region (incl. dead) is each code chunk's `regions`
     // (ArenaChunk), sorted. Code is bump allocated within a chunk, so installs
     // append (concurrent installs may insert slightly out of order).
-    ExitRefs links;                                            // target pc -> linked exits
-    ExitRefs pending;                                          // target pc -> unlinked exits (live regions)
+    ExitRefs<16384, 16384> links;                              // target pc -> linked exits
+    ExitRefs<8192, 8192> pending;                              // target pc -> unlinked exits (live regions)
     PageLists pages;                                           // guest page -> live regions
     std::unordered_map<std::uint64_t, host::vm::Protection> protected_pages;  // page -> guest protection
     // Lock-free summary for saved_page_protection(): count of entries in
@@ -346,9 +431,11 @@ struct State {
     // so installing regions does not query per page. Invalidating a range
     // forgets the overlap; every guest protection change invalidates first.
     std::map<std::uint64_t, std::uint64_t> readonly_ranges;
+    std::uint64_t last_ro_begin{0};
+    std::uint64_t last_ro_end{0};
     // Guest pages that lost a live region (stats only: an install on one of
     // them is a re-translation). Never shrinks; bounded by the code pages.
-    FlatMap<std::uint8_t> killed_pages;
+    FlatMap<std::uint8_t, 12, 4096> killed_pages;
     // Pages an SMC fault inside a JIT write window gave back to the guest
     // without invalidating them; checked when a window closes.
     std::unordered_set<std::uint64_t> deferred_pages;
@@ -450,13 +537,21 @@ vm::Protection read_only_for(vm::Protection protect) {
 }
 
 bool known_readonly(std::uint64_t page) {
+    if (page >= g.last_ro_begin && page < g.last_ro_end) return true;
     auto it = g.readonly_ranges.upper_bound(page);
     if (it == g.readonly_ranges.begin()) return false;
     --it;
-    return page < it->second;
+    if (page < it->second) {
+        g.last_ro_begin = it->first;
+        g.last_ro_end = it->second;
+        return true;
+    }
+    return false;
 }
 
 void forget_readonly(std::uint64_t begin, std::uint64_t end) {
+    g.last_ro_begin = 0;
+    g.last_ro_end = 0;
     auto it = g.readonly_ranges.upper_bound(begin);
     if (it != g.readonly_ranges.begin()) --it;
     while (it != g.readonly_ranges.end() && it->first < end) {
@@ -490,6 +585,7 @@ Region* region_at(std::uint64_t host) {
 void add_to_chunk(Region* r) {
     ArenaChunk& chunk = arena_chunk(r->chunk);
     auto& regions = chunk.regions;
+    if (regions.empty() && regions.capacity() < 512) regions.reserve(512);
     const auto before = [](const Region* a, const Region* b) { return a->code < b->code; };
     if (regions.empty() || before(regions.back(), r)) regions.push_back(r);
     else regions.insert(std::upper_bound(regions.begin(), regions.end(), r, before), r);
@@ -517,12 +613,16 @@ void restore_exit(Region& r, ExitInfo& e) {
 // reference exactly while it is linked (always to the map entry of its target).
 // An exit with a flag store (skip_offset) links its jmp A past the store when
 // the target's entry writes NZCV first, else its jmp B after the store.
-void patch_link(Region& r, std::uint32_t index, const MapEntry& target) {
+void patch_link_uncounted(Region& r, std::uint32_t index, const MapEntry& target) {
     auto& e = r.exits[index];
     const void* host = target.host;
-    x64::Assembler::patch_rel32(r.code + (e.skip_offset && target.flags_dead ? e.skip_offset : e.rel32_offset), host);
+    x64::Assembler::patch_rel32(r.code + (e.skip_offset && target.flags_dead() ? e.skip_offset : e.rel32_offset), host);
     e.linked = true;
     g.links.add(e.target_pc, {&r, index});
+}
+
+void patch_link(Region& r, std::uint32_t index, const MapEntry& target) {
+    patch_link_uncounted(r, index, target);
     count(g_counters.links);
 }
 
@@ -530,22 +630,35 @@ void patch_link(Region& r, std::uint32_t index, const MapEntry& target) {
 // unlinked tail and waits (pending) for pc's next entry, as an exit the
 // dispatcher would relink on first use.
 void unlink_target(std::uint64_t pc) {
+    if (g.links.empty()) return;
+    std::uint64_t unlinked = 0;
     g.links.take(pc, [&](const ExitRef& ref) {
         auto& e = ref.region->exits[ref.index];
         if (!e.linked || e.target_pc != pc) return;
         restore_exit(*ref.region, e);
-        count(g_counters.unlinks);
+        ++unlinked;
         if (!ref.region->dead) g.pending.add(pc, ref);
     });
+    if (unlinked) count(g_counters.unlinks, unlinked);
 }
 
 // Map lock held exclusively: links every pending exit of a live region that
 // targets `pc` to `entry` (the entry just installed for pc).
-void link_pending(std::uint64_t pc, const MapEntry& entry) {
+std::uint64_t link_pending_uncounted(std::uint64_t pc, const MapEntry& entry) {
+    if (g.pending.empty()) return 0;
+    std::uint64_t linked = 0;
     g.pending.take(pc, [&](const ExitRef& ref) {
         const auto& e = ref.region->exits[ref.index];
-        if (!ref.region->dead && !e.linked && e.target_pc == pc) patch_link(*ref.region, ref.index, entry);
+        if (!ref.region->dead && !e.linked && e.target_pc == pc) {
+            patch_link_uncounted(*ref.region, ref.index, entry);
+            ++linked;
+        }
     });
+    return linked;
+}
+
+void link_pending(std::uint64_t pc, const MapEntry& entry) {
+    if (const std::uint64_t linked = link_pending_uncounted(pc, entry)) count(g_counters.links, linked);
 }
 
 void forget_pending(std::uint64_t target, Region* region, std::uint32_t index) {
@@ -568,21 +681,52 @@ void for_each_page(const Region& r, F&& f) {
     }
 }
 
+// Stack-backed page list for collect_pages(): avoids TLS, heap allocations,
+// std::sort and std::unique on the 99%+ of regions spanning <= 16 guest pages.
+struct LocalPages {
+    static constexpr std::size_t kInline = 16;
+    std::uint64_t buf[kInline];
+    std::size_t n = 0;
+    std::vector<std::uint64_t> overflow;
+
+    const std::uint64_t* data() const noexcept { return overflow.empty() ? buf : overflow.data(); }
+    std::size_t size() const noexcept { return overflow.empty() ? n : overflow.size(); }
+    const std::uint64_t* begin() const noexcept { return data(); }
+    const std::uint64_t* end() const noexcept { return data() + size(); }
+};
+
 // Most regions have sorted ranges, but dependencies can revisit an
 // earlier page. Keep exact byte ranges for hashing, aliases and overlap.
-void collect_pages(const Region& r, std::vector<std::uint64_t>& pages) {
-    pages.clear();
+void collect_pages(const Region& r, LocalPages& pages) {
+    pages.n = 0;
+    pages.overflow.clear();
     bool ordered = true;
     for_each_page(r, [&](std::uint64_t page) {
-        if (!pages.empty()) {
-            if (pages.back() == page) return;
-            if (pages.back() > page) ordered = false;
+        if (pages.overflow.empty()) {
+            if (pages.n != 0) {
+                const std::uint64_t back = pages.buf[pages.n - 1];
+                if (back == page) return;
+                if (back > page || !ordered) {
+                    for (std::size_t i = 0; i + 1 < pages.n; ++i)
+                        if (pages.buf[i] == page) return;
+                    if (back > page) ordered = false;
+                }
+            }
+            if (pages.n < LocalPages::kInline) {
+                pages.buf[pages.n++] = page;
+                return;
+            }
+            pages.overflow.assign(pages.buf, pages.buf + pages.n);
+        } else {
+            const std::uint64_t back = pages.overflow.back();
+            if (back == page) return;
+            if (back > page) ordered = false;
         }
-        pages.push_back(page);
+        pages.overflow.push_back(page);
     });
-    if (!ordered) {
-        std::sort(pages.begin(), pages.end());
-        pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    if (!ordered && !pages.overflow.empty()) {
+        std::sort(pages.overflow.begin(), pages.overflow.end());
+        pages.overflow.erase(std::unique(pages.overflow.begin(), pages.overflow.end()), pages.overflow.end());
     }
 }
 
@@ -612,7 +756,7 @@ void kill_core(Region& r, Kill why, std::vector<std::uint64_t>* batch_pcs,
     }
     for (const auto& e : r.entries) {
         const MapEntry* entry = g.entries.find(e.guest_pc);
-        if (entry && entry->region == &r) {
+        if (entry && entry->region() == &r) {
             if (batch_pcs) {
                 lookup_remove_noscrub(e.guest_pc, entry->host);
                 batch_pcs->push_back(e.guest_pc);
@@ -839,15 +983,19 @@ bool page_explicit_flush(std::uint64_t page) {
 // Map lock held exclusively. Write-protects one guest page unless fx already
 // protects it or it is not writable. True if it was writable by the guest.
 bool protect_page(std::uint64_t page) {
-    if (g.protected_pages.count(page) || known_readonly(page)) return false;
+    if (known_readonly(page)) return false;
+    if (!g.protected_pages.empty() && g.protected_pages.count(page)) return false;
     if (page_explicit_flush(page)) return false;
     vm::RegionInfo info;
     if (!vm::query(reinterpret_cast<const void*>(page), info) || !info.committed()) return false;
     const vm::Protection protect = info.protect;
     if (!writable(protect)) {
         const auto run_begin = info.base;
-        forget_readonly(run_begin, run_begin + info.size);   // keep ranges disjoint
-        g.readonly_ranges.emplace(run_begin, run_begin + info.size);
+        const auto run_end = run_begin + info.size;
+        forget_readonly(run_begin, run_end);   // keep ranges disjoint
+        g.readonly_ranges.emplace(run_begin, run_end);
+        g.last_ro_begin = run_begin;
+        g.last_ro_end = run_end;
         return false;
     }
     // Update the monotonic envelope and count before vm::protect so any thread
@@ -870,13 +1018,13 @@ bool protect_page(std::uint64_t page) {
 // depends on (a page that cannot be protected just loses SMC detection).
 // Returns true if a page was writable by the guest until now: a check of its
 // contents made before this call (a cached region's guest hash) may be stale.
-bool protect_pages(const Region& r, const std::vector<std::uint64_t>& pages) {
+bool protect_pages(const Region& r, const std::uint64_t* pages, std::size_t page_count) {
     bool newly_protected = false;
     const bool shared = g_shared_aliases.load(std::memory_order_acquire);
-    std::vector<std::uint64_t> aliases;
-    for (const auto page : pages) newly_protected |= protect_page(page);
+    for (std::size_t i = 0; i < page_count; ++i) newly_protected |= protect_page(pages[i]);
     // The same pages mapped elsewhere (shared guest memory): protect them there too.
     if (shared) {
+        std::vector<std::uint64_t> aliases;
         for (const auto& [begin, end] : r.guest_ranges)
             if (shared_memory_has_alias(begin, end)) shared_memory_aliases(begin, end, aliases);
         for (const std::uint64_t alias : aliases) newly_protected |= protect_page(alias);
@@ -1029,23 +1177,34 @@ const TierConfig& tier_config() {
     return c;
 }
 
-template <typename T, typename Source>
-RegionArray<T> place_array(std::uint8_t*& at, const Source& source) {
-    RegionArray<T> a;
-    a.data_ = reinterpret_cast<T*>(at);
-    a.size_ = static_cast<std::uint32_t>(source.size());
-    std::uninitialized_copy(source.begin(), source.end(), a.data_);
-    at += (source.size() * sizeof(T) + 15) & ~std::size_t{15};
-    return a;
+template <typename T>
+void advance_meta(std::size_t& offset, std::size_t count) noexcept {
+    if (count == 0) return;
+    static_assert(alignof(T) <= 16);
+    offset = (offset + alignof(T) - 1) & ~(alignof(T) - 1);
+    offset += count * sizeof(T);
 }
 
-template <typename T>
-std::size_t array_bytes(std::size_t n) { return (n * sizeof(T) + 15) & ~std::size_t{15}; }
+template <typename T, typename Source>
+RegionArray<T> place_array(std::uint8_t*& at, const Source& source) noexcept {
+    static_assert(std::is_trivially_copyable_v<T>);
+    static_assert(alignof(T) <= 16);
+    const std::size_t n = source.size();
+    if (n == 0) return {nullptr, 0};
+    auto p = reinterpret_cast<std::uintptr_t>(at);
+    p = (p + alignof(T) - 1) & ~(alignof(T) - 1);
+    auto* dst = reinterpret_cast<T*>(p);
+    const std::size_t bytes = n * sizeof(T);
+    std::memcpy(dst, source.data(), bytes);
+    at = reinterpret_cast<std::uint8_t*>(p + bytes);
+    return {dst, static_cast<std::uint32_t>(n)};
+}
 
 // An entry owned by a live region of lower tier than `tier` is replaced when
 // a region covering it is installed.
-bool replaceable(const MapEntry& entry, std::uint8_t tier) {
-    return entry.region && !entry.region->dead && entry.region->tier < tier;
+bool replaceable(const MapEntry& entry, std::uint8_t tier) noexcept {
+    Region* const r = entry.region();
+    return r && !r->dead && r->tier < tier;
 }
 
 // Installs a region. JIT regions (`source` set) are validated by re-reading,
@@ -1065,7 +1224,8 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     // replaces a lower tier there). Without tier-0 regions no entry is
     // replaceable, so the lock-free lookup table answers (a slot lost to a
     // collision only costs the copy: the check below is authoritative).
-    if (g_counters.tier0_regions.load(std::memory_order_acquire) == 0) {
+    const bool has_tier0 = g_counters.tier0_regions.load(std::memory_order_acquire) != 0;
+    if (!has_tier0) {
         if (const void* host = lookup_probe(pc)) return host;
     } else {
         TimedShared lock(g.map);
@@ -1074,11 +1234,17 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     // Copy and relocate outside the map lock. JIT code of registered guest
     // code memory goes into the volatile stream: a guest JIT discards it
     // together, so its chunks empty out without evicting anything.
+    // Pack arrays in descending alignment order (8 -> 4 -> <=2) so empty arrays
+    // cost zero bytes and non-empty arrays pack with zero wasted padding.
     using Range = std::pair<std::uint64_t, std::uint64_t>;
-    const std::size_t meta = array_bytes<Region>(1) + array_bytes<RegionEntry>(t.entries.size()) +
-                             array_bytes<ExitInfo>(t.exits.size()) + array_bytes<FaultSite>(t.faults.size()) +
-                             array_bytes<PinnedRegister>(t.pins.size()) + array_bytes<FaultMap>(t.fault_maps.size()) +
-                             array_bytes<PinnedRegister>(t.fault_map_regs.size()) + array_bytes<Range>(t.guest_ranges.size());
+    std::size_t meta = sizeof(Region);
+    advance_meta<RegionEntry>(meta, t.entries.size());
+    advance_meta<ExitInfo>(meta, t.exits.size());
+    advance_meta<FaultSite>(meta, t.faults.size());
+    advance_meta<Range>(meta, t.guest_ranges.size());
+    advance_meta<FaultMap>(meta, t.fault_maps.size());
+    advance_meta<PinnedRegister>(meta, t.pins.size());
+    advance_meta<PinnedRegister>(meta, t.fault_map_regs.size());
     const bool counted = t.tier == 0 && t.tier_counter != 0;
     const bool jit = (source || t.tier == 0) && in_non_image_code_memory(t.guest_start);
     const CodeStream stream = source && jit ? CodeStream::volatile_code : CodeStream::stable;
@@ -1120,49 +1286,78 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     // code is published by the map lock release below.
     if (block.reused) vm::flush_instruction_cache(code, t.code.size());
 
-    auto* at = static_cast<std::uint8_t*>(block.meta);
-    Region* const region = new (at) Region();
-    at += array_bytes<Region>(1);
-    region->guest_start = t.guest_start;
-    region->code = code;
-    region->size = static_cast<std::uint32_t>(t.code.size());
-    region->hot_size = t.stats.hot_bytes != 0 && t.stats.hot_bytes <= region->size ? t.stats.hot_bytes : region->size;
-    region->entries = place_array<RegionEntry>(at, t.entries);
-    region->faults = place_array<FaultSite>(at, t.faults);
-    const auto fault_less = [](const FaultSite& a, const FaultSite& b) { return a.host_begin < b.host_begin; };
-    if (!std::is_sorted(region->faults.begin(), region->faults.end(), fault_less))
-        std::sort(region->faults.begin(), region->faults.end(), fault_less);
-    region->pins = place_array<PinnedRegister>(at, t.pins);
-    region->fault_maps = place_array<FaultMap>(at, t.fault_maps);
-    region->fault_map_regs = place_array<PinnedRegister>(at, t.fault_map_regs);
-    region->guest_ranges = place_array<Range>(at, t.guest_ranges);
-    region->tier = t.tier;
-    region->counter = counter;
-    region->chunk = block.chunk;
-    region->exits.data_ = reinterpret_cast<ExitInfo*>(at);
-    region->exits.size_ = static_cast<std::uint32_t>(t.exits.size());
-    for (std::size_t i = 0; i < t.exits.size(); ++i) {
-        const auto& e = t.exits[i];
-        std::int32_t original;
-        std::memcpy(&original, code + e.rel32_offset, 4);
-        new (&region->exits[i]) ExitInfo{e.rel32_offset, original, e.target_pc, false};
-        region->exits[i].ic_offset = e.ic_offset;
-        if (e.skip_rel32_offset) {
-            region->exits[i].skip_offset = e.skip_rel32_offset;
-            std::memcpy(&region->exits[i].skip_original, code + e.skip_rel32_offset, 4);
+    auto* const meta_base = static_cast<std::uint8_t*>(block.meta);
+    auto* at = meta_base + sizeof(Region);
+    const auto entries = place_array<RegionEntry>(at, t.entries);
+    RegionArray<ExitInfo> exits{nullptr, 0};
+    if (!t.exits.empty()) {
+        auto p = reinterpret_cast<std::uintptr_t>(at);
+        p = (p + alignof(ExitInfo) - 1) & ~(alignof(ExitInfo) - 1);
+        auto* const exits_data = reinterpret_cast<ExitInfo*>(p);
+        const std::size_t exits_n = t.exits.size();
+        exits = {exits_data, static_cast<std::uint32_t>(exits_n)};
+        at = reinterpret_cast<std::uint8_t*>(p + exits_n * sizeof(ExitInfo));
+        bool exits_sorted = true;
+        std::uint32_t prev_off = 0;
+        for (std::size_t i = 0; i < exits_n; ++i) {
+            const auto& e = t.exits[i];
+            if (i != 0 && e.rel32_offset < prev_off) exits_sorted = false;
+            prev_off = e.rel32_offset;
+            std::int32_t original;
+            std::memcpy(&original, code + e.rel32_offset, 4);
+            std::int32_t skip_original = 0;
+            if (e.skip_rel32_offset) std::memcpy(&skip_original, code + e.skip_rel32_offset, 4);
+            new (&exits_data[i]) ExitInfo{e.rel32_offset, original, e.target_pc, false,
+                                          e.skip_rel32_offset, skip_original, UINT32_MAX, e.ic_offset};
+        }
+        if (!exits_sorted) {
+            std::sort(exits.begin(), exits.end(),
+                      [](const ExitInfo& a, const ExitInfo& b) { return a.rel32_offset < b.rel32_offset; });
         }
     }
-    const auto exit_less = [](const ExitInfo& a, const ExitInfo& b) { return a.rel32_offset < b.rel32_offset; };
-    if (!std::is_sorted(region->exits.begin(), region->exits.end(), exit_less))
-        std::sort(region->exits.begin(), region->exits.end(), exit_less);
+    const auto faults = place_array<FaultSite>(at, t.faults);
+    if (faults.size() > 1) {
+        const auto fault_less = [](const FaultSite& a, const FaultSite& b) { return a.host_begin < b.host_begin; };
+        if (!std::is_sorted(faults.begin(), faults.end(), fault_less))
+            std::sort(faults.begin(), faults.end(), fault_less);
+    }
+    const auto guest_ranges = place_array<Range>(at, t.guest_ranges);
+    const auto fault_maps = place_array<FaultMap>(at, t.fault_maps);
+    const auto pins = place_array<PinnedRegister>(at, t.pins);
+    const auto fault_map_regs = place_array<PinnedRegister>(at, t.fault_map_regs);
+    assert(static_cast<std::size_t>(at - meta_base) == meta);
 
-    thread_local std::vector<std::uint64_t> pages;
+    const auto code_size = static_cast<std::uint32_t>(t.code.size());
+    const auto hot_size = t.stats.hot_bytes != 0 && t.stats.hot_bytes <= code_size ? t.stats.hot_bytes : code_size;
+    Region* const region = new (meta_base) Region{
+        .guest_start = t.guest_start,
+        .code = code,
+        .size = code_size,
+        .hot_size = hot_size,
+        .entries = entries,
+        .exits = exits,
+        .faults = faults,
+        .pins = pins,
+        .fault_maps = fault_maps,
+        .fault_map_regs = fault_map_regs,
+        .guest_ranges = guest_ranges,
+        .dead = false,
+        .tier = t.tier,
+        .counter = counter,
+        .chunk = block.chunk,
+        .retired = false,
+        .page_list_head = UINT32_MAX,
+        .guest_hash = 0,
+        .install_seq = 0,
+    };
+
+    LocalPages pages;
     collect_pages(*region, pages);
     TimedExclusive lock(g.map);
     if (const MapEntry* entry = g.entries.find(pc); entry && !replaceable(*entry, t.tier)) return entry->host;
     if (!is_guest_code(pc)) return nullptr;                                 // unregistered meanwhile
     if (!source && g.epoch.load(std::memory_order_acquire) != epoch) return nullptr;
-    const bool newly_protected = protect_pages(*region, pages);
+    const bool newly_protected = protect_pages(*region, pages.data(), pages.size());
     bool immutable_clean = source && !newly_protected && epoch != 0 &&
                            g.epoch.load(std::memory_order_acquire) == epoch &&
                            !in_non_image_code_memory(pc);
@@ -1193,6 +1388,8 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     Region* r = region;
     r->install_seq = g_install_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
     add_to_chunk(r);
+    g.entries.ensure_capacity(g.entries.size() + r->entries.size());
+    g.pages.reserve_additional(pages.size());
     const void* result = nullptr;
     struct Replaced {
         std::uint64_t pc;
@@ -1200,15 +1397,16 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
         const void* host;
         Region* old;
     };
-    thread_local std::vector<Replaced> replaced;
-    replaced.clear();
+    const bool can_replace = r->tier > 0 && g_counters.tier0_regions.load(std::memory_order_relaxed) != 0;
+    std::vector<Replaced> replaced;
+    std::uint64_t new_links = 0;
     for (const auto& e : r->entries) {
         const void* host = code + e.offset;
         auto [entry, inserted] = g.entries.insert(e.guest_pc, MapEntry{host, r, e.flags_dead});
-        if (!inserted && replaceable(*entry, r->tier)) {
+        if (!inserted && can_replace && replaceable(*entry, r->tier)) {
             // A lower tier's entry: future entries come here. Exits linked to
             // the old entry are relinked (unlink, then link_pending below).
-            replaced.push_back({e.guest_pc, entry->host, host, entry->region});
+            replaced.push_back({e.guest_pc, entry->host, host, entry->region()});
             lookup_remove(e.guest_pc, entry->host);
             *entry = MapEntry{host, r, e.flags_dead};
             unlink_target(e.guest_pc);
@@ -1217,7 +1415,7 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
         if (e.guest_pc == pc) result = entry->host;
         if (!inserted) continue;   // first translation of a pc keeps it (same or higher tier)
         lookup_install(e.guest_pc, host);
-        link_pending(e.guest_pc, *entry);
+        new_links += link_pending_uncounted(e.guest_pc, *entry);
     }
     if (!replaced.empty()) {
         // RSB entries that would return into a replaced entry return into its
@@ -1279,7 +1477,7 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
         bool reachable = false;
         for (const auto& e : old->entries) {
             const MapEntry* entry = g.entries.find(e.guest_pc);
-            reachable = reachable || (entry && entry->region == old);
+            reachable = reachable || (entry && entry->region() == old);
         }
         if (reachable) continue;
         old->retired = true;
@@ -1294,9 +1492,14 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     for (std::uint32_t i = 0; i < r->exits.size(); ++i) {
         if (r->exits[i].ic_offset) continue;
         const std::uint64_t target = r->exits[i].target_pc;
-        if (const MapEntry* entry = g.entries.find(target)) patch_link(*r, i, *entry);
-        else g.pending.add(target, {r, i});
+        if (const MapEntry* entry = g.entries.find(target)) {
+            patch_link_uncounted(*r, i, *entry);
+            ++new_links;
+        } else {
+            g.pending.add(target, {r, i});
+        }
     }
+    if (new_links) count(g_counters.links, new_links);
     count(g_counters.regions);
     return result;
 }
@@ -1354,7 +1557,7 @@ bool has_host_entry(std::uint64_t pc) {
         return false;
     SharedLock lock(g.map);
     const MapEntry* entry = g.entries.find(pc);
-    return entry && !entry->region;
+    return entry && !entry->region();
 }
 
 bool has_entry_or_empty_page(std::uint64_t pc, std::uint64_t& empty_page) {
@@ -1792,7 +1995,7 @@ void tier_up_sync(std::uint64_t pc, bool from_loop, std::uint64_t install_seq = 
     const auto pending = [&] {
         SharedLock lock(g.map);
         const MapEntry* entry = g.entries.find(pc);
-        return entry && replaceable(*entry, 1) && (!install_seq || entry->region->install_seq == install_seq);
+        return entry && replaceable(*entry, 1) && (!install_seq || entry->region()->install_seq == install_seq);
     };
     if (!pending()) return;   // another thread tiered it up (or it was invalidated)
     TranslateOptions topts = jit_translate_options();
@@ -1895,8 +2098,8 @@ void set_tier_counter(Region& region, std::uint32_t value) {
 
 void rearm_tier_up(const TierUpRequest& request) {
     const MapEntry* entry = g.entries.find(request.pc);
-    if (entry && replaceable(*entry, 1) && entry->region->install_seq == request.install_seq)
-        set_tier_counter(*entry->region, kTierUpRetry);
+    if (entry && replaceable(*entry, 1) && entry->region()->install_seq == request.install_seq)
+        set_tier_counter(*entry->region(), kTierUpRetry);
 }
 
 // Return true if the caller reserved a worker and must start it outside both locks.
@@ -1904,7 +2107,7 @@ bool queue_tier_up(AsyncTierUp& state, std::uint64_t pc, bool from_loop, unsigne
     SharedLock map_lock(g.map);
     const MapEntry* entry = g.entries.find(pc);
     if (!entry || !replaceable(*entry, 1)) return false;
-    auto& region = *entry->region;
+    auto& region = *entry->region();
     ExclusiveLock lock(state.lock);
     if (state.queued.contains(region.install_seq)) return false;
     if (state.stopping || state.queue.size() >= capacity) {
@@ -2713,6 +2916,64 @@ std::size_t exit_refs_for_tests(std::size_t* linked) {
     return g.pending.size();
 }
 
+bool flat_map_self_test_for_tests() {
+    // Small initial capacity forces wrap-around chains, backward-shift
+    // deletions, repeated churn without capacity bloat, and growth.
+    FlatMap<std::uint32_t, 2, 16> fm;
+    std::unordered_map<std::uint64_t, std::uint32_t> ref;
+    // Key 0 must work (encodes to ~0ULL != 0).
+    if (!fm.insert(0, 42u).second) return false;
+    ref[0] = 42u;
+    if (const auto* p = fm.find(0); !p || *p != 42u) return false;
+    // High churn at steady size (must not leak tombstones or grow unboundedly).
+    const std::size_t cap_after_zero = fm.capacity();
+    for (std::uint64_t round = 0; round < 64; ++round) {
+        for (std::uint64_t i = 0; i < 8; ++i) {
+            const std::uint64_t k = 0x10000ull + (round * 8 + i) * 4;
+            const auto val = static_cast<std::uint32_t>(round * 100 + i);
+            if (!fm.insert(k, val).second) return false;
+            ref[k] = val;
+        }
+        for (std::uint64_t i = 0; i < 8; ++i) {
+            const std::uint64_t k = 0x10000ull + (round * 8 + i) * 4;
+            std::uint32_t taken = 0;
+            if ((i & 1) == 0) {
+                if (!fm.take(k, taken) || taken != ref[k]) return false;
+            } else {
+                if (!fm.erase(k)) return false;
+            }
+            ref.erase(k);
+        }
+    }
+    if (fm.capacity() != cap_after_zero || fm.size() != 1) return false;
+    // Bulk insert + partial delete + growth + re-probe verification.
+    for (std::uint64_t i = 1; i <= 2500; ++i) {
+        const std::uint64_t k = 0x140000000ull + i * 4;
+        const auto v = static_cast<std::uint32_t>(i * 7 + 3);
+        if (!fm.insert(k, v).second) return false;
+        ref[k] = v;
+    }
+    for (std::uint64_t i = 1; i <= 2500; i += 3) {
+        const std::uint64_t k = 0x140000000ull + i * 4;
+        if (!fm.erase(k)) return false;
+        ref.erase(k);
+    }
+    if (fm.size() != ref.size()) return false;
+    for (const auto& [k, v] : ref) {
+        const auto* p = fm.find(k);
+        if (!p || *p != v) return false;
+    }
+    for (std::uint64_t i = 1; i <= 2500; i += 3) {
+        const std::uint64_t k = 0x140000000ull + i * 4;
+        if (fm.find(k) != nullptr) return false;
+    }
+    std::size_t visited = 0;
+    fm.for_each_key([&](std::uint64_t k) {
+        if (ref.count(k)) ++visited;
+    });
+    return visited == ref.size();
+}
+
 void set_install_hook_for_tests(void (*hook)(std::uint64_t pc)) { g_install_hook.store(hook); }
 
 namespace {
@@ -2774,7 +3035,7 @@ bool remove_host_entry(std::uint64_t pc) {
     drop_reusable(0, 0, true);
     ExclusiveLock lock(g.map);
     const MapEntry* entry = g.entries.find(pc);
-    if (!entry || entry->region) return false;   // none, or a translation (invalidate those)
+    if (!entry || entry->region()) return false;   // none, or a translation (invalidate those)
     lookup_remove(pc, entry->host);
     g.entries.erase(pc);
     unlink_target(pc);
@@ -2796,7 +3057,7 @@ bool find_fault_site(std::uint64_t rip, FaultInfo& info) {
     info.map.clear();
     if (it->map != 0 && it->map <= r->fault_maps.size()) {
         const FaultMap& m = r->fault_maps[it->map - 1u];
-        if (m.begin <= r->fault_map_regs.size() && m.count <= r->fault_map_regs.size() - m.begin)
+        if (m.count != 0 && m.begin <= r->fault_map_regs.size() && m.count <= r->fault_map_regs.size() - m.begin)
             info.map.assign(r->fault_map_regs.begin() + m.begin, r->fault_map_regs.begin() + m.begin + m.count);
     }
     info.site.map = info.map.empty() ? 0 : 1;

@@ -204,10 +204,57 @@ EmitContext::GuestAddress guest_address_of(const Inst& d) {
     }
     return g;
 }
+
+// True when NZCV produced by `alu_index` is only consumed by a single
+// straight-line B.cond/CSEL-class instruction whose condition depends solely
+// on Z and C (EQ/NE/CS/CC/HI/LS), with NZCV dead afterwards and no intervening
+// faults, branches, or flag writes. Lets narrow LDRB/LDRH fuse with CMP/TST
+// even when narrow SF/OF differ from 32/64-bit AArch64 N/V.
+bool sole_zf_cf_consumer(const Plan& plan, std::int32_t alu_index) {
+    const auto n = static_cast<std::int32_t>(plan.insts.size());
+    const auto& pa = plan.insts[static_cast<std::size_t>(alu_index)];
+    if (!pa.flags_live_out) return true;
+    for (std::int32_t j = alu_index + 1; j < n && j <= alu_index + 4; ++j) {
+        const auto& pj = plan.insts[static_cast<std::size_t>(j)];
+        if (pj.leader || pj.pc != plan.insts[static_cast<std::size_t>(j) - 1].pc + 4 ||
+            pj.family >= 0 || pj.try_family || pj.inst.kind == Kind::unknown ||
+            pj.conservative_writes || pj.inline_call || pj.inline_ret)
+            return false;
+        if (pj.reads_flags) {
+            if (pj.flags_live_out || pj.writes_flags || pj.may_fault) return false;
+            if (pj.inst.kind != Kind::branch_cond && pj.inst.kind != Kind::csel) return false;
+            switch (pj.inst.cond) {
+            case 0: case 1: case 2: case 3: case 8: case 9: return true;   // EQ NE HS LO HI LS
+            default: return false;
+            }
+        }
+        if (pj.writes_flags || pj.may_fault || pj.flow != Flow::normal) return false;
+    }
+    return false;
+}
+
+// Local straight-line deadness starting at `start` (optionally falling into an
+// already-proven-dead target `stop_dead`), so LDR+CBZ/CBNZ can also fuse in
+// tier-1 / small non-loop regions where region-wide `dead_on_` is off.
+bool dead_from(const Plan& plan, std::int32_t start, unsigned g, std::int32_t stop_dead = -1) {
+    const auto n = static_cast<std::int32_t>(plan.insts.size());
+    if (start < 0 || start >= n) return false;
+    const auto bit = 1u << g;
+    for (std::int32_t j = start; j < n && j < start + 16; ++j) {
+        if (j != start && j == stop_dead) return true;
+        const auto& pj = plan.insts[static_cast<std::size_t>(j)];
+        if (j != start && pj.leader) return false;
+        if (pj.flow == Flow::interpret || pj.conservative_writes) return false;
+        if (pj.reads & bit) return false;
+        if (pj.writes & bit) return !pj.may_fault && pj.flow == Flow::normal;
+        if (pj.may_fault || pj.flow != Flow::normal || pj.fall != j + 1) return false;
+    }
+    return false;
+}
 } // namespace
 
 unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int32_t load_index) {
-    if (!isel_on(isel_no_fold) || d.mem != MemOp::load || (d.size != 2 && d.size != 3) || d.rd >= 31) return 0;
+    if (!isel_on(isel_no_fold) || d.mem != MemOp::load || d.size > 3 || d.rd >= 31) return 0;
     if (bool_reader_ >= 0 || flags_saved_) return 0;
     const auto alu_index = load_index + 1;
     const auto n = static_cast<std::int32_t>(plan_.insts.size());
@@ -216,6 +263,45 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
     const auto& pb = plan_.insts[static_cast<std::size_t>(alu_index)];
     if (pb.leader || pb.pc != pl.pc + 4 || pb.flow != Flow::normal) return 0;
     const auto& c = pb.inst;
+
+    // Narrow zero-extending load (LDRB/LDRH) + CMP/TST #imm (dead load dest):
+    // bits above 8/16 are zero, so both W and X compares/tests match narrow
+    // memory ops on ZF and CF. Full NZCV is exact for TST when the narrow sign
+    // bit of the masked immediate is clear; CMP and sign-bit TST require a
+    // sole ZF/CF-only consumer so N/V are never observed.
+    if (d.size == 0 || d.size == 1) {
+        const unsigned nbits = 8u << d.size;   // 8 or 16
+        const std::uint64_t nmask = (1ULL << nbits) - 1u;
+        if (c.kind == Kind::add_sub_imm && c.op == 1 && c.s && c.rd == 31 && c.rn == d.rd &&
+            c.imm >= 0 && static_cast<std::uint64_t>(c.imm) <= nmask &&
+            (c.imm != 0 || disp8(m)) && gpr_dead_after(alu_index, d.rd) &&
+            sole_zf_cf_consumer(plan_, alu_index)) {
+            note_write(d.rd);
+            mark_may_fault();
+            a_.alu(x64::Alu::cmp, nbits, m, static_cast<std::int32_t>(c.imm));
+            fault_close();
+            if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+            set_flags(FlagsProducer::sub);
+            return 1;
+        }
+        if (c.kind == Kind::logic_imm && c.op == 3 && c.s && c.rd == 31 && c.rn == d.rd &&
+            gpr_dead_after(alu_index, d.rd)) {
+            const auto kval = static_cast<std::uint64_t>(c.imm) & (c.sf ? ~0ULL : 0xffffffffULL);
+            const auto nval = kval & nmask;
+            const bool sign_bit = (nval & (1ULL << (nbits - 1))) != 0;
+            if ((nval != 0 || disp8(m)) && (!sign_bit || sole_zf_cf_consumer(plan_, alu_index))) {
+                note_write(d.rd);
+                mark_may_fault();
+                a_.test(nbits, m, static_cast<std::int32_t>(nval));
+                fault_close();
+                if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+                set_flags(FlagsProducer::logic);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
     const bool is64 = d.size == 3;
     const unsigned bits = is64 ? 64u : 32u;
     if (c.sf != is64) return 0;
@@ -512,6 +598,35 @@ unsigned RegionEmitter::e_load_store(const Inst& d, unsigned index_mask_bits, st
     }
     if (!writeback) {
         if (const auto extra = try_fuse_load_alu(d, m, load_index); extra != 0) return extra;
+        // Dead-dest LDR[B|H|W|X|SB|SH|SW] + CBZ/CBNZ: compare memory directly
+        // against zero at the exact load width (preserving page-boundary fault
+        // behavior) and forward ZF to the adjacent e_compare_branch.
+        if (isel_on(isel_no_fold) && d.mem != MemOp::store && d.mem != MemOp::prefetch &&
+            d.rd < 31 && bool_reader_ < 0 && !flags_saved_ && disp8(m) &&
+            load_index + 1 < static_cast<std::int32_t>(plan_.insts.size())) {
+            const std::int32_t br_index = load_index + 1;
+            const auto& pl = plan_.insts[static_cast<std::size_t>(load_index)];
+            const auto& pb = plan_.insts[static_cast<std::size_t>(br_index)];
+            const auto& c = pb.inst;
+            const unsigned lbits = 8u << d.size;
+            const unsigned bbits = c.sf ? 64u : 32u;
+            const bool rd_dead = gpr_dead_after(br_index, d.rd) ||
+                                 (dead_from(plan_, pb.taken, d.rd) && dead_from(plan_, pb.fall, d.rd, pb.taken));
+            if (!pb.leader && pb.pc == pl.pc + 4 && pb.flow == Flow::cond &&
+                c.kind == Kind::compare_branch && c.rd == d.rd && lbits <= bbits && rd_dead) {
+                if (keep_flags()) materialize();
+                note_write(d.rd);
+                mark_may_fault();
+                a_.alu(x64::Alu::cmp, lbits, m, 0);
+                fault_close();
+                if (is_host(flags_)) flags_ = FlagsState::ctx;
+                if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+                zf_inst_ = load_index;
+                zf_guest_ = static_cast<std::uint8_t>(d.rd);
+                zf_bits_ = static_cast<std::uint8_t>(bbits);
+                return 0;
+            }
+        }
     }
     if (d.mem == MemOp::store) {
         const auto v = val(d.rd);

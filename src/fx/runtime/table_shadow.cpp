@@ -26,9 +26,10 @@ namespace transmute::fx::rt {
 namespace {
 
 constexpr std::size_t kSlots = kTableShadowSlots;
-constexpr std::size_t kMaxShadowsPerThread = 16;   // further tables take the lookup
-constexpr std::size_t kMaxTotalShadows = 256;
+constexpr std::size_t kMaxShadowsPerThread = 64;   // further tables take the lookup
+constexpr std::size_t kMaxTotalShadows = 512;
 constexpr std::uint8_t kMaxSlotUpdates = 8;        // updates allowed per slot (handles V8 tier-ups)
+constexpr std::uint32_t kNone = UINT32_MAX;
 
 struct ShadowKey {
     const GuestContext* owner;
@@ -45,12 +46,29 @@ struct ShadowKeyHash {
 
 struct ShadowEntry {
     std::uint64_t* pcs{};
-    std::vector<std::uint8_t> updates;   // per-slot target replacement count
+    std::vector<std::uint8_t> updates;   // per-slot target replacement count (allocated on demand)
+    std::uint32_t reg_head{kNone};       // doubly-linked list of filled slots in this shadow
+};
+
+// Pooled registration node linking a filled shadow slot both to its host entry
+// (for O(k) table_shadow_scrub) and to its owning ShadowEntry (for O(filled)
+// teardown without scanning all kTableShadowSlots entries).
+struct SlotReg {
+    const void* host{};
+    std::uint64_t* slot{};
+    ShadowEntry* shadow{};
+    std::uint32_t host_prev{kNone};
+    std::uint32_t host_next{kNone};
+    std::uint32_t shadow_prev{kNone};
+    std::uint32_t shadow_next{kNone};
 };
 
 std::mutex g_mutex;   // the maps (fills run concurrently under the shared map lock)
 std::unordered_map<ShadowKey, ShadowEntry, ShadowKeyHash> g_shadows;
-std::unordered_multimap<const void*, std::uint64_t*> g_slots;   // host entry -> host slots filled with it
+std::unordered_map<const void*, std::uint32_t> g_host_heads;   // host entry -> head SlotReg index
+std::vector<SlotReg> g_reg_nodes;
+std::uint32_t g_reg_free = kNone;
+std::size_t g_live_regs = 0;
 std::atomic<std::size_t> g_slot_count{0};
 std::uint64_t* g_empty{};      // a thread's first shadow: every slot misses
 std::uint64_t* g_disabled{};   // tables past limit: every slot takes the lookup
@@ -60,15 +78,23 @@ std::uint64_t address(const void* p) noexcept { return reinterpret_cast<std::uin
 
 constexpr std::uint64_t kDisabledPc = 1u;   // impossible aligned A64 PC -> site's own inline lookup
 
-// [pad] [miss stub] {pc, host}[kSlots]; returns &entries[0].pc (16-byte aligned).
-std::uint64_t* make_shadow(std::uint64_t initial_pc) {
-    constexpr std::size_t words = 2 + 2 * kSlots;
+// Header (4 qwords = 32 bytes, keeps entries 16-byte aligned and fits in the
+// same 33-page allocation as 2 qwords):
+//   w[0] = 0 (padding)
+//   w[1] = entries[-3] = ShadowEntry* (0 for g_empty / g_disabled)
+//   w[2] = entries[-2] = guest table base (0 for g_empty / g_disabled)
+//   w[3] = entries[-1] = table_shadow_miss stub (ABI contract: [rax - 8])
+//   w[4..] = {pc, host}[kSlots]; returns &entries[0].pc.
+std::uint64_t* make_shadow(std::uint64_t initial_pc, std::uint64_t base = 0) {
+    constexpr std::size_t words = 4 + 2 * kSlots;
     auto* w = static_cast<std::uint64_t*>(host::vm::allocate(nullptr, words * sizeof(std::uint64_t), host::vm::kReadWrite));
     if (!w) throw std::bad_alloc();
-    w[0] = 0;
-    w[1] = address(g_stubs.table_shadow_miss);
-    auto* entries = w + 2;
     const auto miss_addr = address(g_stubs.table_shadow_miss);
+    w[0] = 0;
+    w[1] = 0;
+    w[2] = base;
+    w[3] = miss_addr;
+    auto* entries = w + 4;
     for (std::size_t i = 0; i < kSlots; ++i) {
         entries[2 * i] = initial_pc;
         entries[2 * i + 1] = miss_addr;
@@ -76,22 +102,80 @@ std::uint64_t* make_shadow(std::uint64_t initial_pc) {
     return entries;
 }
 
-void remove_slot_registration(std::uint64_t* slot, std::uint64_t old_host_addr) {
+void unlink_reg_node(std::uint32_t node, bool unlink_host, bool unlink_shadow) noexcept {
+    SlotReg& r = g_reg_nodes[node];
+    if (unlink_host) {
+        if (r.host_prev != kNone) {
+            g_reg_nodes[r.host_prev].host_next = r.host_next;
+        } else {
+            const auto it = g_host_heads.find(r.host);
+            if (it != g_host_heads.end() && it->second == node) {
+                if (r.host_next == kNone) g_host_heads.erase(it);
+                else it->second = r.host_next;
+            }
+        }
+        if (r.host_next != kNone) g_reg_nodes[r.host_next].host_prev = r.host_prev;
+    }
+    if (unlink_shadow) {
+        if (r.shadow_prev != kNone) {
+            g_reg_nodes[r.shadow_prev].shadow_next = r.shadow_next;
+        } else if (r.shadow->reg_head == node) {
+            r.shadow->reg_head = r.shadow_next;
+        }
+        if (r.shadow_next != kNone) g_reg_nodes[r.shadow_next].shadow_prev = r.shadow_prev;
+    }
+    r = SlotReg{};
+    r.host_next = g_reg_free;
+    g_reg_free = node;
+    --g_live_regs;
+}
+
+void link_slot_reg(const void* host, std::uint64_t* slot, ShadowEntry* shadow) {
+    std::uint32_t node = g_reg_free;
+    if (node != kNone) {
+        g_reg_free = g_reg_nodes[node].host_next;
+    } else {
+        if (g_reg_nodes.empty()) g_reg_nodes.reserve(4096);
+        node = static_cast<std::uint32_t>(g_reg_nodes.size());
+        g_reg_nodes.push_back({});
+    }
+    if (g_host_heads.empty()) g_host_heads.reserve(2048);
+    SlotReg& r = g_reg_nodes[node];
+    r.host = host;
+    r.slot = slot;
+    r.shadow = shadow;
+    r.host_prev = kNone;
+    r.host_next = kNone;
+    r.shadow_prev = kNone;
+    r.shadow_next = shadow->reg_head;
+    if (shadow->reg_head != kNone) g_reg_nodes[shadow->reg_head].shadow_prev = node;
+    shadow->reg_head = node;
+    auto [it, inserted] = g_host_heads.emplace(host, node);
+    if (!inserted) {
+        r.host_next = it->second;
+        g_reg_nodes[it->second].host_prev = node;
+        it->second = node;
+    }
+    ++g_live_regs;
+}
+
+void remove_slot_registration(std::uint64_t* slot, std::uint64_t old_host_addr) noexcept {
     if (!old_host_addr || old_host_addr == address(g_stubs.table_shadow_miss) ||
         old_host_addr == address(g_stubs.table_shadow_lookup))
         return;
     const auto* old_host = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(old_host_addr));
-    const auto [begin, end] = g_slots.equal_range(old_host);
-    for (auto it = begin; it != end; ++it) {
-        if (it->second == slot) {
-            g_slots.erase(it);
+    const auto it = g_host_heads.find(old_host);
+    if (it == g_host_heads.end()) return;
+    for (std::uint32_t node = it->second; node != kNone; node = g_reg_nodes[node].host_next) {
+        if (g_reg_nodes[node].slot == slot) {
+            unlink_reg_node(node, true, true);
             return;
         }
     }
 }
 
 struct Fill {
-    ShadowKey key;
+    ShadowEntry* entry;
     std::uint64_t* pcs;
     std::uint64_t index;
     std::uint64_t target;
@@ -101,9 +185,8 @@ void fill_slot(const void* host, void* arg) {
     const auto& f = *static_cast<const Fill*>(arg);
     if (!in_arena(address(host))) return;   // translated code only, like the lookup table
     std::lock_guard lock(g_mutex);
-    const auto sit = g_shadows.find(f.key);
-    if (sit == g_shadows.end() || sit->second.pcs != f.pcs) return;
-    auto& entry = sit->second;
+    ShadowEntry& entry = *f.entry;
+    if (entry.pcs != f.pcs) return;
     auto& pc = f.pcs[2 * f.index];
     auto& slot = f.pcs[2 * f.index + 1];
     const auto old_pc = word(pc).load(std::memory_order_relaxed);
@@ -114,7 +197,7 @@ void fill_slot(const void* host, void* arg) {
             const auto old_host = word(slot).load(std::memory_order_relaxed);
             remove_slot_registration(&slot, old_host);
             word(slot).store(address(g_stubs.table_shadow_miss), std::memory_order_release);
-            g_slot_count.store(g_slots.size(), std::memory_order_relaxed);
+            g_slot_count.store(g_live_regs, std::memory_order_relaxed);
             word(pc).store(kDisabledPc, std::memory_order_release);
             return;
         }
@@ -124,8 +207,8 @@ void fill_slot(const void* host, void* arg) {
     if (old_host != address(host)) {
         remove_slot_registration(&slot, old_host);
         word(slot).store(address(host), std::memory_order_release);
-        g_slots.emplace(host, &slot);
-        g_slot_count.store(g_slots.size(), std::memory_order_relaxed);
+        link_slot_reg(host, &slot, &entry);
+        g_slot_count.store(g_live_regs, std::memory_order_relaxed);
     }
     if (old_pc != f.target) {
         word(pc).store(f.target, std::memory_order_release);
@@ -151,18 +234,21 @@ void table_shadow_destroy_context(GuestContext& ctx) noexcept {
         std::lock_guard lock(g_mutex);
         for (auto it = g_shadows.begin(); it != g_shadows.end();) {
             if (it->first.owner == &ctx) {
-                std::uint64_t* pcs = it->second.pcs;
-                for (std::size_t i = 0; i < kSlots; ++i) {
-                    auto& slot = pcs[2 * i + 1];
-                    remove_slot_registration(&slot, word(slot).load(std::memory_order_relaxed));
+                ShadowEntry& entry = it->second;
+                std::uint32_t node = entry.reg_head;
+                entry.reg_head = kNone;
+                while (node != kNone) {
+                    const std::uint32_t next = g_reg_nodes[node].shadow_next;
+                    unlink_reg_node(node, true, false);
+                    node = next;
                 }
-                to_free.push_back(pcs - 2);
+                to_free.push_back(entry.pcs - 4);
                 it = g_shadows.erase(it);
             } else {
                 ++it;
             }
         }
-        g_slot_count.store(g_slots.size(), std::memory_order_relaxed);
+        g_slot_count.store(g_live_regs, std::memory_order_relaxed);
     }
     ctx.table_shadow = g_empty;
     ctx.table_shadow_base = 0;
@@ -170,44 +256,66 @@ void table_shadow_destroy_context(GuestContext& ctx) noexcept {
 }
 
 void table_shadow_miss(GuestContext& ctx, std::uint64_t index, std::uint64_t target) {
-    const ShadowKey key{&ctx, ctx.table_shadow_base};
-    std::uint64_t* pcs = g_disabled;
-    {
-        std::lock_guard lock(g_mutex);
-        if (const auto it = g_shadows.find(key); it != g_shadows.end()) {
-            pcs = it->second.pcs;
-        } else if (g_shadows.size() < kMaxTotalShadows) {
-            std::size_t owned = 0;
-            for (const auto& [k, _] : g_shadows)
-                if (k.owner == &ctx) ++owned;
-            if (owned < kMaxShadowsPerThread) {
-                try {
-                    ShadowEntry e;
-                    e.pcs = make_shadow(0u);
-                    pcs = g_shadows.emplace(key, std::move(e)).first->second.pcs;
-                } catch (const std::bad_alloc&) {
+    const std::uint64_t base = ctx.table_shadow_base;
+    const std::uint64_t* cur = ctx.table_shadow;
+    std::uint64_t* pcs = nullptr;
+    ShadowEntry* direct = nullptr;
+    // Fast refill path for wide switches (e.g. CPython 256-entry, Go 611-entry,
+    // 1,024-entry tables): when ctx.table_shadow already points at this table's
+    // shadow, skip the first g_mutex lock + g_shadows lookup completely.
+    if (cur && cur != g_empty && cur != g_disabled && cur[-2] == base) {
+        direct = reinterpret_cast<ShadowEntry*>(static_cast<std::uintptr_t>(cur[-3]));
+        pcs = direct ? direct->pcs : nullptr;
+    } else {
+        const ShadowKey key{&ctx, base};
+        pcs = g_disabled;
+        {
+            std::lock_guard lock(g_mutex);
+            if (const auto it = g_shadows.find(key); it != g_shadows.end()) {
+                direct = &it->second;
+                pcs = direct->pcs;
+            } else if (g_shadows.size() < kMaxTotalShadows) {
+                std::size_t owned = 0;
+                for (const auto& [k, _] : g_shadows)
+                    if (k.owner == &ctx) ++owned;
+                if (owned < kMaxShadowsPerThread) {
+                    try {
+                        ShadowEntry e;
+                        e.pcs = make_shadow(0u, base);
+                        auto [ins, _ok] = g_shadows.emplace(key, std::move(e));
+                        direct = &ins->second;
+                        pcs = direct->pcs;
+                        pcs[-3] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(direct));
+                    } catch (const std::bad_alloc&) {
+                    }
                 }
             }
         }
+        ctx.table_shadow = pcs;
     }
-    ctx.table_shadow = pcs;
     ctx.table_shadow_retry = kTableShadowRetry;
-    if (pcs == g_disabled || index >= kSlots) return;
-    Fill f{key, pcs, index, target};
+    if (!direct || !pcs || pcs == g_disabled || index >= kSlots) return;
+    Fill f{direct, pcs, index, target};
     with_map_entry(target, &fill_slot, &f);
 }
 
 void table_shadow_scrub(const void* host) noexcept {
     if (g_slot_count.load(std::memory_order_relaxed) == 0) return;
     std::lock_guard lock(g_mutex);
-    const auto [begin, end] = g_slots.equal_range(host);
-    for (auto it = begin; it != end; ++it) {
-        auto slot = word(*it->second);
+    const auto it = g_host_heads.find(host);
+    if (it == g_host_heads.end()) return;
+    std::uint32_t node = it->second;
+    g_host_heads.erase(it);
+    const auto miss_addr = address(g_stubs.table_shadow_miss);
+    while (node != kNone) {
+        const std::uint32_t next = g_reg_nodes[node].host_next;
+        auto slot = word(*g_reg_nodes[node].slot);
         if (slot.load(std::memory_order_relaxed) == address(host))
-            slot.store(address(g_stubs.table_shadow_miss), std::memory_order_release);
+            slot.store(miss_addr, std::memory_order_release);
+        unlink_reg_node(node, false, true);
+        node = next;
     }
-    g_slots.erase(begin, end);
-    g_slot_count.store(g_slots.size(), std::memory_order_relaxed);
+    g_slot_count.store(g_live_regs, std::memory_order_relaxed);
 }
 
 } // namespace transmute::fx::rt

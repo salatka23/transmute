@@ -382,3 +382,51 @@ FX_TEST(vector_structure_round_trip) {
                 FX_CHECK(std::memcmp(mem, mem + 4096, count * lanes * esize) == 0);
             }
 }
+
+// On AVX+ hosts, every vector load/store/extract in emit_vector_memory emits
+// VEX encodings (no legacy SSE movdqu/movq/movd/pextr*/movhps mixed with VEX).
+FX_TEST(vector_memory_vex_encoding_on_avx) {
+    struct Restore { ~Restore() { neon_set_feature_level(-1); } } restore;
+    const std::uint32_t words[] = {
+        0x3d400420u,   // LDR B0, [X1, #1]
+        0x3d000420u,   // STR B0, [X1, #1]
+        0x7d400420u,   // LDR H0, [X1, #2]
+        0x7d000420u,   // STR H0, [X1, #2]
+        0xbd400420u,   // LDR S0, [X1, #4]
+        0xbd000420u,   // STR S0, [X1, #4]
+        0xfd400420u,   // LDR D0, [X1, #8]
+        0xfd000420u,   // STR D0, [X1, #8]
+        0x3dc00420u,   // LDR Q0, [X1, #16]
+        0x3d800420u,   // STR Q0, [X1, #16]
+        0xad408420u,   // LDP Q0, Q1, [X1]
+        0xad008420u,   // STP Q0, Q1, [X1]
+        0x0d40cc20u,   // LD1R {V0.1D}, [X1]
+        0x0d000020u,   // ST1 {V0.B}[0], [X1]
+        0x0d004020u,   // ST1 {V0.H}[0], [X1]
+        0x4d008020u,   // ST1 {V0.S}[2], [X1]
+        0x4d008420u,   // ST1 {V0.D}[1], [X1]
+    };
+    for (const int level : levels()) {
+        if (level < 1) continue;
+        for (const std::uint32_t w : words) {
+            const auto code = emit_bytes(emit_vector_memory, w, level, true);
+            bool has_vex = false;
+            bool has_legacy_sse = false;
+            for (std::size_t i = 0; i < code.size(); ++i) {
+                if (code[i] == 0xc4 || code[i] == 0xc5) { has_vex = true; break; }
+            }
+            for (std::size_t i = 0; i + 1 < code.size(); ++i) {
+                if (code[i] != 0x0f) continue;
+                const auto op = code[i + 1];
+                const bool is_vec_op = op == 0x6e || op == 0x7e || op == 0x6f || op == 0x7f || op == 0xd6 ||
+                                       op == 0x17 || op == 0x3a;
+                if (!is_vec_op) continue;
+                const bool vex2 = i >= 2 && code[i - 2] == 0xc5;
+                const bool vex3 = i >= 3 && code[i - 3] == 0xc4;
+                if (!vex2 && !vex3) has_legacy_sse = true;
+            }
+            FX_CHECK(has_vex);
+            FX_CHECK(!has_legacy_sse);
+        }
+    }
+}

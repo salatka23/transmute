@@ -46,6 +46,9 @@ unsigned RegionEmitter::inline_cache_entries(const PlanInst& pi) const {
     if (!limit) return 0;
     for (const auto& [pc, entries] : dispatch_.sites)
         if (pc == pi.pc) return std::min(limit, entries);
+    // One or two cached targets nearly always miss in a switch over many
+    // handlers: straight to the lookup (e_shadow_branch if its index is live).
+    if (pi.wide_switch >= 0) return 0;
     if (!dispatch_.adaptive_ic) return limit;
     // An inlined import veneer usually has one target. For a register-
     // indexed pointer table, favour the L1 directly. Keep ordinary virtual
@@ -657,11 +660,18 @@ void RegionEmitter::patch_host_tables() {
 // miss: jmp [rax + rdx*8 + miss]       ; empty: the runtime fills it; else the lookup
 // other: another table. Every kTableShadowRetry of those, it becomes this
 // thread's table (the miss stub switches the shadow); else the inline lookup.
+//
+// A wide switch (PlanInst::wide_switch) has a table address the plan knows,
+// which the guest has often overwritten by the BR, so its key is a constant,
+// and only the slow path looks at it:
+//   mov rax, [table_shadow]; cmp rcx, [rax + rdx*16]; jne slow
+//   jmp [rax + rdx*16 + host]          ; the slot holds this target
+// slow: as `miss` for its own table, as `other` for another one.
 void RegionEmitter::e_shadow_branch(const PlanInst& pi) {
     // As e_indirect: a target the register cache holds is used in place (take_value).
     take_value(Gp::rcx, val(pi.inst.rn));                                            // target
     take_value(Gp::rdx, val(static_cast<unsigned>(pi.shadow_index)));                // index (or handle)
-    take_value(Gp::r9, val(static_cast<unsigned>(pi.shadow_base)));                  // table (or entry ptr)
+    if (pi.shadow_base >= 0) take_value(Gp::r9, val(static_cast<unsigned>(pi.shadow_base)));   // table (or entry ptr)
     if (pi.shadow_index32) a_.mov(32, Gp::rdx, Gp::rdx);
     materialize_state(flags_, false, true);   // a region exit: the raw form; clobbers rax only
     flags_ = FlagsState::ctx;
@@ -680,6 +690,40 @@ void RegionEmitter::emit_shadow_dispatch(const PlanInst& pi) {
     // Interleaved 16-byte {pc, host} shadow (single cache line per dispatch).
     // rdx keeps the masked slot index untouched for table_shadow_miss.
     a_.and_(32, Gp::rdx, static_cast<std::int32_t>(kTableShadowSlots - 1));
+    if (pi.shadow_base < 0) {
+        // A wide switch. The key is not checked on a hit: in any shadow, a slot
+        // whose pc is the target holds that target's host entry, or the miss
+        // stub once the entry died (table_shadow.cpp), whichever table filled it.
+        const auto slow = a_.new_label();
+        a_.mov(64, Gp::rax, ctx_mem(offsetof(GuestContext, table_shadow)));
+        a_.lea(64, Gp::r9, ptr(Gp::rax, Gp::rdx, 8));
+        a_.cmp(64, Gp::rcx, ptr(Gp::r9, Gp::rdx, 8));
+        a_.jcc(Cond::ne, slow);
+        a_.jmp(ptr(Gp::r9, Gp::rdx, 8, 8));
+        const auto emit_wide_slow = [this, slow, key = plan_.wide_switches[static_cast<std::size_t>(pi.wide_switch)].table]() {
+            const auto own = a_.new_label(), miss = a_.new_label(), lookup = a_.new_label();
+            a_.bind(slow);
+            fixup_imm64(Gp::rax, key);
+            a_.cmp(64, Gp::rax, ctx_mem(offsetof(GuestContext, table_shadow_base)));
+            a_.jcc_short(Cond::e, own);
+            // Another table's shadow: as `other` below.
+            a_.alu(x64::Alu::sub, 32, ctx_mem(offsetof(GuestContext, table_shadow_retry)), 1);
+            a_.jcc_short(Cond::ne, lookup);
+            a_.mov(64, ctx_mem(offsetof(GuestContext, table_shadow_base)), Gp::rax);
+            a_.jmp_short(miss);
+            a_.bind(own);
+            a_.cmp(64, ptr(Gp::r9, Gp::rdx, 8), 1);   // kDisabledPc: colliding/disabled slot
+            a_.jcc_short(Cond::e, lookup);
+            a_.bind(miss);
+            a_.mov(64, Gp::rax, ctx_mem(offsetof(GuestContext, table_shadow)));
+            a_.jmp(ptr(Gp::rax, -8));                 // table_shadow_miss (rcx = target, rdx = slot)
+            a_.bind(lookup);
+            emit_indirect_jump();
+        };
+        if (plan_.cold_layout && !cold_) defer_cold(emit_wide_slow);
+        else emit_wide_slow();
+        return;
+    }
     const auto other = a_.new_label(), miss = a_.new_label();
     a_.cmp(64, Gp::r9, ctx_mem(offsetof(GuestContext, table_shadow_base)));
     a_.jcc(Cond::ne, other);
@@ -725,7 +769,7 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
         e_table_branch(pi);
         return;
     }
-    if (pi.shadow_base >= 0) {
+    if (pi.shadow_index >= 0) {
         e_shadow_branch(pi);
         return;
     }
