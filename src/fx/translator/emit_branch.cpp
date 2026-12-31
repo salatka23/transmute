@@ -508,13 +508,15 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
     if (!t.carry && !target_pinned) load(64, Gp::rcx, val(pi.inst.rn));
     const unsigned index_bits = t.guard_index64 ? 64 : 32;
     const auto idx = t.carry ? Gp::rax : Gp::rdx;
+    auto entry_at = idx;   // the register the table is indexed with
     // A bytecode switch: the low byte of any index selects an entry, and the
     // target check below decides whether it is the right one.
     const bool byte_index = !t.by_target && t.count == 256 && !t.guard_index64;
     if (byte_index) {
         const auto index = val(t.index_reg);
         const auto src = index.is_reg() ? index.r : cached_gpr(index.g);
-        if (src != Gp::none) a_.movzx(32, idx, src, 8);
+        if (src != Gp::none && isel_on(isel_no_zext) && zero_extended(index_, t.index_reg, 8)) entry_at = src;
+        else if (src != Gp::none) a_.movzx(32, idx, src, 8);
         else a_.movzx(32, idx, gmem(index.g), 8);
     } else if (!t.by_target) {
         load(index_bits, idx, val(t.index_reg));
@@ -605,19 +607,19 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
         // Two scratch registers suffice. The full-width comparison also
         // guards entry after the index mask, and a table changed at run time.
         a_.lea(64, Gp::rcx, x64::rip(ht.label));
-        a_.cmp(64, target_host, ptr(Gp::rcx, idx, 8));
+        a_.cmp(64, target_host, ptr(Gp::rcx, entry_at, 8));
         a_.jcc(Cond::ne, generic);
-        a_.movsx(64, idx, ptr(Gp::rcx, idx, 4, static_cast<std::int32_t>(8 * t.count)), 32);
+        a_.movsx(64, idx, ptr(Gp::rcx, entry_at, 4, static_cast<std::int32_t>(8 * t.count)), 32);
         a_.add(64, idx, Gp::rcx);
         a_.jmp(idx);
     } else {
         a_.lea(64, Gp::r8, x64::rip(ht.label));
-        a_.movsx(64, Gp::r9, ptr(Gp::r8, Gp::rdx, 8), 32);
+        a_.movsx(64, Gp::r9, ptr(Gp::r8, entry_at, 8), 32);
         fixup_imm64(Gp::rax, plan_.start);
         a_.add(64, Gp::r9, Gp::rax);
         a_.cmp(64, Gp::r9, target_host);
         a_.jcc(Cond::ne, generic);
-        a_.movsx(64, Gp::r9, ptr(Gp::r8, Gp::rdx, 8, 4), 32);
+        a_.movsx(64, Gp::r9, ptr(Gp::r8, entry_at, 8, 4), 32);
         a_.add(64, Gp::r9, Gp::r8);
         a_.jmp(Gp::r9);
     }
@@ -803,8 +805,38 @@ void RegionEmitter::emit_shadow_dispatch(const PlanInst& pi) {
     else emit_slow();
 }
 
+// RET X30 of an inlined callee that reloaded x30 from its frame: into the
+// continuation if it is still the call's return address, else an ordinary
+// return (cold). Host flags mostly stay live to that exit alone, so they are
+// kept past the comparison instead of stored on every return.
+void RegionEmitter::e_checked_return(const PlanInst& pi) {
+    const bool keep = is_host(flags_) && pi.flags_live_out && !flags_saved_ && bool_reader_ < 0;
+    if (keep) take(Gp::rcx);
+    else prepare_clobber();
+    const auto lr = in_reg(val(30));
+    const auto t = keep ? Gp::rcx : alloc();
+    fixup_imm64(t, pi.link_pc);
+    const auto miss = add_stub(Stub::K::indirect_exit, flags_, current_dirty(), 0, 30, dirty_snap());
+    if (keep) {   // rcx = x30 - link_pc
+        const auto hit = a_.new_label();
+        a_.not_(64, Gp::rcx);
+        a_.lea(64, Gp::rcx, ptr(Gp::rcx, lr, 1, 1));
+        a_.jrcxz_short(hit);
+        a_.jmp(miss);
+        a_.bind(hit);
+    } else {
+        a_.cmp(64, lr, t);
+        a_.jcc(Cond::ne, miss);
+    }
+    jump_edge(pi.taken, index_, pi.taken == index_ + 1);
+}
+
 void RegionEmitter::e_indirect(const PlanInst& pi) {
     const auto& d = pi.inst;
+    if (pi.inline_ret && pi.flow == Flow::cond) {
+        e_checked_return(pi);
+        return;
+    }
     if (pi.inline_ret) {   // RET X30 of an inlined callee: x30 == link_pc here
         if (pi.flow == Flow::jump) {
             jump_to(pi.taken, pi.link_pc);

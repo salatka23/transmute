@@ -291,14 +291,17 @@ std::string host_export_name(const void* host_address) {
 
 // ---- callbacks ---------------------------------------------------------------------
 
+static const void* callback_trampoline(std::uint64_t guest_function, const Signature* sig);
+
 std::uint64_t wrap_callback_argument(std::uint64_t value, const Signature* sig) {
     if (value == 0) return 0;
     if (const auto* thunk = find_thunk(value)) {
         if (!thunk->is_override && thunk->native) return reinterpret_cast<std::uint64_t>(thunk->native);
-        return reinterpret_cast<std::uint64_t>(host_callable(value, sig ? sig->text.c_str() : nullptr));
+    } else if (!is_guest_code(value)) {
+        return value;    // host code or a sentinel (SIG_IGN, ...)
     }
-    if (!is_guest_code(value)) return value;    // host code or a sentinel (SIG_IGN, ...)
-    return reinterpret_cast<std::uint64_t>(host_callable(value, sig ? sig->text.c_str() : nullptr));
+    // Nested function signatures are already interned by the signature parser.
+    return reinterpret_cast<std::uint64_t>(callback_trampoline(value, sig ? sig : unknown_signature()));
 }
 
 std::uint64_t unwrap_callback_result(std::uint64_t value, const Signature* sig) {
@@ -545,7 +548,10 @@ std::uint64_t bind_unknown_host_target(const void* host_address) {
 const void* host_callable(std::uint64_t guest_function, const char* signature) {
     if (guest_function == 0) return nullptr;
     const Signature* sig = signature ? intern_signature(signature) : unknown_signature();
-    if (sig == nullptr) sig = unknown_signature();
+    return callback_trampoline(guest_function, sig ? sig : unknown_signature());
+}
+
+const void* abi::callback_trampoline(std::uint64_t guest_function, const Signature* sig) {
     const auto key = std::make_pair(guest_function, sig);
     auto& c = callbacks();
     {

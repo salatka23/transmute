@@ -81,8 +81,9 @@ Mem RegionEmitter::index_address(Gp base, unsigned rm, unsigned option, unsigned
         if (option == 2) a_.mov(32, index, index);
         else if (option == 6) a_.movsx(64, index, index, 32);
     } else {
-        const unsigned facts =
+        unsigned facts =
             (option == 2 || option == 6) && isel_on(isel_no_zext) ? ext_facts(plan_, fact_index, rm) : 0u;
+        if (option == 2 && !facts && isel_on(isel_no_zext) && zero_extended(fact_index, rm, 32)) facts = ext_zero32;
         const Gp ir = iv.is_reg() ? iv.r : cached_gpr(iv.g);
         if (option == 2 && !(facts & ext_zero32)) {   // UXTW
             index = alloc();
@@ -699,16 +700,20 @@ void RegionEmitter::e_load_store_pair(const Inst& d) {
             return;
         }
         // The first value goes to a scratch unless its destination is one:
-        // no pinned guest register changes before the last access.
+        // no pinned guest register changes before the last access. A 16-byte
+        // slot at the (16-byte aligned) SP lies in one page: its second word
+        // cannot fault after the first was read, so both load directly.
+        const bool one_page = size == 8 && d.rn == 31 && d.mode != AddrMode::reg && (first & 15) == 0 &&
+                              isel_on(isel_no_srcreg);
         Gp t1;
-        if (keep1 && !pinned(d.rd)) t1 = dst(d.rd);
+        if (keep1 && (!pinned(d.rd) || one_page)) t1 = dst(d.rd);
         else t1 = alloc();
         const auto t2 = keep2 ? dst(d.ra) : alloc();
         mark_may_fault();
         access(d, t1, m1, size, d.mem, d.sf);
         access(d, t2, m2, size, d.mem, d.sf);
         fault_close();
-        if (keep1 && pinned(d.rd)) a_.mov(64, dst(d.rd), t1);
+        if (keep1 && pinned(d.rd) && !one_page) a_.mov(64, dst(d.rd), t1);
     }
     if (writeback) {
         const auto w = dst(d.rn, true);

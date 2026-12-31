@@ -1112,7 +1112,7 @@ static bool emit_clamp(FpEmit& e, const Inst& first, const Inst& second) {
 
 // Batched NaN check for 2..16 consecutive 128-bit FMAX/FMIN/FMAXNM/FMINNM ops
 // of the same element size (AVX, cold deferral), optionally
-// bridged by pure 128-bit FNEG/FABS/FCMEQ/FCMGE/FCMGT ops whose destinations
+// bridged by 128-bit FADD/FSUB/FNEG/FABS/FCMEQ/FCMGE/FCMGT ops whose destinations
 // do not feed a later minmax step (e.g. min3 -> fneg/fcmge -> max3 on the same
 // 3 inputs). Read-only context-slot inputs stay in memory when scratch XMMs
 // are tight so 6-op BVH8 slab chains fuse under a single vptest+jne instead of
@@ -1126,8 +1126,8 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
                in.sh.q && (in.sh.es == 32 || in.sh.es == 64);
     };
     const auto is_vec128_pass = [](const Inst& in, unsigned es) {
-        return (in.k == K::fneg || in.k == K::fabs || in.k == K::fcmeq || in.k == K::fcmge || in.k == K::fcmgt) &&
-               !in.sh.scalar && in.sh.q && in.sh.es == es;
+        return (in.k == K::fneg || in.k == K::fabs || in.k == K::fcmeq || in.k == K::fcmge || in.k == K::fcmgt ||
+                in.k == K::fadd || in.k == K::fsub) && !in.sh.scalar && in.sh.q && in.sh.es == es;
     };
     constexpr unsigned kMaxChain = 16;
     Inst chain[kMaxChain];
@@ -1427,18 +1427,27 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
     const Mem abs_mem = need_abs ? e.ksplat(es, abs_bits(es)) : Mem{};
     const auto cold = e.as.new_label(), done = e.as.new_label();
 
-    // Two independent pairs need two comparisons already. Pair the actual
-    // operands and test equal-or-unordered so the fast path also rules out
-    // opposite signed zeros, including subnormals treated as zero by DAZ.
-    // The pair shortcut's cold equality path uses VPTEST, which writes flags.
-    const bool strict_pair =
-        !preserve_flags && len == 2 && n_nan == 4 && !mem_cand && !sz_dead[0] && !sz_dead[1];
-    const bool pair_guard = strict_pair && (fp_knob_bits() & fp_pair_guard);
-    if (strict_pair && !pair_guard) {
-        nan_list[0] = steps[0].a;
-        nan_list[1] = steps[0].b;
-        nan_list[2] = steps[1].a;
-        nan_list[3] = steps[1].b;
+    // When the chain starts with disjoint pairs covering every NaN input,
+    // test those actual pairs for equal-or-unordered. This costs the same as
+    // the unordered guard and proves each first-level min/max can use a
+    // single instruction even under DAZ. Later reductions can still tie.
+    // The cold equality check uses VPTEST, which writes flags.
+    unsigned strict_count = 0;
+    if (!preserve_flags && !mem_cand && n_nan >= 4 && !(n_nan & 1u) && n_nan / 2 <= len) {
+        std::uint32_t remaining = nan_inputs;
+        for (unsigned i = 0; i < n_nan / 2; ++i) {
+            const auto& ci = chain[i];
+            const auto reads = (1u << ci.rn) | (1u << ci.rm);
+            if (!is_vec128_mm(ci) || sz_dead[i] || ci.rn == ci.rm || (reads & remaining) != reads) break;
+            remaining &= ~reads;
+            if (remaining & (1u << ci.rd)) break;   // a later pair would see the new value
+            if (!remaining) strict_count = i + 1;
+        }
+    }
+    const bool pair_guard = strict_count == 2 && (fp_knob_bits() & fp_pair_guard);
+    for (unsigned i = 0; i < strict_count; ++i) {
+        nan_list[2 * i] = steps[i].a;
+        nan_list[2 * i + 1] = steps[i].b;
     }
 
     // Batched NaN check over all unique minmax initial inputs BEFORE any write.
@@ -1455,7 +1464,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         e.as.vex_rr(vex_of(op::ptest), false, x64::id(t0), 0, x64::id(t0));
         e.as.jcc(x64::Cond::ne, cold);
     } else if (n_nan > 0) {
-        const auto pred = strict_pair ? pred_eq_uq : pred_unord;
+        const auto pred = strict_count ? pred_eq_uq : pred_unord;
         const auto emit_unord_pair = [&](Xmm dst, const Opnd& x, const Opnd& y) {
             if (!x.is_mem) {
                 e.op_i(cmp, dst, x.reg, y, pred);
@@ -1483,40 +1492,44 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         }
     }
 
-    // Numeric fast path (zero NaNs guaranteed across every minmax step).
+    // Replay intervening instructions in the same position on all paths.
+    // In particular a sum/difference can itself produce a NaN, so its
+    // destination is excluded from subsequent min/max inputs by pass_dests.
+    auto* const as = &e.as;
+    const auto emit_pass = [=](const Step& st) {
+        SseOp op;
+        Opnd rhs = st.b;
+        int pred = -1;
+        switch (st.kind) {
+        case K::fneg: op = xor_; rhs = Opnd::at(sign_mem); break;
+        case K::fabs: op = and_; rhs = Opnd::at(abs_mem); break;
+        case K::fadd: op = s.pick(fops::add); break;
+        case K::fsub: op = s.pick(fops::sub); break;
+        case K::fcmeq: op = cmp; pred = pred_eq; break;
+        case K::fcmge: op = cmp; pred = pred_ge_os; break;
+        case K::fcmgt: op = cmp; pred = pred_gt_os; break;
+        default: return false;
+        }
+        Xmm lhs = st.a.reg;
+        if (st.a.is_mem) {
+            as->vex_rm(vex_of(op::movups), false, x64::id(t0), 0, st.a.mem);
+            lhs = t0;
+        }
+        if (rhs.is_mem) as->vex_rm(vex_of(op), false, x64::id(st.d), x64::id(lhs), rhs.mem, pred >= 0 ? 1 : 0);
+        else as->vex_rr(vex_of(op), false, x64::id(st.d), x64::id(lhs), x64::id(rhs.reg));
+        if (pred >= 0) as->db(static_cast<std::uint8_t>(pred));
+        return true;
+    };
+
+    // The finite-tie path only replays the prefix, then shares this suffix.
+    const auto suffix = strict_count && strict_count < len ? e.as.new_label() : done;
     for (unsigned i = 0; i < len; ++i) {
+        if (strict_count && i == strict_count) e.as.bind(suffix);
         const auto& st = steps[i];
-        if (st.kind == K::fneg) {
-            if (st.a.is_mem) {
-                e.un(op::movups, t0, st.a);
-                e.op(xor_, st.d, t0, Opnd::at(sign_mem));
-            } else {
-                e.op(xor_, st.d, st.a.reg, Opnd::at(sign_mem));
-            }
-            continue;
-        }
-        if (st.kind == K::fabs) {
-            if (st.a.is_mem) {
-                e.un(op::movups, t0, st.a);
-                e.op(and_, st.d, t0, Opnd::at(abs_mem));
-            } else {
-                e.op(and_, st.d, st.a.reg, Opnd::at(abs_mem));
-            }
-            continue;
-        }
-        if (st.kind == K::fcmeq || st.kind == K::fcmge || st.kind == K::fcmgt) {
-            const auto pred = st.kind == K::fcmeq ? pred_eq : st.kind == K::fcmge ? pred_ge_os : pred_gt_os;
-            if (st.a.is_mem) {
-                e.un(op::movups, t0, st.a);
-                e.op_i(cmp, st.d, t0, st.b, pred);
-            } else {
-                e.op_i(cmp, st.d, st.a.reg, st.b, pred);
-            }
-            continue;
-        }
+        if (emit_pass(st)) continue;
         const bool is_max = st.kind == K::fmax || st.kind == K::fmaxnm;
         const SseOp mm = is_max ? max_op : min_op;
-        if (strict_pair || sz_dead[i]) {
+        if (i < strict_count || sz_dead[i]) {
             if (!st.a.is_mem) {
                 e.op(mm, st.d, st.a.reg, st.b);
             } else if (!st.b.is_mem) {
@@ -1555,7 +1568,6 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
     const Mem quiet = e.ksplat(es, dbl ? 0x0008000000000000ull : 0x00400000ull);
     const Mem one = e.ksplat(es, dbl ? 0x3ff0000000000000ull : 0x3f800000ull);
     const SseOp mul_op = s.pick(fops::mul);
-    auto* const as = &e.as;
     const std::uint8_t shift = dbl ? 12 : 9;
     std::array<Step, kMaxChain> cold_steps{};
     std::array<bool, kMaxChain> cold_sz_dead{};
@@ -1618,10 +1630,6 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
             as->vex_rr(vex_of(o), false, x64::id(dst), x64::id(s1), x64::id(s2));
             as->db(imm);
         };
-        const auto vop_rmi = [as](SseOp o, Xmm dst, Xmm s1, const Mem& s2, std::uint8_t imm) {
-            as->vex_rm(vex_of(o), false, x64::id(dst), x64::id(s1), s2);
-            as->db(imm);
-        };
         const auto vload = [as](Xmm dst, const Mem& m) {
             as->vex_rm(vex_of(op::movups), false, x64::id(dst), 0, m);
         };
@@ -1637,16 +1645,16 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         as->bind(cold);
         // A finite tie only needs the signed-zero correction. Keep it
         // out of the full NaN reconstruction path, even for equal vectors.
-        if (strict_pair) {
+        if (strict_count) {
             const auto nan = as->new_label();
-            const auto& x = cold_steps[0];
-            const auto& y = cold_steps[1];
-            vop_rri(cmp, t0, x.a.reg, x.b.reg, pred_unord);
-            vop_rri(cmp, t1, y.a.reg, y.b.reg, pred_unord);
-            vop_rr(or_, t0, t0, t1);
+            for (unsigned i = 0; i < strict_count; ++i) {
+                const auto& st = cold_steps[i];
+                vop_rri(cmp, i ? t1 : t0, st.a.reg, st.b.reg, pred_unord);
+                if (i) vop_rr(or_, t0, t0, t1);
+            }
             as->vex_rr(vex_of(op::ptest), false, x64::id(t0), 0, x64::id(t0));
             as->jcc(x64::Cond::ne, nan);
-            for (unsigned i = 0; i < 2; ++i) {
+            for (unsigned i = 0; i < strict_count; ++i) {
                 const auto& st = cold_steps[i];
                 const bool max = st.kind == K::fmax || st.kind == K::fmaxnm;
                 const auto mm = max ? max_op : min_op;
@@ -1654,7 +1662,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
                 vop_rr(mm, st.d, st.a.reg, st.b.reg);
                 vop_rr(max ? and_ : or_, st.d, st.d, t0);
             }
-            as->jmp(done);
+            as->jmp(suffix);
             as->bind(nan);
         }
 
@@ -1690,35 +1698,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
 
             for (unsigned i = 0; i < len; ++i) {
                 const auto& st = cold_steps[i];
-                if (st.kind == K::fneg) {
-                    if (st.a.is_mem) {
-                        vload(t0, st.a.mem);
-                        vop_rm(xor_, st.d, t0, sign_mem);
-                    } else {
-                        vop_rm(xor_, st.d, st.a.reg, sign_mem);
-                    }
-                    continue;
-                }
-                if (st.kind == K::fabs) {
-                    if (st.a.is_mem) {
-                        vload(t0, st.a.mem);
-                        vop_rm(and_, st.d, t0, abs_mem);
-                    } else {
-                        vop_rm(and_, st.d, st.a.reg, abs_mem);
-                    }
-                    continue;
-                }
-                if (st.kind == K::fcmeq || st.kind == K::fcmge || st.kind == K::fcmgt) {
-                    const auto pred = st.kind == K::fcmeq ? pred_eq : st.kind == K::fcmge ? pred_ge_os : pred_gt_os;
-                    Xmm lhs = st.a.reg;
-                    if (st.a.is_mem) {
-                        vload(t0, st.a.mem);
-                        lhs = t0;
-                    }
-                    if (st.b.is_mem) vop_rmi(cmp, st.d, lhs, st.b.mem, pred);
-                    else vop_rri(cmp, st.d, lhs, st.b.reg, pred);
-                    continue;
-                }
+                if (emit_pass(st)) continue;
                 const bool nm = st.kind == K::fmaxnm || st.kind == K::fminnm;
                 const bool is_max = st.kind == K::fmax || st.kind == K::fmaxnm;
                 Xmm ra = st.a.reg, rb = st.b.reg;
@@ -1758,35 +1738,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
 
         for (unsigned i = 0; i < len; ++i) {
             const auto& st = cold_steps[i];
-            if (st.kind == K::fneg) {
-                if (st.a.is_mem) {
-                    vload(t0, st.a.mem);
-                    vop_rm(xor_, st.d, t0, sign_mem);
-                } else {
-                    vop_rm(xor_, st.d, st.a.reg, sign_mem);
-                }
-                continue;
-            }
-            if (st.kind == K::fabs) {
-                if (st.a.is_mem) {
-                    vload(t0, st.a.mem);
-                    vop_rm(and_, st.d, t0, abs_mem);
-                } else {
-                    vop_rm(and_, st.d, st.a.reg, abs_mem);
-                }
-                continue;
-            }
-            if (st.kind == K::fcmeq || st.kind == K::fcmge || st.kind == K::fcmgt) {
-                const auto pred = st.kind == K::fcmeq ? pred_eq : st.kind == K::fcmge ? pred_ge_os : pred_gt_os;
-                Xmm lhs = st.a.reg;
-                if (st.a.is_mem) {
-                    vload(t0, st.a.mem);
-                    lhs = t0;
-                }
-                if (st.b.is_mem) vop_rmi(cmp, st.d, lhs, st.b.mem, pred);
-                else vop_rri(cmp, st.d, lhs, st.b.reg, pred);
-                continue;
-            }
+            if (emit_pass(st)) continue;
             const bool nm = st.kind == K::fmaxnm || st.kind == K::fminnm;
             const bool is_max = st.kind == K::fmax || st.kind == K::fmaxnm;
             const SseOp mm = is_max ? max_op : min_op;
@@ -2328,13 +2280,6 @@ bool emit_arith(FpEmit& e, const Inst& in) {
 
 bool emit_fused_h(FpEmit& e, const Inst& in);
 
-// Pairwise FP sum reduction:
-//   FADDP Vd.4S, Vn.4S, Vn.4S
-//   FADDP Sd2, Vd.2S
-// when Sd2 == Vd or Vd is dead after the pair. Splits Vn into even/odd lane
-// pairs [n0,n2,n0,n2] and [n1,n3,n1,n3] via 1-cycle vpermilps so vaddps
-// performs the exact same (n0+n1) and (n2+n3) additions with identical IEEE
-// rounding and zero spurious MXCSR exceptions, avoiding slow 3-uop vhaddps.
 // FMOV Vd.4S/.2D, #imm + FADD/FSUB/FMUL/FDIV Vd2.4S/.2D, Vn, Vm -> direct
 // VEX memory operand from the constant pool when Vd is dead after the pair.
 bool emit_fmov_fparith(FpEmit& e, const Inst& in0, const Inst& in1) {
@@ -2364,20 +2309,22 @@ bool emit_fmov_fparith(FpEmit& e, const Inst& in0, const Inst& in1) {
     return true;
 }
 
+// FADDP Vd.4S, Vn.4S, Vn.4S; FADDP Sd2, Vd.2S. Swap adjacent lanes once
+// and keep sums 0 and 2, in the same operand order as the vector FADDP.
+// The discarded lanes add the same pairs in reverse, raising the same
+// cumulative exceptions even for NaNs. The scalar add keeps zero upper bits.
 bool emit_faddp_reduce(FpEmit& e, const Inst& in0, const Inst& in1) {
     if (!e.avx() || fp_tiny_before_on()) return false;
     if (in1.k != K::faddp || !in1.sh.scalar || in1.sh.es != 32 || in1.rn != in0.rd) return false;
     if (in1.rd != in0.rd && !e.ctx.vec_dead_after(2, in0.rd)) return false;
     const Xmm n = e.vec(in0.rn);
-    const Xmm ev = e.tmp(), od = e.tmp();
+    const Xmm pairs = e.tmp();
     const Xmm d = e.dest(in1.rd);
-    e.as.vex_rr(vop::vpermilps, false, x64::id(ev), 0, x64::id(n));
-    e.as.db(0x88);   // [n0, n2, n0, n2]
-    e.as.vex_rr(vop::vpermilps, false, x64::id(od), 0, x64::id(n));
-    e.as.db(0xdd);   // [n1, n3, n1, n3]
-    e.op(op::addps, ev, ev, od);             // [n0+n1, n2+n3, n0+n1, n2+n3]
-    e.op_i(op::insertps, od, ev, ev, 0x4e);  // [n2+n3, 0, 0, 0]
-    e.op(op::addss, d, od, ev);              // [(n2+n3)+(n0+n1), 0, 0, 0]
+    e.as.vex_rr(vop::vpermilps, false, x64::id(pairs), 0, x64::id(n));
+    e.as.db(0xb1);   // [n1, n0, n3, n2]
+    e.op(op::addps, pairs, n, pairs);
+    e.op_i(op::insertps, d, pairs, pairs, 0x8e);
+    e.op(op::addss, d, d, pairs);
     return true;
 }
 

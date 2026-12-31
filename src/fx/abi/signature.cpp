@@ -130,7 +130,8 @@ private:
 
 struct Interner {
     std::shared_mutex mutex;
-    std::unordered_map<std::string, std::unique_ptr<Signature>> map;
+    // Each immutable, process-lifetime signature owns the text of its key.
+    std::unordered_map<std::string_view, std::unique_ptr<Signature>> map;
 };
 
 Interner& interner() {
@@ -148,7 +149,7 @@ const Signature* intern_signature(std::string_view text) {
     auto& in = interner();
     {
         std::shared_lock lock(in.mutex);
-        const auto it = in.map.find(std::string(text));
+        const auto it = in.map.find(text);
         if (it != in.map.end()) return it->second.get();
     }
     std::unique_ptr<Signature> parsed;
@@ -158,7 +159,8 @@ const Signature* intern_signature(std::string_view text) {
         return nullptr;
     }
     std::unique_lock lock(in.mutex);
-    auto [it, inserted] = in.map.emplace(std::string(text), std::move(parsed));
+    const std::string_view key = parsed->text;
+    auto [it, inserted] = in.map.emplace(key, std::move(parsed));
     return it->second.get();
 }
 
@@ -169,6 +171,7 @@ const Signature* unknown_signature() {
 
 CallPlan plan_call(const Signature& sig) {
     CallPlan plan;
+    plan.args.reserve(sig.params.size());
     plan.variadic = sig.variadic;
     plan.ret = sig.ret;
     switch (sig.ret.kind) {

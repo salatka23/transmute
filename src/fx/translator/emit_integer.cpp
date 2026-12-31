@@ -373,6 +373,75 @@ unsigned ext_facts(const Plan& plan, std::int32_t index, unsigned g) {
     }
 }
 
+// The number of low bits that may be nonzero after insts[index] wrote Xg.
+static unsigned written_width(const Plan& plan, std::int32_t index, unsigned g) {
+    const auto& pi = plan.insts[static_cast<std::size_t>(index)];
+    const auto& d = pi.inst;
+    std::uint64_t v = 0;
+    if (known_constant_from_writer(plan, index, g, v, 0)) return 64u - static_cast<unsigned>(std::countl_zero(v));
+    const unsigned bits = d.sf ? 64 : 32;
+    switch (d.kind) {
+    case Kind::add_sub_imm:
+    case Kind::add_sub_shift:
+    case Kind::add_sub_ext:
+    case Kind::adc:
+    case Kind::logic_shift:
+    case Kind::csel:
+    case Kind::dp1:
+    case Kind::dp2:
+    case Kind::extr: return bits;
+    case Kind::dp3: return d.op <= dp3_msub ? bits : 64;
+    case Kind::logic_imm:   // AND: no bit above the mask's highest
+        if (d.op != 0 && d.op != 3) return bits;
+        return 64u - static_cast<unsigned>(std::countl_zero(static_cast<std::uint64_t>(d.imm) & ones(bits)));
+    case Kind::bitfield: {
+        if (d.op != 2) return bits;
+        const unsigned r = d.amount, s = d.imms;
+        return s >= r ? s - r + 1 : bits - r + s + 1;
+    }
+    case Kind::load_store: {
+        const bool writeback = d.mode == AddrMode::pre || d.mode == AddrMode::post;
+        if (writeback && d.rn == g) return 64;   // the written-back base (wins over a load into it)
+        return d.mem == MemOp::load ? 8u << d.size : d.mem == MemOp::load_signed32 ? 32 : 64;
+    }
+    default: return 64;
+    }
+}
+
+bool RegionEmitter::zero_extended(std::int32_t index, unsigned g, unsigned bits) {
+    if (g >= 31 || plan_.insts[static_cast<std::size_t>(index)].entry) return false;
+    build_preds();
+    if (++s_.visit_stamp == 0) {
+        std::fill(s_.visit.begin(), s_.visit.end(), 0u);
+        s_.visit_stamp = 1;
+    }
+    thread_local std::vector<std::int32_t> stack;
+    stack.assign(1, index);
+    bool found = false;
+    while (!stack.empty()) {
+        const auto j = stack.back();
+        stack.pop_back();
+        for (auto e = s_.pred_head[static_cast<std::size_t>(j)]; e >= 0; e = s_.pred_next[static_cast<std::size_t>(e)]) {
+            const auto p = s_.pred_from[static_cast<std::size_t>(e)];
+            auto& seen = s_.visit[static_cast<std::size_t>(p)];
+            if (seen == s_.visit_stamp) continue;
+            seen = s_.visit_stamp;
+            if (--zero_extended_budget_ < 0) return false;
+            const auto& pp = plan_.insts[static_cast<std::size_t>(p)];
+            if (pp.conservative_writes || pp.flow == Flow::interpret || pp.flow == Flow::call || pp.flow == Flow::svc)
+                return false;
+            if ((pp.writes >> g) & 1u) {
+                if (written_width(plan_, p, g) > bits) return false;
+                found = true;
+                continue;
+            }
+            if (pp.entry) return false;
+            stack.push_back(p);
+        }
+    }
+    return found;
+}
+
 bool known_constant(const Plan& plan, std::int32_t index, unsigned g, std::uint64_t& value) {
     return known_constant_at(plan, index, g, value, 0);
 }

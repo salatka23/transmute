@@ -18,6 +18,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -42,6 +43,8 @@ std::uint64_t inlined_now() { return core::core_counters().inlined_calls.load();
 // Optimized (eager tier-2) translations inline larger and local leaves
 // (PlanOverrides::kOptimizedInlineMax); lazy ones keep the tier-1 rules.
 bool wide_inlining() { return inlining_enabled() && (core::codegen_layout_bits() & 128u) == 0; }
+// Also the call-free paths of callees that make calls or use their frame.
+bool fast_paths() { return inlining_enabled() && (core::codegen_layout_bits() & 65536u) == 0; }
 TranslateOptions lazy_options() {
     TranslateOptions o;
     o.lazy = true;
@@ -64,25 +67,28 @@ bool has_entry_at(const TranslatedRegion& r, std::uint64_t pc) {
 
 struct Patch {
     std::size_t at, target;
-    int kind;   // 0 b.cond / cbz, 1 b / bl
+    int kind;   // 0 b.cond / cbz, 1 b / bl, 2 adr
 };
 
 void apply(std::vector<std::uint32_t>& w, const Patch& p) {
     const auto off = static_cast<std::int32_t>(p.target) - static_cast<std::int32_t>(p.at);
-    if (p.kind == 0) w[p.at] |= (static_cast<std::uint32_t>(off) & 0x7ffff) << 5;
+    if (p.kind == 2) w[p.at] = a64::adr(false, off * 4, w[p.at] & 31u);
+    else if (p.kind == 0) w[p.at] |= (static_cast<std::uint32_t>(off) & 0x7ffff) << 5;
     else w[p.at] |= static_cast<std::uint32_t>(off) & 0x3ffffff;
 }
 
-bool reads_x30(std::uint32_t word) {
+bool uses(std::uint32_t word, unsigned reg) {
     core::Inst d;
     core::decode(word, 0x1000, d);
     const auto u = core::usage(d);
-    return ((u.read | u.write) >> 30) & 1u;
+    return ((u.read | u.write) >> reg) & 1u;
 }
 
 // main: straight code, flag setters, BLs to 1..3 leaves (also inside a
 // counted loop), then B end. Each leaf: optional stack frame, straight code,
-// optional loop, optional early RET / tail exit to the end, RET.
+// optional loop, optional early RET / tail exit to the end, RET. Or a leaf
+// that saves x30 in a frame and calls another one on one of its two paths,
+// sometimes returning to the end of main instead of its caller.
 std::vector<std::uint32_t> generate(std::uint64_t seed, unsigned& leaves_out) {
     Rng rng(seed);
     InstGen g(rng);
@@ -95,9 +101,18 @@ std::vector<std::uint32_t> generate(std::uint64_t seed, unsigned& leaves_out) {
     const auto data = [&] {
         for (;;) {
             const auto word = g.data_or_memory();
-            if (!reads_x30(word)) return word;
+            if (!uses(word, 30)) return word;
         }
     };
+    const auto body = [&](unsigned count) {   // leaves SP and the frame alone
+        while (count) {
+            const auto word = data();
+            if (uses(word, 31)) continue;
+            w.push_back(word);
+            --count;
+        }
+    };
+    std::vector<std::size_t> nested;
     const auto call = [&] {
         const auto k = rng.below(leaves);
         w.push_back(a64::bl(0));
@@ -132,6 +147,29 @@ std::vector<std::uint32_t> generate(std::uint64_t seed, unsigned& leaves_out) {
     for (unsigned k = 0; k < leaves; ++k) {
         w.push_back(a64::nop());
         const auto entry = w.size();
+        if (rng.chance(30)) {
+            w.push_back(a64::ldst_pair(2, 3, false, -2, 30, 31, 29));   // stp x29, x30, [sp, #-16]!
+            body(rng.below(4));
+            const auto slow = w.size();
+            w.push_back(rng.chance(50) ? a64::bcond(rng.below(14), 0) : a64::cbz(true, rng.chance(50), 0, rng.pick(kSrc)));
+            body(rng.below(4));
+            if (rng.chance(15)) {   // another return address
+                w.push_back(11);
+                patches.push_back({w.size() - 1, 0, 2});   // adr x11, end
+                w.push_back(a64::ldst_uimm(3, 0, 1, 31, 11));   // str x11, [sp, #8]
+            }
+            w.push_back(a64::ldst_pair(2, 1, true, 2, 30, 31, 29));
+            w.push_back(a64::ret());
+            patches.push_back({slow, w.size(), 0});
+            body(rng.below(3));
+            nested.push_back(w.size());
+            w.push_back(a64::bl(0));
+            body(rng.below(3));
+            w.push_back(a64::ldst_pair(2, 1, true, 2, 30, 31, 29));
+            w.push_back(a64::ret());
+            for (const auto at : calls[k]) patches.push_back({at, entry, 1});
+            continue;
+        }
         const bool frame = rng.chance(40);
         const bool odd = rng.chance(8);   // x30 used: never inlined
         if (frame) w.push_back(a64::ldst_pair(2, 3, false, -4, 20, 31, 19));   // stp x19, x20, [sp, #-32]!
@@ -163,6 +201,13 @@ std::vector<std::uint32_t> generate(std::uint64_t seed, unsigned& leaves_out) {
         }
         for (const auto at : calls[k]) patches.push_back({at, entry, 1});
     }
+    for (const auto at : nested) patches.push_back({at, w.size(), 1});
+    if (!nested.empty()) {
+        body(1 + rng.below(3));
+        w.push_back(a64::ret());
+    }
+    for (auto& p : patches)
+        if (p.kind == 2) p.target = w.size();
     for (const auto at : to_end) patches.push_back({at, w.size(), (w[at] & 0xfc000000u) == 0x14000000u ? 1 : 0});
     for (const auto& p : patches) apply(w, p);
     return w;
@@ -361,9 +406,11 @@ FX_TEST(inline_callee_selection) {
         std::vector<std::uint32_t> callee;
         bool inlined;
         bool run = true;   // also run it against the reference
+        std::size_t entries = 1;   // 2: the continuation too, for returns through the dispatcher
     };
+    const bool fast = fast_paths();
     const unsigned limit = core::codegen_inline_max();
-    std::vector<std::uint32_t> too_big(limit + 1, add_imm(true, false, false, 0, 0, 1));
+    std::vector<std::uint32_t> too_big(std::max(limit, core::PlanOverrides::kFastPathMax) + 1, add_imm(true, false, false, 0, 0, 1));
     too_big.back() = ret();
     std::vector<std::uint32_t> at_limit(limit, add_imm(true, false, false, 0, 0, 1));
     at_limit.back() = ret();
@@ -374,11 +421,14 @@ FX_TEST(inline_callee_selection) {
         {"two rets", {cbz(true, false, 3, 1), add_imm(true, false, false, 0, 0, 1), ret(), ret()}, true},
         {"stack frame", {ldst_pair(2, 3, false, -2, 20, 31, 19), add_imm(true, false, false, 19, 0, 1),
                          ldst_pair(2, 1, true, 2, 20, 31, 19), ret()}, true},
-        {"conditional tail exit", {cbz(true, true, 2, 0), ret(), b(-3)}, true},   // cbnz x0 -> b to main's `b end`
+        {"conditional tail exit", {cbz(true, true, 2, 0), ret(), b(-3)}, true, true, fast ? 2u : 1u},   // cbnz x0 -> b to main's `b end`
         {"at the size limit", at_limit, true},
-        {"reads x30", {logic_shift(true, 1, 0, false, 30, 0, 31, 0), ret()}, false},
+        {"reads x30", {logic_shift(true, 1, 0, false, 30, 0, 31, 0), ret()}, fast},
         {"writes x30", {movw(true, 2, 0, 1, 30), ret()}, false, false},
-        {"saves x30", {ldst_pair(2, 3, false, -2, 30, 31, 29), ldst_pair(2, 1, true, 2, 30, 31, 29), ret()}, false},
+        {"saves x30", {ldst_pair(2, 3, false, -2, 30, 31, 29), ldst_pair(2, 1, true, 2, 30, 31, 29), ret()}, fast},
+        {"calls on one path", {ldst_pair(2, 3, false, -2, 30, 31, 29), cbz(true, true, 3, 0), ldst_pair(2, 1, true, 2, 30, 31, 29),
+                               ret(), bl(3), ldst_pair(2, 1, true, 2, 30, 31, 29), ret(), ret()}, fast, true, 2},
+        {"traps on one path", {cbz(true, true, 2, 0), ret(), brk(1)}, true, false, 2},
         {"calls", {ldst_pair(2, 3, false, -2, 30, 31, 29), bl(3), ldst_pair(2, 1, true, 2, 30, 31, 29), ret(), ret()}, false},
         {"br x30", {add_imm(true, false, false, 0, 0, 1), br(30)}, false},
         {"ret x1", {add_imm(true, false, false, 0, 0, 1), ret(1)}, false, false},
@@ -401,9 +451,10 @@ FX_TEST(inline_callee_selection) {
         if (inlined != (c.inlined && inlining_enabled())) std::fprintf(stderr, "    %s: inlined %d\n", c.label, inlined ? 1 : 0);
         FX_CHECK_EQ(inlined, c.inlined && inlining_enabled());
         FX_CHECK_EQ(covers(region, base + 12), inlined);
-        // An inlined call is straight-line code: one entry, no exit to the callee.
+        // An inlined call is straight-line code: no exit to the callee, and
+        // one entry unless some path leaves the copy.
         if (inlined) {
-            FX_CHECK_EQ(region.entries.size(), 1u);
+            FX_CHECK_EQ(region.entries.size(), c.entries);
             for (const auto& e : region.exits) FX_CHECK(e.target_pc != base + 12);
         }
         // Either way the program runs like the reference.
@@ -614,6 +665,19 @@ FX_TEST(inline_escaped_returns_reuse_caller_suffix) {
 }
 
 FX_TEST(inline_calls_differential) { inline_fuzz(1, 2500, 0); }
+// Without the placement of values at merge points, without its register
+// hints, and with whole leaf bodies only.
+FX_TEST(inline_calls_differential_knobs) {
+    for (unsigned k = 0; k < 3; ++k) {
+        auto o = core::default_plan_overrides();
+        if (k == 0) o.no_merge_moves = true;
+        if (k == 1) o.no_merge_hosts = true;
+        if (k == 2) o.no_fast_paths = true;
+        core::set_overrides_for_testing(&o);
+        inline_fuzz(70000 + 1000 * k, 200, 0);
+        core::set_overrides_for_testing(nullptr);
+    }
+}
 FX_TEST(inline_calls_differential_unlinked) { inline_fuzz(50000, 500, 1); }
 FX_TEST(inline_calls_differential_small_regions) { inline_fuzz(60000, 500, 2); }
 
@@ -701,6 +765,75 @@ FX_TEST(inline_fault_after_early_return_path) {
     auto guarded = prog;
     guarded[10] = br(30);   // only the fallthrough path can be inlined
     check_inline_fault(guarded, 8, 6, 1, "fault in guarded leaf prefix", 7301);
+}
+
+// The copied path of a callee with a frame: stp x29, x30; ...; ldp; ret, with
+// a call on its other path. A fault between the two sees the frame's SP and
+// x30 = the return address.
+FX_TEST(inline_fault_in_copied_fast_path) {
+    using namespace a64;
+    if (!fast_paths()) return;
+    const std::vector<std::uint32_t> prog = {
+        add_shift(true, true, true, 0, 2, 0, 1, 31),     // 0 cmp x1, x2 (live across the call)
+        bl(4),                                           // 1 bl f (5)
+        csel(true, false, 19, 0, 0, 3, 4),               // 2 csel x4, x3, x19, eq
+        b(11),                                           // 3 b end (14)
+        nop(),                                           // 4
+        ldst_pair(2, 3, false, -2, 30, 31, 29),          // 5 f: stp x29, x30, [sp, #-16]!
+        add_imm(true, false, false, 29, 31, 0),          // 6 mov x29, sp
+        bcond(0, 4),                                     // 7 b.eq slow (11)
+        ldst_uimm(3, 1, 1, 9, 6),                        // 8 ldr x6, [x9, #8]  -> faults
+        ldst_pair(2, 1, true, 2, 30, 31, 29),            // 9 ldp x29, x30, [sp], #16
+        ret(),                                           // 10 ret
+        bl(2),                                           // 11 slow: bl g (13)
+        b(-3),                                           // 12 b 9
+        ret(),                                           // 13 g: ret
+    };
+    check_inline_fault(prog, 8, 5, 1, "fault in copied fast path", 7400);
+}
+
+// A copied RET compares the x30 it reloaded: an unchanged one continues in
+// the caller, any other is an ordinary return. Flags are live across both.
+// The slow arm runs outside the copy; its return is predicted.
+FX_TEST(inline_checked_return) {
+    using namespace a64;
+    if (!fast_paths()) return;
+    auto& r = runner();
+    const std::vector<std::uint32_t> prog = {
+        bl(6),                                           // 0 bl f (6)
+        csel(true, false, 4, 1, 0, 3, 5),                // 1 csel x5, x3, x4, ne
+        b(15),                                           // 2 b end (17)
+        csel(true, false, 4, 1, 0, 3, 6),                // 3 other: csel x6, x3, x4, ne
+        b(13),                                           // 4 b end (17)
+        nop(),                                           // 5
+        ldst_pair(2, 3, false, -2, 30, 31, 29),          // 6 f: stp x29, x30, [sp, #-16]!
+        cbz(true, true, 7, 0),                           // 7 cbnz x0, slow (14)
+        adr(false, -5 * 4, 11),                          // 8 adr x11, other (3)
+        cbz(true, false, 2, 1),                          // 9 cbz x1, 11
+        ldst_uimm(3, 0, 1, 31, 11),                      // 10 str x11, [sp, #8]
+        ldst_pair(2, 1, true, 2, 30, 31, 29),            // 11 ldp x29, x30, [sp], #16
+        add_shift(true, true, true, 0, 3, 0, 2, 31),     // 12 cmp x2, x3
+        ret(),                                           // 13 ret
+        bl(2),                                           // 14 slow: bl g (16)
+        b(-4),                                           // 15 b 11
+        ret(),                                           // 16 g: ret
+    };
+    const auto base = r.program_base();
+    for (unsigned k = 0; k < 16; ++k) {
+        auto ctx = r.context(7500 + k);
+        ctx.x[0] = k & 1;
+        ctx.x[1] = (k >> 1) & 1;
+        if (k & 4) ctx.x[3] = ctx.x[2];
+        r.machine.options.optimize = static_cast<std::int8_t>(k >> 3);
+        FX_REQUIRE(r.run(prog, ctx, "checked return " + std::to_string(k)));
+        const auto& parent = r.machine.regions.front();
+        FX_CHECK(covers(parent, base + 4 * 13));
+        FX_CHECK(!covers(parent, base + 4 * 14));
+        for (std::size_t i = 1; i < r.machine.regions.size(); ++i) FX_CHECK(r.machine.regions[i].guest_start != base + 4);
+        if ((k & 1) && !std::getenv("TRANSMUTE_FX_CORE"))
+            FX_CHECK_EQ(r.actual.rsb[((base + 4) >> 2) & (kRsbEntries - 1)].guest_return, base + 4);
+    }
+    r.machine.options.optimize = -1;
 }
 
 // The copy follows the callee's code: changing the callee and translating

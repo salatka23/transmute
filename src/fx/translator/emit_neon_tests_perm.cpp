@@ -77,6 +77,35 @@ FX_TEST(neon_permute) {
     print_stats("after permute");
 }
 
+FX_TEST(neon_d_permute_aliases_and_high_bytes) {
+    // Poison the high bytes differently for both inputs. Cover every alias
+    // of the two sources and the destination, including in-place rotations.
+    auto ctx = special_context(818, 0);
+    ctx.v[1][0] = 0x0706050403020100ull;
+    ctx.v[1][1] = 0xdeadbeefdeadbeefull;
+    ctx.v[2][0] = 0x1716151413121110ull;
+    ctx.v[2][1] = 0xbad0bad1bad2bad3ull;
+    for (unsigned m : {1u, 2u})
+        for (unsigned d : {0u, 1u, 2u}) {
+            const auto regs = (m << 16) | (1u << 5) | d;
+            for (unsigned size = 0; size < 3; ++size)
+                for (unsigned opc : {1u, 2u, 3u, 5u, 6u, 7u}) {
+                    const auto word = 0x0e000800u | (size << 22) | (opc << 12) | regs;
+                    FX_REQUIRE(check(emit_neon, ctx, word, "D permute aliases") == Outcome::ok);
+                    if (size == 2 && opc < 4)
+                        for (const int level : levels()) {
+                            if (level < 1) continue;
+                            const auto code = emit_bytes(emit_neon, word, level, true);
+                            FX_REQUIRE(code.size() == 6 && code[0] == 0xc4 && code[3] == 0x21 && code[5] == 0x1c);
+                        }
+                }
+            for (unsigned index = 1; index < 8; ++index) {
+                const auto word = 0x2e000000u | (index << 11) | regs;
+                FX_REQUIRE(check(emit_neon, ctx, word, "EXT D aliases") == Outcome::ok);
+            }
+        }
+}
+
 FX_TEST(neon_ext) {
     for (unsigned q = 0; q < 2; ++q)
         for (unsigned imm4 = 0; imm4 < 16; ++imm4)

@@ -250,6 +250,59 @@ Gp RegionEmitter::alloc() {
     return victim;
 }
 
+// The host register in which the merge point the current path runs into holds
+// guest `g` (-1: none, or not known): its entry state if decided (a loop
+// header, a tier-2 preset), else the latest edge pending into it. A value
+// produced there needs no move on that edge.
+std::int32_t RegionEmitter::merge_host(unsigned g, bool vec) {
+    const auto* e = merge_state();
+    return !e ? -1 : vec ? e->vec.host[g] : e->gpr.host[g];
+}
+
+const RegionEmitter::CacheSnapshot* RegionEmitter::merge_state() {
+    if (!plan_.merge_hosts || !carry_ || !write_back_) return nullptr;
+    if (index_ < merge_from_ || index_ > merge_until_) {
+        constexpr std::int32_t kScan = 48;
+        merge_from_ = merge_until_ = index_;
+        merge_target_ = -1;
+        auto j = index_;
+        for (std::int32_t steps = 0; steps < kScan; ++steps) {
+            const auto& pj = plan_.insts[static_cast<std::size_t>(j)];
+            const bool jump = pj.flow == Flow::jump;
+            if (pj.flow != Flow::normal && pj.flow != Flow::cond && !jump) break;
+            const auto next = jump ? pj.taken : pj.fall;
+            if (next < 0) break;
+            const auto& pn = plan_.insts[static_cast<std::size_t>(next)];
+            if (pn.leader && (pn.entry || pn.preds != 1 || next != j + 1)) {
+                merge_target_ = next;
+                break;
+            }
+            j = next;
+            merge_until_ = j;
+        }
+    }
+    if (merge_target_ < 0) return nullptr;
+    const auto t = static_cast<std::size_t>(merge_target_);
+    auto slot = s_.cache_slot[t];
+    if (slot < 0 && s_.pend_head[t] >= 0) slot = s_.pend[static_cast<std::size_t>(s_.pend_head[t])].snap;
+    return slot < 0 ? nullptr : &s_.cache_snaps[static_cast<std::size_t>(slot)];
+}
+
+Gp RegionEmitter::alloc_for(unsigned g) {
+    const auto want = merge_host(g, false);
+    if (want < 0) return alloc();
+    const auto h = static_cast<unsigned>(want);
+    const auto r = x64::gp(h);
+    if (!is_free(r) || r == lit_base_reg_) return alloc();
+    if ((gc_.mask >> h) & 1u) {   // only instead of a value nothing needs
+        if (galias_of_[h] || (evict_cost(static_cast<unsigned>(gc_.guest[h]), ((gc_.dirty >> h) & 1u) != 0, false, 0) >> 48))
+            return alloc();
+        evict_gpr(h);
+    }
+    free_gpr_ &= ~(1u << h);
+    return r;
+}
+
 void RegionEmitter::take(Gp r) {
     if (alloc_pass_ == 1) s_.scratch_use[index_].fixed |= 1u << x64::id(r);
     if (r == Gp::rax && flags_saved_) materialize();   // save_flags_around, then an implicit rax user
@@ -300,6 +353,16 @@ x64::Xmm RegionEmitter::alloc_vec() {
     free_xmm_ &= ~(1u << n);
     vslot_[n] = 0;   // a new value
     return x64::xmm(n);
+}
+
+x64::Xmm RegionEmitter::alloc_vec_for(unsigned v) {
+    const auto want = merge_host(v, true);
+    if (want < 0) return alloc_vec();
+    const auto h = static_cast<unsigned>(want);
+    if (!((free_xmm_ & ~vc_.mask) >> h & 1u)) return alloc_vec();
+    free_xmm_ &= ~(1u << h);
+    vslot_[h] = 0;   // a new value
+    return x64::xmm(h);
 }
 
 // ---- register cache -------------------------------------------------------------
@@ -444,7 +507,7 @@ bool RegionEmitter::dirty_crosses_branch(std::int32_t index) const {
     const auto& pi = plan_.insts[static_cast<std::size_t>(index)];
     if (pi.flow != Flow::cond || pi.table >= 0) return false;
     const auto k = pi.inst.kind;
-    if (k != Kind::branch_cond && k != Kind::compare_branch && k != Kind::test_branch) return false;
+    if (k != Kind::branch_cond && k != Kind::compare_branch && k != Kind::test_branch && !pi.inline_ret) return false;
     const auto single = [&](std::int32_t t) {
         if (t < 0) return true;   // an exit: its stub stores the dirty snapshot
         const auto& s = plan_.insts[static_cast<std::size_t>(t)];
@@ -535,7 +598,7 @@ Gp RegionEmitter::read_unpinned(unsigned g) {
     if (const auto r = borrow_gpr(g); r != Gp::none) return r;
     if (alloc_pass_ == 1) s_.scratch_use[index_].loads |= 1ull << g;
     const bool cacheable = may_cache();
-    const auto t = alloc();
+    const auto t = cacheable ? alloc_for(g) : alloc();
     a_.mov(64, t, gmem(g));
     if (cacheable) cache_set(gc_, g, x64::id(t));
     return t;
@@ -655,7 +718,7 @@ Gp RegionEmitter::dst(unsigned index, bool sp) {
         pending_gpr_[pending_gpr_count_++] = {static_cast<std::uint8_t>(index), h};
         return h;
     }
-    const auto t = alloc();
+    const auto t = alloc_for(index);
     pending_gpr_[pending_gpr_count_++] = {static_cast<std::uint8_t>(index), t};
     return t;
 }
@@ -1635,6 +1698,7 @@ Label RegionEmitter::add_stub(Stub::K kind, FlagsState flags, std::uint64_t dirt
     stubs_.push_back({kind, label, flags, dirty, pc, target, snap, boundary});
     // Tier 2: the pins lent where the stub's code starts (none in the boundary state).
     if (!boundary && kind != Stub::K::return_trampoline && kind != Stub::K::tier_up) stubs_.back().lent = lent_;
+    if (kind == Stub::K::direct_exit && cur_) stubs_.back().resume = cur_->resume;
     return label;
 }
 
@@ -1703,6 +1767,7 @@ void RegionEmitter::edge_inline(std::int32_t target) {
 void RegionEmitter::jump_to(std::int32_t target, std::uint64_t target_pc) {
     if (target < 0) {
         flush_dirty(true);
+        if (cur_) predict_resume(cur_->resume);
         emit_direct_exit(target_pc, current_dirty(), flags_);
         return;
     }
@@ -1946,6 +2011,7 @@ void RegionEmitter::cond_branch(Cond c, std::int32_t taken, std::uint64_t taken_
         if (fall != index_ + 1) jmp_label(label_of(fall));
     } else {
         flush_dirty(true);
+        if (cur_) predict_resume(cur_->resume);
         emit_direct_exit(fall_pc, current_dirty(), live_out_ ? flags_ : FlagsState::ctx);
     }
 }
@@ -2020,6 +2086,16 @@ void RegionEmitter::rsb_push(std::uint64_t return_pc, std::int32_t continuation,
     a_.mov(64, ptr(Gp::r15, Gp::rax, 8, rsb), ret_reg);
     a_.lea(64, Gp::rdx, x64::rip(host));
     a_.mov(64, ptr(Gp::r15, Gp::rax, 8, rsb + 8), Gp::rdx);
+}
+
+// Before a direct exit from an inlined copy into the rest of its callee: the
+// callee's RET finds the call's continuation as after an ordinary BL.
+// Clobbers rax and rdx (the cache is stored), not EFLAGS.
+void RegionEmitter::predict_resume(std::int32_t resume) {
+    if (resume < 0 || !use_return_cache()) return;
+    const auto return_pc = plan_.insts[static_cast<std::size_t>(resume)].pc;
+    fixup_imm64(Gp::rax, return_pc);
+    rsb_push(return_pc, resume, Gp::rax, true);
 }
 
 // ---- cross-block register cache --------------------------------------------------------
@@ -2187,6 +2263,30 @@ void RegionEmitter::merge_entry(std::int32_t target, bool with_current, CacheSna
         reset_cache(e.gpr);
         reset_cache(e.vec);
     }
+    const bool entry = plan_.insts[target].entry;
+    if (loop < 0 && merge_dirty_ && plan_.merge_moves && preds + (entry ? 1 : 0) > 1) {
+        // Outside loops every edge is known here: place the values by cost.
+        thread_local std::vector<MergeEdge> edges;
+        edges.clear();
+        CacheSnapshot none;   // an entry stub is one more edge: it loads every value
+        if (entry) {
+            reset_cache(none.gpr);
+            reset_cache(none.vec);
+            edges.push_back({&none, false, true});
+        }
+        const CacheSnapshot current{gc_, vc_};
+        const bool flags = plan_.insts[target].flags_live_in && !is_host(inherited_[target]);
+        if (with_current && relevant(index_)) edges.push_back({&current, false, true});
+        for (auto p = s_.pend_head[static_cast<std::size_t>(target)]; p >= 0; p = s_.pend[static_cast<std::size_t>(p)].next) {
+            const auto& pe = s_.pend[static_cast<std::size_t>(p)];
+            if (relevant(pe.from))
+                edges.push_back({&s_.cache_snaps[static_cast<std::size_t>(pe.snap)], true, flags && is_host(pe.flags)});
+        }
+        if (edges.size() > 1 && edges.size() <= 16) {
+            merge_values(target, edges, false, e.gpr);
+            merge_values(target, edges, true, e.vec);
+        }
+    }
     if (plan_.insts[target].flags_live_in && !is_host(inherited_[target]))
         drop_entry(e.gpr, 0);   // rax (edge flag materialization clobbers it)
     if ((loop >= 0 && carry_clean_) || (loop < 0 && !merge_dirty_)) {
@@ -2223,6 +2323,98 @@ void RegionEmitter::merge_entry(std::int32_t target, bool with_current, CacheSna
         keep(e.gpr, use, li.writes);
         keep(e.vec, vuse, li.vwrites);
     }
+}
+
+// The entry registers of a merge point outside every loop. A value that all
+// edges hold in the same register costs nothing to keep. One they hold in
+// different registers, or that some edge has only in the context, is kept too
+// when moving or loading it there costs less than what dropping it does: a
+// store on each edge where it is dirty, and a reload in the block. A pending
+// edge without other code also pays for a stub (a jump out and back).
+// Costs: load 3, store 2, move 1, stub 3.
+void RegionEmitter::merge_values(std::int32_t target, std::vector<MergeEdge>& edges, bool vec, RegCache& e) const {
+    const auto cache_of = [&](const MergeEdge& m) -> const RegCache& { return vec ? m.state->vec : m.state->gpr; };
+    const unsigned shift = vec ? 32u : 0u;
+    // Reads before writes from here on in layout order: in this block, and
+    // past it up to the next exit.
+    std::uint32_t near = 0, far = 0, wr = 0;
+    std::uint8_t order[32], count = 0;
+    const auto n = static_cast<std::int32_t>(plan_.insts.size());
+    bool first_block = true;
+    for (std::int32_t j = target; j < n && j < target + 32; ++j) {
+        const auto& pj = plan_.insts[static_cast<std::size_t>(j)];
+        if (pj.flow == Flow::interpret || pj.conservative_writes) break;
+        if (j != target && pj.leader) first_block = false;
+        const auto reads = (vec ? pj.vreads : pj.reads) & ~(wr | near | far);
+        for (auto m = reads; m; m &= m - 1) order[count++] = static_cast<std::uint8_t>(std::countr_zero(m));
+        (first_block ? near : far) |= reads;
+        wr |= vec ? pj.vwrites : pj.writes;
+        if (pj.flow != Flow::normal && pj.flow != Flow::cond && pj.flow != Flow::jump) break;
+    }
+    const auto dead = static_cast<std::uint32_t>(dead_at(target) >> shift);
+    std::uint32_t present = 0, common = ~0u;
+    for (const auto& edge : edges) {
+        std::uint32_t held = 0;
+        for (auto m = cache_of(edge).mask; m; m &= m - 1) held |= 1u << cache_of(edge).guest[std::countr_zero(m)];
+        present |= held;
+        common &= held;
+    }
+    for (auto m = present & ~(near | far); m; m &= m - 1) order[count++] = static_cast<std::uint8_t>(std::countr_zero(m));
+    auto hosts = static_cast<std::uint32_t>(cache_hosts_at(target) >> shift);
+    if (!vec && plan_.insts[static_cast<std::size_t>(target)].flags_live_in && !is_host(inherited_[target]))
+        hosts &= ~1u;   // rax: edge flag materialization clobbers it
+    const int limit = std::popcount(hosts) - 2;   // for values that cost code: leave registers for the block
+    RegCache out{};
+    std::memset(out.host, -1, sizeof out.host);
+    std::memset(out.guest, -1, sizeof out.guest);
+    out.gen = e.gen + 1;
+    // First the values every edge holds in one register, then the others.
+    for (const bool free_only : {true, false}) {
+        for (unsigned k = 0; k < count; ++k) {
+            const unsigned g = order[k];
+            const auto bit = 1u << g;
+            if (!(present & bit) || (dead & bit) || out.host[g] >= 0) continue;
+            if (free_only ? !(common & bit) : std::popcount(out.mask) >= limit) continue;
+            int dirty = 0, drop = (near & bit ? 3 : far & bit ? 1 : 0) * static_cast<int>(edges.size());
+            for (const auto& edge : edges) {
+                const auto& c = cache_of(edge);
+                const auto h = c.host[g];
+                if (h < 0 || !((c.dirty >> h) & 1u)) continue;
+                ++dirty;
+                drop += 2 + (edge.stub && !edge.code ? 3 : 0);
+            }
+            int best = -1, cost = 0;
+            for (const auto& at : edges) {
+                const auto h = cache_of(at).host[g];
+                if (h < 0 || h == best || !((hosts >> h) & 1u)) continue;
+                int here = 0;
+                for (const auto& edge : edges) {
+                    const auto from = cache_of(edge).host[g];
+                    if (from != h) here += (from < 0 ? 3 : 1) + (edge.stub && !edge.code ? 3 : 0);
+                }
+                if (best < 0 || here < cost) {
+                    best = h;
+                    cost = here;
+                }
+            }
+            if (best < 0 || (free_only && cost != 0)) continue;
+            // Kept dirty, it is still stored later on every path (at an exit).
+            const bool keep = cost == 0 || cost + (dirty ? 2 * static_cast<int>(edges.size()) : 0) < drop;
+            for (auto& edge : edges) {
+                const auto& c = cache_of(edge);
+                const auto h = c.host[g];
+                if (keep ? h != best : h >= 0 && ((c.dirty >> h) & 1u)) edge.code = true;
+            }
+            if (!keep) continue;
+            const auto h = static_cast<unsigned>(best);
+            out.host[g] = static_cast<std::int8_t>(h);
+            out.guest[h] = static_cast<std::int8_t>(g);
+            out.mask |= 1u << h;
+            if (dirty) out.dirty |= 1u << h;
+            hosts &= ~(1u << h);
+        }
+    }
+    e = out;
 }
 
 // Decides the entry state of leader `target`: a single predecessor hands
@@ -2629,6 +2821,7 @@ void RegionEmitter::emit_fallthrough(std::int32_t index, unsigned consumed) {
         flush_dirty_except(keep_g, keep_v, dead_at(next));
     }
     if (!adjacent) {
+        predict_resume(pi.resume);
         emit_direct_exit(next_pc, current_dirty(), flags_);
         return;
     }
@@ -2809,6 +3002,7 @@ void RegionEmitter::emit_stubs() {
         switch (s.k) {
         case Stub::K::direct_exit:
             spill_snap(s.snap);   // before materialize_state clobbers rax
+            predict_resume(s.resume);
             emit_direct_exit(s.pc, s.dirty, s.flags, !s.boundary);
             break;
         case Stub::K::edge: {
@@ -2883,6 +3077,8 @@ void RegionEmitter::emit_stubs() {
             emit_indirect_jump();
             break;
         case Stub::K::indirect_exit:
+            spill_snap(s.snap);
+            materialize_state(s.flags, false, true);
             if (s.target >= 0) {
                 const auto v = val(static_cast<unsigned>(s.target));
                 if (v.is_reg()) a_.mov(64, Gp::rcx, v.r);
@@ -2972,6 +3168,7 @@ void RegionEmitter::run() {
     s_.loops.clear();
     s_.pend.clear();
     s_.pend_head.assign(static_cast<std::size_t>(n), -1);
+    merge_from_ = merge_until_ = merge_target_ = -1;
     last_dm_valid_ = false;
     labels_.assign(static_cast<std::size_t>(n), Label{});
     entry_labels_.clear();
@@ -3329,7 +3526,7 @@ x64::Xmm RegionEmitter::read_vec(unsigned index) {
         }
         return x;
     }
-    const auto x = alloc_vec();
+    const auto x = cacheable ? alloc_vec_for(index) : alloc_vec();
     if (alloc_pass_ == 1) s_.scratch_use[index_].loads |= 1ull << (32 + index);
     vmove(x, ptr(Gp::r15, v_disp(index)));
     vslot_[x64::id(x)] = 1u << index;
@@ -3384,7 +3581,7 @@ x64::Xmm RegionEmitter::write_vec(unsigned index) {
         free_xmm_ &= ~(1u << h);
         cache_drop_guest(vc_, index);
     } else {
-        x = alloc_vec();
+        x = alloc_vec_for(index);
     }
     pending_vec_[pending_vec_count_++] = {static_cast<std::uint8_t>(index), x};
     return x;
@@ -4182,6 +4379,7 @@ void RegionEmitter::cond_branch_fcmp(const FcmpCond& fc, std::int32_t taken, std
         if (fall != index_ + 1) jmp_label(label_of(fall));
     } else {
         flush_dirty(true);
+        if (cur_) predict_resume(cur_->resume);
         emit_direct_exit(fall_pc, current_dirty(), state);
     }
 }
@@ -4375,6 +4573,22 @@ constexpr unsigned kMaxFamiliesWithFacts = 8;
 
 Mem RegionEmitter::fact_flag(unsigned flag) {
     return ptr(Gp::r15, spill_disp(0) + static_cast<std::int32_t>(2 * flag));
+}
+
+void RegionEmitter::build_preds() {
+    if (preds_built_) return;
+    preds_built_ = true;
+    const auto n = static_cast<std::int32_t>(plan_.insts.size());
+    s_.pred_head.assign(static_cast<std::size_t>(n), -1);
+    s_.pred_next.clear();
+    s_.pred_from.clear();
+    for (std::int32_t j = 0; j < n; ++j)
+        plan_.for_each_successor(j, [&](std::int32_t t) {
+            s_.pred_from.push_back(j);
+            s_.pred_next.push_back(s_.pred_head[static_cast<std::size_t>(t)]);
+            s_.pred_head[static_cast<std::size_t>(t)] = static_cast<std::int32_t>(s_.pred_from.size() - 1);
+        });
+    if (s_.visit.size() < static_cast<std::size_t>(n)) s_.visit.resize(static_cast<std::size_t>(n), 0u);
 }
 
 // The instructions whose writes of V`vec` reach the start of insts[index]
@@ -4584,7 +4798,6 @@ void RegionEmitter::prepare_facts() {
     if (n_wanting == 0) return;
     static const bool trace = std::getenv("TRANSMUTE_FX_TRACE_FACTS") != nullptr;   // diagnostics
     const auto n = static_cast<std::int32_t>(plan_.insts.size());
-    bool preds_built = false;
     bool lmasks_built = false;
     std::uint32_t invariant = 0;
     if (plan_.optimize && plan_.entries.size() == 1 && checker) {
@@ -4634,19 +4847,7 @@ void RegionEmitter::prepare_facts() {
                     continue;
                 }
                 if (w.k == FamilyFactWant::K::derived && (!plan_.t2_derived || !wanting[f]->derive)) continue;
-                if (!preds_built) {
-                    preds_built = true;
-                    s_.pred_head.assign(static_cast<std::size_t>(n), -1);
-                    s_.pred_next.clear();
-                    s_.pred_from.clear();
-                    for (std::int32_t j = 0; j < n; ++j)
-                        plan_.for_each_successor(j, [&](std::int32_t t) {
-                            s_.pred_from.push_back(j);
-                            s_.pred_next.push_back(s_.pred_head[static_cast<std::size_t>(t)]);
-                            s_.pred_head[static_cast<std::size_t>(t)] = static_cast<std::int32_t>(s_.pred_from.size() - 1);
-                        });
-                    if (s_.visit.size() < static_cast<std::size_t>(n)) s_.visit.resize(static_cast<std::size_t>(n), 0u);
-                }
+                build_preds();
                 std::int32_t defs[kMaxDefs];
                 unsigned n_defs = 0;
                 const bool known = reaching_defs(i, w.vec, defs, n_defs);

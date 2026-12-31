@@ -391,11 +391,37 @@ unsigned emit_permute(EmitContext& ctx, std::uint32_t w) {
     V v(ctx);
     const bool second = (opc & 4) != 0;
     // Forms that use Vm once, as the second source: it may stay in memory.
-    const bool m_once = q && ((opc & 3) == 3 || ((opc & 3) == 1 && size >= 2) || ((opc & 3) == 2 && size == 3));
+    const bool m_once = !q || (opc & 3) == 3 || ((opc & 3) == 1 && size >= 2) || ((opc & 3) == 2 && size == 3);
     const Xmm n = ctx.read_vec(rn);
     const Src ms = rm == rn ? Src{n, {}, false, rm} : source(ctx, rm);
     const Xmm m = m_once ? Xmm{} : in_reg(ctx, ms);
     const Xmm d = ctx.write_vec(rd);
+    if (!q) {
+        // All three .2S permutations select the same pair of low or high
+        // lanes. INSERTPS can also zero the two unused lanes of the result.
+        if (size == 2 && !second) {
+            if (ms.is_mem) v.op_imm(op::insertps, d, n, ms.mem, 0x1c);
+            else v.op_imm(op::insertps, d, n, ms.reg, 0x1c);
+        } else if (size == 2 || (opc & 3) == 3) {
+            v.op(kUnpackLo[size], d, n, ms);
+            if (second) v.psrldq(d, d, 8);
+            else v.movq(d, d);
+        } else {
+            // Concatenate the two D halves. One byte shuffle then selects
+            // the even/odd elements in either UZP or TRN order.
+            const unsigned lanes = 8 >> size;
+            std::uint8_t control[16];
+            for (unsigned i = 0; i < 8; ++i) {
+                const unsigned k = i >> size;
+                const unsigned src = (opc & 3) == 1 ? 2 * k : (k & 1) * lanes + (k & ~1u);
+                control[i] = static_cast<std::uint8_t>(((src + second) << size) | (i & ((1u << size) - 1)));
+                control[i + 8] = 0x80;
+            }
+            v.op(op::punpcklqdq, d, n, ms);
+            v.pshufb(d, d, bytes_const(control));
+        }
+        return 1;
+    }
     if (m_once) {
         switch (opc & 3) {
         case 3: v.op(second ? kUnpackHi[size] : kUnpackLo[size], d, n, ms); break;   // ZIP1 / ZIP2
@@ -412,58 +438,21 @@ unsigned emit_permute(EmitContext& ctx, std::uint32_t w) {
         return 1;
     }
     switch (opc & 3) {
-    case 3:   // ZIP1 / ZIP2
-        if (q) {
-            v.op(second ? kUnpackHi[size] : kUnpackLo[size], d, n, m);
+    case 1: {   // UZP1 / UZP2 (B/H)
+        const Xmm a = v.temp();
+        const Xmm b = v.temp();
+        if (second) {
+            if (size == 0) { v.psrlw(a, n, 8); v.psrlw(b, m, 8); }
+            else { v.psrld(a, n, 16); v.psrld(b, m, 16); }
         } else {
-            v.op(kUnpackLo[size], d, n, m);
-            if (second) v.psrldq(d, d, 8);
-            else v.movq(d, d);
+            const Const128 mask = size == 0 ? splat16(0x00ff) : splat32(0xffff);
+            v.op(op::pand, a, n, mask);
+            v.op(op::pand, b, m, mask);
         }
+        v.op(size == 0 ? op::packuswb : op::packusdw, d, a, b);
         return 1;
-    case 1:   // UZP1 / UZP2
-        if (q) {
-            switch (size) {
-            case 0: case 1: {
-                const Xmm a = v.temp();
-                const Xmm b = v.temp();
-                if (second) {
-                    if (size == 0) { v.psrlw(a, n, 8); v.psrlw(b, m, 8); }
-                    else { v.psrld(a, n, 16); v.psrld(b, m, 16); }
-                } else {
-                    const Const128 mask = size == 0 ? splat16(0x00ff) : splat32(0xffff);
-                    v.op(op::pand, a, n, mask);
-                    v.op(op::pand, b, m, mask);
-                }
-                v.op(size == 0 ? op::packuswb : op::packusdw, d, a, b);
-                break;
-            }
-            case 2: v.op_imm(op::shufps, d, n, m, second ? 0xdd : 0x88); break;
-            default: v.op(second ? op::punpckhqdq : op::punpcklqdq, d, n, m); break;
-            }
-        } else {
-            if (size == 2) {
-                v.op(op::punpckldq, d, n, m);
-                if (second) v.psrldq(d, d, 8);
-                else v.movq(d, d);
-            } else {
-                static const Const128 sel[2][2] = {
-                    {bytes_const({0, 2, 4, 6, 8, 10, 12, 14, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80}),
-                     bytes_const({1, 3, 5, 7, 9, 11, 13, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80})},
-                    {bytes_const({0, 1, 4, 5, 8, 9, 12, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80}),
-                     bytes_const({2, 3, 6, 7, 10, 11, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80})},
-                };
-                const Xmm t = v.temp();
-                v.op(op::punpcklqdq, t, n, m);
-                v.pshufb(d, t, sel[size][second]);
-            }
-        }
-        return 1;
+    }
     case 2: {   // TRN1 / TRN2
-        if (size == 3) {
-            v.op(second ? op::punpckhqdq : op::punpcklqdq, d, n, m);
-            return 1;
-        }
         const Xmm t = v.temp();
         if (size == 0) {
             const Xmm u = v.temp();
@@ -494,7 +483,6 @@ unsigned emit_permute(EmitContext& ctx, std::uint32_t w) {
                 else v.op_imm(op::pblendw, d, t, m, 0xcc);
             }
         }
-        v.finish(d, q);
         return 1;
     }
     default: return 0;
@@ -527,13 +515,13 @@ unsigned emit_extract(EmitContext& ctx, std::uint32_t w) {
         return 1;
     }
     const Xmm n = in_reg(ctx, ns);
-    const Xmm m = rm == rn ? n : ctx.read_vec(rm);
+    const Src m = rm == rn ? Src{n, {}, false, rm} : source(ctx, rm);
     const Xmm d = ctx.write_vec(rd);
     std::uint8_t c[16];
-    for (unsigned i = 0; i < 16; ++i) c[i] = i < 8 ? static_cast<std::uint8_t>(imm4 + i) : 0x80;
-    const Xmm t = v.temp();
-    v.op(op::punpcklqdq, t, n, m);
-    v.pshufb(d, t, bytes_const(c));
+    for (unsigned i = 0; i < 16; ++i)
+        c[i] = i < 8 ? static_cast<std::uint8_t>((imm4 + i) & (rm == rn ? 7 : 15)) : 0x80;
+    if (rm != rn) v.op(op::punpcklqdq, d, n, m);
+    v.pshufb(d, rm == rn ? n : d, bytes_const(c));
     return 1;
 }
 

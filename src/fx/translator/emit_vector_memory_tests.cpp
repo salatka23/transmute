@@ -219,7 +219,118 @@ LONG CALLBACK struct_fault_handler(EXCEPTION_POINTERS* info) {
     DWORD old = 0;
     return VirtualProtect(page, 4096, PAGE_READWRITE, &old) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
+
+// Expose one deferred destination to the emitter. The standard test contexts
+// conservatively report every vector as pinned, even when they stage writes.
+class DeferredLoad final : public EmitContext {
+public:
+    DeferredLoad(EmitContext& base, unsigned deferred) : base_(base), deferred_(deferred) {}
+    x64::Assembler& as() override { return base_.as(); }
+    std::uint64_t pc() const override { return base_.pc(); }
+    x64::Gp read_gpr(unsigned i, bool sp) override { return base_.read_gpr(i, sp); }
+    x64::Gp write_gpr(unsigned i, bool sp) override { return base_.write_gpr(i, sp); }
+    x64::Gp copy_gpr(unsigned i, bool sp) override { return base_.copy_gpr(i, sp); }
+    x64::Gp temp_gpr() override { ++gprs; return base_.temp_gpr(); }
+    x64::Xmm read_vec(unsigned i) override { return base_.read_vec(i); }
+    x64::Xmm write_vec(unsigned i) override { return base_.write_vec(i); }
+    x64::Xmm temp_vec() override { ++temps; return base_.temp_vec(); }
+    bool vec_write_deferred(unsigned i) const override { return i == deferred_; }
+    void clobber_host_flags() override { base_.clobber_host_flags(); }
+    void set_flags(FlagsProducer p) override { base_.set_flags(p); }
+    void set_nzcv(x64::Gp v) override { base_.set_nzcv(v); }
+    x64::Gp get_nzcv() override { return base_.get_nzcv(); }
+    x64::Cond condition(unsigned c) override { return base_.condition(c); }
+    void mark_may_fault() override { ++marks; base_.mark_may_fault(); }
+    x64::Gp call_helper(unsigned id, std::initializer_list<HelperArg> args, HelperEffects effects) override {
+        return base_.call_helper(id, args, effects);
+    }
+    unsigned gprs{}, temps{}, marks{};
+private:
+    EmitContext& base_;
+    unsigned deferred_;
+};
+
+template <unsigned Deferred>
+unsigned emit_deferred(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    DeferredLoad load(ctx, Deferred);
+    const unsigned n = emit_vector_memory(load, words);
+    FX_CHECK_EQ(load.temps, 0u);
+    if (neon::features().avx2) FX_CHECK_EQ(load.gprs, 0u);
+    FX_CHECK_EQ(load.marks, (words.front() & 0x20000000u) ? 2u : 4u);
+    return n;
+}
+
+unsigned emit_structure(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    DeferredLoad load(ctx, 32);
+    const unsigned n = emit_vector_memory(load, words);
+    FX_CHECK(load.temps <= 1);
+    return n;
+}
 } // namespace
+
+FX_TEST(vector_load_deferred_endpoints_and_faults) {
+    // V30 and V1 are the endpoints (structures wrap through V31 and V0).
+    // Protect either page in turn, then resume and check the whole state,
+    // including the post-index update and all unaffected lanes.
+    struct Allocation {
+        std::uint8_t* pages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        void* handler = AddVectoredExceptionHandler(1, struct_fault_handler);
+        ~Allocation() {
+            g_struct_fault.pages = nullptr;
+            if (handler) RemoveVectoredExceptionHandler(handler);
+            if (pages) VirtualFree(pages, 0, MEM_RELEASE);
+            neon_set_feature_level(-1);
+        }
+    } mem;
+    FX_REQUIRE(mem.pages && mem.handler);
+    for (unsigned i = 0; i < 8192; ++i) mem.pages[i] = static_cast<std::uint8_t>(i * 43 + 17);
+    struct Load { std::uint32_t word; unsigned bytes; };
+    const Load loads[] = {
+        {0x2cc1043eu, 8}, {0x6cc1043eu, 16}, {0xacc1043eu, 32},   // LDP S/D/Q
+        {0x4cdf203eu, 64}, {0x0cdf203eu, 32},                     // LD1 x4
+        {0x4dffe03eu, 4}, {0x0dffe43eu, 8}, {0x4dffe83eu, 16}, {0x4dffec3eu, 32},   // LD4R
+        {0x4dff3c3eu, 4}, {0x4dff783eu, 8}, {0x4dffb03eu, 16}, {0x4dffa43eu, 32},   // LD4 lane
+    };
+    for (const int level : levels()) {
+        neon_set_feature_level(level);
+        for (const auto [word, bytes] : loads)
+            for (const auto family : {emit_vector_memory, emit_deferred<30>, emit_deferred<1>})
+                for (const unsigned closed : {0u, 1u})
+                    for (const unsigned before : {1u, bytes / 2, bytes - 1}) {
+                        auto start = special_context(word + before, 2);
+                        start.x[1] = reinterpret_cast<std::uint64_t>(mem.pages) + 4096 - before;
+                        auto expected = start, actual = start;
+                        FX_REQUIRE(testing::oracle_step(expected, word));
+                        g_struct_fault = {mem.pages, closed, &actual, start, 0, false, std::vector<std::uint8_t>(4096)};
+                        DWORD old;
+                        FX_REQUIRE(VirtualProtect(mem.pages + closed * 4096, 4096, PAGE_NOACCESS, &old));
+                        FX_REQUIRE(run(actual, family, std::span(&word, 1)));
+                        g_struct_fault.pages = nullptr;
+                        FX_REQUIRE(g_struct_fault.hits == 1 && g_struct_fault.registers_kept);
+                        FX_REQUIRE(testing::compare_contexts(expected, actual, "deferred load fault"));
+                    }
+    }
+}
+
+FX_TEST(vector_ld3_ld4_in_place_transpose) {
+    fill_buffer(67);
+    for (const auto op : {0x4c404000u, 0x4c404400u, 0x4c400000u, 0x4c400400u, 0x4c400800u})
+        for (unsigned rt : {0u, 28u, 29u, 30u, 31u}) {
+            const auto word = op | (1u << 5) | rt;
+            FX_REQUIRE(run_one(word, memory_context(word, 1, rt % 7), "LD3/LD4 transpose"));
+        }
+}
+
+FX_TEST(vector_interleaved_single_scratch) {
+    fill_buffer(68);
+    for (const auto op : {0x0c408000u, 0x0c408400u, 0x0c408800u, 0x4c408000u, 0x4c408400u, 0x4c408800u,
+                          0x4c408c00u, 0x4c404c00u, 0x4c400c00u, 0x4c004c00u, 0x4c000c00u})
+        for (const unsigned rt : {0u, 29u, 30u, 31u}) {
+            const auto word = op | (1u << 5) | rt;
+            const auto ctx = memory_context(word, 1, rt % 7);
+            FX_REQUIRE(check(emit_structure, ctx, word, "interleave scratch", whole()) == Outcome::ok);
+        }
+}
 
 // Every first register (30 and 31 wrap to v0/v1), base form and post-index,
 // aligned and not, in both lowerings.

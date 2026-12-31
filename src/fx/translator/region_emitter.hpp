@@ -241,6 +241,7 @@ private:
         x64::Label slots{};             // ic_miss: the entries' slots (emit_inline_cache_slots)
         bool two_entries{};             // ic_miss
         std::uint32_t skip_field{};     // flags_exit: its jmp A's rel32 offset
+        std::int32_t resume{-1};        // direct_exit: PlanInst::resume of the branch
         // Tier 2: pins lent to the register cache where the stub's code
         // starts (exits reload lent convention registers; edge stubs go from
         // this to the target's lent set). 0 in the boundary state.
@@ -267,6 +268,14 @@ private:
     static constexpr std::uint32_t kVolatileGprs = 0x0f07u;   // r8-r11, rcx, rdx, rax
     static constexpr std::uint32_t kCacheGprs = kVolatileGprs | (1u << 12) | (1u << 14);
     Gp alloc();
+    // alloc()/alloc_vec() for a value guest register `g` keeps: the host the
+    // next merge point on this path expects it in, if that costs nothing.
+    Gp alloc_for(unsigned g);
+    x64::Xmm alloc_vec_for(unsigned v);
+    std::int32_t merge_host(unsigned g, bool vec);
+    struct CacheSnapshot;
+    const CacheSnapshot* merge_state();
+    std::int32_t merge_from_{-1}, merge_until_{-1}, merge_target_{-1};   // merge_host: the path's scan
     [[nodiscard]] std::uint64_t evict_cost(unsigned g, bool dirty, bool vec, std::uint32_t stamp);
     void batch_next_use(bool vec, std::uint32_t current_reads);
     [[nodiscard]] std::uint32_t loop_invariants(bool vec) const;
@@ -547,6 +556,7 @@ private:
     void jump_to(std::int32_t target, std::uint64_t target_pc);
     void cond_branch(Cond c, std::int32_t taken, std::uint64_t taken_pc, std::int32_t fall, std::uint64_t fall_pc);
     void rsb_push(std::uint64_t return_pc, std::int32_t continuation, Gp ret_reg = Gp::rdx, bool preserve_flags = true);
+    void predict_resume(std::int32_t resume);
 
     // ---- core emitters (emit_integer.cpp) --------------------------------------
     void e_add_sub_imm(const Inst& d);
@@ -681,6 +691,7 @@ private:
     void e_test_branch(const PlanInst& pi);
     void e_call(const PlanInst& pi);
     void e_indirect(const PlanInst& pi);
+    void e_checked_return(const PlanInst& pi);
     void emit_indirect_jump();   // target in rcx, state flushed
     unsigned inline_cache_entries(const PlanInst& pi) const;
     void emit_inline_cache(unsigned entries);    // BR/BLR: target in rcx, state flushed
@@ -778,6 +789,12 @@ private:
     // Reaching definitions of V`vec` at insts[index] (at most kMaxDefs), false if unknown.
     static constexpr unsigned kMaxDefs = 16;
     bool reaching_defs(std::int32_t index, unsigned vec, std::int32_t* defs, unsigned& count);
+    void build_preds();                   // s_.pred_* (once per emitter)
+    bool preds_built_{};
+    // True if every definition of Xg that reaches insts[index] (over all paths,
+    // loops included) leaves bits 63..`bits` zero.
+    bool zero_extended(std::int32_t index, unsigned g, unsigned bits);
+    std::int32_t zero_extended_budget_{1 << 16};   // instructions still to visit, per region
     static x64::Mem fact_flag(unsigned flag);
     bool facts_on_{};
     bool facts_helper_{};                 // a state-writing helper call was emitted (flags are not trusted then)
@@ -1003,6 +1020,13 @@ private:
     static bool reconcile_needs_code(const CacheSnapshot& from, const CacheSnapshot& to, std::uint64_t dead = 0);
     void decide_entry(std::int32_t target, bool with_current);
     void merge_entry(std::int32_t target, bool with_current, CacheSnapshot& e);
+    // One edge into a merge point outside every loop: its cache, and whether
+    // code on it needs a stub of its own (a taken branch; `code`: it has one).
+    struct MergeEdge {
+        const CacheSnapshot* state;
+        bool stub, code;
+    };
+    void merge_values(std::int32_t target, std::vector<MergeEdge>& edges, bool vec, RegCache& e) const;
     [[nodiscard]] bool is_pending_target(std::int32_t target) const;
     x64::Label pending_edge(std::int32_t target, std::int32_t from, FlagsState state);
     void reconcile(const CacheSnapshot& e, bool keep_rest, std::uint64_t dead = 0);

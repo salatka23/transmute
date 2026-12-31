@@ -991,6 +991,12 @@ unsigned emit_three_same(EmitContext& ctx, std::uint32_t w) {
         case 0x10: o = u ? kSub[size] : kAdd[size]; comm = !u; break;
         case 0x11: if (u) o = kCmpEq[size]; break;
         case 0x13: if (!u && (size == 1 || size == 2)) o = size == 1 ? op::pmullw : op::pmulld; break;
+        case 0x17:   // ADDP: concatenation of horizontal sums is ordered.
+            if (q && (size == 1 || size == 2)) {
+                o = size == 1 ? op::phaddw : op::phaddd;
+                comm = false;
+            }
+            break;
         default: break;
         }
         if (o.opcode != 0) {
@@ -1002,6 +1008,31 @@ unsigned emit_three_same(EmitContext& ctx, std::uint32_t w) {
             const auto ops = swap ? bin_operands(ctx, m, n, comm) : bin_operands(ctx, n, m, comm);
             const Xmm d = ctx.write_vec(rd);
             v.op(o, d, ops.first, ops.second, comm);
+            if (!upper_zero) v.finish(d, q);
+            return 1;
+        }
+        if (opc == 0x07 && size < 3) {   // CMGE / CMHS: max(n, m) == n
+            const Xmm n = ctx.read_vec(rn);
+            const Src m = rm == rn ? Src{n, {}, false, rm} : source(ctx, rm);
+            const Xmm d = ctx.write_vec(rd);
+            const Xmm t = d == n ? v.temp() : d;
+            v.op(u ? kMaxU[size] : kMaxS[size], t, n, m, true);
+            v.op(kCmpEq[size], d, t, n, true);
+            v.finish(d, q);
+            return 1;
+        }
+        if (opc == 0x12 && size > 0) {   // MLA / MLS .H and .S
+            const Xmm acc = ctx.read_vec(rd);
+            const Src a{acc, {}, false, rd};
+            const Src n = rn == rd ? a : source(ctx, rn);
+            const Src m = rm == rd ? a : rm == rn ? n : source(ctx, rm);
+            const auto ops = bin_operands(ctx, n, m, true);
+            const bool upper_zero = !q && zero_above_64(ctx, rd) &&
+                                    (zero_above_64(ctx, rn) || zero_above_64(ctx, rm));
+            const Xmm d = ctx.write_vec(rd);
+            const Xmm product = d == acc || (!v.avx && u) ? v.temp() : d;
+            v.op(size == 1 ? op::pmullw : op::pmulld, product, ops.first, ops.second, true);
+            v.op(u ? kSub[size] : kAdd[size], d, acc, product, !u);
             if (!upper_zero) v.finish(d, q);
             return 1;
         }
@@ -1691,8 +1722,8 @@ unsigned emit_indexed(EmitContext& ctx, std::uint32_t w) {
         const Xmm n = ctx.read_vec(rn);
         const Xmm dold = acc ? (rd == rn ? n : ctx.read_vec(rd)) : Xmm{};
         const Xmm d = ctx.write_vec(rd);
-        const Xmm t = v.temp();
         const bool long_mul = opc == 0xa || opc == 0x2 || opc == 0x6;
+        const Xmm t = long_mul || acc ? v.temp() : Xmm{};
         if (long_mul) {   // SMULL/SMLAL/SMLSL by an even element: the word holds (e, e_next)
             if (q) v.op(op::punpckhwd, t, n, splat32(0));
             else v.un(kZext[1], t, n);
@@ -1736,10 +1767,10 @@ unsigned emit_indexed(EmitContext& ctx, std::uint32_t w) {
     switch (opc) {
     case 0x8: mul(v, size, d, n, m); break;
     case 0x0: case 0x4: {
-        const Xmm t = v.temp();
-        mul(v, size, t, n, m);
-        if (opc == 0x0) v.op(kAdd[size], d, dold, t, true);
-        else v.op(kSub[size], d, dold, t);
+        // The broadcast is dead after the product.
+        mul(v, size, m, n, m);
+        if (opc == 0x0) v.op(kAdd[size], d, dold, m, true);
+        else v.op(kSub[size], d, dold, m);
         break;
     }
     case 0xa: case 0x2: case 0x6: {

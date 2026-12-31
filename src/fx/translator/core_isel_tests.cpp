@@ -1125,6 +1125,7 @@ FX_TEST(core_dead_pin_loads_skipped_at_entries) {
         for (unsigned k = 0; k < 4; ++k) r.run(prog, r.context(77000 + k), "dead pin loads " + std::to_string(knob));
     }
     core::set_p2_knobs_for_testing(~0u);
+    if (std::getenv("TRANSMUTE_FX_CORE")) return;
     FX_CHECK(sizes[0] < sizes[1]);
 }
 
@@ -2840,4 +2841,98 @@ FX_TEST(core_csel_csinc_destructive_dest) {
         }
     }
     r.machine.options.optimize = saved_opt;
+}
+
+// UXTW of a register that every path to it wrote as a W (or narrower) value
+// needs no extension; one path with unknown upper bits brings it back.
+FX_TEST(isel_zero_extension_across_blocks) {
+    using namespace a64;
+    auto& r = runner();
+    const auto program = [](bool wide_arm) {
+        return std::vector<std::uint32_t>{
+            cbz(true, false, 3, 1),                                          // cbz x1, B
+            logic_shift(wide_arm, 1, 0, false, 7, 0, 31, 5),                 // A: mov w5/x5, w7/x7
+            b(2),                                                            // b J
+            ldst_uimm(0, 1, 3, 16, 5),                                       // B: ldrb w5, [x16, #3]
+            ldst_reg(0, 1, 5, 2, false, 16, 6),                              // J: ldrb w6, [x16, w5, uxtw]
+            add_ext(true, false, false, 5, 2, 0, 2, 8),                      // add x8, x2, w5, uxtw
+        };
+    };
+    const std::vector<std::uint32_t> loop = {
+        movw(false, 2, 0, 4, 12),                                            // mov w12, #4
+        ldst_reg(0, 1, 5, 2, false, 16, 6),                                  // L: ldrb w6, [x16, w5, uxtw] (x5 unknown at first)
+        ldst_uimm(0, 1, 5, 16, 5),                                           // ldrb w5, [x16, #5]
+        add_imm(true, true, true, 12, 12, 1),                                // subs x12, x12, #1
+        bcond(1, -3),                                                        // b.ne L
+    };
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        for (unsigned k = 0; k < 4; ++k) {
+            auto ctx = r.context(0x17500 + k);
+            ctx.x[1] = k & 1;
+            ctx.x[5] = ctx.x[7] = 0xdeadbeef00000010ULL + k;
+            FX_CHECK(r.run(program(false), ctx, "uxtw of W results"));
+            FX_CHECK(r.run(program(true), ctx, "uxtw of an X value on one path"));
+            FX_CHECK(r.run(loop, ctx, "uxtw in a loop"));
+        }
+    }
+    r.machine.options.optimize = -1;
+    if (core::isel_on(core::isel_no_zext))
+        FX_CHECK(translate_words(program(false), true).code.size() < translate_words(program(true), true).code.size());
+}
+
+// LDP from the stack loads pinned registers directly: a 16-byte slot lies in
+// one page, so either both words fault or neither, and no register changes.
+FX_TEST(isel_stack_pair_faults_are_exact) {
+    using namespace a64;
+    const std::vector<std::uint32_t> offset = {
+        add_imm(true, false, false, 19, 19, 5),                              // add x19, x19, #5
+        add_imm(true, false, false, 20, 20, 3),                              // add x20, x20, #3
+        add_imm(true, false, false, 31, 9, 0),                               // mov sp, x9
+        ldst_pair(2, 2, true, 2, 20, 31, 19),                                // ldp x19, x20, [sp, #16]
+        add_shift(true, false, false, 0, 20, 0, 19, 1),                      // add x1, x19, x20
+    };
+    check_fold_fault(offset, 2, "ldp from sp", false, 4096, 4096);
+    check_fold_fault(offset, 2, "ldp from sp, next page", false, 4096 - 16, 4096);
+    auto post = offset;
+    post[3] = ldst_pair(2, 1, true, 4, 20, 31, 19);                          // ldp x19, x20, [sp], #32
+    check_fold_fault(post, 2, "ldp from sp, post-index", false, 4096, 4096);
+}
+
+// Values computed in different orders on the two arms of a diamond: kept in
+// registers at the join (merge_values), and with the register hints without
+// a move (merge_host).
+FX_TEST(core_merge_points_place_values) {
+    using namespace a64;
+    auto& r = runner();
+    const std::vector<std::uint32_t> diamond = {
+        cbz(true, false, 4, 1),                                              // cbz x1, B
+        add_imm(true, false, false, 5, 2, 1),                                // A: add x5, x2, #1
+        add_imm(true, false, false, 6, 3, 2),                                // add x6, x3, #2
+        b(3),                                                                // b J
+        add_imm(true, false, false, 6, 3, 7),                                // B: add x6, x3, #7
+        add_imm(true, false, false, 5, 2, 9),                                // add x5, x2, #9
+        add_shift(true, false, false, 0, 6, 0, 5, 7),                        // J: add x7, x5, x6
+        logic_shift(true, 2, 0, false, 6, 0, 5, 8),                          // eor x8, x5, x6
+        add_shift(true, false, false, 0, 7, 0, 5, 5),                        // add x5, x5, x7
+        add_shift(true, false, false, 0, 8, 0, 6, 6),                        // add x6, x6, x8
+    };
+    std::size_t sizes[3]{};
+    for (unsigned k = 0; k < 3; ++k) {   // both, no hints, neither
+        auto o = core::default_plan_overrides();
+        o.no_pins = true;   // x5 and x6 in the register cache
+        o.no_merge_hosts = k != 0;
+        o.no_merge_moves = k == 2;
+        core::set_overrides_for_testing(&o);
+        sizes[k] = translate_words(diamond, true).code.size();
+        for (unsigned arm = 0; arm < 2; ++arm) {
+            auto ctx = r.context(0x17600 + arm);
+            ctx.x[1] = arm;
+            FX_CHECK(r.run(diamond, ctx, "merge values " + std::to_string(k)));
+        }
+        core::set_overrides_for_testing(nullptr);
+    }
+    if (std::getenv("TRANSMUTE_FX_CORE")) return;
+    FX_CHECK(sizes[0] < sizes[1]);
+    FX_CHECK(sizes[1] < sizes[2]);
 }

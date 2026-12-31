@@ -206,7 +206,7 @@ public:
     // ModRM/displacement (needed for rip-relative operands).
     FX_X64_INLINE void emit_rm(std::uint8_t prefix, bool w, std::initializer_list<std::uint8_t> opcode,
                                unsigned reg, const Mem& m, unsigned imm_bytes = 0, bool byte_reg = false) {
-        ensure(opcode.size() + 2);
+        ensure(opcode.size() + 2 + 5);   // prefix, REX, and fast ModRM + disp32
         std::uint8_t* p = bytes_.data() + size_;
         if (prefix != 0) *p++ = prefix;
         const bool force = byte_reg && reg >= 4 && reg < 8;
@@ -215,33 +215,32 @@ public:
                                                   (((idx >> 3) & 1) << 1) | ((base >> 3) & 1));
         if (rv != 0x40 || force) *p++ = rv;
         for (auto b : opcode) *p++ = b;
-        size_ = static_cast<std::size_t>(p - bytes_.data());
-        modrm_mem(reg, m, imm_bytes);
+        modrm_mem(p, reg, m, imm_bytes);
     }
     // Legacy SSE with optional REX.W and raw register numbers (GPR or XMM).
     void sse_raw(SseOp op, bool w, unsigned reg, unsigned rm) {
-        if (op.prefix != 0) db(op.prefix);
-        rex(w, reg, 0, rm, false);
-        sse_opcode(op);
-        db(static_cast<std::uint8_t>(0xc0 | ((reg & 7) << 3) | (rm & 7)));
+        ensure(6);   // prefix, REX, up to three opcode bytes, ModRM
+        auto* p = sse_opcode(op, w, reg, 0, rm);
+        *p++ = static_cast<std::uint8_t>(0xc0 | ((reg & 7) << 3) | (rm & 7));
+        size_ = static_cast<std::size_t>(p - bytes_.data());
     }
     void sse_raw(SseOp op, bool w, unsigned reg, const Mem& m, unsigned imm_bytes = 0) {
-        if (op.prefix != 0) db(op.prefix);
-        rex(w, reg, mem_index(m), mem_base(m), false);
-        sse_opcode(op);
-        modrm_mem(reg, m, imm_bytes);
+        ensure(5 + 5);
+        auto* p = sse_opcode(op, w, reg, mem_index(m), mem_base(m));
+        modrm_mem(p, reg, m, imm_bytes);
     }
     // VEX forms with raw register numbers. `vvvv` is the extra source (0 if unused).
     void vex_rr(VexOp op, bool l256, unsigned reg, unsigned vvvv, unsigned rm) {
-        vex_prefix(op, l256, reg, vvvv, 0, rm);
-        db(op.opcode);
-        db(static_cast<std::uint8_t>(0xc0 | ((reg & 7) << 3) | (rm & 7)));
+        ensure(5);   // up to three VEX bytes, opcode, ModRM
+        auto* p = vex_opcode(op, l256, reg, vvvv, 0, rm);
+        *p++ = static_cast<std::uint8_t>(0xc0 | ((reg & 7) << 3) | (rm & 7));
+        size_ = static_cast<std::size_t>(p - bytes_.data());
     }
     void vex_rm(VexOp op, bool l256, unsigned reg, unsigned vvvv, const Mem& m,
                 unsigned imm_bytes = 0) {
-        vex_prefix(op, l256, reg, vvvv, mem_index(m), mem_base(m));
-        db(op.opcode);
-        modrm_mem(reg, m, imm_bytes);
+        ensure(4 + 5);
+        auto* p = vex_opcode(op, l256, reg, vvvv, mem_index(m), mem_base(m));
+        modrm_mem(p, reg, m, imm_bytes);
     }
 
     // ---- integer moves -----------------------------------------------------
@@ -671,26 +670,34 @@ private:
                                                      (((index >> 3) & 1) << 1) | ((base >> 3) & 1));
         if (value != 0x40 || force) db(value);
     }
-    FX_X64_INLINE void sse_opcode(SseOp op) {
-        ensure(3);
+    // The caller reserves the entire instruction up through the fast ModRM
+    // path. Advance a local cursor and commit size_ once per instruction.
+    FX_X64_INLINE std::uint8_t* sse_opcode(SseOp op, bool w, unsigned reg, unsigned index, unsigned base) {
         std::uint8_t* p = bytes_.data() + size_;
+        if (op.prefix != 0) *p++ = op.prefix;
+        const auto rv = static_cast<std::uint8_t>(0x40 | (w ? 8 : 0) | (((reg >> 3) & 1) << 2) |
+                                                 (((index >> 3) & 1) << 1) | ((base >> 3) & 1));
+        if (rv != 0x40) *p++ = rv;
         *p++ = 0x0f;
         if (op.map == 2) *p++ = 0x38;
         else if (op.map == 3) *p++ = 0x3a;
         *p++ = op.opcode;
-        size_ = static_cast<std::size_t>(p - bytes_.data());
+        return p;
     }
-    void vex_prefix(VexOp op, bool l256, unsigned reg, unsigned vvvv, unsigned index, unsigned base) {
+    FX_X64_INLINE std::uint8_t* vex_opcode(VexOp op, bool l256, unsigned reg, unsigned vvvv, unsigned index, unsigned base) {
+        std::uint8_t* p = bytes_.data() + size_;
         const unsigned r = (~reg >> 3) & 1, x = (~index >> 3) & 1, b = (~base >> 3) & 1;
         const unsigned v = (~vvvv) & 15;
         if (op.map == 1 && !op.w && x == 1 && b == 1) {
-            db(0xc5);
-            db(static_cast<std::uint8_t>((r << 7) | (v << 3) | ((l256 ? 1 : 0) << 2) | op.pp));
+            *p++ = 0xc5;
+            *p++ = static_cast<std::uint8_t>((r << 7) | (v << 3) | ((l256 ? 1 : 0) << 2) | op.pp);
         } else {
-            db(0xc4);
-            db(static_cast<std::uint8_t>((r << 7) | (x << 6) | (b << 5) | op.map));
-            db(static_cast<std::uint8_t>(((op.w ? 1 : 0) << 7) | (v << 3) | ((l256 ? 1 : 0) << 2) | op.pp));
+            *p++ = 0xc4;
+            *p++ = static_cast<std::uint8_t>((r << 7) | (x << 6) | (b << 5) | op.map);
+            *p++ = static_cast<std::uint8_t>(((op.w ? 1 : 0) << 7) | (v << 3) | ((l256 ? 1 : 0) << 2) | op.pp);
         }
+        *p++ = op.opcode;
+        return p;
     }
     static unsigned scale_bits(unsigned scale) {
         switch (scale) {
@@ -698,30 +705,28 @@ private:
         default: throw std::logic_error("x64 scale must be 1, 2, 4 or 8");
         }
     }
-    FX_X64_INLINE void modrm_mem(unsigned reg, const Mem& m, unsigned imm_bytes) {
+    FX_X64_INLINE void modrm_mem(std::uint8_t* p, unsigned reg, const Mem& m, unsigned imm_bytes) {
         reg &= 7;
         // Fast path for [base + disp] without SIB or label (~95% of translator operands).
         if (m.label == kNoLabel && m.base != Gp::none && m.index == Gp::none) {
             const unsigned b = id(m.base) & 7;
             if (b != 4) {
-                ensure(5);
-                std::uint8_t* p = bytes_.data() + size_;
                 if (m.disp == 0 && b != 5) {
-                    p[0] = static_cast<std::uint8_t>((reg << 3) | b);
-                    size_ += 1;
+                    *p++ = static_cast<std::uint8_t>((reg << 3) | b);
                 } else if (m.disp >= -128 && m.disp <= 127) {
-                    p[0] = static_cast<std::uint8_t>(0x40 | (reg << 3) | b);
-                    p[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(m.disp));
-                    size_ += 2;
+                    *p++ = static_cast<std::uint8_t>(0x40 | (reg << 3) | b);
+                    *p++ = static_cast<std::uint8_t>(static_cast<std::int8_t>(m.disp));
                 } else {
-                    p[0] = static_cast<std::uint8_t>(0x80 | (reg << 3) | b);
+                    *p++ = static_cast<std::uint8_t>(0x80 | (reg << 3) | b);
                     const auto d = static_cast<std::uint32_t>(m.disp);
-                    std::memcpy(p + 1, &d, 4);
-                    size_ += 5;
+                    std::memcpy(p, &d, 4);
+                    p += 4;
                 }
+                size_ = static_cast<std::size_t>(p - bytes_.data());
                 return;
             }
         }
+        size_ = static_cast<std::size_t>(p - bytes_.data());
         modrm_mem_slow(reg, m, imm_bytes);
     }
     void modrm_mem_slow(unsigned reg, const Mem& m, unsigned imm_bytes) {

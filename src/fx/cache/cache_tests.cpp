@@ -217,6 +217,31 @@ FX_TEST(cache_record_rejects_every_corruption) {
     FX_CHECK(out.empty());
 }
 
+FX_TEST(cache_install_record_pins_mapping_across_unload) {
+    TempDir dir(L"install");
+    start_session(dir);
+    FakeModule a(1u << 20, 1);
+    cache_module_loaded(a.info(kImageHash));
+    cache_store(make_region(a.base(), 0x1000, 40, 9));
+    cache_flush();
+    start_session(dir);
+    FakeModule b(a, 0);
+    cache_module_loaded(b.info(kImageHash));
+    const auto expected = make_region(b.base(), 0x1000, 40, 9);
+    fmt::InstallRecord hit;
+    TranslatedRegion fallback;
+    FX_REQUIRE(cache_lookup_for_install(expected.entries.back().guest_pc, hit, fallback));
+    FX_REQUIRE(hit.view.header && hit.owner);
+    FX_CHECK(fallback.code.empty() && fallback.entries.empty());
+    FX_CHECK_EQ(hit.base, b.base());
+    cache_module_unloaded(b.info(kImageHash));
+    TranslatedRegion got;
+    fmt::rebuild_region(hit.view, hit.base, got);
+    FX_CHECK(regions_equal(got, expected));
+    FX_CHECK(!cache_lookup_for_install(expected.guest_start, hit, fallback));
+    FX_CHECK(!hit.view.header && !hit.owner);
+}
+
 FX_TEST(cache_round_trip_relocated_module) {
     TempDir dir(L"roundtrip");
     start_session(dir);

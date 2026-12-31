@@ -344,6 +344,41 @@ constexpr std::uint32_t bic_16b(unsigned d, unsigned n, unsigned m) { return 0x4
 
 } // namespace
 
+FX_TEST(neon_fusion_copy_update) {
+    KnobGuard guard;
+    neon::neon_set_knobs_for_testing(0);
+    neon_set_feature_level(2);
+    if (!neon::features().avx2) return;
+    const std::uint32_t mov = orr_16b(4, 5, 5);
+    const std::uint32_t bsl = 0x6e601c00u | (7u << 16) | (6u << 5) | 4;
+    const std::uint32_t select[] = {mov, bsl};
+    const Facts mask{.lanes = 1u << 5, .keeps_flags = true};
+    FX_CHECK_EQ(consumed_with(select, {}), 1u);   // no proof of full lane masks
+    for (const auto& words : {std::array{orr_16b(4, 5, 3), bsl}, std::array{mov, bsl ^ (2u << 5)},
+                              std::array{mov, bsl ^ (3u << 16)}, std::array{mov, bsl ^ 1u}})
+        FX_CHECK_EQ(consumed_with(words, mask), 1u);
+
+    // Interleaving the upper halves overwrites V5. The low halves must
+    // both come from the original pair.
+    const std::uint32_t zip = 0x4ec07800u | (7u << 16) | (5u << 5) | 5;
+    const std::uint32_t ins = 0x6e180400u | (7u << 5) | 4;
+    const std::uint32_t both[] = {mov, zip, ins};
+    FX_CHECK_EQ(consumed(std::span(both).first(2)), 1u);
+    for (unsigned m : {4u, 5u}) {
+        const std::uint32_t alias[] = {mov, zip ^ ((7u ^ m) << 16), ins ^ ((7u ^ m) << 5)};
+        FX_CHECK_EQ(consumed(alias), 1u);
+    }
+    for (unsigned bits = 0; bits < 16; ++bits) {
+        auto ctx = special_context(bits + 77, 2);
+        for (unsigned i = 0; i < 4; ++i) set_lane(ctx, 5, i, (bits >> i) & 1u ? ~0u : 0u);
+        if (!check_facts(ctx, select, mask, "copy + BSL", true)) return;
+        if (!check_facts(ctx, both, {.keeps_flags = true}, "copy + ZIP2 + INS", true)) return;
+    }
+    neon_set_feature_level(0);
+    FX_CHECK_EQ(consumed_with(select, mask), 1u);
+    FX_CHECK_EQ(consumed(both), 1u);
+}
+
 // AND|BIC|USHR; USHL; ADDV [; FMOV] with each instruction writing its own
 // register: fused only when the intermediate ones are dead.
 FX_TEST(neon_fusion_movemask_split_registers) {

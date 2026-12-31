@@ -358,12 +358,12 @@ bool f2i_vector(FpEmit& e, const Inst& in) {
             e.as.jcc(Cond::ne, cold);
         } else if (guard.jrcxz) {
             const auto ok = e.as.new_label();
-            e.as.movmskps(Gp::rcx, T[0]);
+            e.movmskps(Gp::rcx, T[0]);
             e.as.jrcxz_short(ok);
             e.as.jmp(cold);
             e.as.bind(ok);
         } else {
-            e.as.movmskps(guard.reg, T[0]);
+            e.movmskps(guard.reg, T[0]);
             e.as.test(32, guard.reg, guard.reg);
             e.as.jcc(Cond::ne, cold);
         }
@@ -590,7 +590,9 @@ bool i2f_scalar(FpEmit& e, const Inst& in) {
         else e.movd(r, n);
         ibits = s.es;
     }
-    const Gp t = e.gtmp(), u = e.gtmp();
+    const bool zext = !in.gpr && fp_on(fp_old_cvt);
+    const Gp t = in.is_unsigned && (ibits == 64 || !zext) ? e.gtmp() : Gp::none;
+    const Gp u = in.is_unsigned && ibits == 64 ? e.gtmp() : Gp::none;
     const Xmm c = in.fbits ? e.tmp() : Xmm{};
     if (in.fbits) e.const_gpr();   // before internal labels
     const Xmm d = e.dest(in.rd);
@@ -599,7 +601,7 @@ bool i2f_scalar(FpEmit& e, const Inst& in) {
         e.cvtsi2s(dbl, d, r, ibits);
     } else {
         if (ibits == 64) e.ctx.clobber_host_flags();
-        cvt_u2f_scalar(e, dbl, d, r, ibits, t, u, !in.gpr && fp_on(fp_old_cvt));
+        cvt_u2f_scalar(e, dbl, d, r, ibits, t, u, zext);
     }
     if (in.fbits) {
         e.scalar_const(s.es, c, pow2_bits(s.es, -static_cast<int>(in.fbits)));
@@ -612,10 +614,20 @@ bool i2f_scalar(FpEmit& e, const Inst& in) {
 bool i2f_vector(FpEmit& e, const Inst& in) {
     const Shape s = in.sh;
     const unsigned w = s.width();
-    if (s.es == 32 && !in.is_unsigned && !in.fbits && s.q) {   // hot: one instruction
-        const Opnd n = e.src(in.rn);
+    if (s.es == 32 && !in.is_unsigned && ((!in.fbits && s.q) || fp_on(fp_old_cvt))) {
+        // Zero inactive lanes *before* rounding so they cannot set IXC.
+        // Conversion and power-of-two scaling preserve +0, hence no final
+        // MOVQ. A memory source can be narrowed by the load itself.
+        Opnd n = e.src(in.rn);
+        const bool narrow = !s.q && !e.zero_above(in.rn, 64);
         const Xmm d = e.dest(in.rd);
+        if (narrow) {
+            e.un(op::movq_xx, d, n);
+            n = Opnd::of(d);
+        }
         e.un(op::cvtdq2ps, d, n);
+        if (in.fbits)
+            e.op(op::mulps, d, d, Opnd::at(e.ksplat(32, pow2_bits(32, -static_cast<int>(in.fbits)))));
         return true;
     }
     Xmm x = e.vec(in.rn);
@@ -635,12 +647,17 @@ bool i2f_vector(FpEmit& e, const Inst& in) {
                 e.op(op::mulpd, d, d, Opnd::at(e.ksplat(64, pow2_bits(64, -static_cast<int>(in.fbits)))));
             return true;
         }
-        const Gp g0 = e.gtmp(), g1 = e.gtmp(), t = e.gtmp(), u = e.gtmp();
+        const Gp g0 = e.gtmp(), g1 = e.gtmp();
+        const Gp t = in.is_unsigned ? e.gtmp() : Gp::none;
+        const Gp u = in.is_unsigned ? e.gtmp() : Gp::none;
         const Xmm t0 = e.tmp(), t1 = e.tmp();
         const Xmm c = in.fbits ? e.tmp() : Xmm{};
         if (in.fbits) e.const_gpr();   // before internal labels
         e.movq(g0, x);
-        e.as.pextr(64, g1, x, 1);
+        if (e.avx()) {
+            e.as.vex_rr({1, 3, 0x16, true}, false, x64::id(x), 0, x64::id(g1));
+            e.as.db(1);
+        } else e.as.pextr(64, g1, x, 1);
         e.zero(t0);
         e.zero(t1);
         const Xmm d = e.dest(in.rd);
@@ -659,20 +676,10 @@ bool i2f_vector(FpEmit& e, const Inst& in) {
         }
         return true;
     }
-    if (!in.is_unsigned && !in.fbits && s.q) {   // hot: one instruction
-        const Xmm d = e.dest(in.rd);
-        e.un(op::cvtdq2ps, d, x);
-        return true;
-    }
     // 64-bit vector whose source is zero above bit 64: the upper lanes convert
     // to +0 (exactly, no flags), so neither the source nor the result needs
     // zeroing.
     const bool zsrc = !s.q && e.zero_above(in.rn, 64) && fp_on(fp_old_cvt);
-    if (zsrc && !in.is_unsigned && !in.fbits) {
-        const Xmm d = e.dest(in.rd);
-        e.un(op::cvtdq2ps, d, x);
-        return true;
-    }
     if (in.is_unsigned && !in.fbits && e.avx() && e.feat.fma && fp_on(fp_old_cvt)) {
         // u32 -> single: when every lane has bit 31 clear (< 2^31), vcvtdq2ps
         // is already bit-exact and FPSR-exact in every FPCR mode; lanes >= 2^31
@@ -692,12 +699,12 @@ bool i2f_vector(FpEmit& e, const Inst& in) {
             const auto cold = e.as.new_label(), done = e.as.new_label();
             if (guard.jrcxz) {
                 const auto ok = e.as.new_label();
-                e.as.movmskps(Gp::rcx, src);
+                e.movmskps(Gp::rcx, src);
                 e.as.jrcxz_short(ok);
                 e.as.jmp(cold);
                 e.as.bind(ok);
             } else {
-                e.as.movmskps(guard.reg, src);
+                e.movmskps(guard.reg, src);
                 e.as.test(32, guard.reg, guard.reg);
                 e.as.jcc(Cond::ne, cold);
             }
@@ -958,12 +965,12 @@ bool emit_f2i_pair(FpEmit& e, const Inst& in0, const Inst& in1) {
         e.as.jcc(Cond::ne, cold);
     } else if (guard.jrcxz) {
         const auto ok = e.as.new_label();
-        e.as.movmskps(Gp::rcx, t0);
+        e.movmskps(Gp::rcx, t0);
         e.as.jrcxz_short(ok);
         e.as.jmp(cold);
         e.as.bind(ok);
     } else {
-        e.as.movmskps(guard.reg, t0);
+        e.movmskps(guard.reg, t0);
         e.as.test(32, guard.reg, guard.reg);
         e.as.jcc(Cond::ne, cold);
     }

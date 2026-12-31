@@ -3,10 +3,12 @@
 // RtlInstallFunctionTableCallback, RtlAddGrowableFunctionTable).
 
 #include "fx/seh/seh.hpp"
+#include "fx/host/guard.hpp"
 #include "fx/host/sync.hpp"
 #include "fx/seh/dispatch.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -82,17 +84,28 @@ std::uint64_t search_function_table(std::uint64_t table, std::uint32_t count, st
         }
         return 0;
     }
-    // Last entry whose BeginAddress <= rva.
-    std::uint32_t low = 0, high = count;
-    while (low < high) {
-        const std::uint32_t mid = low + (high - low) / 2;
-        if (!read_entry(table, mid, entry)) return 0;
-        if (entry.BeginAddress <= rva) low = mid + 1;
-        else high = mid;
-    }
-    if (low == 0) return 0;
-    if (!read_entry(table, low - 1, entry)) return 0;
-    return contains(image_base, entry, pc) ? table + 8ull * (low - 1) : 0;
+    // Guard the binary search once. Keep the last entry at or below rva
+    // so the final length check needs no second read of guest .pdata.
+    if (table + 8ull * count < table) return 0;
+    std::uint64_t candidate = 0;
+    host::FaultRecord fault{};
+    const bool ok = host::call_guarded([&] {
+        std::uint32_t low = 0, high = count;
+        while (low < high) {
+            const std::uint32_t mid = low + (high - low) / 2;
+            const auto address = table + 8ull * mid;
+            Arm64RuntimeFunction probe;
+            std::memcpy(&probe, reinterpret_cast<const void*>(address), sizeof(probe));
+            if (probe.BeginAddress <= rva) {
+                candidate = address;
+                entry = probe;
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+    }, fault);
+    return ok && candidate && contains(image_base, entry, pc) ? candidate : 0;
 }
 
 std::uint64_t lookup_function_entry(std::uint64_t pc, std::uint64_t* image_base) {
@@ -104,12 +117,21 @@ std::uint64_t lookup_function_entry(std::uint64_t pc, std::uint64_t* image_base)
         return search_function_table(module->base + module->pdata_rva, module->pdata_size / 8,
                                      module->base, pc, true);
     }
-    std::vector<DynamicTable> candidates;
-    g_lock.lock_shared();
-    for (const auto& table : tables())
-        if (pc >= table.range_begin && pc < table.range_end) candidates.push_back(table);
-    g_lock.unlock_shared();
-    for (const auto& table : candidates) {
+    // Snapshot in registration order before invoking guest callbacks. Only
+    // overlapping ranges require a heap allocation.
+    DynamicTable first;
+    std::vector<DynamicTable> extra;
+    {
+        host::SharedLock lock(g_lock);
+        for (const auto& table : tables()) {
+            if (pc < table.range_begin || pc >= table.range_end) continue;
+            if (!first.identifier) first = table;
+            else extra.push_back(table);
+        }
+    }
+    if (!first.identifier) return 0;
+    for (std::size_t i = 0; i <= extra.size(); ++i) {
+        const auto& table = i == 0 ? first : extra[i - 1];
         std::uint64_t entry = 0;
         if (table.kind == TableKind::callback) {
             entry = invoke_nested(BoundaryKind::callback, nullptr, table.callback, {pc, table.context});

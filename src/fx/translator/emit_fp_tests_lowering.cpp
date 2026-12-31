@@ -108,7 +108,7 @@ struct KnobScope {
     ~KnobScope() { fp_set_knobs_for_testing(-1); }
 };
 
-enum class Probe { normal, pair, clamp, numeric_clamp, select, sign_select, fma132 };
+enum class Probe { normal, pair, clamp, numeric_clamp, select, sign_select, fma132, reduction };
 
 // Exercise the region-only guards and cold stubs with the family harness.
 // The min/max tests supply V1 and V2 as known splats, leaving V3 dynamic.
@@ -182,7 +182,10 @@ void check_deferred(const std::vector<std::uint32_t>& words, GuestContext ctx, c
     ctx.fpsr = 0x08000002u;   // QC in the context, sticky DZC in MXCSR
     GuestContext expected = ctx;
     for (auto w : words) {
-        if ((probe == Probe::clamp || probe == Probe::numeric_clamp) && (w & 0xff000000u) == 0x1e000000u) {
+        if (probe == Probe::reduction) {
+            FX_REQUIRE(w == words.front() ? ref_pairwise_vector(w, expected) : ref_pairwise_scalar(w, expected));
+            expected.pc += 4;
+        } else if ((probe == Probe::clamp || probe == Probe::numeric_clamp) && (w & 0xff000000u) == 0x1e000000u) {
             FX_REQUIRE(ref_scalar_minmax(w, expected));
             expected.pc += 4;
         } else {
@@ -205,6 +208,7 @@ void check_deferred(const std::vector<std::uint32_t>& words, GuestContext ctx, c
     const auto start = a.size();
     FX_REQUIRE(fp_emit(emit, words) == words.size());   // the whole chain must fuse
     if (no_vec_temps) FX_CHECK_EQ(emit.temps, 0u);
+    if (probe == Probe::reduction) FX_CHECK_EQ(emit.temps, 1u);
     if (probe == Probe::select || probe == Probe::sign_select) {
         FX_CHECK_EQ(emit.conditions, probe == Probe::select ? 1u : 0u);
         FX_CHECK_EQ(emit.temps, (fpx::fp_knob_bits() & fpx::fp_select_mask) ? 2u : 1u);
@@ -251,6 +255,28 @@ void check_deferred(const std::vector<std::uint32_t>& words, GuestContext ctx, c
 }
 
 } // namespace
+
+FX_TEST(fp_faddp_reduction_one_shuffle) {
+    if (!fp_host_features().avx) return;
+    const KnobScope knobs(0);
+    for (const auto fpcr : fpcr_modes()) {
+        auto c = testing::random_context(fpcr);
+        c.fpcr = fpcr;
+        for (unsigned rd : {1u, 2u}) {
+            const std::vector<std::uint32_t> words{
+                enc::v3(1, 1, 0, 0x1a, rd, 1, 1), enc::spair(1, 0, 0xd, rd, rd)};
+            for (const auto x : specials(32)) {
+                for (unsigned i = 0; i < 4; ++i) {
+                    c.v[1][0] = 0x3f800000bf800000ull;
+                    c.v[1][1] = 0x8000000000000000ull;
+                    set_lane(c, 1, 32, i, x);
+                    check_deferred(words, c, "FADDP reduction", false, Probe::reduction);
+                    FX_REQUIRE(!testing::current_failures());
+                }
+            }
+        }
+    }
+}
 
 FX_TEST(fp_wave1_ucvtf_2d_rounding) {
     const KnobScope knobs(0);
@@ -520,6 +546,57 @@ FX_TEST(fp_lowering_integer_to_float_edges) {
     });
 }
 
+FX_TEST(fp_scvtf_scaled_lanes_and_flags) {
+    // The high pair is deliberately inexact. It must not raise IXC when
+    // converting just the two exact low lanes, including in-place SCVTF.
+    auto states = integer_contexts();
+    for (const auto fpcr : fpcr_modes()) {
+        auto c = testing::random_context(fpcr);
+        c.fpcr = fpcr;
+        c.fpsr = 0;
+        c.v[1][0] = 0x8000000000000001ull;
+        c.v[1][1] = 0x7fffffff01000001ull;
+        states.push_back(c);
+    }
+    for_both_lowerings([&](const char*) {
+        for (const unsigned rd : {0u, 1u}) {
+            for (const unsigned q : {0u, 1u})
+                for (const unsigned fbits : {1u, 15u, 32u}) {
+                    const auto word = enc::vshift(q, 0, 64 - fbits, 0x1c, rd, 1);
+                    FX_CHECK_EQ(check_batch(word, states, with_fpsr(fp_opt(32)), "scaled SCVTF S"), states.size());
+                }
+            const auto word = enc::v2(1, 0, 1, 0x1d, rd, 1);
+            FX_CHECK_EQ(check_batch(word, states, with_fpsr(fp_opt(64)), "SCVTF D high lane"), states.size());
+        }
+    });
+}
+
+FX_TEST(fp_reciprocal_step_accumulator_aliases) {
+    for (const unsigned es : {32u, 64u}) {
+        const auto one = es == 32 ? 0x3f800000ull : 0x3ff0000000000000ull;
+        const auto inf = es == 32 ? 0x7f800000ull : 0x7ff0000000000000ull;
+        const auto sign = 1ull << (es - 1);
+        std::vector<GuestContext> states;
+        for (const auto fpcr : fpcr_modes())
+            for (const auto a : {0ull, sign, one, one + 1, one | sign, inf})
+                for (const auto b : {0ull, sign, one + 3, one | sign}) {
+                    auto c = testing::random_context(a ^ b);
+                    c.fpcr = fpcr;
+                    c.fpsr = 0;
+                    for (unsigned lane = 0; lane < 128 / es; ++lane) {
+                        set_lane(c, 1, es, lane, lane & 1 ? b : a);
+                        set_lane(c, 2, es, lane, lane & 1 ? a : b);
+                    }
+                    states.push_back(c);
+                }
+        for (unsigned rd : {0u, 1u, 2u})
+            for (unsigned op : {0u, 2u}) {
+                const auto word = enc::v3(1, 0, op + (es == 64), 0x1f, rd, 1, 2);
+                FX_CHECK_EQ(check_batch(word, states, with_fpsr(fp_opt(es)), "reciprocal step alias"), states.size());
+            }
+    }
+}
+
 FX_TEST(fp_lowering_float_to_int_2s_specials) {
     // FCVT[NMPZA][SU] .2S, sources sometimes known zero above bit 64.
     struct Op { unsigned u, a, opc; };
@@ -623,7 +700,7 @@ struct Wave3DeferredFp final : EmitContext {
 
 void check_wave3_deferred(const std::vector<std::uint32_t>& words, GuestContext ctx, bool flags_live,
                           bool quiet_inputs, bool sz_dead, std::uint32_t const_mask, const char* label,
-                          bool check_no_zero_guard = false) {
+                          bool check_no_zero_guard = false, unsigned expected_pair_guards = 0) {
     const auto opt = with_fpsr(exact_opt());
     ctx.fpsr = 0x08000002u;
     GuestContext expected = ctx;
@@ -671,6 +748,13 @@ void check_wave3_deferred(const std::vector<std::uint32_t>& words, GuestContext 
                 ++zero_guards;
         FX_CHECK_EQ(zero_guards, 0u);
     }
+    if (expected_pair_guards) {
+        unsigned pair_guards = 0;
+        for (auto i = start; i + 2 < hot_end; ++i)
+            if (a.data()[i] == 0xc2 && (a.data()[i + 1] & 0xc0) == 0xc0 && a.data()[i + 2] == fpx::pred_eq_uq)
+                ++pair_guards;
+        FX_CHECK_EQ(pair_guards, expected_pair_guards);
+    }
     const auto mxcsr = fp_mxcsr_for_state(ctx.fpcr, ctx.fpsr);
     ctx.fpsr &= ~0x1fu;
     testing::Snippet(a.bytes()).run(ctx, mxcsr);
@@ -699,6 +783,56 @@ void check_wave3_deferred(const std::vector<std::uint32_t>& words, GuestContext 
 }
 
 } // namespace
+
+FX_TEST(fp_minmax_independent_pairs_and_arithmetic) {
+    if (!fp_host_features().avx) return;
+    const KnobScope knobs(0);
+    for (const unsigned ft : {0u, 1u}) {
+        const unsigned es = ft ? 64 : 32;
+        const auto sign = 1ULL << (es - 1);
+        const auto one = ft ? d2b(1) : f2b(1);
+        const auto inf = ft ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+        const auto qnan = inf | (ft ? 1ULL << 51 : 1ULL << 22) | 3;
+        for (const auto fpcr : fpcr_modes()) {
+            auto c = testing::random_context(fpcr + es);
+            c.fpcr = fpcr;
+            for (const auto x : {0ULL, sign, 1ULL, sign | 1, one, inf, qnan, inf | 7}) {
+                for (unsigned lane = 0; lane < 128 / es; ++lane) {
+                    // Opposite zeros in the suffix even when each input pair
+                    // is strictly ordered. V5/V6 can tie, including under DAZ.
+                    const std::uint64_t values[] = {0, sign | one, sign, sign | one, x, sign, one, one + 1};
+                    for (unsigned r = 0; r < 8; ++r) set_lane(c, r + 1, es, lane, values[r]);
+                }
+                for (unsigned op : {0x18u, 0x1eu}) {
+                    const std::vector<std::uint32_t> pairs{
+                        enc::v3(1, 0, ft, op, 1, 1, 2), enc::v3(1, 0, ft, op, 3, 3, 4),
+                        enc::v3(1, 0, ft + 2, op, 5, 5, 6), enc::v3(1, 0, ft + 2, op, 7, 7, 8),
+                        enc::v3(1, 0, ft, op, 1, 1, 3), enc::v3(1, 0, ft + 2, op, 7, 5, 7)};
+                    check_wave3_deferred(pairs, c, false, false, false, 0, "disjoint minmax prefix", true, 4);
+                    for (unsigned sub : {0u, 2u}) {
+                        const std::vector<std::uint32_t> mixed{
+                            enc::v3(1, 0, ft, op, 9, 1, 5), enc::v3(1, 0, ft + 2, op, 10, 1, 5),
+                            enc::v3(1, 0, ft + sub, 0x1a, 11, 5, 7),
+                            enc::v3(1, 0, ft, op, 9, 9, 3), enc::v3(1, 0, ft + 2, op, 3, 10, 3)};
+                        for (bool live : {false, true})
+                            check_wave3_deferred(mixed, c, live, false, false, 0, "arithmetic between minmax pairs");
+                    }
+                    FX_REQUIRE(!testing::current_failures());
+                }
+            }
+            // A sum/difference can produce a NaN even from ordered inputs.
+            // Do not share the initial guard with a min/max that reads it.
+            for (unsigned sub : {0u, 2u}) {
+                const std::uint32_t dependent[]{
+                    enc::v3(1, 0, ft, 0x1e, 9, 1, 2), enc::v3(1, 0, ft + 2, 0x1e, 10, 3, 4),
+                    enc::v3(1, 0, ft + sub, 0x1a, 11, 5, 7), enc::v3(1, 0, ft, 0x1e, 9, 9, 11)};
+                x64::Assembler a;
+                Wave3DeferredFp emit(a, c);
+                FX_CHECK_EQ(fp_emit(emit, dependent), 2u);
+            }
+        }
+    }
+}
 
 FX_TEST(fp_wave3_minmax_zero_spill_cold_and_vex) {
     if (!fp_host_features().avx) return;

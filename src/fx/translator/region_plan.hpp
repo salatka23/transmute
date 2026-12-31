@@ -43,6 +43,9 @@ struct PlanInst {
     std::int32_t first_pred{-1};
     std::int32_t entry_slot{-1};      // index into Plan::entries
     std::int32_t inline_body{-1};     // build_plan internal: callee body of an inline_call
+    // Inlined copies whose callee is only partly copied: the published
+    // continuation of the call. Exits to the rest of the callee predict it.
+    std::int32_t resume{-1};
     // Switch dispatch (BR through a recognised jump table, see JumpTable):
     // index into Plan::tables, else -1. The BR keeps Flow::indirect (its
     // fallback is an indirect exit); its table targets are internal edges.
@@ -75,7 +78,9 @@ struct PlanInst {
     // right after it (flow normal, fall = the callee's first instruction;
     // it only writes x30 = link_pc), and the callee's RET X30 copies (flow
     // normal into the continuation laid out next, else a jump to it; no
-    // code). Instructions of an inlined copy carry segment != 0 (the main
+    // code). Where the body reloaded x30 from its frame, the RET compares it
+    // with link_pc (flow cond: taken = the continuation, else an ordinary
+    // return). Instructions of an inlined copy carry segment != 0 (the main
     // region is segment 0); they are never entries.
     bool inline_call{};
     bool inline_ret{};
@@ -200,6 +205,8 @@ struct Plan {
     bool carry{true};                 // register cache carried across block edges
     bool carry_clean{true};           // only clean entries cross block edges
     bool belady{true};                // cache victims by next use (else LRU)
+    bool merge_moves{true};           // merge points outside loops place values by cost (RegionEmitter::merge_values)
+    bool merge_hosts{true};           // new values go to the host the next merge point expects (RegionEmitter::merge_host)
     // Code layout (TRANSMUTE_FX_CORE=oldlayout restores the previous one):
     // rare paths (unlinked exit tails, RSB-miss and switch-fallback lookups,
     // interpret and trap exits) go to the cold section after the body; call
@@ -328,6 +335,13 @@ struct PlanOverrides {
     // above everywhere.
     static constexpr unsigned kOptimizedInlineMax = 64;
     bool no_loop_inline{};
+    // Of a callee that is no such leaf (it calls elsewhere, saves x30, or is
+    // too big), the call-free paths to a RET are copied, with their frame, if
+    // they have at most kFastPathMax instructions. The rest stays in the
+    // callee (direct exits, whose return is predicted: PlanInst::resume).
+    // TRANSMUTE_FX_CORE=nofastpaths: only whole leaf bodies.
+    static constexpr unsigned kFastPathMax = 16;
+    bool no_fast_paths{};
     bool rsb_call{};                  // TRANSMUTE_FX_CORE=rsbcall (Plan::RsbPush::call)
     bool old_rsb{};                   // TRANSMUTE_FX_CORE=oldrsb (Plan::RsbPush::old_masked)
     // Switch dispatch: BR through a recognised jump table stays in the region
@@ -357,6 +371,12 @@ struct PlanOverrides {
     // TRANSMUTE_FX_CORE=nowholeswitch: a switch too wide for a JumpTable never
     // makes its whole .pdata function one tier-2 region (Plan::whole_switch).
     bool no_whole_switch{};
+    // TRANSMUTE_FX_CORE=nomergemoves: a merge point outside loops only keeps
+    // values that every edge holds in the same register (no Plan::merge_moves).
+    bool no_merge_moves{};
+    // TRANSMUTE_FX_CORE=nomergehosts: new cached values take the first free
+    // register, whatever the next merge point expects (no Plan::merge_hosts).
+    bool no_merge_hosts{};
     // TRANSMUTE_FX_CORE=noflagskip: direct exits always store host-form flags
     // (no RegionExit::skip_rel32_offset).
     bool no_flag_skip{};

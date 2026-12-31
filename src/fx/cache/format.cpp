@@ -426,7 +426,7 @@ bool decode_record(const std::uint8_t* data, std::size_t avail, bool verify_chec
     if ((h->flags & ~(kRecordPinned | kRecordTier0)) != 0 || ((h->flags & kRecordPinned) != 0) != (h->pinned_base != 0))
         return false;
     if (record_tier0(*h) ? (static_cast<std::uint64_t>(h->tier_counter) + 4 > code ||
-                            static_cast<std::uint64_t>(h->tier_counter_slot) + 4 > code)
+                            static_cast<std::uint64_t>(h->tier_counter_slot) + 4 > code || (h->tier_counter_slot & 3) != 0)
                          : (h->tier_counter != 0 || h->tier_counter_slot != 0))
         return false;
     if (h->hot_bytes > code || h->reserved1 != 0) return false;
@@ -444,73 +444,21 @@ bool decode_record(const std::uint8_t* data, std::size_t avail, bool verify_chec
 void rebuild_region(const RecordView& record, std::uint64_t base, TranslatedRegion& out) {
     const RecordHeader& h = *record.header;
     out.guest_start = base + h.start_rva;
-    // The JIT and preload threads reuse out. Size each array once, then
-    // write its fields in place. In particular MSVC otherwise stages padded
-    // FaultSite temporaries on the stack and reloads them for every site.
-    out.guest_ranges.resize(h.n_ranges);
-    auto* ranges = out.guest_ranges.data();
-    for (std::uint32_t i = 0; i < h.n_ranges; ++i) {
-        ranges[i].first = base + record.ranges[i].begin_rva;
-        ranges[i].second = base + record.ranges[i].end_rva;
-    }
-    out.code.assign(record.code, record.code + h.code_size);
-    out.entries.resize(h.n_entries);
-    auto* entries = out.entries.data();
-    for (std::uint32_t i = 0; i < h.n_entries; ++i) {
-        const DiskEntry& d = record.entries[i];
-        entries[i].guest_pc = base + d.rva;
-        entries[i].offset = d.offset;
-        entries[i].flags_dead = (d.flags & kEntryFlagsDead) != 0;
-    }
-    out.exits.resize(h.n_exits);
-    auto* exits = out.exits.data();
-    for (std::uint32_t i = 0; i < h.n_exits; ++i) {
-        const DiskExit& d = record.exits[i];
-        exits[i].rel32_offset = d.rel32_offset;
-        exits[i].target_pc = d.ic_offset ? 0 : base + d.target_rva;
-        exits[i].skip_rel32_offset = d.skip_rel32_offset;
-        exits[i].ic_offset = d.ic_offset;
-    }
-    out.fixups.resize(h.n_fixups);
-    auto* fixups = out.fixups.data();
-    auto* code = out.code.data();
-    for (std::uint32_t i = 0; i < h.n_fixups; ++i) {
-        const DiskFixup& d = record.fixups[i];
-        const bool literal = d.kind == static_cast<std::uint32_t>(FixupKind::literal_imm64);
-        const std::uint64_t value = literal ? d.rva : base + d.rva;
-        // A literal's slot already holds its constant (encode_record).
-        if (!literal) std::memcpy(code + d.offset, &value, 8);
-        fixups[i].offset = d.offset;
-        fixups[i].kind = static_cast<FixupKind>(d.kind);
-        fixups[i].value = value;
-    }
-    out.faults.resize(h.n_faults);
-    auto* faults = out.faults.data();
-    for (std::uint32_t i = 0; i < h.n_faults; ++i) {
-        const DiskFault& d = record.faults[i];
-        faults[i].host_begin = d.host_begin;
-        faults[i].host_end = d.host_end;
-        faults[i].guest_pc = base + d.guest_rva;
-        faults[i].flags = static_cast<FlagsLocation>(d.flags);
-        faults[i].flags_register = d.flags_register;
-        faults[i].map = d.map;
-    }
-    out.fault_maps.resize(h.n_maps);
-    static_assert(sizeof(FaultMap) == sizeof(DiskFaultMap) &&
-                  offsetof(FaultMap, begin) == offsetof(DiskFaultMap, begin) &&
-                  offsetof(FaultMap, count) == offsetof(DiskFaultMap, count));
-    if (h.n_maps) std::memcpy(out.fault_maps.data(), record.maps, sizeof(DiskFaultMap) * h.n_maps);
-    auto pins = [](std::vector<PinnedRegister>& dst, const DiskPin* src, std::uint32_t n) {
-        dst.resize(n);
-        auto* p = dst.data();
-        for (std::uint32_t i = 0; i < n; ++i) {
-            p[i].guest = src[i].guest;
-            p[i].host = src[i].host;
-            p[i].vector = src[i].vector != 0;
-        }
+    const auto unpack = [base](auto& dst, const auto* src, std::uint32_t count) {
+        dst.resize(count);
+        for (std::uint32_t i = 0; i < count; ++i) dst[i] = rebase(src[i], base);
     };
-    pins(out.fault_map_regs, record.map_regs, h.n_map_regs);
-    pins(out.pins, record.pins, h.n_pins);
+    unpack(out.guest_ranges, record.ranges, h.n_ranges);
+    out.code.assign(record.code, record.code + h.code_size);
+    unpack(out.entries, record.entries, h.n_entries);
+    unpack(out.exits, record.exits, h.n_exits);
+    unpack(out.fixups, record.fixups, h.n_fixups);
+    for (const auto& f : out.fixups)
+        if (f.kind == FixupKind::guest_address_imm64) std::memcpy(out.code.data() + f.offset, &f.value, 8);
+    unpack(out.faults, record.faults, h.n_faults);
+    unpack(out.fault_maps, record.maps, h.n_maps);
+    unpack(out.fault_map_regs, record.map_regs, h.n_map_regs);
+    unpack(out.pins, record.pins, h.n_pins);
     out.stats.guest_instructions = h.guest_instructions;
     out.stats.interpreted_instructions = h.interpreted_instructions;
     out.stats.blocks = h.blocks;

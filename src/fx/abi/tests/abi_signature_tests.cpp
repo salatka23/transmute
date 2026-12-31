@@ -46,6 +46,15 @@ FX_TEST(sig_parse_records_hfa_and_function_pointers) {
     FX_CHECK(intern_signature("?")->unknown);
 }
 
+FX_TEST(sig_intern_owns_temporary_text) {
+    std::string text = "i(pIpipippllldfIil)";
+    const auto* sig = intern_signature(text);
+    FX_REQUIRE(sig);
+    text.assign(text.size(), 'x');
+    FX_CHECK(intern_signature("i(pIpipippllldfIil)") == sig);
+    FX_CHECK_EQ(sig->text, std::string("i(pIpipippllldfIil)"));
+}
+
 FX_TEST(sig_parse_rejects_malformed) {
     const char* bad[] = {"", "i", "i(", "i(v)", "i(.p)", "x()", "{0}()", "{f5}()", "{8:3}()", "i()junk", "@()"};
     for (const char* text : bad) FX_CHECK(intern_signature(text) == nullptr);

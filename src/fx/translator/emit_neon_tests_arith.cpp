@@ -68,6 +68,29 @@ void sweep(std::uint32_t base, unsigned size, unsigned seeds, const char* label,
 
 bool d64_ok(unsigned size, unsigned q) { return size != 3 || q; }
 
+FX_TEST(neon_compare_accumulate_pair_aliases) {
+    for (const auto r : {Regs{0, 1, 2}, Regs{1, 1, 2}, Regs{2, 1, 2}, Regs{0, 1, 1}, Regs{1, 1, 1}})
+        for (unsigned size : {0u, 1u, 2u})
+            for (unsigned q : {0u, 1u})
+                for (unsigned cleared = 0; cleared < 4; ++cleared) {
+                    auto ctx = special_context(123 + cleared, size);
+                    if (cleared & 1) ctx.v[r.n][1] = 0;
+                    if (cleared & 2) ctx.v[r.d][1] = 0;
+                    const auto word = with_regs(0x0e200400u | (q << 30) | (size << 22), r, kDNM);
+                    for (unsigned u : {0u, 1u}) {
+                        const auto cmp = word | (u << 29) | (7u << 11);
+                        FX_REQUIRE(check(emit_neon, ctx, cmp, "CMGE/CMHS alias") == Outcome::ok);
+                        if (!size) continue;
+                        const auto mul = word | (u << 29) | (0x12u << 11);
+                        FX_REQUIRE(check(emit_neon, ctx, mul, "MLA/MLS alias") == Outcome::ok);
+                        const auto elem = with_regs(0x2f000000u | (q << 30) | (size << 22) | (u << 14), r, kDNM);
+                        FX_REQUIRE(check(emit_neon, ctx, elem, "MLA/MLS element alias") == Outcome::ok);
+                    }
+                    if (q && size)
+                        FX_REQUIRE(check(emit_neon, ctx, word | (0x17u << 11), "ADDP order") == Outcome::ok);
+                }
+}
+
 bool three_same_valid(unsigned opc, unsigned u, unsigned size, unsigned q) {
     switch (opc) {
     case 0x00: case 0x02: case 0x04: case 0x0c: case 0x0d: case 0x0e: case 0x0f: case 0x12:

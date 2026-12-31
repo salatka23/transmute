@@ -1301,6 +1301,56 @@ FX_TEST(host_leaf_runs_or_falls_back_to_its_callback) {
     set_region_factory(pm, nullptr);
 }
 
+// A tail jump leaves no software RSB entry for cont. Exercise a cold
+// lookup, the per-thread return hit and the same PC after invalidation.
+FX_TEST(host_leaf_tail_return_follows_reinstalled_continuation) {
+    init();
+    GuestCode code({});
+    const auto pm = code.at(0), cont = code.at(1024), callee = code.at(16);
+    CallbackLog log;
+    register_host_leaf(callee, &halve_even, &host_callback, &log);
+    set_region_factory(pm, [&](std::uint64_t pc) {
+        RegionBuilder b(pc);
+        b.entry(pc);
+        auto& a = b.as();
+        a.mov(64, Gp::rax, ptr(Gp::r15, x_disp(30)));
+        a.mov(64, ptr(Gp::r15, x_disp(19)), Gp::rax);
+        a.mov_imm64(Gp::rax, cont);
+        a.mov(64, ptr(Gp::r15, x_disp(30)), Gp::rax);
+        b.direct_exit(callee);
+        b.cover(pc, pc + 4);
+        return b.finish();
+    });
+    GuestContext& ctx = ensure_thread_context();
+    const auto slot = 2 * fast_lookup_index(cont);
+    for (unsigned add : {10u, 90u}) {
+        set_region_factory(cont, [add](std::uint64_t pc) {
+            RegionBuilder b(pc);
+            b.entry(pc);
+            add_x0(b, add);
+            auto& a = b.as();
+            a.mov(64, Gp::rax, ptr(Gp::r15, x_disp(19)));
+            a.mov(64, ptr(Gp::r15, x_disp(30)), Gp::rax);
+            b.ret();
+            b.cover(pc, pc + 4);
+            return b.finish();
+        });
+        FX_REQUIRE(rt::translate_and_install(cont));
+        for (int run = 0; run < 2; ++run) {
+            ctx.x[0] = 8;
+            call_guest_prepared(ctx, pm);
+            FX_CHECK_EQ(ctx.x[0], add + 4);
+            FX_CHECK_EQ(ctx.fast_lookup[slot], cont);
+        }
+        invalidate_guest_code(cont, 4);
+        FX_CHECK_EQ(ctx.fast_lookup[slot], fast_lookup_empty(slot / 2));
+    }
+    FX_CHECK_EQ(log.calls, 0);
+    set_region_factory(pm, nullptr);
+    set_region_factory(cont, nullptr);
+    unregister_host_entry(callee);
+}
+
 namespace {
 // x0 a multiple of *data: divides it (handled). Else declines, changing nothing.
 bool divide_by(GuestContext& ctx, void* data) {

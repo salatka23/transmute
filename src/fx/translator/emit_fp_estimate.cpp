@@ -50,6 +50,10 @@ bool emit_step(FpEmit& e, const Inst& in) {
     e.op(op::andnps, mask, t, mask);
     e.op(op::andnps, x, mask, a);
     e.op(op::andnps, y, mask, b);
+    // Both factors are private now. A full-width result can use the
+    // architectural destination as the FMA accumulator even if it aliases
+    // an input. Narrow forms still need the zeroing commit below.
+    const Xmm acc = s.width() == 128 ? e.dest(in.rd) : t;
     if (rsqrt) {
         // For |x| >= 1, halve x exactly before the FMA to avoid overflow.
         // For |x| < 1, 3 - x*y cannot overflow, and cancellation near 3
@@ -60,19 +64,19 @@ bool emit_step(FpEmit& e, const Inst& in) {
         const auto blend = dbl ? vop::vblendvpd : vop::vblendvps;
         e.op(op::andps, mask, x, Opnd::at(e.ksplat(s.es, FpEmit::abs_bits(s.es))));
         e.op_i(cmp, mask, mask, Opnd::at(one), pred_nlt_uq);
-        e.un(op::movups, t, Opnd::at(one));
-        e.as.vex_is4(blend, t, t, half, mask);
-        e.op(s.pick(fops::mul), x, x, t);
-        e.op(s.pick(fops::mul), t, t, Opnd::at(e.ksplat(s.es, fconst(s.es, 3.0))));
-        e.fma(FmaKind::fnmadd, FmaForm::f231, dbl, s.scalar, t, x, y);
+        e.un(op::movups, acc, Opnd::at(one));
+        e.as.vex_is4(blend, acc, acc, half, mask);
+        e.op(s.pick(fops::mul), x, x, acc);
+        e.op(s.pick(fops::mul), acc, acc, Opnd::at(e.ksplat(s.es, fconst(s.es, 3.0))));
+        e.fma(FmaKind::fnmadd, FmaForm::f231, dbl, s.scalar, acc, x, y);
         e.un(op::movups, x, Opnd::at(half));
         e.as.vex_is4(blend, mask, x, one, mask);
-        e.op(s.pick(fops::mul), t, t, mask);
+        e.op(s.pick(fops::mul), acc, acc, mask);
     } else {
-        load_const(e, s, t, 2.0);
-        e.fma(FmaKind::fnmadd, FmaForm::f231, dbl, s.scalar, t, x, y);
+        load_const(e, s, acc, 2.0);
+        e.fma(FmaKind::fnmadd, FmaForm::f231, dbl, s.scalar, acc, x, y);
     }
-    e.commit(in.rd, t, s.width());
+    if (s.width() != 128) e.commit(in.rd, acc, s.width());
     return true;
 }
 

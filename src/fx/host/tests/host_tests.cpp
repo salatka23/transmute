@@ -518,6 +518,12 @@ FX_TEST(host_guarded_length_and_compare_at_page_edges) {
             y[at] = keep;
         }
     }
+    for (std::size_t n : {4u, 8u}) {
+        FX_CHECK(host::try_copy(b_end - n, a_end - n - 1, n));
+        FX_CHECK(std::memcmp(b_end - n, a_end - n - 1, n) == 0);
+        FX_CHECK(!host::try_copy(b_end - n, a_end - n + 1, n));
+        FX_CHECK(!host::try_copy(b_end - n + 1, a_end - n, n));
+    }
     for (std::size_t n = 16; n <= 97; ++n) {
         FX_CHECK(host::guarded_move(b_end - n, a_end - n, n));
         FX_CHECK(!host::guarded_move(b_end - n, a_end - n + 1, n));

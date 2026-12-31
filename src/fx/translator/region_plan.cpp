@@ -1071,6 +1071,10 @@ static void switch_weights(const Plan& plan, std::vector<std::int32_t>& weight) 
             };
             if (pi.flow == Flow::cond) {
                 bool taken_cold = pi.taken < 0 || calls[pi.taken], fall_cold = pi.fall < 0 || calls[pi.fall];
+                if (pi.inline_ret) {   // a checked RET: always to its caller
+                    flow_to(pi.taken, f);
+                    continue;
+                }
                 if (pi.inst.kind == Kind::compare_branch && pi.inst.sf) {   // op: CBNZ
                     taken_cold = !pi.inst.op;
                     fall_cold = pi.inst.op;
@@ -1148,6 +1152,8 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     plan.fault_maps = !overrides.no_fault_maps;
     plan.carry = !fast_tier0 && !overrides.no_carry;
     plan.belady = !fast_tier0 && !overrides.lru;
+    plan.merge_moves = !fast_tier0 && !overrides.no_merge_moves;
+    plan.merge_hosts = !fast_tier0 && !overrides.no_merge_hosts;
     plan.cold_layout = !overrides.old_layout;
     plan.inline_entries = !overrides.cold_entries;
     plan.align_loops = overrides.align_loops;
@@ -1280,11 +1286,14 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     // exact guest state (callee pcs, x30, SP). Direct branches out of the body
     // (tail calls) become ordinary direct exits. Bodies are copied after their
     // BL in layout (segment k), so a call is straight-line code.
+    // Of other callees only the short call-free paths are copied (fast_paths).
     thread_local std::vector<PlanInst> bodies;            // callee instructions, sorted by pc per body
     struct Body {
         std::uint64_t target;
         std::uint32_t first, count;   // bodies[first, first + count), or count 0: not inlinable
-        bool partial{};              // fast return copied, slow arm exits with caller's LR
+        bool partial{};              // some path leaves the copy, with the caller's LR
+        bool checked{};              // it reloads x30: its RETs check the return address
+        bool fast{};                 // only call-free paths copied (kMaxFastPathsPerRegion)
     };
     thread_local std::vector<Body> body_list;
     thread_local std::vector<std::uint64_t> body_stack;
@@ -1295,6 +1304,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     bool deferred_inline = false;
     unsigned inlined_total = 0;
     constexpr unsigned kMaxInlinedPerRegion = 1024;
+    // Apart: a copied fast path may not be taken, a whole leaf always is.
+    unsigned fast_total = 0;
+    constexpr unsigned kMaxFastPathsPerRegion = 512;
     const std::uint64_t img_epoch = code.image_cache_epoch();
     std::uint64_t cached_img_page = ~std::uint64_t{0};
     bool cached_img_ok = false;
@@ -1320,11 +1332,89 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             ? (img_epoch ^ (static_cast<std::uint64_t>(families.count + 1) << 48) ^
                (codegen_on(knob_hw_rsb) ? (1ull << 63) : 0ull))
             : 0;
+    // The call-free paths from `target` to a RET X30, appended to `bodies`
+    // (sorted by pc): instructions from which such a RET can be reached
+    // without a call, a trap or another indirect branch. Branches to the rest
+    // become direct exits. `checked`: x30 is reloaded (from the frame).
+    // `partial`: there are such exits (else every path was copied).
+    const auto fast_paths = [&](std::uint64_t target, std::uint64_t lo, std::uint64_t hi, bool& checked, bool& partial) {
+        constexpr std::size_t kScan = 4 * PlanOverrides::kFastPathMax;
+        enum : std::uint8_t { usable = 1, good = 2, copied = 4 };
+        thread_local std::vector<PlanInst> scan;
+        thread_local std::vector<std::uint8_t> state;
+        scan.clear();
+        body_stack.assign(1, target);
+        const auto inside = [&](std::uint64_t a) { return a >= lo && a < hi && (a & 3) == 0; };
+        while (!body_stack.empty()) {
+            const auto pc = body_stack.back();
+            body_stack.pop_back();
+            if (std::any_of(scan.begin(), scan.end(), [&](const PlanInst& p) { return p.pc == pc; })) continue;
+            std::uint32_t word = 0;
+            if (scan.size() >= kScan || !code.read(pc, word)) continue;   // not followed: not good
+            PlanInst& pi = scan.emplace_back();
+            describe_inst(pi, pc, word);
+            const auto t = static_cast<std::uint64_t>(pi.inst.imm);
+            if ((pi.flow == Flow::jump || pi.flow == Flow::cond) && inside(t)) body_stack.push_back(t);
+            if ((pi.flow == Flow::normal || pi.flow == Flow::cond) && inside(pc + 4)) body_stack.push_back(pc + 4);
+        }
+        std::sort(scan.begin(), scan.end(), [](const PlanInst& a, const PlanInst& b) { return a.pc < b.pc; });
+        const auto at = [&](std::uint64_t pc) -> std::int32_t {
+            const auto it = std::lower_bound(scan.begin(), scan.end(), pc, [](const PlanInst& p, std::uint64_t v) { return p.pc < v; });
+            return it != scan.end() && it->pc == pc ? static_cast<std::int32_t>(it - scan.begin()) : -1;
+        };
+        const auto n = static_cast<std::int32_t>(scan.size());
+        const auto is = [&](std::int32_t i, std::uint8_t bit) { return i >= 0 && (state[static_cast<std::size_t>(i)] & bit) != 0; };
+        state.assign(scan.size(), 0);
+        for (std::int32_t i = 0; i < n; ++i) {
+            const auto& pi = scan[static_cast<std::size_t>(i)];
+            auto& s = state[static_cast<std::size_t>(i)];
+            const auto k = pi.inst.kind;
+            // Only a load may change x30 (the RETs then compare it).
+            if (pi.conservative_writes || (((pi.writes >> 30) & 1u) && k != Kind::load_store && k != Kind::load_store_pair)) continue;
+            if (pi.flow == Flow::normal || pi.flow == Flow::jump || pi.flow == Flow::cond) s = usable;
+            else if (k == Kind::ret && pi.flow == Flow::indirect && pi.inst.rn == 30) s = usable | good;
+        }
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (auto i = n - 1; i >= 0; --i) {
+                const auto& pi = scan[static_cast<std::size_t>(i)];
+                if (!is(i, usable) || is(i, good)) continue;
+                const auto t = static_cast<std::uint64_t>(pi.inst.imm);
+                if ((pi.flow != Flow::normal && is(at(t), good)) || (pi.flow != Flow::jump && is(at(pi.pc + 4), good))) {
+                    state[static_cast<std::size_t>(i)] |= good;
+                    changed = true;
+                }
+            }
+        }
+        std::size_t count = 0;
+        body_stack.assign(1, target);
+        while (!body_stack.empty()) {
+            const auto i = at(body_stack.back());
+            body_stack.pop_back();
+            if (!is(i, good)) {
+                partial = true;
+                continue;
+            }
+            if (is(i, copied)) continue;
+            state[static_cast<std::size_t>(i)] |= copied;
+            if (++count > PlanOverrides::kFastPathMax) return false;
+            const auto& pi = scan[static_cast<std::size_t>(i)];
+            checked |= ((pi.writes >> 30) & 1u) != 0;
+            if (pi.flow == Flow::jump || pi.flow == Flow::cond) body_stack.push_back(static_cast<std::uint64_t>(pi.inst.imm));
+            if (pi.flow == Flow::normal || pi.flow == Flow::cond) body_stack.push_back(pi.pc + 4);
+        }
+        for (std::int32_t i = 0; i < n; ++i)
+            if (is(i, copied)) bodies.push_back(scan[static_cast<std::size_t>(i)]);
+        return count != 0;
+    };
     const auto inline_body = [&](std::uint64_t target) -> std::int32_t {
         for (std::size_t k = 0; k < body_list.size(); ++k)
             if (body_list[k].target == target) return body_list[k].count ? static_cast<std::int32_t>(k) : -1;
         const bool wide = plan.optimize && !overrides.no_loop_inline;
         const unsigned limit = wide ? std::max(overrides.inline_max, PlanOverrides::kOptimizedInlineMax) : overrides.inline_max;
+        // Optimized translations (hot code): larger leaves, and local subroutines
+        // inside a function (PlanOverrides::kOptimizedInlineMax).
+        std::uint64_t lo = target, hi = target + 8ull * limit;
         InlineRejectEntry* neg_slot = nullptr;
         if (use_inline_reject_cache && (target & 3) == 0 && is_image_cached(target)) {
             neg_slot = &inline_reject_cache[((target >> 2) ^ (target >> 12)) & (kInlineRejectSlots - 1)];
@@ -1335,7 +1425,18 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         }
         const auto first = static_cast<std::uint32_t>(bodies.size());
         std::uint32_t prefix = 0;
+        bool bounded = false;   // lo and hi below are the callee's
         const auto reject = [&] {
+            if (bounded && !overrides.no_fast_paths) {
+                bodies.resize(first);
+                bool checked = false, partial = false;
+                if (fast_paths(target, lo, hi, checked, partial)) {
+                    const auto copied = static_cast<std::uint32_t>(bodies.size() - first);
+                    body_list.push_back({target, first, copied, partial, checked, true});
+                    return static_cast<std::int32_t>(body_list.size() - 1);
+                }
+                prefix = 0;
+            }
             // A leaf fast path may branch to a slow call or trap. Retain
             // the complete fallthrough path when the rest cannot be copied.
             // Branches beyond the copy become direct exits with x30 set by BL.
@@ -1348,9 +1449,6 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             }
             return prefix ? static_cast<std::int32_t>(body_list.size() - 1) : std::int32_t{-1};
         };
-        // Optimized translations (hot code): larger leaves, and local subroutines
-        // inside a function (PlanOverrides::kOptimizedInlineMax).
-        std::uint64_t lo = target, hi = target + 8ull * limit;
         if ((target & 3) != 0) return reject();
         {
             std::uint64_t b = 0, e = 0;
@@ -1361,9 +1459,11 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 hi = e;
             }
         }
+        bounded = true;
         body_stack.clear();
         body_stack.push_back(target);
         bool has_return_or_stub = false;
+        bool leaves = false;   // tail calls: they return to the caller through the dispatcher
         bool straight = true;
         bool sorted_ok = true;
         std::uint64_t prev_body_pc = 0;
@@ -1395,10 +1495,12 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 break;
             case Flow::jump:
                 straight = false;
-                if (inside(t)) body_stack.push_back(t);   // else a tail call: a direct exit
+                if (inside(t)) body_stack.push_back(t);
+                else leaves = !overrides.no_fast_paths;   // a tail call: a direct exit
                 break;
             case Flow::cond:
                 if (inside(t)) body_stack.push_back(t);
+                else leaves = !overrides.no_fast_paths;
                 if (!inside(pc + 4)) return reject();
                 body_stack.push_back(pc + 4);
                 break;
@@ -1432,7 +1534,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         if (!sorted_ok)
             std::sort(bodies.begin() + first, bodies.end(),
                       [](const PlanInst& a, const PlanInst& b) { return a.pc < b.pc; });
-        body_list.push_back({target, first, static_cast<std::uint32_t>(bodies.size() - first)});
+        body_list.push_back({target, first, static_cast<std::uint32_t>(bodies.size() - first), leaves});
         return static_cast<std::int32_t>(body_list.size() - 1);
     };
 
@@ -1523,22 +1625,28 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             if (pi.flow == Flow::interpret) ++plan.interpret_count;
             const auto target = static_cast<std::uint64_t>(pi.inst.imm);
             if (pi.flow == Flow::call && pi.inst.kind == Kind::branch_link && inline_on &&
-                inlined_total < kMaxInlinedPerRegion) {
+                (inlined_total < kMaxInlinedPerRegion || fast_total < kMaxFastPathsPerRegion)) {
                 const auto body = inline_body(target);
+                const auto count = body < 0 ? 0u : body_list[static_cast<std::size_t>(body)].count;
+                const bool fast = body >= 0 && body_list[static_cast<std::size_t>(body)].fast;
                 if (body >= 0 && defer_inline) {
                     deferred_inline = true;   // tier 0 stays a plain call; the tier-1 translation inlines it
-                } else if (body >= 0 && inlined_total + body_list[static_cast<std::size_t>(body)].count <= kMaxInlinedPerRegion) {
-                    inlined_total += body_list[static_cast<std::size_t>(body)].count;
+                } else if (body >= 0 && (fast ? fast_total + count <= kMaxFastPathsPerRegion
+                                              : inlined_total + count <= kMaxInlinedPerRegion)) {
+                    (fast ? fast_total : inlined_total) += count;
                     pi.inline_call = true;
                     pi.inline_body = body;
                     pi.link_pc = pc + 4;
                     pi.flow = Flow::normal;   // falls into the callee copy (edges set below)
+                    // The copy falls through to the code after the call: an
+                    // entry of another region there is no reason to stop (it
+                    // would store the whole state on every return).
                     if (pc + 4 >= bound_begin && pc + 4 < bound_end) {
                         if (plan.insts.size() >= insn_limit) {
-                            stack.push_back((pc + 4) | kCheckEntry);
+                            stack.push_back(pc + 4);
                             break;
                         }
-                        item = (pc + 4) | kCheckEntry;
+                        item = pc + 4;
                         continue;
                     }
                     break;
@@ -1882,12 +1990,12 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     thread_local std::vector<Segment> segments;            // segments[k - 1]: copy k
     remap.clear();
     segments.clear();
-    if (inlined_total != 0) {
+    if (inlined_total + fast_total != 0) {
         if (!dense) {
             main_pcs.clear();
             for (const auto& pi : plan.insts) main_pcs.push_back(pi.pc);
         }
-        sorted.resize(count + inlined_total);
+        sorted.resize(count + inlined_total + fast_total);
         auto* dst = sorted.data();
         std::size_t out_i = 0;
         remap.resize(count);
@@ -1905,7 +2013,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 if (copy.inst.kind == Kind::ret && copy.flow == Flow::indirect) {
                     copy.inline_ret = true;
                     copy.link_pc = plan.insts[i].link_pc;
-                    copy.reads = 0;   // emits no code
+                    if (!body.checked) copy.reads = 0;   // emits no code
                     copy.may_fault = false;
                 } else if (copy.inst.kind == Kind::branch_reg && copy.flow == Flow::indirect) {
                     copy.link_pc = plan.insts[i].link_pc;
@@ -2012,14 +2120,24 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             // An uncopied slow arm can RET through the dispatcher. Publish
             // only the main-segment return PC, if discovered. The copied
             // RET still falls straight into it past the cold entry stub.
-            if (body_list[static_cast<std::size_t>(pi.inline_body)].partial)
-                add_entry(find_index(pi.link_pc));
+            if (const auto& body = body_list[static_cast<std::size_t>(pi.inline_body)]; body.partial) {
+                const auto resume = find_index(pi.link_pc);
+                add_entry(resume);
+                for (std::uint32_t k = 1; k <= body.count; ++k) plan.insts[static_cast<std::size_t>(i) + k].resume = resume;
+            }
         } else if (pi.segment && pi.inst.kind == Kind::branch_reg) {
             pi.continuation = find_index(pi.link_pc);
         } else if (pi.inline_ret) {
             // The continuation (main region): straight-line when laid out next.
             const auto c = find_index(pi.link_pc);
-            if (c == i + 1) {
+            if (pi.reads != 0) {   // x30 is compared first
+                if (c < 0) {
+                    pi.inline_ret = false;   // an ordinary RET
+                } else {
+                    pi.flow = Flow::cond;
+                    pi.taken = c;
+                }
+            } else if (c == i + 1) {
                 pi.flow = Flow::normal;
                 pi.fall = c;
             } else {
@@ -2234,7 +2352,8 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     const auto taken_exit = [&](const PlanInst& pi) {
         return direct(pi) ? exit_live(static_cast<std::uint64_t>(pi.inst.imm)) : true;
     };
-    const auto fall_exit = [&](const PlanInst& pi) { return exit_live(pi.pc + 4); };
+    // (A checked RET of an inlined callee returns there instead.)
+    const auto fall_exit = [&](const PlanInst& pi) { return pi.inline_ret ? strict_flags : exit_live(pi.pc + 4); };
     for (std::int32_t pass_start = n - 1, pass = 0;; ++pass) {
         bool back_changed = false;
         for (std::int32_t i = pass_start; i >= 0; --i) {
@@ -2328,8 +2447,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         // Fast Tier-0: keep the cross-region convention registers pinned in
         // their convention hosts with zero entry/exit pin spills, plus up to
         // two read-only non-global GPRs (e.g. V8's x28/x26) in the idle
-        // callee-saved pin hosts (r14, r12). Read-only pins never become dirty,
-        // so they need zero exit flushes and zero helper-call spills.
+        // callee-saved pin hosts, then in the volatile ones (r11, r10; see
+        // kPinHosts). Read-only pins never become dirty, so they need zero exit
+        // flushes and zero helper-call spills (volatile ones are reloaded).
         plan.globals = conv.guest_mask;
         plan.evicted = 0;
         plan.pinned = conv.guest_mask;
@@ -2339,9 +2459,12 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 plan.pin_hosts |= 1u << static_cast<unsigned>(conv.host[g]);
             }
         }
-        int free_hosts[kCalleeSavedPins];
+        bool family_free = true;
+        for (const auto& pi : plan.insts) family_free &= pi.family < 0 && !pi.try_family;
+        const unsigned max_pins = !overrides.no_extra_pins && family_free ? std::size(kPinHosts) : kCalleeSavedPins;
+        int free_hosts[2];
         unsigned free_count = 0;
-        for (unsigned i = 0; i < kCalleeSavedPins; ++i)
+        for (unsigned i = 0; i < max_pins && free_count < std::size(free_hosts); ++i)
             if (!((plan.pin_hosts >> kPinHosts[i]) & 1u)) free_hosts[free_count++] = kPinHosts[i];
         if (free_count > 0) {
             std::uint32_t all_writes = conv.guest_mask | (1u << 18);   // exclude globals & platform reg x18
@@ -2379,7 +2502,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                         if ((all_writes >> g) & 1u) continue;
                         if (read_score[g] < min_score) continue;
                         const std::uint32_t score = read_score[g] + ((g == 28 || g == 26) ? 1u : 0u);
-                        if (score > best_score) {
+                        if (score >= best_score) {   // ties: x28 before x26
                             best = static_cast<int>(g);
                             best_score = score;
                         }
@@ -2391,6 +2514,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                     plan.pin_host[g] = static_cast<std::int8_t>(free_hosts[slot]);
                     plan.pin_hosts |= 1u << static_cast<unsigned>(free_hosts[slot]);
                 }
+                plan.extra_pins = (plan.pin_hosts & ((1u << 10) | (1u << 11))) != 0;
             }
         }
     } else if (!overrides.no_pins && n > 0) {

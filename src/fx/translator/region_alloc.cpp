@@ -1084,7 +1084,9 @@ void RegionEmitter::galias_resolve() {
             if (spare != 0) {
                 const auto lit_bit = lit_base_reg_ != Gp::none ? (1u << x64::id(lit_base_reg_)) : 0u;
                 const auto pick = (spare & ~lit_bit) != 0 ? (spare & ~lit_bit) : spare;
-                const auto nh = static_cast<unsigned>(std::countr_zero(pick));
+                const auto want = merge_host(g, false);   // where the next merge point expects it
+                const auto nh = want >= 0 && ((pick >> want) & 1u) ? static_cast<unsigned>(want)
+                                                                  : static_cast<unsigned>(std::countr_zero(pick));
                 a_.mov(64, x64::gp(nh), x64::gp(h));
                 kill_lit_base(nh);
                 gc_.host[g] = static_cast<std::int8_t>(nh);

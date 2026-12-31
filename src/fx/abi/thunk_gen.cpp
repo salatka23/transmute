@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <stdexcept>
+#include <utility>
 
 namespace transmute::fx::abi {
 
@@ -192,6 +193,8 @@ ThunkCode generate_host_thunk(const Signature& sig, const void* native, TraceInf
     ThunkCode out;
     const bool unknown = sig.unknown;
     const CallPlan plan = unknown ? CallPlan{} : plan_call(sig);
+    // Last-error mirror and return path, plus the optional stack copy.
+    a.reserve_labels(unknown || plan.variadic ? 9 : 4, unknown || plan.variadic ? 12 : 4);
 
     // ---- positions and frame layout -------------------------------------------
     unsigned extra_reg_slots = 0;     // variadic: x registers after the named arguments
@@ -211,12 +214,17 @@ ThunkCode generate_host_thunk(const Signature& sig, const void* native, TraceInf
     std::uint32_t frame = 8 * std::max(4u, positions);
 
     // Temporaries: function-pointer results, record copies, return buffer.
-    std::vector<std::int32_t> fn_temp(plan.args.size(), -1);
-    std::vector<std::int32_t> rec_temp(plan.args.size(), -1);
+    // A parameter may need either kind of temporary, never both. Scalar
+    // signatures need no temporary offset table at all.
+    std::vector<std::int32_t> temp;
+    const auto set_temp = [&](std::size_t i) {
+        if (temp.empty()) temp.resize(plan.args.size(), -1);
+        temp[i] = static_cast<std::int32_t>(frame);
+    };
     for (std::size_t i = 0; i < plan.args.size(); ++i) {
         const auto& arg = plan.args[i];
         if (arg.type.kind == TypeKind::fnptr) {
-            fn_temp[i] = static_cast<std::int32_t>(frame);
+            set_temp(i);
             frame += 8;
         }
     }
@@ -227,7 +235,7 @@ ThunkCode generate_host_thunk(const Signature& sig, const void* native, TraceInf
         const bool direct = !arg.win_by_reference && arg.arm.size() == 1 &&
                             arg.arm[0].kind != ArmPiece::vreg;
         if (direct) continue;
-        rec_temp[i] = static_cast<std::int32_t>(frame);
+        set_temp(i);
         frame += round_up(std::max<std::uint32_t>(arg.type.size, 8), 16);
     }
     std::int32_t ret_temp = -1;
@@ -256,28 +264,28 @@ ThunkCode generate_host_thunk(const Signature& sig, const void* native, TraceInf
     if (needs_guest_sp) a.mov(64, kGuestSp, xreg(31));
 
     // ---- function-pointer arguments (helper calls clobber volatile registers) --
-    for (std::size_t i = 0; i < plan.args.size(); ++i) {
-        if (fn_temp[i] < 0) continue;
+    for (std::size_t i = 0; i < temp.size(); ++i) {
         const auto& arg = plan.args[i];
+        if (arg.type.kind != TypeKind::fnptr) continue;
         const Label skip = a.new_label();
         a.mov(64, Gp::rcx, piece_mem(arg.arm[0]));
-        a.mov(64, ptr(Gp::rsp, fn_temp[i]), Gp::rcx);
+        a.mov(64, ptr(Gp::rsp, temp[i]), Gp::rcx);
         a.test(64, Gp::rcx, Gp::rcx);
         a.jcc(Cond::z, skip);
         a.mov_imm64(Gp::rdx, reinterpret_cast<std::uint64_t>(arg.type.fn));
         a.mov_imm64(Gp::rax, reinterpret_cast<std::uint64_t>(&wrap_callback_argument));
         a.call(Gp::rax);
-        a.mov(64, ptr(Gp::rsp, fn_temp[i]), Gp::rax);
+        a.mov(64, ptr(Gp::rsp, temp[i]), Gp::rax);
         a.bind(skip);
     }
 
     // ---- aggregate copies -------------------------------------------------------
-    for (std::size_t i = 0; i < plan.args.size(); ++i) {
-        if (rec_temp[i] < 0) continue;
+    for (std::size_t i = 0; i < temp.size(); ++i) {
         const auto& arg = plan.args[i];
+        if (temp[i] < 0 || !arg.type.is_aggregate()) continue;
         for (std::size_t k = 0; k < arg.arm.size(); ++k) {
             const auto& p = arg.arm[k];
-            const auto off = rec_temp[i] + static_cast<std::int32_t>(
+            const auto off = temp[i] + static_cast<std::int32_t>(
                 p.kind == ArmPiece::vreg ? k * arg.type.hfa_element_size() : k * 8);
             if (p.bytes == 4) {
                 a.mov(32, Gp::rax, piece_mem(p));
@@ -293,10 +301,8 @@ ThunkCode generate_host_thunk(const Signature& sig, const void* native, TraceInf
     const auto source_of = [&](std::size_t i) {
         const auto& arg = plan.args[i];
         ValueSource src;
-        if (fn_temp[i] >= 0) {
-            src.mem = ptr(Gp::rsp, fn_temp[i]);
-        } else if (rec_temp[i] >= 0) {
-            src.mem = ptr(Gp::rsp, rec_temp[i]);
+        if (!temp.empty() && temp[i] >= 0) {
+            src.mem = ptr(Gp::rsp, temp[i]);
             if (arg.win_by_reference) src.kind = ValueSource::address;
         } else {
             src.mem = piece_mem(arg.arm[0]);
@@ -305,6 +311,7 @@ ThunkCode generate_host_thunk(const Signature& sig, const void* native, TraceInf
     };
 
     std::vector<RegLoad> reg_loads;
+    reg_loads.reserve(std::min(positions, 4u));
     if (unknown) {
         for (unsigned n = 0; n < 8; ++n) {
             ValueSource src;
@@ -462,7 +469,7 @@ ThunkCode generate_host_thunk(const Signature& sig, const void* native, TraceInf
     emit_mirror_last_error(a);
     emit_return_to_guest(a);
     a.finalize();
-    out.bytes = a.bytes();
+    out.bytes = std::move(a.bytes());
     return out;
 }
 
@@ -494,32 +501,42 @@ std::vector<std::uint8_t> generate_override_thunk(OverrideHandler handler, const
     a.bind(resume);
     a.jmp(field(offsetof(GuestContext, stub_indirect)));
     a.finalize();
-    return a.bytes();
+    return std::move(a.bytes());
 }
 
 std::vector<std::uint8_t> generate_callback_trampoline(const CallbackInfo* info, std::uint32_t* prolog_bytes,
                                                        std::uint32_t* frame_bytes) {
     Assembler a(128);
     // Win64 entry: [rsp] = return address, home area at [rsp+8..40).
-    a.mov(64, ptr(Gp::rsp, 8), Gp::rcx);
-    a.mov(64, ptr(Gp::rsp, 16), Gp::rdx);
-    a.mov(64, ptr(Gp::rsp, 24), Gp::r8);
-    a.mov(64, ptr(Gp::rsp, 32), Gp::r9);
+    // Save just the slots callback_dispatch reads. Unknown signatures use
+    // both banks; variadic tails are forwarded through the integer slots.
+    const auto& plan = info->plan;
+    const bool unknown = info->sig->unknown;
+    unsigned gpr = unknown || plan.variadic ? 0xfu : unsigned(plan.win_hidden_return);
+    unsigned xmm = unknown ? 0xfu : 0u;
+    for (const auto& arg : plan.args) {
+        if (arg.win_pos < 4) (arg.win_fp ? xmm : gpr) |= 1u << arg.win_pos;
+    }
+    for (unsigned n = 0; n < 4; ++n) {
+        if (gpr & (1u << n)) a.mov(64, ptr(Gp::rsp, static_cast<std::int32_t>(8 + 8 * n)), kWinGpr[n]);
+    }
     constexpr std::int32_t kFrame = 0x58;   // 32 shadow + 32 xmm + 24 pad; keeps rsp 16-aligned
     a.sub(64, Gp::rsp, kFrame);
     if (prolog_bytes) *prolog_bytes = static_cast<std::uint32_t>(a.size());
     if (frame_bytes) *frame_bytes = kFrame;
-    for (unsigned n = 0; n < 4; ++n) a.movq(ptr(Gp::rsp, static_cast<std::int32_t>(32 + 8 * n)), x64::xmm(n));
+    for (unsigned n = 0; n < 4; ++n) {
+        if (xmm & (1u << n)) a.movq(ptr(Gp::rsp, static_cast<std::int32_t>(32 + 8 * n)), x64::xmm(n));
+    }
     a.mov_imm64(Gp::rcx, reinterpret_cast<std::uint64_t>(info));
     a.lea(64, Gp::rdx, ptr(Gp::rsp, kFrame + 8));
     a.lea(64, Gp::r8, ptr(Gp::rsp, 32));
     a.mov_imm64(Gp::rax, reinterpret_cast<std::uint64_t>(&callback_dispatch));
     a.call(Gp::rax);
-    a.movq(Xmm::xmm0, ptr(Gp::rsp, 32));
+    if (unknown || plan.ret_kind == ReturnKind::fp) a.movq(Xmm::xmm0, ptr(Gp::rsp, 32));
     a.add(64, Gp::rsp, kFrame);
     a.ret();
     a.finalize();
-    return a.bytes();
+    return std::move(a.bytes());
 }
 
 } // namespace transmute::fx::abi

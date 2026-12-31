@@ -1332,6 +1332,62 @@ unsigned emit_shrn_movemask(EmitContext& ctx, std::span<const std::uint32_t> wor
     return m.consumed;
 }
 
+// MOV Vd.16B, Vs.16B is ORR with identical sources. A destructive update
+// of the copy can instead read Vs directly with a three-operand instruction.
+unsigned emit_copy_update(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    if (words.size() < 2 || (words[0] & 0xffe0fc00u) != 0x4ea01c00u) return 0;
+    const unsigned d = words[0] & 31u, s = bits(words[0], 9, 5);
+    if (s == d || s != bits(words[0], 20, 16)) return 0;
+    const auto w = words[1];
+    const unsigned n = bits(w, 9, 5), m = bits(w, 20, 16);
+    if ((w & 0xffe0fc1fu) == (0x6e601c00u | d)) {   // BSL Vd.16B, Vn.16B, Vm.16B
+        if (n == d || m == d || !neon_on(neon_no_mask_fusion) || !ctx.vec_lane_masks(s)) return 0;
+        V v(ctx);
+        if (!v.avx) return 0;
+        if (ctx.can_defer_cold()) {
+            bool max = false;
+            if (const auto width = ctx.vec_compare_select(s, n, m, max)) {
+                ctx.clobber_host_flags();
+                const Xmm t = ctx.read_vec(n), f = ctx.read_vec(m), mask = ctx.read_vec(s);
+                const Xmm out = ctx.write_vec(d);
+                auto* as = &v.a;
+                const auto slow = as->new_label(), done = as->new_label();
+                as->test(8, x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, fpcr)) + 3), 1);
+                as->jcc(x64::Cond::ne, slow);
+                const auto op = width == 32 ? (max ? x64::sse::maxps : x64::sse::minps)
+                                            : (max ? x64::sse::maxpd : x64::sse::minpd);
+                v.op(op, out, t, f);
+                as->bind(done);
+                ctx.defer_cold([=]() {
+                    as->bind(slow);
+                    as->vex_is4(vop::vblendvps, out, f, t, mask);
+                    as->jmp(done);
+                });
+                return 2;
+            }
+        }
+        const Xmm mask = ctx.read_vec(s), no = ctx.read_vec(m);
+        const Src yes = source(ctx, n);
+        const Xmm out = ctx.write_vec(d);
+        if (yes.is_mem) v.a.vex_is4(vop::vblendvps, out, no, yes.mem, mask);
+        else v.a.vex_is4(vop::vblendvps, out, no, yes.reg, mask);
+        return 2;
+    }
+    // ZIP2 Vs.2D, Vs.2D, Vm.2D; INS Vd.D[1], Vm.D[0] produces both
+    // halves of an interleave. Write the low half before replacing Vs.
+    if (words.size() >= 3 && (w & 0xffe0fc1fu) == (0x4ec07800u | s) && n == s && m != s && m != d &&
+        words[2] == (0x6e180400u | (m << 5) | d)) {
+        V v(ctx);
+        if (!v.avx) return 0;
+        const Xmm a = ctx.read_vec(s), b = ctx.read_vec(m);
+        const Xmm lo = ctx.write_vec(d), hi = ctx.write_vec(s);
+        v.op(op::punpcklqdq, lo, a, b);
+        v.op(op::punpckhqdq, hi, a, b);
+        return 3;
+    }
+    return 0;
+}
+
 // SQXTN|SQXTUN Vd.4H, Vn.4S + SQXTN2|SQXTUN2 Vd.8H, Vm.4S (or .8B/.16B from
 // .8H): one two-source pack. The second instruction overwrites the first
 // result, which it must not read (Vm != Vd). FPSR.QC is not modelled
@@ -1353,6 +1409,7 @@ unsigned emit_narrow_pair(EmitContext& ctx, std::span<const std::uint32_t> words
 } // namespace
 
 unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    if (const auto n = emit_copy_update(ctx, words)) return n;
     if (const auto n = emit_movemask(ctx, words)) return n;
     if (const auto n = emit_mask_count(ctx, words)) return n;
     if (const auto n = emit_addv_extract(ctx, words)) return n;

@@ -25,6 +25,8 @@ endif()
 # dispatch_guest_exception) in runtime_test_stubs.cpp.
 fx_add_test(fx_runtime_tests
     SOURCES
+        # Exercise the real record layout in the cache stand-in.
+        ${CMAKE_CURRENT_LIST_DIR}/../cache/format.cpp
         ${CMAKE_CURRENT_LIST_DIR}/tests/runtime_test_stubs.cpp
         ${CMAKE_CURRENT_LIST_DIR}/tests/runtime_tests.cpp
         ${CMAKE_CURRENT_LIST_DIR}/tests/runtime_region_tests.cpp

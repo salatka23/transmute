@@ -50,7 +50,11 @@ bool try_read64(std::uint64_t address, std::uint64_t& value) noexcept {
 
 bool try_copy(void* destination, const void* source, std::size_t size) noexcept {
     __try {
-        std::memcpy(destination, source, size);
+        // The unwinder mostly copies one entry, saved register or xdata word.
+        // Keep both the unaligned load and store inside the exception guard.
+        if (size == 8) std::memcpy(destination, source, 8);
+        else if (size == 4) std::memcpy(destination, source, 4);
+        else std::memcpy(destination, source, size);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;

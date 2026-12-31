@@ -1052,6 +1052,7 @@ FX_TEST(core_tier2_vector_diamond_swap) {
     r.machine.options.optimize = 1;
     core::PlanOverrides o{};
     o.vector_pin_limit = 0;
+    o.no_merge_hosts = true;   // else both arms load into the merge's registers
     // Both arms produce dirty v0 and v1, in opposite host order. The
     // subtract makes the permutation observable on each arm.
     const std::vector<std::uint32_t> w{
@@ -1280,8 +1281,9 @@ FX_TEST(core_fast_tier0_acyclic_and_loop) {
         FX_CHECK(r.last.tier_ups >= 1u);
     }
 
-    // 3. fast_tier0 pins read-only x28/x26 into idle callee-saved hosts (r14/r12)
-    // without evicting globals or needing exit flushes.
+    // 3. fast_tier0 pins read-only x28/x26 into the hosts the convention leaves
+    // free (r12, then the volatile r11/r10) without evicting globals or needing
+    // exit flushes.
     {
         const std::vector<std::uint32_t> prog{
             add_shift(true, false, false, 0, 28, 0, 0, 0),
@@ -1302,8 +1304,8 @@ FX_TEST(core_fast_tier0_acyclic_and_loop) {
         const auto reg = translate_region(r.program_base(), code, opt);
         bool pinned_x28 = false, pinned_x26 = false;
         for (const auto& p : reg.pins) {
-            if (!p.vector && p.guest == 28 && (p.host == 14 || p.host == 12)) pinned_x28 = true;
-            if (!p.vector && p.guest == 26 && (p.host == 14 || p.host == 12)) pinned_x26 = true;
+            if (!p.vector && p.guest == 28) pinned_x28 = p.host == 12;
+            if (!p.vector && p.guest == 26) pinned_x26 = p.host == 11;
         }
         FX_CHECK(pinned_x28);
         FX_CHECK(pinned_x26);

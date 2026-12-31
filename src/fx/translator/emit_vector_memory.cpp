@@ -5,10 +5,9 @@
 //
 // Fault discipline: every access is preceded by mark_may_fault(), and no
 // guest register is written before the last access that can fault. For
-// multi-register loads the LAST chunk is loaded first into a temp and the
-// FIRST chunk next; once both succeeded every byte in between lies on one of
-// those two pages (spans are at most 64 bytes), so the remaining loads can go
-// straight into their destinations.
+// multi-register loads, probe one endpoint into a temporary or a deferred
+// destination, then load the opposite endpoint. Once both succeeded every
+// byte in between lies on one of those two pages (spans are at most 64 bytes).
 #include "fx/translator/emit_neon_internal.hpp"
 
 #include <vector>
@@ -328,15 +327,27 @@ unsigned pair(EmitContext& ctx, std::uint32_t w) {
     const Mem m = mode == 1 ? ptr(base) : writeback ? ptr(base, static_cast<std::int32_t>(imm)) : base_offset(ctx, rn, imm);
     const Mem m2 = offset(m, static_cast<std::int32_t>(bytes));
     if (load) {
-        // The first value goes through a temp unless its destination is only
-        // committed at the end of the instruction (rule 2).
-        const bool direct = ctx.vec_write_deferred(rt) && rt != rt2;
-        const Xmm t = direct ? Xmm{} : ctx.temp_vec();
+        const bool direct = rt != rt2 && ctx.vec_write_deferred(rt);
+        const bool reverse = !direct && rt != rt2 && ctx.vec_write_deferred(rt2);
+        const bool packed = !direct && !reverse && rt != rt2 && bytes < 16 && mv.v.avx;
+        const Xmm t = direct || reverse || packed ? Xmm{} : ctx.temp_vec();
         const Xmm d1 = ctx.write_vec(rt);
         const Xmm d2 = ctx.write_vec(rt2);
-        mv.load(bytes, direct ? d1 : t, m, Gp::none);
-        mv.load(bytes, d2, m2, Gp::none);
-        if (!direct) mv.v.mov(d1, t);
+        if (packed) {
+            // Both destinations are live in the fault map. One unaligned
+            // load of exactly the pair's bytes can target a pin directly.
+            mv.load(2 * bytes, d2, m, Gp::none);
+            if (bytes == 4) mv.v.op_imm(op::insertps, d1, d2, d2, 0x0e);
+            else mv.v.movq(d1, d2);
+            mv.v.psrldq(d2, d2, bytes);
+        } else if (reverse) {
+            mv.load(bytes, d2, m2, Gp::none);
+            mv.load(bytes, d1, m, Gp::none);
+        } else {
+            mv.load(bytes, direct ? d1 : t, m, Gp::none);
+            mv.load(bytes, d2, m2, Gp::none);
+            if (!direct) mv.v.mov(d1, t);
+        }
         note_scalar_load(ctx, rt, bytes);
         note_scalar_load(ctx, rt2, bytes);
     } else {
@@ -395,7 +406,7 @@ Const128 scatter_control(unsigned count, unsigned esize, unsigned reg_bytes, uns
 void gather(V& v, unsigned count, unsigned size, bool q, const Xmm* chunks, unsigned nchunks,
             const Xmm* out) {
     const unsigned esize = 1u << size, reg_bytes = q ? 16 : 8;
-    const Xmm t = v.temp();
+    const Xmm t = nchunks > 1 ? v.temp() : Xmm{};
     for (unsigned j = 0; j < count; ++j) {
         bool first = true;
         for (unsigned c = 0; c < nchunks; ++c) {
@@ -463,6 +474,25 @@ void transpose4(V& v, const Xmm* in, const Xmm* out, Xmm t0, Xmm t1) {
 // LD1-LD4 / ST1-ST4 (multiple structures)
 // ============================================================================
 
+// Plain, replicating and lane loads all have one access per destination.
+// Only the first access needs a deferred destination. Load the opposite
+// endpoint next, so even pinned middle registers can be filled in place.
+// With both endpoints pinned, keep the last element in scratch as before.
+template <class Load>
+void load_registers(Mover& mv, unsigned rt, unsigned regs, Load load) {
+    auto& ctx = mv.ctx;
+    const unsigned last = regs - 1;
+    const bool first = regs > 1 && ctx.vec_write_deferred(rt);
+    const bool scratch = regs > 1 && !first && !ctx.vec_write_deferred((rt + last) & 31);
+    const Xmm t = scratch ? ctx.temp_vec() : Xmm{};
+    Xmm d[4];
+    for (unsigned i = 0; i < regs; ++i) d[i] = ctx.write_vec((rt + i) & 31);
+    if (first) load(0, d[0]);
+    load(last, scratch ? t : d[last]);
+    for (unsigned i = first ? 1u : 0u; i < last; ++i) load(i, d[i]);
+    if (scratch) mv.v.mov(d[last], t);
+}
+
 unsigned multiple(EmitContext& ctx, std::uint32_t w) {
     const bool q = bit(w, 30), load = bit(w, 22), post = bit(w, 23);
     const unsigned rm = bits(w, 20, 16), opcode = bits(w, 15, 12), size = bits(w, 11, 10);
@@ -520,16 +550,29 @@ unsigned multiple(EmitContext& ctx, std::uint32_t w) {
                 v.op(kUnpackHi[size], lo, x[0], x[1]);
                 mv.store(16, offset(m, 16), lo);
             }
+        } else if (size == 3) {
+            // ST3/ST4 .2D: one unpack or blend produces a complete chunk.
+            // Store each in address order and reuse the same scratch XMM.
+            const Xmm c = v.temp();
+            v.op(op::punpcklqdq, c, x[0], x[1]);
+            mv.store(16, m, c);
+            if (structure == 3) {
+                v.op_imm(op::pblendw, c, x[2], x[0], 0xf0);
+                mv.store(16, offset(m, 16), c);
+                v.op(op::punpckhqdq, c, x[1], x[2]);
+                mv.store(16, offset(m, 32), c);
+            } else {
+                v.op(op::punpcklqdq, c, x[2], x[3]);
+                mv.store(16, offset(m, 16), c);
+                v.op(op::punpckhqdq, c, x[0], x[1]);
+                mv.store(16, offset(m, 32), c);
+                v.op(op::punpckhqdq, c, x[2], x[3]);
+                mv.store(16, offset(m, 48), c);
+            }
         } else if (structure == 4) {
             Xmm c[4] = {v.temp(), v.temp(), v.temp(), v.temp()};
             const Xmm t0 = v.temp(), t1 = v.temp();
-            if (size == 3) {
-                v.op(op::punpcklqdq, c[0], x[0], x[1]);
-                v.op(op::punpcklqdq, c[1], x[2], x[3]);
-                v.op(op::punpckhqdq, c[2], x[0], x[1]);
-                v.op(op::punpckhqdq, c[3], x[2], x[3]);
-                for (unsigned i = 0; i < 4; ++i) mv.store(16, offset(m, static_cast<std::int32_t>(16 * i)), c[i]);
-            } else if (q) {
+            if (q) {
                 transpose4(v, x, c, t0, t1);
                 for (unsigned i = 0; i < 4; ++i) {
                     if (size < 2) v.pshufb(c[i], c[i], kUngroup4[size]);
@@ -561,7 +604,7 @@ unsigned multiple(EmitContext& ctx, std::uint32_t w) {
             v.op_imm(op::shufps, c, c, s, 0xd8);         // g1 b1 r2 g2
             mv.store(16, offset(m, 16), c);
             mv.store(16, offset(m, 32), t);
-        } else if (size < 3 && neon_on(neon_old_struct)) {
+        } else if (neon_on(neon_old_struct)) {
             // ST3: each chunk is built and stored before the next, 2 temps
             // beside the 3 sources (5 XMM registers; 7 before). Stores may be
             // partially performed when a later chunk faults.
@@ -586,13 +629,7 @@ unsigned multiple(EmitContext& ctx, std::uint32_t w) {
         } else {   // ST3
             const unsigned nchunks = (total + 15) / 16;
             Xmm c[3] = {v.temp(), v.temp(), v.temp()};
-            if (size == 3) {
-                v.op(op::punpcklqdq, c[0], x[0], x[1]);
-                v.op_imm(op::pblendw, c[1], x[2], x[0], 0xf0);
-                v.op(op::punpckhqdq, c[2], x[1], x[2]);
-            } else {
-                scatter(v, 3, size, q, x, nchunks, c);
-            }
+            scatter(v, 3, size, q, x, nchunks, c);
             for (unsigned i = 0; i < nchunks; ++i) {
                 const unsigned bytes = std::min(16u, total - 16 * i);
                 mv.store(bytes, offset(m, static_cast<std::int32_t>(16 * i)), c[i]);
@@ -601,24 +638,9 @@ unsigned multiple(EmitContext& ctx, std::uint32_t w) {
     } else {
         Xmm d[4];
         if (structure == 1) {
-            // Last chunk first into a temp, then the others straight into
-            // their destinations; all in order when every destination is
-            // committed at the end of the instruction.
-            bool direct = regs > 1;
-            for (unsigned i = 0; i < regs && direct; ++i) direct = ctx.vec_write_deferred(reg(i));
-            const Xmm t = regs > 1 && !direct ? ctx.temp_vec() : Xmm{};
-            for (unsigned i = 0; i < regs; ++i) d[i] = ctx.write_vec(reg(i));
-            if (regs == 1) {
-                mv.load(reg_bytes, d[0], m, Gp::none);
-            } else if (direct) {
-                for (unsigned i = 0; i < regs; ++i)
-                    mv.load(reg_bytes, d[i], offset(m, static_cast<std::int32_t>(i * reg_bytes)), Gp::none);
-            } else {
-                mv.load(reg_bytes, t, offset(m, static_cast<std::int32_t>((regs - 1) * reg_bytes)), Gp::none);
-                for (unsigned i = 0; i + 1 < regs; ++i)
-                    mv.load(reg_bytes, d[i], offset(m, static_cast<std::int32_t>(i * reg_bytes)), Gp::none);
-                v.mov(d[regs - 1], t);
-            }
+            load_registers(mv, rt, regs, [&](unsigned i, Xmm dst) {
+                mv.load(reg_bytes, dst, offset(m, static_cast<std::int32_t>(i * reg_bytes)), Gp::none);
+            });
         } else if (neon_on(neon_old_struct) && size < 3 && (structure == 4 || (structure == 3 && q))) {
             // LD4 and LD3 (128-bit) in 6 XMM registers instead of 8-10: as for
             // LD1, the last chunk is loaded first into a temp (the fault
@@ -635,19 +657,18 @@ unsigned multiple(EmitContext& ctx, std::uint32_t w) {
             if (structure == 4 && q) {
                 if (size < 2) {
                     for (unsigned i = 0; i < 3; ++i) v.pshufb(d[i], d[i], kGroup4[size]);
-                    v.pshufb(d[3], t, kGroup4[size]);
-                } else {
-                    v.mov(d[3], t);
+                    v.pshufb(t, t, kGroup4[size]);
                 }
-                // In-place 4x4 transpose of dwords: d[k] = {in0[k], in1[k], in2[k], in3[k]}.
-                v.op(op::punpckldq, t, d[0], d[1]);      // a0 b0 a1 b1
-                v.op(op::punpckhdq, u, d[0], d[1]);      // a2 b2 a3 b3
-                v.op(op::punpckldq, d[0], d[2], d[3]);   // c0 d0 c1 d1
-                v.op(op::punpckhdq, d[1], d[2], d[3]);   // c2 d2 c3 d3
-                v.op(op::punpcklqdq, d[2], u, d[1]);
-                v.op(op::punpckhqdq, d[3], u, d[1]);
-                v.op(op::punpckhqdq, d[1], t, d[0]);
-                v.op(op::punpcklqdq, d[0], t, d[0]);
+                // Keep the last chunk in t. Use the free d[3] for the
+                // high half of the first unpack and then its own result.
+                v.op(op::punpckldq, u, d[0], d[1]);      // a0 b0 a1 b1
+                v.op(op::punpckhdq, d[3], d[0], d[1]);   // a2 b2 a3 b3
+                v.op(op::punpckldq, d[0], d[2], t);      // c0 d0 c1 d1
+                v.op(op::punpckhdq, d[1], d[2], t);      // c2 d2 c3 d3
+                v.op(op::punpcklqdq, d[2], d[3], d[1]);
+                v.op(op::punpckhqdq, d[3], d[3], d[1]);
+                v.op(op::punpckhqdq, d[1], u, d[0]);
+                v.op(op::punpcklqdq, d[0], u, d[0]);
             } else if (structure == 4) {   // 64-bit registers: chunks d[0] and t
                 if (size < 2) {
                     v.pshufb(d[0], d[0], kGroup4[size]);
@@ -667,52 +688,51 @@ unsigned multiple(EmitContext& ctx, std::uint32_t w) {
                 v.op_imm(op::shufps, d[0], d[0], d[1], 0x8c);   // r0 r1 r2 r3
                 v.op_imm(op::shufps, d[2], u, t, 0xcd);         // b0 b1 b2 b3
                 v.op_imm(op::shufps, d[1], u, d[1], 0xd8);      // g0 g1 g2 g3
-            } else {   // LD3 Q: chunks d[0], d[1], t; outputs 2, 1 (into u), then 0
+            } else {   // LD3.16B / LD3.8H: all three chunks contribute to each output.
                 const unsigned esize = 1u << size;
                 const Xmm chunk[3] = {d[0], d[1], t};
-                const auto build = [&](unsigned j, Xmm out, unsigned first_chunk) {
-                    bool first = true;
-                    for (unsigned c = first_chunk; c < 3; ++c) {
-                        bool any = false;
-                        const Const128 control = gather_control(3, esize, 16, j, c, any);
-                        if (!any) continue;
-                        if (first) {
-                            v.pshufb(out, chunk[c], control);
-                            first = false;
-                        } else {
-                            v.pshufb(w3, chunk[c], control);
-                            v.por(out, out, w3);
-                        }
-                    }
-                    return !first;
+                const auto part = [&](Xmm dst, unsigned j, unsigned c) {
+                    bool any;
+                    v.pshufb(dst, chunk[c], gather_control(3, esize, 16, j, c, any));
                 };
-                build(2, d[2], 0);
-                build(1, u, 0);
-                // Output 0: chunks 1 and 2 into w3's partner, then chunk 0 in place.
-                bool any1 = false, any2 = false;
-                const Const128 c01 = gather_control(3, esize, 16, 0, 1, any1);
-                const Const128 c02 = gather_control(3, esize, 16, 0, 2, any2);
-                const Const128 c00 = [&] { bool a0 = false; return gather_control(3, esize, 16, 0, 0, a0); }();
-                if (any1) v.pshufb(w3, d[1], c01);
-                v.mov(d[1], u);   // output 1 (chunk 1 consumed)
-                if (any2) {
-                    v.pshufb(u, t, c02);
-                    if (any1) v.por(w3, w3, u);
-                    else v.mov(w3, u);
-                }
-                v.pshufb(d[0], d[0], c00);
-                if (any1 || any2) v.por(d[0], d[0], w3);
+                part(d[2], 2, 0);
+                part(u, 2, 1);
+                v.por(d[2], d[2], u);
+                part(u, 2, 2);
+                v.por(d[2], d[2], u);
+                // Save the contributions to output 0 before reusing chunk 1.
+                part(w3, 0, 1);
+                part(u, 0, 2);
+                v.por(w3, w3, u);
+                part(d[1], 1, 1);
+                part(u, 1, 0);
+                v.por(d[1], d[1], u);
+                part(u, 1, 2);
+                v.por(d[1], d[1], u);
+                part(d[0], 0, 0);
+                v.por(d[0], d[0], w3);
             }
         } else {
             const unsigned nchunks = (total + 15) / 16;
             Xmm c[4];
-            for (unsigned i = 0; i < nchunks; ++i) c[i] = ctx.temp_vec();
+            for (unsigned i = 0; i < regs; ++i) d[i] = ctx.write_vec(reg(i));
+            // Keep the last (fault probe) chunk in scratch. Each other
+            // chunk can live in the destination that consumes it last.
+            if (structure == 2) {
+                c[0] = d[1];
+                if (q) c[1] = ctx.temp_vec();
+            } else if (size == 3 && structure == 3) {
+                c[0] = d[0]; c[1] = d[2]; c[2] = ctx.temp_vec();
+            } else if (size == 3) {
+                c[0] = d[1]; c[1] = d[3]; c[2] = d[2]; c[3] = ctx.temp_vec();
+            } else {
+                for (unsigned i = 0; i < nchunks; ++i) c[i] = ctx.temp_vec();
+            }
             // Load the last chunk first (the only partial one for 64-bit LD3).
             for (unsigned k = nchunks; k-- > 0;) {
                 const unsigned bytes = std::min(16u, total - 16 * k);
                 mv.load(bytes, c[k], offset(m, static_cast<std::int32_t>(16 * k)), Gp::none);
             }
-            for (unsigned i = 0; i < regs; ++i) d[i] = ctx.write_vec(reg(i));
             if (structure == 2) {
                 if (q) {
                     if (size == 3) {
@@ -758,8 +778,8 @@ unsigned multiple(EmitContext& ctx, std::uint32_t w) {
                 }
             } else {   // LD3
                 if (size == 3) {
-                    v.op_imm(op::pblendw, d[0], c[0], c[1], 0xf0);
                     v.op_imm(op::palignr, d[1], c[2], c[0], 8);
+                    v.op_imm(op::pblendw, d[0], c[0], c[1], 0xf0);
                     v.op_imm(op::pblendw, d[2], c[1], c[2], 0xf0);
                 } else {
                     gather(v, 3, size, q, c, nchunks, d);
@@ -767,6 +787,8 @@ unsigned multiple(EmitContext& ctx, std::uint32_t w) {
             }
         }
     }
+    if (load && !q)
+        for (unsigned i = 0; i < regs; ++i) ctx.note_vec_zero_above(reg(i), 64);
     if (post) {
         if (rm == 31) writeback_imm(ctx, rn, base, total);
         else writeback_reg(ctx, rn, base, offset_reg);
@@ -801,8 +823,8 @@ unsigned single(EmitContext& ctx, std::uint32_t w) {
                 else v.un(op::movq_load, d, em);
                 return;
             }
-            if (v.avx2) {
-                static constexpr VexOp ops[3] = {vop::vpbroadcastb, vop::vpbroadcastw, vop::vpbroadcastd};
+            if (v.avx2 || (v.avx && size == 2)) {
+                static constexpr VexOp ops[3] = {vop::vpbroadcastb, vop::vpbroadcastw, vop::vbroadcastss};
                 ctx.mark_may_fault();
                 v.vex2(ops[size], d, em);
                 if (!q) v.movq(d, d);
@@ -823,17 +845,13 @@ unsigned single(EmitContext& ctx, std::uint32_t w) {
             default: v.pshufd(d, d, q ? 0x00 : 0x50); break;
             }
         };
-        const Gp g = size < 2 ? ctx.temp_gpr() : Gp::none;
-        Xmm d[4];
-        const Xmm t = regs > 1 ? ctx.temp_vec() : Xmm{};
-        for (unsigned i = 0; i < regs; ++i) d[i] = ctx.write_vec(reg(i));
-        if (regs == 1) {
-            broadcast_mem(d[0], m, g);
-        } else {
-            broadcast_mem(t, offset(m, static_cast<std::int32_t>((regs - 1) * esize)), g);
-            for (unsigned i = 0; i + 1 < regs; ++i)
-                broadcast_mem(d[i], offset(m, static_cast<std::int32_t>(i * esize)), g);
-            v.mov(d[regs - 1], t);
+        const Gp g = size < 2 && !v.avx2 ? ctx.temp_gpr() : Gp::none;
+        load_registers(mv, rt, regs, [&](unsigned i, Xmm dst) {
+            broadcast_mem(dst, offset(m, static_cast<std::int32_t>(i * esize)), g);
+        });
+        for (unsigned i = 0; i < regs; ++i) {
+            if (!q) ctx.note_vec_zero_above(reg(i), 64);
+            else ctx.note_vec_broadcast(reg(i), size == 3 ? 64 : 32);
         }
         if (post) {
             if (rm == 31) writeback_imm(ctx, rn, base, regs * esize);
@@ -861,15 +879,21 @@ unsigned single(EmitContext& ctx, std::uint32_t w) {
     const Gp offset_reg = post && rm != 31 ? ctx.read_gpr(rm) : Gp::none;
     const Mem m = post ? ptr(base) : base_offset(ctx, rn, 0);
     if (load) {
-        Xmm dold[4], d[4];
+        Xmm dold[4];
         for (unsigned i = 0; i < regs; ++i) dold[i] = ctx.read_vec(reg(i));
-        const Gp g = regs > 1 ? ctx.temp_gpr() : Gp::none;
-        // Last element first into a GPR; the others insert from memory.
-        if (regs > 1) mv.load_gpr(esize_log, g, offset(m, static_cast<std::int32_t>((regs - 1) * esize)));
-        for (unsigned i = 0; i < regs; ++i) d[i] = ctx.write_vec(reg(i));
-        for (unsigned i = 0; i + 1 < regs || (regs == 1 && i == 0); ++i)
-            mv.insert_lane(esize_log, d[i], dold[i], offset(m, static_cast<std::int32_t>(i * esize)), lane);
-        if (regs > 1) mv.insert_gpr(esize_log, d[regs - 1], dold[regs - 1], g, lane);
+        const unsigned last = regs - 1;
+        const auto insert = [&](unsigned i, Xmm dst) {
+            mv.insert_lane(esize_log, dst, dold[i], offset(m, static_cast<std::int32_t>(i * esize)), lane);
+        };
+        if (regs > 1 && !ctx.vec_write_deferred(rt) && !ctx.vec_write_deferred(reg(last))) {
+            // Use a GPR for the last element when both endpoints are pinned.
+            const Gp g = ctx.temp_gpr();
+            mv.load_gpr(esize_log, g, offset(m, static_cast<std::int32_t>(last * esize)));
+            for (unsigned i = 0; i < last; ++i) insert(i, ctx.write_vec(reg(i)));
+            mv.insert_gpr(esize_log, ctx.write_vec(reg(last)), dold[last], g, lane);
+        } else {
+            load_registers(mv, rt, regs, insert);
+        }
     } else {
         for (unsigned i = 0; i < regs; ++i) {
             const Xmm x = ctx.read_vec(reg(i));

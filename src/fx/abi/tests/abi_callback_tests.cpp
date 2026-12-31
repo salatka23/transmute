@@ -141,6 +141,32 @@ FX_TEST(callback_floating_point_and_stack_arguments) {
     FX_CHECK_EQ(c.x[31], sp);
 }
 
+FX_TEST(callback_register_slots_and_variadic_tail) {
+    // Win64 rcx/xmm1/r8/xmm3 and the first stack argument map to two
+    // integer and three FP registers in the guest.
+    const auto mixed = make_guest_function([](GuestContext& g) {
+        set_d(g, 0, static_cast<double>(g.x[0] + g.x[1]) + d_of(g, 0) + f_of(g, 1) + d_of(g, 2));
+    });
+    using Mixed = double (*)(int, double, int, float, double);
+    auto call = reinterpret_cast<Mixed>(const_cast<void*>(host_callable(mixed, "d(idifd)")));
+    FX_CHECK_EQ(call(1, 2.5, 3, 4.5f, 5.0), 16.0);
+    FX_CHECK_EQ(abi::wrap_callback_argument(mixed, abi::intern_signature("d(idifd)")),
+                reinterpret_cast<std::uint64_t>(call));
+
+    // Named double in xmm0 followed by the eight extra slots forwarded by
+    // callback_dispatch. Only the ninth value goes on the guest stack.
+    const auto var = make_guest_function([](GuestContext& g) {
+        double d;
+        std::memcpy(&d, &g.x[0], sizeof(d));
+        std::uint64_t result = static_cast<std::uint64_t>(d);
+        for (unsigned i = 1; i < 8; ++i) result += i * g.x[i];
+        g.x[0] = result + 8 * *reinterpret_cast<const std::uint64_t*>(g.x[31]);
+    });
+    using Variadic = long long (*)(double, ...);
+    auto invoke = reinterpret_cast<Variadic>(const_cast<void*>(host_callable(var, "l(d.)")));
+    FX_CHECK_EQ(invoke(10.0, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL, 7LL, 8LL), 214);
+}
+
 FX_TEST(callback_aggregates) {
     auto& c = ctx();
     // V3f fn(float, int): Win64 passes a hidden result pointer in rcx, the

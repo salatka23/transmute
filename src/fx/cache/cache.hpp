@@ -30,6 +30,12 @@ void cache_module_mapped(const GuestModule& module);
 // (any entry point), relocated to the module's current base. False if none.
 bool cache_lookup(std::uint64_t guest_pc, TranslatedRegion& region);
 
+// Runtime install only. A file hit pins its validated record through the
+// copy into the arena. Worker-owned records are rebuilt in fallback instead
+// (record.view.header == nullptr). Neither holds the cache read epoch.
+namespace cachefmt { struct InstallRecord; }
+bool cache_lookup_for_install(std::uint64_t guest_pc, cachefmt::InstallRecord& record, TranslatedRegion& fallback);
+
 // Runtime: a region was translated by the JIT. The cache may persist it
 // (asynchronously). Regions outside guest modules are ignored.
 void cache_store(const TranslatedRegion& region);

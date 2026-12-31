@@ -223,21 +223,17 @@ struct OpenTask {
     std::atomic<bool> published{true};
     std::atomic<bool> has_main{false};   // set before state = 2
     std::atomic<bool> ready_fired{false};
-    ModuleFiles* result{};
-    std::atomic<bool> adopted{false};
+    // A runtime install may outlive the module table read epoch. Keeping
+    // this task alive pins the immutable file views through the arena copy.
+    std::unique_ptr<ModuleFiles> result;
     host::RwLock lock;
     host::CondVar done;
-    ~OpenTask() {
-        if (!adopted.load()) delete result;
-    }
 };
 
 struct CacheModule {
     std::uint64_t base{};
     std::uint64_t size{};
     std::shared_ptr<OpenTask> task;
-    std::atomic<ModuleFiles*> files{nullptr};  // adopted from task->result
-    ~CacheModule() { delete files.load(); }
 };
 
 struct ModuleTable {
@@ -632,11 +628,11 @@ void run_task(Global& g, OpenTask& task) {
         g.tasks_running.fetch_add(1);
         ModuleFiles* files = build_files(g, task);
         g.tasks_running.fetch_sub(1);
-        const bool has_main = files->has_main;  // `files` may be freed once published
+        const bool has_main = files->has_main;
         task.has_main.store(has_main);
         {
             Exclusive lock(task.lock);
-            task.result = files;
+            task.result.reset(files);
             task.state.store(2);
         }
         task.done.notify_all();
@@ -665,17 +661,10 @@ void submit(Global& g, const std::shared_ptr<OpenTask>& task) {
     }
 }
 
-// Files of `m` if its task has finished (adopting them), else nullptr.
+// The task publishes its immutable result with the state transition to 2.
 // Caller holds a ReadGuard.
-const ModuleFiles* ready_files(CacheModule& m) {
-    ModuleFiles* f = m.files.load(std::memory_order_acquire);
-    if (f || !m.task || m.task->state.load(std::memory_order_acquire) != 2) return f;
-    ModuleFiles* expected = nullptr;
-    if (m.files.compare_exchange_strong(expected, m.task->result)) {
-        m.task->adopted.store(true);
-        return m.task->result;
-    }
-    return expected;
+const ModuleFiles* ready_files(const CacheModule& m) {
+    return m.task && m.task->state.load(std::memory_order_acquire) == 2 ? m.task->result.get() : nullptr;
 }
 
 // Runs `fn(module, files)` for the module containing `address` once its files
@@ -708,8 +697,13 @@ bool with_module(Global& g, std::uint64_t address, Fn&& fn) {
 thread_local bool t_copy_lookup = false;
 thread_local std::int64_t t_copy_delta = 0;
 
+struct LookupOutput {
+    TranslatedRegion& rebuilt;
+    cachefmt::InstallRecord* mapped;
+};
+
 bool try_record(Global& g, const CacheModule& m, const std::uint8_t* data, std::size_t avail, std::uint32_t rva,
-                TranslatedRegion& out, RecordView* used = nullptr, bool verify_checksum = true) {
+                LookupOutput out, RecordView* used = nullptr, bool verify_checksum = true) {
     RecordView v;
     if (!cachefmt::decode_record(data, avail, verify_checksum, v)) {
         g.records_rejected.fetch_add(1, std::memory_order_relaxed);
@@ -742,7 +736,12 @@ bool try_record(Global& g, const CacheModule& m, const std::uint8_t* data, std::
             return false;
         }
     }
-    cachefmt::rebuild_region(v, t_copy_lookup ? m.base + static_cast<std::uint64_t>(t_copy_delta) : m.base, out);
+    if (out.mapped) {
+        *out.mapped = {v, m.base, m.task};
+    } else {
+        const auto base = t_copy_lookup ? m.base + static_cast<std::uint64_t>(t_copy_delta) : m.base;
+        cachefmt::rebuild_region(v, base, out.rebuilt);
+    }
     g.hits.fetch_add(1, std::memory_order_relaxed);
     if (used) *used = v;
     return true;
@@ -769,7 +768,7 @@ void promote_cold(Global& g, const ModuleFiles& f, const RecordView& v) {
     if (pending >= kWakeBytes) wake_writer(g);
 }
 
-bool lookup_files(Global& g, const CacheModule& m, const ModuleFiles& f, std::uint64_t pc, TranslatedRegion& out) {
+bool lookup_files(Global& g, const CacheModule& m, const ModuleFiles& f, std::uint64_t pc, LookupOutput out) {
     const std::uint64_t rel = pc - m.base;
     if (rel > 0xFFFF'FFFFull) return false;
     const auto rva = static_cast<std::uint32_t>(rel);
@@ -796,12 +795,13 @@ bool lookup_files(Global& g, const CacheModule& m, const ModuleFiles& f, std::ui
             const ModuleFiles& f;
             std::uint32_t rva;
             TranslatedRegion& out;
-        } context{g, m, f, rva, out};
+        } context{g, m, f, rva, out.rebuilt};
         const auto try_pool = [](void* p, const std::uint8_t* data, std::size_t size) {
             auto& c = *static_cast<Context*>(p);
             RecordView used;
             // Built in this process (never read from disk): no record checksum to verify.
-            if (!try_record(c.g, c.m, data, size, c.rva, c.out, &used, false)) return false;
+            // Pool bytes are owned by the worker, not by the module's files.
+            if (!try_record(c.g, c.m, data, size, c.rva, {c.out, nullptr}, &used, false)) return false;
             promote_cold(c.g, c.f, used);
             cache_detail::external_aot_note_record(c.m.base, used);
             return true;
@@ -1359,13 +1359,22 @@ void cache_module_unloaded(const GuestModule& module) {
     for (CacheModule* m : removed) delete m;
 }
 
-bool cache_lookup(std::uint64_t guest_pc, TranslatedRegion& region) {
+static bool lookup_region(std::uint64_t guest_pc, LookupOutput out) {
     if (!g_enabled.load(std::memory_order_relaxed)) return false;
     Global& g = G();
     g.lookups.fetch_add(1, std::memory_order_relaxed);
     return with_module(g, guest_pc, [&](const CacheModule& m, const ModuleFiles& f) {
-        return lookup_files(g, m, f, guest_pc, region);
+        return lookup_files(g, m, f, guest_pc, out);
     });
+}
+
+bool cache_lookup(std::uint64_t guest_pc, TranslatedRegion& region) {
+    return lookup_region(guest_pc, {region, nullptr});
+}
+
+bool cache_lookup_for_install(std::uint64_t guest_pc, cachefmt::InstallRecord& record, TranslatedRegion& fallback) {
+    record = {};
+    return lookup_region(guest_pc, {fallback, &record});
 }
 
 void cache_store(const TranslatedRegion& region) {
@@ -1388,7 +1397,7 @@ bool cache_lookup_copy(std::uint64_t source_pc, std::int64_t delta, TranslatedRe
         ~Scope() { t_copy_lookup = false; t_copy_delta = 0; }
     } scope(delta);
     return with_module(g, source_pc, [&](const CacheModule& m, const ModuleFiles& f) {
-        return lookup_files(g, m, f, source_pc, region);
+        return lookup_files(g, m, f, source_pc, {region, nullptr});
     });
 }
 

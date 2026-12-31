@@ -1407,6 +1407,10 @@ void MachOImage::bind(transmute::GuestMemory& memory, std::uint64_t load_base,
     }
     std::vector<transmute::GuestScalarWrite> writes;
     writes.reserve(fixups_.size());
+    // Chained fixups usually visit many consecutive slots in one mapping.
+    // All resolver calls are complete and no writes occur until the entire
+    // batch has passed preflight, so reuse its bounds for adjacent slots.
+    std::optional<transmute::GuestMemory::RegionInfo> region;
     for (const auto& fixup : fixups_) {
         std::uint64_t value;
         if (fixup.import) {
@@ -1431,9 +1435,11 @@ void MachOImage::bind(transmute::GuestMemory& memory, std::uint64_t load_base,
             value = add(load_base, fixup.target_offset) | (static_cast<std::uint64_t>(fixup.high8) << 56);
         }
         const auto location = add(load_base, fixup.offset);
-        const auto region = memory.query_region(location);
-        if (!region || !region->writable || !fits(location - region->base, 8, region->size)) {
-            invalid("fixup destination is not writable mapped memory");
+        if (!region || !fits(location - region->base, 8, region->size)) {
+            region = memory.query_region(location);
+            if (!region || !region->writable || !fits(location - region->base, 8, region->size)) {
+                invalid("fixup destination is not writable mapped memory");
+            }
         }
         writes.push_back(transmute::GuestScalarWrite{location, value, 8});
     }

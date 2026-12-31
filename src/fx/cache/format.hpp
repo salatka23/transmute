@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -153,6 +154,38 @@ struct RecordView {
         return {reinterpret_cast<const std::uint8_t*>(header), header->size};
     }
 };
+
+// A validated file hit. Pin only the mapping lifetime, never a cache
+// reader epoch across runtime locks, guest page protection or arena reclaim.
+struct InstallRecord {
+    RecordView view;
+    std::uint64_t base{};
+    std::shared_ptr<const void> owner;
+};
+
+// Shared by the owning rebuild and by the runtime's single-copy install.
+// In particular an inline cache has no target until its first fill, and
+// literal fixups must retain their exact bit pattern at every module base.
+inline RegionEntry rebase(const DiskEntry& d, std::uint64_t base) {
+    return {base + d.rva, d.offset, (d.flags & kEntryFlagsDead) != 0};
+}
+inline RegionExit rebase(const DiskExit& d, std::uint64_t base) {
+    return {d.rel32_offset, d.ic_offset ? 0 : base + d.target_rva, d.skip_rel32_offset, d.ic_offset};
+}
+inline CodeFixup rebase(const DiskFixup& d, std::uint64_t base) {
+    const auto kind = static_cast<FixupKind>(d.kind);
+    return {d.offset, kind, kind == FixupKind::literal_imm64 ? d.rva : base + d.rva};
+}
+inline FaultSite rebase(const DiskFault& d, std::uint64_t base) {
+    return {d.host_begin, d.host_end, base + d.guest_rva, static_cast<FlagsLocation>(d.flags), d.flags_register, d.map};
+}
+inline PinnedRegister rebase(const DiskPin& d, std::uint64_t) {
+    return {d.guest, d.host, d.vector != 0};
+}
+inline FaultMap rebase(const DiskFaultMap& d, std::uint64_t) { return {d.begin, d.count}; }
+inline std::pair<std::uint64_t, std::uint64_t> rebase(const DiskRange& d, std::uint64_t base) {
+    return {base + d.begin_rva, base + d.end_rva};
+}
 
 // Converts `region` (absolute addresses, module at `base`) into a record
 // appended to `out`. Fails (appending nothing) if an address lies outside

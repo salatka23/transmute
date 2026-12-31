@@ -93,28 +93,33 @@ struct UnwindOp {
     std::int32_t extra;      // -1 = none, else one 16-bit slot
 };
 
-std::vector<std::uint8_t> build_unwind(const std::vector<UnwindOp>& ops, std::size_t prolog_size,
-                                       bool generic) {
-    std::vector<std::uint16_t> codes;
+// Append one DWORD-aligned UNWIND_INFO directly to its final byte stream.
+// The ABI table has over two thousand entries, so avoid allocating code
+// and byte vectors for each frame size.
+std::uint32_t append_unwind(std::vector<std::uint8_t>& bytes, const std::vector<UnwindOp>& ops,
+                            std::size_t prolog_size, bool generic) {
+    while (bytes.size() % 4) bytes.push_back(0xcc);
+    const auto start = bytes.size();
+    bytes.push_back(1);   // version 1, no flags
+    bytes.push_back(static_cast<std::uint8_t>(generic ? 0 : prolog_size));
+    bytes.push_back(0);   // code count, set below
+    bytes.push_back(0);   // no frame register
     for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
-        const std::uint16_t offset = generic ? 0 : it->offset;
-        codes.push_back(static_cast<std::uint16_t>(offset | ((it->op | (it->info << 4)) << 8)));
-        if (it->extra >= 0) codes.push_back(static_cast<std::uint16_t>(it->extra));
+        bytes.push_back(generic ? 0 : it->offset);
+        bytes.push_back(static_cast<std::uint8_t>(it->op | (it->info << 4)));
+        if (it->extra >= 0) {
+            bytes.push_back(static_cast<std::uint8_t>(it->extra));
+            bytes.push_back(static_cast<std::uint8_t>(it->extra >> 8));
+        }
     }
-    const auto count = codes.size();
-    if (codes.size() % 2) codes.push_back(0);
+    const auto count = (bytes.size() - start - 4) / 2;
     if (prolog_size > 255 || count > 255) throw std::logic_error("unwind info too large");
-    std::vector<std::uint8_t> bytes = {
-        1,                                                   // version 1, no flags
-        static_cast<std::uint8_t>(generic ? 0 : prolog_size),
-        static_cast<std::uint8_t>(count),
-        0,                                                   // no frame register
-    };
-    for (auto code : codes) {
-        bytes.push_back(static_cast<std::uint8_t>(code));
-        bytes.push_back(static_cast<std::uint8_t>(code >> 8));
+    bytes[start + 2] = static_cast<std::uint8_t>(count);
+    if (count % 2) {
+        bytes.push_back(0);
+        bytes.push_back(0);
     }
-    return bytes;
+    return static_cast<std::uint32_t>(start);
 }
 
 // ---- abi code frames ----------------------------------------------------------
@@ -125,26 +130,27 @@ std::uint32_t g_abi_unwind[2][kMaxAbiFrame / 8 + 1];
 
 void build_abi_unwind(const std::vector<UnwindOp>& enter_ops) {
     std::vector<std::uint8_t> blob;
-    std::vector<std::uint32_t> offsets[2];
+    // Each operation takes at most two 16-bit slots. Both rows have a
+    // header and one possible allocation, only the first has enter_ops.
+    blob.reserve((kMaxAbiFrame / 8 + 1) * (16 + 4 * enter_ops.size()));
+    std::vector<UnwindOp> ops = enter_ops;
+    ops.reserve(enter_ops.size() + 1);
     for (int by_call = 0; by_call < 2; ++by_call) {
         for (std::uint32_t bytes = 0; bytes <= kMaxAbiFrame; bytes += 8) {
             // A jmp-entered thunk sits on the enter-stub frame; a called
             // trampoline is an ordinary Win64 function. Its own allocation is
             // undone first (it is the last "prolog" operation).
-            std::vector<UnwindOp> ops = by_call ? std::vector<UnwindOp>{} : enter_ops;
+            ops.resize(by_call ? 0 : enter_ops.size());
             if (bytes > 0 && bytes <= 128) ops.push_back({0, kAllocSmall, static_cast<std::uint8_t>((bytes - 8) / 8), -1});
             else if (bytes > 128) ops.push_back({0, kAllocLarge, 0, static_cast<std::int32_t>(bytes / 8)});
-            const auto info = build_unwind(ops, 0, true);
-            while (blob.size() % 4) blob.push_back(0);
-            offsets[by_call].push_back(static_cast<std::uint32_t>(blob.size()));
-            blob.insert(blob.end(), info.begin(), info.end());
+            g_abi_unwind[by_call][bytes / 8] = append_unwind(blob, ops, 0, true);
         }
     }
     auto* memory = static_cast<std::uint8_t*>(arena_allocate(blob.size(), 16));
     std::memcpy(memory, blob.data(), blob.size());
     const auto base = static_cast<std::uint32_t>(memory - arena_base());
-    for (int by_call = 0; by_call < 2; ++by_call)
-        for (std::size_t i = 0; i < offsets[by_call].size(); ++i) g_abi_unwind[by_call][i] = base + offsets[by_call][i];
+    for (auto& row : g_abi_unwind)
+        for (auto& offset : row) offset += base;
 }
 
 } // namespace
@@ -263,6 +269,11 @@ void generate_stubs() {
         a.xor_(32, Gp::rcx, Gp::r8);
         a.and_(32, Gp::rcx, static_cast<std::int32_t>(kFastLookupMask4));
         a.lea(64, Gp::r9, ptr(Gp::r9, Gp::rcx, 4));
+        // Flushed callers (including import thunks) arrive without an
+        // inline probe. A matching slot needs no locked republication.
+        // Jump to the freshly validated shared entry in RAX either way.
+        a.cmp(64, Gp::r8, ptr(Gp::r9));
+        a.jcc_short(Cond::e, done_fill);
         a.mov(32, Gp::rdx, Gp::rcx);
         a.xor_(32, Gp::rdx, kEmptyKeyXor);                                 // fast_lookup_empty(slot)
         a.mov(64, Gp::rcx, Gp::r8);
@@ -482,15 +493,9 @@ void generate_stubs() {
 
     // ---- unwind data -------------------------------------------------------
     auto& bytes = a.bytes();
-    const auto append = [&](const std::vector<std::uint8_t>& data) {
-        while (bytes.size() % 4) bytes.push_back(0xcc);
-        const auto rva = static_cast<std::uint32_t>(bytes.size());
-        bytes.insert(bytes.end(), data.begin(), data.end());
-        return rva;
-    };
-    const auto enter_unwind = append(build_unwind(enter_ops, enter_prolog, false));
-    const auto generic_unwind = append(build_unwind(enter_ops, enter_prolog, true));
-    const auto bridge_unwind = append(build_unwind(bridge_ops, bridge_prolog, false));
+    const auto enter_unwind = append_unwind(bytes, enter_ops, enter_prolog, false);
+    const auto generic_unwind = append_unwind(bytes, enter_ops, enter_prolog, true);
+    const auto bridge_unwind = append_unwind(bytes, bridge_ops, bridge_prolog, false);
     if (bytes.size() > kStubAreaSize) fatal("fx runtime: stub area overflow");
 
     std::memcpy(base, bytes.data(), bytes.size());

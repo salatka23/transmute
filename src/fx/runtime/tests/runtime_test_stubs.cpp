@@ -4,6 +4,7 @@
 #include "fx/runtime/tests/test_support.hpp"
 
 #include "fx/cache/cache.hpp"
+#include "fx/cache/format.hpp"
 #include "fx/loader/loader.hpp"
 #include "fx/translator/emit_system.hpp"
 
@@ -293,6 +294,25 @@ bool cache_lookup(std::uint64_t pc, TranslatedRegion& region) {
     if (!factory) return false;
     region = factory(pc);
     return true;
+}
+bool cache_lookup_for_install(std::uint64_t pc, cachefmt::InstallRecord& record, TranslatedRegion& fallback) {
+    record = {};
+    if (!cache_lookup(pc, fallback)) return false;
+    // GuestCode allocations are 64 KiB aligned. Round-trip their cached
+    // regions through the real wire format, including tier counters, exits,
+    // protected-page retries and the preloader. Keep the owning fallback
+    // for synthetic regions that cannot be represented in a single image.
+    const auto base = pc & ~std::uint64_t{0xffff};
+    auto bytes = std::make_shared<std::vector<std::uint8_t>>();
+    if (!cachefmt::encode_record(fallback, base, 0x10000, 0, *bytes)) return true;
+    cachefmt::RecordView view;
+    if (!cachefmt::decode_record(bytes->data(), bytes->size(), true, view)) return false;
+    for (std::uint32_t i = 0; i < view.header->n_entries; ++i) {
+        if (base + view.entries[i].rva != pc) continue;
+        record = {view, base, std::move(bytes)};
+        return true;
+    }
+    return false;
 }
 void cache_store(const TranslatedRegion&) { ++rtt::g_cache_stores; }
 // Copies: the region "stored" for the source pc, moved by delta as the real

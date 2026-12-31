@@ -17,6 +17,7 @@
 // preloader) runs without dispatcher round trips.
 
 #include "fx/cache/cache.hpp"
+#include "fx/cache/format.hpp"
 #include "fx/common/x64_assembler.hpp"
 #include "fx/runtime/fp_boundary.hpp"
 #include "fx/runtime/runtime_internal.hpp"
@@ -1188,6 +1189,47 @@ void advance_meta(std::size_t& offset, std::size_t count) noexcept {
     offset += count * sizeof(T);
 }
 
+// Disk arrays are relative to the module. Convert each element directly
+// into the arena, where it has its final address and representation.
+template <class Disk>
+struct MappedArray {
+    const Disk* data;
+    std::uint32_t count;
+    std::uint64_t base;
+
+    std::size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+    auto operator[](std::size_t i) const { return cachefmt::rebase(data[i], base); }
+};
+
+struct MappedRegion {
+    std::uint64_t guest_start;
+    std::span<const std::uint8_t> code;
+    MappedArray<cachefmt::DiskEntry> entries;
+    MappedArray<cachefmt::DiskExit> exits;
+    MappedArray<cachefmt::DiskFixup> fixups;
+    MappedArray<cachefmt::DiskFault> faults;
+    MappedArray<cachefmt::DiskRange> guest_ranges;
+    MappedArray<cachefmt::DiskFaultMap> fault_maps;
+    MappedArray<cachefmt::DiskPin> pins, fault_map_regs;
+    TranslationStats stats;
+    std::uint8_t tier;
+    std::uint32_t tier_counter, tier_counter_slot;
+
+    explicit MappedRegion(const cachefmt::InstallRecord& record)
+        : MappedRegion(record.view, *record.view.header, record.base) {}
+
+private:
+    MappedRegion(const cachefmt::RecordView& v, const cachefmt::RecordHeader& h, std::uint64_t base)
+        : guest_start(base + h.start_rva), code(v.code, h.code_size),
+          entries{v.entries, h.n_entries, base}, exits{v.exits, h.n_exits, base},
+          fixups{v.fixups, h.n_fixups, base}, faults{v.faults, h.n_faults, base},
+          guest_ranges{v.ranges, h.n_ranges, base}, fault_maps{v.maps, h.n_maps, base},
+          pins{v.pins, h.n_pins, base}, fault_map_regs{v.map_regs, h.n_map_regs, base},
+          stats{h.guest_instructions, h.interpreted_instructions, h.blocks, h.hot_bytes},
+          tier(cachefmt::record_tier0(h) ? 0 : 1), tier_counter(h.tier_counter), tier_counter_slot(h.tier_counter_slot) {}
+};
+
 template <typename T, typename Source>
 RegionArray<T> place_array(std::uint8_t*& at, const Source& source) noexcept {
     static_assert(std::is_trivially_copyable_v<T>);
@@ -1198,7 +1240,11 @@ RegionArray<T> place_array(std::uint8_t*& at, const Source& source) noexcept {
     p = (p + alignof(T) - 1) & ~(alignof(T) - 1);
     auto* dst = reinterpret_cast<T*>(p);
     const std::size_t bytes = n * sizeof(T);
-    std::memcpy(dst, source.data(), bytes);
+    if constexpr (requires { source.data(); }) {
+        std::memcpy(dst, source.data(), bytes);
+    } else {
+        for (std::size_t i = 0; i < n; ++i) std::construct_at(dst + i, source[i]);
+    }
     at = reinterpret_cast<std::uint8_t*>(p + bytes);
     return {dst, static_cast<std::uint32_t>(n)};
 }
@@ -1210,6 +1256,9 @@ bool replaceable(const MapEntry& entry, std::uint8_t tier) noexcept {
     return r && !r->dead && r->tier < tier;
 }
 
+const void* publish_region(Region* region, std::uint64_t pc, std::uint64_t epoch, const LiveCodeSource* source,
+                           bool* recheck, bool interrupt_on_replace);
+
 // Installs a region. JIT regions (`source` set) are validated by re-reading,
 // under the exclusive map lock and after write protection, every guest word
 // the translator saw: the translation matches memory at publication, and any
@@ -1220,7 +1269,8 @@ bool replaceable(const MapEntry& entry, std::uint8_t tier) noexcept {
 // and the protection, unseen; then the region is not installed and
 // `recheck` is set, so the caller repeats the cache lookup (the hash is now
 // taken under protection). Returns nullptr if the region was not installed.
-const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t epoch,
+template <class Input>
+const void* install(const Input& t, std::uint64_t pc, std::uint64_t epoch,
                     const LiveCodeSource* source, bool* recheck = nullptr, bool interrupt_on_replace = false) {
     // Another thread (or the preloader) may have installed pc meanwhile:
     // do not copy code that would never be reachable (unless this region
@@ -1260,7 +1310,8 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     } release{block};
     std::uint8_t* const code = block.code;
     std::memcpy(code, t.code.data(), t.code.size());
-    for (const auto& f : t.fixups) {
+    for (std::size_t i = 0; i < t.fixups.size(); ++i) {
+        const auto& f = t.fixups[i];
         if (f.kind == FixupKind::guest_address_imm64) std::memcpy(code + f.offset, &f.value, 8);
     }
     std::uint32_t* counter = nullptr;
@@ -1354,10 +1405,18 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
         .install_seq = 0,
     };
 
+    return publish_region(region, pc, epoch, source, recheck, interrupt_on_replace);
+}
+
+// Only the arena owns code and metadata from this point on. Both input
+// representations share the same epoch checks, linking and retirement.
+const void* publish_region(Region* region, std::uint64_t pc, std::uint64_t epoch, const LiveCodeSource* source,
+                           bool* recheck, bool interrupt_on_replace) {
+    auto* const code = region->code;
     LocalPages pages;
     collect_pages(*region, pages);
     TimedExclusive lock(g.map);
-    if (const MapEntry* entry = g.entries.find(pc); entry && !replaceable(*entry, t.tier)) return entry->host;
+    if (const MapEntry* entry = g.entries.find(pc); entry && !replaceable(*entry, region->tier)) return entry->host;
     if (!is_guest_code(pc)) return nullptr;                                 // unregistered meanwhile
     if (!source && g.epoch.load(std::memory_order_acquire) != epoch) return nullptr;
     const bool newly_protected = protect_pages(*region, pages.data(), pages.size());
@@ -1506,6 +1565,26 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     count(g_counters.regions);
     return result;
 }
+
+struct CachedInstall {
+    TranslatedRegion& fallback;
+    cachefmt::InstallRecord record{};
+
+    bool lookup(std::uint64_t pc, bool tier_up = false) {
+        if (!cache_lookup_for_install(pc, record, fallback)) return false;
+        // decode_record checks every install bound and try_record checks
+        // membership of pc. Only an owning fallback needs validation here.
+        if (record.view.header) return !tier_up || !cachefmt::record_tier0(*record.view.header);
+        return (!tier_up || fallback.tier >= 1) && region_is_valid(fallback, pc);
+    }
+
+    std::size_t size() const { return record.view.header ? record.view.header->code_size : fallback.code.size(); }
+
+    const void* run(std::uint64_t pc, std::uint64_t epoch, bool* recheck, bool interrupt = false) const {
+        if (record.view.header) return install(MappedRegion(record), pc, epoch, nullptr, recheck, interrupt);
+        return install(fallback, pc, epoch, nullptr, recheck, interrupt);
+    }
+};
 
 } // namespace
 
@@ -1887,19 +1966,18 @@ const void* translate_and_install(std::uint64_t pc) {
             try_cache = false;
             ++cache_attempts;
             const auto epoch = g.epoch.load(std::memory_order_acquire);
-            // Reused per thread: rebuilding a cached region allocates nothing.
-            thread_local TranslatedRegion cached;
+            CachedInstall cached{region};
             bool hit;
             {
                 TickScope t{g_counters.cache_ticks};
-                hit = cache_lookup(pc, cached) && region_is_valid(cached, pc);
+                hit = cached.lookup(pc);
             }
             if (hit) {
                 count(g_counters.cache_hits);
                 preload_hint(pc);   // the preloader is behind here: let it continue ahead of us
                 TickScope t{g_counters.install_ticks};
                 bool recheck = false;
-                if (const void* host = install(cached, pc, epoch, nullptr, &recheck)) return host;
+                if (const void* host = cached.run(pc, epoch, &recheck)) return host;
                 if (recheck && cache_attempts == 1) try_cache = true;
                 continue;
             }
@@ -2010,20 +2088,21 @@ void tier_up_sync(std::uint64_t pc, bool from_loop, std::uint64_t install_seq = 
     const bool cache = options().enable_translation_cache;
     if (cache) {
         // A tier-1 record from an earlier run (or a tier-1 region covering pc).
-        thread_local TranslatedRegion cached;
+        thread_local TranslatedRegion fallback;
+        CachedInstall cached{fallback};
         for (unsigned attempt = 0; attempt < 2; ++attempt) {
             const auto epoch = g.epoch.load(std::memory_order_acquire);
             bool hit;
             {
                 TickScope t{g_counters.cache_ticks};
-                hit = cache_lookup(pc, cached) && cached.tier >= 1 && region_is_valid(cached, pc);
+                hit = cached.lookup(pc, true);
             }
             if (!hit) break;
             count(g_counters.cache_hits);
             bool recheck = false;
             {
                 TickScope t{g_counters.install_ticks};
-                install(cached, pc, epoch, nullptr, &recheck, from_loop);
+                cached.run(pc, epoch, &recheck, from_loop);
             }
             if (!pending()) {
                 count(g_counters.tier_ups);
@@ -2315,14 +2394,15 @@ void preload_chunk(std::uint64_t base, std::uint64_t& cursor, std::uint64_t end,
             // Lock-free: install's check under the map lock is authoritative.
             if (lookup_probe(pc)) break;
             const auto epoch = g.epoch.load(std::memory_order_acquire);
-            if (!cache_lookup(pc, region) || !region_is_valid(region, pc)) break;
+            CachedInstall cached{region};
+            if (!cached.lookup(pc)) break;
             if (g_preload_stop.load(std::memory_order_relaxed)) {
                 found = 0;
                 return;
             }
             bool recheck = false;
-            if (install(region, pc, epoch, nullptr, &recheck)) {
-                g_preload_bytes.fetch_add(region.code.size(), std::memory_order_relaxed);
+            if (cached.run(pc, epoch, &recheck)) {
+                g_preload_bytes.fetch_add(cached.size(), std::memory_order_relaxed);
                 count(g_counters.preloaded);
                 break;
             }
@@ -2339,7 +2419,7 @@ std::uint32_t preload_main(void*) {
     // cores, low clocks) install them, and a preloader preempted inside the
     // map lock stalls the guest threads that wait for it.
     bool background = false;
-    TranslatedRegion region;   // reused: rebuilding a cached region allocates nothing
+    TranslatedRegion region;   // scratch for worker-owned AOT records
     for (;;) {
         // Resolve a hint outside the queue lock (it reads cache state).
         std::uint64_t hint_base = 0, hint_cursor = kCacheCursorEnd;
@@ -3390,8 +3470,22 @@ void emit_leaf_return(x64::Assembler& a, int lr_host, x64::Label miss, x64::Labe
     a.mov(64, Gp::rsp, field(offsetof(GuestContext, host_rsp)));
     a.mov(32, field(offsetof(GuestContext, hw_rsb_free)), static_cast<std::int32_t>(kHwRsbEntries));
     a.bind(miss);
-    a.mov(64, field(offsetof(GuestContext, pc)), x30);
-    a.jmp(field(offsetof(GuestContext, stub_indirect_live)));
+    // Tail-called imports can return without a matching BL continuation.
+    // Probe the same per-thread slots as a translated RET, keeping globals
+    // live. Invalidation already scrubs these slots before arena reuse.
+    // refill_live takes RCX = pc, R9 = table and EAX = slot * 4.
+    const auto refill = a.new_label();
+    a.mov(64, Gp::rcx, x30);
+    a.mov(64, Gp::r9, field(offsetof(GuestContext, fast_lookup)));
+    a.mov(32, Gp::rax, Gp::rcx);
+    a.shr(32, Gp::rax, kFastLookupBits);
+    a.xor_(32, Gp::rax, Gp::rcx);
+    a.and_(32, Gp::rax, kFastLookupMask4);
+    a.cmp(64, Gp::rcx, ptr(Gp::r9, Gp::rax, 4));
+    a.jcc_short(x64::Cond::ne, refill);
+    a.jmp(ptr(Gp::r9, Gp::rax, 4, 8));
+    a.bind(refill);
+    a.jmp(field(offsetof(GuestContext, stub_reserved)));
     a.bind(interrupt);   // live state: stub_dispatch_exit stores the convention registers
     a.mov(64, field(offsetof(GuestContext, pc)), x30);
     a.mov(32, field(offsetof(GuestContext, exit_reason)), static_cast<std::int32_t>(ExitReason::interrupt));

@@ -2,6 +2,7 @@
 // tables and callbacks for guest-generated code.
 
 #include "fx/seh/seh.hpp"
+#include "fx/host/vm.hpp"
 #include "fx/seh/tests/seh_test_util.hpp"
 #include "fx/testing/test.hpp"
 
@@ -80,6 +81,39 @@ FX_TEST(lookup_binary_search_boundaries) {
     FX_CHECK_EQ(lookup_function_entry(m.base, &image_base), 0u);
 }
 
+FX_TEST(lookup_last_duplicate_and_gaps) {
+    t::reset_all();
+    const auto base = t::alloc_guest(0x10000, 0x10000);
+    const auto table = base + 0x8001;   // unaligned .pdata
+    const std::uint32_t entries[][2] = {
+        {0x1000, 0x42}, {0x1000, 0x12}, {0x1100, 0x7000}, {0x1200, 0x42},
+    };
+    const std::uint32_t header = 8;   // .xdata: 8 instructions
+    std::memcpy(reinterpret_cast<void*>(table), entries, sizeof(entries));
+    std::memcpy(reinterpret_cast<void*>(base + 0x7000), &header, sizeof(header));
+    FX_CHECK_EQ(search_function_table(table, 4, base, base + 0x100f, true), table + 8);
+    FX_CHECK_EQ(search_function_table(table, 4, base, base + 0x1010, true), 0u);
+    FX_CHECK_EQ(search_function_table(table, 4, base, base + 0x111f, true), table + 16);
+    FX_CHECK_EQ(search_function_table(table, 4, base, base + 0x1120, true), 0u);
+    FX_CHECK_EQ(search_function_table(table, 4, base, base + 0x100f, false), table);
+}
+
+FX_TEST(lookup_fault_after_valid_probe) {
+    namespace vm = transmute::fx::host::vm;
+    constexpr std::size_t page = 4096;
+    auto* memory = static_cast<std::uint8_t*>(vm::allocate(nullptr, 2 * page, vm::kReadWrite));
+    FX_REQUIRE(memory);
+    FX_REQUIRE(vm::protect(memory + page, page, vm::kNoAccess));
+    const std::uint32_t entries[][2] = {{0x1000, 0x42}, {0x1040, 0x42}, {0x1080, 0x42}};
+    auto* start = memory + page - sizeof(entries);
+    std::memcpy(start, entries, sizeof(entries));
+    const auto table = reinterpret_cast<std::uint64_t>(start);
+    // Index 2 contains pc, but the next binary search probe is inaccessible.
+    FX_CHECK_EQ(search_function_table(table, 4, 0, 0x1084, true), 0u);
+    FX_CHECK_EQ(search_function_table(table, 3, 0, 0x1084, true), table + 16);
+    FX_CHECK(vm::release(memory));
+}
+
 FX_TEST(dynamic_add_and_delete_function_table) {
     t::reset_all();
     // Code range outside any module.
@@ -128,6 +162,29 @@ FX_TEST(install_function_table_callback_lookup) {
     FX_CHECK(called);
     FX_CHECK_EQ(result, entry_storage);
     FX_CHECK_EQ(image_base, base);
+}
+
+FX_TEST(overlapping_dynamic_tables_allow_callback_mutation) {
+    t::reset_all();
+    const auto base = t::alloc_guest(0x10000, 0x10000);
+    const auto table = base + 0x8000;
+    const std::uint32_t entry[2] = {0x1000, 0x42};
+    std::memcpy(reinterpret_cast<void*>(table), entry, sizeof(entry));
+    const auto id = base | 3;
+    const std::uint64_t callback = 0x9000'0000;
+    bool called = false;
+    t::register_host_entry(callback, [&](GuestContext& ctx) {
+        called = delete_function_table(id);
+        ctx.x[0] = 0;   // fall through to the next registered table
+        return GuestResolution::continue_at_caller;
+    });
+    FX_REQUIRE(install_function_table_callback(id, base, 0x2000, callback, 0));
+    FX_REQUIRE(add_function_table(table, 1, base));
+    std::uint64_t image_base = 0;
+    FX_CHECK_EQ(lookup_function_entry(base + 0x1004, &image_base), table);
+    FX_CHECK(called);
+    FX_CHECK_EQ(image_base, base);
+    FX_CHECK(delete_function_table(table));
 }
 
 FX_TEST(growable_function_table) {

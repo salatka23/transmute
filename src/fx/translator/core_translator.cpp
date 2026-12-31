@@ -56,10 +56,15 @@ namespace {
 // handlers for an in-region host table are ordinary BRs again: no table
 // shadow, inline cache back; on by default), nowholeswitch (such a switch
 // never makes its whole function one tier-2 region: Plan::whole_switch),
+// nomergemoves (merge points outside loops only keep values that every edge
+// holds in the same register: Plan::merge_moves), nomergehosts (new cached
+// values take the first free register, not the one the next merge point
+// expects: Plan::merge_hosts),
 // noflagskip (direct exits always store
 // host-form flags: no skip link to entries that write NZCV first), noloopinline
-// (optimized translations inline with the tier-1 rules), rsbcall (BL/BLR push
-// the RSB through the shared helper_rsb_push stub), oldrsb (the masked RSB
+// (optimized translations inline with the tier-1 rules), nofastpaths (no
+// copies of the call-free paths of callees that also make calls), rsbcall
+// (BL/BLR push the RSB through the shared helper_rsb_push stub), oldrsb (the masked RSB
 // push, flags stored before it); nocache..norbit
 // the code generation before the register cache. Folded into
 // translator_family_fingerprint(), so persistent
@@ -133,8 +138,11 @@ const PlanOverrides& default_overrides() {
             d.no_shadows = !k("shadows") || k("noshadows");
             d.no_wide_switch = k("nowideswitch");
             d.no_whole_switch = k("nowholeswitch");
+            d.no_merge_moves = k("nomergemoves");
+            d.no_merge_hosts = k("nomergehosts");
             d.no_flag_skip = k("noflagskip");
             d.no_loop_inline = k("noloopinline");
+            d.no_fast_paths = k("nofastpaths");
             d.rsb_call = k("rsbcall");
             d.old_rsb = k("oldrsb");
             d.no_inline_cache = k("noinlinecache");
@@ -170,7 +178,8 @@ std::uint32_t codegen_layout_bits() {
            (o.no_flag_skip ? 64u : 0u) | (o.no_loop_inline ? 128u : 0u) |
            (o.rsb_call ? 256u : 0u) | (o.old_rsb ? 512u : 0u) | (o.no_inline_cache ? 1024u : 0u) |
            (o.inline_cache_one ? 2048u : 0u) | (o.no_wide_switch ? 4096u : 0u) |
-           (o.no_whole_switch ? 8192u : 0u);
+           (o.no_whole_switch ? 8192u : 0u) | (o.no_merge_moves ? 16384u : 0u) |
+           (o.no_merge_hosts ? 32768u : 0u) | (o.no_fast_paths ? 65536u : 0u);
 }
 
 unsigned codegen_inline_max() { return default_overrides().inline_max; }
@@ -192,9 +201,11 @@ std::uint32_t codegen_tier2_bits() {
 } // namespace core
 
 // The cross-region register convention (translator.hpp). Default: SP, x19,
-// x20, FP and LR in five host callee-saved registers (leaving r14 and r12 as
-// zero-eviction-cost callee-saved pin hosts for hot non-AAPCS registers such
-// as V8's x26/x28 and loop temporaries); SP in rbx, LR in r13, FP in rbp.
+// x20, FP, LR and x0 in six host callee-saved registers; SP in rbx, LR in r13,
+// FP in rbp, x0 in r14. x0 is the first argument and the result of nearly
+// every call, so calls and returns pass it without a store and a reload. r12
+// stays a zero-eviction-cost callee-saved pin host for hot non-AAPCS
+// registers such as V8's x28 and loop temporaries.
 const RegisterConvention& translator_register_convention() {
     static const RegisterConvention conv = [] {
         RegisterConvention c;
@@ -204,7 +215,7 @@ const RegisterConvention& translator_register_convention() {
         static constexpr Pref kPreferred[] = {{31, 3 /*rbx*/}, {19, 6 /*rsi*/}, {20, 7 /*rdi*/}, {21, 14 /*r14*/},
                                               {22, 12 /*r12*/}, {29, 5 /*rbp*/}, {30, 13 /*r13*/}};
         static constexpr std::uint8_t kHosts[] = {3, 6, 7, 14, 12, 5, 13};
-        std::uint32_t want = (1u << 31) | (1u << 19) | (1u << 20) | (1u << 29) | (1u << 30);
+        std::uint32_t want = (1u << 31) | (1u << 19) | (1u << 20) | (1u << 29) | (1u << 30) | (1u << 0);
         if (const char* v = std::getenv("TRANSMUTE_FX_CORE"); v && std::string(v).find("noglobals") != std::string::npos)
             want = 0;
         if (const char* v = std::getenv("TRANSMUTE_FX_GLOBALS")) {
