@@ -1314,8 +1314,10 @@ class Engine::Translator {
         block_memory.reserve(blocks*sizeof(Block));
         notes.reserve(2*blocks*sizeof(Exit));
         early.emplace();
+        // Warm the two primary ways. Leave the 4 MiB spill area demand-paged
+        // so only sets with a third colliding PC need to populate it.
         for (const auto bytes : {std::as_writable_bytes(places.all()), block_memory.spare(), notes.spare(),
-                                 std::as_writable_bytes(std::span(fast_links.get(),link_ways*jit::fast_sets))})
+                                 std::as_writable_bytes(std::span(fast_links.get(),jit::fast_table_size))})
             early->add([bytes] {
                 for (std::size_t i = 0; i < bytes.size(); i += page_size) {
                     volatile auto& byte = bytes[i];
