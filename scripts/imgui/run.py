@@ -11,7 +11,9 @@ import tempfile
 import time
 import zlib
 
-from examples import CORE, LIBS, VERSION, compile_flags
+from examples import CORE, DEFAULT, LIBS, VERSION, compile_flags
+
+READBACK = ("opengl2", "opengl3", "dx9", "dx9on12", "dx10", "dx11")
 
 
 def screenshot(raw, path):
@@ -44,7 +46,7 @@ def check_output(backend, stdout, folder, report):
     if [n for n, _, _ in frames] != list("1234") or any(not int(v) or not int(i) for _, v, i in frames):
         raise ValueError("expected four nonempty frames")
     result = f"4 frames, {frames[-1][1]} vertices, {frames[-1][2]} indices"
-    if backend.startswith("opengl"):
+    if backend in READBACK:
         result += ", " + screenshot((folder / "frame.rgba").read_bytes(), report.with_suffix(".png"))
     return result
 
@@ -61,6 +63,8 @@ def main(args):
 
     def check(name, run):
         started = time.monotonic()
+        for suffix in (".png", ".log"):
+            (results / (name + suffix)).unlink(missing_ok=True)
         try:
             detail = run()
             status = "ok"
@@ -81,7 +85,9 @@ def main(args):
         err = proc.stderr.decode(errors="replace")
         (results / (name + ".log")).write_text(out + "\n" + err, encoding="utf-8")
         if proc.returncode:
-            raise RuntimeError(f"exit {proc.returncode} {out[-140:]} {err[:350]}")
+            diagnostic = "\n".join(line for line in err.splitlines()
+                                   if not line.startswith(('{"host":', 'transmute-fx ')))
+            raise RuntimeError(f"exit {proc.returncode} {out[-140:]} {diagnostic[-350:]}")
         return out
 
     def workdir(prefix):
@@ -96,9 +102,17 @@ def main(args):
             prefix = Path(td).resolve() / "prefix"
             work = workdir(prefix)
             out = invoke(name, exe, ["--smoke"], work, prefix, native)
-            return check_output(backend, out, work, results / name)
+            detail = check_output(backend, out, work, results / name)
+            if fx and not native and backend in READBACK:
+                reference = results / f"native-{backend}.png"
+                if not reference.exists():
+                    raise ValueError("no native readback for comparison")
+                if reference.read_bytes() != (results / f"{backend}.png").read_bytes():
+                    raise ValueError("rendered pixels differ from native x64")
+                detail += ", matches native x64"
+            return detail
 
-    def compiler():
+    def compiler(backend):
         # Use the actual compiler binary. clang++.exe in LLVM-MinGW is a launcher.
         with tempfile.TemporaryDirectory(dir=root) as td:
             prefix = Path(td).resolve() / "prefix"
@@ -110,25 +124,44 @@ def main(args):
                 guest = prefix / "LLVM"
                 shutil.copytree(src, work / "imgui")
             clang = guest / "bin/clang-23.exe"
-            entry = "examples/example_null/main.cpp"
-            flags = (compile_flags(src) + ["-c", src / entry] if fx else
-                     ["-std=c++17", "-DNDEBUG", "-O1", "-I", "imgui", "-I", "imgui/backends",
-                      "-c", "imgui/" + entry])
-            invoke("clang", clang, [*flags, "-o", "guest.o"], work, prefix, timeout=240)
-            obj = work / "guest.o"
-            data = obj.read_bytes()
-            if len(data) < 20 or data[:2] != (b"\x64\xaa" if fx else b"\x64\x86"):
-                raise ValueError("wrong COFF architecture")
-            same = data == (target / "example_null.o").read_bytes()
+            include = src if fx else Path("imgui")
+            native = [target / (n + ".o") for n in CORE]
+            if backend == "null":
+                units = {"example_null": include / "examples/example_null/main.cpp"}
+            else:
+                # Exercise a whole application through the translated compiler,
+                # including both Win32 and D3D headers and the full demo UI.
+                native = []
+                units = {n: include / (n + ".cpp") for n in CORE}
+                for n in ("imgui_impl_win32", "imgui_impl_dx9"):
+                    units[n] = include / "backends" / (n + ".cpp")
+                shutil.copyfile(target / "example_dx9.cpp", work / "example_dx9.cpp")
+                units["example_dx9"] = Path("example_dx9.cpp")
+            objects = []
+            same = total = 0
+            for name, file in units.items():
+                obj = work / (name + ".o")
+                invoke("clang-" + name, clang, [*compile_flags(include), "-c", file, "-o", obj.name],
+                       work, prefix, timeout=300)
+                data = obj.read_bytes()
+                if len(data) < 20 or data[:2] != (b"\x64\xaa" if fx else b"\x64\x86"):
+                    raise ValueError(f"{name} has wrong COFF architecture")
+                exact = data == (target / obj.name).read_bytes()
+                print(f"Translated Clang: {obj.name} {len(data)} B, byte-identical={exact}", flush=True)
+                same += exact
+                total += len(data)
+                objects.append(obj)
             cxx = args.toolchain.resolve() / "bin" / (f"{arch}-w64-mingw32-clang++" + (".exe" if os.name == "nt" else ""))
-            exe = target / "example_guest_clang.exe"
-            subprocess.run([cxx, "-static", *(target / (n+".o") for n in CORE), obj,
-                            "-lgdi32", "-limm32", "-o", exe], check=True)
-            ran = example("clang-linked", "null", exe)
-            return f"{len(data)} bytes COFF, byte-identical={same}, linked and ran {ran}"
+            exe = target / f"example_guest_clang_{backend}.exe"
+            subprocess.run([cxx, "-static", *native, *objects, "-lgdi32", "-limm32", "-ldwmapi",
+                            *("-l" + lib for lib in LIBS[backend]), "-o", exe], check=True)
+            ran = example("clang-linked-" + backend, backend, exe)
+            return f"{total} bytes COFF, {same}/{len(units)} byte-identical, linked and ran {ran}"
 
     if args.guest_toolchain:
-        check("clang", compiler)
+        check("clang", lambda: compiler("null"))
+        if not fx and "dx9" in args.backends:
+            check("clang-dx9", lambda: compiler("dx9"))
     for b in args.backends:
         if fx:
             check("native-" + b, lambda: example("native-" + b, b, root / "x86_64" / f"example_{b}.exe", True))
@@ -144,7 +177,7 @@ if __name__ == "__main__":
     mode.add_argument("--win64", type=Path)
     parser.add_argument("--toolchain", type=Path, help="native LLVM-MinGW root for linking")
     parser.add_argument("--guest-toolchain", type=Path, help="Windows LLVM-MinGW root for translated compilation")
-    parser.add_argument("--backends", nargs="+", choices=LIBS, default=list(LIBS))
+    parser.add_argument("--backends", nargs="+", choices=LIBS, default=DEFAULT)
     args = parser.parse_args()
     if args.guest_toolchain and not args.toolchain:
         parser.error("--guest-toolchain requires --toolchain")
