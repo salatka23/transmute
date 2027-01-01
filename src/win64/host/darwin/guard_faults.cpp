@@ -30,7 +30,8 @@ constexpr std::size_t max_slabs = 16384;
 constinit std::atomic<Slab*> slabs[max_slabs]{};
 constinit std::atomic<std::size_t> extent{}, generation{}, readers[2]{};
 static_assert(std::atomic<Slab*>::is_always_lock_free && std::atomic<std::size_t>::is_always_lock_free);
-std::mutex writers;
+// Lives as long as the slab registry. No destructor to register at launch.
+[[clang::no_destroy]] constinit std::mutex writers;
 
 void replace(std::size_t index, Slab* next) noexcept {
     // Flip after unpublishing. With seq_cst reader admission and pointer

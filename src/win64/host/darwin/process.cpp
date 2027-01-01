@@ -598,14 +598,16 @@ unsigned Pipe::standard_type(unsigned index) {
 }
 
 Pipe::Ptr Pipe::inherited_stream(unsigned index) {
+    const bool child = runner_child();
+    if (index >= 3 || (index != 0 && !child)) return {};
     struct stat status{};
-    if (index == 0 && (!runner_child() || (!fstat(0,&status) && S_ISREG(status.st_mode)))) {
+    if (fstat(static_cast<int>(index),&status)) return {};
+    if (index == 0 && (!child || S_ISREG(status.st_mode))) {
         // A top-level runner forwards redirected host input (a pipe, socket
         // or regular file), and a child forwards an inherited file.
         // Terminals and devices remain an empty stream, so an unattended
         // launch never waits for interactive input.
-        if (fstat(0,&status) ||
-            !(S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode) || S_ISREG(status.st_mode))) return {};
+        if (!(S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode) || S_ISREG(status.st_mode))) return {};
         const int source = fcntl(0,F_DUPFD_CLOEXEC,3);
         if (source < 0) return {};
         auto ends = create();
@@ -631,8 +633,7 @@ Pipe::Ptr Pipe::inherited_stream(unsigned index) {
         }).detach();
         return std::move(ends[0]);
     }
-    if (!runner_child() || index >= 3) return {};
-    if (fstat(static_cast<int>(index),&status) || !S_ISSOCK(status.st_mode)) return {};
+    if (!S_ISSOCK(status.st_mode)) return {};
     return Ptr(new Pipe(duplicate(static_cast<int>(index)).release(), !index));
 }
 

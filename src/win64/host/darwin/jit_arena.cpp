@@ -3,6 +3,7 @@
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <bitset>
 #include <cerrno>
@@ -55,11 +56,16 @@ public:
         throw JitArena::Exhausted{};
     }
 
-    void release(std::byte* address, std::size_t bytes) {
+    void release(std::byte* address, std::size_t capacity, std::size_t used) {
         const auto start = static_cast<std::size_t>(address - base_) / granule;
-        const auto count = (bytes + granule - 1) / granule;
+        const auto count = (capacity + granule - 1) / granule;
+        // The slice stays occupied until the advice completes, so unrelated
+        // workers can allocate without waiting for this kernel call.
+        if (used) {
+            const auto page = static_cast<std::size_t>(getpagesize());
+            madvise(address, (used + page - 1) & ~(page - 1), MADV_FREE);
+        }
         std::lock_guard lock(mutex_);
-        madvise(address, count * granule, MADV_FREE);
         for (std::size_t i = 0; i < count; ++i) occupied_.reset(start + i);
     }
 };
@@ -74,7 +80,7 @@ CodeMapping& mapping() {
 JitArena::JitArena(std::size_t capacity) : base_(mapping().allocate(capacity)), capacity_(capacity) {}
 JitArena::~JitArena() {
     if (guarded_) host::remove_slab(reinterpret_cast<std::uintptr_t>(base_));
-    mapping().release(base_, capacity_);
+    mapping().release(base_, capacity_, used());
 }
 
 void JitArena::reset() {

@@ -46,6 +46,10 @@ struct Probe {
 };
 thread_local Probe probe;
 
+// Runtime attaches its main cache view before starting guest workers.
+// Only the first live view scans images. Later views still restore on demand.
+std::atomic<unsigned> attached_translators{};
+
 void counted_vector_io(jit::Frame* f, Va address, unsigned access, Va rip) {
     ++probe.counters->vector_io_calls;
     jit::vector_memory(f, address, access, rip);
@@ -98,7 +102,7 @@ class Engine::Translator {
     // Each translator starts empty. Short-lived workers use a small
     // slice of the process mapping, while hot threads keep more code.
     // Grow on demand up to 96 MiB. Untouched pages remain uncommitted.
-    static constexpr unsigned slab_bytes=8*1024*1024, max_slabs=12;
+    static constexpr unsigned slab_bytes=8*1024*1024, max_slabs=12, preload_slabs=8;
     struct Slab {
         std::unique_ptr<JitArena> code;
         std::vector<Va> sites;
@@ -146,6 +150,7 @@ class Engine::Translator {
     std::unordered_set<Va> unguarded;
     bool guard_proven{};
     jit::CodeCache* persistent{};
+    bool eager{};
     const bool profile{profiler.enabled};
     const jit::FlagFn plain_flags{frame.flags};
 
@@ -173,8 +178,21 @@ class Engine::Translator {
     // The dispatcher does not test for service calls, so the table has none.
     void update_fast_link(Va pc, const Block& b) {
         if (!b.target || pc >= direct_limit) return;
-        fast_links[jit::link_index(pc)] = {link_key(pc,b), b.target};
+        const auto i = jit::link_index(pc);
+        const auto key = link_key(pc,b);
+        auto& first = fast_links[i];
+        if (first.key != key) fast_links[i + jit::fast_sets] = first;
+        first = {key,b.target};
         if (b.direct_index) direct_revisions[b.direct_index] = b.revision;
+    }
+
+    void clear_fast_link(Va pc, const Block& b) {
+        const auto i = jit::link_index(pc);
+        const auto key = link_key(pc,b);
+        auto& first = fast_links[i];
+        auto& second = fast_links[i + jit::fast_sets];
+        if (first.key == key) first = std::exchange(second,{});
+        else if (second.key == key) second = {};
     }
 
     // Blocks may only enter each other without a test if the code cannot
@@ -200,8 +218,7 @@ class Engine::Translator {
             if (const auto found = inbound.find(pc); found != inbound.end())
                 for (const auto [source,i] : found->second)
                     if (source->exits[i].patched) unlink_exit(source->exits[i]);
-            auto& link = fast_links[jit::link_index(pc)];
-            if (link.key == link_key(pc,b)) link = {};
+            clear_fast_link(pc,b);
         }
         apply_patches();
     }
@@ -289,8 +306,7 @@ class Engine::Translator {
         drop_direct_index(b);
         auto& link = dispatch_link(pc);
         if (link.pc == pc) link = {};
-        auto& fast = fast_links[jit::link_index(pc)];
-        if (fast.key == link_key(pc,b)) fast = {};
+        clear_fast_link(pc,b);
         // Nobody unlinks this block's exits from now on, and a CALL here may
         // have left the address of one for its RET.
         chain.returns.fill({});
@@ -441,9 +457,19 @@ class Engine::Translator {
 
     void publish_batch(std::vector<Pending>& pending, Va pc, Block*& first) {
         auto& slab = slabs[current_slab];
-        slab.sites.reserve(slab.sites.size()+pending.size());
-        cache.reserve(cache.size()+pending.size());
-        inbound.reserve(inbound.size()+pending.size());
+        // Avoid rehashing both tables to the exact size on every slab or
+        // shrinking them when reusing capacity after an invalidation.
+        const auto reserve = [](auto& table, std::size_t extra) {
+            const auto need = table.size() + extra;
+            if (need > table.bucket_count()) table.reserve(std::max(need,2*table.size()));
+        };
+        std::size_t exits = 0;
+        for (const auto& item : pending) exits += item.linked.exits.size();
+        reserve(cache,pending.size());
+        reserve(inbound,exits);
+        patches.reserve(exits);
+        const auto sites = slab.sites.size()+pending.size();
+        if (sites > slab.sites.capacity()) slab.sites.reserve(std::max(sites,2*slab.sites.size()));
         std::vector<std::span<const std::uint32_t>> words;
         std::vector<std::span<const host::GuardFaultSite>> faults;
         std::vector<const void*> entries(pending.size());
@@ -486,7 +512,8 @@ class Engine::Translator {
     }
 
     // A view offers its image once. Publish one slab at a time and keep
-    // earlier batches linked. Speculation may grow the cache, never recycle it.
+    // earlier batches linked. Leave four slabs for translation on demand.
+    // Speculation may grow the cache, never recycle it.
     Block* preload(Va pc, Va remaining) {
         const auto start = profile ? Profiler::now() : 0;
         const auto ordered = memory.ordered();
@@ -511,6 +538,11 @@ class Engine::Translator {
             }
             return true;
         };
+        // The disk index is ordered by RVA. Reuse the tag and permissions
+        // for adjacent blocks, but still check every byte under the VM lock.
+        Va page_base = UINT64_MAX, page_revision = 0;
+        CodePage page;
+        unsigned rights = 0;
         const auto candidate = [&](Va at, jit::CachedBlock&& hit) {
             // A refused first entry leaves the image for a later hit.
             // Refusing a sibling only skips that particular translation.
@@ -519,8 +551,14 @@ class Engine::Translator {
                 hit.source.empty() || hit.source.size() > page_size - at % page_size ||
                 hit.words.empty() || cache.contains(at) ||
                 !jit::matches_link_options(hit.words,ordered ? jit::Guard::Off : guard(at))) return sibling;
-            const auto page = memory.code_page(at);
-            const auto rights = memory.rights(at);
+            const auto base = at & ~(page_size - 1);
+            const auto now = revision.load(std::memory_order_acquire);
+            if (base != page_base || now != page_revision) {
+                page_base = base;
+                page_revision = 0; // current() must confirm the tag after the rights probe
+                page = memory.code_page(at);
+                rights = memory.rights(at);
+            }
             if (!page.generation || page.origin != MappingOrigin::Internal ||
                 (rights & (Execute|Write|Guard)) != Execute) return sibling;
             {
@@ -534,8 +572,10 @@ class Engine::Translator {
             block.length = hit.length;
             block.ordered = ordered;
             block.generation = page.generation;
+            block.revision = page_revision;
             block.rights = rights;
             if (!current(block,at)) return sibling;
+            page_revision = block.revision;
             // A standalone loop can share the publication window, but
             // callers must still enter it through execute().
             jit::LinkedBlock linked;
@@ -544,7 +584,11 @@ class Engine::Translator {
             if (bytes > slab_bytes) return sibling;
             end = (end + 15) & ~std::size_t{15};
             if (end + bytes > slab_bytes) {
-                if (!flush() || !grow_slab()) return false;
+                if (!flush()) return false;
+                if (slabs.size() >= preload_slabs || !grow_slab()) {
+                    eager = false;
+                    return false;
+                }
                 end = 0;
             }
             end += bytes;
@@ -607,7 +651,7 @@ class Engine::Translator {
                     if (hit->from_disk) ++counters.persistent_hits;
                     else ++counters.cache_hits;
                     if (profile) counters.guest_code_bytes += hit->source.size();
-                    return publish(block,hit->words);
+                    return publish(std::move(block),hit->words);
                 }
             }
         }
@@ -722,9 +766,11 @@ class Engine::Translator {
         if (target.direct_index && blocks_entered() >= chain.hop_limit) return counters.exit_hops;
         if (!target.target || (target.direct_index && target.revision != revision.load(std::memory_order_acquire)))
             return counters.exit_stale_rev;
-        const auto key = fast_links[jit::link_index(pc)].key;
-        if (key == link_key(pc,target)) return counters.exit_stale_rev;
-        return key != jit::empty_link ? counters.exit_slot_conflict : counters.exit_unlinked;
+        const auto i = jit::link_index(pc);
+        const auto key = link_key(pc,target);
+        if (fast_links[i].key == key || fast_links[i + jit::fast_sets].key == key)
+            return counters.exit_stale_rev;
+        return fast_links[i].key != jit::empty_link ? counters.exit_slot_conflict : counters.exit_unlinked;
     }
 
 public:
@@ -741,7 +787,14 @@ public:
         frame.flags = counted_flags;
     }
 
-    void attach(jit::CodeCache& store) { persistent=&store; }
+    ~Translator() {
+        if (persistent) attached_translators.fetch_sub(1,std::memory_order_relaxed);
+    }
+
+    void attach(jit::CodeCache& store) {
+        if (!persistent) eager = attached_translators.fetch_add(1,std::memory_order_relaxed) == 0;
+        persistent = &store;
+    }
 
     void bind_services(Service handler) {
         service = std::move(handler);
@@ -761,7 +814,7 @@ public:
             if (const auto found = cache.find(pc); found != cache.end()) {
                 target = &found->second;
                 link = {pc,target};
-            } else if (persistent && pc < service_limit && remaining > 1) {
+            } else if (eager && slabs.size() <= preload_slabs && pc < service_limit && remaining > 1) {
                 target = preload(pc,remaining);
                 if (target) {
                     link = {pc,target};
@@ -811,13 +864,16 @@ public:
             if (!block.budget_prefix) {
                 if (const auto old = cache.find(pc); old != cache.end()) retire(old);
             }
-            const auto cached = cache.try_emplace(pc,block);
-            link = {pc,&cached.first->second};
-            update_fast_link(pc,cached.first->second);
-            if (!block.budget_prefix) connect(pc,cached.first->second);
+            const auto [it,inserted] = cache.try_emplace(pc,std::move(block));
+            auto& cached = it->second;
+            link = {pc,&cached};
+            update_fast_link(pc,cached);
+            if (inserted && !cached.budget_prefix) connect(pc,cached);
             apply_patches();
+            // A shorter budget prefix can leave a longer translation in
+            // place. In that case try_emplace did not move the prefix.
+            return dispatch(cpu,remaining,inserted ? cached : block,service_limit);
         }
-        return dispatch(cpu,remaining,block,service_limit);
     }
 
 private:

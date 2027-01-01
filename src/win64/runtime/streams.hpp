@@ -45,6 +45,8 @@ public:
     // fopen's ccs flag: 1 stores UTF-16 and 2 UTF-8. Zero is any other stream.
     unsigned unicode_mode(Va file);
     static bool supports(std::string_view name);
+    // Services that never call guest code, including on an error path.
+    static bool supports_leaf(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call, Va teb);
 private:
     struct Impl;

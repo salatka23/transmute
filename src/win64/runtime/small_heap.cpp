@@ -33,8 +33,10 @@ struct Arena;
 struct Run {
     Arena* arena{};
     Run *previous{}, *next{}; // among the runs of its class with free slots
-    std::atomic<Va> base{};   // zero while unused
-    Va slot{};
+    // The table publishes the owning arena. All remaining metadata,
+    // including retirement and reuse of the base, is under its lock.
+    Va base{};
+    unsigned slot{};
     Index count{}, used{}, fresh{}, head{none}; // slots from `fresh` on were never used
     // A live slot holds its requested size; a vacant one holds the next
     // free index with the high bit set. Slots at or above fresh are unused.
@@ -96,9 +98,10 @@ struct SmallHeap::Impl {
     template<class F> bool with_block(Run* run, Va address, F visit) const {
         if (!run) return false;
         std::lock_guard lock(run->arena->mutex);
-        const auto base = run->base.load(std::memory_order_relaxed);
-        if (base != (address & ~(run_size - 1)) || (address - base) % run->slot) return false;
-        const auto index = Index((address - base) / run->slot);
+        if (run->base != (address & ~(run_size - 1))) return false;
+        const auto offset = unsigned(address - run->base);
+        if (offset % run->slot) return false;
+        const auto index = Index(offset / run->slot);
         if (index >= run->fresh || (run->slots[index] & vacant)) return false;
         visit(*run,index);
         return true;
@@ -128,7 +131,7 @@ Va SmallHeap::allocate(Va bytes, bool zero, Va preserved) {
         } else index = run->fresh++;
         run->slots[index] = Index(bytes);
         if (++run->used == run->count) arena.unlink(run);
-        address = run->base.load(std::memory_order_relaxed) + index * run->slot;
+        address = run->base + index * run->slot;
     }
     if (zero && bytes > preserved) {
         try { impl_->clear(address + preserved,bytes - preserved); }
@@ -151,7 +154,7 @@ void SmallHeap::add(Va base, Va bytes) {
     run->used = run->fresh = 0;
     run->head = none;
     if (run->slots.size() < run->count) run->slots.resize(run->count);
-    run->base.store(base,std::memory_order_relaxed);
+    run->base = base;
     arena.link(run);
     impl_->cell(base).store(run,std::memory_order_release);
 }
@@ -178,7 +181,7 @@ SmallHeap::Released SmallHeap::release(Va address) {
         // Keep one run of each size for the next allocation.
         if (run.used || (!run.previous && !run.next)) return;
         arena.unlink(&run);
-        result.run = run.base.exchange(0,std::memory_order_relaxed);
+        result.run = std::exchange(run.base,0);
         impl_->cell(result.run).store(nullptr,std::memory_order_release);
         arena.spare.push_back(&run);
     });
@@ -206,7 +209,7 @@ void SmallHeap::walk(Va address, const std::function<void(const Slot&)>& visit) 
     Va base, slot;
     {
         std::lock_guard lock(run->arena->mutex);
-        base = run->base.load(std::memory_order_relaxed);
+        base = run->base;
         slot = run->slot;
         if (base != address) return;
         sizes.assign(run->slots.begin(),run->slots.begin()+run->fresh);

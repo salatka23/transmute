@@ -151,7 +151,9 @@ private:
     // Runs a frequent service without the search in dispatch(). False: the
     // call has had no effect and takes the ordinary way.
     struct HotService {
-        enum class Chain { Never, Leaf, Disk };
+        // Routed leaves keep the normal dispatch order (including aliases
+        // and error handling). Only explicitly audited exports can opt in.
+        enum class Chain { Never, Leaf, Disk, File, Routed };
         // FileApi's disk range is disjoint from sockets and pipes.
         static bool disk_handle(Va handle) { return handle >= 0x10000 && handle < 0x20000; }
         using Handler = bool (*)(Runtime&, GuestThread&);
@@ -310,6 +312,7 @@ private:
     std::vector<std::pair<Va,Va>> vectored_;
     Va next_handler_ = 1, top_filter_{};
     std::map<std::string,Va,std::less<>> crt_data_;
+    std::atomic<Va> iob_base_{};
     std::vector<Va> on_exit_;
     // Independent rand() sequences per guest TEB and CRT family.
     std::map<Va,std::array<std::uint32_t,3>> crt_random_;
@@ -378,6 +381,7 @@ private:
     std::optional<Va> exception_api(std::string_view name, Call& call, GuestThread& thread);
     static bool is_crt_data(std::string_view name);
     Va crt_data(std::string_view name);
+    Va crt_iob();
     std::optional<Va> crt_api(std::string_view name, Call& call, GuestThread& thread, std::string_view owner);
     // Additional UCRT/MSVCRT services (crt_extra.cpp).
     CrtExtraState extra_;
@@ -462,7 +466,7 @@ private:
     Va register_service(std::string_view library, std::string_view name, bool unavailable = false);
     bool chain_service(GuestThread& thread, Va pc);
     bool dispatch_hot(GuestThread& thread, const RegisteredService& service);
-    void dispatch(GuestThread& thread);
+    void dispatch(GuestThread& thread, const RegisteredService* found = nullptr);
     std::optional<Va> system_api(std::string_view name, Call& call, GuestThread& thread);
     Va next_service_ = service_base;
     void add_service(Va address, std::string_view library, std::string_view name, bool unavailable);

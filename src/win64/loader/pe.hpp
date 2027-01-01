@@ -2,6 +2,7 @@
 
 #include "win64/memory.hpp"
 
+#include <array>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -55,6 +56,9 @@ using ModuleResolver = std::function<Va(std::string_view dll)>;
 class PeImage {
 public:
     static PeImage load(const std::filesystem::path& path);
+    // Borrow an already resolved descriptor. The DLL's sharing lease lasts
+    // until unload, independently of when the last demand fill completes.
+    static PeImage load(int descriptor, std::size_t size, std::shared_ptr<const void> lease);
     static PeImage parse(std::span<const std::uint8_t> file);
     static PeImage parse(std::vector<std::uint8_t>&& file); // keeps the buffer instead of a copy
 
@@ -100,6 +104,7 @@ private:
     };
     struct Contents {
         std::shared_ptr<const void> file;
+        std::vector<std::array<std::uint32_t,3>> sorted_exceptions;
         std::vector<Segment> segments;
         std::vector<Relocation> relocations; // sorted, without overlaps
         // The image bytes from `rva` on for a base moved by `delta`.
@@ -110,6 +115,7 @@ private:
     std::uint32_t size_{}, entry_rva_{};
     bool is_dll_{}, relocatable_{};
     bool lazy_{}; // the contents are a mapped file, read them on first use
+    std::shared_ptr<const void> lease_;
     PeDirectory exception_directory_, resource_directory_, cli_directory_;
     std::shared_ptr<Contents> contents_;
     std::vector<std::uint8_t> page_rights_;

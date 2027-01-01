@@ -1096,6 +1096,24 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_
     }
     const auto& src = d.src;
     const auto& dst = d.dst;
+    // The lane number is part of UMOV/INS. Avoid ferrying a pin
+    // through lane zero and a temporary GPR for PEXTR* and PINSR*.
+    if (const U width = element_bytes(d); width && (dst.kind == Kind::Reg ||
+        (src.kind == Kind::Reg && regs::pinned(src.reg)))) {
+        const U index = static_cast<U>(d.aux.imm) & (16 / width - 1);
+        const U field = ((2 * index + 1) * width) << 16;
+        if (dst.kind == Kind::Reg) {
+            const U out = regs::pinned(dst.reg) ? regs::pin(dst.reg) : 9;
+            load_vector(a,1,cpu,vector_at(src.reg,0));
+            a.emit((width == 8 ? 0x4e003c20u : 0x0e003c20u) | field | out); // UMOV
+            return store_gpr(a,out,cpu,dst.reg);
+        }
+        load_vector(a,0,cpu,vector_at(d.vex ? d.vvvv : dst.reg,0));
+        a.emit(0x4e001c00u | field | (regs::pin(src.reg) << 5)); // INS
+        store_vector(a,0,cpu,vector_at(dst.reg,0));
+        if (d.vex) zero_ymm_hi(a,cpu,dst.reg,ymm_hi_zero);
+        return;
+    }
     const bool mask = d.simd_map == 1 &&
         (d.variant == 0x66d7 || d.variant == 0x0050 || d.variant == 0x6650);
     // RCP/RSQRT and saturation must not leak sticky status into a pending

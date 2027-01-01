@@ -121,6 +121,51 @@ void multi_slab() {
           s.jit_blocks==n && s.native_links+1==n && c.rip==(n%2 ? last : code),"multi-slab preload");
 }
 
+// Two indirect destinations share a set. Enter each through a third PC
+// so the C++ dispatcher's own cache cannot hide a native miss.
+void associative_links() {
+    constexpr Va second = code + 8*page_size + 16;
+    static_assert(jit::link_index(code) == jit::link_index(second));
+    static_assert(jit::link_index(other) != jit::link_index(code));
+    Memory m;
+    m.map(code,9*page_size,rw);
+    put(m,code,{0xb8,7,0,0,0,0xff,0xe1});    // mov eax,7 / jmp rcx
+    put(m,second,{0xb8,42,0,0,0,0xff,0xe1}); // mov eax,42 / jmp rcx
+    put(m,other,{0xff,0xe2});                 // jmp rdx
+    m.protect(code,9*page_size,rx);
+    const auto previous = profiler.enabled;
+    profiler.enabled = true;
+    Engine jit(m,Mode::Jit);
+    profiler.enabled = previous;
+    auto c = start();
+    c.gpr[Rcx] = boundary;
+    for (Va pc : {code,second}) {
+        c.rip = pc;
+        jit.step(c,2,boundary);
+    }
+    if (extent(m,4,1) < 3) return;
+    const auto& s = jit.counters();
+    for (Va pc : {code,second}) {
+        c.rip = other;
+        c.gpr[Rdx] = pc;
+        const auto before = s.native_links;
+        jit.step(c,4,boundary);
+        check(c.rip == boundary && c.gpr[Rax] == (pc == code ? 7u : 42u) &&
+              s.native_links == before+1 && !s.exit_slot_conflict,"two-way indirect link");
+    }
+    // The last hit promoted second. A stale copy of code in way one must
+    // not let the jump run the old MOV before C++ can retranslate it.
+    m.protect(code,page_size,rw);
+    m.write<std::uint8_t>(code+1,19);
+    m.protect(code,page_size,rx);
+    c.rip = other;
+    c.gpr[Rdx] = code;
+    jit.step(c,4,boundary);
+    check(c.rip == code && c.gpr[Rax] == 42,"stale second-way link");
+    jit.step(c,2,boundary);
+    check(c.rip == boundary && c.gpr[Rax] == 19 && s.invalidations == 1,"second-way retranslation");
+}
+
 void services() {
     Memory m;
     m.map(code,page_size,rw);
@@ -291,6 +336,7 @@ int main() try {
     const auto begin=std::chrono::steady_clock::now();
     bounds();
     multi_slab();
+    associative_links();
     services();
     exercise();
     patch();

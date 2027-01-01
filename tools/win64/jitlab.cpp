@@ -691,6 +691,7 @@ enum class ExecStatus { Skipped, Pass, Mismatch, UnsupportedA64, RuntimeError };
 struct DiffResult {
     ExecStatus status{ExecStatus::Skipped};
     std::uint64_t jit_retired{};
+    std::uint64_t blocks_entered{};
     std::uint64_t a64_steps{};
     std::uint64_t guard_faults{};
     HelperCounts dyn_helpers{};
@@ -845,20 +846,8 @@ std::pair<std::size_t, std::size_t> split_hot_cold(std::span<const std::uint32_t
         const auto distance = far ? words[spent] & 0x03ffffffu : (words[spent] >> 5) & 0x3fffu;
         const std::size_t hot = spent + distance - 1;
         return {hot, words.size() - 1 - hot};
-    } else if (words[0] == 0xa9b97bfdu) {
-        // Standalone Emitter wrapper: prologue, hot code, a branch to the
-        // epilogue, cold code, epilogue. Nothing branches past the epilogue.
-        std::size_t epilogue = 0, finished = 0;
-        for (std::size_t i = 0; i < words.size(); ++i) {
-            if ((words[i] & 0xfe000000u) != 0x14000000u) continue; // forward B only
-            const std::size_t target = i + (words[i] & 0x01ffffffu);
-            if (target <= epilogue || target >= words.size()) continue;
-            epilogue = target;
-            finished = i;
-        }
-        const std::size_t hot = finished + 1 + (words.size() - epilogue);
-        return {hot, words.size() - hot};
     }
+    // Both standalone emitters put all out-of-line paths after the RET.
     for (std::size_t i = 0; i < words.size(); ++i)
         if (words[i] == kRet) return {i + 1, words.size() - (i + 1)};
     return {words.size(), 0};
@@ -877,7 +866,13 @@ HelperCounts count_helpers(std::span<const std::uint32_t> words) {
 
     for (std::size_t i = 1; i < words.size(); ++i) {
         const unsigned n = (words[i] >> 5) & 31u;
-        if ((words[i] & 0xfffffc1fu) != 0xd63f0000u || n < 16 || n > 17) continue; // BLR
+        if ((words[i] & 0xfffffc1fu) != 0xd63f0000u) continue; // BLR
+        // A transfer run caches the scalar entry or its table in x10.
+        if (n == 10 || (n == 16 && loaded(i,16,10,1) < offsetof(jit::AccessStubs, vector))) {
+            ++h.slow_mem;
+            continue;
+        }
+        if (n < 16 || n > 17) continue;
         // These three do not call C++ unless the memory is special.
         if (i > 1 && loaded(i - 1, n, 20, 1) == offsetof(jit::Frame, access)) {
             const auto stub = loaded(i, n, n, 1);
@@ -890,7 +885,7 @@ HelperCounts count_helpers(std::span<const std::uint32_t> words) {
 }
 
 // Deterministic relocation-normalized FNV-1a 64-bit hash over emitted A64 words.
-// Any MOVZ/MOVK sequence materializing a guest code VA inside [code_base, code_base + 0x10000)
+// Any MOVZ/MOVK sequence or literal materializing a guest code VA inside [code_base, code_base + 0x10000)
 // is canonicalized to a base-relative offset so relocating a block keeps the same hash.
 std::uint64_t hash_normalized_a64(std::span<const std::uint32_t> words, Va code_base) {
     constexpr std::uint64_t kOffsetBasis = 14695981039346656037ULL;
@@ -914,8 +909,23 @@ std::uint64_t hash_normalized_a64(std::span<const std::uint32_t> words, Va code_
         mix32(words[0]);
         i = 1;
     }
+    std::vector<std::uint8_t> literals(words.size());
     while (i < words.size()) {
         const std::uint32_t w = words[i];
+        if (literals[i]) {
+            const auto pc = w | (literals[i] == 2 ? Va{words[i + 1]} << 32 : 0);
+            mix(pc - code_base);
+            i += literals[i];
+            continue;
+        }
+        if ((w & 0xbf000000u) == 0x18000000u) { // LDR W/X, forward literal
+            const auto at = i + ((w >> 5) & 0x7ffffu);
+            const unsigned width = (w & 0x40000000u) ? 2 : 1;
+            if (at > i && at + width <= words.size()) {
+                const auto pc = words[at] | (width == 2 ? Va{words[at + 1]} << 32 : 0);
+                if (pc >= code_base && pc < code_base + 0x10000ULL) literals[at] = width;
+            }
+        }
         // Check for MOVZ Xd, #imm16, LSL #(hw*16): 0xd2800000 (mask 0xff800000)
         if ((w & 0xff800000u) == 0xd2800000u) {
             const std::uint32_t rd = w & 31u;
@@ -1151,7 +1161,7 @@ std::string describe_fault(const std::exception_ptr& error) {
 // Linked words run under the native dispatcher. Their exits back to the start of
 // the block are patched, once with and once without the guard. All others miss
 // in an empty table and leave.
-enum class Entered { Standalone, Linked, Guarded };
+enum class Entered { Standalone, Linked, Guarded, StaleSelf };
 
 // The alias at jit::guard_window for code lowered with jit::Guard::On. Open, it
 // allows every access of the corpus. Closed, all of them fault and continue
@@ -1160,7 +1170,7 @@ enum class Alias { None, Open, Closed };
 
 DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t> all_words,
                             bool force_checked, Entered entered = Entered::Standalone,
-                            Alias alias = Alias::None) {
+                            Alias alias = Alias::None, Va hop_limit = 1024, bool patch = true) {
     DiffResult res{};
     const bool linked = entered != Entered::Standalone;
     std::vector<std::uint32_t> words(all_words.begin(), all_words.end());
@@ -1169,10 +1179,10 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
         const auto block = jit::linked_block(all_words);
         fault_sites = block.faults;
         words.assign(block.code.begin(), block.code.end());
-        const std::size_t to = entered == Entered::Guarded ? 0 : jit::guard_words * 4;
+        const std::size_t to = entered == Entered::Linked ? jit::guard_words * 4 : 0;
         words[jit::guard_index_word] |= 1u << 5; // direct_revisions[1]
         for (const auto& exit : block.exits) {
-            if (exit.target != kGuestCodeBase) continue;
+            if (!patch || exit.target != kGuestCodeBase) continue;
             const auto branch = [&](std::size_t at, std::uint32_t op, std::uint32_t mask, unsigned shift) {
                 const auto distance = (static_cast<std::int64_t>(to) - static_cast<std::int64_t>(at)) / 4;
                 words[at / 4] = op | ((static_cast<std::uint32_t>(distance) & mask) << shift);
@@ -1309,7 +1319,10 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
         chain.rev = reinterpret_cast<const std::atomic<Va>*>(kA64FrameVa + offsetof(PageAlignedFrame, revision));
         chain.direct_revisions =
             reinterpret_cast<const Va*>(kA64FrameVa + offsetof(PageAlignedFrame, direct_revisions));
-        chain.hop_limit = 1024;
+        // The engine enters even a mutable first block past its guard.
+        // Model invalidation before the first self edge.
+        if (entered == Entered::StaleSelf) frame_box->direct_revisions[1] = 0;
+        chain.hop_limit = hop_limit;
         chain.budget = tc.budget << jit::regs::budget_shift;
         chain.first_entry = reinterpret_cast<const void*>(
             kA64CodeVa + (entered == Entered::Guarded ? 0 : jit::guard_words * 4));
@@ -1552,7 +1565,9 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
             end = run_with_alias();
         }
         const auto& chain = native.chain;
+        res.blocks_entered = chain.budget & jit::regs::max_chain_blocks;
         res.jit_retired = linked ? tc.budget - (chain.budget >> jit::regs::budget_shift) - chain.withheld : end.x[0];
+        if (linked && res.jit_retired > tc.budget) throw std::runtime_error("linked budget underflow");
         for (unsigned r = 18; r < 30; ++r) {
             if (end.x[r] == saved_value(r)) continue;
             throw std::runtime_error("x" + std::to_string(r) + " not preserved");
@@ -2640,7 +2655,8 @@ bool check_emitter_sequences() {
                 ++tests;
                 const auto result = run_differential(tc, words, checked, linked ? Entered::Linked : Entered::Standalone);
                 if (result.status == ExecStatus::Pass && result.jit_retired == retired &&
-                    (!direct_fp || !result.dyn_helpers.commit_fp)) continue;
+                    (!direct_fp || (!result.dyn_helpers.commit_fp && (checked ||
+                        (!result.dyn_helpers.vector_io && !result.dyn_helpers.slow_mem))))) continue;
                 ++failures;
                 std::cout << "  FAIL " << hex << " ordered=" << ordered << " linked=" << linked
                           << " checked=" << checked << " retired=" << result.jit_retired << "/" << retired
@@ -2653,6 +2669,10 @@ bool check_emitter_sequences() {
     check("4883c4085b5d5ec3", {}, 4); // noncanonical return target
     check("480fbe06480fbf4e02486356040fbe4608"); // signed loads to X and W
     check("488b06488b4e084883c610488b5610488d7610488b5e08"); // ADD and LEA move the base
+    check("8b0648ffc68b4e0348ffce8b56084883ee088b5e14"); // INC, DEC and SUB rebase the window
+    check("ffe0", {}, 0); // indirect JMP through a pin, noncanonical
+    check("ffd4"); // CALL RSP must branch to the pre-push value
+    check("ffd3"); // CALL through an unmodified pin
     check("488b06488b8e0008000048899600080000"); // shared read/write window spanning 2 KiB
     check("4839d1488b06f30f584608488b5e100f92c0", [](Cpu& cpu, Memory&) {
         cpu.mxcsr |= 0x8000; // replay must preserve both the CMP and the RSI window
@@ -2686,11 +2706,105 @@ bool check_emitter_sequences() {
     check("f20fd0c1f20f7cc1", {}, -1, true); // ADDSUBPS, HADDPS
     check("0f2ec10f44c20f9ac14801d0", {}, -1, true); // UCOMISS / CMOV / SETP
     check("0f2ec10f42d10f9ac04801d0", {}, -1, true); // CMOVB / SETP with only NZCV live
+    for (const auto bits : {0xc004000000000000ULL,0x400a000000000000ULL,0x7ff8000000000123ULL}) {
+        const auto fp_input = [bits](Cpu& cpu, Memory&) { std::memcpy(cpu.xmm[3], &bits, sizeof(bits)); };
+        check("660f2ed30f44c10f45d10f94c10f95c30f9ac24801d0", fp_input, -1, true);
+        check("660f2fd30f4ec10f4fd10f9ec10f9fc37506", fp_input);
+    }
+    check("660f3a0bc301660f3a0ad002660f3a0bda03", {}, -1, true); // ROUNDSD/SS, directed with PE
+    check("660f3a08d001660f3a09da02c4e37d08c003", {}, -1, true); // ROUNDPS/PD, VROUNDPS
+    check("660f3a0bc301", [](Cpu& cpu, Memory&) { cpu.mxcsr |= 0x2000; }); // replay under nondefault RC
+    check("0fae1f0fae17f20f58d3", {}, -1, true); // STMXCSR / LDMXCSR and FP arithmetic
+    check("660fefc04839c80fae16", {}, 2); // reserved MXCSR bits, dirty XMM and flags
+    check("0fae16f20f58d3", [](Cpu&, Memory& mem) {
+        const unsigned control = 0x3f80;
+        mem.write(kGuestSrcPtr, &control, sizeof(control));
+    }); // changed MXCSR forces exact replay
+    check("f20f1006f20f2cc0660f3a22c101660f3a16c202f20f114701", [](Cpu&, Memory& mem) {
+        const double value = -12.75;
+        mem.write(kGuestSrcPtr, &value, sizeof(value));
+    }, -1, true); // MOVSD / CVTTSD2SI / PINSRD / PEXTRD / unaligned store
+    check("660f3a20c107660f3a14c40f660fc4c203660fc5c003"); // PINSRB/W, PEXTRB/W
+    check("66480f3a22c10166490f3a16c201"); // PINSRQ then PEXTRQ to an unpinned register
+    check("f20f104601f20f114703", {}, -1, true); // unaligned MOVSD, both directions
     check("0f2ec17406", [](Cpu& cpu, Memory&) {
         cpu.mxcsr |= 0x8000; // force exact replay, unordered sets both ZF and PF
         const std::uint32_t nan = 0x7fc01234;
         std::memcpy(cpu.xmm[0], &nan, sizeof(nan));
     });
+    // Test the retire and hop counts independently of the interpreter.
+    // A differential comparison alone also accepts a prematurely stopped loop.
+    const auto loop = [&](const char* name, const char* hex, bool ordered, bool fault = false) {
+        CorpusCase tc;
+        tc.bytes = parse_hex_bytes(hex);
+        tc.may_fault = fault;
+        const auto decoded = decode_block_bytes(code, kGuestCodeBase, tc.bytes);
+        const auto length = decoded.size();
+        const auto words = jit::lower(decoded, true, ordered);
+        if (!jit::has_chain_meta(words)) throw std::logic_error("expected a linked test loop");
+        auto run = [&](Va iterations, Va budget, Va hops, Va expected, Entered entered, bool patch, bool checked) {
+            tc.budget = budget;
+            tc.setup = [=](Cpu& cpu, Memory& mem) {
+                cpu.gpr[Rcx] = cpu.gpr[R9] = iterations;
+                if (fault) {
+                    cpu.gpr[Rsi] = kGuestSrcPtr + page_size - 2;
+                    mem.protect(kGuestSrcPtr + page_size, page_size, None);
+                }
+            };
+            const auto r = run_differential(tc, words, checked, entered, Alias::None, hops, patch);
+            ++tests;
+            if (r.status != ExecStatus::Pass || r.jit_retired != expected * length ||
+                r.blocks_entered != expected + (fault ? 1 : 0)) {
+                ++failures;
+                std::cout << "  FAIL " << name << " budget=" << budget << " hops=" << hops
+                          << " retired=" << r.jit_retired << " blocks=" << r.blocks_entered
+                          << " checked=" << checked << " " << r.detail << "\n";
+            }
+            return r.a64_steps;
+        };
+        if (fault) {
+            for (const bool checked : {false,true}) run(8, 8 * length, 8, 2, Entered::Linked, true, checked);
+            return;
+        }
+        const Va grant = 32 * length;
+        run(32, grant, 32, 1, Entered::StaleSelf, true, false);
+        for (const auto entered : {Entered::Guarded,Entered::Linked}) {
+            for (const bool checked : {false,true}) {
+                run(32, length - 1, 32, 0, entered, true, checked);
+                run(32, 4 * length - 1, 32, 3, entered, true, checked);
+                run(32, grant, 1, 1, entered, true, checked);
+                run(32, grant, 5, 5, entered, true, checked);
+                run(32, grant, 32, 1, entered, false, checked);
+            }
+        }
+        const auto a = run(8, 8 * length, 32, 8, Entered::Linked, true, false);
+        const auto b = run(16, 16 * length, 32, 16, Entered::Linked, true, false);
+        std::cout << "[loop] " << name << (ordered ? " tso" : " plain") << " 8/16 iterations "
+                  << a << "/" << b << " A64, " << (b - a) / 8 << " per extra iteration\n";
+        if (!ordered) {
+            const auto guarded = jit::lower(decoded, true, false, false, jit::Guard::On);
+            for (const auto alias : {Alias::Closed,Alias::Open}) {
+                const auto r = run_differential(tc, guarded, false, Entered::Linked, alias, 5);
+                const Va expected = alias == Alias::Closed ? 1 : 5;
+                ++tests;
+                if (r.status != ExecStatus::Pass || r.jit_retired != expected * length || r.blocks_entered != expected) {
+                    ++failures;
+                    std::cout << "  FAIL " << name << " alias=" << static_cast<int>(alias)
+                              << " retired=" << r.jit_retired << " blocks=" << r.blocks_entered << " " << r.detail << "\n";
+                }
+            }
+        }
+    };
+    if (jit::link_options().direct) {
+        loop("int_branchy_loop", "4801d04883c2054883e90175f3", true);
+        for (const bool ordered : {false,true}) {
+            loop("byte_scan", "0fb6064883c60183f8ff75f4", ordered);
+            loop("byte_scan_fault", "0fb6064883c60183f8ff75f4", ordered, true);
+            loop("sse2_search", "f30f6f06660f74c1660fd7c04883c6104883e90175ea", ordered);
+            loop("mem_copy_unrolled", "488b06488b4e08488b56104c8b461848890748894f08488957104c894718"
+                 "4883c6204883c7204983e90175d4", ordered);
+        }
+    }
     std::cout << "[emitter] " << tests << " sequence checks, " << failures << " failures\n";
     return failures == 0;
 }

@@ -1,12 +1,19 @@
 #include "win64/runtime/hot_services.hpp"
 
+#include "win64/runtime/crt_ctype.hpp"
 #include "win64/runtime/crt_math.hpp"
+#include "win64/runtime/crt_numbers.hpp"
+#include "win64/runtime/crt_strings.hpp"
+#include "win64/runtime/text.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
 #include <cstring>
+#include <memory>
+#include <new>
+#include <utility>
 
 namespace transmute::win64 {
 namespace {
@@ -416,6 +423,71 @@ template<bool WithContext> bool sort_array(Runtime&, GuestThread& t) {
         }
     }
 
+    // Guest comparisons are much more expensive than moving indices.
+    // Merge original positions, keeping every comparator argument inside
+    // the guest array. Bound host scratch to 2 MiB per sort and retain the
+    // in-place algorithm for small/huge arrays and allocation failure.
+    using Index = std::uint32_t;
+    if (count >= 32 && count <= (1u << 18)) {
+        const auto n = Index(count);
+        if (std::unique_ptr<Index[]> work{new (std::nothrow) Index[2 * n]}) {
+            auto* order = work.get();
+            auto* next = order + n;
+            for (Index i = 0; i < n; ++i) order[i] = i;
+            for (Index step = 1; step < n; step *= 2) {
+                for (Index lo = 0; lo < n; lo += 2 * step) {
+                    const auto mid = std::min(n,lo + step), hi = std::min(n,mid + step);
+                    // Skip the merge for adjacent runs already in order.
+                    if (mid == hi || !less(order[mid],order[mid - 1])) {
+                        if (t.exited) return true;
+                        std::copy(order + lo,order + hi,next + lo);
+                        continue;
+                    }
+                    if (t.exited) return true;
+                    auto a = lo, b = mid, out = lo;
+                    int streak = 0;
+                    while (a < mid && b < hi) {
+                        const bool right = step == 1 || less(order[b],order[a]);
+                        if (t.exited) return true;
+                        next[out++] = right ? order[b++] : order[a++];
+                        // Once one side wins repeatedly, an endpoint test
+                        // can consume a whole sorted block with one callback.
+                        streak = right ? std::min(streak,0) - 1 : std::max(streak,0) + 1;
+                        if ((streak != 8 && streak != -8) || a == mid || b == hi) continue;
+                        auto& at = right ? b : a;
+                        const auto end = right ? hi : mid;
+                        for (Index span = 8; span <= end - at; span *= 2) {
+                            const auto last = order[at + span - 1];
+                            const bool take = right ? less(last,order[a]) : !less(order[b],last);
+                            if (t.exited) return true;
+                            if (!take) break;
+                            std::copy_n(order + at,span,next + out);
+                            at += span;
+                            out += span;
+                        }
+                        streak = 0;
+                    }
+                    if (a < mid) std::copy(order + a,order + mid,next + out);
+                    else std::copy(order + b,order + hi,next + out);
+                }
+                std::swap(order,next);
+            }
+            // Even inconsistent comparisons produce a permutation. Apply
+            // each cycle in place, rechecking permissions after callbacks.
+            for (Index i = 0; i < n; ++i) {
+                auto at = i;
+                while (order[at] != i) {
+                    const auto from = std::exchange(order[at],at);
+                    swap_elem(at,from);
+                    at = from;
+                }
+                order[at] = at;
+            }
+            t.complete(0);
+            return true;
+        }
+    }
+
     auto insertion = [&](Va lo, Va hi) {
         for (Va i = lo + 1; i < hi && !t.exited; ++i) {
             for (Va j = i; j > lo; --j) {
@@ -478,11 +550,11 @@ template<bool WithContext> bool sort_array(Runtime&, GuestThread& t) {
         }
         // Median-of-three pivot parked at hi - 1 for the whole partition.
         const Va mid = lo + (hi - lo) / 2;
-        if (less(mid,lo)) swap_elem(lo,mid);
+        if (less(mid,lo) && !t.exited) swap_elem(lo,mid);
         if (t.exited) return true;
-        if (less(hi - 1,lo)) swap_elem(lo,hi - 1);
+        if (less(hi - 1,lo) && !t.exited) swap_elem(lo,hi - 1);
         if (t.exited) return true;
-        if (less(hi - 1,mid)) swap_elem(mid,hi - 1);
+        if (less(hi - 1,mid) && !t.exited) swap_elem(mid,hi - 1);
         if (t.exited) return true;
         swap_elem(mid,hi - 1);
 
@@ -581,10 +653,23 @@ bool system_file_time(Runtime&, GuestThread& t) {
 
 } // namespace
 
-template<Op O, bool Zero> bool HotServices::synchronize(Runtime& r, GuestThread& t) {
+template<Op O, bool Nt> bool HotServices::synchronize(Runtime& r, GuestThread& t) {
+    if constexpr (Nt) {
+        // Match nt_rtl's forwarder. A hook or pending callout requires
+        // the full guest callback. Void NT wrappers preserve LastError.
+        if (active_callout || r.stubs_open_.load(std::memory_order_acquire)) return false;
+        if constexpr (O != Op::TryEnterSection && O != Op::TryAcquireShared &&
+                      O != Op::TryAcquireExclusive && O != Op::SetSpin) {
+            const std::array args{t.argument(0),O == Op::InitializeSectionSpin ? t.argument(1) : Va{}};
+            Call request(t.memory,args);
+            r.threads_.user_sync(O,request);
+            if (!t.exited) t.complete(0);
+            return true;
+        }
+    }
     Call call(t);
     const auto result = r.threads_.user_sync(O,call);
-    if (!t.exited) t.complete(Zero ? 0 : result);
+    if (!t.exited) t.complete(O == Op::InitializeLock ? 0 : result);
     return true;
 }
 
@@ -649,7 +734,8 @@ bool HotServices::error_cell(Runtime& r, GuestThread& t) {
 bool HotServices::math(Runtime& r, GuestThread& t) {
     Call call(t);
     const auto* service = r.service_index_.find(t.cpu.rip);
-    call.msvcrt = call.legacy_crt = service->library == "msvcrt.dll";
+    call.msvcrt = service->library == "msvcrt.dll";
+    call.legacy_crt = call.msvcrt || service->library == "msvcr120.dll";
     const auto result = crt::math(service->name,call,t,r.streams_);
     if (result) t.complete(*result);
     return result.has_value();
@@ -705,7 +791,7 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         return true;
     };
     static constexpr Hot::Handler put_char = [](Runtime& r, GuestThread& t) -> bool {
-        const std::array<Va,2> args{t.argument(0) & 0xff,r.crt_data("_iob") + 48};
+        const std::array<Va,2> args{t.argument(0) & 0xff,r.crt_iob() + 48};
         Call proxy(t.memory,args);
         const auto result = r.streams_.dispatch("fputc",proxy,t.cpu.gs_base);
         if (!result) return false;
@@ -713,7 +799,7 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         return true;
     };
     static constexpr Hot::Handler get_char = [](Runtime& r, GuestThread& t) -> bool {
-        const std::array<Va,1> args{r.crt_data("_iob")};
+        const std::array<Va,1> args{r.crt_iob()};
         Call proxy(t.memory,args);
         const auto result = r.streams_.dispatch("fgetc",proxy,t.cpu.gs_base);
         if (!result) return false;
@@ -721,13 +807,19 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         return true;
     };
 
-    // Only the two leaf tables can run under the native chain. Keep
-    // guest callbacks and explicit waits in the outer dispatcher.
+    // Explicit waits can park and reacquire a lock even for a zero timeout.
+    // Keep them and guest callbacks in the outer dispatcher.
     static constexpr Entry system[]{
+        {"InitializeCriticalSection",synchronize<Op::InitializeSection,false>},
+        {"InitializeCriticalSectionEx",synchronize<Op::InitializeSectionEx,false>},
+        {"InitializeCriticalSectionAndSpinCount",synchronize<Op::InitializeSectionSpin,false>},
+        {"DeleteCriticalSection",synchronize<Op::DeleteSection,false>},
+        {"SetCriticalSectionSpinCount",synchronize<Op::SetSpin,false>},
+        {"InitializeConditionVariable",synchronize<Op::InitializeCondition,false>},
         {"EnterCriticalSection",synchronize<Op::EnterSection,false>},
         {"LeaveCriticalSection",synchronize<Op::LeaveSection,false>},
         {"TryEnterCriticalSection",synchronize<Op::TryEnterSection,false>},
-        {"InitializeSRWLock",synchronize<Op::InitializeLock,true>},
+        {"InitializeSRWLock",synchronize<Op::InitializeLock,false>},
         {"AcquireSRWLockExclusive",synchronize<Op::AcquireExclusive,false>},
         {"AcquireSRWLockShared",synchronize<Op::AcquireShared,false>},
         {"ReleaseSRWLockExclusive",synchronize<Op::ReleaseExclusive,false>},
@@ -738,6 +830,19 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         {"WakeAllConditionVariable",synchronize<Op::WakeAll,false>},
         {"WakeByAddressSingle",synchronize<Op::WakeAddressOne,false>},
         {"WakeByAddressAll",synchronize<Op::WakeAddressAll,false>},
+        {"RtlInitializeCriticalSection",synchronize<Op::InitializeSection,true>},
+        {"RtlInitializeCriticalSectionAndSpinCount",synchronize<Op::InitializeSectionSpin,true>},
+        {"RtlDeleteCriticalSection",synchronize<Op::DeleteSection,true>},
+        {"RtlSetCriticalSectionSpinCount",synchronize<Op::SetSpin,true>},
+        {"RtlTryEnterCriticalSection",synchronize<Op::TryEnterSection,true>},
+        {"RtlInitializeSRWLock",synchronize<Op::InitializeLock,true>},
+        {"RtlTryAcquireSRWLockExclusive",synchronize<Op::TryAcquireExclusive,true>},
+        {"RtlTryAcquireSRWLockShared",synchronize<Op::TryAcquireShared,true>},
+        {"RtlInitializeConditionVariable",synchronize<Op::InitializeCondition,true>},
+        {"RtlWakeConditionVariable",synchronize<Op::WakeOne,true>},
+        {"RtlWakeAllConditionVariable",synchronize<Op::WakeAll,true>},
+        {"RtlWakeAddressSingle",synchronize<Op::WakeAddressOne,true>},
+        {"RtlWakeAddressAll",synchronize<Op::WakeAddressAll,true>},
         {"RtlEnterCriticalSection",synchronize<Op::EnterSection,true>},
         {"RtlLeaveCriticalSection",synchronize<Op::LeaveSection,true>},
         {"RtlAcquireSRWLockExclusive",synchronize<Op::AcquireExclusive,true>},
@@ -783,6 +888,12 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         {"wcschr",find_char<std::uint16_t,false>},{"wcsrchr",find_char<std::uint16_t,true>},
         {"strcpy",copy_string},
         {"_errno",error_cell},
+        {"__iob_func",[](Runtime& r, GuestThread& t) { t.complete(r.crt_iob()); return true; }},
+        {"__acrt_iob_func",[](Runtime& r, GuestThread& t) {
+            const auto index = unsigned(t.argument(0));
+            t.complete(index < 3 ? r.crt_iob() + 48 * index : 0);
+            return true;
+        }},
         {"_filbuf",filbuf},{"_flsbuf",flsbuf},{"putchar",put_char},{"getchar",get_char},
         {"_lock_file",return_zero},{"_unlock_file",return_zero},
         {"_lock_locales",return_zero},{"_unlock_locales",return_zero},
@@ -808,7 +919,7 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
             return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
                 if (const auto index = r.process_.standard_stream(c.arg(0))) return r.file_api_.stream(op,c,*index);
                 return r.file_api_.dispatch(op,c);
-            }};
+            }, .chain = Hot::Chain::Disk};
         }
         if (name == "ReadFile" || name == "WriteFile") {
             return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
@@ -823,50 +934,98 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
                 if (const auto index = r.process_.standard_stream(handle)) return r.file_api_.stream(op,c,*index);
                 c.error(6);
                 return 0;
-            }, .chain = Hot::Chain::Disk};
+            }, .chain = Hot::Chain::File};
         }
+        // Handle ownership, console redirection and code page errors still
+        // use their normal routes. None of these queries enters guest code.
+        static constexpr std::string_view queries[]{
+            "GetStdHandle","GetFileType","GetConsoleMode","GetConsoleScreenBufferInfo",
+            "GetConsoleCP","GetConsoleOutputCP","GetACP","GetOEMCP","AreFileApisANSI",
+            "GetCurrentProcessorNumber","GetCurrentProcessorNumberEx","GetCurrentThreadStackLimits",
+            "IsThreadAFiber","GetCommandLineA","GetCommandLineW","GetEnvironmentVariableW",
+            "EncodePointer","DecodePointer","IsDebuggerPresent","IsProcessorFeaturePresent",
+            "GetSystemInfo","GetNativeSystemInfo","GetActiveProcessorCount","VirtualQuery",
+            "lstrlenA","lstrlenW"
+        };
+        if (std::ranges::find(queries,name) != std::end(queries) || Text::supports(name))
+            return {.chain = Hot::Chain::Routed};
     }
     if (library == "kernel32.dll" || library == "kernelbase.dll" || library == "ntdll.dll") {
         if (const auto service = lookup(system)) return {.handler = service, .chain = Hot::Chain::Leaf};
+        if (library == "ntdll.dll") {
+            // NTDLL also exports a subset of the CRT primitives.
+            static constexpr std::string_view strings[]{
+                "memcpy","memmove","memset","memcmp","strlen","wcslen","strcmp","wcscmp","wcsstr"
+            };
+            if (std::ranges::find(strings,name) != std::end(strings)) {
+                if (const auto service = lookup(crt_names)) return {.handler = service, .chain = Hot::Chain::Leaf};
+                return {.chain = Hot::Chain::Routed};
+            }
+        }
         return {.handler = lookup(waits)};
     }
+    if (library == "msvcp140.dll" &&
+        (name == "_Thrd_id" || name == "_Thrd_hardware_concurrency" ||
+         name == "_Query_perf_frequency" || name == "_Query_perf_counter"))
+        return {.chain = Hot::Chain::Routed};
     const bool is_crt = library == "ucrtbase.dll" || library == "msvcrt.dll" || library == "msvcr120.dll";
     if (!is_crt && !library.starts_with("vcruntime140")) return {};
     if (const auto service = lookup(crt_names)) return {.handler = service, .chain = Hot::Chain::Leaf};
     if (const auto service = lookup(callbacks)) return {.handler = service};
+    if (crt::string_export(name)) {
+        return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
+            // Invalid comparisons can invoke the guest invalid-parameter handler.
+            if (op.ends_with("icmp") && (!c.arg(0) || !c.arg(1))) return std::nullopt;
+            return crt::strings(op,c,r.vm_);
+        }, .chain = Hot::Chain::Leaf};
+    }
     if (is_crt) {
-        // Default-buffer opened FILE streams (matching ISO C & Windows CRT BUFSIZ)
-        // so byte-at-a-time fgetc/fgets loops do not issue a host read() per byte.
-        if (name == "fopen" || name == "_wfopen" || name == "fopen_s" || name == "_wfopen_s" ||
-            name == "_fsopen" || name == "_wfsopen") {
-            return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
-                const auto result = r.streams_.dispatch(op,c,c.teb());
-                if (result) {
-                    const bool secure = op.ends_with("_s");
-                    Va fp = 0;
-                    if (!secure) fp = *result;
-                    else if (*result == 0 && c.arg(0)) fp = c.memory.read<Va>(c.arg(0));
-                    if (fp) {
-                        const std::array<Va,4> args{fp,0,0,16384};
-                        Call buf(c.memory,args);
-                        r.streams_.dispatch("setvbuf",buf,c.teb());
-                    }
-                }
-                return result;
-            }};
-        }
-        static constexpr std::string_view hot_stdio[]{
-            "fgetc","getc","fgets","fputc","putc","fputs","puts","fread","fwrite",
-            "feof","ferror","ungetc","fflush","clearerr","_fileno"
-        };
-        if (std::ranges::find(hot_stdio,name) != std::end(hot_stdio)) {
+        if (crt::ctype_export(name)) {
             return {.ordinary = [](Runtime& r, Call& c, std::string_view op) {
-                return r.streams_.dispatch(op,c,c.teb());
+                // Only wide case conversion consults the per-thread locale.
+                const bool c_locale = !op.starts_with("tow") || !r.crt_locale_.unicode_ctype(c.teb());
+                return crt::ctype(op,c,c_locale);
             }, .chain = Hot::Chain::Leaf};
         }
+        if (crt::number_export(name)) {
+            return {.ordinary = [](Runtime& r, Call& c, std::string_view op) {
+                return crt::numbers(op,c,r.streams_,c.teb());
+            }, .chain = Hot::Chain::Leaf};
+        }
+        if (library == "ucrtbase.dll" && crt::checked_string_export(name)) {
+            return {.ordinary = [](Runtime& r, Call& c, std::string_view op) {
+                return crt::checked_strings(op,c,r.streams_,c.teb());
+            }, .chain = Hot::Chain::Leaf};
+        }
+        // Streams::attach already installs the default private buffer for
+        // opened files. A second setvbuf would repeat handle lookup and, on
+        // secure opens, reread the caller's output pointer after publication.
+        if (Streams::supports_leaf(name)) {
+            return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
+                const auto result = r.streams_.dispatch(op,c,c.teb());
+                if (result || op != "_fileno") return result;
+                // Streams owns dynamically allocated FILEs, the CRT owns _iob.
+                const auto offset = c.arg(0) - r.crt_iob();
+                return offset <= 96 && offset % 48 == 0 ? offset / 48 : UINT32_MAX;
+            }, .chain = Hot::Chain::Leaf};
+        }
+        static constexpr std::string_view extra[]{
+            "mbrtowc","wcrtomb","mbrlen","btowc","wctob","mbsinit","__strncnt",
+            "__pctype_func","__pwctype_func","___mb_cur_max_func","___lc_codepage_func",
+            "_stricmp_l","_strnicmp_l","_wcsicmp_l","_wcsnicmp_l","_atoi_l","_wcstod_l",
+            "_wcstol_l","_wcstoul_l","_strtol_l","_strtoul_l","_strtod_l","strtoimax","strtoumax",
+            "wcstoimax","wcstoumax","_stricoll","_wcsicoll","strxfrm","wcsxfrm","strtok","wcstok",
+            "abs","labs","llabs","_abs64","div","ldiv","_byteswap_ulong","_byteswap_ushort",
+            "_byteswap_uint64","rand","srand","clock","_getpid","getenv","_wgetenv","_lock","_unlock",
+            "fgetwc","getwc","getwchar","fgetws","fputwc","putwc","fputws","ungetwc"
+        };
+        if (std::ranges::find(extra,name) != std::end(extra) ||
+            crt::Locale::supports(name) || crt::Time::supports(name))
+            return {.chain = Hot::Chain::Routed};
     }
-    if (const auto scalar = crt::bind_scalar(name)) return {.scalar = scalar};
-    return {.handler = crt::math_export(name) ? math : nullptr};
+    if (const auto scalar = crt::bind_scalar(name)) return {.scalar = scalar, .chain = Hot::Chain::Leaf};
+    if (crt::math_export(name)) return {.handler = math, .chain = Hot::Chain::Leaf};
+    return {};
 }
 
 } // namespace transmute::win64

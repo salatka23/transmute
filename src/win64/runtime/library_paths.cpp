@@ -4,6 +4,8 @@
 #include "win64/host/darwin/process.hpp"
 #include "win64/runtime/files.hpp"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <map>
 #include <mutex>
@@ -88,7 +90,7 @@ struct LibraryPaths::Impl {
         }
         auto path = root.final_name(*file);
         if (&root == application.get()) {
-            if (mode) files.track_shared(*file);
+            files.track_shared(*file);
             path = join(app_path,path.substr(3));
         }
         return Source{std::move(file),std::move(path)};
@@ -236,7 +238,17 @@ std::optional<LibraryPaths::Library> LibraryPaths::load(std::string_view request
     try {
         auto source = impl_->find(utf16(requested),flags,0,beside);
         if (!source) return std::nullopt;
-        auto image = PeImage::parse(read_bytes(*source->file));
+        // Duplicate the handle resolved by Files. Reopening the guest path
+        // would bypass application-directory pinning and race replacements.
+        const auto size = source->file->size();
+        if (!size || size > (1ull << 30)) throw PeError("invalid PE file size");
+        source->file->check_io(false,true,0,size);
+        Files::Passport passport;
+        struct Descriptor {
+            int fd;
+            ~Descriptor() { close(fd); }
+        } descriptor{impl_->files.pass(*source->file,passport)};
+        auto image = PeImage::load(descriptor.fd,size,std::move(source->file));
         if (!image.is_dll()) throw PeError("expected DLL");
         return Library{std::move(image),std::move(source->path)};
     } catch (const FileError& e) {

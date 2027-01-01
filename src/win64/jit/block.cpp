@@ -128,6 +128,12 @@ int map_nzcv_cc(Nzcv kind, unsigned cc) {
     return kIncDec[cc];
 }
 
+// FCMP sets Z on ordered equality and V on unordered. x86 sets ZF
+// on either, and clears both SF and OF so LE is the same predicate.
+bool float_equality(Nzcv kind, unsigned cc) {
+    return kind == Nzcv::Float && (cc / 2 == 2 || cc / 2 == 7);
+}
+
 // Stop at any observable flags use or potential fault. Partial flag writes
 // (INC/DEC, shifts, IMUL) cannot by themselves kill the preceding status.
 bool need_flags(std::span<const Decoded> tail) {
@@ -236,13 +242,16 @@ public:
         // lasts beyond one instruction. So if every single instruction fits,
         // any block does. Such code has no guarded accesses either, whose
         // positions have just 16 bits.
-        for (careful = carefully;; careful = true) {
+        bool try_loop = true;
+        for (careful = carefully;;) {
             guard_mode = careful && guard == Guard::On ? Guard::Avoid : guard;
             reset();
             try {
-                return lower_block();
+                return lower_block(try_loop);
             } catch (const Retry&) {
                 if (careful) throw std::logic_error("A64 block does not fit");
+                if (loop_head) try_loop = false;
+                else careful = true;
             }
         }
     }
@@ -263,6 +272,7 @@ private:
         Halves halves;
         Va rip{};
         std::size_t retired{};
+        bool fp_replay{}, transfer_frame{};
         bool operator==(const Snapshot&) const = default;
     };
     // A range of guest memory at [lo, hi) from the current value of a guest
@@ -318,11 +328,12 @@ private:
     Guard guard_mode{};
     std::size_t retired{};
     Va current_rip{};
+    std::size_t loop_head{}, loop_probe{};
 
     std::vector<std::function<void()>> cold_code;
     std::vector<Snapshot> snapshots;
     std::vector<std::pair<std::size_t,std::size_t>> fault_sites; // branch, snapshot
-    std::vector<std::size_t> to_epilogue;
+    std::size_t epilogue{}, settled_at{}, final_compare{};
     std::vector<std::pair<std::size_t,std::size_t>> guard_faults; // access, where it continues
     std::vector<std::size_t> guard_misses;                        // calls of the code after those
 
@@ -347,14 +358,15 @@ private:
     std::array<std::uint8_t,32> references{};
     std::array<unsigned,32> vector_used{};
     unsigned vector_clock{};
-    U vector_locks{}; // until the end of the instruction
+    U vector_locks{}, loop_locks{}; // until the end of the instruction or loop
     std::optional<Group> group;
     // Branches from the cold code of the loads in a group, which comes right
     // before the cold code of that group.
     std::vector<std::size_t> refused_loads;
     std::array<U,2> scratch_in{}, scratch_out{}; // registers in place of Frame::vector_scratch
     std::vector<std::pair<std::size_t,std::array<U,4>>> constants; // where each is loaded, and its value
-    bool standalone_fp{};
+    std::vector<std::pair<std::size_t,Va>> addresses;
+    bool standalone_fp{}, leaf{};
     Hooks hooks;
 
     void reset() {
@@ -363,10 +375,11 @@ private:
         exits.clear();
         retired = 0;
         current_rip = 0;
+        loop_head = loop_probe = 0;
         cold_code.clear();
         snapshots.clear();
         fault_sites.clear();
-        to_epilogue.clear();
+        epilogue = settled_at = final_compare = 0;
         guard_faults.clear();
         guard_misses.clear();
         flags = {};
@@ -383,11 +396,12 @@ private:
         references = {};
         vector_used = {};
         vector_clock = 0;
-        vector_locks = 0;
+        vector_locks = loop_locks = 0;
         group.reset();
         refused_loads.clear();
         constants.clear();
-        standalone_fp = false;
+        addresses.clear();
+        standalone_fp = leaf = false;
         hooks.emitter = this;
     }
 
@@ -422,6 +436,24 @@ private:
     }
     template<class F> void cold(F&& f) { cold_code.emplace_back(std::forward<F>(f)); }
 
+    // A standalone block that has no calls on its main path needs a
+    // frame record only while an out-of-line helper is running.
+    template<class F> void with_frame(F f) {
+        if (leaf) {
+            stp_pre(29,30,31,-16);
+            emit(0x910003fd); // mov x29,sp
+            leaf = false;
+            f();
+            leaf = true;
+            ldp_post(29,30,31,16);
+            return;
+        }
+        f();
+    }
+    void trampoline(std::size_t stub) {
+        with_frame([&] { IntegerCode::trampoline(stub); });
+    }
+
     std::size_t snapshot() {
         Snapshot s{flags,halves,current_rip,retired};
         if (snapshots.empty() || !(snapshots.back() == s)) snapshots.push_back(s);
@@ -434,8 +466,32 @@ private:
         fault(s);
     }
 
+    // At standalone exits RIP and the newly settled RFLAGS are adjacent.
+    // Only fold the fallthrough store, never across a cold rejoin.
+    bool pair_status() {
+        static_assert(flags_at == rip_at + 8);
+        if (linked || epilogue || !settled_at || mark() != settled_at || words.back() !=
+            (0xf9000000u | ((flags_at / 8) << 10) | (cpu << 5) | 9)) return false;
+        words.pop_back();
+        return true;
+    }
+    // A guest PC often needs three MOVs. One literal load plus the
+    // address costs no more space and can be shared by cold exits.
+    void guest_pc(U rd, Va pc) {
+        const auto start = mark();
+        imm(rd,pc);
+        const bool wide = pc > UINT32_MAX;
+        if (mark() - start <= (wide ? 2 : 1)) return;
+        words.resize(start);
+        addresses.emplace_back(start,pc);
+        emit((wide ? 0x58000000u : 0x18000000u) | rd);
+    }
     void store_rip(Va pc) {
-        imm(9,pc);
+        if (pair_status()) {
+            guest_pc(10,pc);
+            return stp(10,9,cpu,rip_at);
+        }
+        guest_pc(9,pc);
         store(9,cpu,rip_at);
     }
     // ADD/SUB #imm12,LSL #12 can charge up to 15 instructions at once.
@@ -452,6 +508,7 @@ private:
     }
     // Give back the budget of the instructions after the first `done`.
     void refund(std::size_t done) {
+        restore_loop_budget();
         if (const auto rest = block.size() - done) adjust_budget(rest);
     }
     void leave_chain(std::size_t stub) {
@@ -460,6 +517,8 @@ private:
     }
 
     void emit_fault(const Snapshot& s) {
+        if (s.transfer_frame) ldp_post(29,30,31,16);
+        if (s.fp_replay) replay_pins(false);
         flags = s.flags;
         live = Nzcv::None; // the failing access need not have the hot tail's NZCV
         const bool settled = !linked && (flags.count ? settle_inline() : flags.settled);
@@ -473,7 +532,7 @@ private:
         }
         if (!settled) trampoline(offsetof(ArenaStubs,settle));
         imm(0,s.retired);
-        to_epilogue.push_back(b());
+        jump_back(epilogue);
     }
 
     // ---- integer operations with an immediate or register operand ----
@@ -624,7 +683,12 @@ private:
         const bool compare = h.op == Op::Cmp, step = steps(h.op);
         const Source right = step ? Source{zr,true,1} : Source{h.rhs,h.immediate,h.value};
         U value = h.lhs;
-        if (compare) arithmetic(false,value = 1,h.lhs,right,h.bits == 64,false);
+        if (compare) {
+            value = 1;
+            // A final CMP also needs its difference for AF and parity.
+            // Give SUBS a destination instead of repeating the subtraction.
+            if (mark() != final_compare) arithmetic(false,value,h.lhs,right,h.bits == 64,false);
+        }
         load(9,cpu,flags_at);
         read_nzcv(10);
         if (logical(h.op)) {
@@ -691,7 +755,7 @@ private:
         } else if (!settle_inline()) {
             store_flags(flags);
             trampoline(offsetof(ArenaStubs,settle));
-        }
+        } else settled_at = mark();
         flags = {};
         flags.settled = true;
     }
@@ -730,7 +794,8 @@ private:
         for (const auto& next : block.subspan(retired + 1)) {
             if (may_fault(next)) return false;
             if (defines_status(next.op)) return true;
-            if ((next.op != Op::Setcc && next.op != Op::Cmov) || map_nzcv_cc(kind,next.cc) < 0) return false;
+            if ((next.op != Op::Setcc && next.op != Op::Cmov) ||
+                (map_nzcv_cc(kind,next.cc) < 0 && !float_equality(kind,next.cc))) return false;
         }
         return false;
     }
@@ -889,7 +954,7 @@ private:
         };
         const auto combines = [&] {
             return (live == Nzcv::Add && cc / 2 == 3) ||
-                   (live == Nzcv::Float && (cc / 2 == 2 || cc / 2 == 7));
+                   float_equality(live,cc);
         };
         if (combines()) return compound();
         if (flags.count) {
@@ -1167,11 +1232,23 @@ private:
         if (rights & writes) slow.add(branch_bit(16,1,false));
         if (rights & reads) slow.add(branch_bit(16,0,false));
     }
-    // x17 = 0 if the range is below 2^46 and in one page.
-    void check_range(U address, U bytes) {
+    // Keep NZCV through a pending carry or select even if it is only
+    // live inside the current instruction. Otherwise CMP can check the
+    // page offset, the high address bits and the alignment together.
+    bool scratch_nzcv() const {
+        return !plain_accesses && live == Nzcv::None && !reads_flags(block[retired]);
+    }
+    void check_range(U address, U bytes, Sites& slow, U align = 1) {
         and_hi_low(17,address,12);
+        if (scratch_nzcv()) {
+            const U shift = static_cast<U>(std::countr_zero(align));
+            if (shift) extr(17,17,17,shift); // rotate misalignment into the high bits
+            sub_imm(zr,17,(page_size - bytes) >> shift,true,true);
+            return slow.add(b_cond(8)); // HI
+        }
         if (bytes > 1) add_imm(17,17,bytes - 1);
         lsr(17,17,12);
+        slow.add(cbnz(17));
     }
 
     // Call f(displacement, bytes, rights, alignment) for each later operand that
@@ -1243,17 +1320,17 @@ private:
             guard();
             if (tested) check_guarded_page(at,static_cast<U>(hi - lo));
             else check_guarded(at,align);
+            slow.add(cbnz(17));
         } else {
             check_page(at,rights,slow);
-            check_range(at,static_cast<U>(hi - lo));
+            check_range(at,static_cast<U>(hi - lo),slow,align);
         }
-        slow.add(cbnz(17));
         const auto check_alignment = [this,align](U start, Sites& failed) {
             if (align == 1) return;
             and_mask(17,start,static_cast<U>(std::countr_zero(align)));
             failed.add(cbnz(17));
         };
-        if (tested) check_alignment(at,misaligned);
+        if (tested && (guarded || !scratch_nzcv())) check_alignment(at,misaligned);
         add(host,guarded ? guard_base : 15,at);
         const auto back = mark();
         const auto entry = window_entries.size();
@@ -1315,7 +1392,7 @@ private:
             offset(1,address,disp,17);
             address = 1;
         }
-        return {bytes,false,0,0,address,false,0,0,guards(rights)};
+        return {bytes,false,0,0,address,false,0,disp,guards(rights)};
     }
 
     // rd = the address of an operand, or its low half if not wide. Changes x9,
@@ -1351,7 +1428,7 @@ private:
         const auto& m = o.mem;
         if (plain_base(m) && d.op != Op::Xlat) return at_register(m.base,m.disp,bytes,rights,align);
         address(d,o,1);
-        Access a{bytes,false,0,0,1,false,0,0,guards(rights)};
+        Access a{bytes,false,0,0,1,false,0,m.disp,guards(rights)};
         if (m.base == no_reg && m.index == no_reg && !m.segmented()) {
             auto at = static_cast<Va>(m.disp) + (m.rip_relative ? d.next : 0);
             if (m.addr32) at = static_cast<std::uint32_t>(at);
@@ -1366,7 +1443,7 @@ private:
     }
 
     // Branch to the slow path unless the host can do the access. Changes x16
-    // and x17 but not NZCV. The trampoline there tests more exactly, for an
+    // and x17 and preserves live NZCV. The trampoline tests more exactly, for an
     // access to two pages or one that only has to be aligned if ordered.
     void check(const Access& a, unsigned rights, U align, Sites& slow) {
         if (a.window) {
@@ -1393,8 +1470,9 @@ private:
         check_page(a.address,rights,slow);
         if (a.constant) return;
         if (a.bytes == 1) lsr(17,a.address,46);
-        else if (natural > 1) and_hi_low(17,a.address,static_cast<U>(std::countr_zero(natural)));
-        else check_range(a.address,a.bytes);
+        else if (natural > 1 && (align > 1 || !(a.disp & (natural - 1))))
+            and_hi_low(17,a.address,static_cast<U>(std::countr_zero(natural)));
+        else return check_range(a.address,a.bytes,slow);
         slow.add(cbnz(17));
     }
     void form_address(const Access& a) {
@@ -1539,16 +1617,31 @@ private:
         const auto back = mark();
         cold([=,this] {
             bind(miss);
-            for (std::size_t i = 0; i < n; ++i) {
-                const auto& t = run[i];
-                if (t.rights == writes) mov(0,t.pin);
-                offset(1,guest_reg(t.base,1),t.disp,17);
-                slow_access((t.rights == writes ? 8u : 0u) + std::countr_zero(t.bytes));
-                fault(t.fault);
-                if (t.sign) extend(t.pin,0,t.bytes * 8,0,true,t.wide);
-                else if (t.rights == reads) mov(t.pin,0);
-                if (t.step) offset(regs::pin(Rsp),regs::pin(Rsp),t.step);
-            }
+            const bool framed = leaf;
+            with_frame([&] {
+                // Checked memory stubs preserve x10. All transfers share
+                // the table, and a homogeneous run shares the entry too.
+                const auto stub = [this](const Transfer& t) {
+                    return offsetof(AccessStubs,scalar) + 8u * ((t.rights == writes ? 8u : 0u) +
+                        std::countr_zero(t.bytes) + (ordered ? 12u : 0u));
+                };
+                const bool same = std::all_of(run.begin() + 1,run.begin() + n,
+                    [&](const Transfer& t) { return stub(t) == stub(run.front()); });
+                load(10,frame,offsetof(Frame,access));
+                if (same) load(10,10,static_cast<U>(stub(run.front())));
+                for (std::size_t i = 0; i < n; ++i) {
+                    const auto& t = run[i];
+                    if (t.rights == writes) mov(0,t.pin);
+                    offset(1,guest_reg(t.base,1),t.disp,17);
+                    if (!same) load(16,10,static_cast<U>(stub(t)));
+                    call(same ? 10 : 16);
+                    snapshots[t.fault].transfer_frame = framed;
+                    fault(t.fault);
+                    if (t.sign) extend(t.pin,0,t.bytes * 8,0,true,t.wide);
+                    else if (t.rights == reads) mov(t.pin,0);
+                    if (t.step) offset(regs::pin(Rsp),regs::pin(Rsp),t.step);
+                }
+            });
             jump_back(back);
         });
         retired += n - 1;
@@ -1556,9 +1649,11 @@ private:
     }
 
     void access_stub(std::size_t stub, U pointer = 16) {
-        load(pointer,frame,offsetof(Frame,access));
-        load(pointer,pointer,static_cast<U>(stub));
-        call(pointer);
+        with_frame([&] {
+            load(pointer,frame,offsetof(Frame,access));
+            load(pointer,pointer,static_cast<U>(stub));
+            call(pointer);
+        });
     }
     void slow_access(U kind) { access_stub(offsetof(AccessStubs,scalar) + 8 * (kind + (ordered ? 12 : 0))); }
 
@@ -1629,7 +1724,7 @@ private:
     static constexpr U scratch_at = offsetof(Frame,vector_scratch);
     static U half_at(U h) { return h < 16 ? offsetof(Cpu,xmm) + 16 * h : offsetof(Cpu,ymm_hi) + 16 * (h - 16); }
 
-    bool vector_locked(U v) const { return ((vector_locks | (group ? group->locks : 0)) >> v) & 1; }
+    bool vector_locked(U v) const { return ((vector_locks | loop_locks | (group ? group->locks : 0)) >> v) & 1; }
     // Use a register in the current instruction, which keeps it until its end.
     U touch(U v) {
         vector_locks |= 1u << v;
@@ -1828,6 +1923,18 @@ private:
             }
             fix19(at,known->second);
         }
+        std::ranges::sort(addresses,{},&std::pair<std::size_t,Va>::second);
+        Va last = 0;
+        std::size_t position = 0;
+        for (const auto& [at,pc] : addresses) {
+            if (pc != last) {
+                last = pc;
+                position = mark();
+                emit(static_cast<U>(pc));
+                if (pc > UINT32_MAX) emit(static_cast<U>(pc >> 32));
+            }
+            fix19(at,position);
+        }
     }
 
     // How an instruction of emit_neon() uses vector registers: whether it
@@ -1961,7 +2068,7 @@ private:
     // Frame::vector_io at x1. The trampoline takes the PC in x17.
     void vector_call(U access, Va rip) {
         imm(0,vector_descriptor(access));
-        imm(17,rip);
+        guest_pc(17,rip);
         access_stub(offsetof(AccessStubs,vector));
     }
     U vector_descriptor(U access) const { return access | (ordered ? ordered_vector : 0); }
@@ -2114,9 +2221,24 @@ private:
     }
     void close_group() { close_group([] {}); }
 
+    // cpu_call touches every pin. Save any otherwise unused callee-saved
+    // pairs here, in the wrapper's reserved slots, including on a fault.
+    void replay_pins(bool save) {
+        if (linked) return;
+        const auto pins = pins_read | pins_written;
+        for (U g = regs::caller_saved_pins; g < regs::pinned_count; g += 2) {
+            if (pins & (3u << g)) continue;
+            const auto r = regs::pin(g);
+            const int at = static_cast<int>(16 + 8 * (r - 19));
+            if (save) stp(r,r + 1,31,at);
+            else ldp(r,r + 1,31,at);
+        }
+    }
+
     void run_exactly(const Group& g, const Halves& end) {
         // The exact path uses cpu_call, which saves every pin to Cpu. Fill
         // only the missing ones here, leaving the hot wrapper out of it.
+        replay_pins(true);
         if (!linked) transfer_pins(~(pins_read | pins_written),false);
         if (g.save_nzcv) read_nzcv(9);
         if (g.save_windows & 3) stp(11,12,frame,offsetof(Frame,saved));
@@ -2125,7 +2247,7 @@ private:
         default_environment([&] {
             for (const auto i : g.ops) {
                 const auto& d = block[i];
-                snapshots.push_back({g.flags,{},d.rip,i});
+                snapshots.push_back({g.flags,{},d.rip,i,!linked});
                 const auto s = snapshots.size() - 1;
                 if (d.src.kind == Kind::Mem) {
                     address(d,d.src,1);
@@ -2139,6 +2261,7 @@ private:
                 } else emit_neon(*this,d,cpu,frame);
             }
         });
+        replay_pins(false);
         // A register can be a whole half and the upper part of others. The one
         // that uses the most of it comes last.
         for (const unsigned low : {8,4,0})
@@ -2448,7 +2571,12 @@ private:
         if (!memory) right = same ? left : held_operand(d,d.src,0);
         if (d.op == Op::Cmp) {
             if (same) return set_flags(held(Op::Xor,bits,flag_only,zr));
-            if (bits >= 32) arithmetic(false,zr,left.reg,right,bits == 64,true);
+            if (bits >= 32) {
+                const bool final = !linked && (retired + 1 == block.size() ||
+                    (retired + 2 == block.size() && block.back().op == Op::Jcc));
+                arithmetic(false,final ? 1 : zr,left.reg,right,bits == 64,true);
+                if (final) final_compare = mark();
+            }
             return set_flags(held(Op::Cmp,bits,flag_operands,left.reg,right),bits >= 32 ? Nzcv::Sub : Nzcv::None);
         }
         if (same) return set_flags(held(Op::Test,bits,flag_only,left.reg));
@@ -2762,7 +2890,7 @@ private:
         mov(0,frame);
         mov(1,cpu);
         imm(9,code);
-        pure_call(offsetof(Frame,trap));
+        with_frame([&] { pure_call(offsetof(Frame,trap)); });
         fault_if_failed(s);
     }
     // Fault unless the PC in r is canonical. Changes x9.
@@ -3186,6 +3314,28 @@ private:
     // Vector instructions that find their operands in Cpu.
     void detached_vector(const Decoded& d) {
         const bool fp = neon_fp(d), strings = simd_touches_flags(d) && !fp;
+        // (V)STMXCSR and (V)LDMXCSR are ordinary dword accesses. Check
+        // reserved bits on the value we actually loaded, before changing
+        // either environment. A fault must still see the old MXCSR.
+        if (d.simd_map == 1 && d.variant == 0xae) {
+            if (d.cc == 3) {
+                const auto a = place(d,d.dst,writes);
+                mem(0xb9400000,0,cpu,offsetof(Cpu,mxcsr),4);
+                return scalar_store(a,0);
+            }
+            scalar_load(place(d,d.src,reads),0);
+            lsr(9,0,16,false);
+            const auto bad = cbnz(9);
+            cold([=,this,s = Snapshot{flags,halves,d.rip,retired}] {
+                bind(bad,mark());
+                write_back(s.halves);
+                snapshots.push_back({s.flags,{},s.rip,s.retired});
+                raise(0xc0000005,snapshots.size() - 1,s.rip);
+            });
+            mem(0xb9000000,0,cpu,offsetof(Cpu,mxcsr),4);
+            if (linked || standalone_fp) trampoline(offsetof(ArenaStubs,fp_sync));
+            return;
+        }
         detach(d,false,true);
         const auto transfer = [&](const Operand& o) {
             address(d,o,1);
@@ -3218,8 +3368,6 @@ private:
             }
             emit_neon(*this,d,cpu,frame);
             if (d.dst.kind == Kind::Mem) transfer(d.dst);
-            if (d.simd_map == 1 && d.variant == 0xae && d.cc == 2 && (linked || standalone_fp))
-                trampoline(offsetof(ArenaStubs,fp_sync));
         }
         if (d.enters_mmx()) mmx_commit(d);
         attach();
@@ -3295,25 +3443,25 @@ private:
             to_dispatcher();
         });
     }
-    // Go to the canonical PC in x10. Each site has its own indirect branch and
+    // Go to a canonical PC. Each site has its own indirect branch and
     // so its own prediction.
-    void lookup_exit(bool call) {
+    void lookup_exit(bool call, U pc = 10) {
         if (!link_options().site_lookup) {
-            store(10,cpu,rip_at);
+            store(pc,cpu,rip_at);
             return to_dispatcher();
         }
-        rr(0x4a400000 | (11u << 10),9,10,10);  // EOR x9,x10,x10,LSR #11
+        rr(0x4a400000 | (11u << 10),9,pc,pc);
         load(16,frame,chain_at(offsetof(ChainContext,table)));
         insert_zero(9,9,static_cast<U>(fast_table_bits),4);
         add(16,16,9);
         ldp(11,16,16,0);
         if (guest) bitwise(Op::Xor,11,11,{zr,true,static_cast<std::int64_t>(link_guest)},true,false);
-        rr(0x4b000000,11,11,10);
+        rr(0x4b000000,11,11,pc);
         const auto miss = cbnz(11);
         emit((call ? 0xd63f0000 : 0xd61f0000) | (16u << 5)); // BLR or BR
         cold([=,this] {
             bind(miss,mark());
-            store(10,cpu,rip_at);
+            store(pc,cpu,rip_at);
             to_dispatcher();
         });
     }
@@ -3335,25 +3483,32 @@ private:
         leave_state();
         const bool constant = d.dst.kind == Kind::Imm;
         if (constant && !canonical_address(d.dst.imm)) return end_trap(0xc0000005);
+        U pc = 10;
         if (!constant) {
-            get(d,d.dst,10);
-            check_target(10);
+            if (in_pin(d.dst) && d.dst.width == 64 && !(d.op == Op::Call && d.dst.reg == Rsp))
+                pc = guest_reg(d.dst.reg,10);
+            else get(d,d.dst,10);
+            check_target(pc);
         }
         if (d.op == Op::Call) {
-            imm(9,d.next);
+            guest_pc(9,d.next);
             scalar_store(at_register(Rsp,-8,8,writes,ordered ? 8 : 1),9);
             const U old = guest_reg(Rsp,0), next = target(Rsp,0);
             sub_imm(next,old,8);
             wrote(Rsp,next);
         }
         if (!linked) {
-            if (constant) imm(10,d.dst.imm);
-            return store(10,cpu,rip_at);
+            if (constant) {
+                const auto distance = static_cast<std::int64_t>(d.dst.imm - d.next);
+                if (d.op == Op::Call && distance >= -4095 && distance <= 4095) offset(pc,9,distance);
+                else guest_pc(pc,d.dst.imm);
+            }
+            return store(pc,cpu,rip_at);
         }
         const bool returns = d.op == Op::Call && link_options().returns;
         const auto host = returns ? push_return() : 0;
         if (constant) constant_exit(d.dst.imm,returns);
-        else lookup_exit(returns);
+        else lookup_exit(returns,pc);
         if (!returns) return;
         fix19(host,mark()); // counts words like a conditional branch
         constant_exit(d.next);
@@ -3411,11 +3566,116 @@ private:
             constant_exit(d.dst.imm);
         });
     }
+
+    // Engine::needs_guard is a publication decision. Even a non-guest
+    // block can be writable, and first_entry skips the guard in either
+    // case. Only a self B patched to the *unguarded* entry authorizes a
+    // local loop. Read that word once, using the same PC-relative addressing
+    // as literal pools. A guard, an unlinked exit or a budget prefix takes
+    // the ordinary exit on the very first taken edge.
+    static constexpr U stride = result, loop_floor = aux;
+    static constexpr unsigned external_bit = 62;
+    void restore_loop_budget() {
+        if (loop_head && guard_mode != Guard::On) add(regs::budget,regs::budget,loop_floor);
+    }
+    void begin_loop() {
+        const auto& last = block.back();
+        if (careful || guest || !link_options().direct || last.op != Op::Jcc ||
+            last.dst.kind != Kind::Imm || last.dst.imm != block.front().rip ||
+            !canonical_address(last.dst.imm) || !std::ranges::all_of(block,keeps_windows)) return;
+
+        // One subtraction charges all instructions and increments the
+        // low block counter. Stop at the higher of zero and the budget
+        // after the last permitted hop. Bias x28 by that floor, adding
+        // it back at every exit (including faults and trace side exits).
+        // The guard miss stub needs the real remaining budget to withhold.
+        imm(stride,(Va{block.size()} << regs::budget_shift) - 1);
+        load(9,frame,chain_at(offsetof(ChainContext,hop_limit)));
+        and_mask(10,regs::budget,regs::budget_shift);
+        rr(0x6b000000,9,9,10);
+        csel(9,9,zr,8); // HI
+        rr(0x1b008000 | (regs::budget << 10),loop_floor,9,stride); // MSUB
+        sub_imm(zr,loop_floor,0,true,true);
+        csel(loop_floor,loop_floor,zr,5); // PL
+        if (guard_mode != Guard::On) rr(0x4b000000,regs::budget,regs::budget,loop_floor);
+        loop_probe = jump(0x18000009); // LDR w9, self exit
+        emit(0x5280000a);              // MOVZ w10, low 16 bits of expected B
+        emit(0x72a0000a);              // MOVK w10, high 16 bits
+        rr(0x6b000000,zr,9,10,false);
+        imm(10,Va{1} << external_bit);
+        csel(stride,stride,10,0);
+
+        // The memory stubs preserve the base registers. Hoist only the
+        // bases, not the page permissions, which another thread can change.
+        // Also keep up to one YMM's worth of read-only inputs in v19..v31.
+        U inputs = 0, outputs = 0;
+        for (const auto& d : block) {
+            if (d.op != Op::Lea && (d.dst.kind == Kind::Mem || d.src.kind == Kind::Mem ||
+                d.op == Op::Push || d.op == Op::Pop || d.op == Op::Leave)) {
+                if (guard_mode != Guard::On) flat();
+                else guard();
+            }
+            if (d.op != Op::Simd) continue;
+            if (d.dst.kind == Kind::Xmm) outputs |= 0x10001u << d.dst.reg;
+            if (d.src.kind == Kind::Xmm)
+                inputs |= (d.vector_bits == 256 ? 0x10001u : 1u) << d.src.reg;
+        }
+        for (U input = inputs & ~outputs; input && std::popcount(loop_locks) < 2; input &= input - 1)
+            loop_locks |= 1u << vread(static_cast<U>(std::countr_zero(input)));
+        loop_head = mark();
+    }
+
+    void end_loop(U taken, Va next) {
+        if (spares_used & ((1u << stride) | (1u << loop_floor))) throw Retry{};
+        // A non-faulting, unconditional flag definition at the top
+        // kills the last iteration's flags. Otherwise even a fault on
+        // the first load needs the preceding iteration's status.
+        const bool spill = need_flags(block);
+        if (spill) spill_flags();
+        flush();
+        const auto done = b_cond(taken ^ 1);
+        if (guard_mode == Guard::On) {
+            rr(0x4b000000,regs::budget,regs::budget,stride);
+            rr(0x6b000000,zr,regs::budget,loop_floor);
+            bind(b_cond(10),loop_head); // GE
+        } else {
+            rr(0x6b000000,regs::budget,regs::budget,stride);
+            bind(b_cond(5),loop_head); // PL
+        }
+        add(regs::budget,regs::budget,stride);
+        restore_loop_budget();
+        if (!spill) store_flags(flags);
+        const auto external = tbnz(stride,external_bit);
+        store_rip(block.front().rip);
+        leave_chain(offsetof(ChainContext,leave));
+        fix14(external,mark());
+        const auto entry = 1 + guard_words;
+        const auto word = *a64::branch_to(static_cast<std::int64_t>(entry) - static_cast<std::int64_t>(mark()));
+        fix19(loop_probe,mark());
+        words[loop_probe + 1] |= (word & 0xffff) << 5;
+        words[loop_probe + 2] |= (word >> 16) << 5;
+        constant_exit(block.front().rip);
+        bind(done,mark());
+        restore_loop_budget();
+        if (!spill) store_flags(flags);
+        constant_exit(next);
+    }
+
     void end_conditional(const Decoded& d) {
         U taken;
         if (d.op == Op::Jcc) {
+            if (linked && !loop_head && float_equality(live,d.cc) && canonical_address(d.dst.imm)) {
+                leave_state();
+                const auto unordered = b_cond(6); // VS
+                const auto different = b_cond(1); // NE
+                bind(unordered,mark());
+                constant_exit(d.cc & 1 ? d.next : d.dst.imm);
+                bind(different,mark());
+                return constant_exit(d.cc & 1 ? d.dst.imm : d.next);
+            }
             if (!linked) settle();
             taken = condition(d.cc);
+            if (loop_head) return end_loop(taken,d.next);
             leave_state();
         } else {
             if (reads_flags(d)) settle();
@@ -3440,10 +3700,14 @@ private:
             conditional_exit(taken,d.dst.imm);
             return constant_exit(d.next);
         }
-        imm(9,d.next);
-        imm(10,d.dst.imm);
-        csel(9,10,9,taken);
-        store(9,cpu,rip_at);
+        const bool pair = pair_status();
+        guest_pc(10,d.next);
+        const auto distance = static_cast<std::int64_t>(d.dst.imm - d.next);
+        if (distance >= -4095 && distance <= 4095) offset(0,10,distance);
+        else guest_pc(0,d.dst.imm);
+        csel(10,0,10,taken);
+        if (pair) stp(10,9,cpu,rip_at);
+        else store(10,cpu,rip_at);
     }
 
     // ---- the block ----
@@ -3455,7 +3719,11 @@ private:
         keep = need && !replaces_flags(d);
         if (d.op != Op::Simd && d.op != Op::Nop) close_group();
         if (!reads_flags(d) && !may_fault(d) && !keep) forget_flags();
-        if (need) make_room(d.op == Op::Jcc ? 0 : d.op == Op::Setcc || d.op == Op::Cmov ? 1 : 3);
+        // A full-width ALU update of a pin from memory needs one spare
+        // for its source. Its old flags survive only on the fault path.
+        const bool pin_load = !keep && in_pin(d.dst) && d.dst.width >= 32 &&
+            d.src.kind == Kind::Mem && defines_status(d.op) && d.op != Op::Test;
+        if (need) make_room(d.op == Op::Jcc ? 0 : d.op == Op::Setcc || d.op == Op::Cmov || pin_load ? 1 : 3);
         const bool memory = d.dst.kind == Kind::Mem;
         if ((memory || d.src.kind == Kind::Mem || d.op == Op::Push || d.op == Op::Pop) && transfer_run(d)) return;
         if (retired + 1 < block.size() && branch(d.op)) {
@@ -3512,14 +3780,22 @@ private:
         case Op::Pop: pop(d); break;
         case Op::Leave: leave(d); break;
         case Op::Setcc:
-            cset(0,condition(d.cc));
+            if (float_equality(live,d.cc)) {
+                cset(0,d.cc & 1);
+                // VC keeps EQ/NE. On unordered select one or zero.
+                rr((d.cc & 1) ? 0x1a807000 : 0x1a807400,0,0,zr);
+            } else cset(0,condition(d.cc));
             put(d,d.dst,0);
             break;
         case Op::Cmov: {
-            const U cond = condition(d.cc);
+            const bool fp_eq = float_equality(live,d.cc);
+            const U cond = fp_eq ? d.cc & 1 : condition(d.cc);
             const U source = operand(d,d.src,0).reg, old = guest_reg(d.dst.reg,9);
             const U next = d.dst.width < 32 ? 10 : target(d.dst.reg,10);
-            csel(next,source,old,cond,d.dst.width == 64);
+            if (fp_eq) {
+                csel(17,source,old,cond,d.dst.width == 64);
+                csel(next,17,cond ? old : source,7,d.dst.width == 64);
+            } else csel(next,source,old,cond,d.dst.width == 64);
             if (d.dst.width < 32) write_register(d.dst,next);
             else wrote(d.dst.reg,next);
             break;
@@ -3727,7 +4003,7 @@ private:
         });
     }
 
-    void lower_block() {
+    void lower_block(bool try_loop) {
         const auto& last = block.back();
         if (block.size() > 255) throw std::logic_error("A64 block length");
         standalone_fp = !linked && std::ranges::any_of(block,[](const Decoded& d) {
@@ -3736,6 +4012,7 @@ private:
         if (linked) {
             emit(chain_meta_magic | link_options().meta() | static_cast<U>(guard_mode) << chain_meta_guard_shift);
             enter_linked();
+            if (try_loop) begin_loop();
         }
         for (; retired < block.size(); ++retired) instruction(block[retired]);
         if (!branch(last.op)) {
@@ -3745,12 +4022,16 @@ private:
             else if (linked) constant_exit(last.next);
         } else if (strings(last.op) && linked) to_dispatcher();
 
-        std::size_t finished{};
+        const auto pins = pins_read | pins_written, spares = spares_used;
+        U preserved = spares | (1u << cpu) | (1u << frame);
         if (!linked) {
             imm(0,retired);
-            finished = b();
+            epilogue = mark();
+            leaf = !calls_helper && !standalone_fp;
+            for (U g = regs::caller_saved_pins; g < regs::pinned_count; ++g)
+                if (pins & (1u << g)) preserved |= 1u << regs::pin(g);
+            finish(preserved);
         }
-        const auto pins = pins_read | pins_written, spares = spares_used;
         std::vector<std::pair<std::size_t,std::size_t>> stubs; // snapshot, position
         for (std::size_t code = 0, site = 0; code < cold_code.size() || site < fault_sites.size();) {
             if (code < cold_code.size()) {
@@ -3794,7 +4075,7 @@ private:
             return;
         }
         if ((pins_read | pins_written) != pins || spares_used != spares) throw std::logic_error("A64 late register use");
-        wrap(finished);
+        wrap(preserved);
     }
 
     void transfer_pins(U mask, bool save) {
@@ -3809,34 +4090,35 @@ private:
         }
     }
 
-    // Make it an AAPCS64 function (Cpu*, Frame*) that returns the instruction count.
-    void wrap(std::size_t finished) {
-        bind(finished,mark());
-        for (auto at : to_epilogue) bind(at,mark());
-        const U pins = pins_read | pins_written;
-        U preserved = spares_used | (1u << cpu) | (1u << frame);
-        for (U g = regs::caller_saved_pins; g < regs::pinned_count; ++g)
-            if (standalone_fp || (pins & (1u << g))) preserved |= 1u << regs::pin(g);
-        const auto save_pair = [=](U r) { return preserved & (3u << r); };
+    // Fall through into the return sequence. Only fault exits branch here.
+    static constexpr int saved = 112;
+    void finish(U preserved) {
         transfer_pins(pins_written,true);
-        const int saved = 112;
         if (standalone_fp) {
             ldp(9,10,31,96);
             emit(0xd51b4409); // MSR FPCR,x9
             emit(0xd51b442a); // MSR FPSR,x10
         }
-        for (U r = 19; r < 29; r += 2)
-            if (save_pair(r)) ldp(r,r + 1,31,static_cast<int>(16 + 8 * (r - 19)));
-        ldp_post(29,30,31,saved);
+        for (U r = leaf ? 21 : 19; r < 29; r += 2)
+            if (preserved & (3u << r)) ldp(r,r + 1,31,static_cast<int>(16 + 8 * (r - 19)));
+        if (leaf) ldp_post(cpu,frame,31,saved);
+        else ldp_post(29,30,31,saved);
         ret();
+    }
+
+    // Make it an AAPCS64 function (Cpu*, Frame*) that returns the instruction count.
+    void wrap(U preserved) {
         place_constants();
 
         std::vector<U> body;
         body.swap(words);
-        stp_pre(29,30,31,-saved);
-        emit(0x910003fd);         // mov x29,sp
-        for (U r = 19; r < 29; r += 2)
-            if (save_pair(r)) stp(r,r + 1,31,static_cast<int>(16 + 8 * (r - 19)));
+        if (leaf) stp_pre(cpu,frame,31,-saved);
+        else {
+            stp_pre(29,30,31,-saved);
+            emit(0x910003fd); // mov x29,sp
+        }
+        for (U r = leaf ? 21 : 19; r < 29; r += 2)
+            if (preserved & (3u << r)) stp(r,r + 1,31,static_cast<int>(16 + 8 * (r - 19)));
         mov(cpu,0);
         mov(frame,1);
         if (standalone_fp) {
@@ -3845,7 +4127,7 @@ private:
             stp(9,10,31,96);
             trampoline(offsetof(ArenaStubs,fp_sync));
         }
-        transfer_pins(pins,false);
+        transfer_pins(pins_read | pins_written,false);
         words.insert(words.end(),body.begin(),body.end());
     }
 };

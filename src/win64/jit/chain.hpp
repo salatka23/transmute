@@ -11,15 +11,18 @@ namespace transmute::win64::jit {
 // blocks. The link table is owned by a single translator. Keys include
 // the full guest PC. The register assignment is in regs.hpp.
 // Both the hub and in-block probes use one UBFIZ for the mask and scale.
+// Keep way zero contiguous so the in-block probe and its stride stay the
+// same. Its miss already goes to the hub, which probes both ways.
 constexpr std::size_t fast_table_bits = 15;
-constexpr std::size_t fast_table_size = std::size_t{1} << fast_table_bits;
+constexpr std::size_t fast_sets = std::size_t{1} << fast_table_bits;
+constexpr std::size_t fast_table_size = 2 * fast_sets;
 constexpr std::size_t read_tlb_bits = 8;
 constexpr std::size_t read_tlb_size = std::size_t{1} << read_tlb_bits;
 constexpr std::size_t write_tlb_bits = 7;
 constexpr std::size_t write_tlb_size = std::size_t{1} << write_tlb_bits;
 
-inline std::size_t link_index(Va pc) noexcept {
-    return (pc ^ (pc >> 11)) & (fast_table_size - 1);
+constexpr std::size_t link_index(Va pc) noexcept {
+    return (pc ^ (pc >> 11)) & (fast_sets - 1);
 }
 
 // Canonical user PCs leave these bits clear. The first marks a key as

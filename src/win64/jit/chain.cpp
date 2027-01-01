@@ -441,7 +441,8 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     static_assert(offsetof(FastLink, entry) == 8);
     c.and_imm(13, 12, ~link_guest);
     c.rr(0x4b000000, 13, 13, 11);
-    const auto miss = c.cbnz(13);
+    const auto second_way = c.cbnz(13);
+    const auto hit = c.mark();
     c.extract(13, 12, 1, link_guest_bit);
     c.ldp(14, 15, frame, chain(guest_at));
     c.rr(0x2a000000, 12, 13, 14);
@@ -478,6 +479,22 @@ ChainRunner emit_chain_runner(JitArena& arena) {
         c.emit(0xd51b4409); // msr fpcr, x9
         c.emit(0xd51b442a); // msr fpsr, x10
     };
+
+    // The second way is one table stride past x10. On a hit promote it
+    // for the next in-block probe. Only this thread uses the table.
+    c.fix19(second_way, c.mark());
+    constexpr unsigned stride = fast_sets * sizeof(FastLink);
+    static_assert(stride % 4096 == 0 && stride / 4096 < 4096);
+    c.emit(0x91400000 | ((stride / 4096) << 10) | (10 << 5) | 9); // add x9, x10, #stride/4096, lsl #12
+    c.ldp(14, 15, 9, 0);
+    c.and_imm(13, 14, ~link_guest);
+    c.rr(0x4b000000, 13, 13, 11);
+    const auto miss = c.cbnz(13);
+    c.stp(12, 16, 9, 0);
+    c.stp(14, 15, 10, 0);
+    c.mov(12, 14);
+    c.mov(16, 15);
+    c.fix26(c.b(), hit);
 
     // The table never holds a service. Check only misses so ordinary
     // indirect edges pay nothing for the optional callback.

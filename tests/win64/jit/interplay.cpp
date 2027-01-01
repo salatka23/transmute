@@ -463,6 +463,18 @@ void preload() {
         Engine warm(m,Mode::Jit);
         profiler.enabled = profiling;
         warm.attach(store);
+        {
+            // A worker can reach the image before its owner. Its private
+            // view should restore just the requested block, in either mode.
+            Store view = store;
+            Engine worker(m,Mode::Jit);
+            worker.attach(view);
+            Cpu w;
+            w.rip = image;
+            worker.step(w,8,service);
+            if (w.rip != branch || worker.counters().persistent_hits != 1 || worker.counters().translations)
+                fail("worker speculatively restored the image");
+        }
         Cpu c;
         c.rip = image;
         c.gpr[Rcx] = service;

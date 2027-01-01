@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <numbers>
 #include <string_view>
 #include <vector>
 
@@ -19,7 +20,7 @@ using Vertex = Path::Vertex;
 
 struct Invalid { unsigned error{87}; };
 
-inline const double pi = std::acos(-1.0);
+using std::numbers::pi;
 
 // The frame of an ellipse or box. A compatible device context excludes the
 // right and bottom edges of the device rectangle; an advanced one includes

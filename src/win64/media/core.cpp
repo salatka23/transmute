@@ -12,8 +12,17 @@
 namespace transmute::win64::media {
 namespace {
 
-thread_local Context* active{};
-thread_local std::vector<Va> dropped; // references to release before the service returns
+// Each nested service owns its pending releases, including across guest callbacks.
+struct ServiceScope;
+constinit thread_local ServiceScope* active{};
+struct ServiceScope {
+    Context& context;
+    std::vector<Va> dropped;
+    ServiceScope* saved;
+
+    explicit ServiceScope(Context& c) : context(c), saved(std::exchange(active, this)) {}
+    ~ServiceScope() { active = saved; }
+};
 
 Va query_interface(Object& self, Context& x) {
     const auto id = x.arg(1), out = x.arg(2);
@@ -62,14 +71,14 @@ struct Stopped {};
 
 struct Unlocked {
     std::mutex& mutex;
-    Context* saved;
+    ServiceScope* saved;
     explicit Unlocked(std::mutex& m) : mutex(m), saved(std::exchange(active, nullptr)) { mutex.unlock(); }
     ~Unlocked() { mutex.lock(); active = saved; }
 };
 
 } // namespace
 
-Context* current() noexcept { return active; }
+Context* current() noexcept { return active ? &active->context : nullptr; }
 
 // ---- References --------------------------------------------------------
 
@@ -79,7 +88,7 @@ Ptr Ptr::add(Context& x, Va borrowed) {
 }
 
 void Ptr::reset() noexcept {
-    if (const auto p = std::exchange(p_, 0); p && active) dropped.push_back(p);
+    if (const auto p = std::exchange(p_, 0); p && active) active->dropped.push_back(p);
 }
 
 // ---- Input -------------------------------------------------------------
@@ -279,6 +288,8 @@ void Context::release(Va object) {
 }
 
 void Context::settle() {
+    if (!active) return;
+    auto& dropped = active->dropped;
     while (!dropped.empty()) {
         const auto p = dropped.back();
         dropped.pop_back();
@@ -415,12 +426,7 @@ struct Media::Impl : Core {
     template<class F> Va serve(Call& call, F body) {
         Locked locked(mutex);
         Context x(*this, call);
-        struct Scope {
-            Context* saved;
-            std::vector<Va> pending;
-            explicit Scope(Context& c) : saved(std::exchange(active, &c)), pending(std::exchange(dropped, {})) {}
-            ~Scope() { active = saved; dropped = std::move(pending); }
-        } scope(x);
+        ServiceScope scope(x);
         try {
             const Va result = body(x);
             x.settle();

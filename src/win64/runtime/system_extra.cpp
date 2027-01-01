@@ -139,13 +139,6 @@ constexpr unsigned scard_no_service = 0x8010001du, scard_invalid_handle = 0x8010
 constexpr unsigned hresult_fail = 0x80004005u, not_implemented = 0x80004001u, invalid_arg = 0x80070057u;
 constexpr unsigned oleui_cancel = 2;
 
-std::mutex extra_mutex;
-std::set<Va> network_enums;
-Va next_enum = 0x7e5c0000;
-std::set<Va> device_sets;
-Va next_device_set = 0x7e5d0000;
-std::uint64_t next_luid = 0x10000;
-
 } // namespace
 
 bool Runtime::system_extra_export(std::string_view library, std::string_view name) {
@@ -364,25 +357,28 @@ std::optional<Va> Runtime::system_extra_api(std::string_view library, std::strin
     }
 
     if (library == "mpr.dll") {
+        static std::mutex network_mutex;
+        static std::set<Va> network_enums;
+        static Va next_enum = 0x7e5c0000;
         // MPR functions return the error and also set it as last error.
         if (name.starts_with("WNetOpenEnum")) {
             const auto scope = static_cast<unsigned>(c.arg(0));
             if (!c.arg(4)) return fail(87);
             if (scope != 1 && scope != 3 && scope != 5) return fail(no_network); // not CONNECTED/REMEMBERED/CONTEXT
-            std::lock_guard lock(extra_mutex);
+            std::lock_guard lock(network_mutex);
             const auto handle = next_enum += 4;
             network_enums.insert(handle);
             m.write<Va>(c.arg(4),handle);
             return 0;
         }
         if (name.starts_with("WNetEnumResource")) {
-            std::lock_guard lock(extra_mutex);
+            std::lock_guard lock(network_mutex);
             if (!network_enums.contains(c.arg(0))) return fail(6);
             if (c.arg(1)) m.write<unsigned>(c.arg(1),0);
             return fail(no_more_items);
         }
         if (name == "WNetCloseEnum") {
-            std::lock_guard lock(extra_mutex);
+            std::lock_guard lock(network_mutex);
             if (!network_enums.erase(c.arg(0))) return fail(6);
             return 0;
         }
@@ -538,7 +534,10 @@ std::optional<Va> Runtime::system_extra_api(std::string_view library, std::strin
         }
     }
     if (library == "setupapi.dll") {
-        std::lock_guard lock(extra_mutex);
+        static std::mutex device_mutex;
+        static std::set<Va> device_sets;
+        static Va next_device_set = 0x7e5d0000;
+        std::lock_guard lock(device_mutex);
         if (name.starts_with("SetupDiGetClassDevs")) {
             // An empty device information set: no device class has members.
             device_sets.insert(next_device_set);
@@ -567,7 +566,9 @@ std::optional<Va> Runtime::system_extra_api(std::string_view library, std::strin
     }
     if (name == "AllocateLocallyUniqueId") {
         if (!c.arg(0)) return fail(998), 0;
-        std::lock_guard lock(extra_mutex);
+        static std::mutex luid_mutex;
+        static std::uint64_t next_luid = 0x10000;
+        std::lock_guard lock(luid_mutex);
         m.write<std::uint64_t>(c.arg(0),next_luid++);
         return 1;
     }

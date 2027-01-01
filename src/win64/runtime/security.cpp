@@ -349,9 +349,6 @@ Descriptor filtered(const Descriptor& d, std::uint32_t info) {
     return out;
 }
 
-std::mutex store_mutex;
-std::map<Text,Descriptor> store;
-
 struct Mask { const char16_t* code; std::uint32_t mask; };
 constexpr Mask masks[]{
     {u"GA",0x10000000},{u"GR",0x80000000},{u"GW",0x40000000},{u"GX",0x20000000},
@@ -556,6 +553,8 @@ std::optional<Va> Runtime::security_api(std::string_view name, Call& c) {
         catch (const FileError& e) { throw Fail{e.code}; }
         return fold_case(files_.full_path(path));
     };
+    static std::mutex store_mutex;
+    static std::map<Text,Descriptor> store;
     auto stored = [&](const Text& key) {
         std::lock_guard lock(store_mutex);
         const auto it = store.find(key);

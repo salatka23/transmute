@@ -430,11 +430,14 @@ def main() -> int:
             ],
         )
 
-        # 5. CMake (script mode)
+        # 5. Even in script mode CMake locates share/cmake-*/Modules relative
+        # to bin/cmake.exe. Keep both directories visible in the guest.
+        cmake_root = survey / "cmake"
         run_with_fresh_prefix(
             "cmake-script",
-            find_exe(survey / "cmake", "bin/cmake.exe", "cmake.exe"),
+            find_exe(cmake_root, "bin/cmake.exe", "cmake.exe"),
             lambda p: ["-P", copy_into_prefix(p, fx["cmake"], "Work/bench.cmake")],
+            copy_dir=cmake_root,
         )
 
         # 6. CPython 3.12 (compute + regex + json + sqlite3 + zlib)
@@ -523,7 +526,9 @@ def main() -> int:
         # 15. Optional Windows x64 Go compiler (fetched by perf workflow)
         go_root = args.artifacts / "compilers" / "go"
         go_exe = find_exe(go_root, "bin/go.exe", "go/bin/go.exe", "go.exe")
-        go_tree = go_exe.parent.parent if go_exe else None
+        # The pinned zip contains go/bin/go.exe. Stage the directory above
+        # bin as GOROOT, including src and pkg/tool/windows_amd64.
+        go_tree = go_exe.parent.parent if go_exe and go_exe.parent.name.lower() == "bin" else go_root
         run_with_fresh_prefix(
             "go-build",
             go_exe,
@@ -533,10 +538,18 @@ def main() -> int:
                 "C:\\Work\\out.exe",
                 copy_into_prefix(p, fx["go_dir"], "Work/gomod") + "\\main.go",
             ],
-            copy_dir=go_tree if go_tree and go_tree.is_dir() else None,
-            guest_env={"GOROOT": "C:\\Apps\\go-build", "GOCACHE": "C:\\Work\\gocache", "GOPATH": "C:\\Work\\gopath", "GOMAXPROCS": "1"},
+            copy_dir=go_tree,
+            guest_env={
+                "GOROOT": "C:\\Apps\\go-build",
+                "GOCACHE": "C:\\Work\\gocache",
+                "GOPATH": "C:\\Work\\gopath",
+                "GOMAXPROCS": "1",
+                "GOTOOLCHAIN": "local",
+                "GOPROXY": "off",
+            },
             cwd_override="C:\\Work\\gomod",
-            timeout_s=180,
+            # A fresh GOCACHE forces a serial build of the standard library too.
+            timeout_s=600,
         )
 
         # 16. Optional Windows x64 Clang (llvm-mingw x86_64, fetched by perf workflow)

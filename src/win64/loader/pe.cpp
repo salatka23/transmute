@@ -3,10 +3,12 @@
 #include "fx/loader/pe.hpp"
 
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
@@ -520,6 +522,7 @@ void PeReader::exceptions() {
     }
     const auto table = bytes(dir.rva, dir.size, "exception directory");
     Rva prior_start = 0, prior_end = 0;
+    bool unsorted = false;
     for (std::size_t i = 0; i < table.size(); i += 12) {
         const auto start = number<Rva>(table, i);
         const auto end = number<Rva>(table, i + 4);
@@ -538,15 +541,43 @@ void PeReader::exceptions() {
         // lld lists a function again when identical functions were folded
         // (blender.exe). Either entry describes the same code.
         if (i && start == prior_start && end == prior_end) continue;
-        if (start >= end || start < prior_end ||
+        if (start >= end || (start >= prior_start && start < prior_end) ||
             !(section_rights(section(start, end - start, "exception function")) & Execute))
             fail("invalid exception function range");
+        if (start < prior_start) {
+            unsorted = true;
+            break; // validate the entire private sorted table below
+        }
         // Bit zero indicates an indirect RUNTIME_FUNCTION, not UNWIND_INFO.
         // Windows does not validate unwind data at load time. A few linker
         // outputs contain unaligned entries; they only matter if unwound.
         bytes(unwind & ~1u, unwind & 1 ? 12 : 4, "unwind info");
         prior_start = start;
         prior_end = end;
+    }
+    if (unsorted) {
+        // Go 1.24 can emit disjoint ranges out of RVA order. The unwinder
+        // binary searches guest memory, so overlay the sorted records there
+        // too. Only reorder independent entries, never address-dependent
+        // fixups, indirect chains, or overlapping/ambiguous ranges.
+        auto& contents = *image_.contents_;
+        for (const auto& r : contents.relocations)
+            if (r.rva < Va{dir.rva} + dir.size && Va{r.rva} + r.width > dir.rva)
+                fail("relocation in unordered exception table");
+        auto& sorted = contents.sorted_exceptions;
+        static_assert(sizeof(sorted.front()) == 12);
+        sorted.resize(table.size() / 12);
+        std::memcpy(sorted.data(), table.data(), table.size());
+        std::sort(sorted.begin(), sorted.end());
+        prior_end = 0;
+        for (const auto& [start, end, unwind] : sorted) {
+            if (start >= end || start < prior_end || (unwind & 1) ||
+                !(section_rights(section(start, end - start, "exception function")) & Execute))
+                fail("invalid exception function range");
+            bytes(unwind, 4, "unwind info");
+            prior_end = end;
+        }
+        contents.segments.push_back({dir.rva, {reinterpret_cast<const std::uint8_t*>(sorted.data()), table.size()}});
     }
     image_.exception_directory_ = {dir.rva, dir.size};
 }
@@ -563,26 +594,35 @@ PeImage PeImage::parse(std::vector<std::uint8_t>&& file) {
 PeImage PeImage::load(const std::filesystem::path& path) {
     const std::unique_ptr<std::FILE, int (*)(std::FILE*)> input(std::fopen(path.string().c_str(), "rb"), std::fclose);
     if (!input) fail("cannot open " + path.string());
-    // Without a stream buffer, one read fills the memory that the image keeps.
-    std::setvbuf(input.get(), nullptr, _IONBF, 0);
     const auto length = std::fseek(input.get(), 0, SEEK_END) ? -1 : std::ftell(input.get());
     if (length <= 0 || static_cast<Va>(length) > max_image) fail("invalid file size for " + path.string());
-    const auto size = static_cast<std::size_t>(length);
+    return load(fileno(input.get()), static_cast<std::size_t>(length), {});
+}
+
+PeImage PeImage::load(int descriptor, std::size_t size, std::shared_ptr<const void> lease) {
+    if (!size || size > max_image) fail("invalid PE file size");
     // A resilient mapping reads zeros instead of faulting when another
     // process cuts the file.
-    if (auto* const at = mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_RESILIENT_MEDIA, fileno(input.get()), 0);
+    if (auto* const at = mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_RESILIENT_MEDIA, descriptor, 0);
         at != MAP_FAILED) {
         const std::shared_ptr<void> file(at, [size](void* p) { munmap(p, size); });
         auto image = PeReader({static_cast<const std::uint8_t*>(at), size}, file).parse();
         // Measurement only: TRANSMUTE_LAZY_IMAGE=0 copies all of it at once.
         const char* lazy = std::getenv("TRANSMUTE_LAZY_IMAGE");
         image.lazy_ = !lazy || lazy[0] != '0';
+        image.lease_ = std::move(lease);
         return image;
     }
     const std::shared_ptr<std::uint8_t[]> file(new std::uint8_t[size]);
-    std::rewind(input.get());
-    if (std::fread(file.get(), 1, size, input.get()) != size) fail("cannot read " + path.string());
-    return PeReader({file.get(), size}, file).parse();
+    for (std::size_t offset = 0; offset < size;) {
+        const auto n = pread(descriptor, file.get() + offset, size - offset, static_cast<off_t>(offset));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) fail("cannot read PE file");
+        offset += static_cast<std::size_t>(n);
+    }
+    auto image = PeReader({file.get(), size}, file).parse();
+    image.lease_ = std::move(lease);
+    return image;
 }
 
 const PeExport* PeImage::find_export(string_view name, Ordinal ordinal, std::optional<Ordinal> hint) const {

@@ -75,7 +75,7 @@ Runtime::Runtime(Launch options)
         });
     }
     threads_.bind_ids(ProcessApi::current_id()+1,[this] { return process_.allocate_thread_id(); });
-    streams_.bind(file_api_,process_,[this] { return crt_data("_iob"); },
+    streams_.bind(file_api_,process_,[this] { return crt_iob(); },
                   [this] { return crt_data("_fmode"); });
     file_api_.bind_names(threads_.object_names());
     file_api_.completion_ports().bind_alerts([this] { return threads_.apc_pending(); });
@@ -772,6 +772,15 @@ Runtime::Routes Runtime::find_routes(std::string_view library, std::string_view 
     return routes;
 }
 
+// _iob has a single process-lifetime allocation. Keep initialization
+// serialized in crt_data, but avoid the CRT lock on every FILE lookup.
+Va Runtime::crt_iob() {
+    if (const auto base = iob_base_.load(std::memory_order_acquire)) return base;
+    const auto base = crt_data("_iob");
+    iob_base_.store(base,std::memory_order_release);
+    return base;
+}
+
 bool Runtime::chain_service(GuestThread& t, Va pc) {
     // Mirror run_until_return's service boundary, including the poll after
     // a potentially blocking call. A patched thunk is guest code instead.
@@ -783,11 +792,20 @@ bool Runtime::chain_service(GuestThread& t, Va pc) {
         (t.patched->load(std::memory_order_acquire) && t.code_at(pc))) return false;
     const auto* found = service_index_.find(pc);
     if (!found || found->hot.chain == HotService::Chain::Never) return false;
-    if (found->hot.chain == HotService::Chain::Disk && !HotService::disk_handle(t.argument(0))) return false;
-    if (found->hot.ordinary && vulkan_.frames_waiting()) return false;
+    const auto chain = found->hot.chain;
+    if (chain == HotService::Chain::Disk || chain == HotService::Chain::File) {
+        const auto handle = t.argument(0);
+        // Only the three fixed ProcessApi stream tokens can join disk I/O.
+        // Leave sockets, named pipes and duplicated handles to dispatch().
+        if (!HotService::disk_handle(handle) &&
+            (chain != HotService::Chain::File || handle < 0x100 || handle > 0x102)) return false;
+    }
+    const bool routed = chain == HotService::Chain::Routed;
+    if ((routed || found->hot.ordinary) && vulkan_.frames_waiting()) return false;
     if (t.abandoned_bridge()) return false;
     ++t.service_count;
-    if (!dispatch_hot(t,*found)) {
+    if (routed) dispatch(t,found);
+    else if (!dispatch_hot(t,*found)) {
         --t.service_count; // no effect, let the outer loop count the slot
         return false;
     }
@@ -797,29 +815,26 @@ bool Runtime::chain_service(GuestThread& t, Va pc) {
 bool Runtime::dispatch_hot(GuestThread& t, const RegisteredService& service) {
     const auto& hot = service.hot;
     if (hot.handler && hot.handler(*this,t)) return true;
-    if (hot.scalar) {
-        Call call(t);
-        call.msvcrt = call.legacy_crt = service.library == "msvcrt.dll";
-        const auto result = hot.scalar(call,t,streams_);
-        if (!t.exited) t.complete(result);
-        return true;
-    }
-    if (hot.ordinary) {
-        Call call(t);
-        if (const auto result = hot.ordinary(*this,call,service.name)) {
-            if (!t.exited) t.complete(*result);
-            return true;
-        }
-    }
-    return false;
+    if (!hot.scalar && !hot.ordinary) return false;
+    Call call(t);
+    call.msvcrt = service.library == "msvcrt.dll";
+    call.legacy_crt = call.msvcrt || service.library == "msvcr120.dll";
+    const auto result = hot.scalar ? std::optional<Va>{hot.scalar(call,t,streams_)}
+                                   : hot.ordinary(*this,call,service.name);
+    if (!result) return false;
+    if (!t.exited) t.complete(*result);
+    return true;
 }
 
-void Runtime::dispatch(GuestThread& t) {
-    const auto* found = service_index_.find(t.cpu.rip);
+void Runtime::dispatch(GuestThread& t, const RegisteredService* found) {
+    const bool in_chain = found != nullptr;
+    if (!found) found = service_index_.find(t.cpu.rip);
     if (!found) throw MemoryFault(t.cpu.rip,Execute);
     // Message pumps and file calls are also presentation points.
-    if (found->hot.ordinary && vulkan_.frames_waiting() && pthread_main_np()) vulkan_.flush_frames();
-    if (dispatch_hot(t,*found)) return;
+    if (!in_chain) {
+        if (found->hot.ordinary && vulkan_.frames_waiting() && pthread_main_np()) vulkan_.flush_frames();
+        if (dispatch_hot(t,*found)) return;
+    }
     std::string_view library = found->library;
     std::string_view name = found->name;
     std::optional<CoreOps::TimedResult> timed; // of GetOverlappedResultEx
@@ -938,7 +953,7 @@ void Runtime::dispatch(GuestThread& t) {
         : found->routes(library,name,is_narrow_alias);
     // Vulkan frames presented by worker threads reach their windows the
     // next time the GUI thread enters the runtime, e.g. in its message loop.
-    if (vulkan_.frames_waiting() && pthread_main_np()) vulkan_.flush_frames();
+    if (!in_chain && vulkan_.frames_waiting() && pthread_main_np()) vulkan_.flush_frames();
     Call call(t);
     call.msvcrt = library == "msvcrt.dll";
     call.legacy_crt = call.msvcrt || library == "msvcr120.dll";

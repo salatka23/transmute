@@ -4,6 +4,7 @@
 #include "win64/runtime/files.hpp"
 
 #include <CommonCrypto/CommonHMAC.h>
+#include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <sys/file.h>
@@ -14,12 +15,14 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
-#include <unordered_set>
+#include <tuple>
+#include <utility>
 
 namespace transmute::win64 {
 namespace {
 using Bytes = std::vector<std::byte>;
 using Id = std::array<std::byte,16>;
+using Tag = std::array<std::byte,32>;
 // Include room for source, index and exit metadata in addition to the
 // native code that a 96 MiB translator can restore.
 constexpr std::size_t max_file = 128u << 20;
@@ -30,15 +33,31 @@ constexpr std::size_t max_segments = 8;
 // Keep the prefix state name stable for upgrades. The authenticated format
 // and runner UUID reject older emitters, layouts and chain metadata.
 constexpr char file_name[] = "blocks-v1";
-constexpr unsigned version = 4;
+constexpr unsigned version = 5;
+constexpr std::size_t chunk_size = 64u << 10;
+
+std::size_t chunks(std::size_t bytes) { return (bytes + chunk_size - 1) / chunk_size; }
 
 struct Header {
     unsigned version, count;
     Id runner;
-    std::uint64_t size; // of the segment, with this header
-    std::array<std::byte,32> mac; // of the fields above, index and payload
+    std::uint32_t size, images; // segment extent including this header, image run count
+    Tag mac; // of the fields above, sorted index and ordered payload tags
 };
 static_assert(sizeof(Header) == 64);
+
+// Sorted keys share the image prefix. Payload offsets are implicit because
+// the records are written consecutively in the same order as the index.
+struct ImageRun {
+    Id identity;
+    Va base;
+    std::uint64_t count;
+};
+struct DiskEntry {
+    std::uint32_t rva;
+    std::uint16_t ordered, length, source_size, word_count;
+};
+static_assert(sizeof(ImageRun) == 32 && sizeof(DiskEntry) == 12);
 
 struct Fd {
     int value{-1};
@@ -46,6 +65,82 @@ struct Fd {
     ~Fd() { if (value >= 0) close(value); }
     Fd(const Fd&) = delete;
     Fd& operator=(const Fd&) = delete;
+};
+
+bool read_at(int fd, std::span<std::byte> bytes, off_t offset) {
+    while (!bytes.empty()) {
+        const auto n = pread(fd,bytes.data(),bytes.size(),offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        bytes = bytes.subspan(static_cast<std::size_t>(n));
+        offset += n;
+    }
+    return true;
+}
+
+Tag chunk_mac(const Tag& key, std::span<const std::byte> bytes) {
+    // Separate the payload domain from a segment header (starts with version).
+    constexpr char domain[] = "win64 payload v5";
+    CCHmacContext context;
+    CCHmacInit(&context,kCCHmacAlgSHA256,key.data(),key.size());
+    CCHmacUpdate(&context,domain,sizeof domain);
+    CCHmacUpdate(&context,bytes.data(),bytes.size());
+    Tag tag;
+    CCHmacFinal(&context,tag.data());
+    return tag;
+}
+
+// Keep the opened inode pinned across append/replacement. MAP_PRIVATE may
+// reflect external writes even after verification. Read each chunk once,
+// directly into the private storage that supplies both restore and merge.
+struct Payload {
+    struct Chunk { std::once_flag once; bool valid{}; };
+    int fd{};
+    off_t offset{};
+    const Tag* key{};
+    std::atomic<bool>* rejected{};
+    std::vector<Tag> tags;
+    std::unique_ptr<Chunk[]> states;
+    std::unique_ptr<std::byte[]> data;
+    std::size_t size{};
+
+    bool verify(std::size_t i) const {
+        auto& state = states[i];
+        std::call_once(state.once,[&] {
+            const auto start = i * chunk_size;
+            const auto bytes = std::span(data.get()+start,std::min(chunk_size,size-start));
+            if (read_at(fd,bytes,offset+static_cast<off_t>(start))) {
+                const auto tag = chunk_mac(*key,bytes);
+                state.valid = !timingsafe_bcmp(tag.data(),tags[i].data(),tag.size());
+            }
+            if (!state.valid) rejected->store(true);
+        });
+        return state.valid;
+    }
+
+    // Only the sequential preload scan looks ahead. Keep it bounded when
+    // the visitor stops at a slab boundary. Random lookups verify just the
+    // chunks intersecting the record, including both ends of a split one.
+    void prefetch(std::size_t first, std::size_t count) const {
+        struct Batch { const Payload* payload; std::size_t first; } batch{this,first};
+        dispatch_apply_f(count,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),&batch,
+                         [](void* context,std::size_t i) {
+            const auto& job = *static_cast<Batch*>(context);
+            job.payload->verify(job.first+i);
+        });
+    }
+
+    static const Payload& from(std::span<const std::byte> descriptor) {
+        return *reinterpret_cast<const Payload*>(descriptor.data());
+    }
+};
+
+// snapshot_ owns this object in byte storage. Segment::payload is a byte
+// view of its stable descriptor, never a pointer obtained from the file.
+struct Snapshot {
+    Fd file;
+    std::array<Payload,max_segments> payloads;
+    explicit Snapshot(int fd) : file(fd) {}
 };
 
 struct stat checked(int fd, int directory, const char* reason) {
@@ -119,10 +214,15 @@ template<class T> void append(Bytes& out, const T& obj) {
     out.insert(out.end(),start,start+sizeof(T));
 }
 
-constexpr std::size_t entry_size = 48;
+// Charge a whole image run per record until the journals have been merged.
+constexpr std::size_t entry_size = sizeof(ImageRun)+sizeof(DiskEntry);
 
 std::size_t charge(std::size_t bytes, std::size_t words) {
     return entry_size+bytes+words*sizeof(std::uint32_t);
+}
+
+std::size_t disk_size(std::size_t size, std::size_t count) {
+    return size + chunks(size - sizeof(Header) - count*entry_size)*sizeof(Tag);
 }
 
 // Up to 128 guest instructions, and room for the code of eight exits.
@@ -160,6 +260,7 @@ void PersistentCache::prepare_process_exit() noexcept {
 }
 
 PersistentCache::~PersistentCache() {
+    clear_segments();
     std::fill_n(static_cast<volatile std::byte*>(key_.data()),key_.size(),std::byte{});
 }
 
@@ -213,6 +314,7 @@ jit::CodeCache& PersistentCache::new_view() {
 
 void PersistentCache::clear_segments() {
     segments_.clear();
+    if (snapshot_) std::destroy_at(reinterpret_cast<Snapshot*>(snapshot_.get()));
     snapshot_.reset();
     snapshot_size_ = 0;
 }
@@ -230,49 +332,81 @@ void PersistentCache::open(int directory) {
     disabled_ = !S_ISREG(st.st_mode) || st.st_size > static_cast<off_t>(max_file);
     // A power loss can leave an empty file, which the next save replaces.
     if (disabled_ || !st.st_size) { rejected_ = true; return; }
-    const Fd file(openat(directory,file_name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK));
+    Fd file(openat(directory,file_name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK));
     st = checked(file.value,directory,"unsafe translation cache");
-    // MAP_PRIVATE may still reflect external writes, including after the
-    // MAC check. Read into owned storage once and only restore from there.
     if (st.st_size <= 0 || st.st_size > static_cast<off_t>(max_file)) { rejected_ = true; return; }
-    const auto size = static_cast<std::size_t>(st.st_size);
-    auto bytes = std::make_unique_for_overwrite<std::byte[]>(size);
-    for (std::size_t at = 0; at < size;) {
-        const auto n = pread(file.value,bytes.get()+at,size-at,static_cast<off_t>(at));
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { rejected_ = true; return; }
-        at += static_cast<std::size_t>(n);
-    }
-    snapshot_ = std::move(bytes);
-    snapshot_size_ = size;
+    snapshot_ = std::make_unique_for_overwrite<std::byte[]>(sizeof(Snapshot));
+    std::construct_at(reinterpret_cast<Snapshot*>(snapshot_.get()),std::exchange(file.value,-1));
+    snapshot_size_ = static_cast<std::size_t>(st.st_size);
     inode_ = st.st_ino;
-    if (!read_segments()) {
-        clear_segments();
-        rejected_ = true;
+    try {
+        if (read_segments()) return;
+    } catch (...) {
+        clear_segments(); // open() also runs inside the constructor
+        throw;
     }
+    clear_segments();
+    rejected_ = true;
 }
 
 bool PersistentCache::read_segments() {
     const auto runner = executable_id();
+    auto& snapshot = *reinterpret_cast<Snapshot*>(snapshot_.get());
+    const auto fd = snapshot.file.value;
     std::size_t records = 0;
-    for (std::span<const std::byte> rest(snapshot_.get(),snapshot_size_); !rest.empty();) {
+    for (std::size_t at = 0; at < snapshot_size_;) {
         Header header;
-        if (rest.size() < sizeof header || segments_.size() == max_segments) return false;
-        std::memcpy(&header,rest.data(),sizeof header);
+        const auto rest = snapshot_size_-at;
+        const auto head = std::as_writable_bytes(std::span(&header,1));
+        if (rest < sizeof header || segments_.size() == max_segments || !read_at(fd,head,at)) return false;
         if (header.version != version || header.runner != runner || !header.count || header.count > max_records-records ||
-            header.size > rest.size() || header.size < sizeof header + header.count*sizeof(Entry)) return false;
+            !header.images || header.images > header.count || header.size > rest) return false;
         records += header.count;
-        const auto body = rest.subspan(sizeof header,header.size-sizeof header);
-        const auto tag = mac({rest.first(offsetof(Header,mac)),body});
-        if (timingsafe_bcmp(tag.data(),header.mac.data(),tag.size())) return false;
+        const auto index_size = header.images*sizeof(ImageRun)+header.count*sizeof(DiskEntry);
+        if (header.size <= sizeof header + index_size) return false;
+        const auto body = header.size - sizeof header - index_size;
+        const auto count = (body + chunk_size + sizeof(Tag) - 1) / (chunk_size + sizeof(Tag));
+        if (body <= count*sizeof(Tag) || chunks(body-count*sizeof(Tag)) != count) return false;
+        auto& payload = snapshot.payloads[segments_.size()];
         auto& segment = segments_.emplace_back();
-        segment.index.resize(header.count);
-        const auto index_size = header.count*sizeof(Entry);
-        std::memcpy(segment.index.data(),body.data(),index_size);
-        segment.payload = body.subspan(index_size);
-        for (const auto& entry : segment.index)
-            if (entry.ordered > 1 || segment.record(entry).empty()) return false;
-        rest = rest.subspan(header.size);
+        auto buffer = std::make_unique_for_overwrite<std::byte[]>(index_size);
+        const auto index = std::span(buffer.get(),index_size);
+        payload.tags.resize(count);
+        const auto tags = std::as_writable_bytes(std::span(payload.tags));
+        if (!read_at(fd,index,at+sizeof header) || !read_at(fd,tags,at+sizeof header+index.size())) return false;
+        const auto tag = mac({head.first(offsetof(Header,mac)),index,tags});
+        if (timingsafe_bcmp(tag.data(),header.mac.data(),tag.size())) return false;
+        payload.fd = fd;
+        payload.key = &key_;
+        payload.rejected = &rejected_;
+        payload.size = body-tags.size();
+        payload.offset = static_cast<off_t>(at+header.size-payload.size);
+        payload.states = std::make_unique<Payload::Chunk[]>(count);
+        payload.data = std::make_unique_for_overwrite<std::byte[]>(payload.size);
+        segment.payload = std::as_bytes(std::span(&payload,1));
+        segment.index.reserve(header.count);
+        std::size_t offset = 0;
+        const auto* next = index.data()+header.images*sizeof(ImageRun);
+        for (unsigned i = 0; i < header.images; ++i) {
+            ImageRun run;
+            std::memcpy(&run,index.data()+i*sizeof run,sizeof run);
+            if (!run.count || run.count > header.count-segment.index.size()) return false;
+            if (i && segment.index.back().key() >= Key{run.identity,run.base,0,false}) return false;
+            for (std::size_t j = 0; j < run.count; ++j) {
+                DiskEntry e;
+                std::memcpy(&e,next,sizeof e);
+                next += sizeof e;
+                if (e.ordered > 1 || !valid(run.base+e.rva,e.length,e.source_size,e.word_count)) return false;
+                if (j && std::tie(e.rva,e.ordered) <= std::tie(segment.index.back().rva,segment.index.back().ordered))
+                    return false;
+                segment.index.push_back({run.identity,run.base,e.rva,e.ordered,e.length,e.source_size,e.word_count,
+                                         static_cast<std::uint32_t>(offset)});
+                offset += e.source_size + e.word_count*sizeof(std::uint32_t);
+                if (offset > payload.size) return false;
+            }
+        }
+        if (segment.index.size() != header.count || offset != payload.size) return false;
+        at += header.size;
     }
     return true;
 }
@@ -283,24 +417,39 @@ const PersistentCache::Entry* PersistentCache::Segment::find(const Key& key) con
 }
 
 std::span<const std::byte> PersistentCache::Segment::record(const Entry& entry) const {
-    if (!valid(entry.base+entry.rva,entry.length,entry.source_size,entry.word_count)) return {};
+    const auto& source = Payload::from(payload);
     const auto size = entry.source_size + std::size_t{entry.word_count}*sizeof(std::uint32_t);
-    if (entry.offset > payload.size() || size > payload.size()-entry.offset) return {};
-    return payload.subspan(entry.offset,size);
+    for (auto i = entry.offset/chunk_size; i <= (entry.offset+size-1)/chunk_size; ++i)
+        if (!source.verify(i)) return {};
+    return {source.data.get()+entry.offset,size};
+}
+
+namespace {
+// A visitor can take either vector. Reuse the capacity of whatever it left
+// behind (in particular the guest source, used only for the comparison).
+void copy_into(jit::CachedBlock& block, const auto& entry, std::span<const std::byte> bytes) {
+    block.length = entry.length;
+    block.from_disk = true;
+    const auto* start = reinterpret_cast<const std::uint8_t*>(bytes.data());
+    block.source.assign(start,start+entry.source_size);
+    block.words.resize(entry.word_count);
+    std::memcpy(block.words.data(),bytes.data()+entry.source_size,bytes.size()-entry.source_size);
+}
 }
 
 jit::CachedBlock PersistentCache::Segment::copy(const Entry& entry) const {
-    const auto bytes = record(entry); // checked in read_segments()
-    jit::CachedBlock block{entry.length,std::vector<std::uint8_t>(entry.source_size),
-                           std::vector<std::uint32_t>(entry.word_count),true};
-    std::memcpy(block.source.data(),bytes.data(),entry.source_size);
-    std::memcpy(block.words.data(),bytes.data()+entry.source_size,bytes.size()-entry.source_size);
+    jit::CachedBlock block{};
+    if (const auto bytes = record(entry); !bytes.empty()) copy_into(block,entry,bytes);
     return block;
 }
 
 std::optional<jit::CachedBlock> PersistentCache::restore(const Key& key) {
     for (auto segment = segments_.rbegin(); segment != segments_.rend(); ++segment)
-        if (const auto* entry = segment->find(key)) return segment->copy(*entry);
+        if (const auto* entry = segment->find(key)) {
+            auto block = segment->copy(*entry);
+            if (!block.from_disk) return {};
+            return block;
+        }
     return {};
 }
 
@@ -314,15 +463,42 @@ void PersistentCache::View::preload(Va pc, bool ordered, const Visitor& visit) {
     if (!hit) return;
     if (!visit(pc,std::move(*hit))) return;
     preloaded.insert(image);
-    const Key first{key->identity,key->base,0,false};
-    // Later segments and the private journal supersede older versions of a PC.
-    std::unordered_set<std::uint32_t> seen;
+    const Key first{key->identity,key->base,0,false}, last{key->identity,key->base,UINT32_MAX,true};
+    // Scan the sorted ranges newest first. Advancing one cursor per newer
+    // segment avoids a separate heap allocation for every distinct RVA.
+    std::array<std::span<const Entry>,max_segments> newer;
+    std::size_t ranges = 0;
     for (auto segment = owner.segments_.rbegin(); segment != owner.segments_.rend(); ++segment) {
         auto it = std::ranges::lower_bound(segment->index,first,{},&Entry::key);
-        for (; it != segment->index.end() && it->base == key->base && it->identity == key->identity; ++it) {
-            if (it->ordered != ordered || it->rva == key->rva || journal.contains(it->key())) continue;
-            if (owner.segments_.size() > 1 && !seen.insert(it->rva).second) continue;
-            if (!visit(it->base+it->rva,segment->copy(*it))) return;
+        const auto end = std::ranges::upper_bound(segment->index,last,{},&Entry::key);
+        if (it == end) continue;
+        auto cursors = newer;
+        newer[ranges++] = {it,end};
+        const auto& payload = Payload::from(segment->payload);
+        const auto stop = std::prev(end)->offset/chunk_size+1;
+        std::size_t prefetched = 0;
+        for (; it != end; ++it) {
+            if (it->ordered != ordered || it->rva == key->rva || (!journal.empty() && journal.contains(it->key()))) continue;
+            bool duplicate = false;
+            for (std::size_t i = 0; i+1 < ranges; ++i) {
+                auto& cursor = cursors[i];
+                while (!cursor.empty() && std::tie(cursor.front().rva,cursor.front().ordered) < std::tie(it->rva,it->ordered))
+                    cursor = cursor.subspan(1);
+                if (!cursor.empty() && cursor.front().rva == it->rva && cursor.front().ordered == it->ordered) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            const auto chunk = it->offset/chunk_size;
+            if (chunk >= prefetched) {
+                prefetched = std::min(stop,chunk+16);
+                if (prefetched-chunk > 1) payload.prefetch(chunk,prefetched-chunk);
+            }
+            const auto bytes = segment->record(*it);
+            if (bytes.empty()) continue;
+            copy_into(*hit,*it,bytes);
+            if (!visit(it->base+it->rva,std::move(*hit))) return;
         }
     }
 }
@@ -349,7 +525,8 @@ bool PersistentCache::View::remember(Va pc, unsigned length, std::span<const std
         // Bound the sum of all private journals, independent of thread count.
         std::lock_guard lock(owner.journals_mutex_);
         const auto total = owner.journal_bytes_-previous+bytes;
-        if (total+sizeof(Header)>max_file || (!previous && owner.journal_records_>=max_records)) return false;
+        const auto count = owner.journal_records_ + !previous;
+        if (count > max_records || disk_size(total+sizeof(Header),count) > max_file) return false;
         owner.journal_bytes_=total;
         if (!previous) ++owner.journal_records_;
     }
@@ -368,22 +545,18 @@ void PersistentCache::save() {
     const auto directory = state.directory.value;
     open(directory);
     if (disabled_) return;
-    static_assert(sizeof(Entry) == entry_size);
-    struct Item { Entry entry; std::span<const std::byte> source, words; };
+    struct Item { unsigned length; std::span<const std::byte> source, words; };
     std::map<Key,Item> items;
     std::size_t size = sizeof(Header);
     for (const auto& view : views_) {
         for (const auto& [key,record] : view->journal) {
-            Item item{{key.identity,key.base,key.rva,key.ordered,record.length,
-                       static_cast<std::uint32_t>(record.source.size()),
-                       static_cast<std::uint32_t>(record.words.size()),0},
-                      std::as_bytes(std::span(record.source)),std::as_bytes(std::span(record.words))};
+            const Item item{record.length,std::as_bytes(std::span(record.source)),std::as_bytes(std::span(record.words))};
             // Another process can have translated the same code.
             const Entry* stored = nullptr;
             std::span<const std::byte> bytes;
             for (auto at = segments_.rbegin(); !stored && at != segments_.rend(); ++at)
                 if ((stored = at->find(key))) bytes = at->record(*stored);
-            if (!bytes.empty() && stored->length == item.entry.length &&
+            if (!bytes.empty() && stored->length == item.length &&
                 std::ranges::equal(bytes.first(stored->source_size),item.source) &&
                 std::ranges::equal(bytes.subspan(stored->source_size),item.words)) continue;
             if (items.emplace(key,item).second) size += charge(record.source.size(),record.words.size());
@@ -394,31 +567,54 @@ void PersistentCache::save() {
     // run's translations at capacity, and then the newest ones.
     std::size_t count = items.size();
     for (const auto& segment : segments_) count += segment.index.size();
-    const bool whole = segments_.empty() || segments_.size() >= max_segments || count > max_records ||
-                       snapshot_size_+size > max_file;
+    const bool whole = segments_.empty() || rejected_ || segments_.size() >= max_segments || count > max_records ||
+                       snapshot_size_+disk_size(size,items.size()) > max_file;
     for (auto segment = segments_.rbegin(); whole && segment != segments_.rend(); ++segment) {
         for (const auto& entry : segment->index) {
-            const auto record = segment->record(entry);
             const auto bytes = charge(entry.source_size,entry.word_count);
-            if (record.empty() || items.size() >= max_records || size+bytes > max_file) continue;
-            const Item item{entry,record.first(entry.source_size),record.subspan(entry.source_size)};
+            if (items.size() >= max_records || disk_size(size+bytes,items.size()+1) > max_file ||
+                items.contains(entry.key())) continue;
+            const auto record = segment->record(entry);
+            if (record.empty()) continue; // never sign a failed chunk during compaction
+            const Item item{entry.length,record.first(entry.source_size),record.subspan(entry.source_size)};
             if (items.emplace(entry.key(),item).second) size += bytes;
         }
     }
-    Bytes data(size);
-    const auto index = std::span(data).subspan(sizeof(Header),items.size()*sizeof(Entry));
-    const auto payload = std::span(data).subspan(sizeof(Header)+index.size());
-    std::size_t number = 0, offset = 0;
-    for (auto& [key,item] : items) {
-        item.entry.offset = static_cast<std::uint32_t>(offset);
-        std::memcpy(index.data()+number++*sizeof(Entry),&item.entry,sizeof(Entry));
+    std::vector<ImageRun> runs;
+    for (const auto& [key,item] : items) {
+        if (runs.empty() || key.base != runs.back().base || key.identity != runs.back().identity)
+            runs.push_back({key.identity,key.base,0});
+        ++runs.back().count;
+    }
+    const auto tag_size = disk_size(size,items.size())-size;
+    size -= (items.size()-runs.size())*sizeof(ImageRun);
+    Bytes data(size+tag_size);
+    const auto prefixes = std::as_bytes(std::span(runs));
+    const auto index = std::span(data).subspan(sizeof(Header),prefixes.size()+items.size()*sizeof(DiskEntry));
+    std::memcpy(index.data(),prefixes.data(),prefixes.size());
+    const auto tags = std::span(data).subspan(sizeof(Header)+index.size(),tag_size);
+    const auto payload = std::span(data).subspan(sizeof(Header)+index.size()+tags.size());
+    auto* next = index.data()+prefixes.size();
+    std::size_t offset = 0;
+    for (const auto& [key,item] : items) {
+        const DiskEntry entry{key.rva,key.ordered,static_cast<std::uint16_t>(item.length),
+                              static_cast<std::uint16_t>(item.source.size()),
+                              static_cast<std::uint16_t>(item.words.size()/sizeof(std::uint32_t))};
+        std::memcpy(next,&entry,sizeof entry);
+        next += sizeof entry;
         for (const auto part : {item.source,item.words}) {
             std::ranges::copy(part,payload.begin()+static_cast<std::ptrdiff_t>(offset));
             offset += part.size();
         }
     }
-    Header header{version,static_cast<unsigned>(items.size()),executable_id(),size,{}};
-    header.mac = mac({std::as_bytes(std::span(&header,1)).first(offsetof(Header,mac)),index,payload});
+    for (std::size_t i = 0; i < chunks(payload.size()); ++i) {
+        const auto start = i*chunk_size;
+        const auto tag = chunk_mac(key_,payload.subspan(start,std::min(chunk_size,payload.size()-start)));
+        std::memcpy(tags.data()+i*sizeof(Tag),tag.data(),tag.size());
+    }
+    Header header{version,static_cast<unsigned>(items.size()),executable_id(),static_cast<std::uint32_t>(data.size()),
+                  static_cast<std::uint32_t>(runs.size()),{}};
+    header.mac = mac({std::as_bytes(std::span(&header,1)).first(offsetof(Header,mac)),index,tags});
     std::memcpy(data.data(),&header,sizeof header);
     // The cache can be made again, so nothing here waits for the disk. What
     // a power loss leaves incomplete does not pass the authentication.

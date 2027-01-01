@@ -153,8 +153,12 @@ Dword inheritance(Memory& memory, Va attributes) {
     return memory.read<Dword>(attributes + 16) ? inherit : 0;
 }
 
-// The subsystem of an AMD64 PE32+ program: 2 has windows, 3 a console.
-std::uint16_t check_image(File& file) {
+struct LaunchImage {
+    std::uint16_t subsystem{}; // 2 has windows, 3 a console
+    Va base{}, entry{};        // for CREATE_PROCESS_DEBUG_EVENT
+};
+
+LaunchImage check_image(File& file) {
     // Reject non-AMD64 launch requests before creating another process.
     // The child's normal PE loader validates the full image and dependencies.
     std::array<unsigned char, 64> dos{};
@@ -162,30 +166,24 @@ std::uint16_t check_image(File& file) {
         throw FileError(193, "invalid DOS header");
     Dword offset{};
     std::memcpy(&offset, dos.data() + 60, sizeof(offset));
-    std::array<unsigned char, 26> pe{};
-    if (file.read_at(pe.data(), pe.size(), offset) != pe.size() || std::memcmp(pe.data(), "PE\0\0", 4))
+    // Read through Subsystem once, including the fields used for debug launches.
+    constexpr std::size_t optional = 24;
+    std::array<unsigned char, optional + 68 + 2> pe{};
+    const auto size = file.read_at(pe.data(), pe.size(), offset);
+    if (size < optional + 2 || std::memcmp(pe.data(), "PE\0\0", 4))
         throw FileError(193, "invalid PE signature");
     if (pe[4] != 0x64 || pe[5] != 0x86) throw FileError(216, "expected AMD64 executable");
     if (pe[24] != 0x0b || pe[25] != 0x02 || !(pe[22] & 2) || (pe[23] & 0x20))
         throw FileError(193, "expected PE32+ executable");
-    std::uint16_t subsystem{};
-    file.read_at(&subsystem,2,offset+24+68);
-    return subsystem;
-}
-
-// ImageBase and the entry point of a checked AMD64 PE32+ image.
-std::pair<Va,Va> image_layout(File& file) {
-    std::array<unsigned char, 64> dos{};
-    file.read_at(dos.data(), dos.size(), 0);
-    Dword offset{};
-    std::memcpy(&offset, dos.data() + 60, sizeof(offset));
-    std::array<unsigned char, 48> optional{};
-    if (file.read_at(optional.data(), optional.size(), offset + 24) != optional.size()) return {};
-    Dword entry{};
-    Va base{};
-    std::memcpy(&entry, optional.data() + 16, 4);
-    std::memcpy(&base, optional.data() + 24, 8);
-    return {base, entry ? base + entry : 0};
+    LaunchImage result;
+    std::memcpy(&result.subsystem, pe.data() + optional + 68, sizeof(result.subsystem));
+    if (size >= optional + 48) {
+        Dword entry{};
+        std::memcpy(&entry, pe.data() + optional + 16, sizeof(entry));
+        std::memcpy(&result.base, pe.data() + optional + 24, sizeof(result.base));
+        if (entry) result.entry = result.base + entry;
+    }
+    return result;
 }
 
 Va stream_information(std::string_view name, Call& call, unsigned type, bool reader, Dword access,
@@ -1086,7 +1084,8 @@ struct ProcessApi::Impl {
         const auto image = [&] {
             return searched ? find_program(m,command) : files.open(application, 0x80000000u, 1, 3);
         }();
-        const bool windows = check_image(*image) != 3;
+        const auto layout = check_image(*image);
+        const bool windows = layout.subsystem != 3;
         const auto creation = Dword(arg(5));
         const auto job_list = listed_jobs(call);
         const auto image_path = files.final_name(*image);
@@ -1201,10 +1200,7 @@ struct ProcessApi::Impl {
             thread = add({{}, child, thread_flags, true});
             std::array<Va, 3> out{process, thread, (Va{id+1} << 32) | id};
             m.write(info, out);
-            if (debugged) {
-                const auto [base,entry] = image_layout(*image);
-                debug_attach(child,id,base,entry,!suspended);
-            }
+            if (debugged) debug_attach(child,id,layout.base,layout.entry,!suspended);
         } catch (...) {
             child->cancel_start();
             children.erase(id);

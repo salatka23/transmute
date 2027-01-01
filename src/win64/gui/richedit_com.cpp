@@ -21,9 +21,9 @@ struct Unlocked {
 
 constexpr std::array<unsigned, std::size_t(Table::count)> slots{19, 50, 21, 3, 9, 5, 15, 68, 58, 62, 55, 12};
 
-const Guid iid_unknown = ole_guid(0), iid_dispatch = ole_guid(0x00020400), iid_rich_ole = ole_guid(0x00020d00),
-           iid_client_site = ole_guid(0x118), iid_window = ole_guid(0x114), iid_inplace = ole_guid(0x119),
-           iid_data = ole_guid(0x10e);
+constexpr Guid iid_unknown = ole_guid(0), iid_dispatch = ole_guid(0x00020400), iid_rich_ole = ole_guid(0x00020d00),
+               iid_client_site = ole_guid(0x118), iid_window = ole_guid(0x114), iid_inplace = ole_guid(0x119),
+               iid_data = ole_guid(0x10e);
 // {01c25500-4268-11d1-883a-3c8b00c10000}
 constexpr Guid iid_document2_old{0x00, 0x55, 0xc2, 0x01, 0x68, 0x42, 0xd1, 0x11,
                                  0x88, 0x3a, 0x3c, 0x8b, 0x00, 0xc1, 0x00, 0x00};

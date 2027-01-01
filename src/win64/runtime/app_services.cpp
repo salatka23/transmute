@@ -62,12 +62,6 @@ constexpr Entry app_entries[]{
 
 constexpr unsigned rpc_ok = 0, rpc_invalid_string_uuid = 1705, rpc_out_of_memory = 14;
 
-std::mutex app_mutex;
-std::mt19937_64& generator() {
-    static std::mt19937_64 engine{std::random_device{}()};
-    return engine;
-}
-
 using Uuid = std::array<std::uint8_t,16>;
 
 // GUID layout: Data1 (LE u32), Data2 (LE u16), Data3 (LE u16), Data4[8].
@@ -145,9 +139,11 @@ std::optional<Va> Runtime::app_api(std::string_view library, std::string_view na
         if (!c.arg(0)) return 1783; // RPC_X_NULL_REF_POINTER
         Uuid u;
         {
-            std::lock_guard lock(app_mutex);
+            static std::mutex uuid_mutex;
+            static std::mt19937_64 generator{std::random_device{}()};
+            std::lock_guard lock(uuid_mutex);
             for (int i = 0; i < 16; i += 8) {
-                const auto r = generator()();
+                const auto r = generator();
                 std::memcpy(u.data()+i,&r,8);
             }
         }
@@ -312,7 +308,8 @@ std::optional<Va> Runtime::app_api(std::string_view library, std::string_view na
         static Va filter = 0;
         Va previous;
         {
-            std::lock_guard lock(app_mutex);
+            static std::mutex filter_mutex;
+            std::lock_guard lock(filter_mutex);
             previous = std::exchange(filter,c.arg(0));
         }
         auto invoke = [&](Va object, unsigned slot) {

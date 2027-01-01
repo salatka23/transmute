@@ -30,7 +30,7 @@ enum : std::int32_t {
 };
 }
 
-inline Guid ole_guid(Word low) {
+constexpr Guid ole_guid(Word low) {
     return {std::uint8_t(low), std::uint8_t(low >> 8), std::uint8_t(low >> 16), std::uint8_t(low >> 24),
             0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
 }

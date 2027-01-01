@@ -65,16 +65,6 @@ Text lower(Text text) {
     return text;
 }
 
-std::mutex extra_mutex;
-std::map<Va,unsigned> thread_locales; // TEB -> LCID
-unsigned search_mode = 0;             // BASE_SEARCH_PATH_* flags
-std::set<Va> open_volume_finds;
-struct ActivationContext { unsigned references = 1; };
-std::map<Va,ActivationContext> contexts;
-Va next_context = 0x7e5b0000;
-std::map<Va,std::vector<Va>> activation_stacks; // TEB -> active contexts
-Va next_cookie = 1;
-
 // The value of a digit in any script, or of a digit in a circle, in brackets
 // or raised, as MAP_FOLDDIGITS reads it; -1 for everything else.
 int digit_value(std::int32_t point) {
@@ -218,6 +208,8 @@ bool Runtime::kernel_extra_export(std::string_view library, std::string_view nam
 
 std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, GuestThread& t) {
     if (std::ranges::find(extra_names,name) == std::end(extra_names)) return std::nullopt;
+    static std::mutex extra_mutex;
+    static unsigned search_mode = 0; // BASE_SEARCH_PATH_* flags
     auto& m = c.memory;
     const bool wide = !name.ends_with('A');
     auto text = [&](Va address) -> Text {
@@ -413,6 +405,7 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
         if (name == "SetSystemTimeAdjustment" || name == "SetSystemTime" || name == "SetLocalTime")
             throw Fail{1314}; // ERROR_PRIVILEGE_NOT_HELD for a standard user
         if (name == "SetThreadLocale" || name == "GetThreadLocale") {
+            static std::map<Va,unsigned> thread_locales; // TEB -> LCID
             const auto teb = t.cpu.gs_base;
             if (name == "GetThreadLocale") {
                 std::lock_guard lock(extra_mutex);
@@ -503,6 +496,7 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
             m.write(c.arg(3),bytes.data(),bytes.size());
             return bytes.size();
         }
+        static std::set<Va> open_volume_finds;
         if (name == "FindFirstVolumeW" || name == "FindFirstVolumeA") {
             if (static_cast<unsigned>(c.arg(1)) < std::size(volume_name)) throw Fail{206}; // FILENAME_EXCED_RANGE
             if (name.back() == 'W') m.write(c.arg(0),volume_name,sizeof(volume_name));
@@ -571,6 +565,11 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
             if (low != ~Va{} && (low > high)) throw Fail{87};
             return 1;
         }
+        struct ActivationContext { unsigned references = 1; };
+        static std::map<Va,ActivationContext> contexts;
+        static Va next_context = 0x7e5b0000;
+        static std::map<Va,std::vector<Va>> activation_stacks; // TEB -> active contexts
+        static Va next_cookie = 1;
         if (name.starts_with("CreateActCtx")) {
             // ACTCTX: cbSize, dwFlags, lpSource. Only one assembly version of
             // each system component exists here, so a context is a token.

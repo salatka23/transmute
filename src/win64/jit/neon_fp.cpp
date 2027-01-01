@@ -694,11 +694,7 @@ bool fp_direct(const Decoded& d) {
     if (!neon_fp(d) || d.mmx() || vector_half(d)) return false;
     const auto op = d.variant & 255;
     if (d.simd_map == 2) return true;
-    if (d.simd_map == 3) {
-        if (d.variant == 0x6640 || d.variant == 0x6641) return true;
-        // FRINTM, P and Z ignore FPCR but cannot report precision.
-        return (d.aux.imm & 4) || !(d.aux.imm & 3) || (d.aux.imm & 8);
-    }
+    if (d.simd_map == 3) return true;
     if (op == 0xc2) {
         // FCMEQ stays quiet for a quiet NaN, where some VEX predicates signal.
         // The constant predicates 11 and 15 compare nothing.
@@ -800,7 +796,13 @@ void emit_fp_direct(Code& a, const Decoded& d, const FpOperands& v) {
         constexpr U scalars[]{0x1e244000,0x1e254000,0x1e24c000,0x1e25c000}; // FRINTN, M, P, Z
         constexpr U vectors[]{0x4e218800,0x4e219800,0x4ea18800,0x4ea19800};
         const bool quiet = d.aux.imm & 8, nearest = (d.aux.imm & 4) || !(d.aux.imm & 3);
-        if (!quiet) return unary(one ? 0x1e274000 : 0x6e219800,v.rd,v.second); // FRINTX
+        if (!quiet) {
+            // FRINTM/P/Z do not report precision. Whether an input is
+            // integral is independent of the rounding direction, so let
+            // FRINTX supply IXC even when we need a different result.
+            unary(one ? 0x1e274000 : 0x6e219800,nearest ? v.rd : t0,v.second);
+            if (nearest) return;
+        }
         return unary((one ? scalars : vectors)[nearest ? 0 : d.aux.imm & 3],v.rd,v.second);
     }
     if (tag & lane_compare) {

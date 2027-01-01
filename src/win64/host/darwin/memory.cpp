@@ -262,7 +262,9 @@ struct Backing {
     // An image whose units still wait for their file bytes. `alias` is a
     // second host mapping of the same flat pages, see Impl::materialize().
     Memory::ImageFill fill;
-    std::vector<bool> pending;
+    // One bit per guest page still missing from the private snapshot.
+    static_assert(Memory::image_unit == 16 * page_size);
+    std::vector<std::uint16_t> pending;
     std::size_t waiting{};
     std::byte* alias{};
 
@@ -428,10 +430,13 @@ struct Memory::Impl {
         try {
             for (auto& [base, segment] : segments)
                 if (segment.storage->flat) {
-                    for (Va a = base; a < segment.end; a += page_size) flat->set(a, 0);
+                    // This owner has no concurrent readers during teardown.
+                    std::memset(flat->table + base / page_size, 0, (segment.end - base) / page_size);
                     flat->fresh(base & ~host_mask, (segment.end + host_mask) & ~host_mask);
                 }
         } catch (...) {
+            // Never hand a partially cleared window to another owner.
+            return;
         }
         segments.clear();
         flat->release();
@@ -454,13 +459,28 @@ struct Memory::Impl {
     // stale zeros. Fill flat pages through the alias: their guest address has
     // no translation before the first allowed access, so nothing can load
     // from it early.
-    void materialize(Backing& store, Va address) {
+    void materialize(Backing& store, Va address, bool probe = false) {
         const auto unit = (address - store.base) / Memory::image_unit;
-        if (!store.pending[unit]) return;
+        auto& missing = store.pending[unit];
+        if (!missing) return;
         const auto offset = unit * Memory::image_unit;
         const auto size = std::min(Memory::image_unit, store.size - offset);
-        store.fill(offset, {(store.alias ? store.alias : store.bytes) + offset, size});
-        store.pending[unit] = false;
+        auto* const dest = store.alias ? store.alias : store.bytes;
+        // A probe pins the exact bytes that were compared even if the PE
+        // file is later modified. Keep the whole unit off the direct paths
+        // until all its pages are ready, including Darwin page neighbors.
+        unsigned wanted = missing;
+        if (probe) wanted &= 1u << ((address - store.base - offset) / page_size);
+        while (wanted) {
+            const auto first = std::countr_zero(wanted);
+            const auto count = std::countr_one(wanted >> first);
+            const auto start = offset + first * page_size;
+            store.fill(start, {dest + start, count * page_size});
+            const auto run = ((1u << count) - 1) << first;
+            missing &= ~run;
+            wanted &= ~run;
+        }
+        if (missing) return;
         if (!--store.waiting) store.filled();
         std::atomic_thread_fence(std::memory_order_release);
         const auto lo = store.base + offset;
@@ -816,9 +836,11 @@ void Memory::map(Va base, std::size_t size, unsigned rights, MappingOrigin origi
     auto* placed = impl_->place(base, size);
     auto backing = std::make_shared<Backing>(base, size, Page{++impl_->epoch, rights, false}, origin,
                                              std::shared_ptr<MemoryView>{}, placed);
-    if (placed)
-        std::memset(impl_->flat->table + base / page_size, backing->fast_bits(rights), size / page_size);
+    const auto bits = backing->fast_bits(rights);
     segments.emplace_hint(next, base, Segment{base + size, std::move(backing)});
+    // Unmapped entries are already clear. In particular a reservation
+    // with no rights need not fault in any of the sparse permission table.
+    if (bits) std::memset(impl_->flat->table + base / page_size, bits, size / page_size);
     impl_->guard_map(base, base + size);
 }
 
@@ -841,17 +863,28 @@ void Memory::map_image(Va base, std::span<const std::uint8_t> rights, std::vecto
     const Page initial{++impl_->epoch, Read | Write, false};
     auto backing = std::make_shared<Backing>(base, size, initial, MappingOrigin::Internal,
                                              std::shared_ptr<MemoryView>{}, placed);
-    for (std::size_t i = 0; i < rights.size(); ++i) backing->pages.get()[i] = {initial.generation, rights[i], false};
-    if ((backing->waiting = static_cast<std::size_t>(std::count(backed.begin(), backed.end(), true)))) {
-        backing->fill = std::move(fill);
-        backing->pending = std::move(backed);
-    }
     auto& store = *segments.emplace_hint(next, base, Segment{base + size, std::move(backing)})->second.storage;
-    if (lazy && store.fill && placed && !(store.alias = Impl::alias(store))) lazy = false;
-    if (!lazy) impl_->materialize(store);
-    // A neighbor in the last host page can already have touched it.
-    else if (store.fill && (size & host_mask)) impl_->materialize(store, base + size - 1);
-    impl_->publish(store, base, base + size);
+    if (lazy && placed && !(store.alias = Impl::alias(store))) lazy = false;
+    if (lazy) store.pending.resize(backed.size());
+    for (std::size_t unit = 0; unit < backed.size(); ++unit) {
+        const auto offset = unit * image_unit;
+        const auto length = std::min(image_unit, size - offset);
+        // A neighbor in the last host page can already have touched it.
+        const bool wait = lazy && backed[unit] && !(length & host_mask);
+        if (wait) {
+            store.pending[unit] = (1u << (length / page_size)) - 1;
+            ++store.waiting;
+        } else if (backed[unit]) {
+            fill(offset, {(store.alias ? store.alias : store.bytes) + offset, length});
+            std::atomic_thread_fence(std::memory_order_release);
+        }
+        for (auto i = offset / page_size; i < (offset + length) / page_size; ++i) {
+            store.pages.get()[i] = {initial.generation, rights[i], false};
+            if (placed && !wait) impl_->flat->set(base + i * page_size, store.fast_bits(rights[i]));
+        }
+    }
+    if (store.waiting) store.fill = std::move(fill);
+    else store.filled();
     auto& guard = impl_->guard;
     if (guard.enabled.load(std::memory_order_relaxed) && base < GuardSpace::span &&
         guard.reserve(base, std::min(base + size, GuardSpace::span)))
@@ -1353,8 +1386,14 @@ Memory::ReadWindow Memory::try_read_window(Va base, std::size_t size) const {
     if (!size || size > page_size - (base & page_mask)) return {};
     std::unique_lock lock(impl_->mutex);
     auto* store = impl_->find(base);
-    if (!store || store->view || (store->page(base).rights & (Guard | WriteWatch | Read)) != Read) return {};
-    if (store->fill) impl_->materialize(*store, base);
+    if (!store || store->view) return {};
+    const auto rights = store->rights_at(base);
+    if ((rights & (Guard | WriteWatch | Read)) != Read) return {};
+    if (store->unfilled(base)) {
+        impl_->materialize(*store, base, (rights & (Execute | Write)) == Execute);
+        if (store->unfilled(base) && store->alias)
+            return {std::move(lock),{store->alias + (base - store->base),size}};
+    }
     return {std::move(lock),{store->bytes + (base - store->base),size}};
 }
 

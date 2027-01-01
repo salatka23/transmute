@@ -532,8 +532,10 @@ struct Stream {
         return ch;
     }
 
-    int get(bool raw = false) {
-        if (!raw && reading && consumed < used && !buffer && !queued && pushed == -1 && !eof) {
+    // A hit only changes private FILE state. A miss consumes nothing,
+    // including the CR of a CRLF split across refills.
+    int buffered_get() {
+        if (reading && consumed < used && !buffer && !queued && pushed == -1 && !eof) {
             const auto ch = static_cast<unsigned char>(storage[consumed]);
             if (!text || (ch != '\r' && ch != 0x1a)) {
                 ++consumed;
@@ -541,6 +543,13 @@ struct Stream {
                 wide_tail = 0;
                 return ch;
             }
+        }
+        return -1;
+    }
+
+    int get(bool raw = false) {
+        if (!raw) {
+            if (const auto ch = buffered_get(); ch >= 0) return ch;
         }
         const auto ch = peek(raw);
         if (ch < 0) return -1;
@@ -810,7 +819,7 @@ struct Streams::Impl {
         return secure ? 0 : dst;
     }
 
-    const Stream* find(Va file) const {
+    Stream* find(Va file) {
         int fd;
         if (const auto found = handles.find(file); found != handles.end()) fd = found->second;
         else {
@@ -820,6 +829,28 @@ struct Streams::Impl {
         }
         const auto entry = descriptors.find(fd);
         return entry == descriptors.end() ? nullptr : &entry->second;
+    }
+
+    // Called with mutex held. ActiveIO owns the entire stream until it
+    // relocks, so check active before reading any of the mutable state.
+    // Refills, flushes, guest buffers and errors use the regular reservation.
+    std::optional<Va> buffered_char(Call& c, bool reading) {
+        auto* s = find(c.arg(reading ? 0 : 1));
+        if (!s || s->active != Stream::Idle || !s->started) return std::nullopt;
+        if (reading) {
+            if (!s->stream_read || !s->readable) return std::nullopt;
+            const auto ch = s->buffered_get();
+            if (ch >= 0) return ch;
+        } else if (s->stream_write && s->writable && !s->reading && !s->queued &&
+                   !s->buffer && s->storage && s->used + 1 < s->capacity) {
+            const auto ch = static_cast<unsigned char>(c.arg(0));
+            if (ch != '\n' || (!s->text && !s->line_flush)) {
+                s->storage[s->used++] = static_cast<char>(ch);
+                s->can_push = false;
+                return ch;
+            }
+        }
+        return std::nullopt;
     }
 
     int available() const {
@@ -1245,6 +1276,22 @@ struct Streams::Impl {
             return result.count;
         }
         if (stream_print(name)) {
+            // Snapshot short lines before any blocking output. Do not
+            // probe another page just to look for the terminator.
+            if (name == "puts") {
+                const auto address = c.arg(0);
+                std::array<char,512> line;
+                const auto size = std::min<Va>(line.size(),page_size - address % page_size);
+                if (const auto* p = direct_span(c.memory,address,size,fast_read)) {
+                    if (const auto* end = static_cast<const std::byte*>(std::memchr(p,0,size))) {
+                        const auto length = std::size_t(end - p);
+                        std::memcpy(line.data(),p,length);
+                        line[length] = '\n';
+                        stream.write({line.data(),length + 1});
+                        return length + 1;
+                    }
+                }
+            }
             const auto index = stdout_print(name) ? 0u : 1u;
             const auto text = name == "puts" ? c.narrow(c.arg(0),1u<<24)+"\n" :
                                               format_guest(c,c.arg(index),index+1,name.starts_with('v'));
@@ -1545,10 +1592,15 @@ Va Streams::descriptor_table(Memory& memory) {
 }
 
 bool Streams::supports(std::string_view name) {
+    return name == "qsort" || name == "qsort_s" || name == "bsearch" || name == "bsearch_s" ||
+           supports_leaf(name);
+}
+
+bool Streams::supports_leaf(std::string_view name) {
     static constexpr std::string_view names[]{
         "fgetc", "getc", "fputc", "putc", "fread", "fwrite", "fgets", "fputs", "ungetc", "fflush",
         "feof", "ferror", "fprintf", "printf", "puts", "_read", "_write", "_errno",
-        "lstrlenA", "lstrlenW", "qsort", "wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW",
+        "lstrlenA", "lstrlenW", "wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW",
         "CharUpperA", "strcpy", "strncat", "__sys_nerr", "__sys_errlist",
         "strerror", "strerror_s", "_wcserror", "_wcserror_s",
         "__doserrno", "_get_doserrno", "_set_doserrno",
@@ -1560,7 +1612,7 @@ bool Streams::supports(std::string_view name) {
         "_get_osfhandle", "_open_osfhandle", "_setmode", "_isatty", "_dup", "_dup2", "_fdopen", "_wfdopen",
         "_getcwd", "_wgetcwd", "_wrename", "_wremove", "_unlink", "_wunlink",
         "clearerr", "transmute.fgetwc", "setvbuf", "vprintf", "vfprintf",
-        "qsort_s", "bsearch", "bsearch_s", "wcsrchr", "_stat64", "_open", "_close", "_lseek",
+        "wcsrchr", "_stat64", "_open", "_close", "_lseek",
         "_fileno", "_filelength", "fopen", "fclose", "fseek", "ftell", "rewind", "rename", "remove"};
     return std::find(std::begin(names), std::end(names), name) != std::end(names) ||
            supports_buffer_format(name) || supports_common_stream_format(name) || scan_entry(name);
@@ -1569,10 +1621,17 @@ bool Streams::supports(std::string_view name) {
 // fputwc and fputws belong to crt_extra.cpp, which converts by the CRT
 // locale and pairs surrogates across calls.
 std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
-    if (!supports(name)) return std::nullopt;
     try {
-        if (auto result = strings(name, c)) return result;
+        const bool reading = name == "fgetc" || name == "getc";
+        const bool byte = reading || name == "fputc" || name == "putc";
+        if (!byte) {
+            if (!supports(name)) return std::nullopt;
+            if (auto result = strings(name, c)) return result;
+        }
         std::unique_lock lock(impl_->mutex);
+        if (byte) {
+            if (const auto hit = impl_->buffered_char(c,reading)) return hit;
+        }
         return impl_->call(lock,name,c,teb);
     } catch (const FileError& e) {
         std::lock_guard lock(impl_->mutex);
