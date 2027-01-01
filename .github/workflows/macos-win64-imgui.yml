@@ -1,0 +1,67 @@
+name: macOS Win64 ImGui
+
+on:
+  push:
+    branches: ['perf/imgui']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-win64-imgui-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  examples:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/ccache
+          key: win64-imgui-ccache-${{ github.run_id }}
+          restore-keys: |
+            win64-imgui-ccache-
+            win64-perf-ccache-
+            win64-ccache-
+      - name: Build transmute-win64
+        run: |
+          test "$(uname -m)" = arm64
+          command -v ninja || brew install ninja
+          command -v ccache || brew install ccache
+          export CCACHE_DIR="$HOME/Library/Caches/ccache" CCACHE_MAXSIZE=500M
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRANSMUTE_DARWIN_WIN64=ON \
+            -DBUILD_TESTING=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
+          cmake --build build --target transmute-win64 -j "$(sysctl -n hw.ncpu)"
+      - name: Fetch native and Windows LLVM-MinGW
+        run: |
+          mkdir -p artifacts/imgui
+          cd artifacts/imgui
+          url=https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "$url-macos-universal.tar.xz" -o native.tar.xz
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "$url-x86_64.zip" -o windows.zip
+          echo 'b4351e7d29b9b0a706802a29e9006b0c617e06608d8d781d521d463c783bf46c  native.tar.xz' | shasum -a 256 -c -
+          echo '3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797  windows.zip' | shasum -a 256 -c -
+          mkdir native
+          tar -xf native.tar.xz --strip-components=1 -C native
+          unzip -q windows.zip
+      - name: Cross-compile Windows x64 examples
+        run: |
+          python3 -B scripts/imgui/examples.py --root artifacts/imgui --toolchain artifacts/imgui/native --arch x86_64
+      - name: Run translated Clang and examples
+        run: |
+          python3 -B scripts/imgui/run.py --root artifacts/imgui --win64 build/transmute-win64 \
+            --toolchain artifacts/imgui/native --guest-toolchain artifacts/imgui/llvm-mingw-20261215-ucrt-x86_64
+      - name: Upload diagnostics and readbacks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win64-imgui
+          path: artifacts/imgui/reports/win64/
+          if-no-files-found: warn
+          retention-days: 7

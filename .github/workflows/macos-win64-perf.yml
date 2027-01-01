@@ -14,7 +14,7 @@ name: macOS Win64 perf
 
 on:
   push:
-    branches: ['perf/**']
+    branches: ['perf/**', '!perf/imgui']
   workflow_dispatch:
     inputs:
       base:
