@@ -2,7 +2,9 @@
 
 #include "fx/loader/pe.hpp"
 
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -10,10 +12,9 @@
 #include <bit>
 #include <cerrno>
 #include <charconv>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
+#include <set>
 #include <utility>
 
 namespace transmute::win64 {
@@ -262,6 +263,7 @@ void PeReader::headers() {
     pages.resize(image_.size_ / page_size);
     std::fill_n(pages.begin(), (h_.size_of_headers + page_size - 1) / page_size, Read);
     auto& segments = image_.contents_->segments;
+    segments.reserve(1 + h_.sections.size());
     segments.push_back({0, file_.first(h_.size_of_headers)});
 
     std::erase_if(h_.sections, [](const auto& s) { return !extent(s); });
@@ -332,7 +334,10 @@ void PeReader::relocations() {
     if (h_.relocs_stripped()) fail("stripped image has a relocation table");
     auto table = bytes(dir.rva, dir.size, "relocation table");
     auto& actions = image_.contents_->relocations;
-    actions.reserve(table.size() / 2);
+    constexpr std::size_t limit = 1u << 24;
+    actions.reserve(std::min(table.size() / 2, limit));
+    Rva lo = 0, hi = 0, prior_end = 0;
+    bool ordered = true;
     while (!table.empty()) {
         if (table.size() < 8) fail("truncated relocation block");
         const auto page = number<Rva>(table);
@@ -348,15 +353,22 @@ void PeReader::relocations() {
             const unsigned width = type == 10 ? 8 : type == 3 ? 4 : 0;
             if (!width) fail("unsupported relocation type " + std::to_string(type));
             const Rva target = page + (item & 0xfff);
-            section(target, width, "relocation target");
-            if (actions.size() >= (1u << 24)) fail("too many relocations");
+            if (target < lo || Va{target} + width > hi) {
+                const auto& s = section(target, width, "relocation target");
+                lo = s.rva;
+                hi = lo + extent(s);
+            }
+            if (actions.size() >= limit) fail("too many relocations");
+            ordered &= target >= prior_end;
+            prior_end = target + width;
             actions.push_back({target, width});
         }
         table = table.subspan(size);
     }
-    // Linkers write this table and the export names in order.
+    // The usual ordered, non-overlapping table needs no second pass.
+    if (ordered) return;
     const auto before = [](auto a, auto b) { return a.rva < b.rva; };
-    if (!std::is_sorted(actions.begin(), actions.end(), before)) std::sort(actions.begin(), actions.end(), before);
+    std::sort(actions.begin(), actions.end(), before);
     for (std::size_t i = 1; i < actions.size(); ++i)
         if (actions[i - 1].rva + actions[i - 1].width > actions[i].rva)
             fail("overlapping relocation targets");
@@ -461,8 +473,18 @@ void PeReader::exports() {
     // Ordinal-only entries sort before the PE name table. Aliases have
     // their own entry even when two names select the same ordinal.
     image_.first_named_ = out.size() - named;
-    for (std::size_t i = 1; i < out.size(); ++i)
-        if (!out[i].name.empty() && out[i - 1].name == out[i].name) fail("duplicate export name");
+    image_.ordinal_base_ = first;
+    bool dense = true;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        dense &= out[i].ordinal == first + i;
+        if (i && !out[i].name.empty() && out[i - 1].name == out[i].name) fail("duplicate export name");
+    }
+    if (!dense) {
+        // Keep the first name in export order for an aliased ordinal.
+        auto& index = image_.ordinal_index_;
+        index.assign(count, UINT32_MAX);
+        for (auto i = out.size(); i-- > 0;) index[out[i].ordinal - first] = static_cast<Rva>(i);
+    }
 }
 
 void PeReader::tls() {
@@ -610,11 +632,17 @@ PeImage PeImage::parse(std::vector<std::uint8_t>&& file) {
 }
 
 PeImage PeImage::load(const std::filesystem::path& path) {
-    const std::unique_ptr<std::FILE, int (*)(std::FILE*)> input(std::fopen(path.string().c_str(), "rb"), std::fclose);
-    if (!input) fail("cannot open " + path.string());
-    const auto length = std::fseek(input.get(), 0, SEEK_END) ? -1 : std::ftell(input.get());
-    if (length <= 0 || static_cast<Va>(length) > max_image) fail("invalid file size for " + path.string());
-    return load(fileno(input.get()), static_cast<std::size_t>(length), {});
+    // Both mmap and pread are positional. In particular, do not seek the
+    // inherited /dev/fd image just to discover its length.
+    struct Input {
+        int fd;
+        ~Input() { if (fd >= 0) close(fd); }
+    } input{open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+    if (input.fd < 0) fail("cannot open " + path.string());
+    struct stat status{};
+    if (fstat(input.fd, &status) || status.st_size <= 0 || static_cast<Va>(status.st_size) > max_image)
+        fail("invalid file size for " + path.string());
+    return load(input.fd, static_cast<std::size_t>(status.st_size), {});
 }
 
 PeImage PeImage::load(int descriptor, std::size_t size, std::shared_ptr<const void> lease) {
@@ -645,9 +673,12 @@ PeImage PeImage::load(int descriptor, std::size_t size, std::shared_ptr<const vo
 
 const PeExport* PeImage::find_export(string_view name, Ordinal ordinal, std::optional<Ordinal> hint) const {
     if (name.empty()) {
-        for (const auto& e : exports_)
-            if (e.ordinal == ordinal) return &e;
-        return nullptr;
+        auto index = ordinal - ordinal_base_;
+        if (!ordinal_index_.empty()) {
+            if (index >= ordinal_index_.size()) return nullptr;
+            index = ordinal_index_[index];
+        }
+        return index < exports_.size() ? &exports_[index] : nullptr;
     }
     if (first_named_ >= exports_.size()) return nullptr;
     if (hint && *hint < exports_.size() - first_named_) {
@@ -707,21 +738,16 @@ void PeImage::bind(Memory& memory, Va base, const ImportResolver& resolve,
 void PeImage::bind_imports(Memory& memory, Va base, const std::function<Va(const PeImport&)>& resolve,
                            const ModuleResolver& eager_delay) const {
     check_base(base, size_);
-    std::map<Rva, Va> patches;
-    std::map<Va, unsigned> pages;
-    auto patch = [&](Rva rva, Va value) {
-        if (!patches.emplace(rva, value).second) fail("duplicate import address");
-        const Va last = (base + rva + 7) & ~(page_size - 1);
-        for (Va page = (base + rva) & ~(page_size - 1); page <= last; page += page_size)
-            pages.try_emplace(page, None);
-    };
+    std::vector<std::pair<Rva, Va>> patches;
+    patches.reserve(imports_.size());
+    std::set<Rva> delay_handles;
     for (const auto& item : imports_) {
         if (item.delayed) {
             if (!eager_delay) continue;
-            if (!patches.contains(item.module_handle_rva)) {
+            if (delay_handles.insert(item.module_handle_rva).second) {
                 const auto handle = eager_delay(item.dll);
                 if (!handle) fail("unresolved delay module " + item.dll);
-                patch(item.module_handle_rva, handle);
+                patches.emplace_back(item.module_handle_rva, handle);
             }
         }
         const auto value = resolve(item);
@@ -729,12 +755,21 @@ void PeImage::bind_imports(Memory& memory, Va base, const std::function<Va(const
             const auto symbol = item.symbol.empty() ? "#" + std::to_string(item.ordinal) : item.symbol;
             fail("unresolved import " + item.dll + "!" + symbol);
         }
-        patch(item.iat_rva, value);
+        patches.emplace_back(item.iat_rva, value);
     }
+    // Keep resolver order, then validate the entire IAT before changing
+    // any rights. A slot can straddle two pages, even in a sorted table.
+    const auto before = [](const auto& a, const auto& b) { return a.first < b.first; };
+    if (!std::is_sorted(patches.begin(), patches.end(), before)) std::sort(patches.begin(), patches.end(), before);
+    std::vector<std::pair<Va, unsigned>> pages;
     Rva end = 0;
     for (const auto& [rva, _] : patches) {
+        if (rva + 8 == end) fail("duplicate import address");
         if (rva < end) fail("overlapping import addresses");
         end = rva + 8;
+        const Va last = (base + end - 1) & ~(page_size - 1);
+        for (Va page = (base + rva) & ~(page_size - 1); page <= last; page += page_size)
+            if (pages.empty() || pages.back().first != page) pages.emplace_back(page, None);
     }
 
     auto changed = pages.begin();
@@ -745,8 +780,9 @@ void PeImage::bind_imports(Memory& memory, Va base, const std::function<Va(const
     try {
         for (; changed != pages.end(); ++changed)
             changed->second = memory.protect(changed->first, page_size, Read | Write);
+        Memory::Batch batch(memory);
         for (const auto& [rva, value] : patches)
-            memory.write(base + rva, value);
+            batch.write(base + rva, &value, sizeof value);
     } catch (...) {
         restore();
         throw;

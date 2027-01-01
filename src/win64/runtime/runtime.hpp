@@ -465,6 +465,7 @@ private:
     std::optional<Va> compat_system_api(std::string_view name, Call& call, GuestThread& thread);
     Va register_service(std::string_view library, std::string_view name, bool unavailable = false);
     bool chain_service(GuestThread& thread, Va pc);
+    static bool continue_callback(GuestThread& thread);
     bool dispatch_hot(GuestThread& thread, const RegisteredService& service);
     void dispatch(GuestThread& thread, const RegisteredService* found = nullptr);
     std::optional<Va> system_api(std::string_view name, Call& call, GuestThread& thread);

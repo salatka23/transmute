@@ -35,8 +35,8 @@ public:
     // The file, or a record that was looked up, was damaged or of another runner.
     bool rejected() const { return rejected_; }
     void save();
-    // After save and worker shutdown, leave the private per-block
-    // allocations to _exit. The cache itself still wipes its key.
+    // After save and worker shutdown, leave private journals and payloads
+    // to _exit. The cache itself still closes the file and wipes its key.
     void prepare_process_exit() noexcept;
 
 private:
@@ -57,7 +57,9 @@ private:
     struct Entry {
         Identity identity;
         Va base;
-        std::uint32_t rva, ordered, length, source_size, word_count, offset;
+        std::uint32_t rva;
+        std::uint16_t ordered, length, source_size, word_count;
+        std::uint32_t offset;
         Key key() const { return {identity,base,rva,ordered!=0}; }
     };
     struct Segment {
@@ -86,7 +88,7 @@ private:
     std::optional<Key> key(Va pc, bool ordered, std::size_t size) const;
     jit::CachedBlockView restore(const Key& key) const;
     // Read the file under the prefix lock unless we already have this snapshot.
-    void open(int directory);
+    void open(int directory, std::uint64_t device);
     bool read_segments();
     void clear_segments();
     std::array<std::byte,32> mac(std::initializer_list<std::span<const std::byte>> parts) const;

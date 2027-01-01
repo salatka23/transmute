@@ -5,6 +5,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <bitset>
 #include <cerrno>
 #include <cstring>
@@ -75,6 +77,32 @@ CodeMapping& mapping() {
     return shared;
 }
 
+// Each call waits until all cores have seen it, whatever the size. Patched
+// branches cluster around the block that they lead to or come from, so take
+// neighbors together. A previous slab can be hundreds of MiB away. Never
+// invalidate that gap. The caller has taken care of the code in `done`.
+void invalidate(std::span<const JitArena::Patch> patches, std::span<const std::byte> done = {}) noexcept {
+    constexpr std::ptrdiff_t gap = 512;
+    std::array<std::byte*,64> sites;
+    std::size_t count = 0;
+    const auto flush = [&] {
+        std::sort(sites.begin(), sites.begin() + static_cast<std::ptrdiff_t>(count));
+        for (std::size_t i = 0; i < count;) {
+            auto *const first = sites[i], *last = first;
+            while (++i < count && sites[i] - last <= gap) last = sites[i];
+            sys_icache_invalidate(first, static_cast<std::size_t>(last - first) + sizeof(std::uint32_t));
+        }
+        count = 0;
+    };
+    for (const auto& patch : patches) {
+        auto* site = static_cast<std::byte*>(patch.site);
+        if (site >= done.data() && site < done.data() + done.size()) continue;
+        sites[count++] = site;
+        if (count == sites.size()) flush();
+    }
+    flush();
+}
+
 } // namespace
 
 JitArena::JitArena(std::size_t capacity) : base_(mapping().allocate(capacity)), capacity_(capacity) {}
@@ -131,46 +159,25 @@ void JitArena::publish_batch(std::span<Publication> blocks, const Planner& plan)
         guarded_ = true;
     }
     const auto patches = plan ? plan() : std::span<const Patch>{};
-    const auto inside = [&](const Patch& patch) {
-        const auto* site = static_cast<const std::byte*>(patch.site);
-        return site >= base_ + first && site < base_ + end;
-    };
-    bool external = false;
     // No calls to guest code, allocation or throwing operations while writable.
     pthread_jit_write_protect_np(0);
     for (const auto& block : blocks)
         std::memcpy(const_cast<void*>(block.entry),block.code.data(),block.code.size());
-    for (const auto& patch : patches) {
+    for (const auto& patch : patches)
         std::atomic_ref(*static_cast<std::uint32_t*>(patch.site)).store(patch.word, std::memory_order_relaxed);
-        external |= !inside(patch);
-    }
     pthread_jit_write_protect_np(1);
     sys_icache_invalidate(base_ + first, end - first);
-    // A previous slab can be hundreds of MiB away. Never invalidate the gap.
-    if (external)
-        for (const auto& patch : patches)
-            if (!inside(patch)) sys_icache_invalidate(patch.site,sizeof(patch.word));
+    invalidate(patches, {base_ + first, end - first});
     used_.store(end, std::memory_order_relaxed);
 }
 
 void JitArena::patch_words(std::span<const Patch> patches) noexcept {
     if (patches.empty()) return;
     pthread_jit_write_protect_np(0);
-    auto* lo = static_cast<std::byte*>(patches[0].site);
-    auto* hi = lo;
-    for (const auto& patch : patches) {
+    for (const auto& patch : patches)
         std::atomic_ref(*static_cast<std::uint32_t*>(patch.site)).store(patch.word, std::memory_order_relaxed);
-        auto* p = static_cast<std::byte*>(patch.site);
-        if (p < lo) lo = p;
-        if (p > hi) hi = p;
-    }
     pthread_jit_write_protect_np(1);
-    const auto span = static_cast<std::size_t>(hi - lo) + sizeof(std::uint32_t);
-    if (patches.size() > 1 && span <= patches.size() * 512) {
-        sys_icache_invalidate(lo, span);
-    } else {
-        for (const auto& patch : patches) sys_icache_invalidate(patch.site, sizeof(patch.word));
-    }
+    invalidate(patches);
 }
 
 } // namespace transmute::win64

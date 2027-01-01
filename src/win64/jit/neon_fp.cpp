@@ -691,19 +691,7 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result, bool un
 } // namespace
 
 bool fp_direct(const Decoded& d) {
-    if (!neon_fp(d) || d.mmx() || vector_half(d)) return false;
-    const auto op = d.variant & 255;
-    if (d.simd_map == 2) return true;
-    if (d.simd_map == 3) return true;
-    if (op == 0xc2) {
-        // FCMEQ stays quiet for a quiet NaN, where some VEX predicates signal.
-        // The constant predicates 11 and 15 compare nothing.
-        const auto predicate = d.aux.imm & (d.vex ? 31 : 7);
-        if ((predicate & 11) == 11) return false;
-        const bool equality = !(predicate & 8) && ((predicate & 3) == 0 || (predicate & 3) == 3);
-        return !(equality && (descriptor(d) & signal_quiet_nan));
-    }
-    return true;
+    return neon_fp(d) && !d.mmx() && !vector_half(d);
 }
 
 FpShape fp_shape(const Decoded& d) {
@@ -713,7 +701,8 @@ FpShape fp_shape(const Decoded& d) {
     s.wide = tag & binary64;
     s.wide_result = tag & change_precision ? !s.wide : s.wide;
     s.fused = tag & fused;
-    s.accumulates = s.fused && !(tag & (scalar | order_132 | order_213 | alternating)) && !(d.variant & 2);
+    if (s.fused && !(tag & (scalar | alternating)) && !(d.variant & 2))
+        s.addend = tag & order_132 ? 1 : tag & order_213 ? 2 : 3;
     s.compares = tag & compare;
     s.reads_first = !(tag & (square_root | to_integer | from_integer | change_precision |
                              round_integral | packed_integer));
@@ -811,6 +800,27 @@ void emit_fp_direct(Code& a, const Decoded& d, const FpOperands& v) {
         const U form = one ? 1u << 28 : 0;
         const U predicate = d.aux.imm & (d.vex ? 15 : 7);
         const U x = v.first, y = v.second;
+        // Even a constant predicate observes exceptional operands. A
+        // signaling equality also needs an ordered test since FCMEQ alone
+        // leaves IOC clear for qNaNs. Exact replay settles any exceptions.
+        const bool signal = tag & signal_quiet_nan;
+        const bool equality = !(predicate & 8) && ((predicate & 3) == 0 || (predicate & 3) == 3);
+        if (one && v.scratch_nzcv && (predicate >= 3 || (signal && equality))) {
+            // FCMP(E) has the desired signaling behavior even for constant
+            // predicates. MI/LS exclude unordered, LT/LE include it.
+            binary(signal ? 0x1e202010 : 0x1e202000,0,x,y);
+            if (predicate == 11) return a.zero_v(v.rd);
+            if (predicate == 15) a.imm(9,~Va{0});
+            else {
+                constexpr U zr = 31, cond[]{0,4,9,6,1,5,8,7,0,11,13,0,1,10,12,0};
+                a.rr(0x5a800000 | ((cond[predicate] ^ 1) << 12),9,zr,zr,wide); // CSETM
+                if (predicate == 8) a.rr(0x5a807000,9,9,zr,wide); // unordered or equal
+                if (predicate == 12) a.csel(9,9,zr,7,wide);      // ordered and not equal
+            }
+            return a.fmov_to_vector(v.rd,9,wide);
+        }
+        if ((predicate & 11) == 11 || (signal && equality))
+            binary((signal ? ge : eq) | form,t0,x,y);
         switch (predicate) {
         case 0: case 4: binary(eq | form,v.rd,x,y); break;
         case 1: case 5: binary(gt | form,v.rd,y,x); break;
@@ -826,16 +836,20 @@ void emit_fp_direct(Code& a, const Decoded& d, const FpOperands& v) {
             a.emit(0x4ea01c00 | (t1 << 16) | (t0 << 5) | v.rd); // ORR, ordered and unequal
             break;
         case 9: case 13: binary(ge | form,v.rd,x,y); break;
+        case 11: case 15: a.zero_v(v.rd); break;
         default: binary(gt | form,v.rd,x,y); break; // 10, 14
         }
-        if ((predicate >= 3 && predicate <= 6) || (predicate >= 8 && predicate <= 10))
+        if ((predicate >= 3 && predicate <= 6) || (predicate >= 8 && predicate <= 10) || predicate == 15) {
             a.emit(0x6e205800 | (v.rd << 5) | v.rd); // MVN
+            if (one) unary(0x1e204000,v.rd,v.rd); // scalar FMOV clears the other lanes
+        }
         return;
     }
     if (tag & minmax) { // BSL selects the second source on equality
         const bool minimum = op == 0x5d;
         binary(0x6ea0e400 | (one ? 1u << 28 : 0),v.rd,minimum ? v.second : v.first,minimum ? v.first : v.second);
         a.emit(0x6e601c00 | (v.second << 16) | (v.first << 5) | v.rd);
+        if (one) unary(0x1e204000,v.rd,v.rd);
         return;
     }
     if (tag & compare) return binary(op == 0x2f ? 0x1e202010 : 0x1e202000,0,v.first,v.second);

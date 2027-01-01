@@ -18,6 +18,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstddef>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -46,6 +47,187 @@ constexpr Dword bad_flags = 1004, invalid = 87, insufficient = 122;
 constexpr View days[]{u"Sunday", u"Monday", u"Tuesday", u"Wednesday", u"Thursday", u"Friday", u"Saturday"};
 constexpr View months[]{u"January", u"February", u"March", u"April", u"May", u"June",
                         u"July", u"August", u"September", u"October", u"November", u"December"};
+
+bool is_ascii_wide(const char16_t* data, std::size_t n) noexcept {
+    std::size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        std::uint64_t w;
+        std::memcpy(&w, data + i, 8);
+        if (w & 0xff80ff80ff80ff80ULL) return false;
+    }
+    for (; i < n; ++i) if (data[i] >= 0x80) return false;
+    return true;
+}
+
+bool is_ascii_narrow(const char* data, std::size_t n) noexcept {
+    std::size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        std::uint64_t w;
+        std::memcpy(&w, data + i, 8);
+        if (w & 0x8080808080808080ULL) return false;
+    }
+    for (; i < n; ++i) if (static_cast<unsigned char>(data[i]) >= 0x80) return false;
+    return true;
+}
+
+// Page-bounded chunked NUL-terminated string reader: avoids per-character
+// memory.read<T> overhead while never probing past a page containing NUL.
+template<class T, std::size_t StackCap>
+bool read_terminated(Memory& memory, Va address, std::size_t limit,
+                     std::array<T, StackCap>& stack, std::basic_string<T>& heap, std::size_t& out_len) {
+    std::size_t total = 0;
+    bool spilled = false;
+    while (total < limit) {
+        const auto cur = address + total * sizeof(T);
+        const auto page_left = (page_size - cur % page_size) / sizeof(T);
+        const auto step = std::max<std::size_t>(1, page_left);
+        if (!spilled) {
+            const auto room = std::min<std::size_t>(StackCap - total, limit - total);
+            const auto cap = total == 0 ? std::min<std::size_t>(room, 128) : room;
+            const auto n = std::min(cap, step);
+            memory.read(cur, stack.data() + total, n * sizeof(T));
+            if (const auto* end = std::char_traits<T>::find(stack.data() + total, n, T{})) {
+                out_len = total + static_cast<std::size_t>(end - (stack.data() + total));
+                return true;
+            }
+            total += n;
+            if (total == StackCap && total < limit) {
+                heap.assign(stack.data(), StackCap);
+                spilled = true;
+            }
+        } else {
+            std::array<T, 256> chunk;
+            const auto n = std::min<std::size_t>({chunk.size(), limit - total, step});
+            memory.read(cur, chunk.data(), n * sizeof(T));
+            if (const auto* end = std::char_traits<T>::find(chunk.data(), n, T{})) {
+                heap.append(chunk.data(), static_cast<std::size_t>(end - chunk.data()));
+                out_len = heap.size();
+                return false;
+            }
+            heap.append(chunk.data(), n);
+            total += n;
+        }
+    }
+    throw std::runtime_error("unterminated guest string");
+}
+
+struct LocaleInput {
+    std::array<char16_t, 512> stack;
+    Text heap;
+    const char16_t* data{};
+    std::size_t size{};
+    bool ascii{};
+
+    View view() const noexcept { return {data, size}; }
+
+    void read(Call& c, unsigned at, bool wide) {
+        constexpr int limit = 1 << 24;
+        const auto ptr = c.arg(at);
+        const auto count = static_cast<int>(c.arg(at + 1));
+        if (!ptr || count > limit) throw FileError(invalid, "invalid locale string");
+        if (wide) {
+            if (count < 0) {
+                const bool on_stack = read_terminated(c.memory, ptr, static_cast<std::size_t>(limit), stack, heap, size);
+                data = on_stack ? stack.data() : heap.data();
+                ascii = is_ascii_wide(data, size);
+                return;
+            }
+            size = static_cast<std::size_t>(count);
+            if (size <= stack.size()) {
+                if (size) c.memory.read(ptr, stack.data(), size * 2);
+                data = stack.data();
+            } else {
+                heap.resize(size);
+                c.memory.read(ptr, heap.data(), size * 2);
+                data = heap.data();
+            }
+            ascii = is_ascii_wide(data, size);
+            return;
+        }
+        if (count < 0) {
+            std::array<char, 512> raw_stack;
+            std::string raw_heap;
+            std::size_t raw_len = 0;
+            const bool on_stack = read_terminated(c.memory, ptr, static_cast<std::size_t>(limit),
+                                                  raw_stack, raw_heap, raw_len);
+            const char* raw_ptr = on_stack ? raw_stack.data() : raw_heap.data();
+            if (is_ascii_narrow(raw_ptr, raw_len)) {
+                size = raw_len;
+                ascii = true;
+                if (size <= stack.size()) {
+                    for (std::size_t i = 0; i < size; ++i) stack[i] = static_cast<unsigned char>(raw_ptr[i]);
+                    data = stack.data();
+                } else {
+                    heap.resize(size);
+                    for (std::size_t i = 0; i < size; ++i) heap[i] = static_cast<unsigned char>(raw_ptr[i]);
+                    data = heap.data();
+                }
+                return;
+            }
+            heap = utf16(std::string_view(raw_ptr, raw_len));
+            data = heap.data();
+            size = heap.size();
+            ascii = false;
+            return;
+        }
+        const auto raw_len = static_cast<std::size_t>(count);
+        if (raw_len <= stack.size()) {
+            std::array<char, 512> raw;
+            if (raw_len) c.memory.read(ptr, raw.data(), raw_len);
+            if (is_ascii_narrow(raw.data(), raw_len)) {
+                for (std::size_t i = 0; i < raw_len; ++i) stack[i] = static_cast<unsigned char>(raw[i]);
+                data = stack.data();
+                size = raw_len;
+                ascii = true;
+                return;
+            }
+            heap = utf16(std::string_view(raw.data(), raw_len));
+        } else {
+            std::string bytes(raw_len, 0);
+            c.memory.read(ptr, bytes.data(), raw_len);
+            if (is_ascii_narrow(bytes.data(), raw_len)) {
+                heap.resize(raw_len);
+                for (std::size_t i = 0; i < raw_len; ++i) heap[i] = static_cast<unsigned char>(bytes[i]);
+                data = heap.data();
+                size = raw_len;
+                ascii = true;
+                return;
+            }
+            heap = utf16(bytes);
+        }
+        data = heap.data();
+        size = heap.size();
+        ascii = false;
+    }
+};
+
+struct LocaleNameAscii {
+    std::array<char, 96> stack;
+    std::string heap;
+    std::string_view sv;
+
+    explicit LocaleNameAscii(View name) {
+        if (name.empty()) { sv = {}; return; }
+        if (name == u"en-US") { sv = "en-US"; return; }
+        if (name.size() < stack.size() && is_ascii_wide(name.data(), name.size())) {
+            for (std::size_t i = 0; i < name.size(); ++i) stack[i] = static_cast<char>(name[i]);
+            stack[name.size()] = '\0';
+            sv = {stack.data(), name.size()};
+            return;
+        }
+        heap = utf8(name);
+        sv = heap;
+    }
+    const char* c_str() const noexcept { return sv.empty() ? "" : sv.data(); }
+};
+
+bool is_turkic_name(std::string_view name) noexcept {
+    if (name.size() < 2) return false;
+    const auto c0 = static_cast<unsigned char>(name[0]) | 32u;
+    const auto c1 = static_cast<unsigned char>(name[1]) | 32u;
+    return ((c0 == 't' && c1 == 'r') || (c0 == 'a' && c1 == 'z')) &&
+           (name.size() == 2 || name[2] == '-' || name[2] == '_');
+}
 
 // An LCID as written: a language alone stays one.
 Dword raw_locale(Dword id) {
@@ -79,14 +261,36 @@ Text bounded_string(Call& c, Va pointer, bool wide, std::size_t limit) {
     return text;
 }
 
-Dword locale_name(Call& call, Va pointer) {
-    if (!pointer) return en_us;
-    const auto name = fold_case(bounded_string(call, pointer, true, 84));
+View read_folded_locale_name(Call& call, Va pointer, std::array<char16_t, 85>& stack, Text& heap) {
+    std::size_t len = 0;
+    try {
+        (void)read_terminated(call.memory, pointer, 85, stack, heap, len);
+    } catch (const MemoryFault&) { throw FileError(998, "inaccessible locale string"); }
+    catch (const std::runtime_error&) { throw FileError(invalid, "unterminated locale string"); }
+    for (std::size_t i = 0; i < len; ++i) {
+        auto ch = stack[i];
+        if (ch >= 0x80) {
+            heap = fold_case(View(stack.data(), len));
+            return heap;
+        }
+        if (ch >= u'A' && ch <= u'Z') stack[i] = static_cast<char16_t>(ch + 32);
+    }
+    return View(stack.data(), len);
+}
+
+Dword resolve_locale_name(View name) {
     if (name.empty()) return invariant;
     if (name == u"en-us" || name == u"!x-sys-default-locale") return en_us;
     if (name == u"en") return neutral;
     if (const auto other = locales::find(name)) return other;
     throw FileError(invalid, "unsupported guest locale name");
+}
+
+Dword locale_name(Call& call, Va pointer) {
+    if (!pointer) return en_us;
+    std::array<char16_t, 85> stack;
+    Text heap;
+    return resolve_locale_name(read_folded_locale_name(call, pointer, stack, heap));
 }
 
 View name_for(Dword id, Dword flags) {
@@ -105,15 +309,49 @@ void check_output(Va output, int capacity, std::size_t needed) {
 Va output_string(Call& c, Va output, int capacity, bool wide, View value) {
     // All these APIs return a size including NUL. The A forms count bytes
     // and the W/Ex forms count UTF-16 code units, even for size-only calls.
-    const std::string bytes = wide ? std::string{} : utf8(value);
-    const auto count = (wide ? value.size() : bytes.size()) + 1;
-    check_output(output, capacity, count);
-    if (capacity) {
-        if (wide) {
-            const Text terminated(value);
-            c.memory.write(output, terminated.c_str(), count * 2);
-        } else c.memory.write(output, bytes.c_str(), count);
+    if (wide) {
+        const auto count = value.size() + 1;
+        check_output(output, capacity, count);
+        if (capacity) {
+            if (count <= 256) {
+                std::array<char16_t, 256> buf;
+                if (!value.empty()) std::memcpy(buf.data(), value.data(), value.size() * 2);
+                buf[value.size()] = 0;
+                c.memory.write(output, buf.data(), count * 2);
+            } else {
+                c.memory.check_write(output, count * 2);
+                c.memory.write(output, value.data(), value.size() * 2);
+                c.memory.write<char16_t>(output + value.size() * 2, 0);
+            }
+        }
+        return count;
     }
+    if (is_ascii_wide(value.data(), value.size())) {
+        const auto count = value.size() + 1;
+        check_output(output, capacity, count);
+        if (capacity) {
+            if (count <= 256) {
+                std::array<char, 256> buf;
+                for (std::size_t i = 0; i < value.size(); ++i) buf[i] = static_cast<char>(value[i]);
+                buf[value.size()] = '\0';
+                c.memory.write(output, buf.data(), count);
+            } else {
+                c.memory.check_write(output, count);
+                std::array<char, 256> buf;
+                for (std::size_t pos = 0; pos < value.size(); pos += buf.size()) {
+                    const auto chunk = std::min(buf.size(), value.size() - pos);
+                    for (std::size_t i = 0; i < chunk; ++i) buf[i] = static_cast<char>(value[pos + i]);
+                    c.memory.write(output + pos, buf.data(), chunk);
+                }
+                c.memory.write<char>(output + value.size(), '\0');
+            }
+        }
+        return count;
+    }
+    const std::string bytes = utf8(value);
+    const auto count = bytes.size() + 1;
+    check_output(output, capacity, count);
+    if (capacity) c.memory.write(output, bytes.c_str(), count);
     return count;
 }
 
@@ -680,11 +918,6 @@ Va sort_key(Call& c, bool wide, std::string_view locale, Dword flags) {
     return result.size();
 }
 
-bool turkic(CFLocaleRef locale) {
-    const auto language = static_cast<CFStringRef>(CFLocaleGetValue(locale,kCFLocaleLanguageCode));
-    return language && (CFEqual(language,CFSTR("tr")) || CFEqual(language,CFSTR("az")));
-}
-
 // One character becomes one character: \u00df stays when made upper case.
 void change_case(Text& text, bool upper, bool dotted) {
     for (std::size_t i = 0; i < text.size(); ++i) {
@@ -702,7 +935,7 @@ void change_case(Text& text, bool upper, bool dotted) {
     }
 }
 
-Va map_string(Call& c, bool wide, CFLocaleRef locale, Dword flags) {
+Va map_string(Call& c, bool wide, Dword id, const LocaleNameAscii& sort_name, Dword flags) {
     constexpr Dword lower=0x100, upper=0x200, reverse=0x800, hiragana=0x100000, katakana=0x200000;
     constexpr Dword half=0x400000, full=0x800000, linguistic=0x1000000, accents=2, symbols=4;
     const auto which = flags & (lower|upper);
@@ -715,7 +948,67 @@ Va map_string(Call& c, bool wide, CFLocaleRef locale, Dword flags) {
         ((flags & (symbols|accents)) && (flags & ~(symbols|accents|reverse))) ||
         ((flags & linguistic) && !which) || ((flags & hiragana) && (flags & katakana)) ||
         ((flags & half) && (flags & full))) throw FileError(bad_flags,"invalid mapping flags");
-    auto text = read_text(c,2,wide);
+    LocaleInput input;
+    input.read(c, 2, wide);
+    const bool dotted = (flags & linguistic) && is_turkic_name(sort_name.sv);
+    // Zero-allocation ASCII fast path: skips CFLocaleCreate, CFStringCreateMutable,
+    // and heap buffers for the dominant LCMAP_LOWERCASE / LCMAP_UPPERCASE calls.
+    if (input.ascii && !dotted && !(flags & (accents | half | full | symbols)) &&
+        which != (lower | upper) && (wide || !(flags & reverse))) {
+        const auto in = input.view();
+        const auto out_len = in.size() + (count < 0 ? 1u : 0u);
+        check_output(dst, capacity, out_len);
+        if (!capacity || !out_len) return out_len;
+        const bool to_lower = which == lower;
+        const bool to_upper = which == upper;
+        const bool do_rev = (flags & reverse) != 0;
+        if (wide) {
+            auto transform_unit = [&](char16_t ch) noexcept -> char16_t {
+                if (to_lower) { if (ch >= u'A' && ch <= u'Z') ch = static_cast<char16_t>(ch + 32); }
+                else if (to_upper) { if (ch >= u'a' && ch <= u'z') ch = static_cast<char16_t>(ch - 32); }
+                if (do_rev) ch = __builtin_bswap16(ch);
+                return ch;
+            };
+            if (out_len <= 512) {
+                std::array<char16_t, 512> out;
+                for (std::size_t i = 0; i < in.size(); ++i) out[i] = transform_unit(in[i]);
+                if (count < 0) out[in.size()] = 0;
+                c.memory.write(dst, out.data(), out_len * 2);
+            } else {
+                c.memory.check_write(dst, out_len * 2);
+                std::array<char16_t, 512> out;
+                for (std::size_t pos = 0; pos < in.size(); pos += out.size()) {
+                    const auto chunk = std::min(out.size(), in.size() - pos);
+                    for (std::size_t i = 0; i < chunk; ++i) out[i] = transform_unit(in[pos + i]);
+                    c.memory.write(dst + pos * 2, out.data(), chunk * 2);
+                }
+                if (count < 0) c.memory.write<char16_t>(dst + in.size() * 2, 0);
+            }
+            return out_len;
+        }
+        auto transform_byte = [&](char16_t ch) noexcept -> char {
+            if (to_lower) { if (ch >= u'A' && ch <= u'Z') ch = static_cast<char16_t>(ch + 32); }
+            else if (to_upper) { if (ch >= u'a' && ch <= u'z') ch = static_cast<char16_t>(ch - 32); }
+            return static_cast<char>(ch);
+        };
+        if (out_len <= 512) {
+            std::array<char, 512> out;
+            for (std::size_t i = 0; i < in.size(); ++i) out[i] = transform_byte(in[i]);
+            if (count < 0) out[in.size()] = '\0';
+            c.memory.write(dst, out.data(), out_len);
+        } else {
+            c.memory.check_write(dst, out_len);
+            std::array<char, 512> out;
+            for (std::size_t pos = 0; pos < in.size(); pos += out.size()) {
+                const auto chunk = std::min(out.size(), in.size() - pos);
+                for (std::size_t i = 0; i < chunk; ++i) out[i] = transform_byte(in[pos + i]);
+                c.memory.write(dst + pos, out.data(), chunk);
+            }
+            if (count < 0) c.memory.write<char>(dst + in.size(), '\0');
+        }
+        return out_len;
+    }
+    Text text = input.data == input.heap.data() ? std::move(input.heap) : Text(input.view());
     if (flags & symbols) std::erase_if(text,symbol);
     if (flags & full) text = change_width(text,true);
     if (flags & hiragana)
@@ -723,13 +1016,21 @@ Va map_string(Call& c, bool wide, CFLocaleRef locale, Dword flags) {
     if (flags & katakana)
         for (auto& ch : text) if ((ch >= 0x3041 && ch <= 0x3096) || ch == 0x309d || ch == 0x309e) ch += 0x60;
     if (flags & half) text = change_width(text,false);
-    auto mapped = local_string(text);
-    if (flags & accents) transform(mapped.get(),kCFStringTransformStripCombiningMarks);
-    if (which == (lower|upper)) CFStringCapitalize(mapped.get(),locale);
-    text.resize(CFStringGetLength(mapped.get()));
-    if (!text.empty()) CFStringGetCharacters(mapped.get(),CFRangeMake(0,text.size()),
-                                             reinterpret_cast<UniChar*>(text.data()));
-    if (which == lower || which == upper) change_case(text,which == upper,(flags & linguistic) && turkic(locale));
+    if ((flags & accents) || which == (lower|upper)) {
+        auto mapped = local_string(text);
+        if (flags & accents) transform(mapped.get(),kCFStringTransformStripCombiningMarks);
+        if (which == (lower|upper)) {
+            const auto host = CFStringCreateWithCString(nullptr,sort_name.c_str(),kCFStringEncodingUTF8);
+            LocalLocale locale(CFLocaleCreate(nullptr,id == invariant ? CFSTR("en_US_POSIX") : host),CFRelease);
+            CFRelease(host);
+            if (!locale) throw FileError(8,"cannot allocate guest locale");
+            CFStringCapitalize(mapped.get(),locale.get());
+        }
+        text.resize(CFStringGetLength(mapped.get()));
+        if (!text.empty()) CFStringGetCharacters(mapped.get(),CFRangeMake(0,text.size()),
+                                                 reinterpret_cast<UniChar*>(text.data()));
+    }
+    if (which == lower || which == upper) change_case(text,which == upper,dotted);
     if (flags & reverse) for (auto& ch : text) ch = __builtin_bswap16(ch);
     if (count < 0) text += u'\0';
     if (wide) {
@@ -791,27 +1092,140 @@ Va find_string(Call& c, CFLocaleRef locale, Dword flags) {
     return first;
 }
 
+// Zero-allocation ASCII word/string sort matching collation::compare_plain bit-for-bit.
+int compare_ascii_fast(View a, View b, Dword flags) {
+    static constexpr auto weights = [] {
+        constexpr View syms = u" \t\n\v\f\r!\"#$%&()*,./:;?@[\\]^_`{|}~+<=>";
+        std::array<std::uint8_t, 128> all{};
+        for (std::size_t i = 0; i < syms.size(); ++i) all[syms[i]] = static_cast<std::uint8_t>(0x80 + i);
+        for (unsigned i = 0; i < 10; ++i) all['0' + i] = static_cast<std::uint8_t>(0xb0 + i);
+        for (unsigned i = 0; i < 26; ++i) all['a' + i] = all['A' + i] = static_cast<std::uint8_t>(0xc0 + i);
+        return all;
+    }();
+    static constexpr auto asides = [] {
+        std::array<std::uint8_t, 128> all{};
+        for (unsigned ch = 1; ch < 0x20; ++ch) {
+            if (ch < 9 || ch > 13) all[ch] = static_cast<std::uint8_t>(ch + 2);
+        }
+        all[0x7f] = 0x22;
+        all['\''] = 0x50;
+        all['-'] = 0x60;
+        return all;
+    }();
+
+    // Skip identical ASCII prefix: both sides emit identical weights, case, and specials.
+    const auto min_len = std::min(a.size(), b.size());
+    std::size_t prefix = 0;
+    while (prefix + 4 <= min_len) {
+        std::uint64_t wa, wb;
+        std::memcpy(&wa, a.data() + prefix, 8);
+        std::memcpy(&wb, b.data() + prefix, 8);
+        if (wa != wb) break;
+        prefix += 4;
+    }
+    while (prefix < min_len && a[prefix] == b[prefix]) ++prefix;
+    a.remove_prefix(prefix);
+    b.remove_prefix(prefix);
+
+    struct Aside {
+        std::size_t position{};
+        std::uint8_t weight{};
+        bool operator==(const Aside&) const = default;
+    };
+    struct Reader {
+        View text;
+        Dword flags;
+        std::size_t at{}, kept{}, special_len{};
+        std::array<Aside, 64> special_buf;
+        std::vector<Aside> special_heap;
+
+        Reader(View t, Dword f) noexcept : text(t), flags(f) {}
+
+        void push_aside(std::size_t pos, std::uint8_t w) {
+            if (special_heap.empty() && special_len < special_buf.size()) {
+                special_buf[special_len++] = {pos, w};
+                return;
+            }
+            if (special_heap.empty()) {
+                special_heap.assign(special_buf.begin(), special_buf.end());
+            }
+            special_heap.push_back({pos, w});
+            special_len = special_heap.size();
+        }
+        const Aside* specials() const noexcept {
+            return special_heap.empty() ? special_buf.data() : special_heap.data();
+        }
+        unsigned next(bool& upper) {
+            while (at < text.size()) {
+                const auto ch = text[at++];
+                if (!ch) continue;
+                unsigned weight = weights[ch];
+                if (weight < 0xb0 && (flags & collation::ignore_symbols)) continue;
+                if (!weight) {
+                    weight = asides[ch];
+                    if (!(flags & collation::string_sort)) {
+                        push_aside(kept, static_cast<std::uint8_t>(weight));
+                        continue;
+                    }
+                }
+                ++kept;
+                upper = ch >= u'A' && ch <= u'Z';
+                return weight;
+            }
+            return 0;
+        }
+    };
+    Reader left{a, flags}, right{b, flags};
+    int by_case = 0;
+    for (;;) {
+        bool upper_left = false, upper_right = false;
+        const auto x = left.next(upper_left), y = right.next(upper_right);
+        if (x != y) return x < y ? -1 : 1;
+        if (!x) break;
+        if (!by_case) by_case = int(upper_left) - int(upper_right);
+    }
+    if (by_case && !(flags & (collation::ignore_case | collation::linguistic_ignore_case))) return by_case;
+    const auto common = std::min(left.special_len, right.special_len);
+    const auto* ls = left.specials();
+    const auto* rs = right.specials();
+    for (std::size_t i = 0; i < common; ++i) {
+        const auto &x = ls[i], &y = rs[i];
+        if (x == y) continue;
+        return x.position != y.position ? (x.position < y.position ? -1 : 1) : x.weight < y.weight ? -1 : 1;
+    }
+    return int(left.special_len > common) - int(right.special_len > common);
+}
+
 Va compare_strings(Call& c, bool wide, std::string_view locale, Dword flags) {
     if ((flags & ~collation::all_flags) || (!wide && (flags & collation::digits_as_numbers)))
         throw FileError(bad_flags,"unsupported comparison flags");
     // A count may reach past the memory of a string whose difference comes
     // before that.
     bool complete = true;
-    auto read = [&](unsigned at) {
-        try { return read_text(c,at,wide); }
+    auto read = [&](unsigned at, LocaleInput& out) {
+        try { out.read(c, at, wide); }
         catch (const MemoryFault&) {
             if (!wide || static_cast<int>(c.arg(at+1)) < 0) throw;
-            Text text;
+            out.heap.clear();
             try {
-                for (auto address = c.arg(at);; address += 2) text += c.memory.read<char16_t>(address);
+                for (auto address = c.arg(at);; address += 2) out.heap += c.memory.read<char16_t>(address);
             } catch (const MemoryFault&) {}
-            if (text.empty()) throw;
+            if (out.heap.empty()) throw;
+            out.data = out.heap.data();
+            out.size = out.heap.size();
+            out.ascii = is_ascii_wide(out.data, out.size);
             complete = false;
-            return text;
         }
     };
-    const auto a = read(2), b = read(4);
-    const auto order = collation::compare(a,b,flags,locale);
+    LocaleInput a, b;
+    read(2, a);
+    read(4, b);
+    const auto va = a.view(), vb = b.view();
+    int order;
+    if (va == vb) order = 0;
+    else if (a.ascii && b.ascii && !(flags & (collation::digits_as_numbers | collation::linguistic_casing)))
+        order = compare_ascii_fast(va, vb, flags);
+    else order = collation::compare(va, vb, flags, locale);
     if (!order && !complete) throw FileError(998,"inaccessible comparison string");
     return order < 0 ? 1 : order > 0 ? 3 : 2;
 }
@@ -896,9 +1310,7 @@ Va preferred_languages(Call& c, bool thread, bool system) {
         c.memory.write(c.arg(3), static_cast<Dword>(list.size()));
         throw FileError(insufficient, "language buffer too small");
     }
-    if (c.arg(2))
-        for (std::size_t i = 0; i < list.size(); ++i)
-            c.memory.write(c.arg(2) + i * 2, static_cast<std::uint16_t>(list[i]));
+    if (c.arg(2)) c.memory.write(c.arg(2), list.data(), list.size() * 2);
     c.memory.write(c.arg(1), Dword{1});
     c.memory.write(c.arg(3), static_cast<Dword>(list.size()));
     return 1;
@@ -913,8 +1325,29 @@ Va locale_info(Call& c, Dword id, bool wide) {
     if (!(flags & return_number)) {
         if (!wide && capacity > 0 && output) {
             // The narrow form fills even a buffer that is too short.
-            const auto text = utf8(field.text);
-            if (text.size() >= static_cast<std::size_t>(capacity)) c.memory.write(output, text.data(), capacity);
+            if (is_ascii_wide(field.text.data(), field.text.size())) {
+                if (field.text.size() >= static_cast<std::size_t>(capacity)) {
+                    const auto n = static_cast<std::size_t>(capacity);
+                    if (n <= 256) {
+                        std::array<char, 256> buf;
+                        for (std::size_t i = 0; i < n; ++i) buf[i] = static_cast<char>(field.text[i]);
+                        c.memory.write(output, buf.data(), n);
+                    } else {
+                        std::string text(n, '\0');
+                        for (std::size_t i = 0; i < n; ++i) text[i] = static_cast<char>(field.text[i]);
+                        c.memory.write(output, text.data(), n);
+                    }
+                    throw FileError(insufficient, "short locale buffer");
+                }
+            } else {
+                const auto text = utf8(field.text);
+                if (text.size() >= static_cast<std::size_t>(capacity)) {
+                    c.memory.write(output, text.data(), capacity);
+                    throw FileError(insufficient, "short locale buffer");
+                }
+                c.memory.write(output, text.c_str(), text.size() + 1);
+                return text.size() + 1;
+            }
         }
         return output_string(c, output, capacity, wide, field.text);
     }
@@ -985,22 +1418,22 @@ std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
             const bool independent = name == "LCMapStringEx" && !(flags & 0x700);
             const auto id = independent ? en_us :
                             extended ? locale_name(c,c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
-            const auto sort_name = utf8(name_for(id,0));
-            if (name.starts_with("CompareString")) return compare_strings(c,wide,sort_name,flags);
-            if (flags & 0x400) return sort_key(c,wide,sort_name,flags);
-            const auto host = CFStringCreateWithCString(nullptr,sort_name.c_str(),kCFStringEncodingUTF8);
-            LocalLocale locale(CFLocaleCreate(nullptr,id == invariant ? CFSTR("en_US_POSIX") : host),CFRelease);
-            CFRelease(host);
-            if (!locale) throw FileError(8,"cannot allocate guest locale");
-            return map_string(c,wide,locale.get(),flags);
+            const LocaleNameAscii sort_name(name_for(id, 0));
+            if (name.starts_with("CompareString")) return compare_strings(c,wide,sort_name.sv,flags);
+            if (flags & 0x400) return sort_key(c,wide,sort_name.sv,flags);
+            return map_string(c,wide,id,sort_name,flags);
         }
         if (name.starts_with("GetLocaleInfo")) {
             const auto id = extended ? locale_name(c, c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
             return locale_info(c, id, wide);
         }
         if (name == "IsValidLocaleName") {
-            if (!c.arg(0) || fold_case(bounded_string(c, c.arg(0), true, 84)).starts_with(u'!')) return 0;
-            return locale_name(c, c.arg(0)) != 0;
+            if (!c.arg(0)) return 0;
+            std::array<char16_t, 85> stack;
+            std::u16string heap;
+            const auto folded = read_folded_locale_name(c, c.arg(0), stack, heap);
+            if (folded.starts_with(u'!')) return 0;
+            return resolve_locale_name(folded) != 0;
         }
         if (name == "IsValidLocale") {
             const auto id = static_cast<Dword>(c.arg(0));

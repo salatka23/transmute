@@ -42,7 +42,9 @@ public:
         used = end;
     }
 };
-using Bytes = Record<128>;
+// The fixed FILE_ALL_INFORMATION fields plus a conventional MAX_PATH
+// name fit without allocating. Longer names still use the dynamic buffer.
+using Bytes = Record<100 + 2*260>;
 
 template<class T>
 void put(auto& buffer, std::size_t offset, T value) {
@@ -256,19 +258,28 @@ Va directory(Files& files, OpenFile& object, Call& c, Va output, Dword size, Dwo
         }
         object.state->next = 0;
     }
+    const auto& entries = *object.state->entries;
     auto next = object.state->next;
-    if (next == object.state->entries->size()) throw Status{no_more};
+    if (next == entries.size()) throw Status{no_more};
+    // Size this batch before encoding it, so a large directory needs only
+    // one allocation and no copies as the output grows. Keep the final
+    // record unpadded and advance the shared cursor only after the write.
+    std::size_t bytes = 0;
+    const auto limit = std::min(size,1u << 20);
+    for (; next < entries.size(); ++next) {
+        const auto end = ((bytes+7) & ~std::size_t{7}) + header + entries[next].name.size()*2;
+        if (end > limit || (single && bytes)) break;
+        bytes = end;
+    }
+    if (!bytes) throw Status{overflow};
     Record<4096> result;
-    std::size_t last = 0;
-    for (; next < object.state->entries->size(); ++next) {
-        const auto& info = (*object.state->entries)[next];
-        const auto offset = (result.size()+7) & ~std::size_t{7};
+    result.resize(bytes);
+    std::size_t offset = 0;
+    for (auto i = object.state->next; i < next; ++i) {
+        const auto& info = entries[i];
         const auto length = info.name.size()*2;
-        const auto end = offset + header + length;
-        if (end > size || end > (1u << 20) || (single && offset)) break;
-        result.resize(end);
-        if (offset) put(result, last, static_cast<Dword>(offset-last));
-        last = offset;
+        const auto stride = (header + length + 7) & ~std::size_t{7};
+        if (i+1 < next) put(result,offset,static_cast<Dword>(stride));
         if (kind == 12) put(result, offset+8, static_cast<Dword>(length));
         else {
             times(result, offset+8, info);
@@ -280,8 +291,8 @@ Va directory(Files& files, OpenFile& object, Call& c, Va output, Dword size, Dwo
             if (kind == 60) put(result,offset+72,info.index);
         }
         std::memcpy(result.data()+offset+header, info.name.data(), length);
+        offset += stride;
     }
-    if (!result.size()) throw Status{overflow};
     c.memory.write(output,result.data(),result.size());
     object.state->next = next;
     return result.size();

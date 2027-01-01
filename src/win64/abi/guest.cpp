@@ -113,19 +113,7 @@ Va GuestThread::invoke(Va address, std::span<const Va> arguments, bool nested, c
         ~RestoreBridge() { thread.bridge=previous; }
     } restore{*this,bridge};
     if (nested) { ++callbacks; bridge=&frame; }
-    for (;;) {
-        try {
-            run_until_return();
-            break;
-        } catch (const GuestTransfer& resume) {
-            // Guest stacks grow down. Pop nested ABI bridges until the
-            // continuation belongs to this invocation.
-            // RSP sp+8 is this frame's own return to the host.
-            if (resume.context.gpr[Rsp] > sp + 8) throw;
-            cpu = resume.context;
-        }
-    }
-    Va value = cpu.gpr[Rax];
+    Va value = enter(cpu);
     if (layout && layout->result_bytes) {
         value = 0;
         std::memcpy(&value, cpu.xmm[0], layout->result_bytes);
@@ -146,13 +134,17 @@ Cpu GuestThread::entry_context(Va address, std::span<const Va> arguments) const 
 }
 
 Va GuestThread::enter(const Cpu& context) {
-    cpu = context;
+    // A prepared callback already has its arguments and frame in place.
+    if (&context != &cpu) cpu = context;
     const auto sp = context.gpr[Rsp];
     for (;;) {
         try {
             run_until_return();
             return cpu.gpr[Rax];
         } catch (const GuestTransfer& resume) {
+            // Guest stacks grow down. Pop nested ABI bridges until the
+            // continuation belongs to this invocation. RSP sp+8 is this
+            // frame's own return to the host.
             if (resume.context.gpr[Rsp] > sp + 8) throw;
             cpu = resume.context;
         }

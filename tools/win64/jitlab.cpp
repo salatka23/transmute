@@ -1174,7 +1174,8 @@ enum class DispatchProbe { Empty, First, Second, Service };
 DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t> all_words,
                             bool force_checked, Entered entered = Entered::Standalone,
                             Alias alias = Alias::None, Va hop_limit = 1024, bool patch = true,
-                            DispatchProbe probe = DispatchProbe::Empty) {
+                            DispatchProbe probe = DispatchProbe::Empty,
+                            std::span<const std::uint32_t> continuation = {}, Va continuation_pc = 0) {
     DiffResult res{};
     const bool linked = entered != Entered::Standalone;
     std::vector<std::uint32_t> words(all_words.begin(), all_words.end());
@@ -1183,10 +1184,18 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
         const auto block = jit::linked_block(all_words);
         fault_sites = block.faults;
         words.assign(block.code.begin(), block.code.end());
-        const std::size_t to = entered == Entered::Linked ? jit::guard_words * 4 : 0;
+        const auto next = (words.size() + jit::guard_words) * 4;
+        if (!continuation.empty()) {
+            const auto tail = jit::linked_block(continuation);
+            if (!tail.faults.empty()) throw std::logic_error("guarded test continuation");
+            words.insert(words.end(),tail.code.begin(),tail.code.end());
+        }
         words[jit::guard_index_word] |= 1u << 5; // direct_revisions[1]
         for (const auto& exit : block.exits) {
-            if (!patch || exit.target != kGuestCodeBase) continue;
+            if (!patch) continue;
+            std::size_t to = entered == Entered::Linked ? jit::guard_words * 4 : 0;
+            if (!continuation.empty() && exit.target == continuation_pc) to = next;
+            else if (exit.target != kGuestCodeBase) continue;
             const auto branch = [&](std::size_t at, std::uint32_t op, std::uint32_t mask, unsigned shift) {
                 const auto distance = (static_cast<std::int64_t>(to) - static_cast<std::int64_t>(at)) / 4;
                 words[at / 4] = op | ((static_cast<std::uint32_t>(distance) & mask) << shift);
@@ -1662,10 +1671,12 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
             res.detail = "fault ref=" + expected + " jit=" + got;
             return res;
         }
-        for (auto* memory : {&mem_jit, &mem_ref}) { // the comparison reads all pages
-            memory->protect(kGuestStackBase, kGuestStackSize, Read | Write);
-            memory->protect(kGuestDataBase, kGuestDataSize, Read | Write);
-        }
+    }
+    // The comparison reads all pages, including protected pages which a
+    // successful masked transfer was required to leave alone.
+    for (auto* memory : {&mem_jit, &mem_ref}) {
+        memory->protect(kGuestStackBase, kGuestStackSize, Read | Write);
+        memory->protect(kGuestDataBase, kGuestDataSize, Read | Write);
     }
 
     const std::string mismatch = compare_state(cpu_ref, cpu_box->cpu, mem_ref, mem_jit);
@@ -1817,7 +1828,7 @@ std::vector<CorpusCase> build_corpus() {
 
     c.push_back({
         "int_branchy_loop", "int_alu",
-        "Self-looping ADD/ADD/SUB/JNE (16 iterations; exercises lower_loop in plain mode)",
+        "Self-looping ADD/ADD/SUB/JNE (16 iterations with a patched back edge in linked mode)",
         {
             0x48, 0x01, 0xd0,                   // add rax, rdx
             0x48, 0x83, 0xc2, 0x05,             // add rdx, 5
@@ -2201,8 +2212,11 @@ ModeReport analyze_mode(const CorpusCase& tc, std::span<const Decoded> decoded,
     rep.metrics.linked_hot_words = lhot;
     rep.metrics.linked_cold_words = lcold;
     rep.metrics.linked_total_words = lhot + lcold;
-    rep.metrics.lowered_as_loop =
-        !rep.words.empty() && rep.words[0] == 0xa9ba7bfdu; // Loop::compile prologue
+    // Both the general emitter and Loop::compile can emit a local back edge.
+    rep.metrics.lowered_as_loop = decoded.back().op == Op::Jcc && decoded.back().dst.imm == decoded.front().rip &&
+        std::ranges::any_of(std::span(rep.words).first(hot), [](std::uint32_t w) {
+            return (w & 0xff800010u) == 0x54800000u; // B.cond with a negative displacement
+        });
     rep.metrics.helpers = count_helpers(rep.words);
     rep.metrics.code_hash = hash_normalized_a64(rep.words, kGuestCodeBase);
 
@@ -2835,13 +2849,97 @@ bool check_emitter_sequences() {
     check("660f3a20c107660f3a14c40f660fc4c203660fc5c003"); // PINSRB/W, PEXTRB/W
     check("66480f3a22c10166490f3a16c201"); // PINSRQ then PEXTRQ to an unpinned register
     check("f20f104601f20f114703", {}, -1, true); // unaligned MOVSD, both directions
+    check("48014603480fbf4e05488b56074889570b", {}, -1, true); // misaligned RMW, signed and unsigned reads
+    for (const bool high : {false,true}) {
+        const auto selected = [high](Cpu& cpu, Memory& mem) {
+            cpu.gpr[Rsi] = kGuestSrcPtr + page_size - 16;
+            std::memset(cpu.xmm[1], high ? 0 : 0xff, 16);
+            std::memset(cpu.ymm_hi[1], high ? 0xff : 0, 16);
+            mem.protect(kGuestSrcPtr + (high ? 0 : page_size), page_size, None);
+        };
+        check("c4e2758c06",selected,-1,true); // VPMASKMOVD load
+        check("c4e2f58e06",selected,-1,true); // VPMASKMOVQ store
+    }
+    check("c5f5efc9c4e2758c0ec4e2758e06", [](Cpu& cpu, Memory&) {
+        cpu.gpr[Rsi] = UINT64_MAX; // empty mask, including an aliased load
+    }, -1, true);
+    check("c4e2758e06", [](Cpu& cpu, Memory& mem) {
+        cpu.gpr[Rsi] = kGuestSrcPtr + page_size - 3;
+        std::memset(cpu.xmm[1], 0xff, 16);
+        mem.protect(kGuestSrcPtr + page_size, page_size, Read);
+    }, 0); // a selected lane straddles the boundary
     check("0f2ec17406", [](Cpu& cpu, Memory&) {
         cpu.mxcsr |= 0x8000; // force exact replay, unordered sets both ZF and PF
         const std::uint32_t nan = 0x7fc01234;
         std::memcpy(cpu.xmm[0], &nan, sizeof(nan));
     });
+    const auto quiet_nan = [](Cpu& cpu, Memory&) {
+        const std::uint32_t nan = 0x7fc01234;
+        std::memcpy(cpu.ymm_hi[1], &nan, sizeof(nan));
+    };
+    check("c4e275b8c2",quiet_nan); // FMA replay preserves payloads even without an sNaN
+    check("c4e275a806",[](Cpu&, Memory& mem) {
+        for (Va i = 0; i < 32; i += 4) mem.write<std::uint32_t>(kGuestSrcPtr + i,0x3f800000u);
+    },-1,true); // FMA213 with a memory addend
+    check("c5f4c2c20bc5f4c2da0fc5f4c2e210c5f4c2ea1f",{},-1,true);
+    check("c5f4c2c210",quiet_nan);
+    check("c5f4c2c21b",quiet_nan);
+    check("c5f2c2c203c5f2c2c208c5f2c2c20cc5f2c2c20f",{},-1,true);
+    check("c5f3c2c210c5f3c2c21f",{},-1,true);
+    check("c5fc50c1c57d50d1",[](Cpu& cpu, Memory&) { // VMOVMSKPS/PD including unpinned R10
+        const std::uint32_t masks[]{0x80000000,0x7fc01234,0,0xffffffff,0,0x80000001,0x80000000,0};
+        std::memcpy(cpu.xmm[1],masks,16);
+        std::memcpy(cpu.ymm_hi[1],masks + 4,16);
+    },-1,true);
+    check("f20f58c1488d7608f20f59d3488b0e",{},-1,true); // independent LEA, dependent load
+    check("f20f58c14889d0f20f59d3",[](Cpu& cpu, Memory&) { cpu.mxcsr |= 0x8000; }); // replay MOV
+    for (const bool first : {false,true}) {
+        check("f20f5ec189d0f20f5ed3",[first](Cpu& cpu, Memory&) {
+            cpu.mxcsr &= ~0x200u; // unmask divide-by-zero
+            const double one = 1.0, zero = 0.0;
+            for (auto r : {0,1,2,3}) std::memcpy(cpu.xmm[r],&one,sizeof(one));
+            std::memcpy(cpu.xmm[first ? 1 : 3],&zero,sizeof(zero));
+        },first ? 0 : 2);
+    }
+    check("c4e37538c001c4e37d39c001c4e37d390701",{},-1,true); // overlapping insert/extract
+    check("c4e375180601c4e37d19c001c4e27d5a06c4e37502c0f0",{},-1,true);
+    check("c4e3750c0600",[](Cpu&, Memory& mem) {
+        mem.protect(kGuestSrcPtr,page_size,None);
+    },0); // a disabled blend source still faults
+    // CMP rcx,3 / JE join / MOV eax,edx / LEA rsi,[rsi+8] / join: SETE dl / MOV rbx,[rsi]
+    // A skipped MOV must preserve the high dword and a skipped LEA the old address.
+    for (const bool skip : {false,true}) for (const bool ordered : {false,true}) {
+        CorpusCase tc;
+        tc.bytes = parse_hex_bytes("4883f903740689d0488d76080f94c2488b1e");
+        tc.setup = [skip](Cpu& cpu, Memory&) { cpu.gpr[Rcx] = skip ? 3 : 1; };
+        const auto decoded = decode_block_bytes(code,kGuestCodeBase,tc.bytes);
+        const auto words = jit::lower(decoded,true,ordered);
+        for (const bool checked : {false,true}) {
+            const auto r = run_differential(tc,words,checked,Entered::Linked);
+            ++tests;
+            if (r.status == ExecStatus::Pass && r.jit_retired == decoded.size() - (skip ? 2 : 0) &&
+                r.blocks_entered == 1) continue;
+            ++failures;
+            std::cout << "  FAIL forward skip=" << skip << " retired=" << r.jit_retired << " " << r.detail << "\n";
+        }
+    }
     // Test the retire and hop counts independently of the interpreter.
     // A differential comparison alone also accepts a prematurely stopped loop.
+    for (const char* hex : {"4883e90175fa", "4801d04883e90175f7", "4839c075fb"}) {
+        CorpusCase tc;
+        tc.bytes = parse_hex_bytes(hex);
+        const auto decoded = decode_block_bytes(code,kGuestCodeBase,tc.bytes);
+        const auto words = jit::lower(decoded);
+        for (const auto grant : {1u,2u,8u}) {
+            tc.budget = grant;
+            const auto r = run_differential(tc,words,false);
+            const auto iterations = decoded.front().op == Op::Cmp ? 1u : std::min(grant,3u);
+            ++tests;
+            if (r.status == ExecStatus::Pass && r.jit_retired == iterations * decoded.size()) continue;
+            ++failures;
+            std::cout << "  FAIL counted " << hex << " grant=" << grant << " " << r.detail << "\n";
+        }
+    }
     const auto loop = [&](const char* name, const char* hex, bool ordered, bool fault = false,
                           unsigned exit_after = 0) {
         CorpusCase tc;
@@ -2927,8 +3025,33 @@ bool check_emitter_sequences() {
                 }
             }
         }
-        loop("int_branchy_loop", "4801d04883c2054883e90175f3", true);
         for (const bool ordered : {false,true}) {
+            // Patch both the self edge and the fallthrough to a second
+            // block. ADC consumes the loop's final carry and pinned GPRs.
+            CorpusCase tc;
+            tc.bytes = parse_hex_bytes("4801d04883c2054883e90175f34811d0");
+            const auto decoded = decode_block_bytes(code,kGuestCodeBase,tc.bytes);
+            const auto split = std::span(decoded);
+            const auto body = jit::lower(split.first(4),true,ordered);
+            const auto tail = jit::lower(split.last(1),true,ordered);
+            for (const auto grant : {12u,13u,32u}) {
+                tc.budget = grant;
+                const auto r = run_differential(tc,body,false,Entered::Linked,Alias::None,32,true,
+                                                DispatchProbe::Empty,tail,decoded.back().rip);
+                ++tests;
+                if (r.status != ExecStatus::Pass || r.jit_retired != (grant == 12 ? 12u : 13u) ||
+                    r.blocks_entered != (grant == 12 ? 3u : 4u)) {
+                    ++failures;
+                    std::cout << "  FAIL patched continuation budget=" << grant << " retired=" << r.jit_retired
+                              << " blocks=" << r.blocks_entered << " " << r.detail << "\n";
+                }
+            }
+            loop("int_branchy_loop", "4801d04883c2054883e90175f3", ordered);
+            loop("packed_sum", "660ffec14883e90175f6", ordered); // PADDD xmm0,xmm1
+            loop("scalar_sum", "f20f58c14883e90175f6", ordered); // ADDSD xmm0,xmm1
+            loop("wide_sum", "c5fdfec14883e90175f6", ordered); // VPADDD ymm0,ymm0,ymm1
+            loop("wide_fma", "c4e275b8c24883e90175f5", ordered);
+            loop("sum_fault", "0fb606660ffec14883c6014883e90175ef", ordered, true);
             // CMP rcx,1 / JE exit / ADD rax,rdx / SUB rcx,1 / back edge
             loop("trace_jmp", "4883f90174094801d04883e901ebf1", ordered, false, 2);
             loop("trace_jcc", "4883f90174094801d04883e90175f1", ordered, false, 2);

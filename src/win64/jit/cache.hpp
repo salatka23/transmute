@@ -8,6 +8,12 @@
 
 namespace transmute::win64::jit {
 
+// The engine's link table goes on behind the two ways that chain.hpp lays out
+// for generated code. Each set has this many more entries there, next to each
+// other (128 bytes, a cache line of the host). A set fills from the front, so
+// an empty way ends it.
+inline constexpr std::size_t spill_ways = 8;
+
 // Only trusted position-independent words produced by this exact runner
 // may enter the arena. The runtime owns persistence and authentication.
 // A PC match alone is insufficient. Verify the entire guest byte range
@@ -39,7 +45,8 @@ class CodeCache {
     virtual const CachedBlock* lookup(Va) const { return nullptr; }
 public:
     virtual ~CodeCache() = default;
-    // A hit stays valid until the next operation on this view.
+    // A hit stays valid until the next operation on this view. One from disk
+    // does for as long as the view, so an engine can collect several.
     virtual CachedBlockView lookup(Va pc, bool ordered) const {
         const auto* hit = ordered ? nullptr : lookup(pc);
         return hit ? CachedBlockView::of(*hit) : CachedBlockView{};

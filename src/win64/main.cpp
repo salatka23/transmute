@@ -119,14 +119,13 @@ std::vector<GuiCommand> events(const std::filesystem::path& path) {
     return result;
 }
 
-void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
+void stats(const Runtime& runtime, const Counters& c, std::optional<std::uint32_t> code) {
     const auto& thread = runtime.main_thread();
     const auto& process = runtime.statistics();
     const auto gui = runtime.gui_statistics();
     const auto gpu = runtime.graphics_statistics();
     const auto vk = runtime.vulkan_statistics();
     const auto audio = runtime.audio_statistics();
-    const auto c = runtime.counters();
     const auto& cpu = thread.cpu;
     // cerr is unit-buffered. Serialize once instead of flushing every
     // field and every hexadecimal digit to the parent process's pipe.
@@ -248,9 +247,9 @@ public:
     }
 
     // Reads the Runtime while it still exists. All workers have joined.
-    void collect(const Runtime& runtime, std::optional<std::uint32_t> code) {
+    void collect(const Runtime& runtime, const Counters& counters, std::optional<std::uint32_t> code) {
         code_ = code;
-        counters_ = runtime.counters();
+        counters_ = counters;
         workers_ = runtime.statistics().workers;
     }
 
@@ -411,10 +410,6 @@ int run(int argc, char** argv) {
             if (++i == argc) throw std::runtime_error("missing option value");
             return argv[i];
         };
-        if (!options.image.empty()) {
-            options.arguments.emplace_back(arg);
-            continue;
-        }
         if (arg == "--stats") show_stats = true;
         else if (arg == "--profile") profile_path.emplace();
         else if (arg.starts_with("--profile=") && arg.size() > 10) profile_path = arg.substr(10);
@@ -500,7 +495,11 @@ int run(int argc, char** argv) {
                          "                     (a prefix the runner itself creates already has them)\n", stdout);
             return 0;
         } else if (arg.starts_with('-')) throw std::runtime_error("unexpected argument");
-        else options.image = arg;
+        else if (!arg.empty()) {
+            options.image = arg;
+            options.arguments.assign(argv + i + 1, argv + argc);
+            break;
+        }
     }
     if (!explicit_prefix) options.prefix = std::filesystem::absolute(argv[0]).parent_path() / "win64-prefix";
     if (inspect) {
@@ -541,9 +540,9 @@ int run(int argc, char** argv) {
     try {
         auto code = runtime.run();
         teardown.emplace(profiler.teardown);
-        if (profile) profile->collect(runtime,code);
-        if (show_stats) stats(runtime, code);
         const auto counters = runtime.counters();
+        if (profile) profile->collect(runtime,counters,code);
+        if (show_stats) stats(runtime,counters,code);
         ChildReport tree{.count = 1, .nonzero = code ? 1u : 0u, .first_nonzero = code,
                          .jit_instructions = counters.jit_instructions, .interpreted = counters.interpreted,
                          .fallback = counters.fallback, .exceptions = runtime.statistics().exceptions};
@@ -560,8 +559,9 @@ int run(int argc, char** argv) {
         _exit(static_cast<int>(code & 255));
     } catch (const std::exception& error) {
         teardown.emplace(profiler.teardown);
-        if (profile) profile->collect(runtime,std::nullopt);
-        if (show_stats) stats(runtime,std::nullopt);
+        const auto counters = runtime.counters();
+        if (profile) profile->collect(runtime,counters,std::nullopt);
+        if (show_stats) stats(runtime,counters,std::nullopt);
         // A parent runner sees what Windows reports for an unhandled
         // exception: the exception code as the process exit code.
         std::optional<std::uint32_t> code;
@@ -569,7 +569,6 @@ int run(int argc, char** argv) {
         else if (std::string_view text = error.what(); text.starts_with("unhandled exception 0x"))
             code = static_cast<std::uint32_t>(std::stoul(std::string(text.substr(20)),nullptr,16));
         if (code) {
-            const auto counters = runtime.counters();
             ChildReport tree{.count = 1, .nonzero = 1, .first_nonzero = *code,
                              .jit_instructions = counters.jit_instructions, .interpreted = counters.interpreted,
                              .fallback = counters.fallback, .exceptions = runtime.statistics().exceptions};

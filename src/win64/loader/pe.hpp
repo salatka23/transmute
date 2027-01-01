@@ -121,6 +121,8 @@ private:
     std::vector<std::uint8_t> page_rights_;
     std::vector<PeImport> imports_;
     std::vector<PeExport> exports_;
+    std::uint32_t ordinal_base_{};
+    std::vector<std::uint32_t> ordinal_index_; // only for sparse or reordered exports
     std::size_t first_named_{};
     std::optional<PeTls> tls_;
 };

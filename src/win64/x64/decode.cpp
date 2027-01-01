@@ -16,33 +16,646 @@ constexpr std::array alu{Op::Add, Op::Or, Op::Adc, Op::Sbb, Op::And, Op::Sub, Op
 constexpr std::array shifts{Op::Rol, Op::Ror, Op::Rcl, Op::Rcr, Op::Shl, Op::Shr, Op::Shl, Op::Sar};
 constexpr std::array bitops{Op::Bt, Op::Bts, Op::Btr, Op::Btc};
 
-Operand literal(Word value, unsigned width) {
+inline Operand literal(Word value, unsigned width) {
     Operand o;
     o.kind = Kind::Imm;
-    o.width = width;
+    o.width = static_cast<std::uint16_t>(width);
     o.imm = value & (UINT64_MAX >> (64 - width));
     return o;
 }
 
-bool lockable(Op op) {
-    switch (op) {
-    case Op::Add: case Op::Adc: case Op::Sub: case Op::Sbb:
-    case Op::And: case Op::Or: case Op::Xor: case Op::Xadd: case Op::Cmpxchg: case Op::CmpxchgPair:
-    case Op::Inc: case Op::Dec: case Op::Not: case Op::Neg:
-    case Op::Bts: case Op::Btr: case Op::Btc: case Op::Xchg:
+inline void init_imm(Operand& o, Word value, unsigned width) {
+    o.kind = Kind::Imm;
+    o.width = static_cast<std::uint16_t>(width);
+    o.imm = value & (UINT64_MAX >> (64 - width));
+}
+
+consteval std::array<bool, 128> make_lockable_table() {
+    std::array<bool, 128> t{};
+    for (Op op : {Op::Add, Op::Adc, Op::Sub, Op::Sbb, Op::And, Op::Or, Op::Xor, Op::Xadd,
+                  Op::Cmpxchg, Op::CmpxchgPair, Op::Inc, Op::Dec, Op::Not, Op::Neg,
+                  Op::Bts, Op::Btr, Op::Btc, Op::Xchg}) {
+        t[static_cast<unsigned>(op)] = true;
+    }
+    return t;
+}
+constexpr auto lockable_table = make_lockable_table();
+
+inline bool lockable(Op op) {
+    const auto idx = static_cast<unsigned>(op);
+    return idx < lockable_table.size() && lockable_table[idx];
+}
+
+// Unified 1-byte opcode table (2 bytes/entry = 512 bytes total, 8 cache lines)
+// for the prefix-free / single-REX fast path.
+enum class PrimaryKind : Byte {
+    BinaryRM = 0, // MOV 88..8B, ALU 00..3B, TEST 84..85, XCHG 86..87, LEA 8D, MOVSXD 63 (~44%)
+    RelBranch,    // Jcc8 70..7F, CALL E8, JMP E9/EB (~15%)
+    Simple,       // C3 RET, CC INT3, C9 LEAVE, 90..97 NOP/XCHG, 98/99 CBW/CWD, C2 RET imm16 (~11%)
+    Esc0F,        // 0F ... (~7%)
+    AluImm,       // 80, 81, 83 (~7%)
+    PushPop,      // PUSH/POP r64 50..5F (~5%)
+    OtherFast,    // 04..3D, A8/A9, 68/6A, 69/6B, C0/C1/D0..D3, F6/F7, FE/FF (~4%)
+    MovImmReg,    // B0..BF (~3%)
+    MovImmRM,     // C6, C7 (~1.3%)
+    Slow,         // prefixes, VEX, x87, strings, invalid (~4.8%)
+};
+
+// Low 4 bits of PrimaryEntry::meta = PrimaryKind, high 4 bits = kind-specific flags.
+constexpr Byte F_TO_REG  = 1u << 4; // BinaryRM: ModRM.reg is dst (else src)
+constexpr Byte F_BYTE    = 1u << 5; // BinaryRM: 8-bit operand width
+constexpr Byte F_LEA     = 1u << 6; // BinaryRM: LEA (mode==3 -> #UD)
+constexpr Byte F_MOVSXD  = 1u << 7; // BinaryRM: rm is 32-bit, reg is w
+constexpr Byte F_REL32   = 1u << 4; // RelBranch: 32-bit disp (else 8-bit)
+constexpr Byte F_HAS_CC  = 1u << 5; // RelBranch: set d.cc = b & 15
+
+struct PrimaryEntry {
+    Byte meta; // low 4 bits = PrimaryKind, high 4 bits = flags
+    Byte op;   // static_cast<Byte>(Op)
+    constexpr PrimaryKind kind() const { return static_cast<PrimaryKind>(meta & 0x0fu); }
+};
+static_assert(sizeof(PrimaryEntry) == 2);
+
+consteval PrimaryEntry pe(PrimaryKind k, Byte flags, Op op) {
+    return {static_cast<Byte>(static_cast<Byte>(k) | flags), static_cast<Byte>(op)};
+}
+
+consteval std::array<PrimaryEntry, 256> make_primary_table() {
+    std::array<PrimaryEntry, 256> t{};
+    for (auto& e : t) e = pe(PrimaryKind::Slow, 0, Op::Nop);
+    for (unsigned b = 0; b < 0x40; ++b) {
+        const unsigned lo = b & 7;
+        const Op op = alu[b >> 3];
+        if (lo <= 3) {
+            const Byte fl = ((lo & 2) ? F_TO_REG : 0) | ((lo & 1) ? 0 : F_BYTE);
+            t[b] = pe(PrimaryKind::BinaryRM, fl, op);
+        } else if (lo <= 5) {
+            t[b] = pe(PrimaryKind::OtherFast, 0, op);
+        }
+    }
+    for (unsigned b = 0x50; b <= 0x5f; ++b)
+        t[b] = pe(PrimaryKind::PushPop, 0, (b & 8) ? Op::Pop : Op::Push);
+    t[0x63] = pe(PrimaryKind::BinaryRM, F_TO_REG | F_MOVSXD, Op::Movsx);
+    t[0x68] = t[0x6a] = pe(PrimaryKind::OtherFast, 0, Op::Push);
+    t[0x69] = t[0x6b] = pe(PrimaryKind::OtherFast, 0, Op::Imul);
+    for (unsigned b = 0x70; b <= 0x7f; ++b)
+        t[b] = pe(PrimaryKind::RelBranch, F_HAS_CC, Op::Jcc);
+    t[0x80] = t[0x81] = t[0x83] = pe(PrimaryKind::AluImm, 0, Op::Add);
+    t[0x84] = pe(PrimaryKind::BinaryRM, F_BYTE, Op::Test);
+    t[0x85] = pe(PrimaryKind::BinaryRM, 0, Op::Test);
+    t[0x86] = pe(PrimaryKind::BinaryRM, F_BYTE, Op::Xchg);
+    t[0x87] = pe(PrimaryKind::BinaryRM, 0, Op::Xchg);
+    t[0x88] = pe(PrimaryKind::BinaryRM, F_BYTE, Op::Mov);
+    t[0x89] = pe(PrimaryKind::BinaryRM, 0, Op::Mov);
+    t[0x8a] = pe(PrimaryKind::BinaryRM, F_TO_REG | F_BYTE, Op::Mov);
+    t[0x8b] = pe(PrimaryKind::BinaryRM, F_TO_REG, Op::Mov);
+    t[0x8d] = pe(PrimaryKind::BinaryRM, F_TO_REG | F_LEA, Op::Lea);
+    for (unsigned b = 0x90; b <= 0x97; ++b) t[b] = pe(PrimaryKind::Simple, 0, Op::Nop);
+    t[0x98] = pe(PrimaryKind::Simple, 0, Op::Cbw);
+    t[0x99] = pe(PrimaryKind::Simple, 0, Op::Cwd);
+    t[0xa8] = t[0xa9] = pe(PrimaryKind::OtherFast, 0, Op::Test);
+    for (unsigned b = 0xb0; b <= 0xbf; ++b) t[b] = pe(PrimaryKind::MovImmReg, 0, Op::Mov);
+    t[0xc0] = t[0xc1] = t[0xd0] = t[0xd1] = t[0xd2] = t[0xd3] = pe(PrimaryKind::OtherFast, 0, Op::Shl);
+    t[0xc2] = pe(PrimaryKind::Simple, 0, Op::Ret);
+    t[0xc3] = pe(PrimaryKind::Simple, 0, Op::Ret);
+    t[0xc6] = t[0xc7] = pe(PrimaryKind::MovImmRM, 0, Op::Mov);
+    t[0xc9] = pe(PrimaryKind::Simple, 0, Op::Leave);
+    t[0xcc] = pe(PrimaryKind::Simple, 0, Op::Int3);
+    t[0xe8] = pe(PrimaryKind::RelBranch, F_REL32, Op::Call);
+    t[0xe9] = pe(PrimaryKind::RelBranch, F_REL32, Op::Jmp);
+    t[0xeb] = pe(PrimaryKind::RelBranch, 0, Op::Jmp);
+    t[0xf6] = t[0xf7] = pe(PrimaryKind::OtherFast, 0, Op::Test);
+    t[0xfe] = t[0xff] = pe(PrimaryKind::OtherFast, 0, Op::Inc);
+    t[0x0f] = pe(PrimaryKind::Esc0F, 0, Op::Nop);
+    return t;
+}
+constexpr auto primary_table = make_primary_table();
+
+// 256-byte ModRM classification table (4 cache lines) for branchless memory decode.
+// bits 0..2: disp_len (0, 1, 4; exact for non-SIB and SIB with mode != 0)
+// bit 3: is_reg (mod >= 0xc0)
+// bit 4: has_sib (mod < 0xc0 && (mod & 7) == 4)
+// bit 5: rip_rel ((mod & 0xc7) == 0x05)
+// bit 6: mode0_sib (mod < 0x40 && (mod & 7) == 4)
+constexpr Byte M_IS_REG    = 1u << 3;
+constexpr Byte M_HAS_SIB   = 1u << 4;
+constexpr Byte M_RIP_REL   = 1u << 5;
+constexpr Byte M_MODE0_SIB = 1u << 6;
+
+consteval std::array<Byte, 256> make_modrm_table() {
+    std::array<Byte, 256> t{};
+    for (unsigned m = 0; m < 256; ++m) {
+        const unsigned mode = m >> 6;
+        const unsigned rm = m & 7;
+        if (mode == 3) {
+            t[m] = M_IS_REG;
+        } else {
+            Byte v = 0;
+            if (rm == 4) {
+                v |= M_HAS_SIB;
+                if (mode == 0) v |= M_MODE0_SIB;
+                else v |= static_cast<Byte>(mode == 1 ? 1u : 4u);
+            } else if (mode == 0 && rm == 5) {
+                v |= M_RIP_REL | 4u;
+            } else if (mode == 1) {
+                v |= 1u;
+            } else if (mode == 2) {
+                v |= 4u;
+            }
+            t[m] = v;
+        }
+    }
+    return t;
+}
+constexpr auto modrm_table = make_modrm_table();
+
+// Unified 0x0F 2-byte fast table (2 bytes/entry = 512 bytes total).
+enum class Esc0FKind : Byte {
+    Slow = 0,
+    BinaryRM,
+    Jcc32,
+    Setcc,
+    HintNop,
+    Bswap,
+    BitImm,
+    DoubleShift,
+};
+
+constexpr Byte E0F_TO_REG = 1u << 3;
+constexpr Byte E0F_BYTE   = 1u << 4;
+constexpr Byte E0F_RM8    = 1u << 5;
+constexpr Byte E0F_RM16   = 1u << 6;
+constexpr Byte E0F_HAS_CC = 1u << 7;
+
+struct Esc0FEntry {
+    Byte meta; // low 3 bits = Esc0FKind, high 5 bits = flags
+    Byte op;
+    constexpr Esc0FKind kind() const { return static_cast<Esc0FKind>(meta & 7u); }
+};
+static_assert(sizeof(Esc0FEntry) == 2);
+
+consteval Esc0FEntry e0f(Esc0FKind k, Byte flags, Op op) {
+    return {static_cast<Byte>(static_cast<Byte>(k) | flags), static_cast<Byte>(op)};
+}
+
+consteval std::array<Esc0FEntry, 256> make_0f_table() {
+    std::array<Esc0FEntry, 256> t{};
+    t[0x18] = t[0x1e] = t[0x1f] = e0f(Esc0FKind::HintNop, 0, Op::Nop);
+    for (unsigned b = 0x40; b <= 0x4f; ++b)
+        t[b] = e0f(Esc0FKind::BinaryRM, E0F_TO_REG | E0F_HAS_CC, Op::Cmov);
+    for (unsigned b = 0x80; b <= 0x8f; ++b)
+        t[b] = e0f(Esc0FKind::Jcc32, E0F_HAS_CC, Op::Jcc);
+    for (unsigned b = 0x90; b <= 0x9f; ++b)
+        t[b] = e0f(Esc0FKind::Setcc, E0F_HAS_CC, Op::Setcc);
+    t[0xa3] = e0f(Esc0FKind::BinaryRM, 0, Op::Bt);
+    t[0xab] = e0f(Esc0FKind::BinaryRM, 0, Op::Bts);
+    t[0xb3] = e0f(Esc0FKind::BinaryRM, 0, Op::Btr);
+    t[0xbb] = e0f(Esc0FKind::BinaryRM, 0, Op::Btc);
+    t[0xa4] = t[0xa5] = e0f(Esc0FKind::DoubleShift, 0, Op::Shld);
+    t[0xac] = t[0xad] = e0f(Esc0FKind::DoubleShift, 0, Op::Shrd);
+    t[0xaf] = e0f(Esc0FKind::BinaryRM, E0F_TO_REG, Op::Imul);
+    t[0xb0] = e0f(Esc0FKind::BinaryRM, E0F_BYTE, Op::Cmpxchg);
+    t[0xb1] = e0f(Esc0FKind::BinaryRM, 0, Op::Cmpxchg);
+    t[0xb6] = e0f(Esc0FKind::BinaryRM, E0F_TO_REG | E0F_RM8, Op::Movzx);
+    t[0xb7] = e0f(Esc0FKind::BinaryRM, E0F_TO_REG | E0F_RM16, Op::Movzx);
+    t[0xbe] = e0f(Esc0FKind::BinaryRM, E0F_TO_REG | E0F_RM8, Op::Movsx);
+    t[0xbf] = e0f(Esc0FKind::BinaryRM, E0F_TO_REG | E0F_RM16, Op::Movsx);
+    t[0xba] = e0f(Esc0FKind::BitImm, 0, Op::Bt);
+    t[0xbc] = e0f(Esc0FKind::BinaryRM, E0F_TO_REG, Op::Bsf);
+    t[0xbd] = e0f(Esc0FKind::BinaryRM, E0F_TO_REG, Op::Bsr);
+    t[0xc0] = e0f(Esc0FKind::BinaryRM, E0F_BYTE, Op::Xadd);
+    t[0xc1] = e0f(Esc0FKind::BinaryRM, 0, Op::Xadd);
+    for (unsigned b = 0xc8; b <= 0xcf; ++b)
+        t[b] = e0f(Esc0FKind::Bswap, 0, Op::Bswap);
+    return t;
+}
+constexpr auto esc0f_table = make_0f_table();
+
+// Compact VEX validation rules (Intel SDM Vol. 2).
+enum class VexRule : Byte {
+    Ok = 0,
+    M1_Mov1011,
+    M1_Mov1216,
+    M1_NoWideNoExtra,
+    M1_NoWide,
+    M1_ScalarExtra,
+    M1_NoExtra,
+    M2_Perm,
+    M2_NoW,
+    M2_NoExtra,
+    M3_NoExtra,
+    M3_NoExtraNoWide,
+    M3_NoWide,
+};
+
+consteval std::array<std::array<VexRule, 256>, 3> make_vex_rules() {
+    std::array<std::array<VexRule, 256>, 3> t{};
+    auto& m1 = t[0];
+    m1[0x10] = m1[0x11] = VexRule::M1_Mov1011;
+    m1[0x12] = m1[0x16] = VexRule::M1_Mov1216;
+    for (unsigned b : {0x13u, 0x17u, 0x6eu, 0x7eu, 0xc5u, 0xd6u}) m1[b] = VexRule::M1_NoWideNoExtra;
+    m1[0xc4] = VexRule::M1_NoWide;
+    for (unsigned b : {0x51u, 0x52u, 0x53u, 0x5au}) m1[b] = VexRule::M1_ScalarExtra;
+    for (unsigned b : {0x28u, 0x29u, 0x2bu, 0x2cu, 0x2du, 0x2eu, 0x2fu, 0x50u, 0x5bu,
+                       0x6fu, 0x70u, 0x77u, 0x7fu, 0xd7u, 0xe6u, 0xe7u, 0xf0u}) {
+        m1[b] = VexRule::M1_NoExtra;
+    }
+    auto& m2 = t[1];
+    m2[0x16] = m2[0x36] = VexRule::M2_Perm;
+    for (unsigned b : {0x0cu, 0x0du, 0x0eu, 0x0fu, 0x46u}) m2[b] = VexRule::M2_NoW;
+    for (unsigned b = 0x1c; b <= 0x1e; ++b) m2[b] = VexRule::M2_NoExtra;
+    for (unsigned b = 0x20; b <= 0x25; ++b) m2[b] = VexRule::M2_NoExtra;
+    for (unsigned b = 0x30; b <= 0x35; ++b) m2[b] = VexRule::M2_NoExtra;
+    auto& m3 = t[2];
+    m3[0x08] = m3[0x09] = VexRule::M3_NoExtra;
+    for (unsigned b = 0x14; b <= 0x17; ++b) m3[b] = VexRule::M3_NoExtraNoWide;
+    for (unsigned b = 0x20; b <= 0x22; ++b) m3[b] = VexRule::M3_NoWide;
+    return t;
+}
+constexpr auto vex_rules = make_vex_rules();
+
+consteval std::array<bool, 256> make_map1_packed_int() {
+    std::array<bool, 256> t{};
+    for (unsigned b = 0x60; b <= 0x6d; ++b) t[b] = true;
+    for (unsigned b = 0x74; b <= 0x76; ++b) t[b] = true;
+    for (unsigned b = 0xd1; b <= 0xd5; ++b) t[b] = true;
+    for (unsigned b = 0xd8; b <= 0xe5; ++b) t[b] = true;
+    for (unsigned b = 0xe8; b <= 0xef; ++b) t[b] = true;
+    for (unsigned b = 0xf1; b <= 0xf6; ++b) t[b] = true;
+    for (unsigned b = 0xf8; b <= 0xfe; ++b) t[b] = true;
+    return t;
+}
+constexpr auto map1_packed_int = make_map1_packed_int();
+
+consteval std::array<bool, 256> make_map1_scalar_fp() {
+    std::array<bool, 256> t{};
+    for (unsigned b : {0x10u, 0x11u, 0x2au, 0x2cu, 0x2du, 0x51u, 0x58u, 0x59u, 0x5au,
+                       0x5cu, 0x5du, 0x5eu, 0x5fu, 0xc2u}) {
+        t[b] = true;
+    }
+    return t;
+}
+constexpr auto map1_scalar_fp = make_map1_scalar_fp();
+
+enum class Map2Kind : Byte {
+    Invalid = 0, FullVec, LegacyFull, VexFull, VexMaskTest, Movntdqa,
+    Phminposuw, Vcvtph2ps, Vmaskmov, Fma3, Broadcast, PmovExtend,
+};
+
+consteval std::array<Map2Kind, 256> make_map2_table() {
+    std::array<Map2Kind, 256> t{};
+    for (unsigned b = 0x00; b <= 0x0b; ++b) t[b] = Map2Kind::FullVec;
+    for (unsigned b : {0x17u, 0x1cu, 0x1du, 0x1eu, 0x28u, 0x29u, 0x2bu, 0x37u}) t[b] = Map2Kind::FullVec;
+    for (unsigned b = 0x38; b <= 0x40; ++b) t[b] = Map2Kind::FullVec;
+    t[0x10] = t[0x14] = t[0x15] = Map2Kind::LegacyFull;
+    for (unsigned b : {0x0cu, 0x0du, 0x16u, 0x36u, 0x45u, 0x46u, 0x47u}) t[b] = Map2Kind::VexFull;
+    t[0x0e] = t[0x0f] = Map2Kind::VexMaskTest;
+    t[0x2a] = Map2Kind::Movntdqa;
+    t[0x41] = Map2Kind::Phminposuw;
+    t[0x13] = Map2Kind::Vcvtph2ps;
+    for (unsigned b : {0x2cu, 0x2du, 0x2eu, 0x2fu, 0x8cu, 0x8eu}) t[b] = Map2Kind::Vmaskmov;
+    for (unsigned b = 0x96; b <= 0xbf; ++b) if ((b & 15) >= 6) t[b] = Map2Kind::Fma3;
+    for (unsigned b : {0x18u, 0x19u, 0x1au, 0x58u, 0x59u, 0x5au, 0x78u, 0x79u}) t[b] = Map2Kind::Broadcast;
+    for (unsigned b = 0x20; b <= 0x25; ++b) t[b] = Map2Kind::PmovExtend;
+    for (unsigned b = 0x30; b <= 0x35; ++b) t[b] = Map2Kind::PmovExtend;
+    return t;
+}
+constexpr auto map2_table = make_map2_table();
+
+enum class Map3Kind : Byte {
+    Invalid = 0, Plain, RoundScalar, BlendLegacy, VexPermImm, VexPerm2,
+    VexBlend, PcmpStr, Pextr, Lane128, Vcvtps2ph, Insertps, Pinsr,
+};
+
+consteval std::array<Map3Kind, 256> make_map3_table() {
+    std::array<Map3Kind, 256> t{};
+    for (unsigned b : {0x08u, 0x09u, 0x0fu, 0x40u, 0x41u, 0x42u}) t[b] = Map3Kind::Plain;
+    t[0x0a] = t[0x0b] = Map3Kind::RoundScalar;
+    t[0x0c] = t[0x0d] = t[0x0e] = Map3Kind::BlendLegacy;
+    for (unsigned b : {0x00u, 0x01u, 0x04u, 0x05u}) t[b] = Map3Kind::VexPermImm;
+    t[0x06] = t[0x46] = Map3Kind::VexPerm2;
+    for (unsigned b : {0x02u, 0x4au, 0x4bu, 0x4cu}) t[b] = Map3Kind::VexBlend;
+    for (unsigned b = 0x60; b <= 0x63; ++b) t[b] = Map3Kind::PcmpStr;
+    for (unsigned b = 0x14; b <= 0x17; ++b) t[b] = Map3Kind::Pextr;
+    for (unsigned b : {0x18u, 0x19u, 0x38u, 0x39u}) t[b] = Map3Kind::Lane128;
+    t[0x1d] = Map3Kind::Vcvtps2ph;
+    t[0x21] = Map3Kind::Insertps;
+    t[0x20] = t[0x22] = Map3Kind::Pinsr;
+    return t;
+}
+constexpr auto map3_table = make_map3_table();
+
+consteval std::array<bool, 256> make_mmx_packed() {
+    std::array<bool, 256> t{};
+    for (unsigned b = 0x60; b <= 0x6b; ++b) t[b] = true;
+    for (unsigned b = 0x6f; b <= 0x76; ++b) t[b] = true;
+    for (unsigned b = 0xd1; b <= 0xd5; ++b) t[b] = true;
+    for (unsigned b = 0xd7; b <= 0xe5; ++b) t[b] = true;
+    for (unsigned b = 0xe8; b <= 0xef; ++b) t[b] = true;
+    for (unsigned b = 0xf1; b <= 0xfe; ++b) t[b] = true;
+    return t;
+}
+constexpr auto mmx_packed_table = make_mmx_packed();
+
+[[gnu::always_inline]] inline std::int32_t load_s32(const Byte* p) {
+    std::int32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+[[gnu::always_inline]] inline std::uint16_t load_u16(const Byte* p) {
+    std::uint16_t v;
+    std::memcpy(&v, p, 2);
+    return v;
+}
+
+[[gnu::always_inline]] inline Word load_u64(const Byte* p) {
+    Word v;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+
+template<bool Maybe8 = true>
+[[gnu::always_inline]] inline void fast_set_reg(Operand& o, unsigned index, unsigned bits, Byte rex) {
+    o.kind = Kind::Reg;
+    o.width = static_cast<std::uint16_t>(bits);
+    if constexpr (Maybe8) {
+        const bool hi = !rex && bits == 8 && (index & ~3u) == 4;
+        o.high = hi;
+        o.reg = static_cast<Byte>(index - (hi ? 4u : 0u));
+    } else {
+        o.reg = static_cast<Byte>(index);
+    }
+}
+
+// Table-driven ModRM/SIB/displacement fast decoder. Uses a 256-byte ModRM
+// lookup table + branchless displacement load. Caller guarantees >= 15 bytes
+// at instruction start and cur <= start + 4.
+template<bool Maybe8 = true>
+[[gnu::always_inline]] inline const Byte* fast_rm(Operand& out, const Byte* cur, Byte mod, unsigned bits, Byte rex) {
+    const Byte meta = modrm_table[mod];
+    const unsigned rm = mod & 7;
+    if (meta & M_IS_REG) {
+        fast_set_reg<Maybe8>(out, rm | ((rex & 1) << 3), bits, rex);
+        return cur;
+    }
+    out.kind = Kind::Mem;
+    out.width = static_cast<std::uint16_t>(bits);
+    auto& a = out.mem;
+    unsigned disp_len = meta & 7u;
+    const unsigned rip_rel = (meta >> 5) & 1u;
+    Byte base_reg = static_cast<Byte>(rm | ((rex & 1) << 3));
+    if (meta & M_HAS_SIB) {
+        const Byte sib = *cur++;
+        a.scale = static_cast<Byte>(1u << (sib >> 6));
+        const Byte idx = static_cast<Byte>(((sib >> 3) & 7) | ((rex & 2) << 2));
+        if (idx != Rsp) a.index = idx;
+        const bool no_base = ((meta & M_MODE0_SIB) != 0) & ((sib & 7) == 5);
+        base_reg = no_base ? no_reg : static_cast<Byte>((sib & 7) | ((rex & 1) << 3));
+        if (no_base) disp_len = 4;
+    }
+    a.rip_relative = rip_rel != 0;
+    a.base = rip_rel ? no_reg : base_reg;
+    const std::int32_t raw32 = load_s32(cur);
+    const std::int64_t d1 = static_cast<std::int8_t>(raw32);
+    a.disp = (disp_len == 1) ? d1 : (disp_len ? std::int64_t{raw32} : std::int64_t{0});
+    return cur + disp_len;
+}
+
+[[gnu::always_inline]] inline const Byte* skip_rm(const Byte* cur, Byte mod) {
+    const Byte meta = modrm_table[mod];
+    unsigned disp_len = meta & 7u;
+    if (meta & M_HAS_SIB) {
+        const Byte sib = *cur++;
+        if (((meta & M_MODE0_SIB) != 0) & ((sib & 7) == 5)) disp_len = 4;
+    }
+    return cur + disp_len;
+}
+
+[[gnu::always_inline]] inline const Byte* fast_imm_alu(Operand& o, const Byte* cur, unsigned width, bool imm8) {
+    o.kind = Kind::Imm;
+    o.width = static_cast<std::uint16_t>(width);
+    if (imm8) {
+        const auto s = static_cast<std::int64_t>(static_cast<std::int8_t>(*cur));
+        o.imm = static_cast<Word>(s) & (UINT64_MAX >> (64 - width));
+        return cur + 1;
+    }
+    if (width == 8) {
+        o.imm = *cur;
+        return cur + 1;
+    }
+    const auto s = static_cast<std::int64_t>(load_s32(cur));
+    o.imm = width == 64 ? static_cast<Word>(s) : static_cast<Word>(static_cast<std::uint32_t>(s));
+    return cur + 4;
+}
+
+// Secondary fast path for less-frequent integer opcodes (kept out-of-line from
+// the top BinaryRM/Branch/PushPop/AluImm paths so decode() stays tiny).
+[[gnu::noinline]] bool fast_decode_other(Decoded& d, Word rip, const Byte* start, const Byte* cur,
+                                         Byte b, Byte rex, unsigned w) {
+    switch (b) {
+    case 0x04: case 0x05: case 0x0c: case 0x0d: case 0x14: case 0x15: case 0x1c: case 0x1d:
+    case 0x24: case 0x25: case 0x2c: case 0x2d: case 0x34: case 0x35: case 0x3c: case 0x3d: {
+        const unsigned bw = (b & 1) ? w : 8u;
+        d.op = alu[b >> 3];
+        d.dst.kind = Kind::Reg;
+        d.dst.width = static_cast<std::uint16_t>(bw);
+        d.dst.reg = Rax;
+        cur = fast_imm_alu(d.src, cur, bw, false);
+        d.next = rip + static_cast<Word>(cur - start);
         return true;
-    default: return false;
+    }
+    case 0xa8: case 0xa9: {
+        const unsigned bw = (b & 1) ? w : 8u;
+        d.op = Op::Test;
+        d.dst.kind = Kind::Reg;
+        d.dst.width = static_cast<std::uint16_t>(bw);
+        d.dst.reg = Rax;
+        cur = fast_imm_alu(d.src, cur, bw, false);
+        d.next = rip + static_cast<Word>(cur - start);
+        return true;
+    }
+    case 0x68: case 0x6a:
+        d.op = Op::Push;
+        cur = fast_imm_alu(d.dst, cur, 64, b == 0x6a);
+        d.next = rip + static_cast<Word>(cur - start);
+        return true;
+    case 0x69: case 0x6b: {
+        const Byte mod = *cur++;
+        d.op = Op::Imul;
+        fast_set_reg(d.dst, ((mod >> 3) & 7) | ((rex & 4) << 1), w, rex);
+        cur = fast_rm(d.src, cur, mod, w, rex);
+        cur = fast_imm_alu(d.aux, cur, w, b == 0x6b);
+        d.next = rip + static_cast<Word>(cur - start);
+        return true;
+    }
+    case 0xc0: case 0xc1: case 0xd0: case 0xd1: case 0xd2: case 0xd3: {
+        const Byte mod = *cur++;
+        const unsigned bw = (b & 1) ? w : 8u;
+        d.op = shifts[(mod >> 3) & 7];
+        cur = fast_rm(d.dst, cur, mod, bw, rex);
+        if (b < 0xd0) {
+            d.src.kind = Kind::Imm;
+            d.src.width = 8;
+            d.src.imm = *cur++;
+        } else if (b & 2) {
+            d.src.kind = Kind::Reg;
+            d.src.width = 8;
+            d.src.reg = Rcx;
+        } else {
+            d.src.kind = Kind::Imm;
+            d.src.width = 8;
+            d.src.imm = 1;
+        }
+        d.next = rip + static_cast<Word>(cur - start);
+        return true;
+    }
+    case 0xf6: case 0xf7: {
+        const Byte mod = *cur++;
+        const Byte grp = (mod >> 3) & 7;
+        const unsigned bw = (b & 1) ? w : 8u;
+        constexpr std::array g3ops{Op::Test, Op::Test, Op::Not, Op::Neg, Op::Mul, Op::Imul, Op::Div, Op::Idiv};
+        d.op = g3ops[grp];
+        cur = fast_rm(grp >= 4 ? d.src : d.dst, cur, mod, bw, rex);
+        if (grp <= 1) cur = fast_imm_alu(d.src, cur, bw, false);
+        d.next = rip + static_cast<Word>(cur - start);
+        return true;
+    }
+    case 0xfe: case 0xff: {
+        const Byte mod = *cur++;
+        const Byte grp = (mod >> 3) & 7;
+        if (grp < 2) {
+            d.op = grp ? Op::Dec : Op::Inc;
+            cur = fast_rm(d.dst, cur, mod, (b & 1) ? w : 8u, rex);
+            d.next = rip + static_cast<Word>(cur - start);
+            return true;
+        }
+        if (b == 0xfe || grp == 7) {
+            cur = skip_rm(cur, mod);
+            d.op = Op::Ud2;
+            d.next = rip + static_cast<Word>(cur - start);
+            return true;
+        }
+        if (grp == 2 || grp == 4 || grp == 6) {
+            d.op = grp == 2 ? Op::Call : grp == 4 ? Op::Jmp : Op::Push;
+            cur = fast_rm(d.dst, cur, mod, 64, rex);
+            d.next = rip + static_cast<Word>(cur - start);
+            return true;
+        }
+        if (mod >= 0xc0) {
+            d.op = Op::Ud2;
+            d.next = rip + static_cast<Word>(cur - start);
+            return true;
+        }
+        return false; // far branch fail path
+    }
+    default:
+        return false;
+    }
+}
+
+inline bool fast_decode_0f(Decoded& d, Word rip, const Byte* start, const Byte* cur,
+                           Byte rex, unsigned w) {
+    const Byte b2 = *cur++;
+    const auto e = esc0f_table[b2];
+    const auto kind = e.kind();
+    if (kind == Esc0FKind::BinaryRM) {
+        const Byte mod = *cur++;
+        d.op = static_cast<Op>(e.op);
+        d.cc = (e.meta & E0F_HAS_CC) ? (b2 & 15) : 0;
+        const bool to_reg = (e.meta & E0F_TO_REG) != 0;
+        const unsigned reg_bits = (e.meta & E0F_BYTE) ? 8u : w;
+        const unsigned rm_bits = (e.meta & (E0F_BYTE | E0F_RM8)) ? 8u : (e.meta & E0F_RM16) ? 16u : w;
+        fast_set_reg(to_reg ? d.dst : d.src, ((mod >> 3) & 7) | ((rex & 4) << 1), reg_bits, rex);
+        cur = fast_rm(to_reg ? d.src : d.dst, cur, mod, rm_bits, rex);
+        d.next = rip + static_cast<Word>(cur - start);
+        return true;
+    }
+    if (kind == Esc0FKind::Jcc32) {
+        const auto off = static_cast<std::int64_t>(load_s32(cur));
+        cur += 4;
+        d.op = Op::Jcc;
+        d.cc = b2 & 15;
+        d.dst.kind = Kind::Imm;
+        d.dst.width = 64;
+        const Word next = rip + static_cast<Word>(cur - start);
+        d.dst.imm = next + static_cast<Word>(off);
+        d.next = next;
+        return true;
+    }
+    switch (kind) {
+    case Esc0FKind::Setcc: {
+        const Byte mod = *cur++;
+        d.op = Op::Setcc;
+        d.cc = b2 & 15;
+        cur = fast_rm(d.dst, cur, mod, 8, rex);
+        d.next = rip + static_cast<Word>(cur - start);
+        return true;
+    }
+    case Esc0FKind::HintNop: {
+        const Byte mod = *cur++;
+        cur = skip_rm(cur, mod);
+        d.op = Op::Nop;
+        d.next = rip + static_cast<Word>(cur - start);
+        return true;
+    }
+    case Esc0FKind::Bswap:
+        d.op = Op::Bswap;
+        fast_set_reg<false>(d.dst, (b2 & 7) | ((rex & 1) << 3), w, rex);
+        d.next = rip + static_cast<Word>(cur - start);
+        return true;
+    case Esc0FKind::BitImm: {
+        const Byte mod = *cur++;
+        const Byte grp = (mod >> 3) & 7;
+        if (grp < 4) {
+            cur = skip_rm(cur, mod);
+            d.op = Op::Ud2;
+        } else {
+            d.op = bitops[grp - 4];
+            cur = fast_rm<false>(d.dst, cur, mod, w, rex);
+            d.src.kind = Kind::Imm;
+            d.src.width = 8;
+            d.src.imm = *cur++;
+        }
+        d.next = rip + static_cast<Word>(cur - start);
+        return true;
+    }
+    case Esc0FKind::DoubleShift: {
+        const Byte mod = *cur++;
+        d.op = static_cast<Op>(e.op);
+        fast_set_reg<false>(d.src, ((mod >> 3) & 7) | ((rex & 4) << 1), w, rex);
+        cur = fast_rm<false>(d.dst, cur, mod, w, rex);
+        if (b2 & 1) {
+            d.aux.kind = Kind::Reg;
+            d.aux.width = 8;
+            d.aux.reg = Rcx;
+        } else {
+            d.aux.kind = Kind::Imm;
+            d.aux.width = 8;
+            d.aux.imm = *cur++;
+        }
+        d.next = rip + static_cast<Word>(cur - start);
+        return true;
+    }
+    default:
+        return false;
     }
 }
 
 class Decoder {
 public:
-    Decoder(const Memory& memory, Word rip, Decoded& result) : memory_(memory), d_(result) {
+    Decoder(const Memory& memory, Word rip, Decoded& result, const Byte* direct, unsigned page_left)
+        : memory_(memory), d_(result) {
         d_.rip = rip;
-        // Fetch checks Execute (a read window only checks Read). Stay on
-        // this page until the instruction actually needs the next one.
-        fetched_ = std::min<Word>(sizeof(bytes_), page_size - rip % page_size);
-        memory_.fetch(rip, bytes_, fetched_);
+        fetched_ = std::min<unsigned>(sizeof(spill_), page_left);
+        if (direct) {
+            ptr_ = direct;
+        } else {
+            // Fetch checks Execute (a read window only checks Read). Stay on
+            // this page until the instruction actually needs the next one.
+            memory_.fetch(rip, spill_, fetched_);
+            ptr_ = spill_;
+        }
     }
 
     void run() {
@@ -59,7 +672,7 @@ public:
             case 0xf2: case 0xf3: d_.rep = b; break;
             default:
                 primary(b);
-                if (d_.lock && (d_.dst.kind != Kind::Mem || !lockable(d_.op))) {
+                if (d_.lock && (d_.dst.kind != Kind::Mem || !lockable(d_.op))) [[unlikely]] {
                     d_.lock = false;
                     set(Op::Ud2); // architecturally invalid LOCK raises #UD before operand access
                 }
@@ -75,19 +688,20 @@ private:
     struct ModRM { Byte group; Operand reg, rm; };
     const Memory& memory_;
     Decoded& d_;
+    const Byte* ptr_{};
     bool short_{};
     SegmentRegister segment_{SegmentRegister::Ds};
     Byte rex_{};
     unsigned offset_{}, fetched_;
-    Byte bytes_[15];
+    Byte spill_[15];
 
     [[noreturn]] void fail(const char* reason = "unsupported opcode") const {
         std::ostringstream s;
         s << "x64 " << reason << " at 0x" << std::hex << d_.rip << " [";
         for (unsigned i = 0; i < offset_; ++i) {
             if (i) s << ' ';
-            if (bytes_[i] < 16) s << '0';
-            s << unsigned(bytes_[i]);
+            if (ptr_[i] < 16) s << '0';
+            s << unsigned(ptr_[i]);
         }
         throw std::runtime_error(s.str() + "]");
     }
@@ -95,30 +709,44 @@ private:
     [[gnu::cold]] void refill(unsigned required) {
         // A split operand can also be overlong. Fetch its in-limit bytes
         // first so a fault on the next page still precedes #GP.
-        if (fetched_ < sizeof(bytes_)) {
-            memory_.fetch(d_.rip + fetched_, bytes_ + fetched_, sizeof(bytes_) - fetched_);
-            fetched_ = sizeof(bytes_);
+        if (fetched_ < sizeof(spill_)) {
+            if (ptr_ != spill_) {
+                std::memcpy(spill_, ptr_, fetched_);
+                ptr_ = spill_;
+            }
+            memory_.fetch(d_.rip + fetched_, spill_ + fetched_, sizeof(spill_) - fetched_);
+            fetched_ = sizeof(spill_);
         }
-        if (required > sizeof(bytes_))
+        if (required > sizeof(spill_))
             throw CpuFault(0xc0000005,d_.rip,"x64 #GP instruction exceeds 15 bytes");
     }
 
     Byte byte() {
         if (offset_ == fetched_) [[unlikely]] refill(offset_ + 1);
-        return bytes_[offset_++];
+        return ptr_[offset_++];
+    }
+
+    std::int64_t raw_disp(bool is8) {
+        const auto n = offset_;
+        const auto len = is8 ? 1u : 4u;
+        const auto end = n + len;
+        if (end > fetched_) [[unlikely]] refill(end);
+        offset_ = end;
+        return is8 ? static_cast<std::int64_t>(static_cast<std::int8_t>(ptr_[n]))
+                   : static_cast<std::int64_t>(load_s32(ptr_ + n));
     }
 
     Word raw(unsigned bits, bool extend = false) {
         static_assert(std::endian::native == std::endian::little);
         Word result = 0;
         const auto n = offset_;
-        const auto end = n + bits / 8;
+        const auto end = n + (bits >> 3);
         if (end > fetched_) [[unlikely]] refill(end);
         switch (bits) {
-        case 8: result = bytes_[n]; break;
-        case 16: std::memcpy(&result, bytes_ + n, 2); break;
-        case 32: std::memcpy(&result, bytes_ + n, 4); break;
-        case 64: std::memcpy(&result, bytes_ + n, 8); break;
+        case 8: result = ptr_[n]; break;
+        case 16: std::memcpy(&result, ptr_ + n, 2); break;
+        case 32: std::memcpy(&result, ptr_ + n, 4); break;
+        case 64: std::memcpy(&result, ptr_ + n, 8); break;
         }
         offset_ = end;
         if (!extend) return result;
@@ -136,13 +764,11 @@ private:
     unsigned even_byte(Byte b) const { return (b & 1) ? size() : 8; }
     unsigned stack_width() const { return short_ && !(rex_ & 8) ? 16 : 64; }
 
-    // These helpers populate a fresh Operand, including when writing
-    // directly to the default-initialized Decoded result.
     void init_reg(Operand& o, unsigned index, unsigned bits) const {
         o.kind = Kind::Reg;
-        o.width = bits;
+        o.width = static_cast<std::uint16_t>(bits);
         o.high = !rex_ && bits == 8 && index >= 4 && index < 8;
-        o.reg = index - (o.high ? 4 : 0);
+        o.reg = static_cast<Byte>(index - (o.high ? 4 : 0));
     }
 
     Operand reg(unsigned index, unsigned bits) const {
@@ -155,7 +781,7 @@ private:
 
     void init_mem(Operand& o, unsigned width) const {
         o.kind = Kind::Mem;
-        o.width = width;
+        o.width = static_cast<std::uint16_t>(width);
         o.mem.segment = segment_;
         o.mem.addr32 = d_.addr32;
     }
@@ -173,19 +799,22 @@ private:
         if (mode == 3) return init_reg(out, rm | ((rex_ & 1) << 3), bits);
         init_mem(out, bits);
         auto& a = out.mem;
-        if (rm == 4) {
-            const Byte sib = byte();
-            a.scale = 1u << (sib >> 6);
-            const Byte index = ((sib >> 3) & 7) | ((rex_ & 2) << 2);
-            if (vsib || index != Rsp) a.index = index;
-            if (mode || (sib & 7) != 5) a.base = (sib & 7) | ((rex_ & 1) << 3);
-        } else if (mode == 0 && rm == 5) {
-            a.rip_relative = true;
-        } else {
-            a.base = rm | ((rex_ & 1) << 3);
+        if (rm != 4) {
+            if (mode == 0 && rm == 5) {
+                a.rip_relative = true;
+                a.disp = raw_disp(false);
+                return;
+            }
+            a.base = static_cast<Byte>(rm | ((rex_ & 1) << 3));
+            if (mode) a.disp = raw_disp(mode == 1);
+            return;
         }
-        if (mode == 1 || mode == 2 || a.base == no_reg)
-            a.disp = std::bit_cast<std::int64_t>(raw(mode == 1 ? 8 : 32, true));
+        const Byte sib = byte();
+        a.scale = static_cast<Byte>(1u << (sib >> 6));
+        const Byte index = static_cast<Byte>(((sib >> 3) & 7) | ((rex_ & 2) << 2));
+        if (vsib || index != Rsp) a.index = index;
+        if (mode || (sib & 7) != 5) a.base = static_cast<Byte>((sib & 7) | ((rex_ & 1) << 3));
+        if (mode || a.base == no_reg) a.disp = raw_disp(mode == 1);
     }
 
     ModRM modrm(unsigned bits, unsigned reg_bits = 0, bool vsib = false) {
@@ -203,8 +832,6 @@ private:
     }
 
     void binary(Op op, unsigned bits, bool to_reg = false) {
-        // The output operands already have their default values. Decode
-        // straight into them when the opcode fixes the operand order.
         const Byte b = byte();
         d_.op = op;
         init_reg(to_reg ? d_.dst : d_.src, ((b >> 3) & 7) | ((rex_ & 4) << 1), bits);
@@ -214,14 +841,14 @@ private:
     void relative(Op op, unsigned bits, Byte cc = 0) {
         const auto offset = raw(bits, true);
         d_.op = op;
-        d_.dst = literal(d_.rip + offset_ + offset, 64);
+        init_imm(d_.dst, d_.rip + offset_ + offset, 64);
         d_.cc = cc;
     }
 
-    // Keep frequent integer instructions out of the larger opcode switch
-    // and its stack frame, including for the usual single REX prefix.
     void primary(Byte b) {
         if ((b & 0xfc) == 0x88) return binary(Op::Mov, even_byte(b), b & 2);
+        if (b == 0x0f) return extended(byte());
+        if (b == 0xc4 || b == 0xc5) return vex(b);
         if (b < 0x40 && (b & 7) <= 5) {
             const auto op = alu[b >> 3];
             const auto bw = even_byte(b);
@@ -251,12 +878,9 @@ private:
         }
         if (b >= 0xd8 && b <= 0xdf) return floating_stack(b);
         switch (b) {
-        // Legacy segment pushes/pops, BCD adjustments, PUSHA/POPA,
-        // immediate far control transfers and INTO are invalid in long mode.
         case 0x06: case 0x07: case 0x0e: case 0x16: case 0x17: case 0x1e: case 0x1f:
         case 0x27: case 0x2f: case 0x37: case 0x3f: case 0x60: case 0x61:
         case 0x9a: case 0xce: case 0xd4: case 0xd5: case 0xea: return set(Op::Ud2);
-        case 0x0f: return extended(byte());
         case 0x63: {
             const auto m = modrm(std::min(w, 32u), w);
             return set(Op::Movsx, m.reg, m.rm);
@@ -276,12 +900,10 @@ private:
         case 0x84: case 0x85: return binary(Op::Test, bw);
         case 0x86: case 0x87: return binary(Op::Xchg, bw);
         case 0x8c: case 0x8e: {
-            // REX.B can select a high GPR. The three-bit segment index
-            // is not extended. Even with REX.W the memory operand is m16.
             auto m = modrm(16);
             if (m.group >= 6 || (b == 0x8e && m.group == 1)) return set(Op::Ud2);
             if (b == 0x8e) fail("unsupported segment register write");
-            if (m.rm.kind == Kind::Reg) m.rm.width = w;
+            if (m.rm.kind == Kind::Reg) m.rm.width = static_cast<std::uint16_t>(w);
             const auto selector = guest_selector(static_cast<SegmentRegister>(m.group));
             return set(Op::Mov,m.rm,literal(selector,m.rm.width));
         }
@@ -324,13 +946,14 @@ private:
         }
         case 0xc2: return set(Op::Ret, {}, imm(16));
         case 0xc3: return set(Op::Ret);
-        case 0xc4: case 0xc5: return vex(b);
         case 0xc6: case 0xc7: {
-            const auto modrm_offset = offset_;
-            const auto m = modrm(bw);
-            if (bytes_[modrm_offset] == 0xf8) fail("unsupported RTM instruction"); // XABORT, XBEGIN
-            if (m.group) return set(Op::Ud2);
-            return set(Op::Mov, m.rm, imm(bw));
+            const Byte mod = byte();
+            const Byte group = (mod >> 3) & 7;
+            Operand rm;
+            rm_operand(rm, mod, bw);
+            if (mod == 0xf8) fail("unsupported RTM instruction");
+            if (group) return set(Op::Ud2);
+            return set(Op::Mov, rm, imm(bw));
         }
         case 0xc8: {
             const auto allocation = imm(16);
@@ -347,8 +970,6 @@ private:
         case 0xcd:
             if (byte() == 0x29) return set(Op::FastFail);
             fail("unsupported software interrupt");
-        // Guest CPL3, IOPL=0, no ports enabled. Deny these before
-        // evaluating any implicit string or stack addresses.
         case 0xe4: case 0xe5: case 0xe6: case 0xe7: byte(); return set(Op::Privileged);
         case 0xec: case 0xed: case 0xee: case 0xef:
         case 0x6c: case 0x6d: case 0x6e: case 0x6f:
@@ -380,7 +1001,7 @@ private:
             auto m = modrm(bw);
             if (m.group < 2) return set(m.group ? Op::Dec : Op::Inc, m.rm);
             if (b == 0xfe || m.group == 7) return set(Op::Ud2);
-            m.rm.width = m.group == 6 ? stack_width() : 64;
+            m.rm.width = static_cast<std::uint16_t>(m.group == 6 ? stack_width() : 64);
             if (m.group == 2) return set(Op::Call, m.rm);
             if (m.group == 4) return set(Op::Jmp, m.rm);
             if (m.group == 6) return set(Op::Push, m.rm);
@@ -408,117 +1029,106 @@ private:
         if (d_.op == Op::Simd && invalid_vex()) set(Op::Ud2);
     }
 
-    // Intel SDM Vol. 2 VEX syntax. vvvv is already inverted, so an
-    // unused field must decode to zero. Distinguish invalid encodings
-    // of implemented instructions (#UD) from unsupported opcodes.
     bool invalid_vex() const {
-        const auto op = d_.variant & 255;
+        const auto rule = vex_rules[d_.simd_map - 1][d_.variant & 255];
+        if (rule == VexRule::Ok) return false;
         const bool extra = d_.vvvv != 0;
         const bool wide = d_.vector_bits == 256;
         const bool scalar = d_.rep != 0;
-        const bool memory = d_.dst.kind == Kind::Mem || d_.src.kind == Kind::Mem;
-        if (d_.simd_map == 1) {
-            switch (op) {
-            case 0x10: case 0x11: return extra && (!scalar || memory);
-            case 0x12: case 0x16: return scalar ? extra : wide;
-            case 0x13: case 0x17: case 0x6e: case 0x7e: case 0xc5: case 0xd6:
-                return wide || extra;
-            case 0xc4: return wide;
-            case 0x51: case 0x52: case 0x53: case 0x5a: return extra && !scalar;
-            case 0x28: case 0x29: case 0x2b: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
-            case 0x50: case 0x5b: case 0x6f: case 0x70: case 0x77: case 0x7f:
-            case 0xd7: case 0xe6: case 0xe7: case 0xf0: return extra;
-            default: return false;
-            }
+        switch (rule) {
+        case VexRule::M1_Mov1011:
+            return extra && (!scalar || d_.dst.kind == Kind::Mem || d_.src.kind == Kind::Mem);
+        case VexRule::M1_Mov1216: return scalar ? extra : wide;
+        case VexRule::M1_NoWideNoExtra: return wide || extra;
+        case VexRule::M1_NoWide: return wide;
+        case VexRule::M1_ScalarExtra: return extra && !scalar;
+        case VexRule::M1_NoExtra: return extra;
+        case VexRule::M2_Perm: return d_.rex_w || !wide;
+        case VexRule::M2_NoW: return d_.rex_w;
+        case VexRule::M2_NoExtra: return extra;
+        case VexRule::M3_NoExtra: return extra;
+        case VexRule::M3_NoExtraNoWide: return extra || wide;
+        case VexRule::M3_NoWide: return wide;
+        case VexRule::Ok: return false;
         }
-        if (d_.simd_map == 2) {
-            if (op == 0x16 || op == 0x36) return d_.rex_w || !wide; // VPERMPS/D
-            if ((op >= 0x0c && op <= 0x0f) || op == 0x46) return d_.rex_w;
-            return extra && ((op >= 0x1c && op <= 0x1e) ||
-                (op >= 0x20 && op <= 0x25) || (op >= 0x30 && op <= 0x35));
-        }
-        if (op == 8 || op == 9) return extra;
-        if (op >= 0x14 && op <= 0x17) return extra || wide;
-        if (op >= 0x20 && op <= 0x22) return wide;
         return false;
     }
 
     void x87_op(x87::Action op, Operand operand = {}, unsigned bits = 0, bool store = false) {
         d_.variant = static_cast<std::uint16_t>(op);
-        operand.width = bits;
+        operand.width = static_cast<std::uint16_t>(bits);
         set(Op::X87,store ? operand : Operand{},store ? Operand{} : operand);
     }
 
     void floating_stack(Byte opcode) {
         using enum x87::Action;
-        const auto modrm_offset = offset_;
-        const auto m = modrm(16);
-        const auto second = bytes_[modrm_offset];
+        const Byte second = byte();
+        const Byte group = (second >> 3) & 7;
+        Operand rm;
+        rm_operand(rm, second, 16);
         constexpr std::array math{Add,Multiply,Compare,ComparePop,Subtract,ReverseSubtract,Divide,ReverseDivide};
-        // Intel SDM Vol. 3 §23.18.9 defines the legacy register aliases.
-        // Keep the original FOP even when an alias shares a primitive.
-        if (!(opcode & 1) && m.rm.kind == Kind::Mem) {
+        if (!(opcode & 1) && rm.kind == Kind::Mem) {
             const unsigned width = opcode == 0xdc ? 64 : opcode == 0xde ? 16 : 32;
-            x87_op(math[m.group],m.rm,width);
-        } else if (m.rm.kind == Kind::Mem) {
-            const auto key = ((opcode & 7) << 4) | m.group;
+            x87_op(math[group],rm,width);
+        } else if (rm.kind == Kind::Mem) {
+            const auto key = ((opcode & 7) << 4) | group;
             switch (key) {
             case 0x14: case 0x16: case 0x54: case 0x56: {
-                const bool full = opcode == 0xdd, store = m.group == 6;
+                const bool full = opcode == 0xdd, store = group == 6;
                 const auto op = full ? (store ? SaveLegacy : RestoreLegacy) :
                                        (store ? StoreEnvironment : LoadEnvironment);
-                x87_op(op,m.rm,8*((short_ ? 14 : 28) + (full ? 80 : 0)),store);
+                x87_op(op,rm,8*((short_ ? 14 : 28) + (full ? 80 : 0)),store);
                 break;
             }
-            case 0x15: x87_op(LoadControl,m.rm,16); break;
-            case 0x17: x87_op(StoreControl,m.rm,16,true); break;
-            case 0x57: x87_op(StoreStatus,m.rm,16,true); break;
-            case 0x10: case 0x50: x87_op(LoadReal,m.rm,opcode == 0xd9 ? 32 : 64); break;
+            case 0x15: x87_op(LoadControl,rm,16); break;
+            case 0x17: x87_op(StoreControl,rm,16,true); break;
+            case 0x57: x87_op(StoreStatus,rm,16,true); break;
+            case 0x10: case 0x50: x87_op(LoadReal,rm,opcode == 0xd9 ? 32 : 64); break;
             case 0x12: case 0x13: case 0x52: case 0x53:
-                x87_op(m.group == 2 ? StoreReal : PopReal,m.rm,opcode == 0xd9 ? 32 : 64,true);
+                x87_op(group == 2 ? StoreReal : PopReal,rm,opcode == 0xd9 ? 32 : 64,true);
                 break;
-            case 0x35: x87_op(LoadReal,m.rm,80); break;
-            case 0x37: x87_op(PopReal,m.rm,80,true); break;
-            case 0x70: case 0x30: x87_op(LoadInteger,m.rm,opcode == 0xdf ? 16 : 32); break;
-            case 0x74: x87_op(LoadDecimal,m.rm,80); break;
-            case 0x75: x87_op(LoadInteger,m.rm,64); break;
-            case 0x76: x87_op(PopDecimal,m.rm,80,true); break;
+            case 0x35: x87_op(LoadReal,rm,80); break;
+            case 0x37: x87_op(PopReal,rm,80,true); break;
+            case 0x70: case 0x30: x87_op(LoadInteger,rm,opcode == 0xdf ? 16 : 32); break;
+            case 0x74: x87_op(LoadDecimal,rm,80); break;
+            case 0x75: x87_op(LoadInteger,rm,64); break;
+            case 0x76: x87_op(PopDecimal,rm,80,true); break;
             case 0x72: case 0x73: case 0x32: case 0x33:
-                x87_op(m.group == 2 ? StoreInteger : PopInteger,m.rm,opcode == 0xdf ? 16 : 32,true);
+                x87_op(group == 2 ? StoreInteger : PopInteger,rm,opcode == 0xdf ? 16 : 32,true);
                 break;
-            case 0x77: x87_op(PopInteger,m.rm,64,true); break;
+            case 0x77: x87_op(PopInteger,rm,64,true); break;
             case 0x31: case 0x51: case 0x71:
-                x87_op(TruncateInteger,m.rm,opcode == 0xdb ? 32 : opcode == 0xdd ? 64 : 16,true);
+                x87_op(TruncateInteger,rm,opcode == 0xdb ? 32 : opcode == 0xdd ? 64 : 16,true);
                 break;
             default: fail("unsupported x87 memory operation");
             }
-        } else if (opcode == 0xd8 || opcode == 0xdc) x87_op(math[m.group]);
+        } else if (opcode == 0xd8 || opcode == 0xdc) x87_op(math[group]);
         else if (opcode == 0xde && second == 0xd9) x87_op(ComparePopTwice);
-        else if (opcode == 0xde && m.group != 3) x87_op(m.group == 2 ? ComparePop : math[m.group]);
+        else if (opcode == 0xde && group != 3) x87_op(group == 2 ? ComparePop : math[group]);
         else if (opcode == 0xda && second == 0xe9) x87_op(CompareQuietPopTwice);
-        else if ((opcode == 0xda || opcode == 0xdb) && m.group < 4) x87_op(ConditionalMove);
-        else if (opcode == 0xdb && m.group == 5) x87_op(CompareQuietFlags);
-        else if (opcode == 0xdb && m.group == 6) x87_op(CompareFlags);
-        else if (opcode == 0xdf && m.group == 0) x87_op(FreePop);
-        else if ((opcode == 0xdd || opcode == 0xdf) && m.group == 1) x87_op(Exchange);
-        else if (opcode == 0xdf && (m.group == 2 || m.group == 3)) x87_op(PopReg);
-        else if (opcode == 0xdf && m.group == 5) x87_op(CompareQuietFlagsPop);
-        else if (opcode == 0xdf && m.group == 6) x87_op(CompareFlagsPop);
+        else if ((opcode == 0xda || opcode == 0xdb) && group < 4) x87_op(ConditionalMove);
+        else if (opcode == 0xdb && group == 5) x87_op(CompareQuietFlags);
+        else if (opcode == 0xdb && group == 6) x87_op(CompareFlags);
+        else if (opcode == 0xdf && group == 0) x87_op(FreePop);
+        else if ((opcode == 0xdd || opcode == 0xdf) && group == 1) x87_op(Exchange);
+        else if (opcode == 0xdf && (group == 2 || group == 3)) x87_op(PopReg);
+        else if (opcode == 0xdf && group == 5) x87_op(CompareQuietFlagsPop);
+        else if (opcode == 0xdf && group == 6) x87_op(CompareFlagsPop);
         else if (opcode == 0xdf && second == 0xe0) x87_op(StatusAx);
         else if (opcode == 0xdb && (second == 0xe0 || second == 0xe1 || second == 0xe4))
-            return set(Op::Nop); // FENI, FDISI, FSETPM leave all FPU state alone.
+            return set(Op::Nop);
         else if (opcode == 0xdb && second == 0xe2) x87_op(Clear);
         else if (opcode == 0xdb && second == 0xe3) x87_op(Init);
-        else if (opcode == 0xdd && m.group == 0) x87_op(Free);
-        else if (opcode == 0xdd && m.group == 2) x87_op(StoreReg);
-        else if (opcode == 0xdd && m.group == 3) x87_op(PopReg);
-        else if (opcode == 0xdd && m.group == 4) x87_op(CompareQuiet);
-        else if (opcode == 0xdd && m.group == 5) x87_op(CompareQuietPop);
+        else if (opcode == 0xdd && group == 0) x87_op(Free);
+        else if (opcode == 0xdd && group == 2) x87_op(StoreReg);
+        else if (opcode == 0xdd && group == 3) x87_op(PopReg);
+        else if (opcode == 0xdd && group == 4) x87_op(CompareQuiet);
+        else if (opcode == 0xdd && group == 5) x87_op(CompareQuietPop);
         else if (opcode == 0xd9) {
             if (second < 0xc8) x87_op(LoadReg);
             else if (second < 0xd0) x87_op(Exchange);
             else if (second == 0xd0) x87_op(Noop);
-            else if (m.group == 3) x87_op(PopReg); // D9 D8+i suppresses #IS
+            else if (group == 3) x87_op(PopReg);
             else if (second == 0xe0) x87_op(ChangeSign);
             else if (second == 0xe1) x87_op(Abs);
             else if (second == 0xe4) x87_op(TestZero);
@@ -546,21 +1156,15 @@ private:
         d_.aux.imm = (width << 12) | ((opcode & 7) << 8) | second;
     }
 
-    // Intel SDM Vol. 2, group 15. The mandatory prefix selects the
-    // operation before any operand access. FSGSBASE, CET, PTWRITE
-    // and WAITPKG are absent from this guest's CPUID profile.
     void group15() {
         const auto m = modrm(32);
         if (m.rm.kind == Kind::Reg) {
             if (!d_.vex && !d_.rep && !short_ && m.group >= 5)
-                return set(Op::Fence); // LFENCE, MFENCE, SFENCE ignore r/m.
+                return set(Op::Fence);
             return set(Op::Ud2);
         }
         if (d_.rep) return set(Op::Ud2);
         if (!d_.vex && (m.group == 7 || (short_ && m.group == 6))) {
-            // CLFLUSH, CLFLUSHOPT and CLWB. Guest RAM is coherent.
-            // CLWB permits eviction, so the same checked generation
-            // update handles all three without exposing a host pointer.
             auto address = m.rm;
             address.width = 8;
             return set(Op::Clflush,{},address);
@@ -569,8 +1173,8 @@ private:
         if (m.group == 2 || m.group == 3) {
             d_.variant = 0xae;
             d_.cc = m.group;
-            if (m.group == 2) return set(Op::Simd,{},m.rm); // (V)LDMXCSR
-            return set(Op::Simd,m.rm); // (V)STMXCSR
+            if (m.group == 2) return set(Op::Simd,{},m.rm);
+            return set(Op::Simd,m.rm);
         }
         if (d_.vex) return set(Op::Ud2);
         if (m.group <= 1) {
@@ -584,7 +1188,6 @@ private:
         if (rex_ & 8) d_.aux.imm |= x87::wide_pointer;
     }
 
-    // VEX encodes BMI register operands even when XMM/YMM are unused.
     bool scalar_vex(Byte b, Byte prefix, unsigned bits) {
         Op op;
         if (d_.simd_map == 3 && b == 0xf0 && prefix == 0xf2) op = Op::Rorx;
@@ -632,7 +1235,7 @@ private:
         if (prefix && !bridge) return false;
         if (b == 0x77) {
             d_.vector_bits = 64;
-            set(Op::Simd); // EMMS
+            set(Op::Simd);
             return true;
         }
         const bool group = b >= 0x71 && b <= 0x73;
@@ -641,9 +1244,7 @@ private:
         const bool result_gpr = b == 0xc5 || b == 0xd7;
         const bool register_only = result_gpr || group || bridge || b == 0xf7;
         const bool immediate = group || align || b == 0x70 || b == 0xc4 || b == 0xc5;
-        const bool packed = (b >= 0x60 && b <= 0x6b) || (b >= 0x6f && b <= 0x76) ||
-            (b >= 0xd1 && b <= 0xd5) || (b >= 0xd7 && b <= 0xe5) ||
-            (b >= 0xe8 && b <= 0xef) || (b >= 0xf1 && b <= 0xfe);
+        const bool packed = mmx_packed_table[b];
         if (!packed && !bridge && !gpr && !store && !immediate && !supplemental) return false;
         d_.vector_bits = 64;
         auto m = modrm((gpr && !d_.rex_w) || b == 0xc4 ? 32 : 64,result_gpr ? 32 : 64);
@@ -652,8 +1253,6 @@ private:
             set(Op::Ud2);
             return true;
         }
-        // REX can extend the XMM, GPR or address register only. MMX
-        // operands have no high register bank.
         auto select = [](Operand& o, bool xmm) {
             o.kind = xmm ? Kind::Xmm : Kind::Mmx;
             if (!xmm) o.reg &= 7;
@@ -661,12 +1260,12 @@ private:
         if (!result_gpr) select(m.reg,prefix == 0xf3);
         if (m.rm.kind == Kind::Reg) {
             if (!gpr && b != 0xc4) select(m.rm,prefix == 0xf2);
-        } else if (b >= 0x60 && b <= 0x62) m.rm.width = 32; // PUNPCKL m32
-        else if (b == 0xc4) m.rm.width = 16; // PINSRW m16
+        } else if (b >= 0x60 && b <= 0x62) m.rm.width = 32;
+        else if (b == 0xc4) m.rm.width = 16;
         if (b == 0xf7) {
             auto target = mem(64);
             target.mem.base = Rdi;
-            set(Op::Simd,target,m.reg,m.rm); // MASKMOVQ
+            set(Op::Simd,target,m.reg,m.rm);
         } else if (group) {
             d_.cc = m.group;
             if (m.group == 2 || m.group == 6 || (m.group == 4 && b != 0x73))
@@ -682,16 +1281,14 @@ private:
         const bool single = prefix == 0xf3, twice = prefix == 0xf2, packed = prefix == 0x66;
         const auto scalar = single || twice;
         const unsigned fpbits = twice || packed ? 64 : 32;
-        d_.variant = (unsigned(prefix) << 8) | b;
-        d_.rex_w = rex_ & 8;
+        d_.variant = static_cast<std::uint16_t>((unsigned(prefix) << 8) | b);
+        d_.rex_w = (rex_ & 8) != 0;
         const unsigned vl = d_.vector_bits, integer = d_.rex_w ? 64 : 32;
-        if (d_.vex && scalar_vex(b,prefix,integer)) return;
-        if (!d_.vex && mmx(b,prefix)) return;
+        if (d_.vex && b >= 0xf0 && scalar_vex(b,prefix,integer)) return;
+        if (!d_.vex && (!prefix || (map == 1 && (b == 0x2a || b == 0x2c || b == 0x2d || b == 0xd6))) &&
+            mmx(b,prefix)) return;
         if (map == 1 && b == 0x77 && d_.vex) return set(prefix ? Op::Ud2 : Op::Simd);
         if (d_.vex && map == 2 && packed && b >= 0x90 && b <= 0x93) {
-            // VSIB uses all sixteen vector indices, including index 4.
-            // Keep the vector in aux so ordinary addressing never reads
-            // the GPR with the same register number.
             auto m = modrm(integer,vl,true);
             const auto index = m.rm.mem.index;
             if (index == no_reg || index == m.reg.reg || index == d_.vvvv || m.reg.reg == d_.vvvv)
@@ -747,7 +1344,7 @@ private:
                 reg_gpr = register_only = true;
                 reg_bits = 32;
                 break;
-            case 0x52: case 0x53: // RSQRTPS/SS and RCPPS/SS
+            case 0x52: case 0x53:
                 if (prefix && !single) fail();
                 if (single) {
                     reg_bits = rm_bits = 32;
@@ -805,7 +1402,7 @@ private:
             case 0xd1: case 0xd2: case 0xd3: case 0xe1: case 0xe2:
             case 0xf1: case 0xf2: case 0xf3:
                 if (!packed) fail();
-                rm_bits = 128; // Shared shift count is always an XMM or m128.
+                rm_bits = 128;
                 break;
             case 0xd6:
                 if (!packed) fail();
@@ -832,108 +1429,132 @@ private:
                 m.reg.kind = m.rm.kind = Kind::Xmm;
                 auto target = mem(128);
                 target.mem.base = Rdi;
-                return set(Op::Simd,target,m.reg,m.rm); // MASKMOVDQU implicit [RDI or EDI]
+                return set(Op::Simd,target,m.reg,m.rm);
             }
             default:
-                if (!packed || !((b >= 0x60 && b <= 0x6d) || (b >= 0x74 && b <= 0x76) ||
-                        (b >= 0xd1 && b <= 0xd5) || (b >= 0xd8 && b <= 0xe5) ||
-                        (b >= 0xe8 && b <= 0xef) || (b >= 0xf1 && b <= 0xf6) ||
-                        (b >= 0xf8 && b <= 0xfe))) fail();
+                if (!packed || !map1_packed_int[b]) fail();
             }
         } else if (map == 2 && packed) {
-            if ((b <= 0x0b) || (!d_.vex && (b == 0x10 || b == 0x14 || b == 0x15)) ||
-                (d_.vex && (b == 0x0c || b == 0x0d)) ||
-                (d_.vex && (b == 0x16 || b == 0x36)) ||
-                b == 0x17 || (b >= 0x1c && b <= 0x1e) || b == 0x28 || b == 0x29 ||
-                b == 0x2b || b == 0x37 || (b >= 0x38 && b <= 0x40) ||
-                (d_.vex && b >= 0x45 && b <= 0x47)) {
-                // Both vector operands have the selected vector length.
-            } else if ((d_.vex && (b == 0x0e || b == 0x0f)) || b == 0x2a || b == 0x41) {
-                memory_only = b == 0x2a; // MOVNTDQA
-            } else if (d_.vex && b == 0x13) { // VCVTPH2PS
+            switch (map2_table[b]) {
+            case Map2Kind::FullVec:
+                break;
+            case Map2Kind::LegacyFull:
+                if (d_.vex) fail();
+                break;
+            case Map2Kind::VexFull:
+            case Map2Kind::VexMaskTest:
+                if (!d_.vex) fail();
+                break;
+            case Map2Kind::Movntdqa:
+                memory_only = true;
+                break;
+            case Map2Kind::Phminposuw:
+                break;
+            case Map2Kind::Vcvtph2ps:
+                if (!d_.vex) fail();
                 rm_bits = vl / 2;
                 invalid = d_.rex_w || d_.vvvv;
-            } else if (d_.vex && ((b >= 0x2c && b <= 0x2f) || b == 0x8c || b == 0x8e)) {
+                break;
+            case Map2Kind::Vmaskmov:
+                if (!d_.vex) fail();
                 invalid = b < 0x80 && d_.rex_w;
                 memory_only = true;
-                to_rm = b & 2;
-            } else if (d_.vex && b >= 0x96 && b <= 0xbf && (b & 15) >= 6) {
-                // All FMA3 forms use ModRM.reg as both a source and the
-                // destination. Scalar LIG forms always merge into XMM.
+                to_rm = (b & 2) != 0;
+                break;
+            case Map2Kind::Fma3:
+                if (!d_.vex) fail();
                 if ((b & 15) >= 8 && (b & 1)) {
                     reg_bits = d_.vector_bits = 128;
                     rm_bits = integer;
                 }
-            } else if (d_.vex && ((b >= 0x18 && b <= 0x1a) || (b >= 0x58 && b <= 0x5a) ||
-                                  b == 0x78 || b == 0x79)) {
+                break;
+            case Map2Kind::Broadcast:
+                if (!d_.vex) fail();
                 if (d_.rex_w || d_.vvvv || ((b == 0x19 || b == 0x1a || b == 0x5a) && vl != 256))
                     invalid = true;
                 memory_only = b == 0x1a || b == 0x5a;
                 rm_bits = (b >= 0x78 ? 8u : 32u) << (b & 3);
-            } else if ((b >= 0x20 && b <= 0x25) || (b >= 0x30 && b <= 0x35)) {
+                break;
+            case Map2Kind::PmovExtend: {
                 constexpr unsigned expansion[]{2, 4, 8, 2, 4, 2};
                 rm_bits = vl / expansion[b & 7];
-            } else fail();
+                break;
+            }
+            case Map2Kind::Invalid:
+                fail();
+            }
         } else if (map == 3 && packed) {
             immediate = true;
-            if (d_.vex && (b < 2 || b == 4 || b == 5)) {
-                if (d_.vvvv || (b < 2 ? !d_.rex_w || vl != 256 : d_.rex_w))
-                    invalid = true;
-            } else if (d_.vex && (b == 6 || b == 0x46)) {
+            switch (map3_table[b]) {
+            case Map3Kind::Plain:
+            case Map3Kind::BlendLegacy:
+                break;
+            case Map3Kind::RoundScalar:
+                rm_bits = b == 0x0a ? 32 : 64;
+                break;
+            case Map3Kind::VexPermImm:
+                if (!d_.vex) fail();
+                if (d_.vvvv || (b < 2 ? !d_.rex_w || vl != 256 : d_.rex_w)) invalid = true;
+                break;
+            case Map3Kind::VexPerm2:
+                if (!d_.vex) fail();
                 if (d_.rex_w || vl != 256) invalid = true;
-            } else if ((b >= 0x0c && b <= 0x0e) || (d_.vex && (b == 2 || (b >= 0x4a && b <= 0x4c)))) {
-                if (d_.vex && d_.rex_w && (b == 2 || b >= 0x4a)) invalid = true;
-            } else if (b >= 0x60 && b <= 0x63) {
+                break;
+            case Map3Kind::VexBlend:
+                if (!d_.vex) fail();
+                if (d_.rex_w) invalid = true;
+                break;
+            case Map3Kind::PcmpStr:
                 if (d_.vex && (d_.vvvv || vl != 128)) invalid = true;
-            } else if (b >= 0x14 && b <= 0x17) {
+                break;
+            case Map3Kind::Pextr:
                 to_rm = rm_gpr = true;
                 memory_bits = b == 0x16 ? integer : b == 0x17 ? 32 : 8u << (b - 0x14);
                 rm_bits = std::max(memory_bits, 32u);
-            } else if (d_.vex && (b == 0x18 || b == 0x19 || b == 0x38 || b == 0x39)) {
+                break;
+            case Map3Kind::Lane128:
+                if (!d_.vex) fail();
                 if (vl != 256 || d_.rex_w || ((b & 1) && d_.vvvv)) invalid = true;
-                to_rm = b & 1;
+                to_rm = (b & 1) != 0;
                 rm_bits = 128;
-            } else if (d_.vex && b == 0x1d) { // VCVTPS2PH
+                break;
+            case Map3Kind::Vcvtps2ph:
+                if (!d_.vex) fail();
                 to_rm = true;
                 rm_bits = vl / 2;
                 invalid = d_.rex_w || d_.vvvv;
-            } else if (b == 0x21) {
-                memory_bits = 32; // INSERTPS selects a full register lane or an m32
-            } else if (b >= 0x40 && b <= 0x42) {
-                // DPPS/DPPD and MPSADBW consume full vector sources.
-            } else if (b == 0x20 || b == 0x22) {
+                break;
+            case Map3Kind::Insertps:
+                memory_bits = 32;
+                break;
+            case Map3Kind::Pinsr:
                 rm_gpr = true;
                 rm_bits = b == 0x20 ? 32 : integer;
                 memory_bits = b == 0x20 ? 8 : integer;
-            } else if (b == 0x0a || b == 0x0b) {
-                rm_bits = b == 0x0a ? 32 : 64;
-            } else if (b != 8 && b != 9 && b != 0x0f) fail();
+                break;
+            case Map3Kind::Invalid:
+                fail();
+            }
         } else fail();
 
         auto m = modrm(rm_bits, reg_bits);
-        // The ModR/M class is architectural for both legacy and VEX
-        // encodings. Consume the immediate without reading a data operand.
         if (invalid || (m.rm.kind == Kind::Mem ? register_only : memory_only)) {
             if (immediate) byte();
             return set(Op::Ud2);
         }
-        // A scalar LIG encoding merges into XMM, never into 256 bits.
-        const bool scalar_fp = scalar && (b == 0x10 || b == 0x11 || b == 0x2a ||
-            b == 0x2c || b == 0x2d || b == 0x51 || b == 0x58 || b == 0x59 ||
-            b == 0x5a || (b >= 0x5c && b <= 0x5f) || b == 0xc2);
-        if (d_.vex && ((map == 1 && (scalar_fp || b == 0x2e || b == 0x2f)) ||
+        if (d_.vex && ((map == 1 && ((scalar && map1_scalar_fp[b]) || b == 0x2e || b == 0x2f)) ||
                        (map == 3 && (b == 0x0a || b == 0x0b))))
             d_.vector_bits = 128;
         if (map == 2 && (b == 0x0e || b == 0x0f || b == 0x17 || b == 0x2a || b == 0x41)) {
             if ((b == 0x41 && vl != 128) || (d_.vex && d_.vvvv)) return set(Op::Ud2);
         }
         if (map == 3 && (b == 0x21 || b == 0x41) && vl != 128) {
-            byte(); // consume imm8
+            byte();
             return set(Op::Ud2);
         }
         if (!reg_gpr) m.reg.kind = Kind::Xmm;
         if (m.rm.kind == Kind::Mem) {
-            if (memory_bits) m.rm.width = memory_bits;
+            if (memory_bits) m.rm.width = static_cast<std::uint16_t>(memory_bits);
         } else {
             if (!rm_gpr) m.rm.kind = Kind::Xmm;
         }
@@ -941,7 +1562,7 @@ private:
             d_.cc = m.group;
             if (m.group != 2 && m.group != 6 && !(b != 0x73 && m.group == 4) &&
                     !(b == 0x73 && (m.group == 3 || m.group == 7))) {
-                byte(); // consume imm8
+                byte();
                 return set(Op::Ud2);
             }
             m.reg = m.rm;
@@ -965,25 +1586,22 @@ private:
         switch (b) {
         case 0x00: {
             const auto m = modrm(16);
-            // SLDT/STR are blocked by guest CR4.UMIP. LLDT/LTR require
-            // CPL0 independently. No host descriptor state is involved.
             if (m.group <= 3) return set(Op::Privileged);
             if (m.group == 4 || m.group == 5) return set(m.group == 4 ? Op::Verr : Op::Verw,{},m.rm);
             return set(Op::Ud2);
         }
         case 0x01: {
-            const auto modrm_offset = offset_;
-            const auto m = modrm(16);
-            // Decode all addressing bytes before checking privilege.
-            // SGDT/SIDT/SMSW are blocked by UMIP, LGDT/LIDT/LMSW/INVLPG
-            // always require CPL0. Register forms have separate encodings.
-            if (m.group == 4 || m.group == 6 ||
-                (m.rm.kind == Kind::Mem && (m.group <= 3 || m.group == 7)))
+            const Byte mod = byte();
+            const Byte group = (mod >> 3) & 7;
+            Operand rm;
+            rm_operand(rm, mod, 16);
+            if (group == 4 || group == 6 ||
+                (rm.kind == Kind::Mem && (group <= 3 || group == 7)))
                 return set(Op::Privileged);
-            switch (bytes_[modrm_offset]) {
+            switch (mod) {
             case 0xd0: return x87_op(x87::Action::ReadXcr);
             case 0xd1: return x87_op(x87::Action::WriteXcr);
-            case 0xf8: return set(Op::Privileged); // SWAPGS
+            case 0xf8: return set(Op::Privileged);
             case 0xf9: return set(Op::Rdtscp);
             default: fail();
             }
@@ -992,37 +1610,27 @@ private:
             const auto m = modrm(16,w);
             return set(b == 0x02 ? Op::Lar : Op::Lsl,m.reg,m.rm);
         }
-        case 0x33: // RDPMC, guest CR4.PCE=0
-        case 0x06: case 0x08: case 0x09: // CLTS, INVD, WBINVD
-        case 0x30: case 0x32: return set(Op::Privileged); // WRMSR, RDMSR
+        case 0x33:
+        case 0x06: case 0x08: case 0x09:
+        case 0x30: case 0x32: return set(Op::Privileged);
         case 0x20: case 0x21: case 0x22: case 0x23: {
-            // MOV to/from CRn and DRn always names a GPR. ModR/M.mod
-            // is ignored, even when it would normally introduce a SIB.
             const auto number = ((byte() >> 3) & 7) | ((rex_ & 4) << 1);
-            const bool valid = (b & 1) ? number < 8 : ((0x11d >> number) & 1); // CR0,2,3,4,8
+            const bool valid = (b & 1) ? number < 8 : ((0x11d >> number) & 1);
             return set(valid ? Op::Privileged : Op::Ud2);
         }
-        // UD0/UD1 decode a ModR/M operand without referencing memory.
         case 0xff: case 0xb9: modrm(w); return set(Op::Ud2);
         case 0x0b: return set(Op::Ud2);
         case 0x0d: {
-            // PREFETCH, PREFETCHW and PREFETCHWT1 are nonfaulting hints.
-            // Decode all addressing bytes without touching the guest VA.
             const auto m = modrm(8);
             if (m.rm.kind != Kind::Mem || m.group > 2) fail();
             return set(Op::Nop);
         }
-        // 0F 1E is hint-NOP space. ENDBR64/32 and, with CET shadow stacks
-        // disabled, RDSSPD/RDSSPQ and the other CET forms leave all state
-        // unchanged, so software probing for shadow stacks reads zero.
         case 0x18: case 0x1e: case 0x1f: modrm(w); return set(Op::Nop);
         case 0x31: return set(Op::Rdtsc);
         case 0x38: case 0x3a: {
             d_.simd_map = b == 0x38 ? 2 : 3;
             const auto opcode = byte();
             if (b == 0x38 && d_.rep == 0xf2 && (opcode == 0xf0 || opcode == 0xf1)) {
-                // A 66 prefix selects a word source only. CRC32 always
-                // writes a zero-extended dword, including the REX.W form.
                 const auto m = modrm(opcode == 0xf0 ? 8 : w,rex_ & 8 ? 64 : 32);
                 return set(Op::Crc32,m.reg,m.rm);
             }
@@ -1067,12 +1675,11 @@ private:
         case 0xc3: {
             const auto m = modrm(w);
             if (m.rm.kind != Kind::Mem || w == 16 || d_.rep) return set(Op::Ud2);
-            return set(Op::Mov,m.rm,m.reg); // MOVNTI, normal write to coherent guest RAM
+            return set(Op::Mov,m.rm,m.reg);
         }
         case 0xc7: {
             auto m = modrm(rex_ & 8 ? 128 : 64);
             if (d_.rep == 0xf3 && m.group == 7) {
-                // In long mode RDPID writes a full GPR even with a 66h prefix.
                 m.rm.width = 64;
                 return m.rm.kind == Kind::Reg ? set(Op::Rdpid,m.rm) : set(Op::Ud2);
             }
@@ -1090,14 +1697,209 @@ private:
     }
 };
 
+// Keep Decoder's 15-byte spill buffer and exception frame out of decode()'s
+// prologue so the hot fast path has no stack canary and minimal spills.
+[[gnu::noinline]] void decode_slow(const Memory& memory, Word rip, Decoded& result,
+                                   const Byte* direct) {
+    const unsigned page_left = static_cast<unsigned>(page_size - (rip & (page_size - 1)));
+    Decoder(memory, rip, result, direct, page_left).run();
+}
+
+// Sibling-tail-called from decode() for the non-BinaryRM/non-RelBranch cases.
+[[gnu::noinline]] void decode_secondary(const Memory& memory, Word rip, Decoded& result,
+                                        const Byte* direct, const Byte* cur, Byte b, Byte rex,
+                                        unsigned w, PrimaryEntry e) {
+    switch (e.kind()) {
+    case PrimaryKind::Simple:
+        if (b == 0xc3 || b == 0xcc) {
+            result.op = static_cast<Op>(e.op);
+        } else if (b == 0xc2) {
+            result.op = Op::Ret;
+            result.src.kind = Kind::Imm;
+            result.src.width = 16;
+            result.src.imm = load_u16(cur);
+            cur += 2;
+        } else if (b == 0xc9) {
+            result.op = Op::Leave;
+            result.dst.kind = Kind::Reg;
+            result.dst.width = 64;
+            result.dst.reg = Rbp;
+        } else if (b >= 0x90 && b <= 0x97) {
+            const unsigned idx = (b & 7) | ((rex & 1) << 3);
+            if (idx == Rax) {
+                result.op = Op::Nop;
+            } else {
+                result.op = Op::Xchg;
+                result.dst.kind = Kind::Reg;
+                result.dst.width = static_cast<std::uint16_t>(w);
+                result.dst.reg = Rax;
+                result.src.kind = Kind::Reg;
+                result.src.width = static_cast<std::uint16_t>(w);
+                result.src.reg = static_cast<Byte>(idx);
+            }
+        } else if (b == 0x98) {
+            result.op = Op::Cbw;
+            result.dst.kind = Kind::Reg;
+            result.dst.width = static_cast<std::uint16_t>(w);
+            result.dst.reg = Rax;
+            result.src.kind = Kind::Reg;
+            result.src.width = static_cast<std::uint16_t>(w >> 1);
+            result.src.reg = Rax;
+        } else {
+            result.op = Op::Cwd;
+            result.dst.kind = Kind::Reg;
+            result.dst.width = static_cast<std::uint16_t>(w);
+            result.dst.reg = Rdx;
+            result.src.kind = Kind::Reg;
+            result.src.width = static_cast<std::uint16_t>(w);
+            result.src.reg = Rax;
+        }
+        result.next = rip + static_cast<Word>(cur - direct);
+        return;
+    case PrimaryKind::Esc0F:
+        if (fast_decode_0f(result, rip, direct, cur, rex, w)) return;
+        break;
+    case PrimaryKind::AluImm: {
+        const Byte mod = *cur++;
+        result.op = alu[(mod >> 3) & 7];
+        if (b == 0x80) {
+            cur = fast_rm<true>(result.dst, cur, mod, 8, rex);
+            result.src.kind = Kind::Imm;
+            result.src.width = 8;
+            result.src.imm = *cur++;
+        } else {
+            cur = fast_rm<false>(result.dst, cur, mod, w, rex);
+            cur = fast_imm_alu(result.src, cur, w, b == 0x83);
+        }
+        result.next = rip + static_cast<Word>(cur - direct);
+        return;
+    }
+    case PrimaryKind::PushPop:
+        result.op = static_cast<Op>(e.op);
+        result.dst.kind = Kind::Reg;
+        result.dst.width = 64;
+        result.dst.reg = static_cast<Byte>((b & 7) | ((rex & 1) << 3));
+        result.next = rip + static_cast<Word>(cur - direct);
+        return;
+    case PrimaryKind::OtherFast:
+        if (fast_decode_other(result, rip, direct, cur, b, rex, w)) return;
+        break;
+    case PrimaryKind::MovImmReg:
+        result.op = Op::Mov;
+        if (b & 8) {
+            fast_set_reg<false>(result.dst, (b & 7) | ((rex & 1) << 3), w, rex);
+            result.src.kind = Kind::Imm;
+            result.src.width = static_cast<std::uint16_t>(w);
+            if (w == 64) {
+                result.src.imm = load_u64(cur);
+                cur += 8;
+            } else {
+                result.src.imm = static_cast<std::uint32_t>(load_s32(cur));
+                cur += 4;
+            }
+        } else {
+            fast_set_reg<true>(result.dst, (b & 7) | ((rex & 1) << 3), 8, rex);
+            result.src.kind = Kind::Imm;
+            result.src.width = 8;
+            result.src.imm = *cur++;
+        }
+        result.next = rip + static_cast<Word>(cur - direct);
+        return;
+    case PrimaryKind::MovImmRM: {
+        const Byte mod = *cur++;
+        if (mod == 0xf8) [[unlikely]] break;
+        if ((mod >> 3) & 7) {
+            cur = skip_rm(cur, mod);
+            result.op = Op::Ud2;
+        } else {
+            result.op = Op::Mov;
+            if (b & 1) {
+                cur = fast_rm<false>(result.dst, cur, mod, w, rex);
+                cur = fast_imm_alu(result.src, cur, w, false);
+            } else {
+                cur = fast_rm<true>(result.dst, cur, mod, 8, rex);
+                result.src.kind = Kind::Imm;
+                result.src.width = 8;
+                result.src.imm = *cur++;
+            }
+        }
+        result.next = rip + static_cast<Word>(cur - direct);
+        return;
+    }
+    default:
+        break;
+    }
+    decode_slow(memory, rip, result, direct);
+}
+
 } // namespace
 
 Decoded decode(const Memory& memory, std::uint64_t rip) {
     // Let Clang copy the defaults (including no_reg and the SIMD fields)
     // with paired vector loads/stores instead of many small scalar stores.
+    const FlatView fv = memory.flat();
     static constexpr Decoded initial{};
     Decoded result = initial;
-    Decoder(memory, rip, result).run();
+    const Byte* direct = nullptr;
+    if (fv.base && rip < flat_span &&
+        (__atomic_load_n(&fv.table[rip >> 12], __ATOMIC_RELAXED) & fast_exec)) [[likely]] {
+        direct = reinterpret_cast<const Byte*>(fv.base + rip);
+        if ((rip & (page_size - 1)) <= page_size - 15) [[likely]] {
+            result.rip = rip;
+            // Branchless optional REX prefix decode (~46% of x64 instructions have REX).
+            const Byte b0 = direct[0];
+            const Byte b1 = direct[1];
+            const bool is_rex = (b0 & 0xf0) == 0x40;
+            const Byte rex = is_rex ? b0 : Byte{0};
+            const Byte b = is_rex ? b1 : b0;
+            const Byte* cur = direct + 1 + is_rex;
+            const unsigned w = 32u + ((rex & 8u) << 2);
+            const auto e = primary_table[b];
+            const auto kind = e.kind();
+            // Hot path 1 (~44% of real x64 instructions): MOV, ALU, TEST, XCHG, LEA, MOVSXD.
+            if (kind == PrimaryKind::BinaryRM) [[likely]] {
+                const Byte mod = *cur++;
+                if ((e.meta & F_LEA) && mod >= 0xc0) [[unlikely]] {
+                    result.op = Op::Ud2;
+                    result.next = rip + static_cast<Word>(cur - direct);
+                    return result;
+                }
+                result.op = static_cast<Op>(e.op);
+                const bool to_reg = (e.meta & F_TO_REG) != 0;
+                Operand& reg_op = to_reg ? result.dst : result.src;
+                Operand& rm_op = to_reg ? result.src : result.dst;
+                const unsigned reg_idx = ((mod >> 3) & 7) | ((rex & 4) << 1);
+                if (!(e.meta & F_BYTE)) [[likely]] {
+                    const unsigned rm_bits = (e.meta & F_MOVSXD) ? 32u : w;
+                    fast_set_reg<false>(reg_op, reg_idx, w, rex);
+                    cur = fast_rm<false>(rm_op, cur, mod, rm_bits, rex);
+                } else {
+                    fast_set_reg<true>(reg_op, reg_idx, 8, rex);
+                    cur = fast_rm<true>(rm_op, cur, mod, 8, rex);
+                }
+                result.next = rip + static_cast<Word>(cur - direct);
+                return result;
+            }
+            // Hot path 2 (~15%): CALL rel32, JMP rel8/rel32, Jcc rel8.
+            if (kind == PrimaryKind::RelBranch) {
+                const bool is32 = (e.meta & F_REL32) != 0;
+                const std::int32_t raw32 = load_s32(cur);
+                const std::int64_t off = is32 ? std::int64_t{raw32} : std::int64_t{static_cast<std::int8_t>(raw32)};
+                cur += is32 ? 4u : 1u;
+                result.op = static_cast<Op>(e.op);
+                result.cc = (e.meta & F_HAS_CC) ? (b & 15) : 0;
+                result.dst.kind = Kind::Imm;
+                result.dst.width = 64;
+                const Word next = rip + static_cast<Word>(cur - direct);
+                result.dst.imm = next + static_cast<Word>(off);
+                result.next = next;
+                return result;
+            }
+            decode_secondary(memory, rip, result, direct, cur, b, rex, w, e);
+            return result;
+        }
+    }
+    decode_slow(memory, rip, result, direct);
     return result;
 }
 

@@ -335,6 +335,87 @@ bool compare_bytes(Runtime&, GuestThread& t) {
     return true;
 }
 
+// Repeated integer callbacks from the same suspended call. The caller is
+// immutable, including SIMD/x87 state. Install the bridge only while guest
+// code is running and leave the faulting CPU intact on an escaping unwind.
+struct Comparator {
+    GuestThread& thread;
+    Va target, context;
+    bool with_context;
+    const Cpu caller = thread.cpu;
+    const GuestThread::CallbackFrame frame{
+        thread.entry_context(target,{}).gpr[Rsp],caller,thread.bridge,false};
+
+    void start(Va lhs, Va rhs) const {
+        // A previous callback may have overwritten the token, changed page
+        // permissions or started another thread. Never cache a host pointer.
+        thread.memory.write(frame.sp,return_pc);
+        auto& cpu = thread.cpu;
+        cpu.gpr[Rsp] = frame.sp;
+        cpu.rip = target;
+        if (with_context) {
+            cpu.gpr[Rcx] = context;
+            cpu.gpr[Rdx] = lhs;
+            cpu.gpr[R8] = rhs;
+        } else {
+            cpu.gpr[Rcx] = lhs;
+            cpu.gpr[Rdx] = rhs;
+        }
+        ++thread.callbacks;
+    }
+
+    std::int32_t operator()(Va lhs, Va rhs) const {
+        // Keep USER lock handoff and exception-handler TF rules in Call.
+        if (active_callout || thread.exception_depth) {
+            const std::array args{context,lhs,rhs};
+            return std::int32_t(Call(thread).callback(target,std::span(args).subspan(!with_context)));
+        }
+        start(lhs,rhs);
+        struct Restore {
+            GuestThread& thread;
+            const GuestThread::CallbackFrame* previous;
+            ~Restore() { thread.bridge = previous; }
+        } restore{thread,thread.bridge};
+        thread.bridge = &frame;
+        const auto result = thread.enter(thread.cpu);
+        if (!thread.exited) thread.cpu = caller;
+        return std::int32_t(result);
+    }
+};
+
+// While a run is live the JIT can consume a result and start another
+// comparison without reentering Engine::step. The continuation may only
+// update local indices and choose the next pair, never call guest code.
+struct ComparisonRun {
+    static thread_local ComparisonRun* active;
+    ComparisonRun* previous = active;
+    const Comparator& compare;
+    Va lhs, rhs;
+    bool done{};
+    void* state;
+    bool (*advance)(void*,std::int32_t,Va&,Va&);
+
+    template<class Next>
+    ComparisonRun(const Comparator& cmp, Va a, Va b, Next& next)
+        : compare(cmp), lhs(a), rhs(b), state(&next),
+          advance([](void* state, std::int32_t order, Va& lhs, Va& rhs) {
+              return (*static_cast<Next*>(state))(order,lhs,rhs);
+          }) { active = this; }
+    ~ComparisonRun() { active = previous; }
+
+    template<class Next>
+    static void run(const Comparator& cmp, Va a, Va b, Next next) {
+        ComparisonRun run(cmp,a,b,next);
+        for (;;) {
+            const auto result = cmp(run.lhs,run.rhs);
+            // A chain can end before or after consuming this result. The
+            // interpreter and unchained returns always advance here.
+            if (cmp.thread.exited || run.done || !next(result,run.lhs,run.rhs)) return;
+        }
+    }
+};
+thread_local ComparisonRun* ComparisonRun::active{};
+
 // Bounds-checked introsort with natural ascending/descending fast paths.
 // Every index remains strictly inside [0, count), and every comparator call
 // passes addresses inside [base, base + count * width), so even an
@@ -347,15 +428,8 @@ template<bool WithContext> bool sort_array(Runtime&, GuestThread& t) {
     if (!width || !base || !comparator || count > (UINT64_MAX - base) / width) return false;
     const auto context = WithContext ? call.arg(4) : 0;
 
-    auto cmp = [&](Va a, Va b) -> std::int32_t {
-        if constexpr (WithContext) {
-            const std::array<Va,3> args{context, base + a * width, base + b * width};
-            return static_cast<std::int32_t>(call.callback(comparator,args));
-        } else {
-            const std::array<Va,2> args{base + a * width, base + b * width};
-            return static_cast<std::int32_t>(call.callback(comparator,args));
-        }
-    };
+    const Comparator compare{t,comparator,context,WithContext};
+    auto cmp = [&](Va a, Va b) { return compare(base + a * width,base + b * width); };
     auto less = [&](Va a, Va b) -> bool { return cmp(a,b) < 0; };
 
     auto swap_elem = [&](Va a, Va b) {
@@ -400,28 +474,25 @@ template<bool WithContext> bool sort_array(Runtime&, GuestThread& t) {
 
     // Detect already-sorted or strictly reverse-sorted runs in O(N).
     // Random inputs exit after ~1.7 comparisons on average.
-    const auto first_order = cmp(0,1);
+    bool descending = false, sorted = true;
+    const auto last = base + (count-1)*width;
+    ComparisonRun::run(compare,base,base+width,[&](std::int32_t order, Va& lhs, Va& rhs) {
+        if (lhs == base) descending = order > 0;
+        else if ((order > 0) != descending) {
+            sorted = false;
+            return false;
+        }
+        if (rhs == last) return false;
+        lhs = rhs;
+        rhs += width;
+        return true;
+    });
     if (t.exited) return true;
-    if (first_order <= 0) {
-        Va i = 1;
-        while (i + 1 < count) {
-            if (cmp(i,i + 1) > 0 || t.exited) break;
-            ++i;
-        }
-        if (t.exited) return true;
-        if (i + 1 == count) { t.complete(0); return true; }
-    } else {
-        Va i = 1;
-        while (i + 1 < count) {
-            if (cmp(i,i + 1) <= 0 || t.exited) break;
-            ++i;
-        }
-        if (t.exited) return true;
-        if (i + 1 == count) {
+    if (sorted) {
+        if (descending)
             for (Va l = 0, r = count - 1; l < r; ++l, --r) swap_elem(l,r);
-            t.complete(0);
-            return true;
-        }
+        t.complete(0);
+        return true;
     }
 
     // Guest comparisons are much more expensive than moving indices.
@@ -434,8 +505,21 @@ template<bool WithContext> bool sort_array(Runtime&, GuestThread& t) {
         if (std::unique_ptr<Index[]> work{new (std::nothrow) Index[2 * n]}) {
             auto* order = work.get();
             auto* next = order + n;
-            for (Index i = 0; i < n; ++i) order[i] = i;
-            for (Index step = 1; step < n; step *= 2) {
+            // Write sorted pairs directly. This first merge pass needs no
+            // identity array and can chain across every pair boundary.
+            Index pair = 0;
+            ComparisonRun::run(compare,base+width,base,[&](std::int32_t result, Va& lhs, Va& rhs) {
+                order[pair] = pair + (result < 0);
+                order[pair+1] = pair + (result >= 0);
+                pair += 2;
+                if (pair+1 >= n) return false;
+                rhs = base + pair*width;
+                lhs = rhs + width;
+                return true;
+            });
+            if (t.exited) return true;
+            if (pair < n) order[pair] = pair;
+            for (Index step = 2; step < n; step *= 2) {
                 for (Index lo = 0; lo < n; lo += 2 * step) {
                     const auto mid = std::min(n,lo + step), hi = std::min(n,mid + step);
                     // Skip the merge for adjacent runs already in order.
@@ -447,11 +531,8 @@ template<bool WithContext> bool sort_array(Runtime&, GuestThread& t) {
                     if (t.exited) return true;
                     auto a = lo, b = mid, out = lo;
                     Index streak = 0, previous = 0, repeats = 0;
-                    bool side = false;
-                    while (a < mid && b < hi) {
-                        // The failed boundary test already ordered this pair.
-                        const bool right = (a + 1 == mid && b == mid) || less(order[b],order[a]);
-                        if (t.exited) return true;
+                    bool side = false, alternating = false;
+                    const auto take_one = [&](bool right) {
                         next[out++] = right ? order[b++] : order[a++];
                         if (side != right) {
                             repeats = streak == previous ? repeats + 1 : 0;
@@ -459,12 +540,26 @@ template<bool WithContext> bool sort_array(Runtime&, GuestThread& t) {
                             side = right;
                         }
                         ++streak;
+                        alternating = repeats >= 2 && streak >= 2 && streak == previous;
+                    };
+                    const auto known = [&] { return a + 1 == mid && b == mid; };
+                    const auto item = [&](Index i) { return base + order[i]*width; };
+                    while (a < mid && b < hi) {
+                        // The failed boundary test already ordered this pair.
+                        if (known()) take_one(true);
+                        else ComparisonRun::run(compare,item(b),item(a),[&](std::int32_t result, Va& lhs, Va& rhs) {
+                            take_one(result < 0);
+                            if (a == mid || b == hi || known() || alternating || streak == 8) return false;
+                            lhs = item(b);
+                            rhs = item(a);
+                            return true;
+                        });
+                        if (t.exited) return true;
                         // Grouped keys often alternate in equally long runs.
                         // Use repeated lengths only to choose a probe:
                         // the endpoint comparison must prove every copy.
-                        const bool alternating = repeats >= 2 && streak >= 2 && streak == previous;
                         if (!alternating && streak != 8) continue;
-                        bool probe_right = right;
+                        bool probe_right = side;
                         for (Index span = streak; a < mid && b < hi;) {
                             if (alternating) probe_right = !probe_right;
                             auto& at = probe_right ? b : a;
@@ -614,24 +709,18 @@ template<bool WithContext> bool search_array(Runtime&, GuestThread& t) {
     if (!count) { t.complete(0); return true; }
     if (!base || !compare || !width || count > (UINT64_MAX - base) / width) return false;
     const auto context = WithContext ? call.arg(5) : 0;
-    Va low = 0, high = count;
-    while (low < high) {
-        const auto middle = low + (high - low) / 2;
-        const auto item = base + middle * width;
-        std::int32_t order;
-        if constexpr (WithContext) {
-            const std::array<Va,3> args{context,key,item};
-            order = static_cast<std::int32_t>(call.callback(compare,args));
-        } else {
-            const std::array<Va,2> args{key,item};
-            order = static_cast<std::int32_t>(call.callback(compare,args));
-        }
-        if (t.exited) return true;
-        if (!order) { t.complete(item); return true; }
+    const Comparator cmp{t,compare,context,WithContext};
+    Va low = 0, high = count, middle = count/2, result = 0;
+    ComparisonRun::run(cmp,key,base + middle*width,[&](std::int32_t order, Va&, Va& item) {
+        if (!order) { result = item; return false; }
         if (order > 0) low = middle + 1;
         else high = middle;
-    }
-    t.complete(0);
+        if (low == high) return false;
+        middle = low + (high-low)/2;
+        item = base + middle*width;
+        return true;
+    });
+    if (!t.exited) t.complete(result);
     return true;
 }
 
@@ -675,6 +764,19 @@ bool system_file_time(Runtime&, GuestThread& t) {
 }
 
 } // namespace
+
+bool Runtime::continue_callback(GuestThread& t) {
+    auto* run = ComparisonRun::active;
+    if (!run || run->done || t.bridge != &run->compare.frame ||
+        t.cpu.gpr[Rsp] != t.bridge->sp + 8 || active_callout) return false;
+    if (!run->advance(run->state,std::int32_t(t.cpu.gpr[Rax]),run->lhs,run->rhs)) {
+        run->done = true;
+        return false;
+    }
+    t.cpu = run->compare.caller;
+    run->compare.start(run->lhs,run->rhs);
+    return true;
+}
 
 template<Op O, bool Nt> bool HotServices::synchronize(Runtime& r, GuestThread& t) {
     if constexpr (Nt) {
@@ -890,7 +992,6 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
     static constexpr Entry waits[]{
         {"SleepConditionVariableSRW",synchronize<Op::SleepLock,false>},
         {"SleepConditionVariableCS",synchronize<Op::SleepSection,false>},
-        {"WaitOnAddress",synchronize<Op::WaitAddress,false>},
     };
     static constexpr Entry crt_names[]{
         {"malloc",heap<Quick::Malloc>},{"free",heap<Quick::Free>},{"calloc",heap<Quick::Calloc>},
@@ -941,6 +1042,9 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         if (!Hot::disk_handle(c.arg(0))) return std::nullopt;
         return r.file_api_.dispatch(op,c);
     };
+    static constexpr Hot::Ordinary file_call = [](Runtime& r, Call& c, std::string_view op) {
+        return r.file_api_.dispatch(op,c);
+    };
     if (library == "user32.dll" &&
         (name == "PeekMessageW" || name == "PeekMessageA" || name == "GetMessageW" ||
          name == "GetMessageA" || name == "DispatchMessageW" || name == "DispatchMessageA")) {
@@ -949,6 +1053,29 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         }};
     }
     if (library == "kernel32.dll" || library == "kernelbase.dll") {
+        if (name == "SetEvent" || name == "ResetEvent" || name == "SwitchToThread" ||
+            name == "ReleaseSemaphore" || name == "ReleaseMutex") {
+            return {.ordinary = [](Runtime& r, Call& c, std::string_view op) {
+                return r.threads_.dispatch(op,c);
+            }, .chain = Hot::Chain::Leaf};
+        }
+        if (name == "WaitForMultipleObjectsEx") {
+            return {.handler = [](Runtime& r, GuestThread& t) {
+                const auto stack = t.cpu.gpr[Rsp] + 40;
+                if (unsigned(t.argument(3)) || r.vulkan_.frames_waiting() ||
+                    stack % page_size > page_size - sizeof(Va) ||
+                    (t.memory.rights(stack) & (Read | Guard)) != Read || t.argument(4)) return false;
+                // Snapshot bAlertable. A second stack read could turn this
+                // poll into an APC callback while the engine is active.
+                const std::array<Va,5> args{t.argument(0),t.argument(1),t.argument(2),0,0};
+                Call poll(Call(t),args);
+                const auto result = r.threads_.dispatch("WaitForMultipleObjectsEx",poll);
+                if (!result) return false;
+                t.cpu.tsc_aux = r.threads_.virtual_processor(t.cpu.tsc_aux);
+                if (!t.exited) t.complete(*result);
+                return true;
+            }, .chain = Hot::Chain::Leaf};
+        }
         if (name == "Sleep" || name == "SleepEx" || name == "WaitForSingleObject" ||
             name == "WaitForSingleObjectEx" || name == "WaitForMultipleObjects")
             return {.chain = Hot::Chain::Poll};
@@ -980,6 +1107,7 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         }
         if (name == "SetFilePointer" || name == "SetFilePointerEx") {
             return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
+                if (Hot::disk_handle(c.arg(0))) return r.file_api_.dispatch(op,c);
                 if (const auto index = r.process_.standard_stream(c.arg(0))) return r.file_api_.stream(op,c,*index);
                 return r.file_api_.dispatch(op,c);
             }, .chain = Hot::Chain::Disk};
@@ -1010,10 +1138,28 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         };
         if (std::ranges::find(disk,name) != std::end(disk))
             return {.ordinary = disk_call, .chain = Hot::Chain::Disk};
+        if (name == "GetFileAttributesW" || name == "GetFileAttributesExW" || name == "FindFirstFileW" ||
+            name == "FindFirstFileExW" || name == "FindNextFileW" || name == "FindClose" ||
+            name == "PostQueuedCompletionStatus")
+            return {.ordinary = file_call, .chain = Hot::Chain::Leaf};
+        if (name == "CreateFileW") {
+            return {.ordinary = [](Runtime& r, Call& c, std::string_view op) {
+                if (const auto result = r.process_.dispatch(op,c)) return result;
+                return r.file_api_.dispatch(op,c);
+            }, .chain = Hot::Chain::Leaf};
+        }
+        if (name == "GetFileType" || name == "CreateIoCompletionPort" || name == "SetFileCompletionNotificationModes")
+            return {.ordinary = disk_call, .chain = Hot::Chain::LeafOrRouted};
+        if (name == "GetProcessTimes") {
+            return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
+                if (c.arg(0) != ~Va{}) return std::nullopt;
+                return r.platform_.dispatch(op,c,c.teb());
+            }, .chain = Hot::Chain::LeafOrRouted};
+        }
         // Preserve the usual routing for console redirection, path aliases,
         // VM accounting and errors. None of these services runs guest code.
         static constexpr std::string_view queries[]{
-            "GetStdHandle","GetFileType","GetConsoleMode","GetConsoleScreenBufferInfo",
+            "GetStdHandle","GetConsoleMode","GetConsoleScreenBufferInfo",
             "WriteConsoleA","WriteConsoleW","SetConsoleMode","SetConsoleTextAttribute",
             "GetConsoleCP","GetConsoleOutputCP","GetACP","GetOEMCP","AreFileApisANSI",
             "GetCurrentProcessorNumber","GetCurrentProcessorNumberEx","GetCurrentThreadStackLimits",
@@ -1022,15 +1168,12 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
             "GetModuleFileNameA","GetModuleFileNameW","GetVersionExA","GetVersionExW","RtlCaptureContext",
             "GetCurrentDirectoryA","GetCurrentDirectoryW","GetFullPathNameA","GetFullPathNameW",
             "GetTempPathA","GetTempPathW","GetTempPath2A","GetTempPath2W",
-            "GetFileAttributesA","GetFileAttributesW","GetFileAttributesExA","GetFileAttributesExW",
-            "CreateFileA","CreateFileW","CreateDirectoryA","CreateDirectoryW",
+            "GetFileAttributesA","GetFileAttributesExA","CreateFileA","CreateDirectoryA","CreateDirectoryW",
             "RemoveDirectoryA","RemoveDirectoryW","DeleteFileA","DeleteFileW","MoveFileExA","MoveFileExW",
-            "FindFirstFileA","FindFirstFileW","FindFirstFileExA","FindFirstFileExW",
-            "FindNextFileA","FindNextFileW","FindClose",
+            "FindFirstFileA","FindFirstFileExA","FindNextFileA",
             "FileTimeToSystemTime","SystemTimeToFileTime","GetSystemTime","GetLocalTime","CompareFileTime",
-            "GetProcessAffinityMask","GetProcessTimes","GetExitCodeProcess","GetProcessId",
-            "SwitchToThread","SetEvent","ResetEvent","ReleaseSemaphore","ReleaseMutex",
-            "SetWaitableTimer","CancelWaitableTimer","PostQueuedCompletionStatus",
+            "GetProcessAffinityMask","GetExitCodeProcess","GetProcessId",
+            "SetWaitableTimer","CancelWaitableTimer",
             "EncodePointer","DecodePointer","IsDebuggerPresent","IsProcessorFeaturePresent",
             "GetSystemInfo","GetNativeSystemInfo","GetActiveProcessorCount","VirtualQuery","VirtualAlloc","VirtualFree",
             "lstrlenA","lstrlenW"
@@ -1039,8 +1182,23 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
             return {.chain = Hot::Chain::Routed};
     }
     if (library == "kernel32.dll" || library == "kernelbase.dll" || library == "ntdll.dll") {
+        if (name == "WaitOnAddress") {
+            return {.handler = [](Runtime& r, GuestThread& t) {
+                return !unsigned(t.argument(3)) && synchronize<Op::WaitAddress,false>(r,t);
+            }, .chain = Hot::Chain::Leaf};
+        }
         if (const auto service = lookup(system)) return {.handler = service, .chain = Hot::Chain::Leaf};
         if (library == "ntdll.dll") {
+            if (name == "NtSetIoCompletion") return {.ordinary = file_call, .chain = Hot::Chain::Leaf};
+            if (name == "NtClose" || name == "ZwClose") {
+                return {.ordinary = [](Runtime& r, Call& c, std::string_view) -> std::optional<Va> {
+                    if (!Hot::disk_handle(c.arg(0))) return std::nullopt;
+                    const std::array args{c.arg(0)};
+                    Call proxy(c.memory,args); // NT close preserves the caller's LastError.
+                    if (r.file_api_.dispatch("CloseHandle",proxy).value_or(0)) return 0;
+                    return proxy.native_status() ? proxy.native_status() : 0xc0000008u;
+                }, .chain = Hot::Chain::Disk};
+            }
             if (name == "NtQueryPerformanceCounter" || name == "ZwQueryPerformanceCounter" ||
                 name == "RtlQueryPerformanceCounter" || name == "RtlQueryPerformanceFrequency") {
                 return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {

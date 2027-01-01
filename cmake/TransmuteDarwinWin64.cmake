@@ -274,6 +274,18 @@ target_link_libraries(transmute-win64 PRIVATE win64_runtime)
 # links only the C, C++ and Objective-C runtimes.
 target_link_options(transmute-win64 PRIVATE "LINKER:-dead_strip")
 target_compile_options(transmute-win64 PRIVATE -Wall -Wextra -Wpedantic)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # Mach-O already supports dead stripping individual functions and data
+    # via subsections_via_symbols. Localize the archives at the final link
+    # so their other consumers (including the tests) are unaffected. Only
+    # the CLI uses -Os, leaving the hot runtime and JIT at Release's -O3.
+    target_compile_options(transmute-win64 PRIVATE
+        "$<$<CONFIG:Release>:-Os>"
+        -fvisibility=hidden -fvisibility-inlines-hidden -ffunction-sections -fdata-sections)
+    target_link_options(transmute-win64 PRIVATE
+        "$<$<CONFIG:Release,MinSizeRel>:LINKER:-no_exported_symbols>"
+        "$<$<CONFIG:Release,MinSizeRel>:LINKER:-x>")
+endif()
 
 if(BUILD_TESTING)
     add_test(NAME win64_deployment COMMAND "${Python3_EXECUTABLE}" -B

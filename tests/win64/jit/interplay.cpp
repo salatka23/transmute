@@ -516,19 +516,23 @@ void preload() {
         const auto profiling = profiler.enabled;
         profiler.enabled = true;
         Engine warm(m,Mode::Jit);
-        profiler.enabled = profiling;
         warm.attach(store);
         {
-            // A worker can reach the image before its owner. Its private
-            // view should restore just the requested block, in either mode.
+            // A worker can reach the image before its owner. It should
+            // restore the requested block with those that its direct exits
+            // lead to, in either mode, but not the rest of the image.
             Store view = store;
             Engine worker(m,Mode::Jit);
+            profiler.enabled = profiling;
             worker.attach(view);
             Cpu w;
             w.rip = image;
-            worker.step(w,8,service);
-            if (w.rip != branch || worker.counters().persistent_hits != 1 || worker.counters().translations)
-                fail("worker speculatively restored the image");
+            w.gpr[Rdx] = service;
+            for (unsigned i = 0; i < 4 && w.rip < service; ++i) worker.step(w,8,service);
+            const auto& s = worker.counters();
+            if (w.rip != service || w.gpr[Rsi] != 99 || s.translations || s.persistent_hits != 3 ||
+                s.jit_blocks != 3 || s.arena_publishes != (jit::link_options().direct ? 1 : 3))
+                fail("worker did not restore just the blocks ahead of it");
         }
         Cpu c;
         c.rip = image;
@@ -566,6 +570,189 @@ void preload() {
             for (unsigned i = 0; i < 4 && c.rip < service; ++i) warm.step(c,8,service);
             if (c.rip != service || s.translations != before+4 || s.persistent_hits != 4)
                 fail("ordered entry reused a plain batch member");
+        }
+    }
+}
+
+// The engines of several threads on one process. Each uses what another has
+// lowered, unless the code has changed since.
+void shared_code() {
+    constexpr unsigned count = 40;
+    // Each function jumps back to the next one, so none becomes part of a trace.
+    const auto at = [](unsigned i) { return image + (count - 1 - i) * 128; };
+    const auto load_chain = [&](Memory& m) {
+        m.map(image,2 * page_size,rw);
+        for (unsigned i = 0; i < count; ++i) {
+            constexpr std::uint8_t code[]{0x83,0xc0,0x01,0xe9}, last[]{0x83,0xc0,0x01,0xff,0xe1};
+            if (i + 1 == count) m.write(at(i),last,sizeof last); // ADD EAX,1 / JMP RCX
+            else {                                                // ADD EAX,1 / JMP to the next
+                m.write(at(i),code,sizeof code);
+                m.write(at(i) + 4,static_cast<std::uint32_t>(at(i + 1) - (at(i) + 8)));
+            }
+        }
+        m.protect(image,2 * page_size,rx);
+        m.order_accesses();
+    };
+    const auto run = [&](Engine& jit, unsigned from = 0) {
+        Cpu c;
+        c.rip = at(from);
+        c.gpr[Rcx] = service;
+        for (unsigned i = 0; i < count && c.rip < service; ++i) jit.step(c,20000,service);
+        if (c.rip != service) fail("a chain did not end");
+        return c.gpr[Rax];
+    };
+    const auto previous = profiler.enabled;
+    profiler.enabled = true;
+    const auto make = [](Memory& m) { return std::make_unique<Engine>(m,Mode::Jit); };
+    Memory m, other;
+    load_chain(m);
+    load_chain(other);
+    const auto first = make(m), second = make(m), elsewhere = make(other);
+    const auto expect = [&](Engine& jit, Va result, unsigned translations, const char* what) {
+        if (run(jit) != result || jit.counters().translations != translations) fail(what);
+    };
+    expect(*first,count,count,"a cold engine");
+    expect(*second,count,0,"a worker lowered code again");
+    if (second->counters().arena_publishes > (jit::link_options().direct ? count / 4 : count) ||
+        second->counters().cache_hits < count) fail("a worker went back for each block");
+    expect(*elsewhere,count,count,"code of another process");
+    write_code(m,at(7) + 2,11);
+    expect(*second,count + 10,1,"a changed block in a worker");
+    const auto third = make(m);
+    expect(*third,count + 10,1,"a changed block in a new worker");
+    expect(*first,count + 10,count + 1,"a changed block in the first engine");
+
+    // Several threads lower the same code at once.
+    Memory fresh;
+    load_chain(fresh);
+    const auto owner = make(fresh);
+    std::array<std::thread,4> threads;
+    std::atomic<unsigned> wrong{};
+    for (unsigned t = 0; t < threads.size(); ++t) threads[t] = std::thread([&,t] {
+        try {
+            const auto jit = make(fresh);
+            for (unsigned i = 0; i < count; ++i) {
+                const auto from = (i * 7 + t * 11) % count;
+                if (run(*jit,from) != count - from) ++wrong;
+            }
+        } catch (const std::exception&) { ++wrong; }
+    });
+    for (auto& thread : threads) thread.join();
+    if (wrong) fail("threads that share lowered code");
+    expect(*owner,count,0,"what threads have lowered");
+    profiler.enabled = previous;
+}
+
+// Image code enters functions that the program has generated, and the program
+// keeps writing to their pages. Only a function whose own bytes change is
+// translated again, and a write does not send the others back to C++ one by one.
+void isolation() {
+    constexpr unsigned each = 8, turns = 10;
+    const bool bounded = std::getenv("TRANSMUTE_CHAIN_HOPS") || std::getenv("TRANSMUTE_CHAIN_LIMIT");
+    for (const bool ordered : {false,true}) for (const unsigned pages : {4u,24u}) {
+        const unsigned count = pages * each;
+        const auto at = [&](unsigned i) { return guest + i / each * page_size + i % each * 64; };
+        const Va end = guest + pages * page_size, split = end - 2; // the last function is on two pages
+        Memory m;
+        if (ordered) m.order_accesses();
+        m.map(image,page_size,rw);
+        constexpr std::uint8_t entry[]{0x31,0xc0,0xff,0xe2}; // XOR EAX,EAX / JMP RDX
+        m.write(image,entry,sizeof entry);
+        m.protect(image,page_size,rx);
+        m.map(guest,(pages + 1) * page_size,rw | Execute,MappingOrigin::GuestAllocation);
+        for (unsigned i = 0; i < count; ++i) {
+            constexpr std::uint8_t code[]{0x83,0xc0,0x01,0xe9}; // ADD EAX,1 / JMP to the next
+            m.write(at(i),code,sizeof code);
+            m.write(at(i) + 4,static_cast<std::uint32_t>((i + 1 == count ? split : at(i + 1)) - (at(i) + 8)));
+        }
+        constexpr std::uint8_t last[]{0x05,1,0,0,0,0xff,0xe1}; // ADD EAX,1 / JMP RCX
+        m.write(split,last,sizeof last);
+        const auto previous = profiler.enabled;
+        profiler.enabled = true;
+        Engine jit(m,Mode::Jit);
+        profiler.enabled = previous;
+        const auto& s = jit.counters();
+        // The entry, and two blocks at the end: the ADD that is on both pages
+        // and the JMP after it.
+        Va result = count + 1, translations = count + 3, invalidations = 0;
+        const auto expect = [&](const char* what) {
+            Cpu c;
+            c.rip = image;
+            c.gpr[Rcx] = service;
+            c.gpr[Rdx] = at(0);
+            for (unsigned i = 0; i < 2 * count && c.rip < service; ++i) jit.step(c,20000,service);
+            if (c.rip != service || c.gpr[Rax] != result || s.translations != translations ||
+                s.invalidations != invalidations) fail(what);
+        };
+        expect("cold generated code");
+        expect("warm generated code");
+        const auto stale = s.exit_stale_rev;
+        for (unsigned turn = 0; turn < turns; ++turn) {
+            m.write<std::uint8_t>(guest + turn % pages * page_size + 3000,0xcc);
+            expect("a write next to generated code");
+        }
+        // After the first write, one exit for all untouched pages, one for the
+        // other and one for the function on two pages.
+        if (!bounded && pages == 4 && s.exit_stale_rev - stale > 3 * turns + pages)
+            fail("a stale exit for each function");
+        m.protect(guest + page_size,page_size,rw);
+        m.protect(guest + page_size,page_size,rw | Execute);
+        expect("generated code with its old rights");
+        ++translations, ++invalidations;
+        m.write<std::uint8_t>(at(each + 2) + 2,5);
+        result += 4;
+        expect("a changed function");
+        ++translations, ++invalidations;
+        m.write<std::uint8_t>(end,1); // the second byte of the immediate
+        result += 256;
+        expect("a change on the second page of a function");
+        // Other rights, so each function there is translated again.
+        translations += each, invalidations += each;
+        m.protect(guest + page_size,page_size,rx);
+        expect("generated code with new rights");
+    }
+}
+
+// Code on a writable image page has to be translated again after any write to
+// the page, and code that the program can run but not read does not. In both
+// cases that is over after one run, even if some of it does not run again.
+void unreadable_code() {
+    constexpr unsigned count = 8;
+    for (const bool packed : {false,true}) {
+        const auto at = [](unsigned i) { return guest + (count - 1 - i) * 128; };
+        const unsigned rights = packed ? rw | Execute : unsigned{Execute};
+        Memory m;
+        m.map(guest,page_size,rw,packed ? MappingOrigin::Internal : MappingOrigin::GuestAllocation);
+        for (unsigned i = 0; i < count; ++i) {
+            constexpr std::uint8_t code[]{0x83,0xc0,0x01,0xe9}, last[]{0x83,0xc0,0x01,0xff,0xe1};
+            if (i + 1 == count) m.write(at(i),last,sizeof last); // ADD EAX,1 / JMP RCX
+            else {                                                // ADD EAX,1 / JMP to the next
+                m.write(at(i),code,sizeof code);
+                m.write(at(i) + 4,static_cast<std::uint32_t>(at(i + 1) - (at(i) + 8)));
+            }
+        }
+        m.protect(guest,page_size,rights);
+        Engine jit(m,Mode::Jit);
+        const auto& s = jit.counters();
+        const auto run = [&](unsigned from) {
+            Cpu c;
+            c.rip = at(from);
+            c.gpr[Rcx] = service;
+            for (unsigned i = 0; i < 2 * count && c.rip < service; ++i) jit.step(c,20000,service);
+            if (c.rip != service) fail("a chain on an unusual page did not end");
+            return c.gpr[Rax];
+        };
+        if (run(0) != count || s.translations != count) fail("cold code on an unusual page");
+        for (unsigned turn = 1; turn <= 4; ++turn) {
+            m.protect(guest,page_size,rw);
+            m.write<std::uint8_t>(at(count - 1) + 2,static_cast<std::uint8_t>(turn + 1));
+            m.protect(guest,page_size,rights);
+            const auto before = s.translations;
+            const unsigned from = count / 2;
+            if (run(from) != count - from + turn) fail("old code on an unusual page");
+            if (s.translations - before != (packed ? count - from : 1)) fail("extent of a write to an unusual page");
+            if (run(from) != count - from + turn || s.translations - before != (packed ? count - from : 1))
+                fail("code on an unusual page does not settle");
         }
     }
 }
@@ -931,6 +1118,9 @@ int main(int argc, char** argv) {
         short_budget();
         ordered_preload();
         preload();
+        shared_code();
+        isolation();
+        unreadable_code();
         for (; seed < first + seeds * stride; seed += stride) {
             if (seed % 6 == 5) threaded(seed,12,totals);
             else single(seed,40,totals);

@@ -15,7 +15,7 @@ namespace {
 constexpr Va code=0x200000;
 constexpr unsigned stride=128; // Keep final decodes outside the last 15 bytes of a page.
 constexpr unsigned operations=20; // MOV, 18 integer additions, JMP
-constexpr unsigned count=120000;
+constexpr unsigned count=260000;
 
 void check(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
@@ -68,7 +68,7 @@ void idle(Memory& memory) {
 void rotate(Memory& memory) {
     Engine engine(memory,Mode::Jit);
     unsigned n=0;
-    while (n<count && engine.counters().code_bytes<64u*1024*1024) run(engine,n++);
+    while (n<count && engine.counters().code_bytes<104u*1024*1024) run(engine,n++);
     const auto& counters=engine.counters();
     check(counters.code_bytes>16u*1024*1024,"did not exercise arena recycling");
     const auto translated=counters.translations;

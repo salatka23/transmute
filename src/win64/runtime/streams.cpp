@@ -124,9 +124,9 @@ void sort_guest(Call& c, bool with_context) {
     if (!width || !base || !comparator || count > (UINT64_MAX-base)/width)
         throw FileError(87, "invalid sort range");
     const auto context=with_context ? c.arg(4) : 0;
-    auto less = [&](Va a, Va b) {
+    auto compare = [&](Va a, Va b) {
         const std::array<Va,3> args{context, base+a*width, base+b*width};
-        return static_cast<std::int32_t>(c.callback(comparator,std::span(args).subspan(!with_context))) < 0;
+        return static_cast<std::int32_t>(c.callback(comparator,std::span(args).subspan(!with_context)));
     };
     auto exchange = [&](Va a, Va b) {
         std::array<std::byte, 4096> left, right;
@@ -134,24 +134,51 @@ void sort_guest(Call& c, bool with_context) {
             const auto part = std::min<Va>(left.size(), width-done);
             auto first = base + a*width + done;
             auto second = base + b*width + done;
-            c.memory.read(first, left.data(), part);
-            c.memory.read(second, right.data(), part);
-            c.memory.write(second, left.data(), part);
-            c.memory.write(first, right.data(), part);
+            auto* p = direct_span(c.memory,first,part,fast_read | fast_write);
+            auto* q = direct_span(c.memory,second,part,fast_read | fast_write);
+            if (p && q) {
+                std::memcpy(left.data(),p,part);
+                std::memcpy(p,q,part);
+                std::memcpy(q,left.data(),part);
+            } else {
+                c.memory.read(first, left.data(), part);
+                c.memory.read(second, right.data(), part);
+                c.memory.write(second, left.data(), part);
+                c.memory.write(first, right.data(), part);
+            }
             done += part;
         }
     };
+    // Keep the non-hot CRT route linear for the same natural runs. A
+    // callback may terminate the thread, in which case even swaps must stop.
+    const bool descending = compare(0,1) > 0;
+    if (c.exited()) return;
+    Va i = 1;
+    while (i+1 < count) {
+        const auto order = compare(i,i+1);
+        if (c.exited()) return;
+        if ((order > 0) != descending) break;
+        ++i;
+    }
+    if (i+1 == count) {
+        if (descending)
+            for (Va a = 0, b = count-1; a < b; ++a,--b) exchange(a,b);
+        return;
+    }
     auto sift = [&](Va root, Va n) {
         while (root < n/2) {
             auto child = root*2+1;
-            if (child+1 < n && less(child, child+1)) ++child;
-            if (!less(root, child)) break;
+            if (child+1 < n) {
+                if (compare(child,child+1) < 0) ++child;
+                if (c.exited()) break;
+            }
+            if (compare(root,child) >= 0 || c.exited()) break;
             exchange(root, child);
             root = child;
         }
     };
-    for (Va i = count/2; i > 0; --i) sift(i-1, count);
-    for (Va n = count; n > 1; --n) {
+    for (Va root = count/2; root > 0 && !c.exited(); --root) sift(root-1, count);
+    for (Va n = count; n > 1 && !c.exited(); --n) {
         exchange(0, n-1);
         sift(0, n-1);
     }
@@ -169,6 +196,7 @@ Va search_guest(Call& c,bool with_context) {
         const auto item=base+middle*width;
         const std::array<Va,3> args{context,key,item};
         const auto order=static_cast<std::int32_t>(c.callback(compare,std::span(args).subspan(!with_context)));
+        if (c.exited()) return 0;
         if (!order) return item;
         if (order>0) low=middle+1;
         else high=middle;

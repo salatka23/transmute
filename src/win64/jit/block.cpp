@@ -136,6 +136,21 @@ bool float_equality(Nzcv kind, unsigned cc) {
     return kind == Nzcv::Float && (cc / 2 == 2 || cc / 2 == 7);
 }
 
+// A standalone register loop with no reads of the previous iteration's
+// flags can use the normal pin allocator and inline flag settlement. No
+// memory means x14/x15 are free for the iteration grant and countdown.
+bool counted_loop(std::span<const Decoded> block) {
+    const auto& jump = block.back();
+    if (block.size() < 2 || jump.op != Op::Jcc || jump.dst.kind != Kind::Imm ||
+        jump.dst.imm != block.front().rip || !canonical_address(jump.dst.imm)) return false;
+    const auto body = block.first(block.size() - 1);
+    if (!defines_status(body.back().op) || map_nzcv_cc(nzcv_for(body.back().op),jump.cc) < 0) return false;
+    return std::ranges::all_of(body,[](const Decoded& d) {
+        return (defines_status(d.op) || d.op == Op::Mov || d.op == Op::Lea) &&
+            d.dst.kind == Kind::Reg && d.dst.width >= 32 && !may_fault(d) && !d.lock;
+    });
+}
+
 // Stop at any observable flags use or potential fault. Partial flag writes
 // (INC/DEC, shifts, IMUL) cannot by themselves kill the preceding status.
 bool need_flags(std::span<const Decoded> block, std::size_t& next) {
@@ -243,11 +258,12 @@ public:
     }
 
     void compile(std::span<const Decoded> instructions, bool is_linked, bool is_ordered, bool is_guest, Guard guard,
-                 bool carefully) {
+                 bool carefully, bool count_iterations) {
         block = instructions;
         linked = is_linked;
         ordered = is_ordered;
         guest = is_guest;
+        counted = count_iterations;
         if (guard == Guard::On && (!linked || ordered))
             throw std::logic_error("guarded accesses in the wrong kind of code");
         // A few long or crowded blocks need far branches and no state that
@@ -262,7 +278,7 @@ public:
                 return lower_block(try_loop);
             } catch (const Retry&) {
                 if (careful) throw std::logic_error("A64 block does not fit");
-                if (loop_head) try_loop = false;
+                if (linked && loop_head) try_loop = false;
                 else careful = true;
             }
         }
@@ -331,12 +347,12 @@ private:
     // a fault. If so, or if a load is not of plain memory, all of it runs again
     // from the start in the exact way.
     struct Group {
-        std::size_t first{}, last{}; // contiguous apart from NOPs
+        std::size_t first{}, last{};
+        const Decoded* delayed{};
         Halves start{};
         Flags flags;
         U locks{};                    // vector registers with values that Cpu does not have at the start
         U opened{}, untested{};       // host registers of the windows opened since the start
-        bool checks_nan{};           // v18 is all ones unless a result is a NaN
         bool save_nzcv{}, save_flat{}, save_guard{};
         U save_windows{};
         std::size_t first_fault{}, fault_count{};
@@ -350,7 +366,11 @@ private:
     };
 
     std::span<const Decoded> block;
-    bool linked{}, ordered{}, guest{}, careful{};
+    bool linked{}, ordered{}, guest{}, careful{}, counted{};
+    // In a standalone leaf, two otherwise unused caller-saved pins can
+    // carry the arguments. All native entries and helpers use regs.hpp.
+    U cpu{}, frame{};
+    bool borrowed() const { return cpu != regs::cpu; }
     Guard guard_mode{};
     std::size_t retired{};
     Va current_rip{};
@@ -399,6 +419,11 @@ private:
     std::array<unsigned,32> vector_used{};
     unsigned vector_clock{};
     U vector_locks{}, loop_locks{}; // until the end of the instruction or loop
+    // At most one YMM or two XMM accumulators. Keep space for other inputs,
+    // temporaries and the old values needed by FP replay.
+    struct Accumulator { U half, home; };
+    std::array<Accumulator,2> accumulators{};
+    unsigned carried{};
     std::optional<Group> group;
     std::vector<std::size_t> group_faults;
     // Branches from the cold code of the loads in a group, which comes right
@@ -424,6 +449,8 @@ private:
         prologue = epilogue = settled_at = final_compare = miss_tail = 0;
         guard_faults.clear();
         guard_misses.clear();
+        cpu = regs::cpu;
+        frame = regs::frame;
         flags = {};
         flags.settled = !linked;
         live = Nzcv::None;
@@ -445,6 +472,7 @@ private:
         }
         vector_clock = 0;
         vector_locks = loop_locks = 0;
+        carried = 0;
         group.reset();
         group_faults.clear();
         refused_loads.clear();
@@ -491,14 +519,23 @@ private:
 
     // A standalone block that has no calls on its main path needs a
     // frame record only while an out-of-line helper is running.
+    void pop_frame() {
+        if (borrowed()) ldp(regs::cpu,regs::frame,31,16);
+        ldp_post(29,30,31,borrowed() ? 32 : 16);
+    }
     template<class F> void with_frame(F f) {
         if (leaf) {
-            stp_pre(29,30,31,-16);
+            stp_pre(29,30,31,borrowed() ? -32 : -16);
             emit(0x910003fd); // mov x29,sp
+            if (borrowed()) {
+                stp(regs::cpu,regs::frame,31,16);
+                mov(regs::cpu,cpu);
+                mov(regs::frame,frame);
+            }
             leaf = false;
             f();
             leaf = true;
-            ldp_post(29,30,31,16);
+            pop_frame();
             return;
         }
         f();
@@ -549,14 +586,14 @@ private:
     }
     // ADD/SUB #imm12,LSL #12 can charge up to 15 instructions at once.
     // Longer traces materialize their charge in one MOVZ.
-    void adjust_budget(std::size_t count, bool subtract = false) {
+    void adjust_budget(std::size_t count, bool subtract = false, U dest = regs::budget) {
         const auto amount = Va{count} << regs::budget_shift;
         if (amount < (1u << 24)) {
             emit((subtract ? 0xd1400000u : 0x91400000u) | (static_cast<U>(amount >> 12) << 10) |
-                 (regs::budget << 5) | regs::budget);
+                 (regs::budget << 5) | dest);
         } else {
             imm(16,amount);
-            rr(subtract ? 0x4b000000 : 0x0b000000,regs::budget,regs::budget,16);
+            rr(subtract ? 0x4b000000 : 0x0b000000,dest,regs::budget,16);
         }
     }
     // Give back the budget of the instructions after the first `done`.
@@ -570,7 +607,7 @@ private:
     }
 
     void emit_fault(const Snapshot& s) {
-        if (s.transfer_frame) ldp_post(29,30,31,16);
+        if (s.transfer_frame) pop_frame();
         if (s.fp_replay) replay_pins(false);
         flags = s.flags;
         live = Nzcv::None; // the failing access need not have the hot tail's NZCV
@@ -1140,10 +1177,17 @@ private:
         };
         for (U g = regs::caller_saved_pins; free && g < pins.size(); ++g)
             if (used & (1u << g)) pins[g] = take();
+        if (std::popcount(free) >= 2) {
+            cpu = take();
+            frame = take();
+        }
         for (auto& r : spares) if (free) r = take();
     }
     U guest_reg(U g, U scratch) {
-        if (!regs::pinned(g)) return IntegerCode::guest_reg(g,scratch);
+        if (!regs::pinned(g)) {
+            load(scratch,cpu,reg(g));
+            return scratch;
+        }
         pins_read |= 1u << g;
         return pins[g];
     }
@@ -1271,21 +1315,27 @@ private:
         add(1,r,guest_reg(base.index,17),static_cast<U>(std::countr_zero(base.scale)));
         return 1;
     }
-    U vector_alignment(unsigned access) const {
+    // At an odd field offset, a naturally aligned base usually makes
+    // LDAPR/STLR unusable. Check the full byte range and use the same
+    // barrier sequence as the shared cross-page stubs in that case.
+    U scalar_alignment(U bytes, std::int64_t disp) const {
+        return ordered && !(disp & (bytes - 1)) ? bytes : 1;
+    }
+    U vector_alignment(unsigned access, std::int64_t disp) const {
         const U bytes = access & 63;
-        return access & 0x40 ? bytes : ordered && bytes <= 8 ? bytes : 1;
+        return access & 0x40 ? bytes : bytes <= 8 ? scalar_alignment(bytes,disp) : 1;
     }
     // Call f(register, displacement, bytes, rights, alignment) for each operand
     // that can be in a window.
     template<class F> void each_access(const Decoded& d, F&& f) const {
         const auto operand = [&](const Operand& o, unsigned rights) {
             if (o.kind != Kind::Mem || !window_base(o.mem)) return;
-            U bytes = o.width / 8u, align = ordered ? bytes : 1;
+            U bytes = o.width / 8u, align = scalar_alignment(bytes,o.mem.disp);
             if (d.op == Op::Simd) {
                 const auto access = vector_access(d,o);
                 if (access & 0x300) return;
                 bytes = access & 63;
-                align = vector_alignment(access);
+                align = vector_alignment(access,o.mem.disp);
             }
             f(Base{o.mem.base,o.mem.index,o.mem.scale},o.mem.disp,bytes,rights,align);
         };
@@ -1566,7 +1616,7 @@ private:
     }
     Access place(const Decoded& d, const Operand& o, unsigned rights) {
         const U bytes = o.width / 8u;
-        return place(d,o,bytes,rights,ordered ? bytes : 1);
+        return place(d,o,bytes,rights,scalar_alignment(bytes,o.mem.disp));
     }
 
     // Branch to the slow path unless the host can do the access. Changes x16
@@ -1629,6 +1679,16 @@ private:
     // x64 loads are acquires and stores are releases. LDAPR and STLR keep that
     // order between guest threads without the VM lock.
     void ordered_access(bool store, U rt, const Access& a, bool sign = false, bool wide = true) {
+        if (a.disp & (a.bytes - 1)) {
+            const auto index = static_cast<U>(std::countr_zero(a.bytes));
+            const auto word = store ? plain_stores[index] : plain_loads[index] +
+                (sign ? wide ? 0x00400000u : 0x00800000u : 0u);
+            Sites unused;
+            if (store) dmb_ish();
+            host_access(word,rt,a,unused);
+            if (!store) dmb_ishld();
+            return;
+        }
         const U size = static_cast<U>(std::countr_zero(a.bytes)) << 30;
         U base = a.host;
         U at = a.at;
@@ -1688,8 +1748,8 @@ private:
         if (!transfer(d,run[0]) || !transfer(block[retired + 1],run[1]) || run[0].base != run[1].base ||
             run[0].step != run[1].step) return false;
         const auto& first = run[0];
-        const auto align = [&](U n) { return ordered ? n : 1u; };
-        const auto a = window_access(first.base,first.disp,first.bytes,first.rights,align(first.bytes));
+        const auto align = [&](const Transfer& t) { return scalar_alignment(t.bytes,t.disp); };
+        const auto a = window_access(first.base,first.disp,first.bytes,first.rights,align(first));
         if (!a.window) return false;
         const auto& w = windows[a.host - window_register];
         std::size_t n = 1;
@@ -1698,7 +1758,7 @@ private:
             if (n > 1 && !transfer(block[retired + n],t)) break;
             if (t.base != first.base || t.step != first.step) break;
             const auto at = t.disp + static_cast<std::int64_t>(n) * t.step;
-            if (!covers(w,t.base,at,t.bytes,t.rights,align(t.bytes))) break;
+            if (!covers(w,t.base,at,t.bytes,t.rights,align(t))) break;
         }
         if (n < 2) return false;
         if (first.step) protect(regs::pin(Rsp));
@@ -1714,13 +1774,14 @@ private:
             snapshots.push_back({flags,halves,insn.rip,retired + i});
         }
         Sites miss;
-        check(a,first.rights,align(first.bytes),miss);
+        check(a,first.rights,align(first),miss);
         for (std::size_t i = 0; i < n; ++i) {
             const auto& t = run[i];
             const U size = static_cast<U>(std::countr_zero(t.bytes));
             const bool store = t.rights == writes;
             Access current = a;
             current.at = at(i);
+            current.disp = t.disp;
             current.bytes = t.bytes;
             if (ordered) {
                 ordered_access(store,t.pin,current,t.sign,t.wide);
@@ -1780,7 +1841,7 @@ private:
 
     void access_stub(std::size_t stub, U pointer = 16) {
         with_frame([&] {
-            load(pointer,frame,offsetof(Frame,access));
+            load(pointer,regs::frame,offsetof(Frame,access));
             load(pointer,pointer,static_cast<U>(stub));
             call(pointer);
         });
@@ -1793,7 +1854,7 @@ private:
         sign = sign && (wide || bits < 32);
         const auto s = snapshot();
         Sites slow;
-        check(a,update ? reads | writes : reads,ordered ? a.bytes : 1,slow);
+        check(a,update ? reads | writes : reads,scalar_alignment(a.bytes,a.disp),slow);
         if (ordered) ordered_access(false,rd,a,sign,wide);
         else host_access(plain_loads[size] + (sign ? wide ? 0x00400000u : 0x00800000u : 0u),rd,a,slow);
         const auto back = mark();
@@ -1811,7 +1872,7 @@ private:
         const U size = static_cast<U>(std::countr_zero(a.bytes));
         const auto s = snapshot();
         Sites slow;
-        check(a,writes,ordered ? a.bytes : 1,slow);
+        check(a,writes,scalar_alignment(a.bytes,a.disp),slow);
         if (ordered) ordered_access(true,rs,a);
         else host_access(plain_stores[size],rs,a,slow);
         const auto back = mark();
@@ -1829,7 +1890,7 @@ private:
         const U size = static_cast<U>(std::countr_zero(a.bytes));
         const auto s = snapshot();
         Sites slow;
-        check(a,reads | writes,ordered ? a.bytes : 1,slow);
+        check(a,reads | writes,scalar_alignment(a.bytes,a.disp),slow);
         if (ordered) ordered_access(false,0,a);
         else host_access(plain_loads[size],0,a,slow);
         f();
@@ -1891,7 +1952,14 @@ private:
     // The registers that one more instruction of a group may take.
     static unsigned room_for(const Decoded& d) {
         const unsigned count = d.vector_bits / 128u;
-        return 4 * count + 2 + (fp_direct(d) && fp_shape(d).fused ? count : 0);
+        // One register per source half and one per result. Materializing a
+        // partially cached half takes one too, in place of its source load.
+        if (fp_direct(d)) {
+            const auto s = fp_shape(d);
+            return (2u + s.reads_first + s.fused) * count + (s.scalar ? 2 : 0);
+        }
+        if (vector_word(d)) return 3 * count;
+        return 4 * count + 2;
     }
     U valloc() {
         U best = 0;
@@ -2242,7 +2310,7 @@ private:
     // Load a memory operand into scratch_in. In a group, a call makes all of it
     // run again.
     void vector_load(const Decoded& d) {
-        const U access = vector_access(d,d.src), bytes = access & 63, align = vector_alignment(access);
+        const U access = vector_access(d,d.src), bytes = access & 63, align = vector_alignment(access,d.src.mem.disp);
         const U first = scratch_in[0] = valloc(), second = scratch_in[1] = bytes == 32 ? valloc() : first;
         const Access a = place(d,d.src,bytes,reads,align);
         const U size = static_cast<U>(std::countr_zero(bytes));
@@ -2250,11 +2318,11 @@ private:
         Sites slow;
         check(a,reads,align,slow);
         if (bytes == 32) vector_pair(0xad400000,first,second,a,slow);
-        else if (ordered && bytes <= 8) {
+        else if (ordered && bytes <= 8 && align == bytes) {
             ordered_access(false,0,a);
             fmov_to_vector(first,0,bytes == 8);
         } else host_access(vector_loads[size],first,a,slow);
-        if (ordered && bytes > 8) dmb_ishld();
+        if (ordered && (bytes > 8 || align < bytes)) dmb_ishld();
         const auto back = mark();
         if (group) {
             if (slow.fault) group_faults.push_back(std::exchange(slow.fault,0));
@@ -2283,15 +2351,15 @@ private:
         });
     }
     void vector_store(const Decoded& d, U first, U second = 0) {
-        const U access = vector_access(d,d.dst), bytes = access & 63, align = vector_alignment(access);
+        const U access = vector_access(d,d.dst), bytes = access & 63, align = vector_alignment(access,d.dst.mem.disp);
         const Access a = place(d,d.dst,bytes,writes,align);
         const U size = static_cast<U>(std::countr_zero(bytes));
         const auto s = snapshot();
         Sites slow;
         check(a,writes,align,slow);
-        if (ordered && bytes > 8) dmb_ish();
+        if (ordered && (bytes > 8 || align < bytes)) dmb_ish();
         if (bytes == 32) vector_pair(0xad000000,first,second,a,slow);
-        else if (ordered && bytes <= 8) {
+        else if (ordered && bytes <= 8 && align == bytes) {
             fmov_from_vector(0,first,bytes == 8);
             ordered_access(true,0,a);
         } else host_access(vector_stores[size],first,a,slow);
@@ -2333,6 +2401,31 @@ private:
             if (h.low_bytes) group->locks |= 1u << h.low;
         }
     }
+    // Keep an FP group across an independent register copy or induction
+    // update. Commit the assignment after the FPSR test. On exact replay
+    // it must run at its original position, between the two possible faults.
+    bool delay_assignment(const Decoded& d) {
+        if (group->delayed || d.lock || !in_pin(d.dst) || d.dst.width < 32 ||
+            (d.op != Op::Lea && (d.op != Op::Mov || (d.src.kind != Kind::Imm && !in_pin(d.src)))) ||
+            retired + 1 == block.size()) return false;
+        const auto& next = block[retired + 1];
+        if (next.op != Op::Simd || next.dst.kind != Kind::Xmm || next.src.kind != Kind::Xmm ||
+            !fp_direct(next) || held_in(pins[d.dst.reg])) return false;
+        for (unsigned i = 0; i < group->flags.count; ++i)
+            if (group->flags.held[i].uses(pins[d.dst.reg])) return false;
+        pins_written |= 1u << d.dst.reg;
+        keep = true;
+        changed(d.dst.reg);
+        group->delayed = &d;
+        group->last = retired;
+        return true;
+    }
+    void assignment(const Decoded& d) {
+        const U out = pins[d.dst.reg];
+        if (d.op == Op::Lea) address(d,d.src,out,d.dst.width == 64);
+        else if (d.src.kind == Kind::Imm) imm(out,d.src.imm);
+        else mov(out,guest_reg(d.src.reg,9),d.dst.width == 64);
+    }
     // Check the results so far. `commit` emits what the exact version did not
     // leave to do. All paths preserve NZCV, including an FCMP at the end.
     template<class F> void close_group(F commit) {
@@ -2348,13 +2441,9 @@ private:
         emit(0xd53b4429); // MRS x9,FPSR
         load(10,frame,offsetof(Frame,fp_allowed));
         rr(0x0a200000,9,9,10); // BIC
-        if (g.checks_nan) {
-            emit(0x6eb1aa50);                   // UMINV s16,v18.4S
-            fmov_from_vector(10,16,false);
-            rr(0x2a200000,9,9,10,false);        // ORN w9,w9,w10
-        }
         const auto failed = cbnz(9);
         const auto checked = mark();
+        if (g.delayed) assignment(*g.delayed);
         commit();
         const auto done = mark();
         cold([=,this,end = halves,held = flags.held,count = flags.count] {
@@ -2407,6 +2496,10 @@ private:
             for (auto i = g.first; i <= g.last; ++i) {
                 const auto& d = block[i];
                 if (d.op == Op::Nop) continue;
+                if (&d == g.delayed) {
+                    assignment(d);
+                    continue;
+                }
                 snapshots.push_back({g.flags,{},d.rip,i,!linked});
                 const auto s = snapshots.size() - 1;
                 if (d.src.kind == Kind::Mem) {
@@ -2485,7 +2578,7 @@ private:
         }
         std::array<U,2> results{};
         for (U half = 0; half < count; ++half) {
-            FpOperands v{.half = half};
+            FpOperands v{.half = half, .scratch_nzcv = live == Nzcv::None};
             const auto start = mark();
             if (memory) v.second = scratch_in[s.half_source ? 0 : half];
             else if (s.from_gpr) v.second = guest_reg(src,9);
@@ -2494,17 +2587,19 @@ private:
             if (s.reads_first) v.first = s.scalar ? vread_low(one,in) : vread(one + 16 * half);
             if (s.fused) v.third = s.scalar ? vread_low(dst,in) : vread(dst + 16 * half);
             if (!s.scalar) pair_inputs(start);
-            // A packed 231 FMA can consume its own addend. Preserve aliases,
-            // loop invariants and dirty inputs required by exact replay.
-            const bool reuse = s.accumulates && references[v.third] == 1 &&
-                               !((group->locks | loop_locks) & (1u << v.third));
-            v.rd = results[half] = reuse ? v.third : valloc();
+            // A packed FMLA/FMLS may consume the destination or a fresh
+            // memory addend. Preserve aliases and inputs needed for replay.
+            const U addend = s.addend == 1 ? v.first : s.addend == 2 ? v.second : v.third;
+            const bool reuse = s.addend && ((s.addend == 2 && memory) ||
+                (addend == v.third && references[addend] == 1 &&
+                 !((group->locks | loop_locks) & (1u << addend))));
+            v.rd = results[half] = reuse ? addend : valloc();
             emit_fp_direct(*this,d,v);
             if (!s.checks_nan) continue;
-            const U ordered_word = 0x4e20e400 | (s.wide_result ? 1u << 22 : 0) | (v.rd << 16) | (v.rd << 5); // FCMEQ rd,rd
-            emit(ordered_word | (group->checks_nan ? 16 : 18));
-            if (group->checks_nan) emit(0x4e301e52); // AND v18,v18,v16
-            group->checks_nan = true;
+            // FCMGE (unlike FCMEQ) raises IOC even for quiet NaNs. Let the
+            // group's existing FPSR test request exact x86 payload selection.
+            // Scalar FMADD and its variants leave the unused lanes zero.
+            emit(0x6e20e410 | (s.wide_result ? 1u << 22 : 0) | (v.rd << 16) | (v.rd << 5));
         }
         if (s.scalar) {
             if (!s.fused && d.vex) copy_half(dst,one);
@@ -2525,6 +2620,51 @@ private:
         if (d.simd_map == 1 && d.variant == 0x77) {
             for (U h = d.vector_bits == 256 ? 0 : 16; h < 32; ++h) set_half(h,zeros());
             return true;
+        }
+        if (d.simd_map == 3 && d.vex && (d.variant == 0x6618 || d.variant == 0x6619 ||
+                                        d.variant == 0x6638 || d.variant == 0x6639)) {
+            // VINSERT/EXTRACT{F,I}128. Resolve both inputs before the first
+            // rename, since either can be an alias of the destination.
+            const U lane = d.aux.imm & 1;
+            if (d.variant & 1) {
+                const U v = vread(src + 16 * lane);
+                if (!to_vector) vector_store(d,v);
+                else {
+                    set_half(dst,whole(v));
+                    set_half(dst + 16,zeros());
+                }
+            } else {
+                if (!from_vector) vector_load(d);
+                const U inserted = from_vector ? vread(src) : scratch_in[0];
+                const U retained = vread(d.vvvv + 16 * (lane ^ 1));
+                set_half(dst + 16 * lane,whole(inserted));
+                set_half(dst + 16 * (lane ^ 1),whole(retained));
+            }
+            return true;
+        }
+        if (d.simd_map == 2 && d.vex && (d.variant == 0x661a || d.variant == 0x665a)) {
+            vector_load(d); // VBROADCAST{F,I}128
+            set_half(dst,whole(scratch_in[0]));
+            set_half(dst + 16,whole(scratch_in[0]));
+            return true;
+        }
+        if (d.simd_map == 3 && d.variant < 0x664a) {
+            if (const U bytes_per_lane = blend_lane_bytes(d)) {
+                // A uniform mask in each half is just a pair of aliases.
+                // Even a completely masked-out memory operand may fault.
+                const U lanes = 16 / bytes_per_lane, all = (1u << lanes) - 1;
+                const U lo = d.aux.imm & all, hi = (d.aux.imm >> (lanes & 7)) & all;
+                if ((lo && lo != all) || (count == 2 && hi && hi != all)) return false;
+                if (!from_vector) vector_load(d);
+                const auto select = [&](U half, U mask) {
+                    if (!mask) return vread((d.vex ? d.vvvv : dst) + 16 * half);
+                    return from_vector ? vread(src + 16 * half) : scratch_in[half];
+                };
+                const U low = select(0,lo), high = count == 2 ? select(1,hi) : 0;
+                set_half(dst,whole(low));
+                if (d.vex) set_half(dst + 16,count == 2 ? whole(high) : zeros());
+                return true;
+            }
         }
         if (d.simd_map == 3 && (d.variant == 0x6606 || d.variant == 0x6646)) {
             // VPERM2F128 / VPERM2I128 only rename halves. Read both before
@@ -2626,7 +2766,12 @@ private:
                 pair_inputs(start);
                 U renamed = (word & ~0x3e0u) | ((rn ? second : first) << 5);
                 if (!unary) renamed = (renamed & ~0x1f0000u) | ((rm ? second : first) << 16);
-                emit(renamed | (results[half] = valloc()));
+                const auto& old = halves[d.dst.reg + 16 * half];
+                // This is a single, non-faulting instruction. An unaliased
+                // input can take the result, even at a loop's home register.
+                const bool reuse = old.state == Half::Register && references[old.reg] == 1 &&
+                    (!group || !(group->locks & (1u << old.reg)));
+                emit(renamed | (results[half] = reuse ? touch(old.reg) : valloc()));
             }
             for (U half = 0; half < count; ++half) set_half(d.dst.reg + 16 * half,whole(results[half]));
             if (d.vex && count == 1) set_half(d.dst.reg + 16,zeros());
@@ -3482,8 +3627,38 @@ private:
             mem(0x79000000,zr,cpu,base + offsetof(X87State,tags),2);
         }
     }
+    // The mask must be read before the destination is renamed. The memory
+    // stub preserves the vector cache, including on an actual C++ fallback.
+    void masked_move(const Decoded& d) {
+        const bool store = d.dst.kind == Kind::Mem, wide = d.vector_bits == 256;
+        const auto& operand = store ? d.dst : d.src;
+        if (store) {
+            const auto lo = vread(d.src.reg);
+            if (wide) stp_q(lo,vread(d.src.reg + 16),frame,scratch_at);
+            else mem(0x3d800000,lo,frame,scratch_at,16);
+        }
+        address(d,operand,1);
+        imm(0,vector_descriptor(vector_access(d,operand)));
+        close_windows(1u << 12); // emit_vector_mask uses x12 for the lane bits
+        const auto start = mark();
+        vectors = &hooks;
+        emit_vector_mask(*this,d,cpu);
+        vectors = nullptr;
+        merge_copies(start);
+        literal(17,d.rip);
+        access_stub(offsetof(AccessStubs,vector));
+        fault(snapshot());
+        if (store) return;
+        const U lo = valloc(), hi = wide ? valloc() : 0;
+        if (wide) ldp_q(lo,hi,frame,scratch_at);
+        else mem(0x3dc00000,lo,frame,scratch_at,16);
+        set_half(d.dst.reg,whole(lo));
+        set_half(d.dst.reg + 16,wide ? whole(hi) : zeros());
+    }
+
     // Vector instructions that find their operands in Cpu.
     void detached_vector(const Decoded& d) {
+        if (!d.mmx() && masked_lane_bytes(d)) return masked_move(d);
         const bool fp = neon_fp(d), strings = simd_touches_flags(d) && !fp;
         // (V)STMXCSR and (V)LDMXCSR are ordinary dword accesses. Check
         // reserved bits on the value we actually loaded, before changing
@@ -3760,10 +3935,60 @@ private:
         drop_vectors();
         raise(code,snapshot(),current_rip);
     }
+    // A short forward Jcc can rejoin this trace without a dispatcher edge.
+    // Predicate the assignments and refund exactly the skipped instructions.
+    // Both arms have identical flag and vector state. Invalidate affected
+    // windows even for a constant LEA, since only one arm advances its base.
+    bool fold_forward(const Decoded& jump) {
+        if (careful || loop_head || (guard_mode == Guard::On && guard_ready) || jump.dst.imm < jump.next)
+            return false;
+        std::size_t end = retired + 1;
+        for (; end < block.size() && block[end].rip != jump.dst.imm; ++end) {
+            const auto& d = block[end];
+            if (end > retired + 3 || d.rip > jump.dst.imm || d.lock) return false;
+            if (d.op == Op::Nop) continue;
+            if (!in_pin(d.dst) || d.dst.width < 32 ||
+                (d.op != Op::Lea && (d.op != Op::Mov || d.src.kind == Kind::Mem))) return false;
+        }
+        if (end == block.size()) return false;
+        const auto count = static_cast<U>(end - retired - 1);
+        if (!count) return true;
+        const auto taken = condition(jump.cc);
+        adjust_budget(count,false,9);
+        csel(regs::budget,9,regs::budget,taken);
+        while (++retired < end) {
+            const auto& d = block[retired];
+            if (d.op == Op::Nop) continue;
+            const auto g = d.dst.reg;
+            const U old = guest_reg(g,9), next = target(g,0);
+            U source = 0;
+            if (d.op == Op::Lea) address(d,d.src,0,d.dst.width == 64);
+            else if (d.src.kind == Kind::Imm) literal(0,d.dst.width == 64 ? d.src.imm : static_cast<U>(d.src.imm));
+            else {
+                source = guest_reg(d.src.reg,0);
+                if (d.dst.width == 32) {
+                    mov(0,source,false);
+                    source = 0;
+                }
+            }
+            // A skipped 32-bit write preserves *all* of the old register.
+            csel(next,old,source,taken);
+            wrote(g,next);
+        }
+        --retired;
+        return true;
+    }
+
     // A Jcc in the middle of a trace. The code after it keeps all state,
     // including NZCV, and only the way out stores it.
     void side_exit(const Decoded& d) {
-        const auto at = b_cond(condition(d.cc));
+        // TEST r,r and a deferred logical result already have the exact
+        // value for JZ/JNZ. CBZ leaves any other live condition untouched.
+        const bool zero = d.cc / 2 == 2 && live == Nzcv::None && flags.count &&
+                          logical(top().op) && top().bits >= 32;
+        const auto at = zero ? jump((top().bits == 64 ? 0xb4000000u : 0x34000000u) |
+                                    ((d.cc & 1) << 24) | top().lhs)
+                             : b_cond(condition(d.cc));
         cold([=,this,s = Snapshot{flags,halves,d.rip,retired + 1}] {
             bind(at,mark());
             store_flags(s.flags);
@@ -3813,7 +4038,8 @@ private:
 
         // The memory stubs preserve the base registers. Hoist only the
         // bases, not the page permissions, which another thread can change.
-        // Also keep up to one YMM's worth of read-only inputs in v19..v31.
+        // Find values consumed before their first definition, including
+        // two-address SSE operations and the original addend of an FMA.
         U inputs = 0, outputs = 0;
         for (const auto& d : block) {
             if (d.op != Op::Lea && (d.dst.kind == Kind::Mem || d.src.kind == Kind::Mem ||
@@ -3822,13 +4048,60 @@ private:
                 else guard();
             }
             if (d.op != Op::Simd) continue;
-            if (d.dst.kind == Kind::Xmm) outputs |= 0x10001u << d.dst.reg;
-            if (d.src.kind == Kind::Xmm)
-                inputs |= (d.vector_bits == 256 ? 0x10001u : 1u) << d.src.reg;
+            const U lanes = d.vector_bits == 256 ? 0x10001u : 1u;
+            const auto read = [&](U r) { inputs |= (lanes << r) & ~outputs; };
+            if (d.src.kind == Kind::Xmm) read(d.src.reg);
+            if (d.dst.kind != Kind::Xmm) continue;
+            if (fp_direct(d)) {
+                const auto shape = fp_shape(d);
+                if (shape.reads_first) read(d.vex && !shape.compares ? d.vvvv : d.dst.reg);
+                if (shape.fused) read(d.dst.reg);
+                if (shape.compares) continue;
+            } else if (vector_word(d)) read(d.vex ? d.vvvv : d.dst.reg);
+            outputs |= (d.vex ? 0x10001u : lanes) << d.dst.reg;
         }
         for (U input = inputs & ~outputs; input && std::popcount(loop_locks) < 2; input &= input - 1)
             loop_locks |= 1u << vread(static_cast<U>(std::countr_zero(input)));
+        for (U input = inputs & outputs; input && carried < accumulators.size(); input &= input - 1) {
+            const U h = static_cast<U>(std::countr_zero(input)), v = vread(h);
+            accumulators[carried++] = {h,v};
+            loop_locks |= 1u << v;
+            // From iteration two onward Cpu may be stale even before the
+            // first instruction. Fault and side-exit snapshots must see it.
+            halves[h].dirty = true;
+        }
         loop_head = mark();
+    }
+
+    void latch_vectors() {
+        if (!carried) return flush();
+        Halves other = halves;
+        for (unsigned i = 0; i < carried; ++i) other[accumulators[i].half] = {};
+        write_back(other);
+        // A rename can swap the accumulators. Save the first home if the
+        // second still uses it. No current instruction uses v16 here.
+        if (carried == 2) {
+            const U first = accumulators[0].home;
+            auto& second = halves[accumulators[1].half];
+            if (second.uses(first)) {
+                mov_v(16,first);
+                if (second.reg == first) second.reg = 16;
+                if (second.low == first) second.low = 16;
+            }
+        }
+        for (unsigned i = 0; i < carried; ++i) {
+            const auto [h,v] = accumulators[i];
+            const auto& x = halves[h];
+            if (x.state == Half::Register) mov_v(v,x.reg);
+            else if (x.state == Half::Memory) mem(0x3dc00000,v,cpu,half_at(h),16);
+            else if (x.low_bytes) { mov_v(v,x.low); continue; }
+            else zero_v(v);
+            if (x.low_bytes) insert_low(v,x.low,x.low_bytes);
+        }
+    }
+    void store_accumulators() {
+        for (unsigned i = 0; i < carried; ++i)
+            mem(0x3d800000,accumulators[i].home,cpu,half_at(accumulators[i].half),16);
     }
 
     // A trace can also test for exit at its head (or in the middle)
@@ -3842,7 +4115,7 @@ private:
         std::size_t first = 0;
         const bool spill = need_flags(block,first);
         if (spill) spill_flags();
-        flush();
+        latch_vectors();
         const auto done = taken ? b_cond(*taken ^ 1) : 0;
         if (guard_mode == Guard::On) {
             rr(0x4b000000,regs::budget,regs::budget,stride);
@@ -3854,6 +4127,7 @@ private:
         }
         add(regs::budget,regs::budget,stride);
         restore_loop_budget();
+        store_accumulators();
         if (!spill) store_flags(flags);
         const auto external = tbnz(stride,external_bit);
         store_rip(block.front().rip);
@@ -3868,6 +4142,7 @@ private:
         if (!taken) return;
         bind(done,mark());
         restore_loop_budget();
+        store_accumulators();
         if (!spill) store_flags(flags);
         constant_exit(block.back().next);
     }
@@ -3884,9 +4159,16 @@ private:
                 bind(different,mark());
                 return constant_exit(d.cc & 1 ? d.dst.imm : d.next);
             }
+            if (counted) {
+                const auto repeat = condition(d.cc);
+                sub_imm(15,15,1);
+                const auto spent = cbz(15);
+                bind(b_cond(repeat),loop_head);
+                bind(spent,mark());
+            }
             if (!linked) leave_state();
             taken = condition(d.cc);
-            if (loop_head) return end_loop(taken);
+            if (linked && loop_head) return end_loop(taken);
             if (linked) leave_state();
         } else {
             if (reads_flags(d)) settle();
@@ -3931,7 +4213,13 @@ private:
             need = need_flags(block,next_flags);
         }
         keep = need && !replaces_flags(d);
-        if (d.op != Op::Simd && d.op != Op::Nop) close_group();
+        if (group && d.op != Op::Nop) {
+            if (d.op != Op::Simd) {
+                if (delay_assignment(d)) return;
+                close_group();
+            } else if (group->delayed && (d.src.kind != Kind::Xmm || d.dst.kind != Kind::Xmm))
+                close_group(); // subsequent address or GPR operands may depend on the assignment
+        }
         if (!reads_flags(d) && !may_fault(d) && !keep) forget_flags();
         // A full-width ALU update of a pin from memory needs one spare
         // for its source. Its old flags survive only on the fault path.
@@ -3943,7 +4231,7 @@ private:
         if ((memory || d.src.kind == Kind::Mem || d.op == Op::Push || d.op == Op::Pop) && transfer_run(d)) return;
         if (retired + 1 < block.size() && branch(d.op)) {
             if (!linked || !continues(d)) throw std::logic_error("branch inside an A64 block");
-            if (d.op == Op::Jcc) side_exit(d);
+            if (d.op == Op::Jcc && !fold_forward(d)) side_exit(d);
             return;
         }
         switch (d.op) {
@@ -4230,6 +4518,11 @@ private:
             enter_linked();
             if (try_loop) begin_loop();
         } else if (!standalone_fp && !careful) choose_pins();
+        if (counted) {
+            load(14,frame,offsetof(Frame,budget));
+            mov(15,14);
+            loop_head = mark();
+        }
         for (; retired < block.size(); ++retired) instruction(block[retired]);
         if (!branch(last.op)) {
             leave_state();
@@ -4241,9 +4534,17 @@ private:
         const auto used_pins = pins_read | pins_written, used_spares = spares_used;
         U preserved = used_spares | (1u << cpu) | (1u << frame);
         if (!linked) {
-            imm(0,retired);
+            if (counted) {
+                rr(0x4b000000,0,14,15);
+                if (std::has_single_bit(retired)) lsl(0,0,static_cast<U>(std::countr_zero(retired)));
+                else {
+                    imm(9,retired);
+                    rr(0x1b007c00,0,0,9);
+                }
+            } else imm(0,retired);
             epilogue = mark();
             leaf = !calls_helper && !standalone_fp;
+            if (borrowed() && !leaf) throw Retry{};
             for (U g = regs::caller_saved_pins; g < regs::pinned_count; ++g)
                 if (used_pins & (1u << g)) preserved |= 1u << pins[g];
             finish(preserved);
@@ -4315,8 +4616,9 @@ private:
         }
         for (U r = leaf ? 21 : 19; r < 29; r += 2)
             if (preserved & (3u << r)) ldp(r,r + 1,31,static_cast<int>(16 + 8 * (r - 19)));
-        if (leaf) ldp_post(cpu,frame,31,saved);
-        else ldp_post(29,30,31,saved);
+        if (!leaf) ldp_post(29,30,31,saved);
+        else if (!borrowed()) ldp_post(cpu,frame,31,saved);
+        else if (preserved >> 21) offset(31,31,saved);
         ret();
     }
 
@@ -4325,15 +4627,16 @@ private:
         place_constants();
 
         prologue = mark();
-        if (leaf) stp_pre(cpu,frame,31,-saved);
-        else {
+        if (!leaf) {
             stp_pre(29,30,31,-saved);
             emit(0x910003fd); // mov x29,sp
-        }
+        } else if (!borrowed()) stp_pre(cpu,frame,31,-saved);
+        else if (preserved >> 21) offset(31,31,-saved);
         for (U r = leaf ? 21 : 19; r < 29; r += 2)
             if (preserved & (3u << r)) stp(r,r + 1,31,static_cast<int>(16 + 8 * (r - 19)));
         mov(cpu,0);
-        mov(frame,1);
+        // Register-only leaves have no fault exits or memory stubs.
+        if (!borrowed() || counted || !cold_code.empty() || !snapshots.empty()) mov(frame,1);
         if (standalone_fp) {
             emit(0xd53b4409);     // MRS x9,FPCR
             emit(0xd53b442a);     // MRS x10,FPSR
@@ -4452,15 +4755,17 @@ bool continues(const Decoded& d) {
 void lower_into(std::span<const Decoded> block, std::vector<std::uint32_t>& out,
                 bool linked, bool ordered, bool guest, Guard guard, bool careful) {
     if (block.empty()) throw std::logic_error("empty translation");
-    // Fast FP loops read guest memory directly with plain loads.
-    if (!ordered) {
+    // lower_loop has the standalone ABI. Keep the chain's pins and packed
+    // budget through a self edge, and give the fallthrough a patch site too.
+    const bool counted = !linked && !ordered && counted_loop(block);
+    if (!linked && !ordered && !counted) {
         if (auto loop = lower_loop(block); !loop.empty()) {
             out = std::move(loop);
             return;
         }
     }
     thread_local Emitter emitter;
-    emitter.compile(block, linked, ordered, guest, guard, careful);
+    emitter.compile(block, linked, ordered, guest, guard, careful, counted);
     emitter.copy_to(out);
 }
 

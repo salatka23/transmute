@@ -254,6 +254,9 @@ struct Backing {
     Page initial;
     MappingOrigin origin;
     std::unique_ptr<Page, decltype(&std::free)> pages;
+    // Image pages can have different initial rights. Keep one byte each
+    // and leave their much larger generation/translation records demand-zero.
+    std::unique_ptr<std::uint8_t[]> image_rights;
     std::byte* bytes;
     std::shared_ptr<MemoryView> view;
     Va revision{}, revision_epoch{};
@@ -304,8 +307,10 @@ struct Backing {
     }
 
     unsigned rights_at(Va address) const {
-        const auto& meta = pages.get()[(address - base) / page_size];
-        return meta.generation ? meta.rights : initial.rights;
+        const auto i = (address - base) / page_size;
+        const auto& meta = pages.get()[i];
+        if (meta.generation) return meta.rights;
+        return image_rights ? image_rights[i] : initial.rights;
     }
     // Translated code and lock-free paths may access a flat page directly
     // only when no side effect beyond the bytes themselves is required.
@@ -367,8 +372,12 @@ struct Backing {
 
     Page& page(Va address) {
         // Leave large reservations demand-zero until their first use.
-        Page& state = pages.get()[(address - base) / page_size];
-        if (!state.generation) state = initial;
+        const auto i = (address - base) / page_size;
+        Page& state = pages.get()[i];
+        if (!state.generation) {
+            state = initial;
+            if (image_rights) state.rights = image_rights[i];
+        }
         return state;
     }
 
@@ -635,7 +644,7 @@ struct Memory::Impl {
             if (!i) source = ptr;
             if ((source & host_mask) || ptr != source + i * page_size) return {};
             const auto& meta = store->pages.get()[(a - store->base) / page_size];
-            pages[i] = {meta.generation ? meta.rights : store->initial.rights, meta.translated};
+            pages[i] = {store->rights_at(a), meta.translated};
             // A normal shared write must still publish the view revision.
             readonly |= store->host_readonly || (store->view && !store->view->direct_writes());
         }
@@ -863,6 +872,8 @@ void Memory::map_image(Va base, std::span<const std::uint8_t> rights, std::vecto
     const Page initial{++impl_->epoch, Read | Write, false};
     auto backing = std::make_shared<Backing>(base, size, initial, MappingOrigin::Internal,
                                              std::shared_ptr<MemoryView>{}, placed);
+    backing->image_rights = std::make_unique_for_overwrite<std::uint8_t[]>(rights.size());
+    std::memcpy(backing->image_rights.get(), rights.data(), rights.size());
     auto& store = *segments.emplace_hint(next, base, Segment{base + size, std::move(backing)})->second.storage;
     if (lazy && placed && !(store.alias = Impl::alias(store))) lazy = false;
     if (lazy) store.pending.resize(backed.size());
@@ -874,14 +885,15 @@ void Memory::map_image(Va base, std::span<const std::uint8_t> rights, std::vecto
         if (wait) {
             store.pending[unit] = (1u << (length / page_size)) - 1;
             ++store.waiting;
-        } else if (backed[unit]) {
+            continue; // flat bytes are already clear until materialize()
+        }
+        if (backed[unit]) {
             fill(offset, {(store.alias ? store.alias : store.bytes) + offset, length});
             std::atomic_thread_fence(std::memory_order_release);
         }
-        for (auto i = offset / page_size; i < (offset + length) / page_size; ++i) {
-            store.pages.get()[i] = {initial.generation, rights[i], false};
-            if (placed && !wait) impl_->flat->set(base + i * page_size, store.fast_bits(rights[i]));
-        }
+        if (placed)
+            for (auto i = offset / page_size; i < (offset + length) / page_size; ++i)
+                if (const auto bits = store.fast_bits(rights[i])) impl_->flat->set(base + i * page_size, bits);
     }
     if (store.waiting) store.fill = std::move(fill);
     else store.filled();
@@ -1044,7 +1056,7 @@ bool Memory::mapped(Va address) const {
 unsigned Memory::rights(Va address) const {
     std::lock_guard lock(impl_->mutex);
     auto* store = impl_->find(address);
-    return store ? store->page(address).rights : None;
+    return store ? store->rights_at(address) : None;
 }
 
 MemoryRegion Memory::region(Va address) const {
@@ -1059,13 +1071,9 @@ MemoryRegion Memory::region(Va address) const {
     auto& store = *segment.storage;
     auto lo = address & ~page_mask;
     auto hi = lo + page_size;
-    const auto rights_at = [&](Va page) {
-        const auto& meta = store.pages.get()[(page - store.base) / page_size];
-        return meta.generation ? meta.rights : store.initial.rights;
-    };
-    const auto rights = rights_at(lo);
-    while (lo > start && rights_at(lo - page_size) == rights) lo -= page_size;
-    while (hi < segment.end && rights_at(hi) == rights) hi += page_size;
+    const auto rights = store.rights_at(lo);
+    while (lo > start && store.rights_at(lo - page_size) == rights) lo -= page_size;
+    while (hi < segment.end && store.rights_at(hi) == rights) hi += page_size;
     return {lo, hi, store.base, rights, store.origin, store.initial.rights};
 }
 

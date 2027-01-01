@@ -74,8 +74,9 @@ void bounds() {
     }
 }
 
-// Plain DEC/JNZ uses a standalone loop with no fast_offset. Ordered
-// accesses use the linked self edge with a local hop counter instead.
+// Plain DEC/JNZ may use a standalone loop with no fast_offset, which C++
+// enters, or a linked self edge. Ordered accesses always have the edge, with
+// a local hop counter.
 void image_loops() {
     Memory m;
     m.map(code,page_size,rw);
@@ -95,8 +96,8 @@ void image_loops() {
         c.rip = code;
         c.gpr[Rcx] = 2;
         jit.step(c,5,boundary);
-        check(c.rip == code+68 && !c.gpr[Rcx] && s.exit_loop == 1 && !s.exit_stale_rev &&
-              s.jit_instructions == 7,"standalone loop reported as stale or lost its grant");
+        check(c.rip == code+68 && !c.gpr[Rcx] && (s.exit_loop == 1 || s.native_links) && !s.exit_stale_rev &&
+              s.jit_instructions == 7,"image loop reported as stale or lost its grant");
     }
     m.order_accesses();
     if (!m.ordered() || extent(m,100000,2) != 100000) return;
@@ -209,6 +210,125 @@ void associative_links() {
     check(c.rip == code && c.gpr[Rax] == 42,"stale second-way link");
     jit.step(c,2,boundary);
     check(c.rip == boundary && c.gpr[Rax] == 19 && s.invalidations == 1,"second-way retranslation");
+}
+
+// As many destinations as a set has ways, and then one more. Each is the only
+// block on its page.
+void crowded_set() {
+    constexpr std::size_t ways = 2 + jit::spill_ways;
+    constexpr Va base = 0x200000;
+    std::vector<Va> targets;
+    for (Va at = base; targets.size() <= ways; ++at)
+        if (jit::link_index(at) == jit::link_index(base)) targets.push_back(at);
+    Memory m;
+    m.map(code,page_size,rw);
+    put(m,code,{0xff,0xe2}); // jmp rdx
+    m.protect(code,page_size,rx);
+    const auto set_result = [&](std::size_t i,std::uint8_t value) {
+        const auto page = targets[i] & ~(page_size-1);
+        m.protect(page,page_size,rw);
+        put(m,targets[i],{0xb8,value,0,0,0,0xff,0xe1}); // mov eax,value / jmp rcx
+        m.protect(page,page_size,rx);
+    };
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        m.map(targets[i] & ~(page_size-1),page_size,rw);
+        set_result(i,static_cast<std::uint8_t>(i+1));
+    }
+    const auto previous = profiler.enabled;
+    profiler.enabled = true;
+    Engine jit(m,Mode::Jit);
+    profiler.enabled = previous;
+    if (extent(m,4,1) < 3) return;
+    const auto& s = jit.counters();
+    auto c = start();
+    c.gpr[Rcx] = boundary;
+    const auto jump = [&](std::size_t i) {
+        c.rip = code;
+        c.gpr[Rdx] = targets[i];
+        jit.step(c,4,boundary);
+    };
+    const auto enter = [&](std::size_t i) {
+        c.rip = targets[i];
+        jit.step(c,2,boundary);
+    };
+    for (std::size_t i = 0; i < ways; ++i) enter(i);
+    for (std::size_t n = 0; n < 5*ways; ++n) {
+        const auto i = n*n % ways;
+        const auto before = s.native_links;
+        jump(i);
+        check(c.rip==boundary && c.gpr[Rax]==i+1 && s.native_links==before+1 && !s.exit_slot_conflict,
+              "destination left a set with room for it");
+    }
+    // Whichever way a stale block is in, it leaves without the others.
+    for (std::size_t i = 0; i < ways; ++i) {
+        set_result(i,static_cast<std::uint8_t>(i+101));
+        const auto before = s.native_links;
+        c.gpr[Rax] = 0;
+        jump(i);
+        check(c.rip==targets[i] && !c.gpr[Rax],"stale block in a crowded set");
+        for (std::size_t n = 0; n < ways; ++n) if (n != i) {
+            jump(n);
+            check(c.rip==boundary && c.gpr[Rax]==n+(n<i ? 101 : 1),"neighbor of a stale block");
+        }
+        check(s.native_links==before+ways-1 && s.invalidations==i,"stale block took others along");
+        enter(i);
+        check(c.rip==boundary && c.gpr[Rax]==i+101 && s.invalidations==i+1,"crowded retranslation");
+    }
+    check(!s.exit_slot_conflict,"stale blocks left gaps in a set");
+    enter(ways);
+    for (std::size_t n = 0; n < 3*targets.size(); ++n) {
+        const auto i = n % targets.size();
+        jump(i);
+        if (c.rip != boundary) enter(i);
+        check(c.rip==boundary && c.gpr[Rax]==i+(i<ways ? 101 : 1),"overfull set");
+    }
+    check(s.exit_slot_conflict>=3,"overfull set without a conflict");
+}
+
+// Many branches to one block, in groups with other code between them. Changing
+// the block restores them all at once, and its next translation links them.
+void patched_branches() {
+    constexpr unsigned callers = 200, stride = 256;
+    constexpr Va target = code + 16*page_size;
+    static_assert(callers*stride <= target-code);
+    Memory m;
+    m.map(code,target-code+page_size,rw);
+    for (unsigned i = 0; i < callers; ++i) {
+        // Some have 60 times pmovmskb eax,xmm0 first.
+        const unsigned filler = i % 7 ? 0 : 60;
+        Va at = code + i*stride;
+        for (unsigned n = 0; n < filler; ++n, at += 4) put(m,at,{0x66,0x0f,0xd7,0xc0});
+        put(m,at,{0xe9});
+        m.write(at+1,static_cast<std::uint32_t>(target-(at+5)));
+    }
+    m.protect(code,target-code,rx);
+    const auto previous = profiler.enabled;
+    profiler.enabled = true;
+    Engine jit(m,Mode::Jit);
+    profiler.enabled = previous;
+    if (extent(m,128,61) < 122) return;
+    const auto& s = jit.counters();
+    for (unsigned round = 1; round <= 3; ++round) {
+        m.protect(target,page_size,rw);
+        put(m,target,{0xbb,static_cast<std::uint8_t>(round),0,0,0,0xff,0xe2}); // mov ebx,round / jmp rdx
+        m.protect(target,page_size,rx);
+        const auto links = s.native_links, publishes = s.arena_publishes, translations = s.translations;
+        for (unsigned i = 0; i < callers; ++i) {
+            auto c = start();
+            c.rip = code + i*stride;
+            c.gpr[Rbx] = 0;
+            c.gpr[Rdx] = boundary;
+            jit.step(c,128,boundary);
+            if (c.rip == target) {
+                check(!i && !c.gpr[Rbx],"branch to a block that is gone");
+                jit.step(c,128,boundary);
+            }
+            check(c.rip==boundary && c.gpr[Rbx]==round,"branch to an old translation");
+        }
+        const unsigned fresh = round == 1 ? callers+1 : 1;
+        check(s.translations==translations+fresh && s.arena_publishes==publishes+fresh &&
+              s.native_links>=links+callers-1,"branches were not linked with their target");
+    }
 }
 
 void services() {
@@ -383,6 +503,8 @@ int main() try {
     image_loops();
     multi_slab();
     associative_links();
+    crowded_set();
+    patched_branches();
     services();
     exercise();
     patch();

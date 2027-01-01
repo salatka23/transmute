@@ -788,8 +788,11 @@ bool Runtime::chain_service(GuestThread& t, Va pc) {
         return t.exited || (t.stop && t.stop->load(std::memory_order_relaxed)) ||
             (t.attention && t.attention->load(std::memory_order_acquire));
     };
-    if (pc >= return_pc || interrupted() || t.exception_depth || t.exception_origin ||
-        (t.patched->load(std::memory_order_acquire) && t.code_at(pc))) return false;
+    if (interrupted() || t.exception_depth || t.exception_origin) return false;
+    // Callback returns are not services. Only the exact live ABI bridge may
+    // start another invocation, with the chain's remaining instruction budget.
+    if (pc == return_pc) return continue_callback(t);
+    if (pc > return_pc || (t.patched->load(std::memory_order_acquire) && t.code_at(pc))) return false;
     const auto* found = service_index_.find(pc);
     if (!found || found->hot.chain == HotService::Chain::Never) return false;
     const auto chain = found->hot.chain;
@@ -813,14 +816,18 @@ bool Runtime::chain_service(GuestThread& t, Va pc) {
     ++t.service_count;
     if (routed) dispatch(t,found);
     else if (!dispatch_hot(t,*found)) {
-        if (chain == HotService::Chain::LeafOrRouted && !vulkan_.frames_waiting()) {
-            dispatch(t,found);
-            return !interrupted();
+        if (chain != HotService::Chain::LeafOrRouted || vulkan_.frames_waiting()) {
+            --t.service_count; // no effect, let the outer loop count the slot
+            return false;
         }
-        --t.service_count; // no effect, let the outer loop count the slot
-        return false;
+        dispatch(t,found);
     }
-    return !interrupted();
+    if (interrupted()) return false;
+    // A comparator may tail-call a leaf such as strcmp. In that case the
+    // service popped the callback token and no guest RET reaches the hub.
+    if (t.cpu.rip == return_pc && !t.exception_depth && !t.exception_origin)
+        return continue_callback(t);
+    return true;
 }
 
 bool Runtime::dispatch_hot(GuestThread& t, const RegisteredService& service) {

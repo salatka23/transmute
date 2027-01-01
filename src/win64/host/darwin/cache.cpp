@@ -9,6 +9,7 @@
 #include <mach-o/loader.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -78,6 +79,20 @@ bool read_at(int fd, std::span<std::byte> bytes, off_t offset) {
     return true;
 }
 
+// On disk the index and its chunk tags are contiguous, but only the tags
+// need to outlive index decoding. Fill both allocations in one read.
+bool read_index(int fd, off_t offset, std::span<std::byte> index, std::span<std::byte> tags) {
+    const iovec parts[]{{index.data(),index.size()},{tags.data(),tags.size()}};
+    ssize_t n;
+    do { n = preadv(fd,parts,2,offset); } while (n < 0 && errno == EINTR);
+    if (n <= 0) return false;
+    const auto got = static_cast<std::size_t>(n);
+    if (got == index.size()+tags.size()) return true;
+    if (got < index.size() && !read_at(fd,index.subspan(got),offset+n)) return false;
+    return read_at(fd,tags.subspan(got > index.size() ? got-index.size() : 0),
+                   offset+static_cast<off_t>(std::max(got,index.size())));
+}
+
 Tag chunk_mac(const Tag& key, std::span<const std::byte> bytes) {
     // Separate the payload domain from a segment header (starts with version).
     constexpr char domain[] = "win64 payload v5";
@@ -143,18 +158,22 @@ struct Snapshot {
     explicit Snapshot(int fd) : file(fd) {}
 };
 
-struct stat checked(int fd, int directory, const char* reason) {
-    struct stat file{}, home{};
-    if (fd < 0 || fstat(fd,&file) || fstat(directory,&home) || !S_ISREG(file.st_mode) ||
-        file.st_nlink != 1 || file.st_dev != home.st_dev) throw FileError(5,reason);
+struct stat checked(int fd, std::uint64_t device, const char* reason) {
+    struct stat file{};
+    if (fd < 0 || fstat(fd,&file) || !S_ISREG(file.st_mode) ||
+        file.st_nlink != 1 || static_cast<std::uint64_t>(file.st_dev) != device) throw FileError(5,reason);
     return file;
 }
 
 // The state directory of a prefix with the lock that Files::update_state takes.
 struct LockedState {
     Fd directory, lock;
+    std::uint64_t device;
     explicit LockedState(int opened) : directory(opened), lock(darwin::open_state_file(opened,"lock")) {
-        checked(lock.value,opened,"unsafe prefix lock");
+        struct stat home{};
+        if (fstat(opened,&home)) throw FileError(5,"unsafe prefix lock");
+        device = static_cast<std::uint64_t>(home.st_dev);
+        checked(lock.value,device,"unsafe prefix lock");
         while (flock(lock.value,LOCK_EX))
             if (errno != EINTR) throw FileError(33,"acquire prefix lock");
     }
@@ -252,11 +271,17 @@ PersistentCache::PersistentCache(Files& files,const std::filesystem::path& prefi
             throw std::runtime_error("insecure installation cache metadata");
     }
     const LockedState state(files_.state_directory());
-    open(state.directory.value);
+    open(state.directory.value,state.device);
 }
 
 void PersistentCache::prepare_process_exit() noexcept {
     for (auto& view : views_) view.release();
+    // The last engine has stopped. Leave large private payloads to _exit
+    // as well, but still close the pinned file and wipe the key normally.
+    if (snapshot_) {
+        auto& snapshot = *reinterpret_cast<Snapshot*>(snapshot_.get());
+        for (auto& payload : snapshot.payloads) payload.data.release();
+    }
 }
 
 PersistentCache::~PersistentCache() {
@@ -278,6 +303,7 @@ void PersistentCache::register_image(Va base, std::u16string_view path, const Pe
     // fetches and compares every relocated source byte before publication.
     Bytes description;
     const auto name = std::as_bytes(std::span(path));
+    description.reserve(name.size()+sizeof(Va)+2*sizeof(std::uint32_t));
     description.insert(description.end(),name.begin(),name.end());
     append(description,image.preferred_base());
     append(description,image.size());
@@ -319,7 +345,7 @@ void PersistentCache::clear_segments() {
     snapshot_size_ = 0;
 }
 
-void PersistentCache::open(int directory) {
+void PersistentCache::open(int directory, std::uint64_t device) {
     struct stat st{};
     if (fstatat(directory,file_name,&st,AT_SYMLINK_NOFOLLOW)) {
         if (errno != ENOENT) throw FileError(5,"find translation cache");
@@ -333,7 +359,7 @@ void PersistentCache::open(int directory) {
     // A power loss can leave an empty file, which the next save replaces.
     if (disabled_ || !st.st_size) { rejected_ = true; return; }
     Fd file(openat(directory,file_name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK));
-    st = checked(file.value,directory,"unsafe translation cache");
+    st = checked(file.value,device,"unsafe translation cache");
     if (st.st_size <= 0 || st.st_size > static_cast<off_t>(max_file)) { rejected_ = true; return; }
     snapshot_ = std::make_unique_for_overwrite<std::byte[]>(sizeof(Snapshot));
     std::construct_at(reinterpret_cast<Snapshot*>(snapshot_.get()),std::exchange(file.value,-1));
@@ -373,7 +399,7 @@ bool PersistentCache::read_segments() {
         const auto index = std::span(buffer.get(),index_size);
         payload.tags.resize(count);
         const auto tags = std::as_writable_bytes(std::span(payload.tags));
-        if (!read_at(fd,index,at+sizeof header) || !read_at(fd,tags,at+sizeof header+index.size())) return false;
+        if (!read_index(fd,at+sizeof header,index,tags)) return false;
         const auto tag = mac({head.first(offsetof(Header,mac)),index,tags});
         if (timingsafe_bcmp(tag.data(),header.mac.data(),tag.size())) return false;
         payload.fd = fd;
@@ -497,8 +523,8 @@ bool PersistentCache::View::remember(Va pc, unsigned length, std::span<const std
     if (owner.disabled_ || !valid(pc,length,source.size(),words.size())) return false;
     const auto key = owner.key(pc,ordered,source.size());
     if (!key) return false;
-    const auto found = journal.find(*key);
-    const auto previous = found==journal.end() ? 0 :
+    const auto found = journal.lower_bound(*key);
+    const auto previous = found==journal.end() || found->first != *key ? 0 :
         charge(found->second.source.size(),found->second.words.size());
     const auto bytes = charge(source.size(),words.size());
     {
@@ -512,8 +538,8 @@ bool PersistentCache::View::remember(Va pc, unsigned length, std::span<const std
     }
     // Only the pre-publication lowering buffer is copied. Never read a live
     // arena (whose links may already have been patched by another block).
-    journal.insert_or_assign(*key,jit::CachedBlock{length,{source.begin(),source.end()},
-                                                   {words.begin(),words.end()},false});
+    journal.insert_or_assign(found,*key,jit::CachedBlock{length,{source.begin(),source.end()},
+                                                         {words.begin(),words.end()},false});
     return true;
 }
 
@@ -523,7 +549,7 @@ void PersistentCache::save() {
     // lock, to keep what other processes have added since.
     const LockedState state(files_.state_directory());
     const auto directory = state.directory.value;
-    open(directory);
+    open(directory,state.device);
     if (disabled_) return;
     struct Item { unsigned length; std::span<const std::byte> source, words; };
     std::map<Key,Item> items;
@@ -539,7 +565,11 @@ void PersistentCache::save() {
             if (!bytes.empty() && stored->length == item.length &&
                 std::ranges::equal(bytes.first(stored->source_size),item.source) &&
                 std::ranges::equal(bytes.subspan(stored->source_size),item.words)) continue;
-            if (items.emplace(key,item).second) size += charge(record.source.size(),record.words.size());
+            // Each journal is already sorted. The first one can be
+            // appended without a tree search for every block.
+            const auto prior = items.size();
+            items.try_emplace(items.end(),key,item);
+            if (items.size() != prior) size += charge(record.source.size(),record.words.size());
         }
     }
     if (items.empty()) return;
@@ -552,12 +582,15 @@ void PersistentCache::save() {
     for (auto segment = segments_.rbegin(); whole && segment != segments_.rend(); ++segment) {
         for (const auto& entry : segment->index) {
             const auto bytes = charge(entry.source_size,entry.word_count);
-            if (items.size() >= max_records || disk_size(size+bytes,items.size()+1) > max_file ||
-                items.contains(entry.key())) continue;
+            if (items.size() >= max_records || disk_size(size+bytes,items.size()+1) > max_file) continue;
+            const auto key = entry.key();
+            const auto pos = items.lower_bound(key);
+            if (pos != items.end() && pos->first == key) continue;
             const auto record = segment->record(entry);
             if (record.empty()) continue; // never sign a failed chunk during compaction
             const Item item{entry.length,record.first(entry.source_size),record.subspan(entry.source_size)};
-            if (items.emplace(entry.key(),item).second) size += bytes;
+            items.emplace_hint(pos,key,item);
+            size += bytes;
         }
     }
     std::vector<ImageRun> runs;
@@ -568,12 +601,14 @@ void PersistentCache::save() {
     }
     const auto tag_size = disk_size(size,items.size())-size;
     size -= (items.size()-runs.size())*sizeof(ImageRun);
-    Bytes data(size+tag_size);
+    // Every byte (including the header and tags) is written below.
+    auto storage = std::make_unique_for_overwrite<std::byte[]>(size+tag_size);
+    const auto data = std::span(storage.get(),size+tag_size);
     const auto prefixes = std::as_bytes(std::span(runs));
-    const auto index = std::span(data).subspan(sizeof(Header),prefixes.size()+items.size()*sizeof(DiskEntry));
+    const auto index = data.subspan(sizeof(Header),prefixes.size()+items.size()*sizeof(DiskEntry));
     std::memcpy(index.data(),prefixes.data(),prefixes.size());
-    const auto tags = std::span(data).subspan(sizeof(Header)+index.size(),tag_size);
-    const auto payload = std::span(data).subspan(sizeof(Header)+index.size()+tags.size());
+    const auto tags = data.subspan(sizeof(Header)+index.size(),tag_size);
+    const auto payload = data.subspan(sizeof(Header)+index.size()+tags.size());
     auto* next = index.data()+prefixes.size();
     std::size_t offset = 0;
     for (const auto& [key,item] : items) {
@@ -587,10 +622,20 @@ void PersistentCache::save() {
             offset += part.size();
         }
     }
-    for (std::size_t i = 0; i < chunks(payload.size()); ++i) {
+    auto sign = [&](std::size_t i) {
         const auto start = i*chunk_size;
         const auto tag = chunk_mac(key_,payload.subspan(start,std::min(chunk_size,payload.size()-start)));
         std::memcpy(tags.data()+i*sizeof(Tag),tag.data(),tag.size());
+    };
+    const auto tag_count = chunks(payload.size());
+    // Keep small saves (including most warm appends) off the global queue.
+    if (payload.size() < (4u << 20)) {
+        for (std::size_t i = 0; i < tag_count; ++i) sign(i);
+    } else {
+        // Independent, disjoint tags. Wait for all of them before signing
+        // the ordered list, exactly as for a serial v5 segment.
+        dispatch_apply_f(tag_count,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),&sign,
+                         [](void* context,std::size_t i) { (*static_cast<decltype(sign)*>(context))(i); });
     }
     Header header{version,static_cast<unsigned>(items.size()),executable_id(),static_cast<std::uint32_t>(data.size()),
                   static_cast<std::uint32_t>(runs.size()),{}};
@@ -608,7 +653,7 @@ void PersistentCache::save() {
         }
     } else {
         const Fd file(openat(directory,file_name,O_WRONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK));
-        checked(file.value,directory,"unsafe translation cache");
+        checked(file.value,state.device,"unsafe translation cache");
         const auto end = static_cast<off_t>(snapshot_size_);
         if (!write_at(file.value,data,end)) {
             ftruncate(file.value,end); // what was there stays valid

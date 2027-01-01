@@ -204,6 +204,7 @@ constexpr unsigned scratch_at = offsetof(Frame,vector_scratch);
 void land(Code& c, std::span<const std::size_t> branches) {
     for (const auto at : branches) {
         if ((c.words[at] & 0x7e000000) == 0x36000000) c.fix14(at,c.mark());
+        else if ((c.words[at] & 0x7c000000) == 0x14000000) c.fix26(at,c.mark());
         else c.fix19(at,c.mark());
     }
 }
@@ -275,11 +276,11 @@ const void* emit_vector_access(JitArena& arena, bool calls) {
     const auto stores = c.tbnz(0,7);
     for (const bool writes : {false,true}) {
         if (writes) c.fix14(stores,c.mark());
+        const auto masked = c.tbnz(0,9);
         test_pages(c,writes ? fast_write : fast_read,refused);
         c.load(17,frame_register,offsetof(Frame,flat_base));
         c.add(17,17,1);
         if (writes) barrier(true);
-        const auto masked = c.tbnz(0,9);
         for (int bit = 5; bit >= 0; --bit) {
             const auto next = bit ? c.tbz(0,static_cast<Code::U>(bit)) : 0;
             if (bit == 5) {
@@ -303,14 +304,43 @@ const void* emit_vector_access(JitArena& arena, bool calls) {
             finish();
             if (bit) c.fix14(next,c.mark());
         }
-        // Only the selected lanes. Stores must not touch the others.
+        // Check the span of selected lanes only. A 32-byte operand can
+        // touch at most two pages, so both endpoints suffice, even for
+        // sparse masks. Check before the first store, including split lanes.
         c.fix14(masked,c.mark());
+        c.lsr(16,0,16,false);
+        const auto any = c.cbnz(16);
+        if (!writes) {
+            c.zero_v(0);
+            c.stp_q(0,0,frame_register,scratch_at);
+        }
+        finish(); // an empty mask cannot fault even at an invalid address
+        c.fix19(any,c.mark());
+        c.lsr(17,1,std::countr_zero(flat_span));
+        refused.push_back(c.cbnz(17)); // no wraparound adding lane offsets
+        c.fmov_to_vector(0,1);
+        c.emit(0x5ac01211); // CLZ w17,w16
+        c.imm(1,32);
+        c.rr(0x4b000000,17,1,17); // last active lane + 1
+        c.fmov_from_vector(1,0);
+        c.emit(0x5ac00210); // RBIT w16,w16
+        c.emit(0x5ac01210); // CLZ w16,w16: first active lane
         const auto single = c.tbnz(0,11);
         if (!writes) refused.push_back(single); // no instruction loads selected bytes
         const auto wide = c.tbnz(0,10);
         for (const unsigned width : {4u,8u,1u}) {
             if (width == 1 && !writes) break;
             if (width != 4) c.fix14(width == 8 ? wide : single,c.mark());
+            const auto shift = static_cast<Code::U>(std::countr_zero(width));
+            c.add(17,1,17,shift);
+            c.sub_imm(17,17,1);
+            c.add(1,1,16,shift);
+            std::vector<std::size_t> denied;
+            test_pages(c,writes ? fast_write : fast_read,denied);
+            c.fmov_from_vector(1,0);
+            c.load(17,frame_register,offsetof(Frame,flat_base));
+            c.add(17,17,1);
+            if (writes) barrier(true);
             const Code::U load_word = width == 8 ? 0xf9400000 : width == 4 ? 0xb9400000 : 0x39400000;
             const Code::U store_word = load_word - 0x00400000;
             for (unsigned at = 0; at < (width == 1 ? 16u : 32u); at += width) {
@@ -328,6 +358,9 @@ const void* emit_vector_access(JitArena& arena, bool calls) {
             }
             if (!writes) barrier(false);
             finish();
+            land(c,denied);
+            c.fmov_from_vector(1,0);
+            refused.push_back(c.b());
         }
     }
     land(c,refused);

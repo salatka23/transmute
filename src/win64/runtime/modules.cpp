@@ -27,6 +27,8 @@ std::string lower(std::string_view value) {
 std::string key(std::string_view name) {
     auto result = lower(name.substr(name.find_last_of("/\\") + 1));
     if (result.find('.') == std::string::npos) result += ".dll";
+    if (result == "cryptsp.dll") return "advapi32.dll"; // the same CryptoAPI functions
+    if (!result.starts_with("api-ms-win-") && !result.starts_with("ext-ms-win-")) return result;
     if (result.starts_with("api-ms-win-crt-")) return "ucrtbase.dll";
     // The COM API sets resolve to combase on Windows; ole32 exports the
     // same functions here.
@@ -49,14 +51,14 @@ std::string key(std::string_view name) {
         const auto end = result.find("-l",start);
         if (end != std::string::npos) return result.substr(start,end-start) + ".dll";
     }
-    if (result == "cryptsp.dll") return "advapi32.dll"; // the same CryptoAPI functions
     return result;
 }
 
 // KernelBase, or kernel32 in the place of a core API set.
 bool core_host(std::string_view dll, std::string_view library) {
+    constexpr std::string_view prefix = "api-ms-win-core-";
     return library == "kernelbase.dll" ||
-        (library == "kernel32.dll" && lower(dll).starts_with("api-ms-win-core-"));
+        (library == "kernel32.dll" && dll.size() >= prefix.size() && lower(dll.substr(0,prefix.size())) == prefix);
 }
 
 bool system_library(std::string_view name) {
@@ -267,7 +269,14 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         } else if (pinned) target.pinned = true;
         else ++target.references;
     };
-    if (const auto found = lookup(requested)) {
+    // Already under the loader lock with the canonical key. Only qualified
+    // paths need lookup's full-path comparison and case folding.
+    Va found{};
+    if (requested.find_first_of("/\\:") == requested.npos) {
+        const auto first = names_.lower_bound(name);
+        if (first != names_.end() && first->first == name) found = first->second;
+    } else found = lookup(requested);
+    if (found) {
         auto& m = modules_.at(found);
         if (m.detaching) throw LoadError(1114,"module is detaching: " + name);
         if (managed_reference && !il_library(m)) return 0;
@@ -290,13 +299,13 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         native_base_ += 0x10000;
         const auto base = mod.base;
         mod.pinned = mod.initialized = true;
-        modules_.emplace(base,std::move(mod));
+        auto& loaded = modules_.emplace(base,std::move(mod)).first->second;
         names_.emplace(name,base);
-        ldr_link(modules_.at(base));
-        ldr_initialized(modules_.at(base));
+        ldr_link(loaded);
+        ldr_initialized(loaded);
         native_resources(base,name);
         gui_.library_loaded(name,base);
-        link(modules_.at(base));
+        link(loaded);
         return base;
     }
 
@@ -381,14 +390,15 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         // The imports of one library follow each other. No guest code runs
         // before all are bound, so the library that was found stays.
         struct { std::string_view dll; Va base{}; bool core{}; } library;
+        Va advapi_base{};
         current.image->bind_imports(memory_,base,[&](const PeImport& entry) {
             const auto& dll = entry.dll;
             const auto& symbol = entry.symbol;
             const auto ordinal = entry.ordinal;
             if (library.dll != dll) library = {dll,0,core_host(dll,key(dll))};
             const bool advapi = library.core && kernelbase_advapi(dll,symbol);
-            if (!advapi && !library.base) library.base = load(t,dll,false,false,0,&current);
-            const auto target = advapi ? load(t,"advapi32.dll",false,false,0,&current) : library.base;
+            auto& target = advapi ? advapi_base : library.base;
+            if (!target) target = load(t,advapi ? std::string_view("advapi32.dll") : dll,false,false,0,&current);
             const auto result = resolve(t,target,symbol,ordinal,true,0,entry.hint);
             if (!result) {
                 const auto item = symbol.empty() ? "#" + std::to_string(ordinal) : std::string(symbol);
@@ -449,7 +459,16 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
             name = std::move(mapped);
         }
     }
-    if (kernelbase_advapi(dll,name)) library = "advapi32.dll";
+    if (!name.empty() && core_host(dll,library)) {
+        // The core hosts and their advapi forwards are services, never
+        // data exports. Reuse this lookup instead of searching twice.
+        bool available = system_export(library,name);
+        if (!available && system_export("advapi32.dll",name)) {
+            library = "advapi32.dll";
+            available = true;
+        }
+        return {std::move(library),std::move(name),available ? ImportBinding::Service : ImportBinding::Missing};
+    }
     // COMBASE implements the COM library that OLE32 re-exports; programs
     // linked against combase reach the same ole32 services.
     if (library == "combase.dll" && !name.empty() && !system_export(library,name) &&
@@ -577,9 +596,10 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     }
     // Many modules import the same names, and the classification searches
     // the tables of every service.
-    if (const auto known = mod.resolved.find(symbol); known != mod.resolved.end())
+    const auto known = mod.resolved.lower_bound(symbol);
+    if (known != mod.resolved.end() && known->first == symbol)
         return binding || known->second.available ? known->second.address : 0;
-    const auto entry = classify_import(mod.name,symbol,ordinal);
+    auto entry = classify_import(mod.name,symbol,ordinal);
     const auto& name = entry.target;
     if (entry.kind == ImportBinding::Data)
         return entry.library == "winscard.dll" ? smartcard_data(name)
@@ -589,13 +609,15 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     // publish that slot as an export to a dynamic caller.
     const bool available = entry.kind == ImportBinding::Service;
     if (!binding && !available) return 0;
-    auto existing = mod.symbols.find(name);
+    auto existing = mod.symbols.lower_bound(name);
     // The guest can only reach a named native service through a registered
     // slot. Unimplemented static imports fail at first use with the full name.
-    if (existing == mod.symbols.end())
-        existing = mod.symbols.emplace(name,register_service(entry.library,name,!available)).first;
+    if (existing == mod.symbols.end() || existing->first != name) {
+        const auto address = register_service(entry.library,name,!available);
+        existing = mod.symbols.emplace_hint(existing,std::move(entry.target),address);
+    }
     // Every ordinal has the same, empty name.
-    if (!symbol.empty()) mod.resolved.emplace(symbol,Module::Resolved{existing->second,available});
+    if (!symbol.empty()) mod.resolved.emplace_hint(known,symbol,Module::Resolved{existing->second,available});
     return existing->second;
 }
 

@@ -499,6 +499,19 @@ void floating_mask(Code& a, bool doubles, unsigned half, U out = 12) {
     if (half) a.rr(0x2a000000 | ((doubles ? 2u : 4u) << 10), out, out, 9, false);
 }
 
+// Reduce both YMM halves together. UZP2 retains the sign bit in each
+// narrowed lane. No floating operation may observe a NaN or denormal.
+void floating_mask_wide(Code& a, bool doubles, U out) {
+    if (doubles) byte_literal(a,2,{1,0,0,0,2,0,0,0,4,0,0,0,8,0,0,0});
+    else byte_literal(a,2,{1,0,2,0,4,0,8,0,16,0,32,0,64,0,128,0});
+    const U size = doubles ? 2u << 22 : 1u << 22;
+    a.emit(0x4e035820 | size); // UZP2 v0,v1,v3
+    a.emit(0x4e20a800 | size); // CMLT v0,v0,#0
+    a.emit(0x4e221c00);        // AND v0.16B,v0.16B,v2.16B
+    a.emit(0x4e31b800 | size); // ADDV
+    a.fmov_from_vector(out,0,false);
+}
+
 bool broadcast(const Decoded& d) {
     if (d.simd_map != 2 || !d.vex) return false;
     switch (d.variant) {
@@ -954,7 +967,11 @@ void emit_vector_mask(Code& a, const Decoded& d, U cpu) {
         load_vector(a,1,cpu,mm_at(d.aux.reg),64);
         movemask(a,0);
     }
-    for (U half = 0; half < d.vector_bits / 128u; ++half) {
+    if (width > 1 && d.vector_bits == 256 && a.vectors) {
+        load_vector(a,1,cpu,vector_at(d.vvvv,0));
+        load_vector(a,3,cpu,vector_at(d.vvvv,1));
+        floating_mask_wide(a,width == 8,12);
+    } else for (U half = 0; half < d.vector_bits / 128u; ++half) {
         load_vector(a,1,cpu,vector_at(width == 1 ? d.aux.reg : d.vvvv,half));
         if (width == 1) movemask(a,half);
         else floating_mask(a,width == 8,half);
@@ -1127,10 +1144,11 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame, std::uint16_t& ymm_hi_
         a.emit(0xd51b4409); // MSR FPCR,x9
     }
     const U out = mask && regs::pinned(dst.reg) ? regs::pin(dst.reg) : 16;
-    if (d.simd_map == 1 && d.variant == 0x66d7 && d.vector_bits == 256) {
+    if (mask && d.vector_bits == 256 && (d.variant == 0x66d7 || a.vectors)) {
         load_vector(a,1,cpu,vector_at(src.reg,0));
         load_vector(a,3,cpu,vector_at(src.reg,1));
-        movemask_wide(a,out,compared);
+        if (d.variant == 0x66d7) movemask_wide(a,out,compared);
+        else floating_mask_wide(a,d.variant == 0x6650,out);
     } else for (U half = 0; half < d.vector_bits / 128u; ++half) {
         if (dst.kind == Kind::Xmm) {
             const auto first = d.vex ? d.vvvv : dst.reg;

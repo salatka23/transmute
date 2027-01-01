@@ -49,7 +49,7 @@ int main() try {
                 a.gpr[Rdx] = n;
                 auto b = a;
                 auto before = jit.counters().instructions();
-                jit.step(b, n == 31 ? 23 : 100'000);
+                jit.step(b, n == 31 ? 23 : 100'000, pc + bytes.size());
                 auto delta = jit.counters().instructions() - before;
                 for (Va i=0; i<delta; ++i) oracle.step(a,1);
                 if (a.rip != b.rip || a.rflags != b.rflags || a.mxcsr != b.mxcsr ||

@@ -2,6 +2,7 @@
 
 #include "win64/host/darwin/jit_arena.hpp"
 #include "win64/jit/a64.hpp"
+#include "win64/jit/cache.hpp"
 
 #include <bit>
 
@@ -485,20 +486,49 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     c.fix19(second_way, c.mark());
     constexpr unsigned stride = fast_sets * sizeof(FastLink);
     static_assert(stride % 4096 == 0 && stride / 4096 < 4096);
-    c.emit(0x91400000 | ((stride / 4096) << 10) | (10 << 5) | 9); // add x9, x10, #stride/4096, lsl #12
-    c.ldp(14, 15, 9, 0);
+    const auto next_stride = [&](unsigned to, unsigned from) { // add to, from, #stride/4096, lsl #12
+        c.emit(0x91400000 | ((stride / 4096) << 10) | (from << 5) | to);
+    };
+    next_stride(17, 10);
+    c.ldp(14, 15, 17, 0);
     c.and_imm(13, 14, ~link_guest);
     c.rr(0x4b000000, 13, 13, 11);
-    const auto miss = c.cbnz(13);
-    c.stp(12, 16, 9, 0);
+    const auto crowded = c.cbnz(13);
+    c.stp(12, 16, 17, 0);
     c.stp(14, 15, 10, 0);
     c.mov(12, 14);
     c.mov(16, 15);
     c.fix26(c.b(), hit);
 
+    // The other ways of set i start at table + 2 * stride + 8 * 16 * i, and
+    // x17 is table + stride + 16 * i. Do not look at them if the second way
+    // is empty, nor at the last four if the one before is. A hit moves the
+    // first two ways back by one, so the entries in use stay in front.
+    static_assert(spill_ways == 8);
+    c.fix19(crowded, c.mark());
+    std::vector<std::size_t> spilled, misses{c.cbz(15)};
+    c.rr(0x4b000000, 0, 17, 9);
+    c.add(9, 0, 9, 3);
+    next_stride(9, 9);
+    for (std::size_t way = 0; way < spill_ways; ++way) {
+        if (way == spill_ways / 2) misses.push_back(c.cbz(1));
+        c.ldp_post(0, 1, 9, sizeof(FastLink));
+        c.and_imm(13, 0, ~link_guest);
+        c.rr(0x4b000000, 13, 13, 11);
+        if (way + 1 < spill_ways) spilled.push_back(c.cbz(13));
+        else misses.push_back(c.cbnz(13));
+    }
+    for (auto at : spilled) c.fix19(at, c.mark());
+    c.stp(14, 15, 9, -static_cast<int>(sizeof(FastLink)));
+    c.stp(12, 16, 17, 0);
+    c.stp(0, 1, 10, 0);
+    c.mov(12, 0);
+    c.mov(16, 1);
+    c.fix26(c.b(), hit);
+
     // The table never holds a service. Check only misses so ordinary
     // indirect edges pay nothing for the optional callback.
-    c.fix19(miss, c.mark());
+    for (auto at : misses) c.fix19(at, c.mark());
     c.load(9, frame, chain(offsetof(ChainContext, direct_limit)));
     c.rr(0x6b000000, a64::Code::zr, 11, 9);
     exits.push_back(c.b_cond(3)); // LO

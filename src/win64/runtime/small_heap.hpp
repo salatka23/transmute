@@ -16,7 +16,7 @@ namespace transmute::win64 {
 // whole runs, which is the only part that needs the lock of the main heap.
 class SmallHeap {
 public:
-    static constexpr Va limit = 1024, run_size = 65536;
+    static constexpr Va limit = 4096, run_size = 65536;
 
     // Runs lie in [first, last).
     SmallHeap(Memory& memory, Va first, Va last);

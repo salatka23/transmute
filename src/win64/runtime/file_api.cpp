@@ -795,7 +795,10 @@ struct FileApi::Impl {
         }
         auto& search = std::get<Search>(it->second);
         if (search.stream != (op == "FindNextStreamW")) throw FileError(6, "wrong search type");
-        if (search.next >= search.entries.size()) throw FileError(search.stream ? 38 : 18, "end of search");
+        if (search.next >= search.entries.size()) {
+            r.call.error(search.stream ? 38 : 18);
+            return 0;
+        }
         write_info(m, r.arg(1), search.entries[search.next], layout);
         ++search.next;
         return 1;
@@ -1258,31 +1261,29 @@ struct FileApi::Impl {
         if (op == "CreateFile") {
             const auto flags = inherit_flag(r,3);
             const auto name = r.path(0);
-            if (r.dword(4) == 5 && !(r.dword(1) & 0x50000000)) throw FileError(87, "truncation needs GENERIC_WRITE");
+            const auto disposition = r.dword(4), access = r.dword(1);
+            if (disposition == 5 && !(access & 0x50000000)) throw FileError(87, "truncation needs GENERIC_WRITE");
             auto path = files.absolute(name);
-            if ((name.ends_with(u'\\') || name.ends_with(u'/')) && !(r.dword(5) & 0x02000000)) {
+            const auto options = r.dword(5);
+            if ((name.ends_with(u'\\') || name.ends_with(u'/')) && !(options & 0x02000000)) {
                 // The name of a directory, which has to be opened as one.
                 const bool folder = [&] {
                     try { return bool(files.info(path).attributes & 0x10); }
                     catch (const FileError& e) {
-                        if (e.code != 2 || r.dword(4) == 3 || r.dword(4) == 5) throw;
+                        if (e.code != 2 || disposition == 3 || disposition == 5) throw;
                         return false;
                     }
                 }();
                 throw FileError(folder ? 3 : 123, "name of a directory");
             }
-            auto object = files.open(path, r.dword(1), r.dword(2), r.dword(4), r.dword(5));
-            const bool may_create = r.dword(4) == 2 || r.dword(4) == 4;
+            auto object = files.open(path, access, r.dword(2), disposition, options);
+            const bool may_create = disposition == 2 || disposition == 4;
             r.call.error(may_create && object->existed() ? 183 : 0);
-            return add_file(std::move(object),std::move(path),r.dword(1),r.dword(5),flags);
+            return add_file(std::move(object),std::move(path),access,options,flags);
         }
         if (op == "CreateDirectory") files.make_directory(r.path(0));
         else if (op == "RemoveDirectory" || op == "DeleteFile") files.remove(r.path(0), op == "RemoveDirectory");
-        else if (op == "GetFileAttributes") return files.info(r.path(0)).attributes;
-        else if (op == "GetFileAttributesEx") {
-            if (r.dword(1) != 0) throw FileError(87, "invalid attribute info level");
-            write_info(r.call.memory, r.arg(2), files.info(r.path(0)), Layout::attributes);
-        } else if (op == "SetFileAttributes") files.set_attributes(r.path(0), r.dword(1));
+        else if (op == "SetFileAttributes") files.set_attributes(r.path(0), r.dword(1));
         else if (op == "MoveFile" || op == "MoveFileEx" || op == "MoveFileWithProgress") {
             // All files live on one drive and rename never has to copy bytes.
             const auto flags = op == "MoveFile" ? 0u : r.dword(op == "MoveFileEx" ? 2 : 4);
@@ -1514,6 +1515,15 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
     const auto op = operation(name);
     if (op.empty()) return std::nullopt;
     try {
+        // Files synchronizes path lookups. Neither query needs the handle
+        // table, which may be busy with an unrelated synchronous transfer.
+        if (op == "GetFileAttributes" || op == "GetFileAttributesEx") {
+            const Request r{call,name.ends_with('W')};
+            if (op == "GetFileAttributes") return impl_->files.info(r.path(0)).attributes;
+            if (r.dword(1) != 0) throw FileError(87, "invalid attribute info level");
+            write_info(call.memory,r.arg(2),impl_->files.info(r.path(0)),Layout::attributes);
+            return 1;
+        }
         if (CompletionPorts::service(op) || (op == "CloseHandle" && CompletionPorts::owns(call.arg(0))))
             return impl_->ports.dispatch(op,call);
         if (op == "DuplicateHandle" && CompletionPorts::owns(call.arg(1))) {

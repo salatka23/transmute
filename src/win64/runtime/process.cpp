@@ -11,6 +11,7 @@
 #include "win64/runtime/named_pipes.hpp"
 #include "win64/runtime/jobs.hpp"
 #include "win64/runtime/object_names.hpp"
+#include "win64/runtime/vm.hpp"
 
 #include <algorithm>
 #include <array>
@@ -144,6 +145,9 @@ struct Object {
 void check_buffer(Memory& memory, Va address, Va length, unsigned access = Write) {
     if (!length) return;
     if (!address || length > UINT64_MAX - address) throw FileError(998, "invalid process buffer");
+    // Probe only. Pipe and standard-stream transfers still copy through
+    // private storage, never retaining a guest pointer over blocking I/O.
+    if (direct_span(memory,address,length,access == Read ? fast_read : fast_write)) return;
     for (Va p = address; p < address + length; p += page_size - (p & (page_size - 1)))
         if ((memory.rights(p) & (access | Guard)) != access) throw FileError(998, "process buffer protection");
 }
@@ -956,12 +960,29 @@ struct ProcessApi::Impl {
         return 1;
     }
 
+    // Command lines can be tens of thousands of characters long. Stop at
+    // the current page until we know the next one is actually needed.
+    static std::u16string launch_text(Memory& m, Va address, bool wide) {
+        if (!wide) return utf16(Call(m,{}).narrow(address));
+        std::u16string result;
+        std::array<char16_t,256> block;
+        while (result.size() < 32768) {
+            const auto left = (page_size-address%page_size)/2;
+            const auto n = std::min({block.size(),32768-result.size(),std::max<std::size_t>(left,1)});
+            m.read(address,block.data(),2*n);
+            const auto end = std::char_traits<char16_t>::find(block.data(),n,0);
+            result.append(block.data(),end ? end-block.data() : n);
+            if (end) return result;
+            address += 2*n;
+        }
+        throw std::runtime_error("unterminated guest string");
+    }
+
     // The part of a STARTUPINFO that its reader in the child can use.
     darwin::StartupFields startup_fields(Memory& m, Va startup, bool wide, const std::u16string& image) {
         darwin::StartupFields fields;
         const auto text = [&](Va address) {
-            Call call(m,std::span<const Va>{});
-            auto value = wide ? call.wide(address) : utf16(call.narrow(address));
+            auto value = launch_text(m,address,wide);
             if (value.size() > 32766) throw FileError(87,"STARTUPINFO text too long");
             return value;
         };
@@ -1025,25 +1046,17 @@ struct ProcessApi::Impl {
     // and along PATH.
     std::shared_ptr<File> find_program(Memory& m, std::u16string_view command) {
         std::vector<std::u16string> folders;
-        if (parameters)
-            if (const auto own = unicode_string(m,parameters+0x60); own.find(u'\\') != own.npos)
-                folders.push_back(own.substr(0,own.rfind(u'\\')));
-        folders.push_back(files.current_directory());
-        for (const auto* folder : {uR"(C:\Windows\System32)",uR"(C:\Windows\System)",uR"(C:\Windows)"}) folders.emplace_back(folder);
-        const auto path = environment ? environment->get(u"PATH").value_or(u"") : std::u16string{};
-        for (std::size_t at = 0; at < path.size();) {
-            auto end = std::min(path.find(u';',at),path.size());
-            auto folder = path.substr(at,end-at);
-            std::erase(folder,u'"');
-            if (!folder.empty()) folders.push_back(std::move(folder));
-            at = end+1;
-        }
         std::optional<FileError> failure;
         const auto attempt = [&](const std::u16string& name) -> std::shared_ptr<File> {
             try {
-                if (!(files.info(name).attributes & 0x10)) return files.open(name,0x80000000u,1,3);
-                if (!failure) failure.emplace(5,"program name is a folder");
+                return files.open(name,0x80000000u,1,3);
             } catch (const FileError& e) {
+                // An ordinary open rejects directories. Only distinguish
+                // them on access denied, to keep searching later folders.
+                if (e.code == 5 && (files.info(name).attributes & 0x10)) {
+                    if (!failure) failure.emplace(5,"program name is a folder");
+                    return nullptr;
+                }
                 // A command line that names no possible file names no file.
                 if (!failure) failure.emplace(e.code == 123 ? 2 : e.code,"no such program");
                 if (e.code != 2 && e.code != 3 && e.code != 123) throw;
@@ -1054,6 +1067,22 @@ struct ProcessApi::Impl {
             const auto last = name.find_last_of(u"\\/:");
             if (name.find(u'.',last == name.npos ? 0 : last+1) == name.npos) name += u".exe";
             if (last != name.npos) return attempt(name);
+            if (folders.empty()) {
+                if (parameters)
+                    if (const auto own = unicode_string(m,parameters+0x60); own.find(u'\\') != own.npos)
+                        folders.push_back(own.substr(0,own.rfind(u'\\')));
+                folders.push_back(files.current_directory());
+                for (const auto* folder : {uR"(C:\Windows\System32)",uR"(C:\Windows\System)",uR"(C:\Windows)"})
+                    folders.emplace_back(folder);
+                const auto path = environment ? environment->get(u"PATH").value_or(u"") : std::u16string{};
+                for (std::size_t at = 0; at < path.size();) {
+                    const auto end = std::min(path.find(u';',at),path.size());
+                    auto folder = path.substr(at,end-at);
+                    std::erase(folder,u'"');
+                    if (!folder.empty()) folders.push_back(std::move(folder));
+                    at = end+1;
+                }
+            }
             for (const auto& folder : folders)
                 if (auto file = attempt(folder+u"\\"+name)) return file;
             return nullptr;
@@ -1076,8 +1105,8 @@ struct ProcessApi::Impl {
         auto& m = call.memory;
         auto arg = [&](unsigned i) { return call.arg(i); };
         auto text = [&](unsigned i) {
-            if (!arg(i)) return std::u16string{};
-            return wide ? call.wide(arg(i)) : utf16(call.narrow(arg(i)));
+            const auto address = arg(i);
+            return address ? launch_text(m,address,wide) : std::u16string{};
         };
         auto application = text(0), command = text(1);
         if (arg(0) && application.empty()) throw FileError(3, "empty application name");
@@ -1086,14 +1115,15 @@ struct ProcessApi::Impl {
             throw FileError(87, "a command line starts with the program");
         if (command.empty()) command = u"\"" + application + u"\"";
         if (command.size() >= 32767) throw FileError(206, "child command too long");
-        const bool suspended = Dword(arg(5)) & 4;
-        const bool debugged = Dword(arg(5)) & 3; // DEBUG_PROCESS, DEBUG_ONLY_THIS_PROCESS
+        const auto creation = Dword(arg(5));
+        const bool suspended = creation & 4;
+        const bool debugged = creation & 3; // DEBUG_PROCESS, DEBUG_ONLY_THIS_PROCESS
         // Accepted without effect: console and process-group placement,
         // default error mode, priority classes and inherited affinity.
         // Protected or packaged creation remains unsupported.
         constexpr Dword accepted = 3u | 0x08000000u | 0x400u | 4u | 0x8u | 0x10u | 0x200u | 0x80000u |
             0x04000000u | 0x01000000u | 0x10000u | 0x20u | 0x40u | 0x80u | 0x4000u | 0x8000u;
-        if (Dword(arg(5)) & ~accepted)
+        if (creation & ~accepted)
             throw FileError(50, "unsupported child creation flags");
         auto process_flags = inheritance(m, arg(2)), thread_flags = inheritance(m, arg(3));
         const auto startup = arg(8), info = arg(9);
@@ -1111,12 +1141,11 @@ struct ProcessApi::Impl {
         }();
         const auto layout = check_image(*image);
         const bool windows = layout.subsystem != 3;
-        const auto creation = Dword(arg(5));
         const auto job_list = listed_jobs(call);
         const auto image_path = files.final_name(*image);
         std::array<darwin::Redirect, 3> streams{};
         auto fields = startup_fields(m,startup,wide,image_path);
-        const bool redirected = m.read<Dword>(startup + 60) & 0x100;
+        const bool redirected = fields.values[7] & 0x100;
         const bool inherits = arg(4);
         if (!inherits && (redirected || windows)) passed.clear();
         const bool has_console = console || console_subsystem;
@@ -1164,11 +1193,21 @@ struct ProcessApi::Impl {
             value = 0x100+index;
         }
         if (handles.size() > handle_limit - first_handle - 2) throw FileError(4, "process handle table full");
-        auto block = arg(6) ? Environment::read_block(m, arg(6), Dword(arg(5)) & 0x400u)
+        const auto environment_block = arg(6);
+        auto block = environment_block ? Environment::read_block(m, environment_block, creation & 0x400u)
                             : environment ? environment->snapshot() : std::u16string(2, 0);
-        std::vector<std::string> arguments{"--prefix", prefix.string(), "--engine",
-            mode == Mode::Jit ? "jit" : "interp", "--limit", std::to_string(limit),
-            "--command-line", utf8(command), "--cwd", utf8(cwd)};
+        std::vector<std::string> arguments;
+        arguments.reserve(20 + 2*d3d_routes.size());
+        arguments.emplace_back("--prefix");
+        arguments.push_back(prefix.string());
+        arguments.emplace_back("--engine");
+        arguments.emplace_back(mode == Mode::Jit ? "jit" : "interp");
+        arguments.emplace_back("--limit");
+        arguments.push_back(std::to_string(limit));
+        arguments.emplace_back("--command-line");
+        arguments.push_back(utf8(command));
+        arguments.emplace_back("--cwd");
+        arguments.push_back(utf8(cwd));
         if (wait_children) arguments.push_back("--wait-children");
         if (trace_children) arguments.push_back("--trace-children");
         if (host_network) {
@@ -1788,6 +1827,19 @@ bool ProcessApi::supports(std::string_view name) {
 }
 
 std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
+    // A drive-qualified path cannot be a local pipe, mailslot or console
+    // device. Avoid three locks and three full reads (two with case folding)
+    // before FileApi resolves it. Leave all device prefixes to their owners.
+    if (name == "CreateFileW" && !impl_->stop.stop_requested()) {
+        const auto path = call.arg(0);
+        try {
+            if (path && (call.memory.read<char16_t>(path) | 32) == u'c' &&
+                call.memory.read<char16_t>(path+2) == u':') return std::nullopt;
+        } catch (const MemoryFault&) {
+            call.error(998);
+            return UINT64_MAX;
+        }
+    }
     if (!supports(name)) return std::nullopt;
     // The local pipe namespace and its handle tokens never cross into the
     // disk path resolver or the anonymous pipe/process handle table.
