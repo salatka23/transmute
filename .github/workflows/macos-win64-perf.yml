@@ -6,7 +6,7 @@
 # The job fails when a build, a program's output or an engine check fails. Compare the counters in
 # the summary first: they hardly depend on the machine.
 #
-# Start it by hand, or put the label `perf` on a pull request.
+# Push a perf/** branch to compare with main, start it by hand, or label a pull request `perf`.
 #
 # Downloaded programs live only in the runner's ignored artifacts/ directory and its cache. The
 # uploaded artifact holds reports (JSON, Markdown, text) and no program or translated code.
@@ -51,7 +51,7 @@ jobs:
     timeout-minutes: 120
     env:
       # Inputs reach the scripts as variables only, never as script text.
-      BASE_REF: ${{ inputs.base || 'ci/app-compat' }}
+      BASE_REF: ${{ inputs.base || 'main' }}
       PR_BASE: ${{ github.event.pull_request.base.sha }}
       MODE: ${{ inputs.mode || (github.event_name == 'push' && 'full' || 'smoke') }}
       PAIRS: ${{ inputs.pairs || '9' }}
@@ -245,14 +245,20 @@ jobs:
       - name: Profile the head (untimed)
         if: always() && env.HEAD_BUILT == '1'
         run: |
-          python3 -B tests/win64/bench/ripgrep.py "$HEAD_BIN" --native artifacts/win64/bench/rg \
-            --base "$HEAD_BIN" --check --profile "$RESULTS/profile" || true
-          programs=sqlite
-          test "$MODE" != full || programs="sqlite node"
-          for program in $programs; do
-            python3 -B tests/win64/bench/application.py "$HEAD_BIN" "$program" \
-              --base "$HEAD_BIN" --check --profile "$RESULTS/profile" || true
-          done
+          # Each setting needs its own directory because the filenames only encode program and cache state.
+          profile() {
+            local dir=$1
+            python3 -B tests/win64/bench/ripgrep.py "$HEAD_BIN" --native artifacts/win64/bench/rg \
+              --base "$HEAD_BIN" --check --profile "$dir" || echo "::warning::ripgrep profile failed in $dir"
+            python3 -B tests/win64/bench/application.py "$HEAD_BIN" sqlite \
+              --base "$HEAD_BIN" --check --profile "$dir" || echo "::warning::SQLite profile failed in $dir"
+          }
+          profile "$RESULTS/profile"
+          if test "$MODE" = full; then
+            TRANSMUTE_GUARD_WINDOW=1 profile "$RESULTS/profile-guard"
+            python3 -B tests/win64/bench/application.py "$HEAD_BIN" node \
+              --base "$HEAD_BIN" --check --profile "$RESULTS/profile" || echo "::warning::Node profile failed"
+          fi
 
       - name: Cache diverse corpus programs
         if: always() && env.HEAD_BUILT == '1' && env.MODE == 'full'
@@ -322,6 +328,7 @@ jobs:
           root = Path(sys.argv[1])
           load = lambda pattern: {p.stem: json.loads(p.read_text()) for p in sorted(root.glob(pattern))}
           same, changed, profiles = load("aa-*.json"), load("ab-*.json"), load("profile/*.json")
+          profiles.update({f"{name}-GUARD": p for name, p in load("profile-guard/*.json").items()})
 
           # The noise of a program: how far its A/A interval reaches from 1.
           noise = {(name[3:], row["mode"]): max(abs(edge - 1) for edge in row["ci95"])
@@ -345,6 +352,12 @@ jobs:
                   lines.append(f"| {name[3:]} | {row['mode']} | {row['base']['ms']:.2f} | {row['candidate']['ms']:.2f} | "
                                f"{row['native_ms']:.2f} | {row['speedup']:.4f} | {low:.4f} to {high:.4f} | {shown} | {verdict} |")
 
+          lines += ["", "### Peak resident memory (maximum across timed runs)", "",
+                    "| Program | Cache | Base MiB | Head MiB |", "|---|---|--:|--:|"]
+          for row in results:
+              lines.append(f"| {row['program']} | {row['mode']} | {row['base']['peak_bytes']/2**20:.2f} | "
+                           f"{row['candidate']['peak_bytes']/2**20:.2f} |")
+
           lines += ["", "### Counters that differ (median of a run)", "",
                     "| Program | Cache | Counter | Base | Head | Change |", "|---|---|---|--:|--:|--:|"]
           before = len(lines)
@@ -358,13 +371,18 @@ jobs:
               lines[before-4:] = ["", "No counter differs."]
 
           if profiles:
-              lines += ["", "### Head profile (untimed run, ms of the main thread)", "",
-                        "| Run | Wall | Attributed | Constructor | Load | DLL init | Cache load | Run | Cache save | Teardown |",
+              lines += ["", "### Head profile (separate run, in-process ms excluding process launch)", "",
+                        "| Run | In process | Attributed | Constructor | Load | DLL init | Cache load | Run | Cache save | Teardown |",
                         "|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
               for name, p in profiles.items():
                   phases = list(p["phases"].values())
                   lines.append(f"| {name} | {p['wall_ns']/1e6:.2f} | {100*sum(phases)/p['wall_ns']:.1f}% | " +
                                " | ".join(f"{ns/1e6:.2f}" for ns in phases) + " |")
+              lines += ["", "| Run | Preload ms | All publishing ms | Trap or fault exits |", "|---|--:|--:|--:|"]
+              for name, p in profiles.items():
+                  tr = p["translation"]
+                  lines.append(f"| {name} | {tr['preload_ns']/1e6:.2f} | {tr['publish_ns']/1e6:.2f} | "
+                               f"{p['hub_exits']['exit_trap_or_fault']} |")
               lines += ["", "| Run | Native chain exits, most frequent first |", "|---|---|"]
               for name, p in profiles.items():
                   exits = sorted(p["hub_exits"].items(), key=lambda item: -item[1])
@@ -388,7 +406,8 @@ jobs:
           if results:
               perf_rows = [
                   f"{r['program']}({r['mode']}):{r['base']['ms']:.1f}->{r['candidate']['ms']:.1f}ms "
-                  f"nat={r['native_ms']:.1f}ms({100*r['native_ms']/r['candidate']['ms']:.1f}%,{r['speedup']:.2f}x)"
+                  f"nat={r['native_ms']:.1f}ms({100*r['native_ms']/r['candidate']['ms']:.1f}%,{r['speedup']:.2f}x) "
+                  f"rss={r['base']['peak_bytes']/2**20:.1f}->{r['candidate']['peak_bytes']/2**20:.1f}MiB"
                   for r in results if r['candidate']['ms'] > 0
               ]
               for i in range(0, len(perf_rows), 8):
@@ -407,7 +426,7 @@ jobs:
                       f"rn={ph['run_ns']/1e6:.1f}(pre={tr.get('preload_ns',0)/1e6:.1f},"
                       f"low={tr.get('lower_ns',0)/1e6:.1f},pub={tr.get('publish_ns',0)/1e6:.1f}) "
                       f"td={ph['teardown_ns']/1e6:.1f} "
-                      f"vIO={h['vector_io_calls']} sMm={h['slow_mem_calls']} ex=[{top_ex}]"
+                      f"traps={p['hub_exits']['exit_trap_or_fault']} vIO={h['vector_io_calls']} sMm={h['slow_mem_calls']} ex=[{top_ex}]"
                   )
               for i in range(0, len(prof_rows), 3):
                   print(f"::notice title=Win64 Profiles {i//3+1}::" + " | ".join(prof_rows[i:i+3]))
