@@ -71,7 +71,7 @@ const char* neon_knob_suffix() {
         if (b & neon_no_zero64) n += "+nozero64";
         // Include the enabled form in the cache identity as well: old cached
         // regions must not hide the new lowering during an A/B comparison.
-        n += (b & neon_no_mask_fusion) ? "+nomaskfusion" : "+maskfusion2";
+        n += (b & neon_no_mask_fusion) ? "+nomaskfusion" : "+maskfusion3";
         if (b & neon_no_tbl_derived) n += "+notblderived";
         n += (b & neon_old_var_shift) ? "+oldvarshift" : "+varshift16";
         n += (b & neon_old_pmull8) ? "+oldpmull8" : "+pmull8mul";
@@ -83,7 +83,7 @@ const char* neon_knob_suffix() {
         n += (b & neon_old_ushl8) ? "+oldushl8" : "+ushl8mul";
         n += (b & neon_no_elem_derived) ? "+noelemderived" : "+elemderived";
         n += (b & neon_no_widen_derived) ? "+nowidenderived" : "+widenderived";
-        n += "+ws2+shrn+vload2+perm2";
+        n += "+ws2+shrn+vload2+perm2+inszero";
         return n;
     }();
     return suffix.c_str();

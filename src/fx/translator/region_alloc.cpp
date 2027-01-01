@@ -975,6 +975,7 @@ bool RegionEmitter::emit_gpr_copy(const PlanInst& pi) {
             gc_.host[dst] = -1;
             gc_.host[heir] = hd;
             gc_.guest[hd] = static_cast<std::int8_t>(heir);
+            ++gc_.gen;   // the fault map changed even if the dirty host mask did not
             if (dirty) gc_.dirty |= 1u << hd;
             else gc_.dirty &= ~(1u << hd);
         } else {
@@ -1032,6 +1033,7 @@ void RegionEmitter::galias_promote(unsigned g) {
     gc_.host[owner] = -1;
     gc_.host[g] = static_cast<std::int8_t>(h);
     gc_.guest[h] = static_cast<std::int8_t>(g);
+    ++gc_.gen;
     if (alias_dirty) gc_.dirty |= 1u << h;
     else gc_.dirty &= ~(1u << h);
     fault_reopen();
@@ -1088,11 +1090,7 @@ void RegionEmitter::galias_resolve() {
                 const auto nh = want >= 0 && ((pick >> want) & 1u) ? static_cast<unsigned>(want)
                                                                   : static_cast<unsigned>(std::countr_zero(pick));
                 a_.mov(64, x64::gp(nh), x64::gp(h));
-                kill_lit_base(nh);
-                gc_.host[g] = static_cast<std::int8_t>(nh);
-                gc_.guest[nh] = static_cast<std::int8_t>(g);
-                gc_.used[nh] = ++cache_clock_;
-                gc_.mask |= 1u << nh;
+                cache_set(gc_, g, nh);
                 if (dirty) gc_.dirty |= 1u << nh;
             } else if (dirty && observed(g, false)) {
                 a_.mov(64, gmem(g), x64::gp(h));

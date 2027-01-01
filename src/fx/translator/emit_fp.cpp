@@ -1152,6 +1152,42 @@ void describe(const Inst& in, InstructionUse& use) {
 
 namespace {
 
+// Register FCMP[E] followed by FCSEL. Keep the ordinary compare for NZCV and
+// FPSR, but form the select mask directly in the vector domain. A quiet
+// predicate cannot raise an exception that the compare did not already
+// raise. Blending the original bits also preserves NaNs and FZ inputs.
+bool emit_compare_select(FpEmit& e, const Inst& cmp, std::span<const std::uint32_t> words) {
+    Inst sel, next;
+    if (!decode(words[1], sel) || sel.k != K::fcsel || sel.sh.es != cmp.sh.es || sel.cond >= 14 || sel.rn == sel.rm)
+        return false;
+    // Leave consecutive selects available to share their predicate.
+    if (words.size() >= 3 && decode(words[2], next) && next.k == K::fcsel && next.sh.es == sel.sh.es &&
+        (next.cond >> 1) == (sel.cond >> 1)) return false;
+    // FP NZCV for less, equal, greater, unordered is 8, 6, 2, 3 respectively.
+    // CS/PL include unordered, as do HI, LT and LE.
+    static constexpr std::uint8_t predicates[] = {
+        pred_eq, pred_neq, pred_nlt_uq, pred_lt_oq, pred_lt_oq, pred_nlt_uq, pred_unord, pred_ord,
+        0x16, 0x12, 0x1d, 0x19, pred_gt_oq, 0x1a   // NLE_UQ, LE_OQ, GE_OQ, NGE_UQ, GT_OQ, NGT_UQ
+    };
+    const unsigned w = sel.sh.es;
+    const Xmm lhs = e.vec(cmp.rn);
+    const Opnd rhs = e.src(cmp.rm);
+    const Xmm no = e.vec(sel.rm);
+    const Opnd yes = e.src(sel.rn);
+    const Xmm mask = e.tmp();
+    emit_select(e, cmp);
+    e.op_i(cmp.sh.pick(fops::cmp), mask, lhs, rhs, predicates[sel.cond]);
+    const Xmm out = e.dest(sel.rd);
+    const auto blend = sel.sh.dbl() ? vop::vblendvpd : vop::vblendvps;
+    if (yes.is_mem) e.as.vex_is4(blend, out, no, yes.mem, mask);
+    else e.as.vex_is4(blend, out, no, yes.reg, mask);
+    // VCMPSS/SD copies all upper mask lanes from lhs.
+    if (!e.zero_above(sel.rm, w) || (!e.zero_above(cmp.rn, w) && !e.zero_above(sel.rn, w)))
+        e.zero_upper(out, w);
+    e.ctx.note_vec_zero_above(sel.rd, w);
+    return true;
+}
+
 bool emit_inst(FpEmit& e, const Inst& in) {
     switch (in.k) {
     case K::mrs_fpcr: case K::msr_fpcr: case K::mrs_fpsr: case K::msr_fpsr:
@@ -1272,6 +1308,12 @@ unsigned fp_emit(EmitContext& ctx, std::span<const std::uint32_t> words) {
             return 2;
         }
     }
+    // Leave #0.0 on the single pool-operand path.
+    if (words.size() >= 2 && in.k == fpx::K::fcmp && !in.zero && in.sh.es >= 32 && e.avx() &&
+        fpx::emit_compare_select(e, in, words)) {
+        neon::flush_instruction_constants(as);
+        return 2;
+    }
     if (words.size() >= 2 && in.k == fpx::K::fcsel) {
         if (const unsigned consumed = fpx::emit_fcsel_chain(e, words, in); consumed != 0) {
             neon::flush_instruction_constants(as);
@@ -1358,7 +1400,7 @@ const FamilyEmitter& fp_family() {
         if (b & fpx::fp_select_mask) n += "+selectmask";
         // The core keeps V zero-above facts across labels (Plan::vzero_join; its
         // knob novzjoin is in the layout bits): cached fp code must follow it.
-        n += "+vzj+fpdrv+ws+ucvt+w3+reduce2+neoncopy+vscvt+step2";
+        n += "+vzj+fpdrv+ws+ucvt+w3+reduce2+neoncopy+vscvt+step2+pairzero+fcmp2";
         return n;
     }();
     static const FamilyEmitter family{name.c_str(), &fp_emit, &fp_describe, nullptr, fpx::fp_family_facts()};

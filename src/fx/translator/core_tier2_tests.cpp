@@ -492,6 +492,80 @@ FX_TEST(core_tier2_fault_state_differential) {
     FX_CHECK(lent_sites > 0);
 }
 
+// With all nine scratch GPRs and all sixteen XMMs dirty, a fresh load
+// destination would force an observable spill. The fault must still see
+// the old value, including when LDR overwrites its own address register.
+FX_TEST(core_tier2_full_scratch_fault_maps) {
+    using namespace a64;
+    register_families();
+    core::ScopedDispatchPolicyForTesting policy("");
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    core::PlanOverrides o{};
+    o.no_pins = true;
+    o.vector_pin_limit = 0;
+    const auto base = r.program_base();
+    struct Case { std::uint32_t access; bool overflow; };
+    for (const auto [access, overflow] : {Case{ldst_uimm(3, 1, 0, 1, 1), false}, Case{ldr_q(0, 1, 0), false},
+                                         Case{ldst_uimm(3, 0, 0, 1, 4), false}, Case{str_q(4, 1, 0), false},
+                                         Case{ldr_q(0, 1, 0), true}}) {
+        std::vector<std::uint32_t> prog;
+        for (unsigned v = 0; v < 15; ++v) prog.push_back(ldr_q(v, 16, 16 * v));
+        // v15 starts as a copy of a context slot. At the next guest access
+        // one XMM is still free. Only a second copy must go to the context.
+        prog.push_back(mov16b(15, 20));
+        if (overflow) prog.push_back(mov16b(16, 21));
+        prog.push_back(str_q(3, 16, 256));
+        prog.push_back(add_imm(true, false, false, 1, 17, 8));
+        prog.push_back(add_imm(true, false, false, 2, 16, 512));
+        for (unsigned g = 3; g <= 9; ++g) prog.push_back(movw(true, 2, 0, 100 + g, g));
+        prog.push_back(ldst_uimm(3, 0, 0, 2, 3));
+        prog.push_back(str_q(3, 2, 16));
+        const auto fault_pc = base + 4 * prog.size();
+        prog.push_back(access);
+        auto start = r.context(0x99a);
+        core::set_overrides_for_testing(&o);
+        const bool ok = r.run(prog, start, "full scratch successful access");
+        core::set_overrides_for_testing(nullptr);
+        FX_REQUIRE(ok && r.machine.regions.size() == 1 && r.last.interprets == 0);
+        const BufferCode code(base, base + 4 * (prog.size() + 1));
+        const auto* host = r.machine.entry_for(base, code);
+        FX_REQUIRE(host && r.machine.regions.size() == 1);
+        const auto& region = r.machine.regions.front();
+        FX_REQUIRE(region.pins.empty());
+        start.x[17] = 0;   // fault at address 8 after the successful stores
+        start.pc = base;
+        auto expect = start;
+        for (std::size_t i = 0; i + 1 < prog.size(); ++i)
+            FX_REQUIRE(testing::oracle_step(expect, prog[i]));
+        auto ctx = start;
+        r.machine.prepare(ctx);
+        g_capture = {};
+        g_capture.region = &region;
+        g_capture.host = reinterpret_cast<std::uintptr_t>(host) - region.entries[0].offset;
+        g_capture.resume = ctx.stub_dispatch_exit;
+        auto* handler = AddVectoredExceptionHandler(1, capture_fault);
+        FX_REQUIRE(handler);
+        r.machine.enter(ctx, host);
+        RemoveVectoredExceptionHandler(handler);
+        FX_REQUIRE(g_capture.hit);
+        FX_CHECK_EQ(g_capture.guest_pc, fault_pc);
+        FX_CHECK_EQ(g_capture.in_host, 0x3feu);
+        FX_CHECK_EQ(g_capture.vin_host, 0xffffu);
+        // Check for premature writeback independently of fault recovery.
+        if (overflow) std::memcpy(start.v[16], expect.v[16], sizeof(start.v[16]));
+        FX_CHECK(std::memcmp(ctx.x, start.x, sizeof(ctx.x)) == 0);
+        FX_CHECK(std::memcmp(ctx.v, start.v, sizeof(ctx.v)) == 0);
+        for (unsigned g = 0; g < 32; ++g) {
+            if ((g_capture.in_host >> g) & 1u) ctx.x[g] = g_capture.x[g];
+            if ((g_capture.vin_host >> g) & 1u) std::memcpy(ctx.v[g], g_capture.v[g], sizeof(ctx.v[g]));
+        }
+        ctx.pc = g_capture.guest_pc;
+        testing::compare_contexts(expect, ctx, "full scratch state at fault");
+    }
+    g_capture = {};
+}
+
 // The same faulting load is reached through two different register maps.
 // The table path still owns copies of x19/x20 and the sign-extended value,
 // while the secondary entry has independent values for all of them.
@@ -1281,9 +1355,8 @@ FX_TEST(core_fast_tier0_acyclic_and_loop) {
         FX_CHECK(r.last.tier_ups >= 1u);
     }
 
-    // 3. fast_tier0 pins read-only x28/x26 into the hosts the convention leaves
-    // free (r12, then the volatile r11/r10) without evicting globals or needing
-    // exit flushes.
+    // 3. Keep both read-only pins without evicting a global. With x8 in
+    // r12, the first two available hosts are r11 and r10.
     {
         const std::vector<std::uint32_t> prog{
             add_shift(true, false, false, 0, 28, 0, 0, 0),
@@ -1302,13 +1375,24 @@ FX_TEST(core_fast_tier0_acyclic_and_loop) {
         opt.fast_tier0 = true;
         opt.optimize = 1;
         const auto reg = translate_region(r.program_base(), code, opt);
-        bool pinned_x28 = false, pinned_x26 = false;
+        const auto& conv = translator_register_convention();
+        std::uint32_t globals = 0, occupied = 0;
+        int x28 = -1, x26 = -1;
         for (const auto& p : reg.pins) {
-            if (!p.vector && p.guest == 28) pinned_x28 = p.host == 12;
-            if (!p.vector && p.guest == 26) pinned_x26 = p.host == 11;
+            if (p.vector) continue;
+            FX_CHECK(!(occupied & (1u << p.host)));
+            occupied |= 1u << p.host;
+            if (conv.host[p.guest] == p.host) globals |= 1u << p.guest;
+            if (p.guest == 28) x28 = p.host;
+            if (p.guest == 26) x26 = p.host;
         }
-        FX_CHECK(pinned_x28);
-        FX_CHECK(pinned_x26);
+        FX_CHECK_EQ(globals, conv.guest_mask);
+        FX_CHECK(x28 >= 0 && x26 >= 0);
+        constexpr unsigned six = (1u << 31) | (1u << 19) | (1u << 20) | (1u << 29) | (1u << 30) | 1u;
+        if ((conv.guest_mask & ~(1u << 8)) == six) {
+            FX_CHECK_EQ(x28, conv.host[8] == 12 ? 11 : 12);
+            FX_CHECK_EQ(x26, conv.host[8] == 12 ? 10 : 11);
+        }
         r.machine.options = opt;
         FX_CHECK(r.run(prog, r.context(0xf604), "fast_tier0 read-only pins x28/x26"));
     }

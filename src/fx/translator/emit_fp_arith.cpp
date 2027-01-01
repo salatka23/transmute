@@ -60,12 +60,10 @@ Xmm element(FpEmit& e, Shape s, unsigned rm, int index) {
         else e.un_i(op::pshufd, t, m, 0xee);
     } else {
         const auto imm = static_cast<std::uint8_t>(index * 0x55);
-        if (e.avx()) {
-            e.as.vex_rr(vop::vpermilps, false, x64::id(t), 0, x64::id(m));
-            e.as.db(imm);
-        } else {
-            e.un_i(op::pshufd, t, m, imm);
-        }
+        // Same input in both halves: VSHUFPS has the same lane control
+        // as VPERMILPS and uses a shorter opcode map.
+        if (e.avx()) e.op_i(op::shufps, t, m, m, imm);
+        else e.un_i(op::pshufd, t, m, imm);
     }
     return t;
 }
@@ -137,6 +135,15 @@ void guest_binary(FpEmit& e, const Inst& in, SseOp o, bool commutative, int imm,
     const bool zero = w == 128 || vec_zero || (e.avx() && zero_first(a, swap ? mg : ng));
     const Xmm ar = load_opnd(e, a, s);
     const Xmm d = e.dest(in.rd);
+    // VSUBSS/SD takes its upper bits from the minuend. Clear those bits
+    // before waiting for a scalar subtrahend (often a load) when the output
+    // can hold the cleaned input without destroying the other operand.
+    if (e.avx() && s.scalar && in.k == K::fsub && !zero && (b.is_mem || d != b.reg)) {
+        if (s.dbl()) e.movq(d, ar);
+        else e.ins0(d, ar);
+        e.op(o, d, d, b);
+        return;
+    }
     if (e.avx() || b.is_mem || d != b.reg || d == ar) {
         if (imm >= 0) e.op_i(o, d, ar, b, static_cast<std::uint8_t>(imm));
         else e.op(o, d, ar, b);
@@ -1444,7 +1451,9 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
             if (!remaining) strict_count = i + 1;
         }
     }
-    const bool pair_guard = strict_count == 2 && (fp_knob_bits() & fp_pair_guard);
+    // For two independent pairs, equal nonzero lanes are common. Guard
+    // one operand per pair against zero instead of rejecting every tie.
+    const bool pair_guard = strict_count == 2 && ((fp_knob_bits() & fp_pair_guard) || len == 2);
     for (unsigned i = 0; i < strict_count; ++i) {
         nan_list[2 * i] = steps[i].a;
         nan_list[2 * i + 1] = steps[i].b;
@@ -2320,8 +2329,7 @@ bool emit_faddp_reduce(FpEmit& e, const Inst& in0, const Inst& in1) {
     const Xmm n = e.vec(in0.rn);
     const Xmm pairs = e.tmp();
     const Xmm d = e.dest(in1.rd);
-    e.as.vex_rr(vop::vpermilps, false, x64::id(pairs), 0, x64::id(n));
-    e.as.db(0xb1);   // [n1, n0, n3, n2]
+    e.op_i(op::shufps, pairs, n, n, 0xb1);   // [n1, n0, n3, n2]
     e.op(op::addps, pairs, n, pairs);
     e.op_i(op::insertps, d, pairs, pairs, 0x8e);
     e.op(op::addss, d, d, pairs);
@@ -2346,12 +2354,8 @@ void fp_fact_derive(EmitContext& ctx, Xmm src, unsigned kind, const Mem& out) {
     const Xmm t = e.tmp();
     if (kind >= 24 && kind <= 27) {
         const auto imm = static_cast<std::uint8_t>((kind - 24) * 0x55);
-        if (e.avx()) {
-            e.as.vex_rr(vop::vpermilps, false, x64::id(t), 0, x64::id(src));
-            e.as.db(imm);
-        } else {
-            e.un_i(op::pshufd, t, src, imm);
-        }
+        if (e.avx()) e.op_i(op::shufps, t, src, src, imm);
+        else e.un_i(op::pshufd, t, src, imm);
     } else if (kind == 28) {
         e.un(op::movddup, t, src);
     } else if (kind == 29) {
@@ -2997,7 +3001,9 @@ bool emit_select(FpEmit& e, const Inst& in) {
         const bool swap = e.ctx.fcmp_swap();
         Opnd n = e.src(in.rn);
         Opnd m;
-        if (in.zero) {
+        if (in.zero && !swap && e.avx()) {
+            m = Opnd::at(e.kscalar(s.es, 0));
+        } else if (in.zero) {
             const Xmm z = e.tmp();
             e.zero(z);
             m = Opnd::of(z);
@@ -3011,9 +3017,11 @@ bool emit_select(FpEmit& e, const Inst& in) {
         // The first comis operand must be a register; the second may be memory.
         Opnd first = swap ? m : n, second = swap ? n : m;
         if (first.is_mem) first = Opnd::of(e.vec(swap ? in.rm : in.rn));
-        const Gp x = e.gtmp(), y = e.gtmp(), c = e.gtmp();
         e.ucomi(dbl, first.reg, second, in.signal);
         if (e.ctx.set_fcmp_flags(swap)) return true;
+        // Only the explicit NZCV conversion needs these registers. Reserving
+        // them on the fused path can evict three live cached guest values.
+        const Gp x = e.gtmp(), y = e.gtmp(), c = e.gtmp();
         // Integers whose x64 CMP produces the A64 NZCV in the "sub" producer
         // convention: GT (1,0) EQ (0,0) LT (0,1) UN (0x80000000,1). Built
         // without touching the comis EFLAGS until the final CMP.

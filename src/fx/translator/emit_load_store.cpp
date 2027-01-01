@@ -255,15 +255,51 @@ bool dead_from(const Plan& plan, std::int32_t start, unsigned g, std::int32_t st
 } // namespace
 
 unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int32_t load_index) {
-    if (!isel_on(isel_no_fold) || d.mem != MemOp::load || d.size > 3 || d.rd >= 31) return 0;
+    if (!isel_on(isel_no_fold) || d.mem == MemOp::store || d.mem == MemOp::prefetch || d.size > 3 || d.rd >= 31) return 0;
     if (bool_reader_ >= 0 || flags_saved_) return 0;
     const auto alu_index = load_index + 1;
     const auto n = static_cast<std::int32_t>(plan_.insts.size());
     if (alu_index >= n) return 0;
     const auto& pl = plan_.insts[static_cast<std::size_t>(load_index)];
     const auto& pb = plan_.insts[static_cast<std::size_t>(alu_index)];
-    if (pb.leader || pb.pc != pl.pc + 4 || pb.flow != Flow::normal) return 0;
+    if (pb.leader || pb.pc != pl.pc + 4 || pb.flow != Flow::normal || lent_at(alu_index) != lent_) return 0;
     const auto& c = pb.inst;
+    const unsigned bits = 8u << d.size;
+
+    // The consumer replaces the extension of a load, never its access width.
+    // Likewise REV after a full-width load can byte-swap in the load itself.
+    const bool extend = c.kind == Kind::bitfield && c.op != 1 && c.amount == 0 && c.imms + 1u == bits;
+    const bool reverse = c.kind == Kind::dp1 && c.op == dp1_rev && bits == (c.sf ? 64u : 32u) && cpu_features().movbe;
+    if ((extend || reverse) && c.rn == d.rd && c.rd < 31 && (c.rd == d.rd || gpr_dead_after(alu_index, d.rd))) {
+        const auto dest = dst(c.rd);
+        mark_may_fault();
+        if (reverse) a_.movbe(bits, dest, m);
+        else if (c.op == 0 && bits < (c.sf ? 64u : 32u)) a_.movsx(c.sf ? 64 : 32, dest, m, bits);
+        else access(d, dest, m, 1u << d.size, MemOp::load, c.sf);
+        fault_close();
+        if (c.rd != d.rd && !pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+        return 1;
+    }
+
+    // TST with a register mask. Narrow TEST has the same Z and C for a
+    // zero-extended operand, but its sign bit is not the ARM result's N.
+    const auto width = c.sf ? 64u : 32u;
+    if (c.kind == Kind::logic_shift && c.op == 3 && !c.invert && !c.amount && c.rd == 31 &&
+        (c.rn == d.rd) != (c.rm == d.rd) && gpr_dead_after(alu_index, d.rd) &&
+        (bits == width || (bits < width && d.mem == MemOp::load && sole_zf_cf_consumer(plan_, alu_index)))) {
+        const auto other = c.rn == d.rd ? c.rm : c.rn;
+        if (other == 31) return 0;
+        const auto mask = in_reg(val(other));
+        mark_may_fault();
+        a_.emit_rm(bits == 16 ? 0x66 : 0, bits == 64, {static_cast<std::uint8_t>(bits == 8 ? 0x84 : 0x85)},
+                   x64::id(mask), m, 0, bits == 8);
+        fault_close();
+        if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+        set_flags(FlagsProducer::logic);
+        return 1;
+    }
+    // A W consumer of LDRSW also sees precisely the bits in memory.
+    if (d.mem != MemOp::load && bits != width) return 0;
 
     // Narrow zero-extending load (LDRB/LDRH) + CMP/TST #imm (dead load dest):
     // bits above 8/16 are zero, so both W and X compares/tests match narrow
@@ -304,13 +340,13 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
     }
 
     const bool is64 = d.size == 3;
-    const unsigned bits = is64 ? 64u : 32u;
     if (c.sf != is64) return 0;
 
-    // 1. LDR Wt/Xt, [mem]; CMP Wt/Xt, #imm (dead load destination).
-    if (c.kind == Kind::add_sub_imm && c.op == 1 && c.s && c.rd == 31 && c.rn == d.rd &&
+    // 1. CMP #imm or CMN #imm. As in e_add_sub_imm, substituting CMP #-imm
+    // for CMN is exact except for zero (carry) and INT_MIN (overflow).
+    if (c.kind == Kind::add_sub_imm && (c.op || c.imm != 0) && c.s && c.rd == 31 && c.rn == d.rd &&
         gpr_dead_after(alu_index, d.rd)) {
-        const auto imm = static_cast<std::int64_t>(c.imm);
+        const auto imm = c.op ? c.imm : -c.imm;   // ARM immediates are at most 24 bits
         if (imm == static_cast<std::int32_t>(imm) && (imm != 0 || disp8(m))) {
             mark_may_fault();
             a_.alu(x64::Alu::cmp, bits, m, static_cast<std::int32_t>(imm));
@@ -359,6 +395,18 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
             set_flags(FlagsProducer::sub);
             return 1;
         }
+    }
+    // CMN register has no result. Only the scratch holding the other
+    // operand changes, and only after the load succeeds.
+    if (c.kind == Kind::add_sub_shift && !c.op && c.s && c.rd == 31 && !c.amount && c.rn < 31 && c.rm < 31 &&
+        (c.rn == d.rd) != (c.rm == d.rd) && gpr_dead_after(alu_index, d.rd)) {
+        const auto tmp = copy_of(val(c.rn == d.rd ? c.rm : c.rn));
+        mark_may_fault();
+        a_.alu(x64::Alu::add, bits, tmp, m);
+        fault_close();
+        if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+        set_flags(FlagsProducer::add);
+        return 1;
     }
     // 4. LDR Wt/Xt, [mem]; EOR/ORR/AND/ANDS/ADD/ADDS/SUB/SUBS Wd/Xd, Wn, Wm (unshifted).
     x64::Alu alu_op = x64::Alu::xor_;
@@ -599,11 +647,10 @@ unsigned RegionEmitter::e_load_store(const Inst& d, unsigned index_mask_bits, st
     }
     if (!writeback) {
         if (const auto extra = try_fuse_load_alu(d, m, load_index); extra != 0) return extra;
-        // Dead-dest LDR[B|H|W|X|SB|SH|SW] + CBZ/CBNZ: compare memory directly
-        // against zero at the exact load width (preserving page-boundary fault
-        // behavior) and forward ZF to the adjacent e_compare_branch.
+        // Dead-dest LDR + CBZ/CBNZ or TBZ/TBNZ. Never narrow the guest read
+        // to the byte containing the tested bit, even at a page boundary.
         if (isel_on(isel_no_fold) && d.mem != MemOp::store && d.mem != MemOp::prefetch &&
-            d.rd < 31 && bool_reader_ < 0 && !flags_saved_ && disp8(m) &&
+            d.rd < 31 && bool_reader_ < 0 && !flags_saved_ &&
             load_index + 1 < static_cast<std::int32_t>(plan_.insts.size())) {
             const std::int32_t br_index = load_index + 1;
             const auto& pl = plan_.insts[static_cast<std::size_t>(load_index)];
@@ -611,24 +658,48 @@ unsigned RegionEmitter::e_load_store(const Inst& d, unsigned index_mask_bits, st
             const auto& c = pb.inst;
             const unsigned lbits = 8u << d.size;
             const unsigned bbits = c.sf ? 64u : 32u;
-            const bool rd_dead = gpr_dead_after(br_index, d.rd) ||
-                                 (dead_from(plan_, pb.taken, d.rd) && dead_from(plan_, pb.fall, d.rd, pb.taken));
-            if (!pb.leader && pb.pc == pl.pc + 4 && pb.flow == Flow::cond &&
-                c.kind == Kind::compare_branch && c.rd == d.rd && lbits <= bbits && rd_dead) {
+            const bool compare = c.kind == Kind::compare_branch && lbits <= bbits && disp8(m);
+            // TEST r/m64 sign-extends imm32. Bit 31 would also test the high half.
+            // Before an imm32 of 1, a disp8 of 0x40 or a SIB can resemble
+            // a module VA to the relocation audit. Allow a plain [base] only.
+            const bool test = c.kind == Kind::test_branch && c.amount < lbits && (lbits != 64 || c.amount < 31) &&
+                              (lbits < 32 || c.amount != 0 || (m.disp == 0 && m.index == Gp::none));
+            if ((compare || test) && c.rd == d.rd && !pb.leader && pb.pc == pl.pc + 4 && pb.flow == Flow::cond &&
+                (gpr_dead_after(br_index, d.rd) ||
+                 (dead_from(plan_, pb.taken, d.rd) && dead_from(plan_, pb.fall, d.rd, pb.taken)))) {
                 if (keep_flags()) materialize();
                 note_write(d.rd);
                 mark_may_fault();
-                a_.alu(x64::Alu::cmp, lbits, m, 0);
+                if (test) a_.test(lbits, m, static_cast<std::int32_t>(1u << c.amount));
+                else a_.alu(x64::Alu::cmp, lbits, m, 0);
                 fault_close();
                 if (is_host(flags_)) flags_ = FlagsState::ctx;
                 if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
                 zf_inst_ = load_index;
                 zf_guest_ = static_cast<std::uint8_t>(d.rd);
-                zf_bits_ = static_cast<std::uint8_t>(bbits);
+                zf_bits_ = static_cast<std::uint8_t>(test ? 1 : bbits);
                 return 0;
             }
         }
     }
+    // A single x86 load commits its destination only on success. Its old
+    // cached value can therefore stay in the fault map, even for [Xt] -> Xt.
+    // A writeback also runs after the access, when its base is no longer
+    // borrowed. Never update a host shared with a live copy.
+    const auto result = [&](unsigned g) {
+        if (codegen_on(knob_no_gpr_reuse) && may_cache() && !pinned(g) && gc_.host[g] >= 0 &&
+            pending_gpr_count_ < std::size(pending_gpr_)) {
+            const auto h = static_cast<unsigned>(gc_.host[g]);
+            const auto r = x64::gp(h);
+            if (!galias_of_[h] && (is_free(r) || r == m.base || r == m.index)) {
+                free_gpr_ &= ~(1u << h);
+                note_write(g);
+                pending_gpr_[pending_gpr_count_++] = {static_cast<std::uint8_t>(g), r};
+                return r;
+            }
+        }
+        return dst(g, true);
+    };
     if (d.mem == MemOp::store) {
         const auto v = val(d.rd);
         Gp value = Gp::none;
@@ -642,13 +713,13 @@ unsigned RegionEmitter::e_load_store(const Inst& d, unsigned index_mask_bits, st
         // A load whose destination is also the written-back base keeps the
         // writeback (as the reference interpreter does).
         const bool discard = d.rd == 31 || (writeback && d.rd == d.rn);
-        const auto value = discard ? alloc() : dst(d.rd);
+        const auto value = discard ? alloc() : result(d.rd);
         mark_may_fault();
         access(d, value, m, size, d.mem, d.sf);
         fault_close();
     }
     if (writeback) {
-        const auto w = dst(d.rn, true);
+        const auto w = result(d.rn);
         a_.lea(64, w, ptr(base, imm));
     }
     return 0;
@@ -703,7 +774,7 @@ void RegionEmitter::e_load_store_pair(const Inst& d) {
         // no pinned guest register changes before the last access. A 16-byte
         // slot at the (16-byte aligned) SP lies in one page: its second word
         // cannot fault after the first was read, so both load directly.
-        const bool one_page = size == 8 && d.rn == 31 && d.mode != AddrMode::reg && (first & 15) == 0 &&
+        const bool one_page = d.rn == 31 && d.mode != AddrMode::reg && (first & 15) + 2 * size <= 16 &&
                               isel_on(isel_no_srcreg);
         Gp t1;
         if (keep1 && (!pinned(d.rd) || one_page)) t1 = dst(d.rd);
@@ -743,31 +814,8 @@ unsigned RegionEmitter::e_load_literal(const PlanInst& pi) {
         lit_base_pc_ = target;
         return ptr(address, 0);
     };
-    // Fuse `LDR Wt/Xt, =lit; CMP Wn/Xn, Wt/Xt` when Wt/Xt is dead after CMP:
-    // compares directly against memory [address], avoiding a scratch/cache reg
-    // allocation and eviction while preserving exact live read & FaultSite.
-    const auto n = static_cast<std::int32_t>(plan_.insts.size());
-    if (isel_on(isel_no_fold) && d.rd < 31 && d.mem == MemOp::load && (d.size == 2 || d.size == 3) &&
-        index_ + 1 < n && bool_reader_ < 0 && !flags_saved_) {
-        const auto& pb = plan_.insts[static_cast<std::size_t>(index_) + 1];
-        const auto& c = pb.inst;
-        const bool is_cmp = !pb.leader && pb.pc == pi.pc + 4 && pb.flow == Flow::normal &&
-                            c.kind == Kind::add_sub_shift && c.op == 1 && c.s && c.rd == 31 && c.amount == 0 &&
-                            c.sf == (d.size == 3) && c.rm == d.rd && c.rn != d.rd;
-        if (is_cmp && gpr_dead_after(index_ + 1, d.rd)) {
-            const unsigned bits = d.size == 3 ? 64 : 32;
-            const Mem m = lit_mem();
-            const auto nv = val(c.rn);
-            const Gp nr = nv.is_zero() ? zero_reg() : in_reg(nv);
-            mark_may_fault();
-            a_.alu(x64::Alu::cmp, bits, nr, m);
-            fault_close();
-            if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
-            set_flags(FlagsProducer::sub);
-            return 2;
-        }
-    }
     const Mem m = lit_mem();
+    if (try_fuse_load_alu(d, m, index_)) return 2;
     const auto value = d.rd == 31 ? alloc() : dst(d.rd);
     mark_may_fault();
     access(d, value, m, 1u << d.size, d.mem, d.sf);

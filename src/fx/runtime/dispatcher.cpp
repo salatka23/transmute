@@ -372,14 +372,12 @@ void invoke(GuestContext& ctx, std::uint64_t entry, const SavedState& saved, boo
         unsigned mxcsr;
         bool from_guest_mxcsr;
         std::uintptr_t activation_cookie;
-        int exceptions = std::uncaught_exceptions();
         ~Restore() {
             --ctx.nesting;
             ctx.host_rsp = host_rsp;
-            // A C++ exception unwound translated frames past dispatch_exit:
-            // if fp_mxcsr_live is still 1, the guest's FPSR flags live in
-            // MXCSR, so fold them before updating/restoring MXCSR.
-            if (std::uncaught_exceptions() > exceptions && ctx.fp_mxcsr_live) {
+            // Every normal exit clears the live bit. If unwinding skipped
+            // dispatch_exit, fold the pending flags just as RepeatedGuestCall does.
+            if (ctx.fp_mxcsr_live) {
                 ctx.fpsr = fpsr_with_mxcsr_flags(ctx.fpsr, _mm_getcsr());
                 ctx.fp_mxcsr_live = 0;
             }
@@ -474,9 +472,10 @@ const void* handle_exit(GuestContext& ctx, ThreadState& ts, std::uint32_t reason
     }
 }
 
-void run_guest_from_code(GuestContext& ctx, const void* code) {
+// Both callers hold GuestActiveScope across lookup and execution. Do not
+// re-enter it here or let the initial lookup escape that scope.
+static void run_guest_from_code(GuestContext& ctx, const void* code) {
     auto& ts = *static_cast<ThreadState*>(ctx.thread);
-    GuestActiveScope active_scope(ts);
     const bool trace = options().trace_exits;
     while (code) {
         if (ctx.interrupt_pending) {
@@ -524,14 +523,15 @@ std::uint64_t host_call_bridge_entry(std::uint64_t target, const std::uint64_t* 
     const auto stack_end = host::thread_stack_base();
     const auto slots_available = (stack_end - reinterpret_cast<std::uint64_t>(args)) / 8;
     const auto slots = static_cast<std::size_t>(std::min<std::uint64_t>(16, slots_available));
-    std::uint64_t values[16] = {};
-    std::memcpy(values, args, slots * 8);
-    push_stack_args(ctx, values + 8, slots > 8 ? slots - 8 : 0);
-    for (unsigned i = 0; i < 8; ++i) ctx.x[i] = values[i];
-    for (unsigned i = 0; i < 4; ++i) {
-        ctx.v[i][0] = xmm[2 * i];
-        ctx.v[i][1] = xmm[2 * i + 1];
+    if (slots >= 8) {
+        std::memcpy(ctx.x, args, 8 * sizeof(*args));
+        push_stack_args(ctx, args + 8, slots - 8);
+    } else {
+        std::memcpy(ctx.x, args, slots * sizeof(*args));
+        std::fill(ctx.x + slots, ctx.x + 8, 0);
+        push_stack_args(ctx, nullptr, 0);
     }
+    std::memcpy(ctx.v, xmm, 4 * sizeof(ctx.v[0]));
     invoke(ctx, target, saved);
     xmm[0] = ctx.v[0][0];
     xmm[1] = ctx.v[0][1];
@@ -727,7 +727,7 @@ std::uint64_t RepeatedGuestCall::call(std::uint64_t call_sp) {
                 return ctx_.x[0];
             }
         }
-        rt::run_guest(ctx_);
+        rt::run_guest_from_code(ctx_, rt::code_for_pc(ctx_));
         return ctx_.x[0];
     } catch (...) {
         if (ctx_.fp_mxcsr_live) {

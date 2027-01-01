@@ -1,6 +1,6 @@
 // Cross-region register convention tests (owner: translator core). The
-// convention registers (translator_register_convention: SP, x19-x22, FP, LR
-// by default) stay in host registers across region boundaries; a region with
+// convention registers (SP, x19, x20, FP, LR, x0 and x8 by default)
+// stay in host registers across region boundaries; a region with
 // hotter registers evicts some of them (stored at entries, reloaded at
 // exits). Checked here: pin selection (convention pins, eviction), and
 // differential execution of programs that cross regions through calls,
@@ -101,6 +101,10 @@ std::vector<std::uint32_t> program(std::uint64_t seed, std::size_t& f_at) {
 // Convention registers are pinned in their hosts unless evicted; a hot loop
 // over twelve other registers evicts some.
 FX_TEST(convention_pin_selection) {
+    if (!std::getenv("TRANSMUTE_FX_GLOBALS") && !std::getenv("TRANSMUTE_FX_CORE")) {
+        FX_CHECK_EQ(conv().host[0], 14);
+        FX_CHECK_EQ(conv().host[8], 12);
+    }
     if (conv().guest_mask == 0) return;   // TRANSMUTE_FX_CORE=noglobals
     auto& r = runner();
     std::size_t f_at = 0;
@@ -125,6 +129,14 @@ FX_TEST(convention_pin_selection) {
     // The callee region (frame of x19..x22, FP, LR) keeps them all.
     core::build_plan(r.program_base() + 4 * f_at, code, TranslateOptions{}, core::PlanOverrides{}, plan);
     FX_CHECK_EQ(plan.evicted & ((1u << 19) | (1u << 20) | (1u << 29) | (1u << 30) | (1u << 31)), 0u);
+}
+
+FX_TEST(convention_fault_reuse_fingerprint) {
+    const auto fingerprint = [](const char* knobs) {
+        core::ScopedDispatchPolicyForTesting policy(knobs);
+        return translator_family_fingerprint();
+    };
+    FX_CHECK(fingerprint("") != fingerprint("nofaultreuse"));
 }
 
 FX_TEST(convention_pinned_source_copies) {

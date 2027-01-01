@@ -131,31 +131,32 @@ void unlink_reg_node(std::uint32_t node, bool unlink_host, bool unlink_shadow) n
 }
 
 void link_slot_reg(const void* host, std::uint64_t* slot, ShadowEntry* shadow) {
+    // Wide dispatch tables often repeat the same handler hundreds of
+    // times. try_emplace avoids allocating a throwaway node for each hit.
+    // Finish any allocating work before changing either intrusive list.
+    if (g_reg_free == kNone && g_reg_nodes.size() == g_reg_nodes.capacity())
+        g_reg_nodes.reserve(g_reg_nodes.empty() ? 4096 : 2 * g_reg_nodes.size());
+    if (g_host_heads.empty()) g_host_heads.reserve(2048);
+    auto it = g_host_heads.try_emplace(host, kNone).first;
     std::uint32_t node = g_reg_free;
     if (node != kNone) {
         g_reg_free = g_reg_nodes[node].host_next;
     } else {
-        if (g_reg_nodes.empty()) g_reg_nodes.reserve(4096);
         node = static_cast<std::uint32_t>(g_reg_nodes.size());
         g_reg_nodes.push_back({});
     }
-    if (g_host_heads.empty()) g_host_heads.reserve(2048);
     SlotReg& r = g_reg_nodes[node];
     r.host = host;
     r.slot = slot;
     r.shadow = shadow;
     r.host_prev = kNone;
-    r.host_next = kNone;
+    r.host_next = it->second;
+    if (r.host_next != kNone) g_reg_nodes[r.host_next].host_prev = node;
+    it->second = node;
     r.shadow_prev = kNone;
     r.shadow_next = shadow->reg_head;
     if (shadow->reg_head != kNone) g_reg_nodes[shadow->reg_head].shadow_prev = node;
     shadow->reg_head = node;
-    auto [it, inserted] = g_host_heads.emplace(host, node);
-    if (!inserted) {
-        r.host_next = it->second;
-        g_reg_nodes[it->second].host_prev = node;
-        it->second = node;
-    }
     ++g_live_regs;
 }
 
@@ -205,9 +206,11 @@ void fill_slot(const void* host, void* arg) {
     }
     const auto old_host = word(slot).load(std::memory_order_relaxed);
     if (old_host != address(host)) {
+        // Register first so allocation failure cannot leave a published
+        // host address that a later invalidation would fail to scrub.
+        link_slot_reg(host, &slot, &entry);
         remove_slot_registration(&slot, old_host);
         word(slot).store(address(host), std::memory_order_release);
-        link_slot_reg(host, &slot, &entry);
         g_slot_count.store(g_live_regs, std::memory_order_relaxed);
     }
     if (old_pc != f.target) {
@@ -295,6 +298,11 @@ void table_shadow_miss(GuestContext& ctx, std::uint64_t index, std::uint64_t tar
     }
     ctx.table_shadow_retry = kTableShadowRetry;
     if (!direct || !pcs || pcs == g_disabled || index >= kSlots) return;
+    // Switching back to a populated table needs no new registration.
+    // A concurrent scrub still wins, leaving the next branch to refill.
+    if (word(pcs[2 * index]).load(std::memory_order_acquire) == target &&
+        word(pcs[2 * index + 1]).load(std::memory_order_acquire) != address(g_stubs.table_shadow_miss))
+        return;
     Fill f{direct, pcs, index, target};
     with_map_entry(target, &fill_slot, &f);
 }

@@ -108,7 +108,7 @@ struct KnobScope {
     ~KnobScope() { fp_set_knobs_for_testing(-1); }
 };
 
-enum class Probe { normal, pair, clamp, numeric_clamp, select, sign_select, fma132, reduction };
+enum class Probe { normal, pair, clamp, numeric_clamp, select, sign_select, fma132, reduction, compare_select };
 
 // Exercise the region-only guards and cold stubs with the family harness.
 // The min/max tests supply V1 and V2 as known splats, leaving V3 dynamic.
@@ -203,12 +203,17 @@ void check_deferred(const std::vector<std::uint32_t>& words, GuestContext ctx, c
         emit.factor = emit.mem.write_vec(1);
         a.movdqu(emit.factor, x64::ptr(x64::Gp::r15, v_disp(1)));
     }
-    const bool flags = words.size() > 1 && emit.host_flags_live() && probe != Probe::select;
+    const bool flags = words.size() > 1 && emit.host_flags_live() && probe != Probe::select &&
+                       probe != Probe::compare_select;
     if (flags) a.cmp(32, x64::Gp::rax, x64::Gp::rax);
     const auto start = a.size();
     FX_REQUIRE(fp_emit(emit, words) == words.size());   // the whole chain must fuse
     if (no_vec_temps) FX_CHECK_EQ(emit.temps, 0u);
     if (probe == Probe::reduction) FX_CHECK_EQ(emit.temps, 1u);
+    if (probe == Probe::compare_select) {
+        FX_CHECK_EQ(emit.conditions, 0u);
+        FX_CHECK_EQ(emit.temps, 1u);
+    }
     if (probe == Probe::select || probe == Probe::sign_select) {
         FX_CHECK_EQ(emit.conditions, probe == Probe::select ? 1u : 0u);
         FX_CHECK_EQ(emit.temps, (fpx::fp_knob_bits() & fpx::fp_select_mask) ? 2u : 1u);
@@ -255,6 +260,37 @@ void check_deferred(const std::vector<std::uint32_t>& words, GuestContext ctx, c
 }
 
 } // namespace
+
+FX_TEST(fp_compare_select_preserves_flags_and_raw_operands) {
+    if (!fp_host_features().avx) return;
+    const KnobScope knobs(0);
+    for (unsigned ft : {0u, 1u}) {
+        const unsigned es = ft ? 64 : 32;
+        const auto sign = 1ULL << (es - 1);
+        const auto one = ft ? d2b(1) : f2b(1);
+        const auto inf = ft ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+        const auto qnan = inf | (ft ? 1ULL << 51 : 1ULL << 22) | 3;
+        for (const auto fpcr : fpcr_modes()) {
+            auto c = testing::random_context(fpcr + es);
+            c.fpcr = fpcr;
+            for (const auto x : {0ULL, sign, 1ULL, sign | 1, one, sign | one, inf, qnan, inf | 7}) {
+                set_lane(c, 1, es, 0, x);
+                set_lane(c, 2, es, 0, sign);
+                set_lane(c, 3, es, 0, sign | inf | 5);   // selected sNaN is never quieted
+                set_lane(c, 4, es, 0, 1);                // nor is a selected subnormal flushed
+                for (unsigned op : {0u, 16u}) {
+                    check_deferred({enc::fcmp(ft, 1, 0, op | 8)}, c, "FCMP[E] zero", true);
+                    for (unsigned cond = 0; cond < 14; ++cond) {
+                        const auto cmp = enc::fcmp(ft, 1, 2, op);
+                        for (auto sel : {enc::fcsel(ft, 3, 3, 4, cond), enc::fcsel(ft, 2, 1, 2, cond)})
+                            check_deferred({cmp, sel}, c, "FCMP[E] and FCSEL", false, Probe::compare_select);
+                        FX_REQUIRE(!testing::current_failures());
+                    }
+                }
+            }
+        }
+    }
+}
 
 FX_TEST(fp_faddp_reduction_one_shuffle) {
     if (!fp_host_features().avx) return;
@@ -804,6 +840,15 @@ FX_TEST(fp_minmax_independent_pairs_and_arithmetic) {
                     for (unsigned r = 0; r < 8; ++r) set_lane(c, r + 1, es, lane, values[r]);
                 }
                 for (unsigned op : {0x18u, 0x1eu}) {
+                    // The two-op guard must allow finite nonzero ties and
+                    // repair opposite zeros (including FZ) or NaNs exactly.
+                    // Repeat with live flags to exercise the JRCXZ path.
+                    const std::vector<std::uint32_t> independent{
+                        enc::v3(1, 0, ft + 2, op, 5, 5, 6), enc::v3(1, 0, ft, op, 4, 7, 8)};
+                    auto tied = c;
+                    set_lane(tied, 8, es, 0, one);
+                    check_deferred(independent, tied, "two disjoint pairs", false, Probe::pair);
+                    check_wave3_deferred(independent, tied, true, false, false, 0, "disjoint pairs live NZCV");
                     const std::vector<std::uint32_t> pairs{
                         enc::v3(1, 0, ft, op, 1, 1, 2), enc::v3(1, 0, ft, op, 3, 3, 4),
                         enc::v3(1, 0, ft + 2, op, 5, 5, 6), enc::v3(1, 0, ft + 2, op, 7, 7, 8),

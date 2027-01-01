@@ -1300,6 +1300,8 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     bodies.clear();
     body_list.clear();
     const bool inline_on = !fast_tier0 && !overrides.no_inline && overrides.inline_max != 0;
+    const bool wide_inline = inline_on && plan.optimize && !overrides.no_loop_inline;
+    const unsigned fast_limit = wide_inline ? PlanOverrides::kOptimizedFastPathMax : PlanOverrides::kFastPathMax;
     const bool defer_inline = lazy && overrides.inline_hot;   // tier 0: counted, inlined at tier 1
     bool deferred_inline = false;
     unsigned inlined_total = 0;
@@ -1307,6 +1309,27 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     // Apart: a copied fast path may not be taken, a whole leaf always is.
     unsigned fast_total = 0;
     constexpr unsigned kMaxFastPathsPerRegion = 512;
+    // A .pdata range can end immediately before a shared epilogue, or
+    // terminate in a B to a distinct leaf. Prove a short, straight return
+    // path before crossing the boundary. CodeSource has no image identity,
+    // so require the same image page. The real walk re-decodes every word
+    // with the usual overrides, dependencies, fault maps and size limits.
+    const auto tail_end = [&](std::uint64_t from, std::uint64_t start, bool epilogue) -> std::uint64_t {
+        if (!wide_inline || (from >> 12) != (start >> 12) || !code.image_code(from)) return 0;
+        const auto limit = epilogue ? 4u : 16u;
+        for (unsigned k = 0; k < limit; ++k) {
+            const auto pc = start + 4ull * k;
+            std::uint32_t word;
+            Inst d;
+            if ((pc >> 12) != (from >> 12) || !code.image_code(pc) || !code.read(pc, word) || !decode(word, pc, d))
+                break;
+            if (d.kind == Kind::ret && d.rn == 30) return pc + 4;
+            if (flow_of(d) != Flow::normal) break;
+            if (epilogue && ((d.kind != Kind::load_store && d.kind != Kind::load_store_pair) ||
+                             d.mem != MemOp::load || d.rn != 31)) break;
+        }
+        return 0;
+    };
     const std::uint64_t img_epoch = code.image_cache_epoch();
     std::uint64_t cached_img_page = ~std::uint64_t{0};
     bool cached_img_ok = false;
@@ -1330,6 +1353,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     const std::uint64_t inline_reject_epoch =
         use_inline_reject_cache
             ? (img_epoch ^ (static_cast<std::uint64_t>(families.count + 1) << 48) ^
+               (wide_inline ? (1ull << 62) : 0ull) ^ (overrides.no_fast_paths ? (1ull << 61) : 0ull) ^
                (codegen_on(knob_hw_rsb) ? (1ull << 63) : 0ull))
             : 0;
     // The call-free paths from `target` to a RET X30, appended to `bodies`
@@ -1354,6 +1378,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             PlanInst& pi = scan.emplace_back();
             describe_inst(pi, pc, word);
             const auto t = static_cast<std::uint64_t>(pi.inst.imm);
+            if (pi.flow == Flow::normal && pc + 4 == hi) {
+                if (const auto end = tail_end(pc, hi, true)) hi = end;
+            }
             if ((pi.flow == Flow::jump || pi.flow == Flow::cond) && inside(t)) body_stack.push_back(t);
             if ((pi.flow == Flow::normal || pi.flow == Flow::cond) && inside(pc + 4)) body_stack.push_back(pc + 4);
         }
@@ -1397,7 +1424,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             }
             if (is(i, copied)) continue;
             state[static_cast<std::size_t>(i)] |= copied;
-            if (++count > PlanOverrides::kFastPathMax) return false;
+            if (++count > fast_limit) return false;
             const auto& pi = scan[static_cast<std::size_t>(i)];
             checked |= ((pi.writes >> 30) & 1u) != 0;
             if (pi.flow == Flow::jump || pi.flow == Flow::cond) body_stack.push_back(static_cast<std::uint64_t>(pi.inst.imm));
@@ -1410,8 +1437,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     const auto inline_body = [&](std::uint64_t target) -> std::int32_t {
         for (std::size_t k = 0; k < body_list.size(); ++k)
             if (body_list[k].target == target) return body_list[k].count ? static_cast<std::int32_t>(k) : -1;
-        const bool wide = plan.optimize && !overrides.no_loop_inline;
-        const unsigned limit = wide ? std::max(overrides.inline_max, PlanOverrides::kOptimizedInlineMax) : overrides.inline_max;
+        const unsigned limit = wide_inline ? std::max(overrides.inline_max, PlanOverrides::kOptimizedInlineMax) : overrides.inline_max;
         // Optimized translations (hot code): larger leaves, and local subroutines
         // inside a function (PlanOverrides::kOptimizedInlineMax).
         std::uint64_t lo = target, hi = target + 8ull * limit;
@@ -1454,7 +1480,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             std::uint64_t b = 0, e = 0;
             if (code.function_bounds(target, b, e)) {
                 if (e <= b || target >= e) return reject();
-                if (b != target && !wide) return reject();                     // a local subroutine: optimized only
+                if (b != target && !wide_inline) return reject();              // a local subroutine: optimized only
                 if (b == target && e - b > 64ull * limit) return reject();     // a function far too big
                 hi = e;
             }
@@ -1466,6 +1492,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         bool leaves = false;   // tail calls: they return to the caller through the dispatcher
         bool straight = true;
         bool sorted_ok = true;
+        std::uint64_t tail_lo = 0, tail_hi = 0;
         std::uint64_t prev_body_pc = 0;
         while (!body_stack.empty()) {
             const auto pc = body_stack.back();
@@ -1487,14 +1514,26 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 if (!is_ret || (pi.writes >> 30) & 1u) return reject();   // the body uses x30 itself
             }
             const auto t = static_cast<std::uint64_t>(pi.inst.imm);
-            const auto inside = [&](std::uint64_t a) { return a >= lo && a < hi && (a & 3) == 0; };
+            const auto inside = [&](std::uint64_t a) {
+                return ((a >= lo && a < hi) || (a >= tail_lo && a < tail_hi)) && (a & 3) == 0;
+            };
             switch (pi.flow) {
             case Flow::normal:
+                if (pc + 4 == hi) {
+                    if (const auto end = tail_end(pc, hi, true)) hi = end;
+                }
                 if (!inside(pc + 4)) return reject();   // falls out of the body
                 body_stack.push_back(pc + 4);
                 break;
             case Flow::jump:
                 straight = false;
+                if (!inside(t) && !tail_hi && pi.inst.kind == Kind::branch) {
+                    const auto end = tail_end(pc, t, false);
+                    if (end && (t >= hi || end <= lo)) {
+                        tail_lo = t;
+                        tail_hi = end;
+                    }
+                }
                 if (inside(t)) body_stack.push_back(t);
                 else leaves = !overrides.no_fast_paths;   // a tail call: a direct exit
                 break;
@@ -1531,9 +1570,13 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             }
         }
         if (!has_return_or_stub) return reject();
-        if (!sorted_ok)
-            std::sort(bodies.begin() + first, bodies.end(),
-                      [](const PlanInst& a, const PlanInst& b) { return a.pc < b.pc; });
+        if (!sorted_ok) {
+            // Unsigned distance lays a lower-address peer after the entire
+            // wrapper, keeping both straight-line runs intact (find_in).
+            std::sort(bodies.begin() + first, bodies.end(), [target](const PlanInst& a, const PlanInst& b) {
+                return a.pc - target < b.pc - target;
+            });
+        }
         body_list.push_back({target, first, static_cast<std::uint32_t>(bodies.size() - first), leaves});
         return static_cast<std::int32_t>(body_list.size() - 1);
     };
@@ -1596,6 +1639,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         return std::max<std::size_t>(max_insts, std::min<std::uint64_t>(kTableRegionMax, (bound_end - bound_begin) / 4));
     };
     if (function_bounded && whole_function) insn_limit = function_limit();
+    // At most one additional straight tail per main region. Never widen
+    // the whole discovery window across unrelated code between functions.
+    std::uint64_t peer_begin = 0, peer_end = 0, epilogue_end = 0;
     std::uint64_t switch_table_begin = 0, switch_table_end = 0;   // Plan::whole_switch: the last one's table
 
     stack.push_back(guest_pc);
@@ -1607,7 +1653,8 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             bool seen;
             const auto slot = visited.find_slot(pc, &seen);   // insert_at below: no insertion in between
             if (seen) break;
-            if (pc != guest_pc && ((pc & 3) != 0 || pc < bound_begin || pc >= bound_end)) break;
+            if (pc != guest_pc && ((pc & 3) != 0 ||
+                ((pc < bound_begin || pc >= bound_end) && (pc < peer_begin || pc >= peer_end)))) break;
             // The code before a whole switch's table often ends in a call that
             // does not return; what follows it is no code.
             if (pc >= switch_table_begin && pc < switch_table_end) break;
@@ -1654,6 +1701,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             }
             switch (pi.flow) {
             case Flow::normal:
+                if (function_bounded && pc + 4 == bound_end && wide_inline && !code.has_entry(bound_end)) {
+                    if (const auto end = tail_end(pc, bound_end, true)) bound_end = epilogue_end = end;
+                }
                 if (plan.insts.size() >= insn_limit) {
                     stack.push_back(pc + 4);
                     break;
@@ -1661,6 +1711,14 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 item = pc + 4;
                 continue;
             case Flow::jump:
+                if (function_bounded && pc + 4 == bound_end && !peer_end && wide_inline && pi.inst.kind == Kind::branch &&
+                    (target < bound_begin || target >= bound_end) && !code.has_entry(target)) {
+                    const auto end = tail_end(pc, target, false);
+                    if (end && (target >= bound_end || end <= bound_begin)) {
+                        peer_begin = target;
+                        peer_end = end;
+                    }
+                }
                 // A public entry can be a single B immediately before the
                 // unwind range. Keep the branch as the root (and dependency)
                 // and follow the usual checked edge, including has_entry.
@@ -1981,7 +2039,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         }
     }
     // Inlined callee copies follow their BL (segment k = k-th copy); main
-    // indices are remapped. Each copy is sorted by pc.
+    // indices are remapped. Each copy is sorted by unsigned distance from its start.
     thread_local std::vector<std::int32_t> remap;          // main index -> final index
     thread_local std::vector<std::uint64_t> main_pcs;      // sparse layout: main pcs (sorted)
     struct Segment {
@@ -2042,10 +2100,11 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     const auto find_in = [&](std::uint16_t seg, std::uint64_t pc) -> std::int32_t {
         if (seg == 0) return find_index(pc);
         const auto& s = segments[seg - 1u];
+        const auto start = plan.insts[s.begin].pc;
         std::int32_t lo = s.begin, hi = s.begin + s.count;
         while (lo < hi) {
             const auto mid = (lo + hi) / 2;
-            if (plan.insts[static_cast<std::size_t>(mid)].pc < pc) lo = mid + 1;
+            if (plan.insts[static_cast<std::size_t>(mid)].pc - start < pc - start) lo = mid + 1;
             else hi = mid;
         }
         return lo < s.begin + s.count && plan.insts[static_cast<std::size_t>(lo)].pc == pc ? lo : -1;
@@ -2191,6 +2250,40 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         if (i > 0 && plan.insts[i - 1].fall != i) plan.insts[i].leader = true;
     }
     if (n > 0) plan.insts[0].leader = true;
+    if (options.interrupt_checks && plan.entries.size() == 1 && (peer_end || epilogue_end)) {
+        // Folding a previously external tail can turn the caller into a
+        // pure RET leaf, which has no entry poll. Preserve a safe point on
+        // that path: the peer may even return to the wrapper itself.
+        const auto closed = [](const PlanInst& p) {
+            if (p.flow == Flow::normal) return p.fall >= 0;
+            if (p.flow == Flow::jump) return p.taken >= 0;
+            if (p.flow == Flow::cond) return p.taken >= 0 && p.fall >= 0;
+            return p.flow == Flow::indirect && p.inst.kind == Kind::ret && p.inst.rn == 30;
+        };
+        if (std::all_of(plan.insts.begin(), plan.insts.end(), closed))
+            for (auto& p : plan.insts)
+                if (!p.segment && p.inst.kind == Kind::ret && (p.pc + 4 == peer_end || p.pc + 4 == epilogue_end))
+                    p.return_poll = true;
+    } else if (options.interrupt_checks && plan.entries.size() > 1) {
+        // A continuation is independently callable, even through an RSB
+        // hit from another region. Follow all internal edges (including
+        // switch cases and checked inline returns), never a call itself.
+        // Mark once per instruction, so loops and diamonds cost O(V + E).
+        thread_local std::vector<std::int32_t> work;
+        work.clear();
+        const auto enqueue = [&](std::int32_t index) {
+            auto& p = plan.insts[index];
+            if (p.return_poll) return;
+            p.return_poll = true;
+            work.push_back(index);
+        };
+        for (std::size_t k = 1; k < plan.entries.size(); ++k) enqueue(plan.entries[k].index);
+        while (!work.empty()) {
+            const auto index = work.back();
+            work.pop_back();
+            plan.for_each_successor(index, enqueue);
+        }
+    }
     const bool back_edges = !backward.empty();   // dataflow needs iteration only with back edges
     plan.has_back_edges = back_edges;
     plan.min_back_target = n;

@@ -664,6 +664,121 @@ FX_TEST(inline_escaped_returns_reuse_caller_suffix) {
     }
 }
 
+FX_TEST(core_inline_tier2_peer_tail) {
+    using namespace a64;
+    DiffRunner r;
+    const auto base = r.program_base();
+    auto* program = reinterpret_cast<std::uint32_t*>(base);
+    // BL wrapper; wrapper adjusts the argument and tail-branches to a
+    // different leaf. Test both address orders and an unrelated gap.
+    for (const int peer : {3, 10}) {
+        std::fill_n(program, 13, brk(1));
+        program[0] = bl(7);
+        program[1] = add_imm(true, false, false, 1, 1, 1);
+        program[2] = brk(42);
+        program[7] = add_imm(true, false, false, 0, 0, 3);
+        program[8] = b(peer - 8);
+        program[peer] = add_imm(true, false, false, 0, 0, 5);
+        program[peer + 1] = ret();
+        BufferCode code(base, base + 13 * 4);
+        code.fn_begin = base + 7 * 4;
+        code.fn_end = base + 9 * 4;
+        const auto dest = base + peer * 4;
+        for (int tier : {0, 1}) {
+            r.machine.options.optimize = static_cast<std::int8_t>(tier);
+            r.machine.reset();
+            const bool folded = tier && wide_inlining();
+            auto ctx = r.context(4715);
+            ctx.pc = base;
+            ctx.x[0] = ctx.x[1] = 0;
+            const auto res = r.machine.run(ctx, code, kReturnToHostPc);
+            FX_REQUIRE(res.ok && res.reason == ExitReason::brk && res.arg == 42);
+            FX_CHECK_EQ(ctx.x[0], 8u);
+            FX_CHECK_EQ(ctx.x[1], 1u);
+            FX_CHECK_EQ(ctx.x[30], base + 4);
+            const auto& parent = r.machine.regions.front();
+            FX_CHECK_EQ(covers(parent, dest), folded);
+            FX_CHECK(!covers(parent, base + 6 * 4));
+            if (folded) {
+                FX_CHECK_EQ(parent.entries.size(), 1u);
+                FX_CHECK(parent.exits.empty());
+            }
+            const auto wrapper = translate_region(code.fn_begin, code, r.machine.options);
+            FX_CHECK_EQ(covers(wrapper, dest), folded);
+            if (folded) {
+                // This was an exit before folding. A cached RET can target
+                // the wrapper again, so a pending stop must still be seen.
+                r.machine.reset();
+                ctx.pc = code.fn_begin;
+                ctx.x[30] = kReturnToHostPc;
+                ctx.interrupt_pending = 1;
+                const auto stop = r.machine.run(ctx, code, kReturnToHostPc);
+                FX_CHECK(stop.ok);
+                FX_CHECK_EQ(stop.interrupts, 1u);
+            }
+        }
+        code.covered = {dest};
+        FX_CHECK(!covers(translate_region(code.fn_begin, code, r.machine.options), dest));
+        code.covered.clear();
+        code.image = false;
+        FX_CHECK(!covers(translate_region(base, code, r.machine.options), dest));
+        code.image = true;
+        program[peer + 1] = blr(12);   // a non-leaf peer stays a direct exit
+        FX_CHECK(!covers(translate_region(code.fn_begin, code, r.machine.options), dest));
+    }
+}
+
+FX_TEST(core_inline_tier2_split_epilogue) {
+    using namespace a64;
+    DiffRunner r;
+    const auto base = r.program_base();
+    auto* program = reinterpret_cast<std::uint32_t*>(base);
+    for (const unsigned count : {25u, 41u, core::PlanOverrides::kOptimizedFastPathMax + 1}) {
+        const auto end = 3 + count;
+        program[0] = bl(3);
+        program[1] = add_imm(true, false, false, 2, 2, 1);
+        program[2] = brk(42);
+        program[3] = ldst_pair(2, 3, false, -2, 30, 31, 29);
+        program[4] = cbz(true, true, static_cast<int>(end) - 4, 1);
+        std::fill(program + 5, program + end - 2, add_imm(true, false, false, 0, 0, 1));
+        program[end - 2] = ldst_pair(2, 1, true, 2, 30, 31, 29);
+        program[end - 1] = ret();
+        program[end] = bl(3);
+        program[end + 1] = b(-3);
+        program[end + 2] = brk(1);
+        program[end + 3] = add_imm(true, false, false, 0, 0, 7);
+        program[end + 4] = ret();
+        BufferCode code(base, base + (end + 5) * 4);
+        code.fn_begin = base + 12;
+        code.fn_end = base + (end - (count == 41 ? 1 : 2)) * 4;
+        for (int tier : {0, 1}) {
+            r.machine.options.optimize = static_cast<std::int8_t>(tier);
+            const bool copied = tier && wide_inlining() && fast_paths() && count <= core::PlanOverrides::kOptimizedFastPathMax;
+            for (unsigned slow : {0u, 1u}) {
+                r.machine.reset();
+                auto ctx = r.context(4716);
+                const auto sp = ctx.x[31];
+                ctx.pc = base;
+                ctx.x[0] = ctx.x[2] = 0;
+                ctx.x[1] = slow;
+                const auto res = r.machine.run(ctx, code, kReturnToHostPc);
+                FX_REQUIRE(res.ok && res.reason == ExitReason::brk && res.arg == 42);
+                FX_CHECK_EQ(ctx.x[0], slow ? 7u : count - 4);
+                FX_CHECK_EQ(ctx.x[2], 1u);
+                FX_CHECK_EQ(ctx.x[30], base + 4);
+                FX_CHECK_EQ(ctx.x[31], sp);
+                const auto& parent = r.machine.regions.front();
+                FX_CHECK_EQ(covers(parent, code.fn_begin), copied);
+                FX_CHECK_EQ(covers(parent, base + (end - 1) * 4), copied);
+                FX_CHECK(!covers(parent, base + end * 4));
+                if (copied) FX_CHECK(has_entry_at(parent, base + 4));
+            }
+        }
+        code.image = false;
+        FX_CHECK(!covers(translate_region(base, code, r.machine.options), code.fn_begin));
+    }
+}
+
 FX_TEST(inline_calls_differential) { inline_fuzz(1, 2500, 0); }
 // Without the placement of values at merge points, without its register
 // hints, and with whole leaf bodies only.

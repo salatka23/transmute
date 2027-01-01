@@ -556,6 +556,12 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
     };
 
     if (!exact) {
+        // Start the vector-to-integer transfer as soon as the compare
+        // finishes. The deferred fallback still has all its vector inputs
+        // and replaces out on a mismatch. Keep CMP adjacent to JNE.
+        const bool early = flag && defer && counter == Gp::none && sign_is_bit0 && !m.inv &&
+                           flag->flag.base != out && flag->flag.index != out;
+        if (early) short_form();
         if (flag) {
             if (counter == Gp::none) a.cmp(pair ? 32 : 16, flag->flag, 0);
             else if (pair) a.mov(32, counter, flag->flag);
@@ -581,7 +587,7 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
                 a.jcc(x64::Cond::ne, cold);
             }
             // Fast path runs straight through inline; general fallback is deferred cold.
-            short_form();
+            if (!early) short_form();
             a.bind(done);
             if (!drop_vd) {
                 emit_vmovd_from_gpr(a, v.avx, dst, out);   // every source is consumed
@@ -1332,6 +1338,35 @@ unsigned emit_shrn_movemask(EmitContext& ctx, std::span<const std::uint32_t> wor
     return m.consumed;
 }
 
+// INS Vd.S[i], WZR and INS Vd.S[j], Vn.S[k] in either order. INSERTPS
+// applies its zero mask after the insert, so the two writes must be to
+// different lanes and the second must not read the just-cleared lane.
+unsigned emit_insert_zero(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    if (words.size() < 2) return 0;
+    const auto zero = [](std::uint32_t w) { return (w & 0xffe7ffe0u) == 0x4e041fe0u; };
+    const bool clear_first = zero(words[0]);
+    const auto ins = words[clear_first ? 1 : 0];
+    if ((ins & 0xffe79c00u) != 0x6e040400u) return 0;
+    const auto clr = words[clear_first ? 0 : 1];
+    if (!zero(clr) || ((clr ^ ins) & 31u)) return 0;
+    const unsigned d = ins & 31u, n = bits(ins, 9, 5);
+    const unsigned i = bits(clr, 20, 19), j = bits(ins, 20, 19), k = bits(ins, 14, 13);
+    if (i == j || (clear_first && n == d && k == i)) return 0;
+    V v(ctx);
+    if (!v.avx) return 0;
+    const Xmm old = ctx.read_vec(d);
+    const auto imm = static_cast<std::uint8_t>((j << 4) | (1u << i));
+    if (n == d) {
+        v.op_imm(op::insertps, ctx.write_vec(d), old, old, static_cast<std::uint8_t>((k << 6) | imm));
+    } else {
+        const Src s = source(ctx, n);
+        const Xmm out = ctx.write_vec(d);
+        if (s.is_mem) v.op_imm(op::insertps, out, old, s.element(2, k), imm);
+        else v.op_imm(op::insertps, out, old, s.reg, static_cast<std::uint8_t>((k << 6) | imm));
+    }
+    return 2;
+}
+
 // MOV Vd.16B, Vs.16B is ORR with identical sources. A destructive update
 // of the copy can instead read Vs directly with a three-operand instruction.
 unsigned emit_copy_update(EmitContext& ctx, std::span<const std::uint32_t> words) {
@@ -1409,6 +1444,7 @@ unsigned emit_narrow_pair(EmitContext& ctx, std::span<const std::uint32_t> words
 } // namespace
 
 unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    if (const auto n = emit_insert_zero(ctx, words)) return n;
     if (const auto n = emit_copy_update(ctx, words)) return n;
     if (const auto n = emit_movemask(ctx, words)) return n;
     if (const auto n = emit_mask_count(ctx, words)) return n;

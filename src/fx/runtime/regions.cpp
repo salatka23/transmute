@@ -426,7 +426,7 @@ struct State {
     std::atomic<std::size_t> protected_count{0};
     std::atomic<std::uint64_t> protected_min{UINT64_MAX};
     std::atomic<std::uint64_t> protected_max{0};
-    std::uint64_t protection_changes{};   // pages write-protected or given back (smc_handle_write_fault)
+    std::atomic<std::uint64_t> protection_changes{0};   // pages write-protected or given back (smc_handle_write_fault)
     // Disjoint [begin, end) runs already seen non-writable (almost all guest
     // code). One VirtualQuery covers a whole run of equally protected pages,
     // so installing regions does not query per page. Invalidating a range
@@ -1256,34 +1256,20 @@ bool replaceable(const MapEntry& entry, std::uint8_t tier) noexcept {
     return r && !r->dead && r->tier < tier;
 }
 
-const void* publish_region(Region* region, std::uint64_t pc, std::uint64_t epoch, const LiveCodeSource* source,
-                           bool* recheck, bool interrupt_on_replace);
+// Keep the arena chunk pinned across preparation and publication, including
+// discarded copies, exceptions and a stop in the middle of a preload batch.
+struct PreparedRegion {
+    CodeBlock block;
+    Region* region = nullptr;
+    LocalPages pages;
 
-// Installs a region. JIT regions (`source` set) are validated by re-reading,
-// under the exclusive map lock and after write protection, every guest word
-// the translator saw: the translation matches memory at publication, and any
-// later change faults or is invalidated. Cached regions (no source) are
-// validated with the invalidation epoch instead: the cache hashed the guest
-// bytes, and a write since then to a protected page bumps the epoch. A page
-// that only becomes protected here could have been written between that hash
-// and the protection, unseen; then the region is not installed and
-// `recheck` is set, so the caller repeats the cache lookup (the hash is now
-// taken under protection). Returns nullptr if the region was not installed.
+    PreparedRegion() = default;
+    PreparedRegion(const PreparedRegion&) = delete;
+    ~PreparedRegion() { if (block.code) code_release(block); }
+};
+
 template <class Input>
-const void* install(const Input& t, std::uint64_t pc, std::uint64_t epoch,
-                    const LiveCodeSource* source, bool* recheck = nullptr, bool interrupt_on_replace = false) {
-    // Another thread (or the preloader) may have installed pc meanwhile:
-    // do not copy code that would never be reachable (unless this region
-    // replaces a lower tier there). Without tier-0 regions no entry is
-    // replaceable, so the lock-free lookup table answers (a slot lost to a
-    // collision only costs the copy: the check below is authoritative).
-    const bool has_tier0 = g_counters.tier0_regions.load(std::memory_order_acquire) != 0;
-    if (!has_tier0) {
-        if (const void* host = lookup_probe(pc)) return host;
-    } else {
-        TimedShared lock(g.map);
-        if (const MapEntry* entry = g.entries.find(pc); entry && !replaceable(*entry, t.tier)) return entry->host;
-    }
+void prepare_region(PreparedRegion& prepared, const Input& t, const LiveCodeSource* source) {
     // Copy and relocate outside the map lock. JIT code of registered guest
     // code memory goes into the volatile stream: a guest JIT discards it
     // together, so its chunks empty out without evicting anything.
@@ -1301,13 +1287,8 @@ const void* install(const Input& t, std::uint64_t pc, std::uint64_t epoch,
     const bool counted = t.tier == 0 && t.tier_counter != 0;
     const bool jit = (source || t.tier == 0) && in_non_image_code_memory(t.guest_start);
     const CodeStream stream = source && jit ? CodeStream::volatile_code : CodeStream::stable;
-    const CodeBlock block = code_allocate(t.code.size(), meta, counted, stream);
-    // Released after the map lock below (installed or not): until then
-    // reclaim leaves the chunk alone.
-    struct Release {
-        const CodeBlock& block;
-        ~Release() { code_release(block); }
-    } release{block};
+    prepared.block = code_allocate(t.code.size(), meta, counted, stream);
+    const CodeBlock& block = prepared.block;
     std::uint8_t* const code = block.code;
     std::memcpy(code, t.code.data(), t.code.size());
     for (std::size_t i = 0; i < t.fixups.size(); ++i) {
@@ -1405,20 +1386,29 @@ const void* install(const Input& t, std::uint64_t pc, std::uint64_t epoch,
         .install_seq = 0,
     };
 
-    return publish_region(region, pc, epoch, source, recheck, interrupt_on_replace);
+    prepared.region = region;
+    collect_pages(*region, prepared.pages);
 }
 
-// Only the arena owns code and metadata from this point on. Both input
-// representations share the same epoch checks, linking and retirement.
-const void* publish_region(Region* region, std::uint64_t pc, std::uint64_t epoch, const LiveCodeSource* source,
-                           bool* recheck, bool interrupt_on_replace) {
+// Exclusive map lock held. Both input representations share the same epoch
+// checks, linking and retirement. A cached hash taken before write protection
+// must be checked again after protection, even if the epoch did not change.
+const void* publish_region_locked(const PreparedRegion& prepared, std::uint64_t pc, std::uint64_t epoch,
+                                  const LiveCodeSource* source, bool* recheck, bool interrupt_on_replace,
+                                  std::uint64_t protections) {
+    Region* const region = prepared.region;
     auto* const code = region->code;
-    LocalPages pages;
-    collect_pages(*region, pages);
-    TimedExclusive lock(g.map);
+    const auto& pages = prepared.pages;
     if (const MapEntry* entry = g.entries.find(pc); entry && !replaceable(*entry, region->tier)) return entry->host;
     if (!is_guest_code(pc)) return nullptr;                                 // unregistered meanwhile
     if (!source && g.epoch.load(std::memory_order_acquire) != epoch) return nullptr;
+    // Another installer (including an earlier member of this batch) may
+    // have protected a page after our hash. Its prior writes were invisible
+    // to the invalidation epoch and protect_pages would now skip the page.
+    if (!source && g.protection_changes.load(std::memory_order_relaxed) != protections) {
+        if (recheck) *recheck = true;
+        return nullptr;
+    }
     const bool newly_protected = protect_pages(*region, pages.data(), pages.size());
     bool immutable_clean = source && !newly_protected && epoch != 0 &&
                            g.epoch.load(std::memory_order_acquire) == epoch &&
@@ -1566,9 +1556,28 @@ const void* publish_region(Region* region, std::uint64_t pc, std::uint64_t epoch
     return result;
 }
 
+template <class Input>
+const void* install(const Input& t, std::uint64_t pc, std::uint64_t epoch,
+                    const LiveCodeSource* source, bool* recheck = nullptr, bool interrupt_on_replace = false,
+                    std::uint64_t protections = 0) {
+    // Avoid copying a region another installer already published. A normal
+    // demand lookup cannot promote a tier-0 entry with another tier-0 copy.
+    if (!t.tier || !g_counters.tier0_regions.load(std::memory_order_acquire)) {
+        if (const void* host = lookup_probe(pc)) return host;
+    } else {
+        TimedShared lock(g.map);
+        if (const MapEntry* entry = g.entries.find(pc); entry && !replaceable(*entry, t.tier)) return entry->host;
+    }
+    PreparedRegion prepared;
+    prepare_region(prepared, t, source);
+    TimedExclusive lock(g.map);
+    return publish_region_locked(prepared, pc, epoch, source, recheck, interrupt_on_replace, protections);
+}
+
 struct CachedInstall {
     TranslatedRegion& fallback;
     cachefmt::InstallRecord record{};
+    std::uint64_t protections = g.protection_changes.load(std::memory_order_acquire);
 
     bool lookup(std::uint64_t pc, bool tier_up = false) {
         if (!cache_lookup_for_install(pc, record, fallback)) return false;
@@ -1581,8 +1590,8 @@ struct CachedInstall {
     std::size_t size() const { return record.view.header ? record.view.header->code_size : fallback.code.size(); }
 
     const void* run(std::uint64_t pc, std::uint64_t epoch, bool* recheck, bool interrupt = false) const {
-        if (record.view.header) return install(MappedRegion(record), pc, epoch, nullptr, recheck, interrupt);
-        return install(fallback, pc, epoch, nullptr, recheck, interrupt);
+        if (record.view.header) return install(MappedRegion(record), pc, epoch, nullptr, recheck, interrupt, protections);
+        return install(fallback, pc, epoch, nullptr, recheck, interrupt, protections);
     }
 };
 
@@ -1944,6 +1953,7 @@ void store_translation(const TranslatedRegion& region, bool copy, std::int64_t d
     thread_local LiveCodeSource check;
     if (copy_matches_source(region, delta, check)) cache_store_copy(region, delta);
 }
+bool preload_following(std::uint64_t base, std::uint64_t pc);
 } // namespace
 
 const void* translate_and_install(std::uint64_t pc) {
@@ -1974,10 +1984,16 @@ const void* translate_and_install(std::uint64_t pc) {
             }
             if (hit) {
                 count(g_counters.cache_hits);
-                preload_hint(pc);   // the preloader is behind here: let it continue ahead of us
                 TickScope t{g_counters.install_ticks};
                 bool recheck = false;
-                if (const void* host = cached.run(pc, epoch, &recheck)) return host;
+                if (const void* host = cached.run(pc, epoch, &recheck)) {
+                    if (!cached.record.view.header || t_preloader || !preload_following(cached.record.base, pc))
+                        return host;
+                    // Speculation may have waited for reclaim or installed
+                    // an overlapping higher tier. Resolve the demand PC again.
+                    if (const void* current = find_entry(pc)) return current;
+                    continue;
+                }
                 if (recheck && cache_attempts == 1) try_cache = true;
                 continue;
             }
@@ -2320,9 +2336,9 @@ void tier_up_rejection_for_tests(std::uint64_t pc, std::size_t capacity, void (*
 // Order: records are stored in first-execution order. Work is handed out in
 // chunks, round robin over the loaded modules (earlier-loaded first), so the
 // start of every module comes early. When a guest thread still has to
-// install a cached region itself, the preloader is behind: that thread leaves
-// a hint and the next chunk continues from the hinted record, just ahead of
-// the guest; the skipped records are done later.
+// install a cached region itself, it can install the next few records too.
+// It leaves a hint for the worker to resume further ahead. Any skipped
+// records remain queued.
 namespace {
 
 struct PreloadRange {
@@ -2345,9 +2361,10 @@ struct Preload {
 };
 Preload& g_preload = *new Preload();
 std::atomic<bool> g_preload_stop{false};
-std::atomic<std::uint64_t> g_preload_hint{0};   // last pc a guest thread installed from the cache itself
+std::atomic<std::uint64_t> g_preload_hint{0};   // suggested next start for the worker
 std::atomic<std::uint64_t> g_preload_bytes{0};
 constexpr std::size_t kPreloadChunk = 32;
+std::atomic<bool> g_preload_active{false};
 
 // TRANSMUTE_FX_PRELOAD_MB=<n>: caps total arena code bytes installed by the
 // background preloader (0 = unbounded, the default).
@@ -2380,35 +2397,90 @@ bool prefer_cursor_locked(PreloadModule& m, std::uint64_t cursor) {
     return false;
 }
 
-void preload_chunk(std::uint64_t base, std::uint64_t& cursor, std::uint64_t end, TranslatedRegion& region,
-                   std::size_t& found) {
-    std::uint64_t pcs[kPreloadChunk];
-    found = cache_region_starts(base, cursor, end, pcs, kPreloadChunk);
-    for (std::size_t i = 0; i < found; ++i) {
-        if (g_preload_stop.load(std::memory_order_relaxed) || preload_budget_reached()) {
-            found = 0;
-            return;
-        }
-        const std::uint64_t pc = pcs[i];
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            // Lock-free: install's check under the map lock is authoritative.
-            if (lookup_probe(pc)) break;
-            const auto epoch = g.epoch.load(std::memory_order_acquire);
-            CachedInstall cached{region};
-            if (!cached.lookup(pc)) break;
-            if (g_preload_stop.load(std::memory_order_relaxed)) {
+// A batch only shares the publication lock. Cache reads, allocation (which
+// may wait for reclaim), relocation and page collection stay outside it.
+// Bound both the time before the first result and the number of pinned
+// chunks. A waiting guest gets a chance between any two publications.
+constexpr std::size_t kPublishBatch = 16;
+void preload_entries(const std::uint64_t* pcs, TranslatedRegion& region, std::size_t& found) {
+    const auto budget = preload_budget_bytes();
+    std::size_t width = budget ? 1 : kPublishBatch;
+    std::size_t retry = found;
+    for (std::size_t i = 0; i < found;) {
+        PreparedRegion batch[kPublishBatch];
+        std::size_t indices[kPublishBatch];
+        std::size_t n = 0, bytes = 0;
+        const auto epoch = g.epoch.load(std::memory_order_acquire);
+        const auto protections = g.protection_changes.load(std::memory_order_acquire);
+        for (; i < found && n < width && bytes < 64 * 1024; ++i) {
+            if (g_preload_stop.load(std::memory_order_relaxed) || preload_budget_reached()) {
                 found = 0;
                 return;
             }
-            bool recheck = false;
-            if (cached.run(pc, epoch, &recheck)) {
-                g_preload_bytes.fetch_add(cached.size(), std::memory_order_relaxed);
-                count(g_counters.preloaded);
-                break;
-            }
-            if (!recheck) break;   // a page was just write-protected: hash the guest bytes again
+            if (lookup_probe(pcs[i])) continue;
+            CachedInstall cached{region};
+            if (!cached.lookup(pcs[i]) || lookup_probe(pcs[i])) continue;
+            if (cached.record.view.header) prepare_region(batch[n], MappedRegion(cached.record), nullptr);
+            else prepare_region(batch[n], region, nullptr);
+            indices[n++] = i;
+            bytes += cached.size();
         }
+        std::size_t installed = 0;
+        for (std::size_t j = 0; j < n;) {
+            TimedExclusive lock(g.map);
+            do {
+                if (g_preload_stop.load(std::memory_order_relaxed) || preload_budget_reached()) {
+                    found = 0;
+                    break;
+                }
+                bool recheck = false;
+                const auto pc = pcs[indices[j]];
+                if (publish_region_locked(batch[j], pc, epoch, nullptr, &recheck, false, protections) &&
+                    batch[j].region->install_seq) {
+                    if (budget) g_preload_bytes.fetch_add(batch[j].region->size, std::memory_order_relaxed);
+                    ++installed;
+                }
+                if (recheck) {
+                    // Re-read the tail individually. Bound retries even
+                    // when the OS keeps rejecting a protection change.
+                    width = 1;
+                    if (indices[j] != retry) i = retry = indices[j];
+                    j = n;
+                    break;
+                }
+                ++j;
+            } while (j < n && !g_guest_spinning.load(std::memory_order_relaxed));
+            if (!found) break;
+        }
+        if (installed) count(g_counters.preloaded, installed);
     }
+}
+
+// While the worker is catching up, bring in a small run of consecutive
+// first-use records on the guest. The demand install is already complete.
+bool preload_following(std::uint64_t base, std::uint64_t pc) {
+    if (!g_preload_active.load(std::memory_order_relaxed) || g_preload_stop.load(std::memory_order_relaxed))
+        return false;
+    if (preload_budget_bytes()) {
+        preload_hint(pc);
+        return false;
+    }
+    try {
+        auto cursor = cache_region_cursor(pc);
+        if (cursor == kCacheCursorEnd) return false;
+        std::uint64_t pcs[kPreloadChunk + 1];
+        const auto n = cache_region_starts(base, cursor, kCacheCursorEnd, pcs, std::size(pcs));
+        if (n <= 1 || pcs[0] != pc || lookup_probe(pcs[1])) return false;
+        // Leave the worker a full chunk of lead time. A hint immediately
+        // after our batch tends to race the guest's very next miss.
+        if (n == std::size(pcs)) preload_hint(pcs[kPreloadChunk]);
+        std::size_t following = std::min(n - 1, kPublishBatch);
+        thread_local TranslatedRegion scratch;
+        preload_entries(pcs + 1, scratch, following);
+    } catch (const std::exception&) {
+        // Speculative. The demand lookup will report any necessary failure.
+    }
+    return true;
 }
 
 std::uint32_t preload_main(void*) {
@@ -2470,7 +2542,9 @@ std::uint32_t preload_main(void*) {
         std::size_t found = 0;
         const std::uint64_t chunk_start = ticks_now();
         try {
-            preload_chunk(base, cursor, job.end, region, found);
+            std::uint64_t pcs[kPreloadChunk];
+            found = cache_region_starts(base, cursor, job.end, pcs, kPreloadChunk);
+            preload_entries(pcs, region, found);
         } catch (const std::exception&) {
             found = 0;   // arena exhausted or similar: guest threads report it if it matters
         }
@@ -2486,7 +2560,10 @@ std::uint32_t preload_main(void*) {
             }
             bool drained = g_preload.busy == 0;
             for (const auto& m : g_preload.modules) drained = drained && m.ranges.empty();
-            if (drained) g_counters.preload_drained_ticks.store(chunk_end, std::memory_order_relaxed);
+            if (drained) {
+                g_preload_active.store(false, std::memory_order_relaxed);
+                g_counters.preload_drained_ticks.store(chunk_end, std::memory_order_relaxed);
+            }
             if (g_preload.stopping && g_preload.busy == 0) g_preload.wake.notify_all();
         }
         g_preload.wake.notify_all();
@@ -2512,6 +2589,7 @@ void module_ready(std::uint64_t base, std::uint64_t sequence) {
         m.sequence = sequence;
         m.ranges.push_back({0, kCacheCursorEnd});
         modules.push_back(std::move(m));
+        g_preload_active.store(true, std::memory_order_relaxed);
         if (g_preload.threads < g_preload.max_threads) {
             ++g_preload.threads;
             start = true;

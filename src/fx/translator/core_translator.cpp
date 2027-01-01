@@ -34,6 +34,8 @@ namespace {
 // t2no<x>, t2entries), wbunsafe (MEASUREMENT ONLY: no write-back flush
 // at fault sites, so faults see stale state), nofaultmap (flush dirty cached
 // registers before fault sites instead of describing them in fault maps),
+// nofaultreuse (keep fault maps but allocate fresh load destinations and
+// materialize vector slot copies before accesses),
 // nocarry (block-local register cache: no entries across merge points),
 // carrydirty (dirty cache entries also cross block edges inside loops; the
 // default carries clean entries only), lru (register-cache victims least
@@ -179,7 +181,8 @@ std::uint32_t codegen_layout_bits() {
            (o.rsb_call ? 256u : 0u) | (o.old_rsb ? 512u : 0u) | (o.no_inline_cache ? 1024u : 0u) |
            (o.inline_cache_one ? 2048u : 0u) | (o.no_wide_switch ? 4096u : 0u) |
            (o.no_whole_switch ? 8192u : 0u) | (o.no_merge_moves ? 16384u : 0u) |
-           (o.no_merge_hosts ? 32768u : 0u) | (o.no_fast_paths ? 65536u : 0u);
+           (o.no_merge_hosts ? 32768u : 0u) | (o.no_fast_paths ? 65536u : 0u) |
+           (dispatch_policy().fault_reuse ? 131072u : 0u);
 }
 
 unsigned codegen_inline_max() { return default_overrides().inline_max; }
@@ -200,12 +203,10 @@ std::uint32_t codegen_tier2_bits() {
 }
 } // namespace core
 
-// The cross-region register convention (translator.hpp). Default: SP, x19,
-// x20, FP, LR and x0 in six host callee-saved registers; SP in rbx, LR in r13,
-// FP in rbp, x0 in r14. x0 is the first argument and the result of nearly
-// every call, so calls and returns pass it without a store and a reload. r12
-// stays a zero-eviction-cost callee-saved pin host for hot non-AAPCS
-// registers such as V8's x28 and loop temporaries.
+// The default convention keeps x0 (argument/result) in r14 and x8 (a
+// frequent temporary across linked exits) in r12. Fast Tier 0 still has
+// r11/r10 for read-only pins in core-only regions. The family fingerprint
+// includes both the guest mask and the assigned hosts, including overrides.
 const RegisterConvention& translator_register_convention() {
     static const RegisterConvention conv = [] {
         RegisterConvention c;
@@ -215,7 +216,7 @@ const RegisterConvention& translator_register_convention() {
         static constexpr Pref kPreferred[] = {{31, 3 /*rbx*/}, {19, 6 /*rsi*/}, {20, 7 /*rdi*/}, {21, 14 /*r14*/},
                                               {22, 12 /*r12*/}, {29, 5 /*rbp*/}, {30, 13 /*r13*/}};
         static constexpr std::uint8_t kHosts[] = {3, 6, 7, 14, 12, 5, 13};
-        std::uint32_t want = (1u << 31) | (1u << 19) | (1u << 20) | (1u << 29) | (1u << 30) | (1u << 0);
+        std::uint32_t want = (1u << 31) | (1u << 19) | (1u << 20) | (1u << 29) | (1u << 30) | (1u << 0) | (1u << 8);
         if (const char* v = std::getenv("TRANSMUTE_FX_CORE"); v && std::string(v).find("noglobals") != std::string::npos)
             want = 0;
         if (const char* v = std::getenv("TRANSMUTE_FX_GLOBALS")) {

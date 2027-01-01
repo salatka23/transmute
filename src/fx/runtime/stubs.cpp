@@ -14,14 +14,14 @@
 //             indirect_live, dispatch_exit_live, host_return (convention)
 //
 // Cross-region register convention (translator.hpp,
-// translator_register_convention): stubs entered from translated code (miss,
-// link, return_to_host, rsb_redispatch, indirect_live, dispatch_exit_live)
-// store the convention registers from their hosts first; stubs that enter
+// translator_register_convention): stubs leaving translated code (miss,
+// link, return_to_host, dispatch_exit_live) store the convention registers
+// from their hosts first. Stubs that enter
 // translated code (enter, indirect hits, host_return) load them. `indirect`
 // is also entered from flushed-state code (thunks, callbacks): it never
 // stores, and its misses (including empty slots) use a non-storing miss.
 // dispatch_exit itself never stores (aborts from helpers, VEH resumes).
-// Without convention registers the *_live stubs are the plain ones.
+// The live lookup keeps the convention registers in place until a true miss.
 //
 // enter frame (rsp after the prolog, 16-byte aligned):
 //   [rsp+0, 32)    shadow space for helpers called by translated code
@@ -178,7 +178,6 @@ void generate_stubs() {
     const bool globals = translator_register_convention().guest_mask != 0;
     const Label start = a.bound_label();
     const Label dispatch_exit = a.new_label();
-    const Label indirect = a.new_label();
     const Label miss = a.new_label();   // flushed state (no stores)
 
     // ---- miss (offset 0): inline lookups and shared static exit tails ------
@@ -202,94 +201,80 @@ void generate_stubs() {
         a.bind(done);
     };
 
-    // ---- refill_live: only the inline L1 probe supplies this contract ------
-    // 28 instructions on a stable shared hit, plus 8 through the inline miss.
-    // Never touch the convention hosts. True misses reach offset zero with
-    // the original PC, even for an unaligned target or an oversized tag.
-    a.align(16);
-    const Label refill_live = a.bound_label();
-    a.test(8, Gp::rcx, 3);
-    a.jcc(Cond::ne, start);
-    a.mov(64, Gp::rdx, Gp::rcx);
-    a.shr(64, Gp::rdx, static_cast<std::uint8_t>(kLookupTagShift));
-    a.mov(32, Gp::r8, Gp::rcx);
-    a.shr(32, Gp::r8, 2);
-    a.xor_(32, Gp::r8, Gp::rdx);
-    a.and_(32, Gp::r8, static_cast<std::int32_t>(kLookupMask));
-    a.mov(64, Gp::r10, ptr(Gp::r15, kLookupTable));
-    a.lea(64, Gp::r10, ptr(Gp::r10, Gp::r8, 8));
-    a.mov(64, Gp::r11, ptr(Gp::r10));
-    a.test(64, Gp::r11, Gp::r11);
-    a.jcc(Cond::e, start);
-    a.mov(64, Gp::r8, Gp::r11);
-    a.shr(64, Gp::r8, 32);
-    a.cmp(64, Gp::rdx, Gp::r8);
-    a.jcc(Cond::ne, start);
-    a.lea(64, Gp::r9, ptr(Gp::r9, Gp::rax, 4));
-    a.xor_(32, Gp::rax, kEmptyKeyXor);
-    a.mov(32, Gp::rdx, Gp::r11);
-    a.lea(64, Gp::r8, x64::rip(start));
-    a.add(64, Gp::rdx, Gp::r8);
-    publish(Gp::rax, Gp::rdx, a.new_label());
-    a.jmp(Gp::rdx);
+    // Shared refill for a live or flushed caller. RCX = PC, R9 = L1,
+    // EAX = slot * 4. Never touch convention hosts on the live path.
+    // The full tag comparison also rejects non-canonical addresses.
+    const auto refill = [&](bool live) {
+        const Label on_miss = live ? start : miss;
+        a.test(8, Gp::rcx, 3);
+        a.jcc(Cond::ne, on_miss);
+        a.mov(64, Gp::rdx, Gp::rcx);
+        a.shr(64, Gp::rdx, static_cast<std::uint8_t>(kLookupTagShift));
+        a.mov(32, Gp::r8, Gp::rcx);
+        a.shr(32, Gp::r8, 2);
+        a.xor_(32, Gp::r8, Gp::rdx);
+        a.and_(32, Gp::r8, static_cast<std::int32_t>(kLookupMask));
+        a.mov(64, Gp::r10, ptr(Gp::r15, kLookupTable));
+        a.lea(64, Gp::r10, ptr(Gp::r10, Gp::r8, 8));
+        a.mov(64, Gp::r11, ptr(Gp::r10));
+        a.test(64, Gp::r11, Gp::r11);
+        a.jcc(Cond::e, on_miss);
+        a.mov(64, Gp::r8, Gp::r11);
+        a.shr(64, Gp::r8, 32);
+        a.cmp(64, Gp::rdx, Gp::r8);
+        a.jcc(Cond::ne, on_miss);
+        a.mov(32, Gp::rdx, Gp::r11);
+        a.lea(64, Gp::r8, x64::rip(start));
+        a.add(64, Gp::rdx, Gp::r8);
+        const auto done = a.new_label();
+        if (!live) {
+            a.test(64, Gp::r9, Gp::r9);
+            a.jcc_short(Cond::e, done);
+        }
+        a.lea(64, Gp::r9, ptr(Gp::r9, Gp::rax, 4));
+        a.xor_(32, Gp::rax, kEmptyKeyXor);
+        publish(Gp::rax, Gp::rdx, done);
+        if (!live) load_globals(a);
+        a.jmp(Gp::rdx);
+    };
 
-    // ---- indirect ----------------------------------------------------------
-    a.align(16);
-    const auto indirect_offset = a.size();
-    a.bind(indirect);
-    a.mov(64, Gp::rax, ptr(Gp::r15, kPc));
-    a.test(8, Gp::rax, 3);
-    a.jcc(Cond::ne, miss);
-    a.mov(64, Gp::r8, Gp::rax);                                           // r8 = guest pc
-    a.mov(64, Gp::rcx, Gp::rax);
-    a.shr(64, Gp::rax, static_cast<std::uint8_t>(kLookupTagShift));
-    a.shr(64, Gp::rcx, 2);
-    a.xor_(32, Gp::rcx, Gp::rax);
-    a.and_(32, Gp::rcx, static_cast<std::int32_t>(kLookupMask));
-    a.mov(64, Gp::r10, ptr(Gp::r15, kLookupTable));
-    a.lea(64, Gp::r10, ptr(Gp::r10, Gp::rcx, 8));                         // r10 = &g_table[main_idx]
-    a.mov(64, Gp::r11, ptr(Gp::r10));                                     // r11 = entry
-    a.test(64, Gp::r11, Gp::r11);   // an empty slot would "hit" offset 0, which stores rcx and the globals
-    a.jcc(Cond::e, miss);
-    a.mov(64, Gp::rcx, Gp::r11);
-    a.shr(64, Gp::rcx, 32);
-    a.cmp(64, Gp::rax, Gp::rcx);
-    a.jcc(Cond::ne, miss);
-    a.mov(32, Gp::rax, Gp::r11);
-    a.lea(64, Gp::rcx, x64::rip(start));
-    a.add(64, Gp::rax, Gp::rcx);                                          // rax = host entry
-    // Populate this thread's L1 fast_lookup slot (lock-free, linearizable with lookup_remove).
-    {
-        const Label done_fill = a.new_label();
+    // Thunks and callbacks enter with flushed state. Probe the thread's
+    // slot first, just like translated BR. A colliding shared slot cannot
+    // displace this entry, and invalidation scrubs both before reuse.
+    const auto no_table = a.new_label();
+    const auto probe = [&](Label slow, bool live) {
+        a.mov(64, Gp::rcx, ptr(Gp::r15, kPc));
         a.mov(64, Gp::r9, ptr(Gp::r15, kFastLookup));
         a.test(64, Gp::r9, Gp::r9);
-        a.jcc_short(Cond::e, done_fill);
-        a.mov(32, Gp::rcx, Gp::r8);
-        a.shr(32, Gp::rcx, static_cast<std::uint8_t>(kFastLookupBits));
-        a.xor_(32, Gp::rcx, Gp::r8);
-        a.and_(32, Gp::rcx, static_cast<std::int32_t>(kFastLookupMask4));
-        a.lea(64, Gp::r9, ptr(Gp::r9, Gp::rcx, 4));
-        // Flushed callers (including import thunks) arrive without an
-        // inline probe. A matching slot needs no locked republication.
-        // Jump to the freshly validated shared entry in RAX either way.
-        a.cmp(64, Gp::r8, ptr(Gp::r9));
-        a.jcc_short(Cond::e, done_fill);
-        a.mov(32, Gp::rdx, Gp::rcx);
-        a.xor_(32, Gp::rdx, kEmptyKeyXor);                                 // fast_lookup_empty(slot)
-        a.mov(64, Gp::rcx, Gp::r8);
-        publish(Gp::rdx, Gp::rax, done_fill);
-    }
-    load_globals(a);   // rax is not a convention host
-    a.jmp(Gp::rax);
+        if (live) a.jcc(Cond::e, no_table);
+        else a.jcc_short(Cond::e, slow);
+        a.mov(32, Gp::rax, Gp::rcx);
+        a.shr(32, Gp::rax, kFastLookupBits);
+        a.xor_(32, Gp::rax, Gp::rcx);
+        a.and_(32, Gp::rax, kFastLookupMask4);
+        a.cmp(64, Gp::rcx, ptr(Gp::r9, Gp::rax, 4));
+        a.jcc_short(Cond::ne, slow);
+        if (!live) load_globals(a);
+        a.jmp(ptr(Gp::r9, Gp::rax, 4, 8));
+    };
+    a.align(16);
+    const auto indirect_offset = a.size();
+    const auto indirect = a.bound_label();
+    const auto refill_flushed = a.new_label();
+    probe(refill_flushed, false);
+    a.bind(refill_flushed);
+    refill(false);
 
-    // ---- indirect_live: from translated code ---------------------------------
-    std::size_t indirect_live_offset = indirect_offset;
-    if (globals) {
-        a.align(16);
-        indirect_live_offset = a.size();
-        store_globals(a);
-        a.jmp(indirect);
-    }
+    a.align(16);
+    const auto indirect_live = a.bound_label();
+    const auto indirect_live_offset = a.size();
+    const auto refill_live = a.new_label();
+    probe(refill_live, true);
+    a.bind(refill_live);
+    refill(true);
+    a.bind(no_table);
+    store_globals(a);
+    a.jmp(indirect);
 
     // ---- table shadows (runtime.hpp): rcx = target, rdx = index ----------------
     // miss: an empty slot (or another table's BR switching this thread's shadow).
@@ -300,12 +285,11 @@ void generate_stubs() {
     store_globals(a);
     a.mov(32, ptr(Gp::r15, kExitReason), static_cast<std::int32_t>(ExitReason::table_shadow));
     a.jmp(dispatch_exit);
-    // lookup: a slot that holds another target; rcx takes the lookup.
+    // lookup: a slot that holds another target; keep convention hosts live.
     a.align(16);
     const auto shadow_lookup_offset = a.size();
     a.mov(64, ptr(Gp::r15, kPc), Gp::rcx);
-    store_globals(a);
-    a.jmp(indirect);
+    a.jmp(indirect_live);
 
     // ---- rsb_push (helper_rsb_push): rdx = guest return pc, r8 = host continuation --
     // Entered by call from translated code (TRANSMUTE_FX_CORE=rsbcall); keeps
@@ -349,10 +333,13 @@ void generate_stubs() {
     // ---- rsb_redispatch ----------------------------------------------------
     a.align(16);
     const auto rsb_offset = a.size();
-    store_globals(a);   // entered by translated RET (or a host return that loaded them)
-    a.mov(64, Gp::rax, ptr(Gp::r15, x_disp(30)));
+    const auto& conv = translator_register_convention();
+    if (conv.guest_mask & (1u << 30))
+        a.mov(64, Gp::rax, x64::gp(static_cast<unsigned>(conv.host[30])));
+    else
+        a.mov(64, Gp::rax, ptr(Gp::r15, x_disp(30)));
     a.mov(64, ptr(Gp::r15, kPc), Gp::rax);
-    a.jmp(indirect);
+    a.jmp(indirect_live);
 
     // ---- abort_to_dispatcher(ctx) -----------------------------------------
     a.align(16);
@@ -394,11 +381,10 @@ void generate_stubs() {
         a.ldmxcsr(ptr(Gp::rsp, kHostMxcsr));
         a.bind(same);
     }
-    a.mov(64, Gp::rax, ptr(Gp::rsp, kOldHostRsp));
-    a.mov(64, ptr(Gp::r15, kHostRsp), Gp::rax);
+    a.mov(64, Gp::rcx, ptr(Gp::rsp, kOldHostRsp));
+    a.mov(64, ptr(Gp::r15, kHostRsp), Gp::rcx);
     for (unsigned i = 0; i < 10; ++i)
         a.movdqa(x64::xmm(6 + i), ptr(Gp::rsp, kXmmSave + 16 * static_cast<std::int32_t>(i)));
-    a.mov(32, Gp::rax, ptr(Gp::rsp, kGuestMxcsr));
     a.add(64, Gp::rsp, kFrameSize);
     for (int i = 7; i >= 0; --i) a.pop(kSaved[i]);
     a.ret();

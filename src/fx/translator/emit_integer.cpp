@@ -478,15 +478,19 @@ bool fold_address(const Plan& plan, std::int32_t index, Inst& access) {
     const bool uses = m.rd == a.rd || (pair && m.ra == a.rd);
     if (m.mem == MemOp::store && uses) return false;   // the stored value is the address itself
     const bool self = m.mem != MemOp::store && uses;   // the load rewrites Xd
-    // ADD/SUB Xd, Xn, #imm feeding LDR/STR [xBase, Xd] (e.g. V8 FixedArray load):
-    // fold into [xBase + Xn + imm] when Xd is overwritten or dead after.
-    if (!pair && m.mode == AddrMode::reg && a.kind == Kind::add_sub_imm && m.rm == a.rd && m.rn != a.rd &&
-        m.shift == 3 && m.amount == 0 && m.imm == 0 && a.rn != 31) {
+    // Distribute the displacement into either side of a SIB address. On the
+    // index side it scales too, but cannot cross a truncating W extension.
+    if (!pair && m.mode == AddrMode::reg && a.kind == Kind::add_sub_imm && m.rn != m.rm) {
         const auto imm = a.op ? -a.imm : a.imm;
-        if (imm != static_cast<std::int32_t>(imm)) return false;
         access = m;
-        access.rm = a.rn;
-        access.imm = imm;
+        if (m.rn == a.rd) {
+            access.rn = a.rn;
+            access.imm += imm;
+        } else if (m.rm == a.rd && (m.shift == 3 || m.shift == 7) && a.rn != 31) {
+            access.rm = a.rn;
+            access.imm += imm * (1LL << m.amount);
+        } else return false;
+        if (access.imm != static_cast<std::int32_t>(access.imm)) return false;
         return self || dead_after(plan, index + 1, a.rd);
     }
     if (m.mode != AddrMode::offset || m.rn != a.rd) return false;
@@ -812,7 +816,13 @@ unsigned RegionEmitter::emit_core(const PlanInst& pi) {
     case Kind::branch_link_reg: e_call(pi); return 1;
     case Kind::branch_cond: finish_compare(); e_branch_cond(pi); return 1;
     case Kind::compare_branch: e_compare_branch(pi); return 1;
-    case Kind::test_branch: e_test_branch(pi); return 1;
+    case Kind::test_branch:
+        // A folded load tested just this bit at the original memory width.
+        // Keep the branch separate so its normal cache/edge handling runs.
+        if (!pi.leader && zf_inst_ == index_ - 1 && zf_guest_ == d.rd && zf_bits_ == 1) {
+            cond_branch(d.op ? Cond::ne : Cond::e, pi.taken, static_cast<std::uint64_t>(d.imm), pi.fall, pi.pc + 4);
+        } else e_test_branch(pi);
+        return 1;
     case Kind::branch_reg:
     case Kind::ret: e_indirect(pi); return 1;
     case Kind::brk:
@@ -888,6 +898,7 @@ RegionEmitter::Val RegionEmitter::extended(unsigned rm, unsigned option, unsigne
     // UXTW/SXTW of a value its producer already extended: the register itself.
     if (src_bits == 32 && isel_on(isel_no_zext) && (ext_facts(plan_, index_, rm) & (sign ? ext_sign32 : ext_zero32)))
         return m;
+    if (src_bits < 32 && already_narrow(rm, src_bits - (sign ? 1u : 0u))) return m;
     const Gp mr = m.is_reg() ? m.r : cached_gpr(m.g);
     const auto t = alloc();
     if (mr != Gp::none) {
@@ -1632,11 +1643,22 @@ void RegionEmitter::e_bitfield(const Inst& d) {
         const unsigned pos = s >= r ? 0 : bits - r;
         const unsigned len = s >= r ? s - r + 1 : s + 1;
         const unsigned src_lsb = s >= r ? r : 0;
+        if (len == bits) {
+            load(bits, dst(d.rd), nv);
+            return;
+        }
         const auto dd = dst_rmw(d.rd);
-        if (pos == 0 && src_lsb == 0 && (len == 8 || len == 16) && !nv.is_zero()) {
-            const auto nr = in_reg(nv);
-            a_.mov(len, dd, nr);   // partial register write keeps the other bits
-            if (bits == 32) a_.mov(32, dd, dd);
+        const bool slot = nv.is_mem() && !(src_lsb & 7) && isel_on(isel_no_srcreg) && cached_gpr(d.rn) == Gp::none;
+        if (pos == 0 && (src_lsb == 0 || slot) && (len == 8 || len == 16) && !nv.is_zero()) {
+            // Partial write keeps the other bits. A byte-aligned BFXIL
+            // source in a context slot needs no shift or temporary.
+            if (slot) {
+                auto m = gmem(d.rn);
+                m.disp += static_cast<std::int32_t>(src_lsb / 8);
+                a_.mov(len, dd, m);
+            } else a_.mov(len, dd, in_reg(nv));
+            if (bits == 32 && !(isel_on(isel_no_zext) && (ext_facts(plan_, index_, d.rd) & ext_zero32)))
+                a_.mov(32, dd, dd);
             return;
         }
         prepare_clobber();
@@ -1658,6 +1680,14 @@ void RegionEmitter::e_bitfield(const Inst& d) {
         return;
     }
     const bool sign = d.op == 0;
+    // UXTB/H/W and SXTW of an already extended value, including in-place
+    // aliases. Only omit a W write when the high half is also known zero.
+    if (r == 0 && d.rn < 31 && isel_on(isel_no_zext) &&
+        ((s == 31 && (ext_facts(plan_, index_, d.rn) & (sign && d.sf ? ext_sign32 : ext_zero32))) ||
+         (!sign && (s == 7 || s == 15) && already_narrow(d.rn, s + 1)))) {
+        if (d.rd != d.rn) load(bits, dst(d.rd), val(d.rn));
+        return;
+    }
     const auto dd = dst(d.rd);
     const auto nv = resolve(val(d.rn));   // a cached source needs no copy
     if (nv.is_zero()) {
@@ -1666,11 +1696,33 @@ void RegionEmitter::e_bitfield(const Inst& d) {
     }
     Gp n = nv.r;
     if (!nv.is_reg()) {
+        // A byte-aligned field in a context slot is already addressable.
+        // Never bypass a dirty cache entry (including with nosrcreg).
+        if (s >= r && isel_on(isel_no_srcreg) && cached_gpr(d.rn) == Gp::none) {
+            const auto len = s - r + 1;
+            if ((r & 7) == 0 && (len == 8 || len == 16 || len == 32)) {
+                auto m = gmem(d.rn);
+                m.disp += static_cast<std::int32_t>(r / 8);
+                if (sign && len < bits) a_.movsx(bits, dd, m, len);
+                else if (len == 32) a_.mov(32, dd, m);
+                else a_.movzx(32, dd, m, len);
+                return;
+            }
+            if (!sign && r && s + 1 < bits && cpu_features().bmi1 && !keep_flags()) {
+                prepare_clobber();
+                a_.mov_imm(dd, (len << 8) | r);
+                // BEXTR dd, [slot], dd: copy, shift and mask in two instructions.
+                a_.vex_rm({0, 2, 0xf7, d.sf}, false, x64::id(dd), x64::id(dd), gmem(d.rn));
+                return;
+            }
+        }
         load(64, dd, nv);
         n = dd;
     }
     const bool had_keep = keep_flags();
     if (s >= r) field_extract(bits, dd, n, r, s - r + 1, sign);
+    else if (!sign && s < 32 && already_narrow(d.rn, s + 1))
+        shift_imm(Shift::shl, bits, dd, n, bits - r);
     else field_insert_zero(bits, dd, n, bits - r, s + 1, sign);
     if (d.rd != 31 && !had_keep && !flags_saved_) {
         bool sets_zf = false;
@@ -1733,10 +1785,8 @@ void RegionEmitter::e_extr(const Inst& d) {
         a_.shrd(bits, dd, n, static_cast<std::uint8_t>(lsb));
         return;
     }
-    const auto t = alloc();
-    a_.mov(bits, t, m);
-    a_.shrd(bits, t, n, static_cast<std::uint8_t>(lsb));
-    a_.mov(bits, dd, t);
+    // Xd is the high half. Shift it left and fill from the low half.
+    a_.shld(bits, dd, m, static_cast<std::uint8_t>(bits - lsb));
 }
 
 // ---- data processing (register) -----------------------------------------------
@@ -2566,6 +2616,24 @@ unsigned RegionEmitter::e_csel(const Inst& d) {
         }
         return 1;
     }
+    // Once NZCV dies, CF can be consumed destructively. After SUB, CF is
+    // borrow, whereas after ADD it is carry. Leave fused CCMP readers alone.
+    if (!live_out_ && bool_reader_ < 0 && !flags_saved_ && isel_on(isel_no_srcreg) &&
+        ((flags_ == FlagsState::host_sub && d.cond == 2) || (flags_ == FlagsState::host_add && d.cond == 3))) {
+        if (d.op == 2 && n.is_zero() && m.is_zero()) {
+            const auto dd = dst(d.rd);
+            a_.sbb(bits, dd, dd);   // CSETM: -CF
+            flags_ = FlagsState::ctx;
+            return 1;
+        }
+        if (d.op == 1 && d.rn == d.rm && !n.is_zero()) {
+            const auto dd = dst(d.rd);
+            load(64, dd, n);   // ADC r32 also clears the upper half
+            a_.alu(Alu::adc, bits, dd, 0);
+            flags_ = FlagsState::ctx;
+            return 1;
+        }
+    }
     if (d.op == 2 && n.is_zero() && m.is_zero() && !pair) {   // CSETM
         const auto dd = dst(d.rd);
         const auto t = alloc();
@@ -3036,26 +3104,24 @@ unsigned RegionEmitter::e_dp1(const PlanInst& pi) {
     const auto& cpu = cpu_features();
     switch (d.op) {
     case dp1_rev:
-        load(bits, dd, nv);
+        load(64, dd, nv);   // BSWAP r32 itself clears the high half
         a_.bswap(bits, dd);
         return 1;
-    case dp1_rev32:   // 64-bit only
-        load(64, dd, nv);
-        a_.bswap(64, dd);
-        if (cpu.bmi2) a_.rorx(64, dd, dd, 32);
-        else { prepare_clobber(); a_.ror(64, dd, 32); }
-        return 1;
+    case dp1_rev32:   // X: swap bytes in each word
     case dp1_rev16:
-        if (bits == 32) {
-            load(32, dd, nv);
-            a_.bswap(32, dd);
-            if (cpu.bmi2) a_.rorx(32, dd, dd, 16);
-            else { prepare_clobber(); a_.ror(32, dd, 16); }
+        if (d.op == dp1_rev32 || bits == 32) {
+            // Rotating by half the width commutes with BSWAP. RORX
+            // supplies the copy into a distinct destination for free.
+            if (nv.is_zero()) { zero(dd); return 1; }
+            const auto src = resolve(nv);
+            if (!src.is_reg()) load(64, dd, src);
+            shift_imm(Shift::ror, bits, dd, src.is_reg() ? src.r : dd, bits / 2);
+            a_.bswap(bits, dd);
             return 1;
         }
         {
             prepare_clobber();
-            const auto t = alloc(), u = alloc(), k = alloc();
+            const auto t = dd, u = alloc(), k = alloc();
             mov_literal(k, 0x00ff00ff00ff00ffULL);
             load(64, t, nv);
             a_.mov(64, u, t);
@@ -3064,7 +3130,6 @@ unsigned RegionEmitter::e_dp1(const PlanInst& pi) {
             a_.and_(64, t, k);
             a_.shl(64, t, 8);
             a_.or_(64, t, u);
-            a_.mov(64, dd, t);
         }
         return 1;
     case dp1_clz: {
@@ -3105,9 +3170,10 @@ unsigned RegionEmitter::e_dp1(const PlanInst& pi) {
             return consumed;
         }
         prepare_clobber();
-        const auto t = alloc(), u = alloc();
-        if (in_place_nr != Gp::none) a_.mov(bits, t, in_place_nr);
-        else load(bits, t, nv);
+        const auto t = dd, u = alloc();
+        if (in_place_nr != Gp::none) {
+            if (t != in_place_nr) a_.mov(bits, t, in_place_nr);
+        } else load(64, t, nv);
         a_.bswap(bits, t);
         struct Step { unsigned k; std::uint64_t mask; };
         static constexpr Step steps[3] = {{4, 0x0f0f0f0f0f0f0f0fULL}, {2, 0x3333333333333333ULL}, {1, 0x5555555555555555ULL}};
@@ -3130,7 +3196,6 @@ unsigned RegionEmitter::e_dp1(const PlanInst& pi) {
                 a_.lea(bits, t, ptr(u, t, 1u << s.k));
             }
         }
-        a_.mov(bits, dd, t);
         return consumed;
     }
     }
@@ -3151,21 +3216,26 @@ void RegionEmitter::e_dp2(const Inst& d) {
         prepare_clobber();
         const auto dv = in_reg(mv);
         const auto done = a_.new_label();
-        a_.xor_(32, Gp::rax, Gp::rax);
-        a_.test(bits, dv, dv);
-        a_.jcc_short(Cond::e, done);
-        load(bits, Gp::rax, nv);
         if (d.op == dp2_sdiv) {
+            // The only divisors that can trap IDIV are 0 and -1. One
+            // unsigned range check covers both, including INT_MIN / -1.
             const auto do_div = a_.new_label();
-            a_.cmp(bits, dv, -1);
-            a_.jcc_short(Cond::ne, do_div);
-            a_.neg(bits, Gp::rax);   // x / -1 = -x (INT_MIN / -1 = INT_MIN)
+            load(bits, Gp::rax, nv);
+            a_.lea(bits, Gp::rdx, ptr(dv, 1));
+            a_.cmp(bits, Gp::rdx, 1);
+            a_.jcc_short(Cond::a, do_div);
+            a_.neg(bits, Gp::rax);
+            a_.and_(bits, Gp::rax, dv);   // -n & 0 = 0, -n & -1 = -n
             a_.jmp_short(done);
             a_.bind(do_div);
             if (bits == 64) a_.cqo();
             else a_.cdq();
             a_.idiv(bits, dv);
         } else {
+            a_.xor_(32, Gp::rax, Gp::rax);
+            a_.test(bits, dv, dv);
+            a_.jcc_short(Cond::e, done);
+            load(bits, Gp::rax, nv);
             a_.xor_(32, Gp::rdx, Gp::rdx);
             a_.div(bits, dv);
         }
@@ -3263,6 +3333,56 @@ void RegionEmitter::e_dp3(const Inst& d) {
     const bool zext_on = widen && isel_on(isel_no_zext);
     const bool known_n = zext_on && (ext_facts(plan_, index_, d.rn) & want) != 0;
     const bool known_m = zext_on && (ext_facts(plan_, index_, d.rm) & want) != 0;
+    // Include the addend and the sign of the product when selecting an
+    // immediate multiply. Widening forms use the low *word* of each source,
+    // even if the known constant was constructed with X instructions.
+    if (isel_on(isel_no_fold) && d.rd < 31) {
+        const auto operand = [&](std::uint64_t x) -> std::uint64_t {
+            if (!widen) return x & ones(bits);
+            if (sign) return static_cast<std::uint64_t>(static_cast<std::int32_t>(x));
+            return static_cast<std::uint32_t>(x);
+        };
+        std::uint64_t nval = 0, mval = 0;
+        const bool nc = known_constant(plan_, index_, d.rn, nval);
+        const bool mc = known_constant(plan_, index_, d.rm, mval);
+        if (nc || mc) {
+            const auto factor = operand(mc ? mval : nval);
+            const auto k = ((sub ? 0 - factor : factor) * (nc && mc ? operand(nval) : 1)) & ones(mbits);
+            if (k == 0) {
+                load(mbits, dst(d.rd), av);
+                return;
+            }
+            if (nc && mc) {
+                if (av.is_zero()) {
+                    mov_literal(dst(d.rd), k);
+                    return;
+                }
+                if (fits_imm32(k, mbits)) {
+                    const auto base = in_reg(av);
+                    a_.lea(mbits, dst(d.rd), ptr(base, static_cast<std::int32_t>(k)));
+                    return;
+                }
+            } else if (fits_imm32(k, mbits)) {
+                const bool scale = k == 1 || k == 2 || k == 4 || k == 8;
+                const bool self_add = k == 3 || k == 5 || k == 9;
+                if (scale || self_add || !keep_flags()) {
+                    if (!scale && !self_add) prepare_clobber();
+                    const auto& v = mc ? nv : mv;
+                    const auto src = widen && !(mc ? known_n : known_m) ? widen_operand(v) : in_reg(v);
+                    if (scale) {
+                        add_value(mbits, dst(d.rd), av, Val{Val::K::reg, src, 0}, std::countr_zero(k));
+                        return;
+                    }
+                    // Ra must still be readable after the multiply.
+                    const auto prod = av.is_zero() ? dst(d.rd) : alloc();
+                    if (self_add) a_.lea(mbits, prod, ptr(src, src, static_cast<unsigned>(k - 1)));
+                    else a_.imul(mbits, prod, src, static_cast<std::int32_t>(k));
+                    if (!av.is_zero()) add_value(mbits, dst(d.rd), av, Val{Val::K::reg, prod, 0}, 0);
+                    return;
+                }
+            }
+        }
+    }
     if (keep_flags() && cpu.bmi2 && !(widen && sign)) {
         take(Gp::rdx);
         if (widen) {
@@ -3292,33 +3412,6 @@ void RegionEmitter::e_dp3(const Inst& d) {
             // MUL Xd/Wd, Xn/Wn, Xm/Wm: emit directly into destination (1 insn
             // in-place, 2 insns otherwise, 0 extra scratch GPRs).
             if (d.rd == 31) return;
-            // Known-constant multiplier (e.g. Owen-scrambling hash constants):
-            // 3-operand imul dst, src, imm32 eliminates memory loads & extra mov.
-            if (isel_on(isel_no_fold)) {
-                std::uint64_t cval = 0;
-                unsigned base_g = d.rn;
-                bool have_const = known_constant(plan_, index_, d.rm, cval);
-                if (!have_const && known_constant(plan_, index_, d.rn, cval)) {
-                    have_const = true;
-                    base_g = d.rm;
-                }
-                if (have_const) {
-                    const auto kval = cval & ones(bits);
-                    if (fits_imm32(kval, bits)) {
-                        const auto bv = val(base_g);
-                        const auto i32 = static_cast<std::int32_t>(static_cast<std::uint32_t>(kval));
-                        const Gp br = bv.is_reg() ? bv.r : (bv.is_mem() ? borrow_gpr(bv.g) : Gp::none);
-                        const auto dd = dst(d.rd);
-                        if (br != Gp::none) {
-                            a_.imul(bits, dd, br, i32);
-                        } else {
-                            load(bits, dd, bv);
-                            a_.imul(bits, dd, dd, i32);
-                        }
-                        return;
-                    }
-                }
-            }
             if (pinned(d.rd)) {
                 const auto dd = pin(d.rd);
                 note_write(d.rd);

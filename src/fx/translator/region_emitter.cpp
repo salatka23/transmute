@@ -50,6 +50,7 @@ DispatchPolicy::DispatchPolicy(std::string_view knobs, bool runtime)
         else if (token == "noliverefill") live_refill = false;
         else if (token == "noedgecmp") fuse_compare = false;
         else if (token == "noloophoist") loop_hoist = false;
+        else if (token == "nofaultreuse") fault_reuse = false;
         else if (token == "adaptiveic") adaptive_ic = true;
         else if (token.size() > 4 && token.starts_with("ic") && token[2] >= '0' && token[2] <= '2' && token[3] == '@') {
             // External profiles can supply e.g. ic0@140001234,ic1@140002abc.
@@ -723,8 +724,8 @@ Gp RegionEmitter::dst(unsigned index, bool sp) {
     return t;
 }
 
-// A core instruction that overwrites guest `index` and cannot fault or branch
-// writes the result into the host register that caches the old value. Pure
+// A core instruction can write its result into the host register that
+// caches the old value when it stays recoverable until the write. Pure
 // non-faulting ALU ops (ADD/SUB/AND/ORR/EOR) also reuse the destination host
 // in place when reading it (e.g. `ORR x6, x28, x6` -> `or r9, r11`) and may
 // reuse rcx/rdx since they never take() fixed scratch registers. The guest
@@ -732,17 +733,27 @@ Gp RegionEmitter::dst(unsigned index, bool sp) {
 // TRANSMUTE_FX_CORE=nogprreuse: a fresh register each time.
 Gp RegionEmitter::reusable_gpr(unsigned index) const {
     if (!codegen_on(knob_no_gpr_reuse) || family_mode_ || !cur_ || !may_cache() || folded_access_) return Gp::none;
-    if (cur_->may_fault || cur_->conservative_writes || cur_->flow != Flow::normal || cur_->inst.kind == Kind::unknown)
+    if (cur_->conservative_writes || cur_->flow != Flow::normal || cur_->inst.kind == Kind::unknown)
         return Gp::none;
     const auto k = cur_->inst.kind;
+    const auto h = gc_.host[index];
+    if (h < 0 || galias_of_[h]) return Gp::none;
+    if (cur_->may_fault) {
+        // A single x64 load commits its destination only on success, even
+        // when that register is also the address. Base writeback follows the
+        // access. Leave the old cache entry in the fault map until then.
+        // A pair can still fault after the first destination has changed.
+        if (!fault_reuse_ || (k != Kind::load_store && k != Kind::load_literal))
+            return Gp::none;
+        return x64::gp(static_cast<unsigned>(h));
+    }
     const bool rmw_alu = k == Kind::add_sub_imm || k == Kind::add_sub_shift || k == Kind::add_sub_ext ||
                          k == Kind::logic_imm || k == Kind::logic_shift;
     if (((cur_->reads >> index) & 1u) && !rmw_alu) return Gp::none;
-    const auto h = gc_.host[index];
     const bool ok_host = (h >= 8 && h <= 12) || h == 14 || (rmw_alu && (h == 1 || h == 2 || (h == 0 && !keep_flags())));
     if (!ok_host) return Gp::none;
     const auto r = x64::gp(static_cast<unsigned>(h));
-    if (!is_free(r) || galias_of_[static_cast<unsigned>(h)] != 0) return Gp::none;
+    if (!is_free(r)) return Gp::none;
     return r;
 }
 
@@ -1468,7 +1479,9 @@ std::uint16_t RegionEmitter::dirty_map() {
     if (simple && last_dm_valid_ && last_dm_ctx_ == ctx_override && last_dm_gc_dirty_ == gc_.dirty &&
         last_dm_vc_dirty_ == vc_.dirty && last_dm_gc_gen_ == gc_.gen && last_dm_vc_gen_ == vc_.gen)
         return last_dm_result_;
-    PinnedRegister regs[128];
+    // At most one context override and one dirty owner or alias per
+    // architectural register. FaultSite::map indexes maps, not registers.
+    PinnedRegister regs[2 * (32 + 32)];
     unsigned n = 0;
     for (auto m = ctx_override; m; m &= m - 1) {
         const auto b = static_cast<unsigned>(std::countr_zero(m));
@@ -2903,7 +2916,19 @@ void RegionEmitter::emit_instruction(std::int32_t index) {
         }
     }
     if (pi.flow != Flow::normal) alias_forget_knowledge();
-    if (slot_alias_count_ != 0 && (pi.may_fault || pi.conservative_writes || pi.flow != Flow::normal)) slot_aliases_all();
+    if (slot_alias_count_ != 0 && (pi.may_fault || pi.conservative_writes || pi.flow != Flow::normal)) {
+        // A fault map cannot point at another guest's context slot. Promote
+        // such copies to ordinary dirty XMM entries while there is space.
+        // They are cache entries, not operands reserved by this instruction.
+        if (fault_reuse_ && pi.flow == Flow::normal && !pi.conservative_writes && may_cache()) {
+            for (unsigned v = 0; v < 32 && slot_alias_count_ && (free_xmm_ & ~vc_.mask); ++v) {
+                if (vslot_alias_[v] < 0) continue;
+                const auto x = read_vec(v);
+                free_xmm_ |= 1u << x64::id(x);
+            }
+        }
+        slot_aliases_all();
+    }
     if ((pi.flow == Flow::jump || pi.flow == Flow::cond) && pi.table < 0) record_edges(index);   // tier 2, pass 1
     // Calls, returns, traps and interpret exits leave the region: store the
     // dirty cache. Branches inside loops handle it per edge (dirty entries
@@ -3217,6 +3242,7 @@ void RegionEmitter::run() {
     set_lent(0);
     fault_flush_ = plan_.wb_fault_flush;
     fault_maps_ = write_back_ && plan_.fault_maps;
+    fault_reuse_ = fault_maps_ && fault_flush_ && dispatch_.fault_reuse;
     const bool reuse_tier2 = reuse_pass1 && s_.pass1_dead_on == dead_on_ &&
                              s_.pass1_fault_maps == fault_maps_ && s_.pass1_fault_flush == fault_flush_;
     if (!reuse_tier2) {
@@ -3575,11 +3601,12 @@ x64::Xmm RegionEmitter::write_vec(unsigned index) {
         // read_vec/vsrc operands may alias a destination of the same guest
         // register, just like a pinned destination. Reserving that host here
         // avoids evicting another live vector just to hold the new result.
-        // A faulting instruction must instead keep its old value intact.
+        // A faulting load must still describe the old XMM value at the
+        // access. end_instruction replaces that entry after fault_close().
         const auto h = static_cast<unsigned>(vc_.host[index]);
         x = x64::xmm(h);
         free_xmm_ &= ~(1u << h);
-        cache_drop_guest(vc_, index);
+        if (!cur_->may_fault) cache_drop_guest(vc_, index);
     } else {
         x = alloc_vec_for(index);
     }

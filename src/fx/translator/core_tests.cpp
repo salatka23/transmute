@@ -12,6 +12,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -504,6 +505,83 @@ FX_TEST(core_loop_invariant_pin_hoisted_across_calls) {
     auto ctx = r.context(96999);
     ctx.x[12] = r.program_base() + 14 * 4;
     FX_CHECK(r.run(prog, ctx, "hoisted_loop_pins"));
+}
+
+FX_TEST(core_interrupt_checks_secondary_returns) {
+    using namespace a64;
+    DiffRunner r;
+    const auto base = r.program_base();
+    auto* program = reinterpret_cast<std::uint32_t*>(base);
+    // The early return is initially accessible only from the checked root.
+    // The second return is a public continuation, even on a forward-only CFG.
+    program[0] = cbz(true, false, 2, 0);
+    program[1] = ret();
+    program[2] = blr(12);
+    program[3] = ret();
+    const BufferCode code(base, base + 16);
+    x64::Assembler poll;
+    poll.cmp(32, x64::ptr(x64::Gp::r15, ctx_disp(offsetof(GuestContext, interrupt_pending))), 0);
+    const auto count = [&](bool enabled) {
+        TranslateOptions options;
+        options.interrupt_checks = enabled;
+        const auto t = translate_region(base, code, options);
+        const auto& bytes = poll.bytes();
+        unsigned checks = 0;
+        const auto end = t.code.begin() + t.stats.hot_bytes;
+        for (auto i = t.code.begin(); (i = std::search(i, end, bytes.begin(), bytes.end())) != end; ++i) ++checks;
+        return checks;
+    };
+    const auto& o = core::default_plan_overrides();
+    const bool hw = !core::codegen_on(core::knob_hw_rsb) && !o.old_layout && !o.old_rsb && !o.rsb_call;
+    FX_CHECK_EQ(count(true), hw ? 1u : 2u);
+    FX_CHECK_EQ(count(false), 0u);
+    program[3] = cbz(true, true, -2, 1);   // secondary can now reach both RETs
+    const BufferCode joined(base, base + 20);
+    program[4] = ret();
+    core::Plan plan;
+    core::build_plan(base, joined, {}, o, plan);
+    FX_REQUIRE(plan.find(base + 4) >= 0);
+    FX_CHECK(plan.insts[plan.find(base + 4)].return_poll);
+    if (hw) return;
+    // Enter through the continuation directly, with an interrupt already
+    // pending. The backward edge reaches the shared RET without a root poll.
+    FX_REQUIRE(r.machine.entry_for(base, joined) != nullptr);
+    auto ctx = r.context(96995);
+    ctx.pc = base + 12;
+    ctx.x[1] = 1;
+    ctx.x[30] = kReturnToHostPc;
+    ctx.interrupt_pending = 1;
+    const auto res = r.machine.run(ctx, joined, kReturnToHostPc);
+    FX_CHECK(res.ok);
+    FX_CHECK_EQ(res.interrupts, 1u);
+}
+
+FX_TEST(core_rsb_reused_call_slot_updates_top) {
+    using namespace a64;
+    const auto& o = core::default_plan_overrides();
+    if (!core::codegen_on(core::knob_hw_rsb) || o.old_layout || o.old_rsb || o.rsb_call) return;
+    DiffRunner r;
+    const auto base = r.program_base();
+    auto* program = reinterpret_cast<std::uint32_t*>(base);
+    program[0] = blr(12);
+    program[1] = brk(23);
+    program[2] = add_imm(true, false, false, 0, 0, 1);
+    program[3] = ret();
+    const BufferCode code(base, base + 16);
+    auto ctx = r.context(96994);
+    ctx.x[0] = 0;
+    ctx.x[12] = base + 8;
+    const auto slot = ((base + 4) >> 2) & (kRsbEntries - 1);
+    for (unsigned i = 1; i <= 3; ++i) {
+        ctx.pc = base;
+        ctx.rsb_top = 42;
+        if (i == 3) ctx.rsb[slot].guest_return += 4 * kRsbEntries;   // same hash, different PC
+        const auto res = r.machine.run(ctx, code, kReturnToHostPc);
+        FX_REQUIRE(res.ok && res.reason == ExitReason::brk && res.arg == 23);
+        FX_CHECK_EQ(ctx.x[0], i);
+        FX_CHECK_EQ(ctx.rsb[slot].guest_return, base + 4);
+        FX_CHECK_EQ(ctx.rsb_top & (kRsbEntries - 1), (slot + 1) & (kRsbEntries - 1));
+    }
 }
 
 FX_TEST(core_interrupt_checks) {

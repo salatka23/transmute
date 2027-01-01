@@ -256,7 +256,7 @@ struct Global {
 
     // Module registry (registry_lock) and the lock-free published table.
     host::RwLock registry_lock;
-    std::vector<CacheModule*> modules;
+    std::vector<CacheModule*> modules;   // sorted by base, non-overlapping
     std::atomic<const ModuleTable*> table{nullptr};
     std::atomic<std::uint64_t> epoch{0};
     std::atomic<std::int64_t> readers[2]{};
@@ -366,8 +366,6 @@ void synchronize(Global& g) {
 // registry_lock held exclusively.
 void publish_locked(Global& g) {
     auto* table = new ModuleTable{g.modules};
-    std::sort(table->modules.begin(), table->modules.end(),
-              [](const CacheModule* a, const CacheModule* b) { return a->base < b->base; });
     const ModuleTable* old = g.table.exchange(table);
     synchronize(g);
     delete old;
@@ -1304,7 +1302,13 @@ void register_module(Global& g, const GuestModule& module, bool published) {
             return overlaps;
         });
         g.modules.erase(it, g.modules.end());
-        g.modules.push_back(m.release());
+        // Keep the registry sorted across loads and unloads. Publishing
+        // each DLL now needs just the reader snapshot, without re-sorting
+        // the entire process's module list every time.
+        const auto pos = std::lower_bound(g.modules.begin(), g.modules.end(), m->base,
+                                          [](const CacheModule* entry, std::uint64_t base) { return entry->base < base; });
+        g.modules.insert(pos, m.get());
+        m.release();
         publish_locked(g);
     }
     for (CacheModule* old : removed) delete old;
@@ -1326,11 +1330,10 @@ void cache_module_loaded(const GuestModule& module) {
     std::shared_ptr<OpenTask> early;
     {
         Shared lock(g.registry_lock);
-        for (CacheModule* m : g.modules) {
-            if (m->base != module.base || m->size != module.size || !m->task) continue;
-            if (!m->task->published.load() && m->task->module.path == module.path) early = m->task;
-            break;
-        }
+        CacheModule* m = find_module(g.table.load(std::memory_order_relaxed), module.base);
+        if (m && m->base == module.base && m->size == module.size && m->task &&
+            !m->task->published.load() && m->task->module.path == module.path)
+            early = m->task;
     }
     if (early) {
         early->published.store(true);

@@ -277,6 +277,8 @@ struct FoldFault {
     const TranslatedRegion* region{};
     std::uintptr_t host{};
     bool hit{};
+    std::uintptr_t address{};
+    std::uint32_t eflags{};
     std::uint64_t guest_pc{};
     FlagsLocation flags{};
     std::uint64_t values[32]{};
@@ -293,6 +295,8 @@ LONG CALLBACK fold_fault_handler(EXCEPTION_POINTERS* info) {
     for (const auto& f : g_ff.region->faults) {
         if (off < f.host_begin || off >= f.host_end) continue;
         g_ff.hit = true;
+        g_ff.address = info->ExceptionRecord->ExceptionInformation[1];
+        g_ff.eflags = info->ContextRecord->EFlags;
         g_ff.guest_pc = f.guest_pc;
         g_ff.flags = f.flags;
         for_each_fault_register(g_ff.region->pins, f, g_ff.region->fault_maps, g_ff.region->fault_map_regs,
@@ -311,7 +315,8 @@ LONG CALLBACK fold_fault_handler(EXCEPTION_POINTERS* info) {
 // that pc with the page made readable, finishes exactly like the reference
 // interpreter run from the start.
 void check_fold_fault(const std::vector<std::uint32_t>& prog, unsigned fault_word, const char* label,
-                      bool folded = true, unsigned x9_offset = 0, unsigned protect_from = 0, unsigned prior_visits = 0) {
+                      bool folded = true, unsigned x9_offset = 0, unsigned protect_from = 0, unsigned prior_visits = 0,
+                      int fault_offset = -1) {
     auto& r = runner();
     auto* page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     FX_REQUIRE(page);
@@ -340,28 +345,55 @@ void check_fold_fault(const std::vector<std::uint32_t>& prog, unsigned fault_wor
     ctx.pc = r.program_base();
     r.machine.enter(ctx, host);
     RemoveVectoredExceptionHandler(handler);
-    FX_REQUIRE(g_ff.hit);
+    if (!g_ff.hit) {
+        testing::report_failure(__FILE__, __LINE__, std::string(label) + ": no access fault" + hex_words(prog));
+        VirtualFree(page, 0, MEM_RELEASE);
+        return;
+    }
+    if (fault_offset >= 0) FX_CHECK_EQ(g_ff.address, reinterpret_cast<std::uintptr_t>(page + fault_offset));
     const bool fold = folded && core::isel_on(core::isel_no_fold);
-    const auto want_pc = r.program_base() + 4ull * (fold ? fault_word : fault_word + 1);
+    auto expected_word = fold ? fault_word : fault_word + 1;
+    if (folded && !fold) {
+        // A disabled three-word fold (UBFIZ + ADD or MOVZ + MOVK)
+        // faults on the access, not on the second producer.
+        core::Inst next;
+        if (core::decode(prog[expected_word], r.program_base() + 4ull * expected_word, next) &&
+            (next.kind == core::Kind::add_sub_imm || next.kind == core::Kind::move_wide))
+            ++expected_word;
+    }
+    const auto want_pc = r.program_base() + 4ull * expected_word;
     FX_CHECK_EQ(g_ff.guest_pc, want_pc);
 
     // Guest state at the fault: context, then host registers (pins, fault map).
     auto state = ctx;
     for (unsigned g = 0; g < 32; ++g)
         if ((g_ff.in_host >> g) & 1u) state.x[g] = g_ff.values[g];
-    if (g_ff.flags == FlagsLocation::context) state.nzcv = ctx.nzcv;
-    else FX_CHECK(false);   // these programs keep NZCV in the context at the access
+    // Match the integer flag locations used by the runtime fault handler.
+    if (fault_offset < 0) FX_CHECK(g_ff.flags == FlagsLocation::context);   // original context-only probes
+    if (g_ff.flags != FlagsLocation::context) {
+        const auto f = g_ff.eflags;
+        state.nzcv = ((f & 0xc0u) << 24);
+        if (g_ff.flags == FlagsLocation::host_add || g_ff.flags == FlagsLocation::host_sub) {
+            const bool carry = ((f & 1u) != 0) != (g_ff.flags == FlagsLocation::host_sub);
+            state.nzcv |= (carry ? 1u << 29 : 0) | ((f & 0x800u) << 17);
+        } else FX_CHECK(g_ff.flags == FlagsLocation::host_logic);
+    }
     state.pc = g_ff.guest_pc;
     // Every register except the folded producer's destination equals the
     // reference state before the faulting guest instruction.
     auto before = initial;
     before.pc = r.program_base();
+    const bool first_visit = prior_visits == 0;
     while (before.pc != g_ff.guest_pc || prior_visits != 0) {
         if (before.pc == g_ff.guest_pc) --prior_visits;
         const auto word = *reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(before.pc));
         FX_REQUIRE(testing::oracle_step(before, word));
     }
     for (unsigned g = 0; g < 32; ++g) FX_CHECK_EQ(state.x[g], before.x[g]);
+    // At a loop back edge NZCV can be dead until the next CMP, and the
+    // context then retains the entry flags. Check the exact incoming flags
+    // for the single-pass cases, plus resumed state for every case below.
+    if (first_visit) FX_CHECK_EQ(state.nzcv, before.nzcv);
 
     // Resume at the reported pc with the page readable: same result as the
     // reference from the start.
@@ -2231,6 +2263,266 @@ FX_TEST(core_bitfield_insert_masked_destination) {
             if (!core::codegen_knob_bits())
                 FX_CHECK(translate_words(code(true), false).stats.hot_bytes <
                          translate_words(code(false), false).stats.hot_bytes);
+        }
+    }
+}
+
+FX_TEST(isel_scaled_displacement_and_writeback) {
+    using namespace a64;
+    auto& r = runner();
+    const auto kill = movw(true, 2, 0, 0x910, 8);
+    for (unsigned size = 0; size <= 3; ++size) {
+        for (auto option : {2u, 3u, 6u, 7u}) {
+            for (bool sub : {false, true}) {
+                for (bool index : {false, true}) {
+                    for (auto opc : {0u, 1u}) {
+                        const std::vector<std::uint32_t> prog = {
+                            add_imm(true, sub, false, 8, index ? 14 : 16, 17),
+                            ldst_reg(size, opc, index ? 8 : 14, option, true, index ? 16 : 8, 3), kill};
+                        auto ctx = r.context(0x9210 + size);
+                        ctx.x[14] = 32;
+                        if (option == 2 || option == 6) ctx.x[14] |= 0xfeed00000000ULL;
+                        FX_REQUIRE(r.run(prog, ctx, "scaled displacement" + hex_words(prog)));
+                        if (core::isel_on(core::isel_no_fold)) {
+                            const auto& faults = r.machine.regions.front().faults;
+                            FX_REQUIRE(!faults.empty());
+                            const bool fold = !index || option == 3 || option == 7;
+                            FX_CHECK_EQ(faults.front().guest_pc, r.program_base() + (fold ? 0u : 4u));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Both sides use X8, so a single adjustment of the displacement is wrong.
+    const auto both = translate_words({add_imm(true, false, false, 8, 16, 4), ldst_reg(2, 1, 8, 2, false, 8, 8)}, false);
+    FX_REQUIRE(!both.faults.empty());
+    FX_CHECK_EQ(both.faults.front().guest_pc, r.program_base() + 4);
+    check_fold_fault({add_imm(true, true, false, 8, 10, 2), ldst_reg(3, 1, 8, 3, true, 9, 8)},
+                     0, "scaled index fault", true, 4088, 4096, 0, 4096);
+    check_fold_fault({add_imm(true, false, false, 8, 9, 8), ldst_reg(2, 1, 11, 6, true, 8, 8)},
+                     0, "extended index fault", true, 4096, 4096, 0, 4096);
+    for (bool cache : {false, true}) {
+        auto o = core::default_plan_overrides();
+        o.no_pins = cache;
+        core::set_overrides_for_testing(&o);
+        for (auto type : {1u, 3u}) {
+            for (auto opc : {0u, 1u}) {
+                const std::vector<std::uint32_t> prog = {
+                    add_imm(true, false, false, 6, 16, 32), add_imm(true, false, false, 7, 6, 0),
+                    ldst_imm9(3, opc, -8, type, 6, 3), ldst_imm9(2, opc, 12, type, 6, 4),
+                    ldst_imm9(3, opc, 8, type, 6, 6), add_shift(true, false, false, 0, 6, 0, 7, 1)};
+                FX_CHECK(r.run(prog, r.context(138 + opc), "writeback" + hex_words(prog)));
+            }
+        }
+        check_fold_fault({add_imm(true, false, false, 6, 9, 0), ldst_imm9(3, 1, 8, 1, 6, 3)},
+                         0, "cached post-index base", false, 4096, 4096, 0, 4096);
+        check_fold_fault({add_imm(true, false, false, 6, 9, 0), add_imm(true, false, false, 3, 3, 1),
+                          ldst_uimm(3, 1, 0, 6, 6)},
+                         1, "cached destination is base", false, 4096, 4096, 0, 4096);
+        core::set_overrides_for_testing(nullptr);
+    }
+    check_fold_fault({add_imm(true, false, false, 8, 8, 7), ldst_pair(2, 2, false, 0, 31, 9, 31)},
+                     0, "STP zero second fault", false, 4088, 4096, 0, 4096);
+    for (auto type : {1u, 2u, 3u}) {
+        check_fold_fault({add_imm(true, false, false, 31, 9, 0), ldst_pair(0, type, true, 1, 20, 31, 19)},
+                         0, "W pair on stack", false, 4096, 4096, 0, type == 1 ? 4096 : 4100);
+    }
+    check_fold_fault({add_imm(true, false, false, 31, 9, 0), ldst_pair(0, 2, true, 3, 20, 31, 19)},
+                     0, "W pair straddling a stack page", false, 4080, 4096, 0, 4096);
+}
+
+FX_TEST(isel_load_bit_guards_and_flags) {
+    using namespace a64;
+    auto& r = runner();
+    const auto kill = movw(false, 2, 0, 0, 8);
+    const auto inc = add_imm(true, false, false, 3, 3, 1);
+    const auto cmp = add_imm(true, true, true, 31, 1, 7);
+    const auto use_flags = csel(true, false, 2, 11, 0, 3, 0);
+    for (unsigned size = 0; size <= 3; ++size) {
+        const auto bits = 8u << size;
+        for (unsigned bitno = 0; bitno < 64; ++bitno) {
+            for (bool nz : {false, true}) {
+                const auto load = ldst_uimm(size, 1, bitno % 9, 16, 8);
+                const std::vector<std::uint32_t> prog = {cmp, load, tbz(nz, bitno, 2, 8), inc, kill, use_flags};
+                FX_REQUIRE(r.run(prog, r.context(0x9100 + bitno), "load bit guard" + hex_words(prog)));
+            }
+        }
+        const auto ldr = ldst_uimm(size, 1, 0, 16, 8);
+        // Taking the branch leaves X8 live. It must not be discarded.
+        for (bool nz : {false, true})
+            FX_CHECK(r.run({ldr, tbz(nz, 1, 2, 8), kill, inc}, r.context(37), "live on taken edge"));
+        if (core::isel_on(core::isel_no_fold)) {
+            const auto code = translate_words({ldr, tbz(true, 3, 2, 8), inc, kill, nop()}, false);
+            FX_REQUIRE(!code.faults.empty());
+            const auto& f = code.faults.front();
+            auto at = f.host_begin;
+            if (code.code[at] == 0x66) ++at;
+            if ((code.code[at] & 0xf0) == 0x40) ++at;
+            FX_CHECK_EQ(code.code[at], size == 0 ? 0xf6 : 0xf7);   // TEST r/m, imm
+        }
+        const auto fault = ldst_uimm(size, 1, 0, 9, 8);
+        // Even a test of bit zero must fault when only the last byte is protected.
+        check_fold_fault({inc, fault, tbz(false, 0, 2, 8), inc, kill, nop()}, 0, "TBZ split read",
+                         false, 4097 - (1u << size), 4096, 0, 4096);
+        for (auto producer : {cmp, add_imm(true, false, true, 31, 11, 5), logic_imm(false, 3, 0, 0, 7, 10, 31)}) {
+            check_fold_fault({producer, fault, tbz(true, 3, 2, 8), inc, kill, use_flags}, 0, "TBZ preserves NZCV",
+                             false, 4096, 4096, 0, 4096);
+            check_fold_fault({producer, fault, logic_shift(size == 3, 3, 0, false, 8, 0, 10, 31),
+                              kill, csel(false, false, 1, 0, 0, 2, 3), cmp}, 0, "TST fault keeps incoming NZCV",
+                             false, 4096, 4096, 0, 4096);
+        }
+        for (bool sf : {false, true}) {
+            if (!sf && bits > 32) continue;
+            for (auto mask : {0ull, 0x80808080ull, ~0ull}) {
+                auto ctx = r.context(mask + bits);
+                ctx.x[1] = mask;
+                for (auto test : {logic_shift(sf, 3, 0, false, 8, 0, 1, 31),
+                                  logic_shift(sf, 3, 0, false, 1, 0, 8, 31),
+                                  add_shift(sf, false, true, 0, 8, 0, 1, 31),
+                                  add_imm(sf, false, true, 31, 8, 0), add_imm(sf, false, true, 31, 8, 4095, true)}) {
+                    FX_CHECK(r.run({ldr, test, kill, use_flags}, ctx, "load/flags full NZCV"));
+                    FX_CHECK(r.run({ldr, test, kill, csel(sf, false, 2, 0, 0, 3, 0), cmp}, ctx, "load/flags EQ"));
+                }
+            }
+        }
+    }
+}
+
+FX_TEST(isel_extension_reverse_and_literal_consumers) {
+    using namespace a64;
+    auto& r = runner();
+    const auto kill = movw(true, 2, 0, 0, 8);
+    const auto dirty = add_imm(true, false, false, 8, 8, 3);
+    for (unsigned size = 0; size < 4; ++size) {
+        const auto bits = 8u << size;
+        const unsigned max_opc = size == 3 ? 1 : size == 2 ? 2 : 3;
+        for (unsigned opc = 1; opc <= max_opc; ++opc) {
+            for (auto dest : {8u, 19u}) {
+                for (bool sf : {false, true}) {
+                    if (!sf && bits > 32) continue;
+                    const auto load = ldst_uimm(size, opc, 1, 16, 8);
+                    for (auto op : {0u, 2u}) {
+                        const auto ext = bitfield(sf, op, 0, bits - 1, 8, dest);
+                        FX_CHECK(r.run({load, ext, dest == 8 ? nop() : kill}, r.context(217 + size), "load and extend"));
+                        FX_CHECK(r.run({load, ext, add_imm(true, false, false, 1, 8, 1)}, r.context(311), "live source"));
+                    }
+                }
+                if (size >= 2) {
+                    const auto rev = dp1(size == 3, size, 8, dest);
+                    FX_CHECK(r.run({ldst_uimm(size, opc, 0, 16, 8), rev, dest == 8 ? nop() : kill},
+                                   r.context(18), "load and reverse"));
+                    check_fold_fault({dirty, ldst_uimm(size, opc, 0, 9, 8), rev, dest == 8 ? nop() : kill},
+                                     0, "reverse fault", false, 4095, 4096, 0, 4096);
+                }
+            }
+            check_fold_fault({dirty, ldst_uimm(size, opc, 0, 9, 8), bitfield(true, 0, 0, bits - 1, 8, 8)},
+                             0, "extend fault", false, 4095 + (size == 0), 4096, 0, 4096);
+        }
+    }
+    auto* pool = reinterpret_cast<std::uint64_t*>(r.program_base() - 64);
+    for (auto literal : {0ull, 0x80000001ull, ~0ull}) {
+        *pool = literal;
+        for (unsigned opc = 0; opc <= 2; ++opc) {
+            const auto sf = opc == 1;
+            const auto ldr = ldr_literal(opc, -16, 8);
+            for (unsigned op = 0; op < 4; ++op)
+                FX_CHECK(r.run({ldr, logic_shift(sf, op, 0, false, 8, 0, 4, 8)}, r.context(op), "literal logic"));
+            for (bool sub : {false, true})
+                FX_CHECK(r.run({ldr, add_shift(sf, sub, true, 0, 8, 0, 4, 8)}, r.context(opc), "literal arithmetic"));
+        }
+    }
+}
+
+FX_TEST(isel_integer_fields_reverse_and_carry) {
+    using namespace a64;
+    auto& r = runner();
+    for (bool no_pins : {false, true}) {
+        auto o = core::default_plan_overrides();
+        o.no_pins = no_pins;
+        core::set_overrides_for_testing(&o);
+        for (bool sf : {false, true}) {
+            const unsigned width = sf ? 64 : 32;
+            for (unsigned start = 0; start < width; ++start) {
+                const auto ctx = r.context(9313 + start);
+                for (auto len : {1u, 8u, 13u, 16u, 32u, width - start}) {
+                    if (start + len > width) continue;
+                    FX_CHECK(r.run({bitfield(sf, 0, start, start + len - 1, 2, 19),
+                                    bitfield(sf, 2, start, start + len - 1, 3, 20)}, ctx, "signed/unsigned field"));
+                    if ((start & 7) == 0) {
+                        FX_CHECK(r.run({bitfield(sf, 1, start, start + len - 1, 2, 19),
+                                        movw(false, 2, 0, 0x321, 8),
+                                        bitfield(sf, 1, start, start + len - 1, 3, 8),
+                                        bitfield(sf, 1, start, start + len - 1, 4, 4)}, ctx, "partial field insert"));
+                    }
+                }
+                if (start && start + 8 < width)
+                    FX_CHECK(r.run({ldst_uimm(0, 1, 3, 16, 8), bitfield(sf, 2, width - start, 7, 8, 8),
+                                    cbz(sf, false, 2, 8), movw(sf, 2, 0, 1, 3)}, ctx, "narrow UBFIZ"));
+                FX_CHECK(r.run({extr(sf, 3, start, 19, 19), extr(sf, 2, start, 5, 2)}, ctx, "EXTR overlap"));
+            }
+            for (auto dest : {2u, 19u}) {
+                for (unsigned op = 0; op <= (sf ? 3u : 2u); ++op)
+                    FX_CHECK(r.run({dp1(sf, op, 19, dest)}, r.context(137 + op), "bit/byte reverse"));
+                for (bool sub : {false, true}) {
+                    const auto flags = add_imm(sf, sub, true, 31, 1, 1);
+                    const auto cond = sub ? 2u : 3u;
+                    for (auto x : {0ull, 1ull, 0xffffffffull, ~0ull}) {
+                        auto ctx = r.context(320);
+                        ctx.x[1] = x;
+                        ctx.x[19] = ~0ull;
+                        for (auto select : {csel(sf, true, 31, cond, 0, 31, dest), csel(sf, false, 19, cond, 1, 19, dest)}) {
+                            FX_CHECK(r.run({flags, select, add_imm(sf, true, true, 31, 3, 5)}, ctx, "dead carry"));
+                            FX_CHECK(r.run({flags, select}, ctx, "live carry"));
+                        }
+                    }
+                }
+            }
+            for (auto option : {0u, 1u, 4u, 5u}) {
+                FX_CHECK(r.run({ldst_uimm(0, 1, 0, 16, 8), add_ext(sf, false, false, 8, option, 2, 3, 2),
+                                bitfield(sf, 2, 0, 7, 8, 8),
+                                add_ext(sf, false, false, 8, option, 2, 3, 1)}, r.context(198), "narrow add"));
+            }
+        }
+        core::set_overrides_for_testing(nullptr);
+    }
+}
+
+FX_TEST(isel_multiply_constants_and_signed_divide) {
+    using namespace a64;
+    auto& r = runner();
+    Rng rng(511);
+    for (bool sf : {false, true}) {
+        for (auto x : {0ull, 1ull, ~0ull, 1ull << 31, 1ull << 63, 0x7fffffffull, 0xfeedfaceffffffffull}) {
+            for (auto y : {0ull, 1ull, 2ull, ~0ull, 0xffffffffull, 1ull << 31, 1ull << 63}) {
+                auto ctx = r.context(338);
+                ctx.x[1] = x;
+                ctx.x[2] = y;
+                FX_CHECK(r.run({add_imm(sf, true, true, 31, 3, 7), dp2(sf, 3, 2, 1, 4),
+                                dp2(sf, 3, 2, 1, 2), csel(sf, false, 2, 0, 0, 1, 3)}, ctx, "SDIV edge"));
+            }
+        }
+        for (unsigned op : {0u, 1u, 5u}) {
+            if (!sf && op != 0) continue;
+            for (bool sub : {false, true}) {
+                for (auto k : {0u, 1u, 2u, 3u, 4u, 5u, 8u, 9u, 88u, 0xffffu}) {
+                    for (unsigned shape = 0; shape < 24; ++shape) {
+                        const unsigned dest = shape % 4;
+                        const bool both = shape >= 16;
+                        const bool swap = (shape & 4) != 0;
+                        const bool live = (shape & 8) != 0;
+                        const unsigned a = rng.chance(30) ? 31 : 3;
+                        std::vector<std::uint32_t> prog;
+                        if (both) prog.push_back(movw(sf, 2, 0, 7, 1));
+                        prog.push_back(movw(sf, shape >= 20 ? 0 : 2, 0, k, 2));
+                        if (sf && shape % 3 == 2) prog.push_back(movw(true, 3, 2, 0xbeef, 2));
+                        if (live) prog.push_back(add_imm(sf, true, true, 31, 1, 3));
+                        prog.push_back(dp3(sf, op, sub, swap ? 1 : 2, a, swap ? 2 : 1, dest));
+                        prog.push_back(csel(sf, false, 4, 11, 0, 5, 6));
+                        FX_REQUIRE(r.run(prog, r.context(0x7000 + k + shape), "constant product" + hex_words(prog)));
+                    }
+                }
+            }
         }
     }
 }

@@ -2094,6 +2094,61 @@ FX_TEST(table_dispatch_whole_function_limits) {
     check(WideShape{true, 300, 300, 16, 0, true}, false, "too far for the target form", [](auto&, auto&, auto&, auto&) {});
 }
 
+// A two-load vtable call can have several targets. Mutate the slot between
+// invocations without retranslating or resetting the cache. With the lookup
+// disabled, an extra dispatch exposes both missing hits and incorrect fills.
+FX_TEST(core_blr_polymorphic_vtable) {
+    using namespace a64;
+    DiffRunner r;
+    const auto base = r.program_base();
+    auto* program = reinterpret_cast<std::uint32_t*>(base);
+    program[0] = ldst_uimm(3, 1, 0, 16, 8);
+    program[1] = ldst_uimm(3, 1, 1, 8, 9);
+    program[3] = brk(29);
+    const BufferCode code(base, base + 14 * 4);
+    r.machine.inline_lookup = false;
+    std::uint64_t table[2]{};
+    const auto object = reinterpret_cast<std::uint64_t>(table);
+    const auto& overrides = core::default_plan_overrides();
+    for (bool call : {false, true}) {
+        program[2] = call ? blr(9) : br(9);
+        for (unsigned i = 0; i < 5; ++i) {
+            program[4 + 2 * i] = movw(true, 2, 0, i + 1, 0);
+            program[5 + 2 * i] = call ? ret() : brk(29);
+        }
+        for (int tier : {0, 1, 2}) {
+            const core::ScopedDispatchPolicyForTesting policy(tier == 1 ? "adaptiveic" : "");
+            r.machine.reset();
+            r.machine.options.optimize = tier == 2 ? 1 : 0;
+            const auto width = overrides.no_inline_cache ? 0u : overrides.inline_cache_one ? 1u :
+                               !tier ? 2u : tier == 2 && call ? 4u : 3u;
+            for (unsigned i : {0u, 0u, 1u, 2u, 3u, 4u, 4u, 3u, 2u, 1u, 0u}) {
+                table[1] = base + (4 + 2 * i) * 4;
+                auto ctx = r.context(6789 + i);
+                ctx.pc = base;
+                ctx.x[16] = reinterpret_cast<std::uint64_t>(&object);
+                const auto before = r.machine.regions.size();
+                const auto res = r.machine.run(ctx, code, kReturnToHostPc);
+                FX_REQUIRE(res.ok && res.reason == ExitReason::brk && res.arg == 29);
+                FX_CHECK_EQ(ctx.x[0], i + 1);
+                if (call) FX_CHECK_EQ(ctx.x[30], base + 12);
+                const bool first = r.machine.regions.size() != before;
+                FX_CHECK_EQ(res.ic_fills, first && i < width ? 1u : 0u);
+                if (!call || (!first && core::codegen_on(core::knob_hw_rsb)))
+                    FX_CHECK_EQ(res.lookups, i < width ? 0u : 1u);
+            }
+            unsigned slots = 0;
+            for (const auto& e : r.machine.regions.front().exits) {
+                if (!e.ic_offset) continue;
+                FX_CHECK_EQ(e.rel32_offset % 4, 0u);
+                FX_CHECK_EQ(e.ic_offset % 16, (slots % 2) * kInlineCacheStride);
+                ++slots;
+            }
+            FX_CHECK_EQ(slots, width);
+        }
+    }
+}
+
 // Every DispatchPolicy token that changes the code changes the persistent
 // cache's fingerprint; the defaults keep it.
 FX_TEST(table_dispatch_policy_fingerprint) {

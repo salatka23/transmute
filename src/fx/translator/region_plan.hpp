@@ -85,6 +85,7 @@ struct PlanInst {
     bool inline_call{};
     bool inline_ret{};
     bool back_target{};               // target of at least one backward CFG edge (to <= from)
+    bool return_poll{};               // reachable from a secondary entry or a folded external tail
     std::uint8_t switch_prefix{};     // core instructions before a whole-switch handler's shared tail
     // A recognised switch too wide for a JumpTable (index into
     // Plan::wide_switches, else -1). shadow_index >= 0 with shadow_base < 0:
@@ -222,7 +223,8 @@ struct Plan {
     // smaller), or the masked sequence before that (oldrsb; the flags are
     // stored before it).
     enum class RsbPush : std::uint8_t { inline_flag_free, call, old_masked } rsb_push{};
-    // Entries of a BLR's inline cache (RegionExit::ic_offset): 2, 1 (ic1) or
+    // Base width of a BLR's inline cache (RegionExit::ic_offset): 2 (up to
+    // four for tier-2 vtable calls), 1 (ic1) or
     // 0 (noinlinecache: the inline lookup only).
     unsigned inline_cache_entries{};
     unsigned loop_alignment{16};      // bytes (align32: 32)
@@ -341,6 +343,7 @@ struct PlanOverrides {
     // callee (direct exits, whose return is predicted: PlanInst::resume).
     // TRANSMUTE_FX_CORE=nofastpaths: only whole leaf bodies.
     static constexpr unsigned kFastPathMax = 16;
+    static constexpr unsigned kOptimizedFastPathMax = 48;   // same scan and per-region budgets
     bool no_fast_paths{};
     bool rsb_call{};                  // TRANSMUTE_FX_CORE=rsbcall (Plan::RsbPush::call)
     bool old_rsb{};                   // TRANSMUTE_FX_CORE=oldrsb (Plan::RsbPush::old_masked)

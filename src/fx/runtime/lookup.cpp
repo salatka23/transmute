@@ -17,6 +17,7 @@ namespace transmute::fx::rt {
 namespace {
 
 std::uint64_t* g_table{};
+std::uint8_t* g_base{};   // immutable for the lifetime of the table
 
 // Both generated probes index from the low dword and the full shifted tag.
 // The live probe rejects zero as a whole word before checking the tag, so
@@ -25,7 +26,7 @@ static_assert(kLookupIndexBits + 2 <= 32 && kArenaReserve <= (1ull << 32));
 
 bool encode(std::uint64_t pc, const void* host, std::uint64_t& value) noexcept {
     const auto tag = pc >> kLookupTagShift;
-    const auto offset = reinterpret_cast<std::uint64_t>(host) - reinterpret_cast<std::uint64_t>(arena_base());
+    const auto offset = reinterpret_cast<std::uint64_t>(host) - reinterpret_cast<std::uint64_t>(g_base);
     if ((pc & 3) != 0 || tag > 0xffffffffULL || offset == 0 || offset >= kArenaReserve) return false;
     value = (tag << 32) | offset;
     return true;
@@ -38,6 +39,7 @@ std::atomic_ref<std::uint64_t> slot(std::uint64_t pc) noexcept {
 } // namespace
 
 void lookup_initialize() {
+    g_base = arena_base();
     g_table = static_cast<std::uint64_t*>(host::vm::allocate(nullptr, (kLookupMask + 1) * sizeof(std::uint64_t),
                                                              host::vm::kReadWrite));
     if (!g_table) fatal("fx runtime: cannot allocate the lookup table");
@@ -72,7 +74,7 @@ const void* lookup_probe(std::uint64_t pc) noexcept {
     const auto value = slot(pc).load(std::memory_order_acquire);
     const auto offset = static_cast<std::uint32_t>(value);
     if (offset == 0 || (value >> 32) != (pc >> kLookupTagShift)) return nullptr;
-    return arena_base() + offset;
+    return g_base + offset;
 }
 
 } // namespace transmute::fx::rt

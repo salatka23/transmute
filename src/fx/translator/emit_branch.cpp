@@ -49,21 +49,27 @@ unsigned RegionEmitter::inline_cache_entries(const PlanInst& pi) const {
     // One or two cached targets nearly always miss in a switch over many
     // handlers: straight to the lookup (e_shadow_branch if its index is live).
     if (pi.wide_switch >= 0) return 0;
-    if (!dispatch_.adaptive_ic) return limit;
+    if (!dispatch_.adaptive_ic && (!plan_.optimize || limit < 2)) return limit;
     // An inlined import veneer usually has one target. For a register-
-    // indexed pointer table, favour the L1 directly. Keep ordinary virtual
-    // calls (constant vtable offset) and unknown sites at their usual width.
-    if (pi.segment && pi.inst.kind == Kind::branch_reg) return 1;
+    // indexed pointer table, favour the L1 directly in adaptive mode.
+    if (pi.segment && pi.inst.kind == Kind::branch_reg) return dispatch_.adaptive_ic ? 1 : limit;
+    unsigned reg = pi.inst.rn;
+    bool slot_load = false;
     for (auto i = index_; i > 0 && i > index_ - 8; --i) {
         if (plan_.insts[i].leader) break;
         const auto& prev = plan_.insts[i - 1];
         if (prev.flow != Flow::normal || prev.conservative_writes || prev.segment != pi.segment) break;
-        if (!(prev.writes & (1u << pi.inst.rn))) continue;
+        if (!(prev.writes & (1u << reg))) continue;
         const auto& d = prev.inst;
-        if (d.kind == Kind::load_store && d.mem == MemOp::load && d.mode == AddrMode::reg &&
-            d.rd == pi.inst.rn && d.size == 3 && d.amount == 3 && d.rm != 31)
-            return 0;
-        break;
+        if (d.kind != Kind::load_store || d.mem != MemOp::load || d.rd != reg || d.size != 3) break;
+        if (!slot_load && dispatch_.adaptive_ic && d.mode == AddrMode::reg && d.amount == 3 && d.rm != 31) return 0;
+        if (limit < 2 || d.mode != AddrMode::offset || d.rn == 31) break;
+        // A load through a loaded pointer (vtable/interface dispatch). Reserve
+        // extra probes only for this shape. A single import load, an unknown
+        // register or an explicit site override keeps its original width.
+        if (slot_load) return plan_.optimize && pi.inst.kind == Kind::branch_link_reg ? 4u : 3u;
+        slot_load = true;
+        reg = d.rn;
     }
     return limit;
 }
@@ -72,17 +78,16 @@ unsigned RegionEmitter::inline_cache_entries(const PlanInst& pi) const {
 // An entry:
 //   cmp rcx, [rip + slot]   ; its target (data after the stubs), kInlineCacheEmpty until filled
 //   je rel32                ; the target's entry once linked; initially the lookup
-// With two entries the second follows the first (its slot kInlineCacheStride
-// after the first's); then `jmp miss`. DS prefixes on the cmp (no-ops) align
+// Consecutive probes use kInlineCacheStride bytes per key, in one or two
+// independently aligned pairs. DS prefixes on the cmp (no-ops) align
 // each je's rel32, so a hit runs two instructions. miss: an empty entry is
-// filled (exit(link, its je's field)), the first one first; with both full,
+// filled (exit(link, its je's field)), the first one first; with all full,
 // the lookup. The miss and the lookup are cold with Plan::cold_layout.
 // Clobbers rax, rdx, r9 and EFLAGS.
 void RegionEmitter::emit_inline_cache(unsigned entries) {
     if (!entries) return emit_indirect_jump();
     const bool cold = plan_.cold_layout && !cold_;
-    Stub s{Stub::K::ic_miss, a_.new_label(), FlagsState::ctx, 0, 0, -1};
-    s.two_entries = entries > 1;
+    Stub s{Stub::K::ic_miss, a_.new_label(), FlagsState::ctx, 0, 0, static_cast<std::int32_t>(ic_slots_.size())};
     s.lookup = a_.new_label();
     s.slots = a_.new_label();
     ic_slots_.push_back({s.slots, static_cast<std::uint32_t>(out_.exits.size()), entries});
@@ -90,7 +95,7 @@ void RegionEmitter::emit_inline_cache(unsigned entries) {
         // cmp rcx, [rip + d] is 7 bytes and je's opcode 2.
         for (auto pad = (4 - (a_.size() + 9) % 4) % 4; pad != 0; --pad) a_.db(0x3e);
         a_.cmp(64, Gp::rcx, x64::rip(s.slots, static_cast<std::int32_t>(kInlineCacheStride * entry)));
-        (entry == 0 ? s.field : s.field2) = a_.bound_label();   // the je's opcode; its rel32 follows
+        if (!entry) s.field = a_.bound_label();   // first je's opcode
         const auto field_offset = static_cast<std::uint32_t>(a_.jcc(Cond::e, s.lookup));
         if (field_offset % 4 != 0) throw std::logic_error("inline cache je not patchable");
         out_.exits.push_back({field_offset, 0, 0, 0});   // ic_offset: set_inline_cache_offsets
@@ -111,21 +116,32 @@ void RegionEmitter::emit_inline_cache(unsigned entries) {
 // entry is filled: ExitReason::link for its je's field.
 void RegionEmitter::emit_inline_cache_miss(const Stub& s) {
     const auto empty = static_cast<std::int32_t>(kInlineCacheEmpty);
-    a_.cmp(64, x64::rip(s.slots, s.two_entries ? static_cast<std::int32_t>(kInlineCacheStride) : 0), empty);
+    const auto& site = ic_slots_[static_cast<std::size_t>(s.target)];
+    const auto key = [&](unsigned i) { return x64::rip(s.slots, static_cast<std::int32_t>(kInlineCacheStride * i)); };
+    a_.cmp(64, key(site.entries - 1), empty);
     a_.jcc_short(Cond::ne, s.lookup);
     a_.mov(64, ctx_mem(offsetof(GuestContext, pc)), Gp::rcx);
-    if (s.two_entries) {
-        const auto fill_second = a_.new_label();
-        a_.cmp(64, x64::rip(s.slots), empty);
-        a_.jcc_short(Cond::ne, fill_second);
-        a_.lea(64, Gp::rax, x64::rip(s.field, 2));
+    // The runtime treats only neighbours in a 16-byte pair as siblings.
+    // Before filling the next pair, recheck the first pair for a concurrent
+    // fill. Keys are immutable once published. Only the final probe is
+    // followed by the runtime's patchable NOP + JMP to the miss stub.
+    for (unsigned i = 0; i < site.entries; ++i) {
+        const auto next = a_.new_label();
+        if (i == 2) {
+            for (unsigned j = 0; j < 2; ++j) {
+                a_.cmp(64, Gp::rcx, key(j));
+                a_.jcc_short(Cond::e, s.lookup);
+            }
+        }
+        if (i + 1 < site.entries) {
+            a_.cmp(64, key(i), empty);
+            a_.jcc_short(Cond::ne, next);
+        }
+        const auto delta = out_.exits[site.first_exit + i].rel32_offset - out_.exits[site.first_exit].rel32_offset;
+        a_.lea(64, Gp::rax, x64::rip(s.field, 2 + static_cast<std::int32_t>(delta)));
         a_.jmp(ctx_mem(offsetof(GuestContext, stub_link)));
-        a_.bind(fill_second);
-        a_.lea(64, Gp::rax, x64::rip(s.field2, 2));
-    } else {
-        a_.lea(64, Gp::rax, x64::rip(s.field, 2));
+        a_.bind(next);
     }
-    a_.jmp(ctx_mem(offsetof(GuestContext, stub_link)));
     a_.bind(s.lookup);
     emit_indirect_jump();
 }
@@ -335,10 +351,10 @@ void RegionEmitter::e_call(const PlanInst& pi) {
     }
     // x30 = return pc. Plan::cold_layout: straight into x30's pin (the RSB
     // push stores it from there), else through rdx. When x30 is an evicted or
-    // lent convention register (not hw_rsb), exit_pins skips reloading gmem(30)
+    // lent convention register, exit_pins skips reloading gmem(30)
     // and we materialize return_pc directly into x30's convention host, saving
     // both the gmem(30) store and the store-forwarding stall on reload.
-    const bool x30_evicted = !hw_rsb && !pinned(30) &&
+    const bool x30_evicted = !pinned(30) &&
                              ((plan_.evicted | (plan_.globals & static_cast<std::uint32_t>(lent_))) & (1u << 30)) != 0;
     Gp ret_reg = Gp::rdx;
     if (x30_evicted) {
@@ -353,8 +369,13 @@ void RegionEmitter::e_call(const PlanInst& pi) {
     }
     cache_drop_guest(gc_, 30);
     note_write(30);
+    if (x30_evicted) {
+        exit_pins(current_dirty(), true, 1u << 30);
+        ret_reg = x64::gp(static_cast<unsigned>(translator_register_convention().host[30]));
+        fixup_imm64(ret_reg, return_pc);
+    }
     if (hw_rsb) {
-        exit_pins(current_dirty());
+        if (!x30_evicted) exit_pins(current_dirty());
         const auto free_mem = ctx_mem(offsetof(GuestContext, hw_rsb_free));
         const auto guest_disp = ctx_disp(offsetof(GuestContext, hw_rsb_guest));
         const bool cont_follows =
@@ -429,15 +450,31 @@ void RegionEmitter::e_call(const PlanInst& pi) {
         if (!cont_follows) a_.jmp(cont_host());
         return;
     }
-    if (x30_evicted) {
-        exit_pins(current_dirty(), true, 1u << 30);
-        const Gp conv_x30 = x64::gp(static_cast<unsigned>(translator_register_convention().host[30]));
-        fixup_imm64(conv_x30, return_pc);
-        rsb_push(return_pc, pi.continuation, conv_x30, keep_flags);
+    if (use_return_cache() && !keep_flags && pi.continuation >= 0 && pi.continuation != recursive_continuation_) {
+        // The guest PC is already in ret_reg. An exact match means the slot
+        // can serve this return, including after replacement (the runtime
+        // retargets it) or invalidation (rsb_redispatch reads x30). Leave the
+        // host address calculation on the fill path. Host leaves and thunks
+        // still need top to identify this slot, even on a hit.
+        const auto slot = static_cast<std::int32_t>((return_pc >> 2) & (kRsbEntries - 1));
+        const auto offset = ctx_disp(offsetof(GuestContext, rsb)) + slot * static_cast<std::int32_t>(sizeof(RsbEntry));
+        const auto host = entry_labels_[plan_.insts[pi.continuation].entry_slot];
+        const auto fill = a_.new_label(), done = a_.new_label();
+        a_.cmp(64, ret_reg, ptr(Gp::r15, offset));
+        a_.jcc(Cond::ne, fill);
+        a_.bind(done);
+        a_.mov(8, ctx_mem(offsetof(GuestContext, rsb_top)), (slot + 1) & (kRsbEntries - 1));
+        defer_cold([this, fill, done, offset, ret_reg, host]() {
+            a_.bind(fill);
+            a_.mov(64, ptr(Gp::r15, offset), ret_reg);
+            a_.lea(64, Gp::rax, x64::rip(host));
+            a_.mov(64, ptr(Gp::r15, offset + 8), Gp::rax);
+            a_.jmp(done);
+        });
     } else {
         rsb_push(return_pc, pi.continuation, ret_reg, keep_flags);
-        exit_pins(current_dirty());
     }
+    if (!x30_evicted) exit_pins(current_dirty());
     if (indirect) {
         if (pi.shadow_base >= 0) {
             // After exit_pins: convention globals are in their convention hosts
@@ -891,26 +928,36 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
         return;
     }
     if (d.kind == Kind::ret) {
+        // An external tail folded into a single-entry leaf may no longer
+        // have a start poll. A hardware stack consumes frames only once,
+        // but the lookup on an empty stack can still return to the wrapper.
+        if (options_.interrupt_checks && pi.return_poll && (!use_hw_rsb() || plan_.entries.size() == 1)) {
+            a_.cmp(32, ctx_mem(offsetof(GuestContext, interrupt_pending)), 0);
+            a_.jcc(Cond::ne, add_stub(Stub::K::interrupt, FlagsState::ctx, 0, pi.pc, -1, -1, true));
+        }
         if (use_hw_rsb()) {
             const auto free_mem = ctx_mem(offsetof(GuestContext, hw_rsb_free));
             const auto guest_disp = ctx_disp(offsetof(GuestContext, hw_rsb_guest));
-            const auto miss = a_.new_label();
+            const auto miss = a_.new_label(), slow = a_.new_label();
             a_.mov(32, Gp::rax, free_mem);
             a_.cmp(32, Gp::rax, static_cast<std::int32_t>(kHwRsbEntries));
-            a_.jcc(Cond::ae, miss);
+            a_.jcc_short(Cond::ae, miss);
             // Invalidation poisons saved PCs with 1. Never let a guest
             // return to that value (or any invalid PC) consume a host frame.
             a_.test(64, target, target);
-            a_.jcc(Cond::z, miss);
-            a_.test(32, target, 3);
-            a_.jcc(Cond::ne, miss);
+            a_.jcc_short(Cond::z, miss);
+            a_.test(8, target, 3);
+            a_.jcc_short(Cond::ne, miss);
             a_.cmp(64, target, ptr(Gp::r15, Gp::rax, 8, guest_disp));
-            a_.jcc(Cond::ne, miss);
+            a_.jcc_short(Cond::ne, miss);
             a_.lea(32, Gp::rdx, ptr(Gp::rax, 1));
             a_.mov(32, free_mem, Gp::rdx);
             a_.ret();
-            defer_cold([this, miss, target]() {
-                a_.bind(miss);
+            // Four short checks share one out-of-line miss jump.
+            a_.bind(miss);
+            a_.jmp(slow);
+            defer_cold([this, slow, target]() {
+                a_.bind(slow);
                 a_.mov(64, Gp::rsp, ctx_mem(offsetof(GuestContext, host_rsp)));
                 a_.mov(32, ctx_mem(offsetof(GuestContext, hw_rsb_free)), static_cast<std::int32_t>(kHwRsbEntries));
                 if (target != Gp::rcx) a_.mov(64, Gp::rcx, target);
@@ -931,13 +978,6 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
         const auto miss = cold ? add_stub(Stub::K::lookup, FlagsState::ctx, 0, 0,
                                           target == Gp::rcx ? -1 : static_cast<std::int32_t>(x64::id(target)))
                                : a_.new_label();
-        // A cached continuation can be reused indefinitely, including by
-        // a RET to itself. With no secondary entry, every path into this
-        // region already passes the region-start check.
-        if (options_.interrupt_checks && plan_.entries.size() > 1) {
-            a_.cmp(32, ctx_mem(offsetof(GuestContext, interrupt_pending)), 0);
-            a_.jcc(Cond::ne, add_stub(Stub::K::interrupt, FlagsState::ctx, 0, pi.pc, -1, -1, true));
-        }
         if (recursive_continuation_ >= 0) {
             const auto& next = plan_.insts[recursive_continuation_];
             fixup_imm64(Gp::rax, next.pc);
@@ -949,7 +989,8 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
             // slots hold rsb_empty_key(slot), which hashes to slot ^ 1 and has
             // bit 0 set, so no 64-bit target (including 0) can ever match one.
             a_.mov(32, Gp::rax, target);
-            a_.and_(32, Gp::rax, (kRsbEntries - 1) * 4);
+            a_.db(0x25);   // and eax, imm32 (accumulator form, no ModRM)
+            a_.dd((kRsbEntries - 1) * 4);
             a_.cmp(64, target, ptr(Gp::r15, Gp::rax, 4, rsb));
             a_.jcc(Cond::ne, miss);
             a_.jmp(ptr(Gp::r15, Gp::rax, 4, rsb + 8));

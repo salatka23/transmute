@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 
 using namespace rtt;
@@ -229,6 +230,31 @@ FX_TEST(live_refill_preserves_registers_and_rejects_aliases) {
     FX_CHECK_EQ(run(p.pb), kMiss);
     FX_CHECK_EQ(ctx.pc, p.pb);
     FX_CHECK_EQ(ctx.fast_lookup[2 * slot], fast_lookup_empty(slot));
+}
+
+FX_TEST(flushed_lookup_keeps_l1_across_shared_collision_and_scrubs_on_remove) {
+    init();
+    auto& ctx = ensure_thread_context();
+    const std::uint64_t pc = 0x0000'0123'4567'8900ULL;
+    const auto alias = pc ^ (1ull << kLookupTagShift) ^ 4ull;
+    FX_REQUIRE(rt::lookup_index(pc) == rt::lookup_index(alias));
+    const auto slot = 2 * fast_lookup_index(pc);
+    auto probe = [&] {
+        ctx.pc = pc;
+        ctx.exit_reason = 0;
+        rt::g_stubs.enter(&ctx, rt::g_stubs.indirect, mxcsr_for_guest(ctx.fpcr, ctx.fpsr));
+        return ctx.exit_reason;
+    };
+    rt::lookup_install(pc, rt::g_stubs.return_to_host);
+    FX_CHECK_EQ(probe(), kReturn);
+    FX_CHECK_EQ(ctx.fast_lookup[slot], pc);
+    rt::lookup_install(alias, rt::g_stubs.interpret_pc);
+    FX_CHECK(!rt::lookup_probe(pc));
+    FX_CHECK_EQ(probe(), kReturn);   // hit the private copy despite shared eviction
+    rt::lookup_remove(pc, rt::g_stubs.return_to_host);
+    FX_CHECK_EQ(probe(), kMiss);
+    FX_CHECK(rt::lookup_probe(alias) == rt::g_stubs.interpret_pc);
+    rt::lookup_remove(alias, rt::g_stubs.interpret_pc);
 }
 
 FX_TEST(adjacent_inline_caches_link_independently) {
@@ -870,6 +896,78 @@ FX_TEST(preloader_installs_and_links_cached_regions_ahead_of_use) {
     set_cached_starts(p.code.base(), {});
     set_cached_region(p.pa, nullptr);
     set_cached_region(p.pb, nullptr);
+}
+
+FX_TEST(preload_batches_recheck_writable_pages_and_link_across_chunks) {
+    init();
+    GuestCode code({});
+    constexpr unsigned count = 70;
+    std::vector<std::uint64_t> starts;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto pc = code.at(i);
+        starts.push_back(pc);
+        set_cached_region(pc, [i](std::uint64_t p) {
+            RegionBuilder b(p);
+            b.entry(p);
+            // Model a stale hash before the first publication protects
+            // this shared page. No such record may survive the batch.
+            add_x0(b, guest_page_protection(p) ? 1 : 1000);
+            if (i + 1 == count) b.return_via_x30();
+            else b.direct_exit(p + 4);
+            return b.finish();
+        });
+    }
+    set_cached_starts(code.base(), starts);
+    const auto before = runtime_stats();
+    FX_REQUIRE(notify_module_ready(code.base(), 3));
+    FX_REQUIRE(wait_for([&] { return runtime_stats().preloaded - before.preloaded == count; }));
+    for (auto pc : starts) FX_CHECK(rt::lookup_probe(pc) != nullptr);
+    const auto ready = runtime_stats();
+    const std::uint64_t args[] = {0};
+    FX_CHECK_EQ(call_guest(code.base(), args), count);
+    const auto d = delta(ready, runtime_stats());
+    FX_CHECK_EQ(d.exits[kLink], 0u);
+    FX_CHECK_EQ(d.exits[kMiss], 0u);
+    FX_CHECK_EQ(d.translations, 0u);
+    set_cached_starts(code.base(), {});
+    for (auto pc : starts) set_cached_region(pc, nullptr);
+}
+
+FX_TEST(guest_preloads_next_cached_target_while_worker_is_behind) {
+    init();
+    DormantExit p;
+    const auto first = p.code.at(64);
+    auto blocked = std::make_shared<std::atomic<bool>>(false);
+    auto resume = std::make_shared<std::atomic<bool>>(false);
+    set_cached_region(first, [blocked, resume](std::uint64_t pc) {
+        blocked->store(true);
+        wait_for([&] { return resume->load(); });
+        return DormantExit::region_b(pc);
+    });
+    set_cached_region(p.pa, [target = p.pb](std::uint64_t pc) {
+        RegionBuilder b(pc);
+        b.entry(pc);
+        b.direct_exit(target);
+        return b.finish();
+    });
+    set_cached_region(p.pb, [](std::uint64_t pc) { return DormantExit::region_b(pc); });
+    set_cached_starts(p.code.base(), {first, p.pa, p.pb});
+    const auto before = runtime_stats();
+    FX_REQUIRE(notify_module_ready(p.code.base(), 4));
+    FX_REQUIRE(wait_for([&] { return blocked->load(); }));
+    const std::uint64_t args[] = {0};
+    FX_CHECK_EQ(call_guest(p.pa, args), 10u);
+    const auto d = delta(before, runtime_stats());
+    FX_CHECK_EQ(d.exits[kLink], 0u);
+    FX_CHECK_EQ(d.exits[kMiss], 0u);
+    FX_CHECK_EQ(d.translations, 0u);
+    FX_CHECK(!rt::lookup_probe(first));
+    resume->store(true);
+    FX_REQUIRE(wait_for([&] { return rt::lookup_probe(first) != nullptr; }));
+    // The worker must not count either of the already published records.
+    FX_REQUIRE(wait_for([&] { return runtime_stats().preloaded - before.preloaded == 2; }));
+    set_cached_starts(p.code.base(), {});
+    for (auto pc : {first, p.pa, p.pb}) set_cached_region(pc, nullptr);
 }
 
 FX_TEST(exit_references_follow_region_lifetimes) {

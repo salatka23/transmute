@@ -83,7 +83,7 @@ std::vector<InstructionMapEntry>*& instruction_map_sink();
 // Code generation policy, fixed for the process except for scoped test
 // overrides. A site override is a complete guest branch PC, never a hash.
 struct DispatchPolicy {
-    bool live_refill{}, shared_tail{}, adaptive_ic{}, fuse_compare{true}, loop_hoist{true};
+    bool live_refill{}, shared_tail{}, adaptive_ic{}, fuse_compare{true}, loop_hoist{true}, fault_reuse{true};
     std::vector<std::pair<std::uint64_t, unsigned>> sites;
     DispatchPolicy(std::string_view knobs, bool runtime);
 };
@@ -293,14 +293,10 @@ private:
     x64::Xmm alloc_vec();
     void reset_scratch();
 
-    // ---- block-local write-through register cache -----------------------------
-    // An unpinned guest register whose value (== its context slot) is held in
-    // a scratch register. Entries survive instructions while the register is
-    // not handed out writable (alloc/take evict); they die at block leaders,
-    // helper calls and direct context writes. Writes stay write-through:
-    // pending destinations are stored at end_instruction and then become
-    // entries. Reads that hit "borrow" the register (read-only, not free) for
-    // the rest of the instruction.
+    // ---- write-back register cache -------------------------------------------
+    // Unpinned guest values in scratch registers. Reads borrow a host until
+    // the instruction ends. Pending destinations replace the old mappings
+    // after fault_close(), so the map describes the pre-instruction state.
     struct RegCache {
         std::int8_t host[32]{};      // guest -> host register id, or -1
         std::int8_t guest[16]{};     // host register id -> guest, or -1
@@ -310,9 +306,8 @@ private:
         std::uint32_t gen = 0;       // incremented only when host->guest mapping changes
     };
     void cache_clear();
-    // Write-back: destinations stay dirty in their register until a point where
-    // guest state may be observed (fault site, helper, exit, block end) or the
-    // register is reused; flush_dirty() stores them all.
+    // Fault maps let dirty entries survive guest accesses. Helpers, exits and
+    // the nofaultmap fallback need their values in the context.
     void flush_dirty(bool edge = false);   // edge: code on one edge (no internal-path check)
     void flush_dirty_except(std::uint32_t keep_g, std::uint32_t keep_v, std::uint64_t dead);   // tier 2
     struct CacheSnapshot;
@@ -340,10 +335,11 @@ private:
     Gp borrow_gpr(unsigned g);              // hit: borrowed host register
     Gp read_unpinned(unsigned g);           // borrowed, loaded (and cached) on a miss
     x64::Xmm borrow_vec(unsigned v);        // hit: borrowed xmm, else xmm(none-like 0xff)
-    // A nonfaulting instruction may overwrite its cached destination in
-    // place. Faulting instructions retain the previous value for recovery.
+    // For a single vector destination, report an in-place load as
+    // non-deferred. The family then preserves it until the last access.
     [[nodiscard]] bool reusable_vec(unsigned v) const {
-        return plan_.reuse_dest && cur_ && !cur_->may_fault && !cur_->conservative_writes &&
+        return plan_.reuse_dest && cur_ && !cur_->conservative_writes &&
+               (!cur_->may_fault || (fault_reuse_ && cur_->vwrites == (1u << v) && !(free_xmm_ & ~vc_.mask))) &&
                cur_->flow == Flow::normal && may_cache() && vc_.host[v] >= 0 &&
                valias_of_[static_cast<unsigned>(vc_.host[v])] == 0;   // tier 2: aliases keep the value
     }
@@ -360,10 +356,9 @@ private:
     // Slot aliases: MOV from a register that is only in its context slot.
     // vslot_alias_[a] = s: V`a`'s value is slot s's content (a's own slot is
     // older). They need no register at all, and a copy back (s's value
-    // returning to s) costs nothing. Fault maps cannot describe them, so they
-    // are copied into their own slots (slot_aliases_all) before instructions
-    // that may fault, helpers, exits and block ends, and before slot s is
-    // overwritten (slot_aliases_of).
+    // returning to s) costs nothing. Before a fault they move to spare XMMs
+    // or their own slots. Helpers, exits and writes to slot s materialize
+    // any remaining copies.
     std::int8_t vslot_alias_[32];
     unsigned slot_alias_count_{};
     void slot_alias_materialize(unsigned guest);
@@ -844,6 +839,7 @@ private:
     FlagsLocation fault_location_{};
     std::uint16_t fault_map_{};
     bool fault_maps_{true};       // dirty cache entries are described at fault sites (no flush)
+    bool fault_reuse_{};          // keep the overwritten scratch value mapped through the access
     // O(1) cache for dirty_map() when no vector/GPR copy aliases are dirty.
     bool last_dm_valid_{};
     std::uint64_t last_dm_ctx_{};

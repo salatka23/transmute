@@ -1,6 +1,8 @@
 #include "fx/translator/emit_neon_internal.hpp"
 #include "fx/translator/emit_neon_test_util.hpp"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -62,10 +64,10 @@ FX_TEST(neon_fusion_jrcxz_encoding_and_range) {
     FX_CHECK_EQ(bytes[2], 0xe3);
     FX_CHECK_EQ(bytes[3], 0xfc);
     x64::Assembler too_far;
-    const auto far = too_far.new_label();
-    too_far.jrcxz_short(far);
+    const auto distant = too_far.new_label();
+    too_far.jrcxz_short(distant);
     for (unsigned i = 0; i < 128; ++i) too_far.db(0x90);
-    too_far.bind(far);
+    too_far.bind(distant);
     bool rejected = false;
     try { too_far.finalize(); } catch (const std::exception&) { rejected = true; }
     FX_CHECK(rejected);
@@ -230,6 +232,7 @@ struct Facts {
     bool values{};           // vec_fact: exact when the register holds the value
     bool flags_live{true};   // host_flags_live
     bool keeps_flags{};      // the code must not ask to have the flags saved
+    bool guarded{};          // adjacent shift and mask mismatch flags in vspill[0]
 };
 
 class FactContext final : public EmitContext {
@@ -260,9 +263,15 @@ public:
     [[nodiscard]] bool host_flags_live() const override { return facts_.flags_live; }
     bool vec_lane_masks(unsigned index) override { return ((facts_.lanes >> index) & 1u) != 0; }
     VecFact vec_fact(unsigned index, const VecValue& value) override {
+        if (facts_.guarded && index <= 1)
+            return {VecFact::K::flag, x64::ptr(x64::Gp::r15, ctx_disp(offsetof(GuestContext, vspill)) +
+                                                            (index == 1 ? 0 : 2))};
         if (!facts_.values || start_.v[index][0] != value.lo || start_.v[index][1] != value.hi) return {};
         return {VecFact::K::exact, {}};
     }
+    bool can_defer_cold() const override { return facts_.guarded; }
+    void defer_cold(std::function<void()> fn) override { cold.push_back(std::move(fn)); }
+    std::vector<std::function<void()>> cold;
     bool flags_clobbered{};
 
 private:
@@ -344,6 +353,81 @@ constexpr std::uint32_t bic_16b(unsigned d, unsigned n, unsigned m) { return 0x4
 
 } // namespace
 
+// A following load into Vd can fault before it overwrites the sum. Observe
+// both architectural results at that boundary, including the guard miss.
+struct MaskFault {
+    void* page{};
+    const GuestContext* live{};
+    std::uint64_t sum{};
+    unsigned hits{};
+    bool intact{};
+} mask_fault;
+
+LONG CALLBACK observe_mask_fault(EXCEPTION_POINTERS* info) {
+    const auto& record = *info->ExceptionRecord;
+    if (!mask_fault.page || record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+        record.ExceptionInformation[1] != reinterpret_cast<ULONG_PTR>(mask_fault.page)) return EXCEPTION_CONTINUE_SEARCH;
+    const auto& c = *mask_fault.live;
+    ++mask_fault.hits;
+    mask_fault.intact = c.x[13] == mask_fault.sum && c.v[2][0] == mask_fault.sum && c.v[2][1] == 0;
+    DWORD old;
+    return VirtualProtect(mask_fault.page, 4096, PAGE_READWRITE, &old) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                     : EXCEPTION_CONTINUE_SEARCH;
+}
+
+FX_TEST(neon_fusion_guarded_mask_then_faulting_overwrite) {
+    KnobGuard guard;
+    neon::neon_set_knobs_for_testing(0);
+    neon_set_feature_level(2);
+    if (!neon::features().avx2) return;
+    struct Allocation {
+        void* page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        void* handler = AddVectoredExceptionHandler(1, observe_mask_fault);
+        ~Allocation() {
+            mask_fault = {};
+            if (handler) RemoveVectoredExceptionHandler(handler);
+            if (page) VirtualFree(page, 0, MEM_RELEASE);
+        }
+    } mem;
+    FX_REQUIRE(mem.page && mem.handler);
+    const std::uint32_t words[]{and_16b(2, 2, 0), ushl_4s(2, 2, 1), addv_4s(2, 2), fmov_ws(13, 2)};
+    const std::uint32_t load = 0x3dc00162u;   // LDR Q2, [X11]
+    const Facts facts{.lanes = 1u << 2, .flags_live = false, .guarded = true};
+    for (unsigned miss = 0; miss < 4; ++miss) {
+        auto c = special_context(42 + miss, 2);
+        c.x[11] = reinterpret_cast<std::uint64_t>(mem.page);
+        c.vspill[0][0] = (miss & 1) | ((miss & 2) << 15);
+        for (unsigned i = 0; i < 4; ++i) {
+            set_lane(c, 0, i, miss & 2 ? 3 : 1);
+            set_lane(c, 1, i, miss & 1 ? 3 - i : i);
+            set_lane(c, 2, i, i == 2 ? 0 : ~0u);
+        }
+        auto expected = c;
+        for (auto w : words) FX_REQUIRE(testing::oracle_step(expected, w));
+        mask_fault = {mem.page, &c, expected.x[13]};
+        FX_REQUIRE(testing::oracle_step(expected, load));
+        x64::Assembler a;
+        a.sub(64, x64::Gp::rsp, 40);
+        FactContext ctx(a, c, facts);
+        FX_REQUIRE(emit_neon(ctx, words) == 4 && ctx.cold.size() == 1);
+        ctx.end();
+        testing::MemoryEmitContext next(a, c.pc + 16);
+        next.begin_instruction(c.pc + 16);
+        FX_REQUIRE(emit_vector_memory(next, std::span(&load, 1)) == 1);
+        next.end_instruction();
+        a.add(64, x64::Gp::rsp, 40);
+        a.ret();
+        for (auto& fn : ctx.cold) fn();
+        a.finalize();
+        DWORD old;
+        FX_REQUIRE(VirtualProtect(mem.page, 4096, PAGE_NOACCESS, &old));
+        testing::Snippet(a.bytes()).run(c);
+        c.pc += 20;
+        FX_REQUIRE(mask_fault.hits == 1 && mask_fault.intact);
+        FX_REQUIRE(testing::compare_contexts(expected, c, "guarded mask and resumed load"));
+    }
+}
+
 FX_TEST(neon_fusion_copy_update) {
     KnobGuard guard;
     neon::neon_set_knobs_for_testing(0);
@@ -377,6 +461,33 @@ FX_TEST(neon_fusion_copy_update) {
     neon_set_feature_level(0);
     FX_CHECK_EQ(consumed_with(select, mask), 1u);
     FX_CHECK_EQ(consumed(both), 1u);
+}
+
+FX_TEST(neon_fusion_insert_and_zero_lane) {
+    KnobGuard guard;
+    neon::neon_set_knobs_for_testing(0);
+    neon_set_feature_level(2);
+    if (!neon::features().avx2) return;
+    for (unsigned i = 0; i < 4; ++i)
+        for (unsigned j = 0; j < 4; ++j)
+            for (unsigned k = 0; k < 4; ++k)
+                for (unsigned src : {4u, 5u})
+                    for (bool clear_first : {false, true}) {
+                        const auto clear = 0x4e041fe4u | (i << 19);
+                        const auto ins = 0x6e040404u | (j << 19) | (k << 13) | (src << 5);
+                        const std::uint32_t words[]{clear_first ? clear : ins, clear_first ? ins : clear};
+                        const bool fuse = i != j && !(src == 4 && clear_first && k == i);
+                        neon_set_feature_level(2);
+                        FX_CHECK_EQ(consumed(words), fuse ? 2u : 1u);
+                        if (!fuse) continue;
+                        const auto ctx = special_context(ins ^ clear, 2);
+                        if (!check_facts(ctx, words, {.keeps_flags = true}, "INS and WZR", true)) return;
+                    }
+    neon_set_feature_level(2);
+    for (const auto other : {0x6e0c04a5u, 0x4e0c1ca4u, 0x6e0804a4u}) {
+        const std::uint32_t words[]{0x4e041fe4u, other};   // other Vd, nonzero GPR, D lane
+        FX_CHECK_EQ(consumed(words), 1u);
+    }
 }
 
 // AND|BIC|USHR; USHL; ADDV [; FMOV] with each instruction writing its own
