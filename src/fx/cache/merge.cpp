@@ -18,10 +18,14 @@
 #include "fx/cache/pe_view.hpp"
 #include "fx/host/file.hpp"
 #include "fx/host/process.hpp"
+#include "fx/host/thread.hpp"
 #include "fx/host/time.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cwctype>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 namespace transmute::fx::cache_detail {
@@ -206,6 +210,68 @@ void collect_main_records(const cachefmt::MainView& main, std::vector<RecordRef>
     });
 }
 
+// A closed journal is one independent chain: a bad record cuts off *that*
+// chain only. Keep the references in input order even when validation
+// finishes out of order. build_main uses that order both for first use and
+// to break ties between records of the same tier.
+bool collect_records(const cachefmt::MainView& main, const std::vector<Journal>& journals,
+                     std::uint64_t journal_bytes, bool helper, std::vector<RecordRef>& refs) {
+    const auto collect = [](const Journal& j, std::vector<RecordRef>& out) {
+        if (!j.valid) return;
+        cachefmt::walk_records(j.view, sizeof(FileHeader), j.size, true, [&](std::size_t offset, const RecordView& view) {
+            out.push_back({j.view + offset, view.header->size});
+        });
+    };
+    // Never start or join threads on the guest's exit path (loader lock).
+    // Bound the extra workers by affinity and the amount of independent work.
+    constexpr std::size_t kMinBytes = 2u << 20;
+    const std::size_t workers = helper && journal_bytes >= kMinBytes
+        ? std::min<std::size_t>({4, host::available_processors(), journals.size() + (main.data ? 1u : 0u),
+                                 (journal_bytes + main.records_size) / kMinBytes})
+        : 1;
+    if (workers <= 1) {
+        if (main.data) collect_main_records(main, refs);
+        for (const Journal& j : journals) collect(j, refs);
+        return true;
+    }
+
+    struct alignas(64) Part { std::vector<RecordRef> refs; };
+    std::vector<Part> parts(journals.size());
+    std::atomic<std::size_t> next{0};
+    std::atomic<bool> failed{false};
+    const auto run = [&] {
+        try {
+            for (;;) {
+                const auto i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= journals.size()) return;
+                if (!journals[i].valid) continue;
+                auto& out = parts[i].refs;
+                out.reserve(std::min<std::size_t>(journals[i].size / 1024, 65536));
+                collect(journals[i], out);
+            }
+        } catch (...) {
+            // A worker allocation failure must never publish a partial fold.
+            failed.store(true, std::memory_order_relaxed);
+        }
+    };
+    {
+        std::vector<std::jthread> pool;
+        try {
+            for (std::size_t i = 1; i < workers; ++i) pool.emplace_back(run);
+        } catch (const std::system_error&) {
+            // Thread creation failed. The caller also runs the queue.
+        }
+        if (main.data) collect_main_records(main, refs);
+        run();
+    }
+    if (failed.load(std::memory_order_relaxed)) return false;
+    std::size_t total = refs.size();
+    for (const auto& part : parts) total += part.refs.size();
+    refs.reserve(total);
+    for (const auto& part : parts) refs.insert(refs.end(), part.refs.begin(), part.refs.end());
+    return true;
+}
+
 } // namespace
 
 bool ensure_directory(const std::wstring& path) {
@@ -239,15 +305,18 @@ bool write_main(const std::wstring& stem, const Key& key, std::span<const Record
         collect_main_records(main, refs);
         generation = main.header->generation + 1;
     }
-    refs.insert(refs.end(), records.begin(), records.end());
-    const bool ok = publish_main_locked(stem, key, generation, refs, result, error, extension);
+    if (!refs.empty()) {
+        refs.insert(refs.end(), records.begin(), records.end());
+        records = refs;
+    }
+    const bool ok = publish_main_locked(stem, key, generation, records, result, error, extension);
     main_file.close();
     file::close(lock);
     if (ok) collect_garbage(stem);
     return ok;
 }
 
-bool merge_stem(const std::wstring& stem, bool force, bool settled) {
+static bool merge_stem_impl(const std::wstring& stem, bool force, bool settled, bool helper) {
     file::File lock = try_lock(stem);
     if (!lock) return false;  // another process is merging
     const std::wstring directory = directory_of(stem);
@@ -312,16 +381,9 @@ bool merge_stem(const std::wstring& stem, bool force, bool settled) {
     }
 
     std::vector<RecordRef> refs;
-    if (has_main) collect_main_records(main, refs);
     std::stable_sort(journals.begin(), journals.end(),
                      [](const Journal& a, const Journal& b) { return a.time < b.time; });
-    for (const Journal& j : journals) {
-        if (!j.valid) continue;
-        cachefmt::walk_records(j.view, sizeof(FileHeader), j.size, true,
-                               [&](std::size_t offset, const RecordView& view) {
-                                   refs.push_back({j.view + offset, view.header->size});
-                               });
-    }
+    if (!collect_records(main, journals, journal_bytes, helper, refs)) return keep_all();
     const std::uint64_t generation = has_main ? main_header.generation + 1 : 1;
     const bool ok = publish_main_locked(stem, key, generation, refs, nullptr, nullptr);
     main_file.close();
@@ -332,6 +394,10 @@ bool merge_stem(const std::wstring& stem, bool force, bool settled) {
     finish(true, true);
     collect_garbage(stem);
     return true;
+}
+
+bool merge_stem(const std::wstring& stem, bool force, bool settled) {
+    return merge_stem_impl(stem, force, settled, false);
 }
 
 bool claim_fold(const std::wstring& stem) {
@@ -354,7 +420,7 @@ bool claim_fold(const std::wstring& stem) {
 void release_fold(const std::wstring& stem) { file::remove(stem + L".fold"); }
 
 bool fold_stem(const std::wstring& stem) {
-    const bool folded = merge_stem(stem, /*force=*/true);
+    const bool folded = merge_stem_impl(stem, /*force=*/true, /*settled=*/false, /*helper=*/true);
     release_fold(stem);
     return folded;
 }

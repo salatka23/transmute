@@ -4,6 +4,7 @@
 // __C_specific_handler would be.
 
 #include "fx/seh/dispatch.hpp"
+#include "fx/host/vm.hpp"
 #include "fx/seh/seh.hpp"
 #include "fx/seh/tests/image_builder.hpp"
 #include "fx/seh/tests/seh_test_util.hpp"
@@ -17,6 +18,31 @@
 using namespace transmute::fx;
 using namespace transmute::fx::seh;
 namespace t = fxseh_test;
+
+FX_TEST(guest_scratch_grows_in_place_and_reuses_committed_pages) {
+    free_guest_scratch();
+    auto* outer = reinterpret_cast<std::uint8_t*>(allocate_guest_scratch(33));
+    outer[32] = 0x5a;
+    const auto mark = guest_scratch_mark();
+    constexpr std::size_t burst = 512 * 1024;
+    host::vm::RegionInfo region{};
+    FX_REQUIRE(host::vm::query(outer + burst - 1, region));
+    FX_CHECK(region.state == host::vm::State::reserved);
+    auto* inner = reinterpret_cast<std::uint8_t*>(allocate_guest_scratch(burst, 64));
+    FX_CHECK_EQ(reinterpret_cast<std::uintptr_t>(inner) % 64, 0u);
+    inner[burst - 1] = 0x7b;
+    guest_scratch_release(mark);
+    FX_CHECK_EQ(outer[32], 0x5a);
+    FX_CHECK_EQ(allocate_guest_scratch(burst, 64), reinterpret_cast<std::uintptr_t>(inner));
+    guest_scratch_release(0);
+    FX_REQUIRE(host::vm::query(inner + burst - 1, region));
+    FX_CHECK(region.committed());
+    FX_CHECK_EQ(allocate_guest_scratch(burst), reinterpret_cast<std::uintptr_t>(outer));
+    outer[burst - 1] = 0x29;
+    FX_CHECK_EQ(outer[burst - 1], 0x29);
+    free_guest_scratch();
+    FX_CHECK_EQ(guest_scratch_mark(), 0u);
+}
 
 namespace {
 

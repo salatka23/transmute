@@ -48,7 +48,32 @@ struct AliasRangeSet {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
 };
 std::atomic<const AliasRangeSet*> g_alias_ranges{nullptr};
-std::atomic<std::uint64_t> g_alias_readers{0};
+// Readers never migrate between counters during a probe. After the seq_cst
+// snapshot exchange, a reader that could still see the old pointer has
+// already incremented its counter. A single scan therefore suffices even
+// when other readers enter and leave during the scan.
+struct alignas(64) AliasReaders {
+    std::atomic<unsigned> count{0};
+};
+constexpr unsigned kReaderStripes = 32;
+AliasReaders g_alias_readers[kReaderStripes];
+
+bool alias_readers_idle() noexcept {
+    for (auto& readers : g_alias_readers)
+        if (readers.count.load(std::memory_order_seq_cst) != 0) return false;
+    return true;
+}
+
+struct AliasReaderGuard {
+    static unsigned stripe() noexcept {
+        static std::atomic<unsigned> next{0};
+        thread_local const unsigned index = next.fetch_add(1, std::memory_order_relaxed) % kReaderStripes;
+        return index;
+    }
+    std::atomic<unsigned>& count = g_alias_readers[stripe()].count;
+    AliasReaderGuard() noexcept { count.fetch_add(1, std::memory_order_seq_cst); }
+    ~AliasReaderGuard() { count.fetch_sub(1, std::memory_order_release); }
+};
 std::unique_ptr<AliasRangeSet> g_current_alias_set;
 std::vector<std::unique_ptr<AliasRangeSet>> g_retired_alias_sets;
 
@@ -207,8 +232,7 @@ void publish_alias_ranges(State& s) {
     }
     const bool unchanged = g_current_alias_set ? (g_current_alias_set->ranges == merged) : merged.empty();
     if (unchanged) {
-        if (!g_retired_alias_sets.empty() && g_alias_readers.load(std::memory_order_seq_cst) == 0)
-            g_retired_alias_sets.clear();
+        if (!g_retired_alias_sets.empty() && alias_readers_idle()) g_retired_alias_sets.clear();
         return;
     }
     auto set = std::make_unique<AliasRangeSet>();
@@ -218,7 +242,7 @@ void publish_alias_ranges(State& s) {
     g_current_alias_set = std::move(set);
     g_alias_ranges.store(g_current_alias_set.get(), std::memory_order_seq_cst);
     g_shared_aliases.store(has_any, std::memory_order_release);
-    if (g_alias_readers.load(std::memory_order_seq_cst) == 0) g_retired_alias_sets.clear();
+    if (!g_retired_alias_sets.empty() && alias_readers_idle()) g_retired_alias_sets.clear();
 }
 
 struct AliasPublishGuard {
@@ -491,10 +515,7 @@ bool committed_in(std::uint64_t begin, std::uint64_t end) {
 
 bool shared_memory_has_alias(std::uint64_t begin, std::uint64_t end) noexcept {
     if (end <= begin || !g_shared_aliases.load(std::memory_order_acquire)) return false;
-    g_alias_readers.fetch_add(1, std::memory_order_seq_cst);
-    struct ReaderGuard {
-        ~ReaderGuard() noexcept { g_alias_readers.fetch_sub(1, std::memory_order_release); }
-    } guard;
+    AliasReaderGuard guard;
     const auto* set = g_alias_ranges.load(std::memory_order_seq_cst);
     if (!set || set->ranges.empty()) return false;
     const auto& r = set->ranges;

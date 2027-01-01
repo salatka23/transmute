@@ -34,6 +34,27 @@ struct KnobGuard {
 
 } // namespace
 
+FX_TEST(neon_fusion_cmhi_shared_threshold) {
+    KnobGuard guard;
+    neon::neon_set_knobs_for_testing(0);
+    for (unsigned size = 0; size < 3; ++size) {
+        const auto cmp = [size](unsigned d, unsigned n, unsigned m) {
+            return 0x6e203400u | (size << 22) | (m << 16) | (n << 5) | d;
+        };
+        for (const auto& pair : {std::array{cmp(0, 0, 2), cmp(1, 1, 2)},
+                                 std::array{cmp(3, 0, 2), cmp(2, 1, 2)},
+                                 std::array{cmp(3, 0, 2), cmp(0, 1, 2)}}) {
+            neon_set_feature_level(-1);
+            if (neon::features().avx) FX_CHECK_EQ(consumed(pair), 2u);
+            for (unsigned seed = 0; seed < 20; ++seed)
+                FX_REQUIRE(check_sequence(emit_neon, special_context(900 + seed, size), pair, "CMHI pair"));
+        }
+        FX_CHECK_EQ(consumed(std::array{cmp(2, 0, 2), cmp(3, 1, 2)}), 1u);
+        FX_CHECK_EQ(consumed(std::array{cmp(1, 0, 2), cmp(3, 1, 2)}), 1u);
+        FX_CHECK_EQ(consumed(std::array{cmp(0, 0, 2), cmp(1, 1, 3)}), 1u);
+    }
+}
+
 FX_TEST(neon_fusion_movemask_consumes_only_safe_spans) {
     KnobGuard guard;
     neon_set_feature_level(2);

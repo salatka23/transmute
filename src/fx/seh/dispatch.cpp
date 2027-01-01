@@ -58,8 +58,9 @@ constexpr unsigned kMaxFrames = 1u << 16;
 struct Boundary {
     std::uint64_t sp;
     BoundaryKind kind;
-    bool has_continuation;
-    Arm64Context continuation;
+    // The caller's host-side snapshot outlives the nested call. Guest
+    // handlers receive a separate writable context in scratch memory.
+    const Arm64Context* continuation;
 };
 
 struct PendingTransfer {
@@ -142,8 +143,7 @@ std::uint64_t invoke_nested(BoundaryKind kind, const Arm64Context* continuation,
     // call_guest starts the callee at the thread's current SP (16-aligned).
     boundary.sp = ctx ? (ctx->x[31] & ~std::uint64_t{15}) : 0;
     boundary.kind = kind;
-    boundary.has_continuation = continuation != nullptr;
-    if (continuation) boundary.continuation = *continuation;
+    boundary.continuation = continuation;
     std::uint64_t result;
     std::size_t level;
     {
@@ -165,10 +165,10 @@ bool cross_boundary(Arm64Context& context, std::size_t& limit) {
     for (std::size_t i = limit; i-- > 0;) {
         const Boundary& boundary = t_state.boundaries[i];
         if (boundary.sp != context.Sp) continue;
-        if (!boundary.has_continuation) return false;
+        if (!boundary.continuation) return false;
         SEH_TRACE("walk: crossing boundary %zu (kind %d) to %s", i, static_cast<int>(boundary.kind),
-                  describe_guest_address(boundary.continuation.Pc).c_str());
-        context = boundary.continuation;
+                  describe_guest_address(boundary.continuation->Pc).c_str());
+        context = *boundary.continuation;
         limit = i;
         return true;
     }
@@ -285,9 +285,21 @@ std::uint32_t dispatch_to_handler(BoundaryKind kind, const Arm64Context& continu
                                   std::uint64_t context_argument, const Arm64Context& dispatcher_context,
                                   Arm64DispatcherContext& dispatcher, std::uint64_t function_entry,
                                   std::uint64_t image_base, std::uint64_t control_pc, std::uint64_t handler_data,
-                                  std::uint64_t target_pc, std::uint64_t nonvol_address, bool control_pc_is_unwound) {
+                                  std::uint64_t target_pc, const Arm64Context& before, bool control_pc_is_unwound) {
+    // One allocation per active handler, independent of how many frames the
+    // walk visits. Outer entry points retain their record and fault context.
+    constexpr auto align16 = [](std::size_t bytes) { return (bytes + 15) & ~std::size_t{15}; };
+    constexpr auto context_offset = align16(sizeof(Arm64NonvolatileRegisters));
+    constexpr auto dispatcher_offset = context_offset + align16(sizeof(Arm64Context));
+    const auto mark = guest_scratch_mark();
+    const auto nonvol_address = allocate_guest_scratch(dispatcher_offset + sizeof(dispatcher), 16);
+    const auto context_address = nonvol_address + context_offset;
+    const auto dispatcher_address = nonvol_address + dispatcher_offset;
+    Arm64NonvolatileRegisters nonvol{};
+    fill_nonvolatile_registers(before, nonvol);
+    write_guest(nonvol_address, &nonvol, sizeof(nonvol));
+    write_guest(context_address, &dispatcher_context, sizeof(dispatcher_context));
     const bool unwinding = kind == BoundaryKind::unwind_handler;
-    const std::uint64_t context_address = place_context(dispatcher_context);
     if (!context_argument) context_argument = context_address;
     dispatcher.ControlPc = control_pc;
     dispatcher.ImageBase = image_base;
@@ -301,7 +313,6 @@ std::uint32_t dispatch_to_handler(BoundaryKind kind, const Arm64Context& continu
     dispatcher.ScopeIndex = 0;
     dispatcher.ControlPcIsUnwound = control_pc_is_unwound ? 1 : 0;
     dispatcher.NonVolatileRegisters = reinterpret_cast<PBYTE>(static_cast<std::uintptr_t>(nonvol_address));
-    const std::uint64_t dispatcher_address = allocate_guest_scratch(sizeof(dispatcher), 16);
     write_guest(dispatcher_address, &dispatcher, sizeof(dispatcher));
 
     (unwinding ? g_unwind_handler_calls : g_handler_calls).fetch_add(1, std::memory_order_relaxed);
@@ -313,6 +324,7 @@ std::uint32_t dispatch_to_handler(BoundaryKind kind, const Arm64Context& continu
     SEH_TRACE("  -> disposition %u", disposition);
     // The handler may have updated the dispatcher context (collided unwind).
     read_guest(dispatcher_address, &dispatcher, sizeof(dispatcher));
+    guest_scratch_release(mark);
     return disposition;
 }
 
@@ -403,10 +415,6 @@ UnwindOutcome unwind_to_target(EntryScope& scope, const Arm64Context& start, con
         if (step.unwind.handler) {
             std::uint32_t flags = record.flags | (is_target ? kFlagTargetUnwind : 0);
             write_guest(record_address + offsetof(EXCEPTION_RECORD, ExceptionFlags), &flags, sizeof(flags));
-            Arm64NonvolatileRegisters nonvol{};
-            fill_nonvolatile_registers(step.before, nonvol);
-            const std::uint64_t nonvol_address = allocate_guest_scratch(sizeof(nonvol), 16);
-            write_guest(nonvol_address, &nonvol, sizeof(nonvol));
             Arm64Context handler_context = step.before;
             handler_context.ContextFlags |= kCtxFull;
             handler_context.X[0] = request.return_value;
@@ -414,7 +422,7 @@ UnwindOutcome unwind_to_target(EntryScope& scope, const Arm64Context& start, con
             const std::uint32_t disposition = dispatch_to_handler(
                 BoundaryKind::unwind_handler, context, step.unwind.handler, record_address, establisher, 0,
                 handler_context, dispatcher, step.function_entry, step.image_base, step.control_pc,
-                step.unwind.handler_data, request.target_pc, nonvol_address, step.control_pc_is_unwound);
+                step.unwind.handler_data, request.target_pc, step.before, step.control_pc_is_unwound);
             if (disposition == disposition_collided_unwind) {
                 g_collided.fetch_add(1, std::memory_order_relaxed);
             } else if (disposition != disposition_continue_search) {
@@ -585,16 +593,12 @@ void dispatch_exception_internal(EntryScope& scope, const Arm64Context& fault_co
         if (!within_bounds(guest, step.unwind.establisher_frame)) break;
         if (!step.unwind.handler) continue;
 
-        Arm64NonvolatileRegisters nonvol{};
-        fill_nonvolatile_registers(step.before, nonvol);
-        const std::uint64_t nonvol_address = allocate_guest_scratch(sizeof(nonvol), 16);
-        write_guest(nonvol_address, &nonvol, sizeof(nonvol));
         write_guest(record_address + offsetof(EXCEPTION_RECORD, ExceptionFlags), &record.flags, sizeof(record.flags));
         Arm64DispatcherContext dispatcher{};
         const std::uint32_t disposition = dispatch_to_handler(
             BoundaryKind::exception_handler, fault_context, step.unwind.handler, record_address,
             step.unwind.establisher_frame, context_address, context, dispatcher, step.function_entry,
-            step.image_base, step.control_pc, step.unwind.handler_data, 0, nonvol_address,
+            step.image_base, step.control_pc, step.unwind.handler_data, 0, step.before,
             step.control_pc_is_unwound);
 
         switch (disposition) {

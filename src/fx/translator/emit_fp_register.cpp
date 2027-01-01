@@ -4,8 +4,15 @@
 #include "fx/translator/emit_fp.hpp"
 #include "fx/translator/translator.hpp"
 
+#include <string>
+
 namespace transmute::fx {
 
-void register_fp_emitters() { register_family_emitter(fp_family()); }
+void register_fp_emitters() {
+    auto family = fp_family();
+    static const std::string name = std::string(family.name) + "+constslot";
+    family.name = name.c_str();
+    register_family_emitter(family);
+}
 
 } // namespace transmute::fx

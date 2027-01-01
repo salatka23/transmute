@@ -153,6 +153,12 @@ std::vector<ImportSearch> search_static_imports(const Module& m, const SearchCon
         probes.push_back({at, std::move(name), {}});
     }
     if (probes.size() < 2) return {};
+    // A small launcher often imports its adjacent engine DLL followed by
+    // the same runtime DLL the engine imports (e.g. python311 and vcruntime).
+    // With only one other name, resolve the local dependency first. Its
+    // imports can satisfy the second descriptor without a second PATH walk.
+    if (probes.size() == 2 && !s.app_dir.empty() && file_exists(s.app_dir + L"\\" + probes.front().name))
+        return {};
     // Thread-pool workers don't inherit a caller's impersonation token.
     HANDLE token;
     if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {

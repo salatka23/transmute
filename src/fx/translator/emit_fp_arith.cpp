@@ -307,22 +307,30 @@ bool emit_minmax_const(FpEmit& e, const Inst& in, Shape s, unsigned w) {
         }
     }
     if (match == Match::none) return false;
-    const Xmm x = e.vec(xr), cv = e.vec(cr);
     if (match == Match::one_insn) {
         // Both x and c are proven non-NaN: a single x64 vmax/vmin is 100%
         // bit-exact and never sets MXCSR.IE. Order (first, second) so a +-0 tie
         // returns A64's exact signed zero (x64 returns the 2nd operand on tie).
         const bool c_second = normal(matched_c) || exact_zero(matched_c);
-        const bool zero = s.scalar ? e.zero_above(c_second ? xr : cr, w) : w == 128;
+        const unsigned lhs = c_second ? xr : cr;
+        const Opnd a = e.src(lhs), b = e.src(c_second ? cr : xr);
+        const bool zero = s.scalar ? a.is_mem || e.zero_above(lhs, w) : w == 128;
+        const Xmm first = load_opnd(e, a, s);
         const Xmm d = e.dest(in.rd);
-        e.op(s.pick(is_max ? fops::max : fops::min), d, c_second ? x : cv, c_second ? cv : x);
+        e.op(s.pick(is_max ? fops::max : fops::min), d, first, b);
         if (!zero) e.zero_upper(d, w);
         return true;
     }
+    // Both paths need the operands in registers for NaN repair. Loading
+    // just the scalar from a current slot also supplies zero upper lanes.
+    const Opnd xs = e.src(xr), cs = e.src(cr);
+    const Xmm x = load_opnd(e, xs, s), cv = load_opnd(e, cs, s);
+    const bool x_zero = xs.is_mem || e.zero_above(xr, w);
+    const bool c_zero = cs.is_mem || e.zero_above(cr, w);
     if (match == Match::scalar_quiet_nan) {
         e.ctx.clobber_host_flags();
         const Xmm nan_val = nm ? cv : x;
-        const bool zero = e.zero_above(xr, w) && (!nm || e.zero_above(cr, w));
+        const bool zero = x_zero && (!nm || c_zero);
         const Xmm d = e.dest(in.rd);
         const Label done = e.as.new_label();
         e.ucomi(dbl, x, x, false);
@@ -374,7 +382,7 @@ bool emit_minmax_const(FpEmit& e, const Inst& in, Shape s, unsigned w) {
         const bool c_second = normal(matched_c) || exact_zero(matched_c);
         e.op(mm, d, c_second ? x : cv, c_second ? cv : x);
         e.as.bind(done);
-        const bool zero = s.scalar ? (e.zero_above(in.rn, w) && e.zero_above(in.rm, w)) : w == 128;
+        const bool zero = s.scalar ? x_zero && ((c_second && !nm) || c_zero) : w == 128;
         if (!zero) e.zero_upper(d, w);
 
         const Mem quiet = s.scalar ? e.kscalar(es, dbl ? 0x0008000000000000ull : 0x00400000ull)
@@ -789,7 +797,7 @@ void minmax_exact_deferred(FpEmit& e, K kind, Shape s, unsigned width, Xmm d, Xm
     minmax_nan_guard(e, s, width, a, b, t0, flags_live, guard, cold);
 
     // Numeric fast path: safe even when d == a or d == b (t0 != a, b, d).
-    if (sz_dead) {
+    if (sz_dead || a == b) {
         e.op(mm, d, a, b);
     } else {
         e.op(mm, t0, b, a);

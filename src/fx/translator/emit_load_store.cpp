@@ -274,7 +274,7 @@ EmitContext::GuestAddress guest_address_of(const Inst& d) {
 // on Z and C (EQ/NE/CS/CC/HI/LS), with NZCV dead afterwards and no intervening
 // faults, branches, or flag writes. Lets narrow LDRB/LDRH fuse with CMP/TST
 // even when narrow SF/OF differ from 32/64-bit AArch64 N/V.
-bool sole_zf_cf_consumer(const Plan& plan, std::int32_t alu_index) {
+bool sole_zf_cf_consumer(const Plan& plan, std::int32_t alu_index, bool allow_signed_cmp = false) {
     const auto n = static_cast<std::int32_t>(plan.insts.size());
     const auto& pa = plan.insts[static_cast<std::size_t>(alu_index)];
     if (!pa.flags_live_out) return true;
@@ -289,10 +289,51 @@ bool sole_zf_cf_consumer(const Plan& plan, std::int32_t alu_index) {
             if (pj.inst.kind != Kind::branch_cond && pj.inst.kind != Kind::csel) return false;
             switch (pj.inst.cond) {
             case 0: case 1: case 2: case 3: case 8: case 9: return true;   // EQ NE HS LO HI LS
+            case 10: case 11: case 12: case 13: return allow_signed_cmp;   // GE LT GT LE
             default: return false;
             }
         }
         if (pj.writes_flags || pj.may_fault || pj.flow != Flow::normal) return false;
+    }
+    return false;
+}
+
+constexpr bool safe_ls_imm32(std::int32_t i32, bool allow_zero) {
+    const auto u = static_cast<std::uint32_t>(i32);
+    if (u == 0) return allow_zero;
+    return u != 1u && (u >> 8) != 1u && (u >> 16) != 1u && (u >> 24) != 1u;
+}
+
+bool ls_gpr_read_soon_after(const Plan& plan, std::int32_t at, unsigned g) {
+    if (g >= 31) return false;
+    const auto n = static_cast<std::int32_t>(plan.uses.size());
+    const auto bit = 1u << g;
+    for (std::int32_t j = at + 1; j < n && j <= at + 16; ++j) {
+        const auto& u = plan.uses[static_cast<std::size_t>(j)];
+        if (u.bits & (kUseLeader | kUseOpaque)) return false;
+        if (u.reads & bit) return true;
+        if (u.writes & bit) return false;
+        if (u.bits & kUseStraight) continue;
+        const auto& pj = plan.insts[static_cast<std::size_t>(j)];
+        if (pj.flow == Flow::cond && pj.fall == j + 1 && j + 1 < n &&
+            !plan.insts[static_cast<std::size_t>(j + 1)].leader)
+            continue;
+        return false;
+    }
+    return false;
+}
+
+bool ls_next_branch_match(const Plan& plan, std::int32_t index, std::uint64_t pc, unsigned rd, unsigned bits,
+                          bool& is_sign_tbz) {
+    is_sign_tbz = false;
+    const auto n_inst = static_cast<std::int32_t>(plan.insts.size());
+    if (index + 1 >= n_inst) return false;
+    const auto& p = plan.insts[static_cast<std::size_t>(index) + 1];
+    if (p.leader || p.pc != pc + 4) return false;
+    if (p.inst.kind == Kind::compare_branch && p.inst.rd == rd && (p.inst.sf ? 64u : 32u) == bits) return true;
+    if (p.inst.kind == Kind::test_branch && p.inst.rd == rd && p.inst.amount + 1u == bits) {
+        is_sign_tbz = true;
+        return true;
     }
     return false;
 }
@@ -374,6 +415,25 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
         (bits == width || (bits < width && d.mem == MemOp::load && sole_zf_cf_consumer(plan_, alu_index)))) {
         const auto other = c.rn == d.rd ? c.rm : c.rn;
         if (other == 31) return 0;
+        std::uint64_t cval = 0;
+        if (known_constant(plan_, alu_index, other, cval)) {
+            const std::uint64_t mask = bits == 64 ? ~0ULL : ((1ULL << bits) - 1u);
+            const auto kval = cval & mask;
+            const bool fits = bits != 64 ||
+                static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(kval))) == kval;
+            const auto i32 = static_cast<std::int32_t>(static_cast<std::uint32_t>(kval));
+            const bool imm_ok = bits < 32 ? (i32 != 0 || disp8(m))
+                                          : (safe_ls_imm32(i32, false) || (i32 == 1 && m.disp == 0 && m.index == Gp::none));
+            if (fits && imm_ok) {
+                note_write(d.rd);
+                mark_may_fault();
+                a_.test(bits, m, i32);
+                fault_close();
+                if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+                set_flags(FlagsProducer::logic);
+                return 1;
+            }
+        }
         const auto mask = in_reg(val(other));
         mark_may_fault();
         a_.emit_rm(bits == 16 ? 0x66 : 0, bits == 64, {static_cast<std::uint8_t>(bits == 8 ? 0x84 : 0x85)},
@@ -382,6 +442,120 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
         if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
         set_flags(FlagsProducer::logic);
         return 1;
+    }
+    // Narrow sign-extending load (LDRSB/LDRSH) + CMP #imm (0 <= imm <= 127 / 32767)
+    // feeding EQ/NE/HS/LO/HI/LS/GE/LT/GT/LE: 8/16-bit CMP matches 32/64-bit on
+    // ZF, CF (unsigned), and SF^OF (signed) for all signed 8/16-bit values vs
+    // non-negative signed 8/16-bit immediates.
+    if ((d.size == 0 || d.size == 1) && (d.mem == MemOp::load_signed32 || d.mem == MemOp::load_signed64)) {
+        const unsigned nbits = 8u << d.size;
+        const std::int64_t smax = (1LL << (nbits - 1)) - 1;
+        if (c.kind == Kind::add_sub_imm && c.op == 1 && c.s && c.rd == 31 && c.rn == d.rd &&
+            c.imm >= 0 && c.imm <= smax && (c.imm != 0 || disp8(m)) && gpr_dead_after(alu_index, d.rd) &&
+            sole_zf_cf_consumer(plan_, alu_index, true)) {
+            note_write(d.rd);
+            mark_may_fault();
+            a_.alu(x64::Alu::cmp, nbits, m, static_cast<std::int32_t>(c.imm));
+            fault_close();
+            if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+            set_flags(FlagsProducer::sub);
+            return 1;
+        }
+    }
+    // Dead-temp LDR* Wt/Xt, [m]; LSL/LSR/ASR/AND/ORR/EOR/ANDS/ADD/SUB/ADDS/SUBS Wd/Xd, Wt/Xt, #imm
+    // with distinct destination (c.rd != d.rd, d.rd dead after c): load directly into
+    // dst(c.rd) and execute the unary/immediate op in-place, saving a mov + temp GPR
+    // (100% VEH fault exact because the single x86 load commits dst(c.rd) only on success).
+    if (c.rd < 31 && c.rd != d.rd && c.rn == d.rd &&
+        (c.kind == Kind::bitfield || c.kind == Kind::logic_imm || c.kind == Kind::add_sub_imm) &&
+        gpr_dead_after(alu_index, d.rd)) {
+        const unsigned cbits = c.sf ? 64u : 32u;
+        const bool width_ok = (d.mem == MemOp::load && bits <= cbits) ||
+                              (d.mem == MemOp::load_signed64) ||
+                              (d.mem == MemOp::load_signed32 && !c.sf);
+        if (width_ok) {
+            // (a) LDR* + pure LSL/LSR/ASR #imm into distinct destination
+            if (c.kind == Kind::bitfield && c.op != 1) {
+                const unsigned r = c.amount, s = c.imms;
+                const bool is_rshift = s >= r && s + 1 == cbits && r > 0;
+                const bool is_lshift = s < r && (cbits - r) + (s + 1) >= cbits && r > 0;
+                const unsigned lamt = cbits - r;
+                const bool lea_lshift = is_lshift && lamt <= 3;
+                if ((is_rshift || is_lshift) && (lea_lshift || !keep_flags() || !flags_read_after())) {
+                    bool is_sign_tbz = false;
+                    const bool feeds_br = ls_next_branch_match(plan_, alu_index, pb.pc, c.rd, cbits, is_sign_tbz);
+                    if (!lea_lshift && keep_flags()) materialize(true);
+                    const auto dest = dst(c.rd);
+                    mark_may_fault();
+                    access(d, dest, m, 1u << d.size, d.mem, c.sf);
+                    fault_close();
+                    if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+                    if (is_lshift && lamt <= 3 && (keep_flags() || !feeds_br)) {
+                        if (lamt == 1) a_.lea(cbits, dest, ptr(dest, dest, 1));
+                        else a_.lea(cbits, dest, x64::ptr_index(dest, 1u << lamt));
+                    } else {
+                        const auto sop = is_rshift ? (c.op == 0 ? x64::Shift::sar : x64::Shift::shr) : x64::Shift::shl;
+                        a_.shift(sop, cbits, dest, static_cast<std::uint8_t>(is_rshift ? r : lamt));
+                        if (is_host(flags_)) flags_ = FlagsState::ctx;
+                        zf_inst_ = alu_index;
+                        if (feeds_br && is_sign_tbz) logic_flags_inst_ = alu_index;
+                        zf_guest_ = static_cast<std::uint8_t>(c.rd);
+                        zf_bits_ = static_cast<std::uint8_t>(cbits);
+                    }
+                    return 1;
+                }
+            }
+            // (b) LDR* + AND/ORR/EOR/ANDS #imm into distinct destination
+            if (c.kind == Kind::logic_imm && (c.s || !keep_flags() || !flags_read_after())) {
+                const auto mask = cbits == 64 ? ~0ULL : 0xffffffffULL;
+                const auto kval = static_cast<std::uint64_t>(c.imm) & mask;
+                const bool fits = !c.sf ||
+                    static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(kval))) == kval;
+                if (fits && !(c.op == 0 && (kval == 0xff || kval == 0xffff || kval == 0xffffffffULL))) {
+                    if (!c.s && keep_flags()) materialize(true);
+                    const auto dest = dst(c.rd);
+                    mark_may_fault();
+                    access(d, dest, m, 1u << d.size, d.mem, c.sf);
+                    fault_close();
+                    if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+                    static constexpr x64::Alu kLOps[4] = {x64::Alu::and_, x64::Alu::or_, x64::Alu::xor_, x64::Alu::and_};
+                    a_.alu(kLOps[c.op], cbits, dest, static_cast<std::int32_t>(static_cast<std::uint32_t>(kval)));
+                    zf_inst_ = alu_index;
+                    logic_flags_inst_ = alu_index;
+                    zf_guest_ = static_cast<std::uint8_t>(c.rd);
+                    zf_bits_ = static_cast<std::uint8_t>(cbits);
+                    if (c.s) set_flags(FlagsProducer::logic);
+                    else if (is_host(flags_)) flags_ = FlagsState::ctx;
+                    return 1;
+                }
+            }
+            // (c) LDR* + ADD/SUB/ADDS/SUBS #imm into distinct destination
+            if (c.kind == Kind::add_sub_imm && c.imm != 0) {
+                const auto imm = static_cast<std::int32_t>(c.imm);
+                bool is_sign_tbz = false;
+                const bool feeds_br = !c.s && ls_next_branch_match(plan_, alu_index, pb.pc, c.rd, cbits, is_sign_tbz);
+                const bool use_flag_op = c.s || (feeds_br && (!keep_flags() || !flags_read_after()));
+                if (use_flag_op && !c.s && keep_flags()) materialize(true);
+                const auto dest = dst(c.rd, true);
+                mark_may_fault();
+                access(d, dest, m, 1u << d.size, d.mem, c.sf);
+                fault_close();
+                if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+                if (use_flag_op) {
+                    if (c.op) a_.sub(cbits, dest, imm);
+                    else a_.add(cbits, dest, imm);
+                    zf_inst_ = alu_index;
+                    if (feeds_br && is_sign_tbz) logic_flags_inst_ = alu_index;
+                    zf_guest_ = static_cast<std::uint8_t>(c.rd);
+                    zf_bits_ = static_cast<std::uint8_t>(cbits);
+                    if (c.s) set_flags(c.op ? FlagsProducer::sub : FlagsProducer::add);
+                    else if (is_host(flags_)) flags_ = FlagsState::ctx;
+                } else {
+                    a_.lea(cbits, dest, ptr(dest, c.op ? -imm : imm));
+                }
+                return 1;
+            }
+        }
     }
     // A W consumer of LDRSW also sees precisely the bits in memory.
     if (d.mem != MemOp::load && bits != width) return 0;
@@ -453,6 +627,56 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
         fault_close();
         if (c.rd != d.rd && !pinned(d.rd)) cache_drop_guest(gc_, d.rd);
         return 1;
+    }
+    // 0a2. LDR Wt/Xt, [mem]; LSLV/LSRV/ASRV Wd/Xd, Wt/Xt, Wm/Xm -> BMI2 shlx/shrx/sarx dest, [mem], mr.
+    if (c.kind == Kind::dp2 && (c.op == dp2_lslv || c.op == dp2_lsrv || c.op == dp2_asrv) &&
+        c.rn == d.rd && c.rm != d.rd && c.rm < 31 && c.rd < 31 && cpu_features().bmi2 &&
+        (c.rd == d.rd || gpr_dead_after(alu_index, d.rd))) {
+        const auto mr = in_reg(val(c.rm));
+        const auto dest = dst(c.rd);
+        const std::uint8_t pp = c.op == dp2_lslv ? 1u : (c.op == dp2_lsrv ? 3u : 2u);
+        mark_may_fault();
+        a_.vex_rm({pp, 2, 0xf7, is64}, false, x64::id(dest), x64::id(mr), m);
+        fault_close();
+        if (c.rd != d.rd && !pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+        return 1;
+    }
+    // 0a3. LDR Wt/Xt, [mem]; UBFX/SBFX Wd/Xd, Wt/Xt, #lsb, #len -> BMI2 rorx [mem] + ext, or BMI1 bextr [mem].
+    if (c.kind == Kind::bitfield && c.op != 1 && c.imms >= c.amount && c.rn == d.rd && c.rd < 31 &&
+        c.amount > 0 && (c.rd == d.rd || gpr_dead_after(alu_index, d.rd))) {
+        const unsigned lsb = c.amount, len = c.imms - c.amount + 1u;
+        const bool sign = c.op == 0;
+        if ((len == 8 || len == 16 || len == 32) && cpu_features().bmi2) {
+            const auto dest = dst(c.rd);
+            mark_may_fault();
+            a_.vex_rm({3, 3, 0xf0, is64}, false, x64::id(dest), 0, m, 1);
+            a_.db(static_cast<std::uint8_t>(lsb));
+            fault_close();
+            if (len == 32) {
+                if (sign) a_.movsx(64, dest, dest, 32);
+                else a_.mov(32, dest, dest);
+            } else if (sign) {
+                a_.movsx(bits, dest, dest, len);
+            } else {
+                a_.movzx(32, dest, dest, len);
+            }
+            if (c.rd != d.rd && !pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+            return 1;
+        }
+        if (!sign && lsb + len < bits && cpu_features().bmi1 && !keep_flags()) {
+            const auto ctrl = alloc();
+            const auto dest = dst(c.rd);
+            a_.mov_imm(ctrl, (len << 8) | lsb);
+            mark_may_fault();
+            a_.vex_rm({0, 2, 0xf7, is64}, false, x64::id(dest), x64::id(ctrl), m);
+            fault_close();
+            if (is_host(flags_)) flags_ = FlagsState::ctx;
+            if (c.rd != d.rd && !pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+            zf_inst_ = alu_index;
+            zf_guest_ = static_cast<std::uint8_t>(c.rd);
+            zf_bits_ = static_cast<std::uint8_t>(bits);
+            return 1;
+        }
     }
     // 0b. LDR Wt/Xt, [mem]; CLZ Wd/Xd, Wt/Xt -> lzcnt dest, [mem] (single faulting x86 insn).
     if (c.kind == Kind::dp1 && c.op == dp1_clz && c.rn == d.rd && c.rd < 31 &&
@@ -577,10 +801,10 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
             return 1;
         }
     }
-    // 3. LDR Wt/Xt, [mem]; CMP Wn/Xn, Wt/Xt (or CMP Wt/Xt, Wm/Xm).
-    if (c.kind == Kind::add_sub_shift && c.op == 1 && c.s && c.rd == 31 && c.amount == 0 &&
+    // 3. LDR Wt/Xt, [mem]; CMP Wn/Xn, Wt/Xt (or CMP Wt/Xt, Wm/Xm[, shift #amt]).
+    if (c.kind == Kind::add_sub_shift && c.op == 1 && c.s && c.rd == 31 &&
         gpr_dead_after(alu_index, d.rd)) {
-        if (c.rm == d.rd && c.rn != d.rd) {
+        if (c.amount == 0 && c.rm == d.rd && c.rn != d.rd) {
             const auto nv = val(c.rn);
             const Gp nr = nv.is_zero() ? zero_reg() : in_reg(nv);
             mark_may_fault();
@@ -591,7 +815,7 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
             return 1;
         }
         if (c.rn == d.rd && c.rm != d.rd) {
-            const auto mv = val(c.rm);
+            const auto mv = c.amount == 0 ? val(c.rm) : shifted(c.rm, c.shift, c.amount, bits);
             const Gp mr = mv.is_zero() ? zero_reg() : in_reg(mv);
             mark_may_fault();
             a_.alu(x64::Alu::cmp, bits, m, mr);
@@ -1104,6 +1328,56 @@ void RegionEmitter::e_load_store_pair(const Inst& d) {
     };
     if (d.mem == MemOp::store) {
         const auto v1 = val(d.rd), v2 = val(d.ra);
+        // Paired 128-bit STP XZR, XZR via spare uncached XMM: 2 flag-free
+        // instructions, 0 scratch GPRs, half the code bytes of two mov [m], 0.
+        if (d.size == 3 && v1.is_zero() && v2.is_zero() && isel_on(isel_no_srcreg) &&
+            (free_xmm_ & ~vc_.mask) != 0) {
+            const auto z = alloc_vec();
+            if (vex_moves_) a_.vex_rr({0, 1, 0x57, false}, false, x64::id(z), x64::id(z), x64::id(z));
+            else a_.pxor(z, z);
+            mark_may_fault();
+            vmove(m1, z);
+            fault_close();
+            if (!writeback && !cur_->leader && zf_inst_ == index_ - 1 && !flags_saved_ && bool_reader_ < 0) {
+                zf_inst_ = index_;
+                if (logic_flags_inst_ == index_ - 1) logic_flags_inst_ = index_;
+            }
+            if (writeback) {
+                const auto w = result_pair(d.rn, true, Gp::none);
+                a_.lea(64, w, ptr(base, imm));
+            }
+            return;
+        }
+        // Paired 128-bit STP of adjacent unpinned 64-bit guest GPRs (x[g], x[g+1],
+        // contiguous in GuestContext::x[]): 2 XMM instructions instead of 4 GPR
+        // load+store instructions, with 0 GPR allocations/evictions (prologues!).
+        if (d.size == 3 && d.rd < 30 && d.ra == d.rd + 1 && isel_on(isel_no_srcreg) &&
+            !pinned(d.rd) && !pinned(d.ra) && (free_xmm_ & ~vc_.mask) != 0 &&
+            ((galias_dirty_ >> d.rd) & 1u) == 0 && ((galias_dirty_ >> d.ra) & 1u) == 0 &&
+            (gc_.host[d.rd] < 0 || ((gc_.dirty >> static_cast<unsigned>(gc_.host[d.rd])) & 1u) == 0) &&
+            (gc_.host[d.ra] < 0 || ((gc_.dirty >> static_cast<unsigned>(gc_.host[d.ra])) & 1u) == 0)) {
+            const bool c1 = cached_gpr(d.rd) != Gp::none;
+            const bool c2 = cached_gpr(d.ra) != Gp::none;
+            const bool worth = (!c1 && !c2 && !(gpr_read_soon(d.rd) && gpr_read_soon(d.ra))) ||
+                               (!c1 && c2 && !gpr_read_soon(d.rd)) ||
+                               (c1 && !c2 && !gpr_read_soon(d.ra));
+            if (worth) {
+                const auto tmp = alloc_vec();
+                vmove(tmp, gmem(d.rd));
+                mark_may_fault();
+                vmove(m1, tmp);
+                fault_close();
+                if (!writeback && !cur_->leader && zf_inst_ == index_ - 1 && !flags_saved_ && bool_reader_ < 0) {
+                    zf_inst_ = index_;
+                    if (logic_flags_inst_ == index_ - 1) logic_flags_inst_ = index_;
+                }
+                if (writeback) {
+                    const auto w = result_pair(d.rn, true, Gp::none);
+                    a_.lea(64, w, ptr(base, imm));
+                }
+                return;
+            }
+        }
         const auto reg_of = [&](const Val& v) { return v.is_zero() ? Gp::none : in_reg(v); };
         auto r1 = reg_of(v1), r2 = reg_of(v2);
         bool clobbered_flags = false;
@@ -1127,6 +1401,36 @@ void RegionEmitter::e_load_store_pair(const Inst& d) {
     } else {
         const bool keep1 = d.rd != 31 && !(writeback && d.rd == d.rn) && d.rd != d.ra;
         const bool keep2 = d.ra != 31 && !(writeback && d.ra == d.rn);
+        // Paired 128-bit LDP into adjacent unpinned 64-bit guest GPR slots
+        // (x[g], x[g+1], contiguous in GuestContext::x[]) when neither register
+        // is read soon or expected in a merge host (epilogue callee-save restores!):
+        // 2 XMM instructions instead of 4 GPR load+flush instructions, 0 GPR spills,
+        // single atomic faulting 16-byte read (100% VEH fault exact).
+        if (d.size == 3 && d.rd < 30 && d.ra == d.rd + 1 && keep1 && keep2 && isel_on(isel_no_srcreg) &&
+            !family_mode_ && !pinned(d.rd) && !pinned(d.ra) && (free_xmm_ & ~vc_.mask) != 0 &&
+            galias_host_[d.rd] < 0 && galias_host_[d.ra] < 0 &&
+            !(branch_alias_pin_ != Gp::none && (branch_alias_guest_ == d.rd || branch_alias_guest_ == d.ra)) &&
+            (gc_.host[d.rd] < 0 || galias_of_[static_cast<unsigned>(gc_.host[d.rd])] == 0) &&
+            (gc_.host[d.ra] < 0 || galias_of_[static_cast<unsigned>(gc_.host[d.ra])] == 0) &&
+            !(dead_on_ && write_back_ && index_ >= 0 && static_cast<std::size_t>(index_) < s_.olive_out.size() &&
+              ((s_.olive_out[static_cast<std::size_t>(index_)] >> d.rd) & 3u) == 0) &&
+            !ls_gpr_read_soon_after(plan_, index_, d.rd) && !ls_gpr_read_soon_after(plan_, index_, d.ra) &&
+            merge_host(d.rd, false) < 0 && merge_host(d.ra, false) < 0) {
+            const auto tmp = alloc_vec();
+            mark_may_fault();
+            vmove(tmp, m1);
+            fault_close();
+            if (gc_.host[d.rd] >= 0) cache_drop_guest(gc_, d.rd);
+            if (gc_.host[d.ra] >= 0) cache_drop_guest(gc_, d.ra);
+            note_write(d.rd);
+            note_write(d.ra);
+            vmove(gmem(d.rd), tmp);
+            if (writeback) {
+                const auto w = result_pair(d.rn, true, Gp::none);
+                a_.lea(64, w, ptr(base, imm));
+            }
+            return;
+        }
         // A pinned first destination with an unpinned (pending) or discarded
         // second one: access the second word first and load the pin last,
         // so no pinned register changes before the last access without a

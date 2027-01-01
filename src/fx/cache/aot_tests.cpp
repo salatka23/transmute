@@ -6,13 +6,19 @@
 #include "fx/cache/cache_internal.hpp"
 #include "fx/cache/pe_view.hpp"
 #include "fx/cache/test_support.hpp"
+#include "fx/host/file.hpp"
+#include "fx/host/process.hpp"
+#include "fx/host/text.hpp"
 #include "fx/testing/test.hpp"
 
-#include <windows.h>
-
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
+#include <cwctype>
 #include <string>
+#include <string_view>
+#include <vector>
 
 using namespace transmute::fx;
 using namespace transmute::fx::cache_test;
@@ -21,12 +27,15 @@ namespace {
 
 const std::wstring kBlender = FX_CACHE_BLENDER_DIR;
 
-std::string narrow(const std::wstring& w) {
-    if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<std::size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+std::string narrow(const std::wstring& w) { return host::to_utf8(w); }
+
+bool write_bytes(const std::wstring& path, const void* data, std::size_t size) {
+    namespace file = host::file;
+    auto handle = file::open(path, file::kWrite, file::kShareNone, file::Create::create_always, file::Flags::normal);
+    if (!handle) return false;
+    const bool ok = file::write_all(handle, data, size);
+    file::close(handle);
+    return ok;
 }
 
 const std::vector<std::wstring>& blender_images() {
@@ -37,7 +46,9 @@ const std::vector<std::wstring>& blender_images() {
 std::wstring blender_image(const wchar_t* file_name) {
     for (const std::wstring& path : blender_images()) {
         const std::wstring name = cache_detail::file_name_of(path);
-        if (_wcsicmp(name.c_str(), file_name) == 0) return path;
+        const std::wstring_view wanted(file_name);
+        if (std::equal(name.begin(), name.end(), wanted.begin(), wanted.end(),
+                       [](wchar_t a, wchar_t b) { return std::towlower(a) == std::towlower(b); })) return path;
     }
     return {};
 }
@@ -47,6 +58,115 @@ std::wstring relative(const std::wstring& path) {
 }
 
 } // namespace
+
+FX_TEST(aot_pdata_reads_only_backed_words_and_preserves_section_order) {
+    std::vector<std::uint8_t> data(0x600);
+    const auto put = [&](std::size_t offset, auto value) {
+        std::memcpy(data.data() + offset, &value, sizeof(value));
+    };
+    put(0, std::uint16_t{0x5a4d});
+    put(0x3c, 0x80u);
+    put(0x80, 0x4550u);
+    put(0x86, std::uint16_t{2});
+    put(0x94, std::uint16_t{144});
+    constexpr unsigned opt = 0x98, table = opt + 144;
+    put(opt, std::uint16_t{0x20b});
+    put(opt + 60, 0x200u);
+    put(opt + 108, 4u);
+    put(opt + 136, 0x1000u);
+    put(opt + 140, 32u);
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto section = table + 40 * i;
+        put(section + 8, 0x200u);
+        put(section + 12, 0x1000u + i * 0x1000);
+        put(section + 16, 0x200u);
+        put(section + 20, 0x200u + i * 0x200);
+    }
+    // Two unpacked entries in one section, one just past it, one packed.
+    for (unsigned i = 0; i < 4; ++i) put(0x200 + 8 * i, 0x3000u + i * 0x100);
+    put(0x204, 0x2000u);
+    put(0x20c, 0x21fcu);
+    put(0x214, 0x2200u);
+    put(0x21c, 1u | (7u << 2));
+    put(0x400, 3u);
+    put(0x5fc, 5u);
+    pe::Image image;
+    FX_REQUIRE(image.parse(data.data(), data.size(), nullptr));
+    const auto functions = pe::pdata_functions(image);
+    FX_REQUIRE(functions.size() == 4);
+    FX_CHECK_EQ(functions[0].end, 0x300cu);
+    FX_CHECK_EQ(functions[1].end, 0x3114u);
+    FX_CHECK_EQ(functions[2].end, 0x3200u);
+    FX_CHECK_EQ(functions[3].end, 0x331cu);
+
+    // A prior section aliases part of the second. The first lookup can
+    // only hit the second section, but the next must use the earlier one.
+    put(table + 40 + 12, 0x1100u);
+    put(0x204, 0x12fcu);
+    put(0x20c, 0x1100u);
+    put(0x300, 11u);
+    FX_REQUIRE(image.parse(data.data(), data.size(), nullptr));
+    const auto overlapping = pe::pdata_functions(image);
+    FX_REQUIRE(overlapping.size() == 4);
+    FX_CHECK_EQ(overlapping[0].end, 0x3014u);
+    FX_CHECK_EQ(overlapping[1].end, 0x312cu);
+}
+
+FX_TEST(aot_fold_keeps_serial_order_and_each_journals_valid_prefix) {
+    namespace fmt = cachefmt;
+    TempDir dir(L"fold-order");
+    const auto key = cache_detail::make_key(0x7832, 16u << 20, {});
+    const auto stem = cache_detail::stem_path(dir.path(), L"parallel.dll", key);
+    const auto reference = cache_detail::stem_path(dir.path(), L"reference.dll", key);
+    constexpr std::uint64_t base = 0x180000000ull;
+    std::vector<std::uint8_t> first;
+    FX_REQUIRE(fmt::encode_record(make_region(base, 4096, 32, 0), base, key.file_size, 0, first));
+    const fmt::RecordRef initial{first.data(), static_cast<std::uint32_t>(first.size())};
+    for (const auto& file : {stem, reference})
+        FX_REQUIRE(cache_detail::write_main(file, key, {&initial, 1}, false, nullptr, nullptr));
+
+    fmt::FileHeader header{};
+    header.magic = fmt::kFileMagic;
+    header.header_size = sizeof(header);
+    header.kind = fmt::kKindJournal;
+    header.key = key;
+    header.header_checksum = fmt::header_checksum(header);
+    std::vector<std::vector<std::uint8_t>> journals(8);
+    std::vector<fmt::RecordRef> expected;
+    for (unsigned j = 0; j < journals.size(); ++j) {
+        auto& bytes = journals[j];
+        bytes.resize(sizeof(header));
+        std::memcpy(bytes.data(), &header, sizeof(header));
+        // Interleave starts, repeating the first two in every file. A newer
+        // provisional record must not displace a final one.
+        std::size_t corrupt = 0;
+        for (unsigned i = 0; i < 1280; ++i) {
+            if (j == 3 && i == 1278) corrupt = bytes.size();
+            const auto rva = 4096u + (i < 2 ? i : i * 8 + j) * 512u;
+            auto region = make_region(base, rva, 32, j + 1);
+            if (i == 0 && j == 7) region.tier = 0;
+            FX_REQUIRE(fmt::encode_record(region, base, key.file_size, i, bytes));
+        }
+        // A bad checksum followed by a valid record: neither may survive.
+        const auto end = corrupt ? corrupt : bytes.size();
+        if (corrupt) bytes[corrupt + offsetof(fmt::RecordHeader, checksum)] ^= 1;
+        if (j == 6) bytes.insert(bytes.end(), first.begin(), first.begin() + 32);   // torn header
+        fmt::walk_records(bytes.data(), sizeof(header), end, true, [&](std::size_t offset, const fmt::RecordView& r) {
+            expected.push_back({bytes.data() + offset, r.header->size});
+        });
+        FX_REQUIRE(write_bytes(stem + L".j" + std::to_wstring(j) + L".fxj", bytes.data(), bytes.size()));
+    }
+    FX_REQUIRE(expected.size() == 8u * 1280 - 2);
+    FX_REQUIRE(cache_detail::write_main(reference, key, expected, true, nullptr, nullptr));
+    FX_REQUIRE(cache_detail::claim_fold(stem));
+    FX_REQUIRE(cache_detail::fold_stem(stem));
+    FX_CHECK(dir.files(L"*.fxj").empty());
+    FX_CHECK(dir.files(L"*.fold").empty());
+    pe::MappedFile actual, serial;
+    FX_REQUIRE(actual.open(stem + L".fxc", false) && serial.open(reference + L".fxc", false));
+    FX_REQUIRE(actual.size() == serial.size());
+    FX_CHECK(std::memcmp(actual.data(), serial.data(), serial.size()) == 0);
+}
 
 FX_TEST(aot_blender_dry_run_covers_pdata) {
     const auto& images = blender_images();
@@ -235,8 +355,7 @@ FX_TEST(aot_follow_flow_finds_call_continuations) {
 }
 
 FX_TEST(aot_rejects_bad_images) {
-    wchar_t self[MAX_PATH];
-    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const auto self = host::executable_path();
     std::wstring error;
     AotOptions options;
     options.write_cache = false;
@@ -249,15 +368,12 @@ FX_TEST(aot_rejects_bad_images) {
     FX_CHECK(!error.empty());
     TempDir dir(L"badpe");
     const std::wstring junk = dir.path() + L"\\junk.dll";
-    HANDLE h = CreateFileW(junk.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     std::vector<std::uint8_t> bytes(8192, 0);
     bytes[0] = 'M';
     bytes[1] = 'Z';
     bytes[0x3C] = 0xF0;  // e_lfanew past the end of a plausible header
     bytes[0x3D] = 0xFF;
-    DWORD done = 0;
-    WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &done, nullptr);
-    CloseHandle(h);
+    FX_REQUIRE(write_bytes(junk, bytes.data(), bytes.size()));
     error.clear();
     FX_CHECK_EQ(aot_detail::translate_image(junk, options, &stub_translate, nullptr, nullptr, &error), std::size_t{0});
     FX_CHECK(!error.empty());
@@ -268,9 +384,7 @@ FX_TEST(aot_rejects_bad_images) {
         FX_REQUIRE(file.open(real, false));
         for (std::size_t size : {std::size_t{64}, std::size_t{1024}, file.size() / 3, file.size() / 2, file.size() - 1}) {
             const std::wstring cut = dir.path() + L"\\cut.dll";
-            h = CreateFileW(cut.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-            WriteFile(h, file.data(), static_cast<DWORD>(size), &done, nullptr);
-            CloseHandle(h);
+            FX_REQUIRE(write_bytes(cut, file.data(), size));
             aot_detail::translate_image(cut, options, &stub_translate, nullptr, nullptr, nullptr);
         }
     }

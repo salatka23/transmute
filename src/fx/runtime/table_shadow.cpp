@@ -80,8 +80,7 @@ std::vector<SlotReg> g_reg_nodes;
 std::uint32_t g_reg_free = kNone;
 std::size_t g_live_regs = 0;
 std::atomic<std::size_t> g_slot_count{0};
-std::uint64_t* g_empty{};      // a thread's first shadow: every slot misses
-std::uint64_t* g_disabled{};   // tables past limit: every slot takes the lookup
+std::uint64_t* g_disabled{};   // shared until a thread selects a table, and for tables past the limit
 
 std::atomic_ref<std::uint64_t> word(std::uint64_t& w) noexcept { return std::atomic_ref<std::uint64_t>(w); }
 std::uint64_t address(const void* p) noexcept { return reinterpret_cast<std::uint64_t>(p); }
@@ -91,8 +90,8 @@ constexpr std::uint64_t kDisabledPc = 1u;   // impossible aligned A64 PC -> site
 // Header (4 qwords = 32 bytes, keeps entries 16-byte aligned and fits in the
 // same 33-page allocation as 2 qwords):
 //   w[0] = 0 (padding)
-//   w[1] = entries[-3] = ShadowEntry* (0 for g_empty / g_disabled)
-//   w[2] = entries[-2] = guest table base (0 for g_empty / g_disabled)
+//   w[1] = entries[-3] = ShadowEntry* (0 for g_disabled)
+//   w[2] = entries[-2] = guest table base (0 for g_disabled)
 //   w[3] = entries[-1] = table_shadow_miss stub (ABI contract: [rax - 8])
 //   w[4..] = {pc, host}[kSlots]; returns &entries[0].pc.
 std::uint64_t* make_shadow(std::uint64_t initial_pc, std::uint64_t base = 0) {
@@ -231,13 +230,14 @@ void fill_slot(const void* host, void* arg) {
 } // namespace
 
 void table_shadow_initialize() {
-    g_empty = make_shadow(0u);
     g_disabled = make_shadow(kDisabledPc);
 }
 
 void table_shadow_init_context(GuestContext& ctx) noexcept {
+    // A base change consumes retry before testing the disabled-slot marker.
+    // The first table thus takes the miss stub without a second 33-page array.
     ctx.table_shadow_base = 0;   // no BR has a null table (its load faulted)
-    ctx.table_shadow = g_empty;
+    ctx.table_shadow = g_disabled;
     ctx.table_shadow_retry = 1;   // the first table becomes this thread's at once
 }
 
@@ -263,8 +263,7 @@ void table_shadow_destroy_context(GuestContext& ctx) noexcept {
         }
         g_slot_count.store(g_live_regs, std::memory_order_relaxed);
     }
-    ctx.table_shadow = g_empty;
-    ctx.table_shadow_base = 0;
+    table_shadow_init_context(ctx);
     for (std::uint64_t* w : to_free) host::vm::release(w);
 }
 

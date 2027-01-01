@@ -355,6 +355,48 @@ FX_TEST(core_tier2_dictionary_scan_differential) {
     }
 }
 
+// Late, repeated calls to a tiny leaf can still be copied after a large
+// interpreter region has filled its normal budget. Bound the extra copies
+// and leave both first-tier and explicitly disabled policies unchanged.
+FX_TEST(core_tier2_late_tiny_calls) {
+    using namespace a64;
+    DiffRunner r;
+    const auto base = r.program_base();
+    auto* words = reinterpret_cast<std::uint32_t*>(base);
+    constexpr int calls = 644;
+    for (int i = 0; i < calls; ++i) words[i] = bl(calls + 1 - i);
+    words[calls] = brk(42);
+    words[calls + 1] = add_imm(true, false, false, 0, 0, 1);
+    words[calls + 2] = ret();
+    const BufferCode code(base, base + 4 * (calls + 3));
+    core::Plan plan;
+    core::PlanOverrides overrides;
+    TranslateOptions options;
+    options.optimize = 1;
+    for (bool lazy : {true, false}) {
+        options.lazy = lazy;
+        core::build_plan(base, code, options, overrides, plan);
+        const unsigned copied = lazy ? 512 : 640;
+        FX_CHECK_EQ(plan.inlined_calls, copied);
+        FX_CHECK_EQ(plan.inlined_insts, 2 * copied);
+        FX_REQUIRE(plan.insts.size() == calls + 1 + 2 * copied);
+        FX_CHECK(plan.insts[3 * copied - 1].inline_ret);
+        FX_CHECK_EQ(plan.insts[3 * copied - 1].link_pc, base + 4 * copied);
+        FX_CHECK(!plan.insts[3 * copied].inline_call);
+    }
+    overrides.no_loop_inline = true;
+    core::build_plan(base, code, options, overrides, plan);
+    FX_CHECK_EQ(plan.inlined_calls, 512u);
+    r.machine.options = options;
+    auto ctx = r.context(4620);
+    ctx.pc = base;
+    ctx.x[0] = 0;
+    const auto res = r.machine.run(ctx, code, kReturnToHostPc);
+    FX_REQUIRE(res.ok && res.reason == ExitReason::brk && res.arg == 42);
+    FX_CHECK_EQ(ctx.x[0], static_cast<std::uint64_t>(calls));
+    FX_CHECK_EQ(ctx.x[30], base + 4 * calls);
+}
+
 FX_TEST(core_tier2_inline_return_link_paths) {
     using namespace a64;
     register_families();

@@ -6,6 +6,7 @@
 
 #include <windows.h>
 
+#include <barrier>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -37,6 +38,37 @@ DWORD run_thread(const GuestThreadStart& start, DWORD timeout = 10000) {
 void host_exit_thread(std::uint64_t code) { exit_guest_thread(static_cast<std::uint32_t>(code)); }
 
 } // namespace
+
+FX_TEST(concurrent_code_range_updates_and_duplicate_registration) {
+    init();
+    constexpr unsigned workers = 16, page = 4096;
+    GuestCode code({}, workers * page);
+    const auto base = code.base();
+    unregister_guest_code_memory(base, workers * page);
+    const auto before = rt::g_counters.code_range_publishes.load();
+    std::barrier phase(workers);
+    std::atomic<unsigned> errors{0};
+    std::vector<std::thread> threads;
+    for (unsigned t = 0; t < workers; ++t) {
+        threads.emplace_back([&, t] {
+            const auto pc = base + t * page;
+            phase.arrive_and_wait();
+            register_guest_code_memory(pc, page);
+            phase.arrive_and_wait();
+            // All adjacent registrations coalesce. Race on the same
+            // already-covered range and check that no new set is published.
+            for (unsigned i = 0; i < 256; ++i) register_guest_code_memory(base, workers * page);
+            phase.arrive_and_wait();
+            if (t % 2) unregister_guest_code_memory(pc, page);
+            else register_guest_code_memory(pc, page);
+            phase.arrive_and_wait();
+            if (rt::in_registered_code_memory(pc) != (t % 2 == 0)) ++errors;
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    FX_CHECK_EQ(errors.load(), 0u);
+    FX_CHECK_EQ(rt::g_counters.code_range_publishes.load() - before, workers + workers / 2);
+}
 
 FX_TEST(guest_thread_shadow_teb_and_stack) {
     init();

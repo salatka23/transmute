@@ -4,6 +4,8 @@
 #include "fx/host/file.hpp"
 
 #include <algorithm>
+#include <cstring>
+#include <utility>
 
 namespace transmute::fx::pe {
 namespace {
@@ -108,12 +110,11 @@ bool Image::executable(std::uint32_t rva) const {
 }
 
 const std::uint8_t* Image::at_rva(std::uint32_t rva, std::uint32_t size) const {
-    if (!data_) return nullptr;
-    if (std::uint64_t{rva} + size <= size_of_headers_) return data_ + rva;
+    const std::uint64_t end = std::uint64_t{rva} + size;
+    if (end <= size_of_headers_) return data_ ? data_ + rva : nullptr;
     for (const Section& s : sections_) {
-        if (rva < s.rva) continue;
-        const std::uint64_t delta = rva - s.rva;
-        if (delta + size <= s.raw_size) return data_ + s.raw_offset + delta;
+        if (rva >= s.rva && end <= std::uint64_t{s.rva} + s.raw_size)
+            return data_ + s.raw_offset + (rva - s.rva);
     }
     return nullptr;
 }
@@ -126,6 +127,28 @@ std::vector<Function> pdata_functions(const Image& image) {
     const std::uint8_t* table = image.at_rva(dir.rva, count * 8);
     if (!table) return out;
     out.reserve(count);
+    // Unpacked entries tend to point into one .xdata/.rdata section. Cache
+    // only its unambiguous raw range, locally to this walk. Earlier sections
+    // and the headers retain precedence even for overlapping PE layouts.
+    std::uint64_t previous_end = image.size_of_headers();
+    bool ordered = true;
+    for (const Section& s : image.sections()) {
+        if (s.rva < previous_end) {
+            ordered = false;
+            break;
+        }
+        previous_end = std::uint64_t{s.rva} + std::max(s.raw_size, s.virtual_size);
+    }
+    const Section* cached = nullptr;
+    const auto unwind_word = [&](std::uint32_t rva, std::uint32_t& word) {
+        if (!cached || rva < cached->rva || std::uint64_t{rva - cached->rva} + sizeof(word) > cached->raw_size) {
+            if (!image.read(rva, word)) return false;
+            if (ordered) cached = image.section_for(rva);
+            return true;
+        }
+        std::memcpy(&word, image.data() + cached->raw_offset + (rva - cached->rva), sizeof(word));
+        return true;
+    };
     for (std::uint32_t i = 0; i < count; ++i) {
         std::uint32_t begin = 0, unwind = 0;
         std::memcpy(&begin, table + i * 8, 4);
@@ -135,7 +158,7 @@ std::vector<Function> pdata_functions(const Image& image) {
             length = ((unwind >> 2) & 0x7FF) * 4;  // packed unwind data
         } else {
             std::uint32_t xdata = 0;
-            if (image.read(unwind, xdata)) length = (xdata & 0x3FFFF) * 4;
+            if (unwind_word(unwind, xdata)) length = (xdata & 0x3FFFF) * 4;
         }
         const std::uint64_t end = std::uint64_t{begin} + length;
         out.push_back({begin, end > 0xFFFF'FFFFull ? begin : static_cast<std::uint32_t>(end)});

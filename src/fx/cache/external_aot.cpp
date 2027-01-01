@@ -66,12 +66,14 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstring>
+#include <cwchar>
 #include <deque>
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace transmute::fx::cache_detail {
@@ -82,7 +84,8 @@ using Shared = host::SharedLock;
 
 constexpr std::size_t kMaxQueue = 1u << 16;
 constexpr unsigned kNextFunctions = 2;      // functions after a used region queued by flow-ahead
-constexpr std::size_t kStaticChunk = 64;    // function starts per static refill
+// Recheck guest work frequently, even with one worker and a long static list.
+constexpr std::size_t kBatch = 8;
 
 unsigned env_unsigned(const wchar_t* name, unsigned fallback) {
     wchar_t value[32] = {};
@@ -114,6 +117,8 @@ struct RecordedList {
 
 struct XModule : std::enable_shared_from_this<XModule> {
     std::uint64_t base{}, size{}, text_begin{}, text_end{};
+    ExternalAotTranslateFn translate{};
+    TranslateOptions options{};
     std::vector<std::uint32_t> starts;   // function start rvas, sorted, unique
     // State shared with workers and lookups (pool_lock).
     host::RwLock pool_lock;
@@ -183,10 +188,9 @@ struct State {
     std::uint64_t static_limit = 2u << 20;
     std::uint64_t static_after_ms = 20000;
     bool configured = false;
-    ExternalAotTranslateFn translate = nullptr;
     std::atomic<bool> active{false};    // any module registered
     std::atomic<bool> stopping{false};
-    std::atomic<std::uint64_t> regions{}, instructions{}, ticks{}, discarded{}, hits{}, waits{}, wait_ticks{},
+    alignas(64) std::atomic<std::uint64_t> regions{}, instructions{}, ticks{}, discarded{}, hits{}, waits{}, wait_ticks{},
         flow_jobs{}, static_regions{}, cold_files{}, lookups{}, lookup_ticks{}, recorded_starts{}, recorded_jobs{};
 };
 
@@ -222,11 +226,31 @@ bool read_word(std::uint64_t address, std::uint32_t& word) noexcept {
     return host::call_guarded_access([&] { std::memcpy(&word, reinterpret_cast<const void*>(address), 4); });
 }
 
+// Private to one worker. Keep the high-water capacities across regions, but
+// never cache page permissions, guest words or validation results across them.
+struct alignas(64) Scratch {
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> reads;
+    std::vector<cachefmt::DiskRange> ranges;
+    std::vector<std::uint64_t> targets;
+    std::uint64_t regions = 0, instructions = 0, ticks = 0;
+
+    void publish(State& s, bool is_static) {
+        if (!regions) return;
+        s.regions.fetch_add(regions, std::memory_order_relaxed);
+        s.instructions.fetch_add(instructions, std::memory_order_relaxed);
+        s.ticks.fetch_add(ticks, std::memory_order_relaxed);
+        if (is_static) s.static_regions.fetch_add(regions, std::memory_order_relaxed);
+        regions = instructions = ticks = 0;
+    }
+};
+
 // What the JIT sees, restricted to the module's text, plus real function
 // bounds from the function starts and the pool's entries as region stops.
 class ModuleSource final : public CodeSource {
 public:
-    ModuleSource(const XModule& m, bool bounds) : m_(m), bounds_(bounds) {}
+    ModuleSource(const XModule& m, bool bounds, Scratch& scratch) : m_(m), bounds_(bounds), reads_(scratch.reads) {
+        reads_.clear();
+    }
     bool read(std::uint64_t address, std::uint32_t& word) const override {
         if (!m_.in_text(address) || !read_word(address, word)) return false;
         reads_.emplace_back(address, word);
@@ -277,7 +301,7 @@ private:
     bool bounds_;
     mutable std::uint64_t data_page_{~std::uint64_t{0}};
     mutable bool data_page_ok_{};
-    mutable std::vector<std::pair<std::uint64_t, std::uint32_t>> reads_;
+    std::vector<std::pair<std::uint64_t, std::uint32_t>>& reads_;
 };
 
 // lock held. Queues `rva` of `m` (front: flow-ahead, back: roots).
@@ -357,10 +381,8 @@ void drain_inbox_locked(State& s) {
 // Worker: checks once per module whether it still needs translating (a main
 // file means a warm start: nothing to do; a cold file means static AOT ran).
 bool module_active(State& s, const std::shared_ptr<XModule>& m) {
-    {
-        Shared lock(s.lock);
-        if (m->state != 0) return m->state == 1;
-    }
+    // The release store below publishes the immutable module metadata.
+    if (const int active = m->state.load(std::memory_order_acquire)) return active == 1;
     std::wstring stem;
     cachefmt::Key key{};
     bool has_cold = false;
@@ -369,12 +391,12 @@ bool module_active(State& s, const std::shared_ptr<XModule>& m) {
     {
         Exclusive lock(s.lock);
         if (m->state == 0) {
-            m->state = state == 0 ? 1 : 2;
             m->stem = stem;
             m->key = key;
             m->has_cold = has_cold;
-            if (has_cold || m->state != 1) m->static_wanted = false;   // done by an earlier process
-            load_recorded = m->state == 1 && !has_cold && s.recorded_ahead != 0;
+            if (has_cold || state != 0) m->static_wanted = false;   // done by an earlier process
+            load_recorded = state == 0 && !has_cold && s.recorded_ahead != 0;
+            m->state.store(state == 0 ? 1 : 2, std::memory_order_release);
         }
         if (!load_recorded) return m->state == 1;
     }
@@ -387,8 +409,8 @@ bool module_active(State& s, const std::shared_ptr<XModule>& m) {
     try {
         for (auto& starts : recorded_starts(stem, key, kMaxRecorded)) {
             auto list = std::make_unique<RecordedList>();
-            for (const std::uint32_t rva : starts)
-                if (m->in_text(m->base + rva)) list->starts.push_back(rva);
+            std::erase_if(starts, [&](std::uint32_t rva) { return !m->in_text(m->base + rva); });
+            list->starts = std::move(starts);
             list->position.reserve(list->starts.size());
             for (std::uint32_t i = 0; i < list->starts.size(); ++i) list->position.emplace(list->starts[i], i);
             total += list->starts.size();
@@ -416,10 +438,10 @@ void note_recorded(XModule& m, std::uint32_t rva) {
     }
 }
 
-// lock held: the next recorded start, not translated yet, at most
+// lock held: a run of recorded starts, at most
 // recorded_ahead past the guest's frontier in a list the guest follows.
 // Starts behind the frontier are skipped: the guest is past them.
-bool recorded_job_locked(State& s, Job& job, bool take = true) {
+bool recorded_job_locked(State& s, Job& job, std::span<const std::uint32_t>* batch) {
     for (const auto& m : s.modules) {
         if (m->dead.load() || m->state != 1 || !m->recorded_ready.load(std::memory_order_acquire)) continue;
         for (const auto& list : m->recorded) {
@@ -428,18 +450,21 @@ bool recorded_job_locked(State& s, Job& job, bool take = true) {
             const std::size_t limit = std::min(list->starts.size(), static_cast<std::size_t>(frontier) + 1 + s.recorded_ahead);
             std::size_t cursor = std::max(list->cursor, static_cast<std::size_t>(frontier) + 1);
             while (cursor < limit && m->test(list->starts[cursor])) ++cursor;   // the guest or a worker has it
-            if (take) list->cursor = cursor;   // (a peek, under the shared lock, changes nothing)
+            if (batch) list->cursor = cursor;   // a peek under the shared lock changes nothing
             if (cursor >= limit) continue;
-            if (!take) return true;
+            if (!batch) return true;
             job = {m, list->starts[cursor], static_cast<std::uint8_t>(s.depth), Job::recorded};   // no flow-ahead from it
-            list->cursor = cursor + 1;
+            list->cursor = std::min(cursor + kBatch, limit);
+            *batch = {list->starts.data() + cursor, list->cursor - cursor};
+            // A guest note wakes just one worker. Fan out a long recorded run.
+            if (list->cursor < limit && !s.busy) s.wake.notify_all();
             return true;
         }
     }
     return false;
 }
 
-void translate_one(State& s, const Job& job) {
+void translate_one(State& s, const Job& job, Scratch& scratch) {
     XModule& m = *job.module;
     if (m.dead.load(std::memory_order_relaxed) || !m.claim(job.rva)) return;
     // Only lookups configured to wait consult in_flight. Avoid two extra
@@ -462,19 +487,18 @@ void translate_one(State& s, const Job& job) {
         }
     } done{m, job.rva, s.wait_in_flight};
     const std::uint64_t start = ticks_now();
-    ModuleSource source(m, s.bounds);
+    ModuleSource source(m, s.bounds, scratch);
     TranslatedRegion region;
-    TranslateOptions options = configured_options();
-    options.lazy = false;   // regions the cache keeps are final (tier 1), as AOT output
     try {
-        region = s.translate(m.base + job.rva, source, options);
+        region = m.translate(m.base + job.rva, source, m.options);
     } catch (...) {
         s.discarded.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     // Guest ranges inside the module, hashed from live memory; the source must
     // still read what the translator saw (else the guest changed it meanwhile).
-    std::vector<cachefmt::DiskRange> ranges;
+    auto& ranges = scratch.ranges;
+    ranges.clear();
     std::uint32_t end_rva = 0;
     for (const auto& [b, e] : region.guest_ranges) {
         if (b < m.base || e < b || e - m.base > m.size) {
@@ -497,25 +521,25 @@ void translate_one(State& s, const Job& job) {
         for (const RegionEntry& e : region.entries) {
             if (!m.in_text(e.guest_pc)) continue;
             const auto rva = static_cast<std::uint32_t>(e.guest_pc - m.base);
-            m.claim(rva);
+            if (rva != job.rva) m.claim(rva);
             m.index.emplace(rva, record);
         }
         m.records.push_back(record);
     }
-    s.regions.fetch_add(1, std::memory_order_relaxed);
-    s.instructions.fetch_add(region.stats.guest_instructions, std::memory_order_relaxed);
-    s.ticks.fetch_add(ticks_now() - start, std::memory_order_relaxed);
-    if (job.depth > s.depth) {
-        s.static_regions.fetch_add(1, std::memory_order_relaxed);
-        return;   // static root: no flow-ahead
-    }
-    if (job.depth == s.depth) return;   // no successors to queue at the depth limit
-    std::vector<std::uint64_t> targets;
+    ++scratch.regions;
+    scratch.instructions += region.stats.guest_instructions;
+    scratch.ticks += ticks_now() - start;
+    if (job.depth >= s.depth) return;   // static root or depth limit
+    auto& targets = scratch.targets;
+    targets.clear();
     targets.reserve(region.exits.size());
     for (const RegionExit& x : region.exits)
         if (!x.ic_offset) targets.push_back(x.target_pc);   // inline caches: no static target
-    Exclusive lock(s.lock);
-    push_successors_locked(s, job.module, targets.data(), targets.size(), end_rva, job.depth + 1u);
+    {
+        Exclusive lock(s.lock);
+        push_successors_locked(s, job.module, targets.data(), targets.size(), end_rva, job.depth + 1u);
+    }
+    s.wake.notify_all();   // other workers may be asleep when a root branches
 }
 
 // Static phase of `m` done: every function start translated. Writes the
@@ -530,7 +554,8 @@ void finish_static(State& s, XModule& m) {
     refs.reserve(keep.size());
     for (const auto& r : keep) refs.push_back({r->bytes.data(), static_cast<std::uint32_t>(r->bytes.size())});
     if (refs.empty() || m.stem.empty()) return;
-    if (!write_main(m.stem, m.key, refs, true, nullptr, nullptr, L".fxa")) return;
+    if (s.stopping.load() || m.dead.load() || !write_main(m.stem, m.key, refs, true, nullptr, nullptr, L".fxa")) return;
+    if (s.stopping.load() || m.dead.load()) return;
     cache_load_cold_files();
     // Lookups now find these regions in the cold file.
     {
@@ -549,7 +574,7 @@ std::shared_ptr<XModule> static_candidate_locked(State& s, bool& later) {
     for (const auto& m : s.modules) {
         // state 0 (unchecked): its first static job checks it (module_active).
         if (m->dead.load() || m->state == 2 || !m->static_wanted || m->static_cursor >= m->starts.size()) continue;
-        if (process_age_ms() >= s.static_after_ms) return m;
+        if (s.static_after_ms == 0 || process_age_ms() >= s.static_after_ms) return m;
         later = true;
     }
     return nullptr;
@@ -569,12 +594,21 @@ std::shared_ptr<XModule> finished_static_locked(State& s) {
 
 std::uint32_t worker_main(void*) {
     State& s = S();
-    bool idle_priority = false;
+    Scratch scratch;
+    bool idle_priority = false, busy = false;
+    host::set_thread_priority(host::current_thread(), host::ThreadPriority::below_normal);
     unsigned idle_wait = 10;   // ms
     for (;;) {
-        Job job;
+        Job job{};
+        std::span<const std::uint32_t> batch;
+        std::shared_ptr<XModule> finished;
         {
             Exclusive lock(s.lock);
+            // Return the previous batch and take another under the same lock.
+            if (busy) {
+                --s.busy;
+                busy = false;
+            }
             for (;;) {
                 if (s.stopping.load()) {
                     --s.threads;
@@ -583,38 +617,42 @@ std::uint32_t worker_main(void*) {
                 }
                 drain_inbox_locked(s);
                 // Recorded starts first: a better guess than flow-ahead's.
-                if (recorded_job_locked(s, job)) {
-                    s.recorded_jobs.fetch_add(1, std::memory_order_relaxed);
-                    break;
-                }
+                if (recorded_job_locked(s, job, &batch)) break;
                 if (!s.queue.empty()) {
                     job = std::move(s.queue.front());
                     s.queue.pop_front();
                     break;
                 }
-                // Idle: the static phase refills the queue, a chunk of function starts at a time.
+                // Reserve directly from the immutable list. The shared_ptr keeps
+                // the span alive through unload. Claim each PC only as it runs:
+                // a guest or a higher priority job can still get there first.
                 bool later = false;
                 if (const auto pick = static_candidate_locked(s, later)) {
-                    // Unchecked module: one job decides (module_active) before the rest is queued.
-                    const std::size_t chunk = pick->state == 0 ? 1 : kStaticChunk;
-                    const std::size_t end = std::min(pick->starts.size(), pick->static_cursor + chunk);
-                    for (; pick->static_cursor < end; ++pick->static_cursor)
-                        push_locked(s, pick, pick->base + pick->starts[pick->static_cursor], s.depth + 1, false);
-                    continue;
+                    const std::size_t count = std::min(kBatch, pick->starts.size() - pick->static_cursor);
+                    batch = {pick->starts.data() + pick->static_cursor, count};
+                    pick->static_cursor += count;
+                    job = {pick, batch.front(), static_cast<std::uint8_t>(s.depth + 1)};
+                    break;
                 }
+                // Publication is work too. Drain all completed modules, even
+                // when the last several batches belonged to different modules.
+                if (!s.busy && (finished = finished_static_locked(s))) break;
                 // Guest notes wake a worker without the queue lock, so a wake-up can
                 // fall between the inbox check and the sleep: sleep briefly after
                 // recent work, longer (up to 0.5 s) the longer nothing arrives.
-                const std::uint64_t age = process_age_ms();
                 std::uint64_t wait = idle_wait;
-                if (later) wait = std::clamp<std::uint64_t>(s.static_after_ms - std::min(age, s.static_after_ms), 1, wait);
+                if (later) {
+                    const std::uint64_t age = process_age_ms();
+                    wait = std::clamp<std::uint64_t>(s.static_after_ms - std::min(age, s.static_after_ms), 1, wait);
+                }
                 idle_wait = std::min(idle_wait * 2, 500u);
                 s.wake.wait_for(s.lock, static_cast<unsigned long>(wait));
             }
             ++s.busy;
+            busy = true;
         }
         idle_wait = 10;
-        const bool is_static = job.depth > s.depth;
+        const bool is_static = finished || job.depth > s.depth;
         if (is_static != idle_priority) {
             idle_priority = is_static;
             // Flow-ahead races the guest: normal QoS, just below guest threads.
@@ -623,31 +661,30 @@ std::uint32_t worker_main(void*) {
                                       is_static ? host::ThreadPriority::idle : host::ThreadPriority::below_normal);
             if (is_static) set_background_thread_qos(host::current_thread());
         }
-        if (module_active(s, job.module)) {
-            bool wanted = !is_static;
-            if (is_static) {
-                Shared lock(s.lock);
-                wanted = job.module->static_wanted;   // false once a cold file turned up
-            }
-            if (job.kind == Job::check) wanted = false;   // the module is checked (and its recorded starts loaded)
-            else if (!is_static && job.kind == Job::flow) s.flow_jobs.fetch_add(1, std::memory_order_relaxed);
-            if (wanted) translate_one(s, job);
-        }
-        job.module.reset();
-        std::shared_ptr<XModule> finished;
-        {
-            Exclusive lock(s.lock);
-            --s.busy;
-            if (s.queue.empty() && s.busy == 0) finished = finished_static_locked(s);
-        }
-        if (finished && !s.stopping.load()) {
+        if (finished) {
             try {
-                finish_static(s, *finished);
+                if (!s.stopping.load()) finish_static(s, *finished);
             } catch (...) {
                 // Out of memory or an I/O failure: the module stays served by its pool.
             }
+            continue;
         }
-        s.wake.notify_all();
+        if (!module_active(s, job.module) || job.kind == Job::check || (is_static && job.module->has_cold)) continue;
+        if (batch.empty()) {
+            s.flow_jobs.fetch_add(1, std::memory_order_relaxed);
+            if (!s.stopping.load()) translate_one(s, job, scratch);
+        } else {
+            unsigned attempted = 0;
+            for (const std::uint32_t rva : batch) {
+                if (s.stopping.load() || job.module->dead.load()) break;
+                if (job.module->test(rva)) continue;
+                job.rva = rva;
+                ++attempted;
+                translate_one(s, job, scratch);
+            }
+            if (job.kind == Job::recorded) s.recorded_jobs.fetch_add(attempted, std::memory_order_relaxed);
+        }
+        scratch.publish(s, is_static);
     }
 }
 
@@ -670,6 +707,7 @@ void external_aot_start(const ExternalAotRequest& request, ExternalAotTranslateF
     auto m = std::make_shared<XModule>();
     m->base = request.base;
     m->size = request.size;
+    m->translate = translate;
     m->text_begin = request.text_begin ? request.text_begin : request.base;
     m->text_end = request.text_end ? request.text_end : request.base + request.size;
     if (m->text_begin < m->base || m->text_end > m->base + m->size || m->text_end <= m->text_begin ||
@@ -690,9 +728,10 @@ void external_aot_start(const ExternalAotRequest& request, ExternalAotTranslateF
     m->claimed_words = static_cast<std::size_t>((m->text_end - m->text_begin) / 4 / 64 + 1);
     m->claimed.reset(new std::atomic<std::uint64_t>[m->claimed_words]);
     for (std::size_t i = 0; i < m->claimed_words; ++i) m->claimed[i].store(0, std::memory_order_relaxed);
+    m->options = configured_options();
+    m->options.lazy = false;   // final tier for this module's cache key
     Exclusive lock(s.lock);
     if (s.stopping.load()) return;
-    s.translate = translate;
     // A module registered again at the same base replaces the old one (which
     // stays allocated: lookups may still hold it).
     for (auto& old : s.modules)
@@ -793,16 +832,20 @@ bool external_aot_stop(unsigned wait_ms) noexcept {
     State& s = S();
     s.stopping.store(true);
     if (!s.active.load()) return true;
-    if (wait_ms == 0) {
-        if (!s.lock.try_lock()) return false;
-    } else {
-        s.lock.lock();
-    }
-    s.queue.clear();
-    s.wake.notify_all();
-    // A worker stops between two regions; translations take well under a millisecond.
     const std::uint64_t deadline = host::monotonic_ms() + wait_ms;
-    while (s.busy != 0 && host::monotonic_ms() < deadline) s.wake.wait_for(s.lock, 5);
+    s.wake.notify_all();
+    while (!s.lock.try_lock()) {
+        if (host::monotonic_ms() >= deadline) return false;
+        host::sleep_ms(1);
+    }
+    // Nothing consumes the queue after stopping. Leave its destruction to
+    // reset instead of walking up to kMaxQueue shared_ptrs on process exit.
+    s.wake.notify_all();
+    while (s.busy != 0) {
+        const auto now = host::monotonic_ms();
+        if (now >= deadline) break;
+        s.wake.wait_for(s.lock, static_cast<unsigned long>(deadline - now));
+    }
     const bool idle = s.busy == 0;
     s.lock.unlock();
     return idle;
@@ -857,8 +900,10 @@ void external_aot_testing_wait_idle(unsigned timeout_ms) {
     for (;;) {
         {
             Shared lock(s.lock);
-            Job pending;
-            if (s.queue.empty() && s.busy == 0 && !s.inbox_pending.load() && !recorded_job_locked(s, pending, false)) return;
+            Job pending{};
+            bool later = false;
+            if (s.queue.empty() && s.busy == 0 && !s.inbox_pending.load() &&
+                !recorded_job_locked(s, pending, nullptr) && !static_candidate_locked(s, later)) return;
         }
         if (host::monotonic_ms() >= deadline) return;
         host::sleep_ms(1);

@@ -126,10 +126,8 @@ FX_TEST(fp_scalar_clean_factor_and_reversed_compare) {
     }
 }
 
-FX_TEST(fp_three_input_minmax_reduction) {
-    if (!fp_host_features().avx || !fpx::fp_on(fpx::fp_old_minmax) || fpx::fp_tiny_before_on()) return;
-    // Pin V0..V5 to the corresponding XMMs, including in-place updates.
-    // The guard must run before any input is overwritten on a miss.
+namespace {
+    // Pin V0..V5 to the corresponding XMMs, leaving V6 and V7 in their slots.
     struct Pinned final : EmitContext {
         using Gp = x64::Gp;
         using Xmm = x64::Xmm;
@@ -147,6 +145,17 @@ FX_TEST(fp_three_input_minmax_reduction) {
         Xmm write_vec(unsigned i) override { return x64::xmm(i); }
         Xmm temp_vec() override { return x64::xmm(scratch++); }
         bool vec_pinned(unsigned i) const override { return i < 6; }
+        VecSrc vsrc(unsigned i) override {
+            if (vec_pinned(i)) return {read_vec(i), {}, false};
+            return {{}, x64::ptr(Gp::r15, v_disp(i)), true};
+        }
+        bool numeric = false;
+        bool vec_fp_non_nan(unsigned i, unsigned, unsigned) override { return numeric && i == 6; }
+        bool vec_fp_const(unsigned i, unsigned es, unsigned width, std::uint64_t& bits, unsigned) override {
+            if (i != 7 || es != width) return false;
+            bits = 0;
+            return true;
+        }
         bool host_flags_live() const override { return false; }
         void clobber_host_flags() override {}
         void set_flags(FlagsProducer p) override { mem.set_flags(p); }
@@ -160,6 +169,56 @@ FX_TEST(fp_three_input_minmax_reduction) {
         bool can_defer_cold() const override { return true; }
         void defer_cold(std::function<void()> fn) override { cold.push_back(std::move(fn)); }
     };
+} // namespace
+
+FX_TEST(fp_scalar_minmax_slot_sources) {
+    if (!fp_host_features().avx || !fpx::fp_on(fpx::fp_old_minmax) || !fpx::fp_on(fpx::fp_no_const_minmax) ||
+        !fpx::fp_on(fpx::fp_no_slot) || fpx::fp_tiny_before_on()) return;
+    for (unsigned ft : {0u, 1u}) {
+        const auto sign = 1ull << (ft ? 63 : 31);
+        const auto inf = ft ? 0x7ff0000000000000ull : 0x7f800000ull;
+        const auto quiet = inf | (ft ? 1ull << 51 : 1ull << 22) | 9;
+        for (unsigned op : {4u, 5u, 6u, 7u}) for (bool numeric : {false, true}) {
+            const auto word = enc::fp2(op, ft, 0, 6, 7);
+            x64::Assembler a;
+            Pinned ctx(a);
+            ctx.numeric = numeric;
+            a.sub(64, x64::Gp::rsp, 40);
+            const auto start = a.size();
+            FX_REQUIRE(fp_emit(ctx, std::span(&word, 1)) == 1);
+            // A scalar load zeroes the upper lanes. The other slot is the
+            // memory source of MIN/MAX, even when the zero tie swaps inputs.
+            if (numeric) {
+                const std::vector<std::uint8_t> code(a.data() + start, a.data() + a.size());
+                FX_CHECK_EQ(count_x64_instructions(code), 2u);
+            }
+            a.movdqu(x64::ptr(x64::Gp::r15, v_disp(0)), x64::xmm(0));
+            a.add(64, x64::Gp::rsp, 40);
+            a.ret();
+            for (const auto& fn : ctx.cold) fn();
+            a.finalize();
+            testing::Snippet snippet(a.bytes());
+            for (auto x : {0ull, sign, 1ull, sign | 1, inf, sign | inf, quiet, inf | 3}) {
+                if (numeric && (x & ~sign) > inf) continue;
+                for (auto fpcr : {0u, 1u << 24}) {
+                    GuestContext c{};
+                    c.fpcr = fpcr;
+                    c.v[6][0] = x | (ft ? 0ull : 0xdeadbeef00000000ull);
+                    c.v[7][0] = ft ? 0ull : 0xfeedface00000000ull;
+                    c.v[6][1] = c.v[7][1] = ~0ull;
+                    auto expected = c;
+                    FX_REQUIRE(ref_scalar_minmax(word, expected));
+                    snippet.run(c, fp_mxcsr_for_fpcr(fpcr));
+                    FX_REQUIRE(compare_fp(expected, c, exact_opt(), fpcr, "scalar slot minmax"));
+                }
+            }
+        }
+    }
+}
+
+FX_TEST(fp_three_input_minmax_reduction) {
+    if (!fp_host_features().avx || !fpx::fp_on(fpx::fp_old_minmax) || fpx::fp_tiny_before_on()) return;
+    // The guard must run before any input is overwritten on a miss.
     for (unsigned ft : {0u, 1u}) {
         const auto sign = 1ULL << (ft ? 63 : 31);
         const auto one = ft ? d2b(1) : f2b(1);

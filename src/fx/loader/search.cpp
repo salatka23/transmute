@@ -144,58 +144,49 @@ bool is_known_dll(const std::wstring& lower_name) {
 
 namespace {
 
-std::vector<std::wstring> search_directories(const SearchContext& search) {
+// Probe in search order without materializing a copy of every directory.
+// PATH is needed only if all the earlier locations miss.
+template <typename Probe>
+bool search_directories(const SearchContext& search, Probe probe) {
     auto& s = state();
-    std::vector<std::wstring> dirs;
     const std::uint32_t flags = search.flags;
     if (flags & kSearchMask) {
-        if ((flags & LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR) && !search.dll_load_dir.empty()) {
-            dirs.push_back(search.dll_load_dir);
-        }
+        if ((flags & LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR) && !search.dll_load_dir.empty() &&
+            probe(search.dll_load_dir)) return true;
         if (flags & (LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) {
-            if (!s.app_dir.empty()) dirs.push_back(s.app_dir);
-            for (const auto& d : s.dll_dirs) dirs.push_back(d);
+            if (!s.app_dir.empty() && probe(s.app_dir)) return true;
+            for (const auto& d : s.dll_dirs) if (probe(d)) return true;
         }
         if (flags & (LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) {
-            for (const auto& d : s.user_dirs) dirs.push_back(d.second);
-            if (s.set_dll_directory && !s.set_dll_directory->empty()) dirs.push_back(*s.set_dll_directory);
+            for (const auto& d : s.user_dirs) if (probe(d.second)) return true;
+            if (s.set_dll_directory && !s.set_dll_directory->empty() && probe(*s.set_dll_directory)) return true;
         }
-        return dirs;   // LOAD_LIBRARY_SEARCH_SYSTEM32 only reaches host DLLs
+        return false;   // LOAD_LIBRARY_SEARCH_SYSTEM32 only reaches host DLLs
     }
-    if ((flags & LOAD_WITH_ALTERED_SEARCH_PATH) && !search.dll_load_dir.empty()) {
-        dirs.push_back(search.dll_load_dir);
-    } else if (!s.app_dir.empty()) {
-        dirs.push_back(s.app_dir);
-    }
-    for (const auto& d : s.dll_dirs) dirs.push_back(d);
+    const auto& first = (flags & LOAD_WITH_ALTERED_SEARCH_PATH) && !search.dll_load_dir.empty()
+                            ? search.dll_load_dir : s.app_dir;
+    if (!first.empty() && probe(first)) return true;
+    for (const auto& d : s.dll_dirs) if (probe(d)) return true;
     if (s.set_dll_directory) {
-        if (!s.set_dll_directory->empty()) dirs.push_back(*s.set_dll_directory);
+        if (!s.set_dll_directory->empty() && probe(*s.set_dll_directory)) return true;
     } else {
         wchar_t cwd[MAX_PATH * 2];
         const DWORD n = GetCurrentDirectoryW(static_cast<DWORD>(std::size(cwd)), cwd);
-        if (n > 0 && n < std::size(cwd)) dirs.emplace_back(cwd, n);
+        if (n > 0 && n < std::size(cwd) && probe(std::wstring_view(cwd, n))) return true;
     }
     const DWORD size = GetEnvironmentVariableW(L"PATH", nullptr, 0);
-    if (size > 1) {
-        std::wstring path(size, L'\0');
-        const DWORD length = GetEnvironmentVariableW(L"PATH", path.data(), size);
-        if (length > 0 && length < size) {
-            path.resize(length);
-            for (std::size_t start = 0; start < path.size();) {
-                auto end = path.find(L';', start);
-                if (end == std::wstring::npos) end = path.size();
-                if (end > start) dirs.push_back(path.substr(start, end - start));
-                start = end + 1;
-            }
-        }
+    if (size <= 1) return false;
+    std::wstring path(size, L'\0');
+    const DWORD length = GetEnvironmentVariableW(L"PATH", path.data(), size);
+    if (!length || length >= size) return false;
+    std::wstring_view rest(path.data(), length);
+    while (!rest.empty()) {
+        const auto end = rest.find(L';');
+        if (end != 0 && probe(rest.substr(0, end))) return true;
+        if (end == rest.npos) break;
+        rest.remove_prefix(end + 1);
     }
-    return dirs;
-}
-
-std::wstring join(const std::wstring& dir, const std::wstring& name) {
-    if (dir.empty()) return name;
-    if (dir.back() == L'\\' || dir.back() == L'/') return dir + name;
-    return dir + L"\\" + name;
+    return false;
 }
 
 template <typename Accept>
@@ -212,11 +203,15 @@ std::wstring find_file(std::wstring_view name, const SearchContext& search, Acce
     if (const auto it = s.sxs.find(key); it != s.sxs.end()) {
         if (file_exists(it->second) && accept(it->second)) return it->second;
     }
-    for (const auto& dir : search_directories(search)) {
-        std::wstring path = join(dir, normalized);
-        if (file_exists(path) && accept(path)) return full_path(path);
-    }
-    return {};
+    std::wstring path;
+    const bool found = search_directories(search, [&](std::wstring_view dir) {
+        path.reserve(dir.size() + 1 + normalized.size());
+        path.assign(dir);
+        if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') path.push_back(L'\\');
+        path += normalized;
+        return file_exists(path) && accept(path);
+    });
+    return found ? full_path(path) : std::wstring{};
 }
 
 } // namespace

@@ -63,13 +63,13 @@ void build_thread_tls(ThreadRecord& t) {
     const std::size_t n = s.tls_slots.size();
     if (t.blocks.size() < n) t.blocks.resize(n, nullptr);
     if (t.array_size < n || !t.array) {
-        const std::size_t capacity = std::max<std::size_t>(16, (n + 15) / 16 * 16);
+        // Retired arrays must survive to detach. Geometric growth bounds
+        // their combined size even when DLLs add one slot at a time.
+        const auto capacity = std::max({std::size_t{16}, (n + 15) / 16 * 16, t.array_size * 2});
         void** grown = allocate_array(capacity);
         if (!grown) return;
-        if (t.array) {
-            std::memcpy(grown, t.array, t.array_size * sizeof(void*));
-            t.retired.push_back(t.array);
-        }
+        if (t.array) t.retired.push_back(t.array);
+        // Every old slot is covered by the loop below.
         for (std::size_t i = 0; i < n; ++i) {
             if (!t.blocks[i] && s.tls_slots[i]) t.blocks[i] = allocate_block(*s.tls_slots[i]);
             grown[i] = t.blocks[i];

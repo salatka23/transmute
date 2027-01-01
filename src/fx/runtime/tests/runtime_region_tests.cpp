@@ -1922,8 +1922,15 @@ FX_TEST(process_exit_parks_a_preloader_holding_the_map_lock) {
         FX_REQUIRE(notify_module_ready(p.code.base(), 100));
         FX_REQUIRE(WaitForSingleObject(InstallGate::entered, 5000) == WAIT_OBJECT_0);
         FX_CHECK(!rt::region_locks_free());
-        std::function<void()> prepare = [] { runtime_prepare_exit(); };
+        // Don't count thread startup against the wait for runtime_prepare_exit.
+        std::latch started(1);
+        std::function<void()> prepare = [&] {
+            started.count_down();
+            runtime_prepare_exit();
+        };
         HANDLE exiting = start_thread(&prepare);
+        FX_REQUIRE(exiting);
+        started.wait();
         // runtime_prepare_exit waits for the preloader to leave the region...
         FX_CHECK_EQ(WaitForSingleObject(exiting, 100), static_cast<DWORD>(WAIT_TIMEOUT));
         SetEvent(InstallGate::release);
@@ -2374,6 +2381,33 @@ FX_TEST(install_bulk_regions_links_metadata_and_invalidation) {
     invalidate_guest_code(code.base(), kBytes);
     FX_CHECK(rt::find_entry(pcs.front()) == nullptr);
     FX_CHECK(rt::find_entry(pcs.back()) == nullptr);
+}
+
+FX_TEST(table_shadow_first_dispatch_after_context_reuse) {
+    init();
+    LinkedPair pair;
+    const auto* host = rt::translate_and_install(pair.pa);
+    FX_REQUIRE(host);
+    GuestContext ctx{};
+    rt::table_shadow_init_context(ctx);
+    const auto* initial = ctx.table_shadow;
+    const auto miss = reinterpret_cast<std::uintptr_t>(rt::g_stubs.table_shadow_miss);
+    // On a change of base the generated branch decrements retry before
+    // consulting the slot's disabled marker. Both first uses must miss.
+    for (const auto slot : {0u, kTableShadowSlots - 1}) {
+        FX_REQUIRE(ctx.table_shadow == initial);
+        FX_CHECK_EQ(ctx.table_shadow_base, 0u);
+        FX_REQUIRE(ctx.table_shadow_retry == 1);
+        --ctx.table_shadow_retry;
+        FX_CHECK_EQ(ctx.table_shadow[-1], miss);
+        FX_CHECK(ctx.table_shadow[2 * slot] != pair.pa);
+        ctx.table_shadow_base = 0x700012340ull;
+        rt::table_shadow_miss(ctx, slot, pair.pa);
+        FX_CHECK(ctx.table_shadow != initial);
+        FX_CHECK_EQ(ctx.table_shadow[2 * slot], pair.pa);
+        FX_CHECK_EQ(ctx.table_shadow[2 * slot + 1], reinterpret_cast<std::uintptr_t>(host));
+        rt::table_shadow_destroy_context(ctx);
+    }
 }
 
 FX_TEST(table_shadow_parallel_switches_scrub_both_tables) {

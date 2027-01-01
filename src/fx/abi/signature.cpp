@@ -1,10 +1,9 @@
 #include "fx/abi/signature.hpp"
 
-#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
-#include <unordered_map>
+#include <unordered_set>
 
 namespace transmute::fx::abi {
 namespace {
@@ -52,6 +51,10 @@ private:
         Signature sig;
         sig.ret = parse_type(true);
         if (take() != '(') fail("expected '('");
+        // Most signatures have one character per parameter. Allocate exactly
+        // once for those, leaving records and callbacks to the full parser.
+        const auto end = s_.find_first_not_of("cCsSiIlpfd", pos_);
+        if (end != s_.npos && (s_[end] == ')' || s_[end] == '.')) sig.params.reserve(end - pos_);
         while (peek() != ')') {
             if (peek() == '.') {
                 ++pos_;
@@ -128,10 +131,23 @@ private:
     std::size_t pos_{};
 };
 
+struct SignatureHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view text) const noexcept { return std::hash<std::string_view>{}(text); }
+    std::size_t operator()(const Signature& sig) const noexcept { return (*this)(sig.text); }
+};
+
+struct SignatureEqual {
+    using is_transparent = void;
+    bool operator()(const Signature& a, const Signature& b) const noexcept { return a.text == b.text; }
+    bool operator()(const Signature& a, std::string_view b) const noexcept { return a.text == b; }
+    bool operator()(std::string_view a, const Signature& b) const noexcept { return a == b.text; }
+};
+
 struct Interner {
     std::shared_mutex mutex;
-    // Each immutable, process-lifetime signature owns the text of its key.
-    std::unordered_map<std::string_view, std::unique_ptr<Signature>> map;
+    // Node addresses survive rehash. The immutable signature is its own key.
+    std::unordered_set<Signature, SignatureHash, SignatureEqual> signatures;
 };
 
 Interner& interner() {
@@ -149,19 +165,17 @@ const Signature* intern_signature(std::string_view text) {
     auto& in = interner();
     {
         std::shared_lock lock(in.mutex);
-        const auto it = in.map.find(text);
-        if (it != in.map.end()) return it->second.get();
+        const auto it = in.signatures.find(text);
+        if (it != in.signatures.end()) return &*it;
     }
-    std::unique_ptr<Signature> parsed;
+    Signature parsed;
     try {
-        parsed = std::make_unique<Signature>(parse_signature(text));
+        parsed = parse_signature(text);
     } catch (const std::invalid_argument&) {
         return nullptr;
     }
     std::unique_lock lock(in.mutex);
-    const std::string_view key = parsed->text;
-    auto [it, inserted] = in.map.emplace(key, std::move(parsed));
-    return it->second.get();
+    return &*in.signatures.insert(std::move(parsed)).first;
 }
 
 const Signature* unknown_signature() {

@@ -1,6 +1,7 @@
 // Runtime cost measurements (printed; they only fail on functional errors).
 
 #include "fx/runtime/tests/test_support.hpp"
+#include "fx/runtime/shared_memory.hpp"
 #include "fx/testing/test.hpp"
 
 #include <windows.h>
@@ -9,6 +10,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <latch>
+#include <thread>
 #include <vector>
 
 using namespace rtt;
@@ -58,7 +61,132 @@ TranslatedRegion loop_region(std::uint64_t pc, bool indirect) {
 
 DWORD WINAPI empty_thread(void*) { return 0; }
 
+// Wall time per operation across all workers. Keep worker creation, guest
+// thread attachment and teardown out of the measured interval.
+template <typename F>
+void bench_parallel(const char* name, unsigned workers, unsigned iterations, F work) {
+    std::latch ready(workers), start(1), done(workers);
+    std::atomic<unsigned> failed{0};
+    std::vector<std::thread> threads;
+    for (unsigned t = 0; t < workers; ++t) {
+        threads.emplace_back([&, t] {
+            ensure_thread_context();
+            ready.count_down();
+            start.wait();
+            if (!work(t, iterations)) ++failed;
+            done.count_down();
+        });
+    }
+    ready.wait();
+    const double ns = once_ns([&] {
+        start.count_down();
+        done.wait();
+    });
+    for (auto& thread : threads) thread.join();
+    FX_CHECK_EQ(failed.load(), 0u);
+    std::printf("  bench MT %s %u threads: %.2f ns/op\n", name, workers, ns / (workers * iterations));
+}
+
 } // namespace
+
+FX_TEST(bench_mt_runtime) {
+    init();
+    constexpr unsigned page = 4096, installs = 64;
+    GuestCode code({}, 16 * page);
+    // Keep an unrelated alias live so negative probes exercise the index.
+    const auto base = reserve_guest_space_above(std::uint64_t{1} << 36, 0x20000);
+    FX_REQUIRE(base);
+    map_shared_guest_memory(base, page, 0, PAGE_READWRITE);
+    alias_guest_memory(base + 0x10000, base, page, PAGE_READWRITE);
+    set_mini_translator(true);
+    for (unsigned workers : {1u, 8u, 16u}) {
+        bench_parallel("arena", workers, 2048, [](unsigned t, unsigned n) {
+            const auto stream = t % 2 ? rt::CodeStream::volatile_code : rt::CodeStream::stable;
+            for (unsigned i = 0; i < n; ++i) {
+                const auto block = rt::code_allocate(128, 64, true, stream);
+                const bool valid = block.meta && block.counter &&
+                    rt::arena_chunk_of(reinterpret_cast<std::uint64_t>(block.code)) == block.chunk;
+                rt::code_release(block);
+                if (!valid) return false;
+            }
+            return true;
+        });
+        bench_parallel("register", workers, 65536, [&](unsigned t, unsigned n) {
+            const auto pc = code.base() + t * page;
+            for (unsigned i = 0; i < n; ++i) register_guest_code_memory(pc, page);
+            return is_guest_code(pc);
+        });
+        bench_parallel("alias", workers, 65536, [&](unsigned t, unsigned n) {
+            for (unsigned i = 0; i < n; ++i) {
+                const auto pc = i % 2 ? base : code.base() + t * page;
+                if (rt::shared_memory_has_alias(pc, pc + page) != (i % 2 != 0)) return false;
+            }
+            return true;
+        });
+        const auto before = runtime_stats();
+        bench_parallel("SMC-install", workers, installs, [&](unsigned t, unsigned n) {
+            auto* p = code.words() + t * (page / 4);
+            p[1] = 0xd65f03c0;   // ret
+            for (unsigned i = 0; i < n; ++i) {
+                p[0] = 0xd2800000u | (i << 5);   // movz x0, #i; faults after the first install
+                if (call_guest(reinterpret_cast<std::uint64_t>(p), {}) != i) return false;
+            }
+            return true;
+        });
+        const auto after = runtime_stats();
+        std::printf("  SMC %u threads: %llu write faults, %llu map waits, %.2f ms total map wait\n", workers,
+                    static_cast<unsigned long long>(after.smc_write_faults - before.smc_write_faults),
+                    static_cast<unsigned long long>(after.map_waits - before.map_waits),
+                    (after.map_wait_seconds - before.map_wait_seconds) * 1000);
+        bench_parallel("VEH-execute", workers, 512, [&](unsigned t, unsigned n) {
+            const auto fn = reinterpret_cast<std::uint64_t (*)()>(code.base() + t * page);
+            for (unsigned i = 0; i < n; ++i)
+                if (fn() != installs - 1) return false;
+            return true;
+        });
+        bench_parallel("guest-thread", workers, 8, [&](unsigned t, unsigned n) {
+            const GuestThreadStart entry{code.base() + t * page, 0, 0, 0};
+            for (unsigned i = 0; i < n; ++i) {
+                const auto handle = reinterpret_cast<HANDLE>(create_guest_thread(entry, nullptr));
+                if (!handle) return false;
+                DWORD value = 0;
+                const bool ok = WaitForSingleObject(handle, INFINITE) == WAIT_OBJECT_0 &&
+                                GetExitCodeThread(handle, &value) && value == installs - 1;
+                CloseHandle(handle);
+                if (!ok) return false;
+            }
+            return true;
+        });
+    }
+    set_mini_translator(false);
+    unmap_shared_guest_memory(base + 0x10000, page);
+    unmap_shared_guest_memory(base, page);
+    FX_CHECK(release_guest_space(base, 0x20000));
+}
+
+FX_TEST(bench_mt_arena_reclaim) {
+    init();
+    rt::reclaim_resume_for_tests();
+    for (unsigned workers : {8u, 16u}) {
+        // Force both streams through chunk rollover while a worker requests
+        // reclaim. Each block must still resolve to its head until release,
+        // even at the last byte of a multi-chunk run.
+        bench_parallel("arena-reclaim", workers, 256, [](unsigned t, unsigned n) {
+            const auto stream = t % 2 ? rt::CodeStream::volatile_code : rt::CodeStream::stable;
+            for (unsigned i = 0; i < n; ++i) {
+                const auto bytes = i == 0 && t < 2 ? rt::kArenaChunk + 16 : 4096;
+                const auto block = rt::code_allocate(bytes, 64, true, stream);
+                const bool reclaimed = t != 0 || i % 64 != 0 || rt::reclaim_run(false, nullptr);
+                const auto last = reinterpret_cast<std::uint64_t>(block.code + bytes - 1);
+                const bool valid = rt::arena_chunk_of(last) == block.chunk &&
+                                   rt::arena_chunk_of(reinterpret_cast<std::uint64_t>(block.counter)) == block.chunk;
+                rt::code_release(block);
+                if (!valid || !reclaimed) return false;
+            }
+            return true;
+        });
+    }
+}
 
 // What the numbers below were measured with: the CPUs this process may run on
 // and every TRANSMUTE_FX* setting it inherited.

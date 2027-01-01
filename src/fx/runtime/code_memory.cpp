@@ -43,8 +43,8 @@ void publish_into(std::atomic<const RangeSet*>& slot, std::vector<std::unique_pt
             set->ranges.push_back(r);
         }
     }
-    slot.store(set.get(), std::memory_order_release);
     retired.push_back(std::move(set));
+    slot.store(retired.back().get(), std::memory_order_release);
 }
 
 void publish(std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges) {
@@ -61,15 +61,15 @@ auto range_at_or_after(const Ranges& r, std::uint64_t address) {
     return it;
 }
 
-// [begin, end) lies inside one registered range (g_ranges_mutex held).
-bool covered(std::uint64_t begin, std::uint64_t end) {
-    const auto* set = g_ranges.load(std::memory_order_acquire);
+// An immutable snapshot suffices to decide a no-op. Recheck under the
+// writer lock before modifying the set, since a writer may have raced us.
+bool covered(const RangeSet* set, std::uint64_t begin, std::uint64_t end) {
     if (!set) return false;
     const auto it = range_at_or_after(set->ranges, begin);
     return it != set->ranges.end() && it->first <= begin && end <= it->second;
 }
 
-// [begin, end) meets a registered range (g_ranges_mutex held).
+// [begin, end) meets a registered range.
 bool overlaps_registered(std::uint64_t begin, std::uint64_t end) {
     const auto* set = g_ranges.load(std::memory_order_acquire);
     if (!set) return false;
@@ -116,8 +116,8 @@ void publish_copies(std::vector<CopySet::Copy> copies) {
     std::sort(copies.begin(), copies.end(), [](const auto& a, const auto& b) { return a.begin < b.begin; });
     auto set = std::make_unique<CopySet>();
     set->copies = std::move(copies);
-    g_copies.store(set.get(), std::memory_order_release);
     g_copy_sets.push_back(std::move(set));
+    g_copies.store(g_copy_sets.back().get(), std::memory_order_release);
     g_image_code_epoch.fetch_add(1, std::memory_order_release);
 }
 
@@ -152,14 +152,7 @@ bool read_pdata_words(const std::uint32_t* entry, std::uint32_t& begin, std::uin
 bool in_registered_code_memory(std::uint64_t address) noexcept { return in_registered_ranges(address); }
 
 bool registered_code_overlaps(std::uint64_t begin, std::uint64_t end) noexcept {
-    if (end <= begin) return false;
-    const auto* set = g_ranges.load(std::memory_order_acquire);
-    if (!set || set->ranges.empty()) return false;
-    const auto& r = set->ranges;
-    auto it = std::upper_bound(r.begin(), r.end(), begin,
-                               [](std::uint64_t a, const auto& range) { return a < range.first; });
-    if (it != r.begin() && std::prev(it)->second > begin) return true;
-    return it != r.end() && it->first < end;
+    return end > begin && overlaps_registered(begin, end);
 }
 
 bool in_non_image_code_memory(std::uint64_t address) noexcept {
@@ -423,8 +416,9 @@ bool is_guest_code(std::uint64_t address) noexcept {
 void register_guest_code_memory(std::uint64_t base, std::uint64_t size) {
     if (size == 0) return;
     const auto end = base + size < base ? ~std::uint64_t{0} : base + size;
+    if (rt::covered(rt::g_ranges.load(std::memory_order_acquire), base, end)) return;
     std::lock_guard lock(rt::g_ranges_mutex);
-    if (rt::covered(base, end)) return;
+    if (rt::covered(rt::g_ranges.load(std::memory_order_acquire), base, end)) return;
     auto ranges = rt::current_ranges();
     ranges.emplace_back(base, end);
     rt::publish(std::move(ranges));
@@ -445,7 +439,7 @@ void register_guest_code_copy(std::uint64_t copy, std::uint64_t source, std::uin
 void unregister_guest_code_memory(std::uint64_t base, std::uint64_t size) {
     if (size == 0) return;
     const auto end = base + size < base ? ~std::uint64_t{0} : base + size;
-    {
+    if (rt::overlaps_registered(base, end)) {
         std::lock_guard lock(rt::g_ranges_mutex);
         if (rt::overlaps_registered(base, end)) {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> result;
@@ -463,13 +457,11 @@ void unregister_guest_code_memory(std::uint64_t base, std::uint64_t size) {
 void register_explicit_flush_code_memory(std::uint64_t base, std::uint64_t size) {
     if (size == 0) return;
     const auto end = base + size < base ? ~std::uint64_t{0} : base + size;
+    if (rt::covered(rt::g_explicit_flush_ranges.load(std::memory_order_acquire), base, end)) return;
     {
         std::lock_guard lock(rt::g_explicit_flush_mutex);
         const auto* set = rt::g_explicit_flush_ranges.load(std::memory_order_acquire);
-        if (set) {
-            const auto it = rt::range_at_or_after(set->ranges, base);
-            if (it != set->ranges.end() && it->first <= base && end <= it->second) return;
-        }
+        if (rt::covered(set, base, end)) return;
         auto ranges = set ? set->ranges : std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
         ranges.emplace_back(base, end);
         rt::publish_into(rt::g_explicit_flush_ranges, rt::g_explicit_flush_sets, std::move(ranges));

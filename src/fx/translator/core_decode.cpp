@@ -124,7 +124,13 @@ constexpr Inst make_template(unsigned top11) {
             d.imm = static_cast<std::int64_t>(pack_meta(31, 31, 0, 0, 0, 0, fl_ok));
             return d;
         case 0x12000000u:
-            if (sf || bits(w, 22, 22) == 0) d.imm = pack_slow(SlowCls::logic_imm);
+            if (sf || bits(w, 22, 22) == 0) {
+                d.kind = Kind::logic_imm;
+                d.sf = sf;
+                d.op = static_cast<std::uint8_t>(bits(w, 30, 29));
+                d.s = d.op == 3;
+                d.imm = pack_slow(SlowCls::logic_imm);
+            }
             return d;
         case 0x12800000u: {   // move wide
             const auto opc = bits(w, 30, 29), hw = bits(w, 22, 21);
@@ -482,6 +488,20 @@ bool decode_slow(SlowCls cls, const Inst& tpl, std::uint32_t w, std::uint64_t pc
         out.imm = 0;
         return true;
     }
+    case SlowCls::logic_imm: {
+        std::uint64_t mask;
+        if (!decode_bit_masks((w >> 22) & 1u, (w >> 10) & 63u, (w >> 16) & 63u, tpl.sf, mask)) [[unlikely]] {
+            out = Inst{};
+            out.word = w;
+            return false;
+        }
+        out = tpl;
+        out.word = w;
+        out.rd = static_cast<std::uint8_t>(w & 31u);
+        out.rn = static_cast<std::uint8_t>((w >> 5) & 31u);
+        out.imm = static_cast<std::int64_t>(mask);
+        return true;
+    }
     default: break;
     }
     out = Inst{};
@@ -492,19 +512,6 @@ bool decode_slow(SlowCls cls, const Inst& tpl, std::uint32_t w, std::uint64_t pc
         out.kind = Kind::udf;
         out.imm = w & 0xffffu;
         return true;
-    case SlowCls::logic_imm: {
-        const bool sf = (w >> 31) != 0;
-        std::uint64_t mask;
-        if (!decode_bit_masks(bits(w, 22, 22), bits(w, 15, 10), bits(w, 21, 16), sf, mask)) return false;
-        out.kind = Kind::logic_imm;
-        out.sf = sf;
-        out.rd = static_cast<std::uint8_t>(w & 31u);
-        out.rn = static_cast<std::uint8_t>(bits(w, 9, 5));
-        out.op = static_cast<std::uint8_t>(bits(w, 30, 29));
-        out.s = out.op == 3;
-        out.imm = static_cast<std::int64_t>(mask);
-        return true;
-    }
     case SlowCls::extr: {
         const bool sf = (w >> 31) != 0;
         const auto imms = bits(w, 15, 10);

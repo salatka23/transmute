@@ -131,6 +131,38 @@ FX_TEST(convention_pin_selection) {
     FX_CHECK_EQ(plan.evicted & ((1u << 19) | (1u << 20) | (1u << 29) | (1u << 30) | (1u << 31)), 0u);
 }
 
+// Tier 2: a loop that may be skipped or run once evicts no convention register
+// (a store and a reload per call); the same body two loops deep evicts some.
+FX_TEST(convention_tier2_loop_evictions) {
+    using namespace a64;
+    if (conv().guest_mask == 0 || std::getenv("TRANSMUTE_FX_CORE")) return;
+    auto& r = runner();
+    TranslateOptions options;
+    options.optimize = 1;
+    constexpr unsigned regs[] = {1, 2, 3, 4, 5, 6, 7, 9, 10, 11};
+    for (const bool nested : {false, true}) {
+        std::vector<std::uint32_t> w;
+        w.push_back(0);                                           // cbz x12, end
+        const auto outer = w.size();
+        w.push_back(movw(false, 2, 0, 9, 13));                    // mov w13, #9
+        const auto inner = w.size();
+        for (unsigned k = 0; k < 10; ++k) w.push_back(add_shift(true, false, false, 0, regs[(k + 1) % 10], 0, regs[k], regs[k]));
+        w.push_back(add_imm(true, true, true, 13, 13, 1));        // subs x13, x13, #1
+        w.push_back(bcond(1, static_cast<std::int32_t>(inner) - static_cast<std::int32_t>(w.size())));
+        if (nested) {
+            w.push_back(add_imm(true, true, true, 12, 12, 1));    // subs x12, x12, #1
+            w.push_back(bcond(1, static_cast<std::int32_t>(outer) - static_cast<std::int32_t>(w.size())));
+        }
+        w[0] = cbz(true, false, static_cast<std::int32_t>(w.size()), 12);
+        w.push_back(ret());
+        std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(r.program_base())), w.data(), w.size() * 4);
+        const BufferCode code(r.code_base(), r.program_base() + w.size() * 4);
+        core::Plan plan;
+        core::build_plan(r.program_base(), code, options, core::PlanOverrides{}, plan);
+        FX_CHECK_EQ(plan.evicted != 0, nested);
+    }
+}
+
 FX_TEST(convention_fault_reuse_fingerprint) {
     const auto fingerprint = [](const char* knobs) {
         core::ScopedDispatchPolicyForTesting policy(knobs);

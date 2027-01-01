@@ -192,7 +192,21 @@ ThunkCode generate_host_thunk(const Signature& sig, const void* native, TraceInf
     Assembler a(512);
     ThunkCode out;
     const bool unknown = sig.unknown;
-    const CallPlan plan = unknown ? CallPlan{} : plan_call(sig);
+    // Both ABIs put the first four integer / pointer arguments in order.
+    // Avoid allocating an ArgPlan and an ArmPiece vector per argument for
+    // these imports. Keep the shared result, tracing and unwind paths.
+    const bool register_args = !unknown && !sig.variadic && sig.params.size() <= 4 && !sig.ret.is_aggregate() &&
+        std::all_of(sig.params.begin(), sig.params.end(), [](const TypeDesc& t) {
+            return t.is_integer_like() && t.kind != TypeKind::fnptr;
+        });
+    CallPlan plan;
+    if (register_args) {
+        Signature result;
+        result.ret = sig.ret;
+        plan = plan_call(result);
+    } else if (!unknown) {
+        plan = plan_call(sig);
+    }
     // Last-error mirror and return path, plus the optional stack copy.
     a.reserve_labels(unknown || plan.variadic ? 9 : 4, unknown || plan.variadic ? 12 : 4);
 
@@ -312,7 +326,9 @@ ThunkCode generate_host_thunk(const Signature& sig, const void* native, TraceInf
 
     std::vector<RegLoad> reg_loads;
     reg_loads.reserve(std::min(positions, 4u));
-    if (unknown) {
+    if (register_args) {
+        for (unsigned n = 0; n < sig.params.size(); ++n) a.mov(64, kWinGpr[n], xreg(n));
+    } else if (unknown) {
         for (unsigned n = 0; n < 8; ++n) {
             ValueSource src;
             src.mem = xreg(n);

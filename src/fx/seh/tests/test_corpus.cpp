@@ -7,8 +7,8 @@
 #include "fx/seh/tests/seh_test_util.hpp"
 #include "fx/testing/test.hpp"
 
-#include <windows.h>
-
+#include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -56,47 +56,49 @@ struct MappedImage {
     std::uint64_t address() const { return reinterpret_cast<std::uint64_t>(base); }
 };
 
-template <typename T>
-T get(const std::vector<std::uint8_t>& file, std::size_t offset) {
-    T value{};
-    if (offset + sizeof(T) <= file.size()) std::memcpy(&value, file.data() + offset, sizeof(T));
-    return value;
-}
-
+// Keep this independent of the loader: simulate the original instructions
+// without relocations, reading sections straight into their final locations.
 bool map_image(const fs::path& path, MappedImage& out) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) return false;
-    std::vector<std::uint8_t> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (file.size() < 0x200 || get<std::uint16_t>(file, 0) != 0x5a4d) return false;
-    const std::uint32_t pe = get<std::uint32_t>(file, 0x3c);
-    if (get<std::uint32_t>(file, pe) != 0x00004550) return false;
-    out.machine = get<std::uint16_t>(file, pe + 4);
-    const std::uint16_t sections = get<std::uint16_t>(file, pe + 6);
-    const std::uint16_t optional_size = get<std::uint16_t>(file, pe + 20);
-    const std::size_t optional = pe + 24;
-    if (get<std::uint16_t>(file, optional) != 0x20b) return false;   // PE32+
-    out.size = get<std::uint32_t>(file, optional + 56);
-    const std::uint32_t header_size = get<std::uint32_t>(file, optional + 60);
-    const std::uint32_t directories = get<std::uint32_t>(file, optional + 108);
-    if (directories > 3) {
-        out.exception_rva = get<std::uint32_t>(file, optional + 112 + 3 * 8);
-        out.exception_size = get<std::uint32_t>(file, optional + 112 + 3 * 8 + 4);
+    const auto length = static_cast<std::streamoff>(in.tellg());
+    if (length < 0x200) return false;
+    const auto read = [&](std::uint64_t offset, void* dest, std::size_t bytes) {
+        if (offset > static_cast<std::uint64_t>(length) || bytes > static_cast<std::uint64_t>(length) - offset)
+            return false;
+        in.seekg(static_cast<std::streamoff>(offset));
+        return static_cast<bool>(in.read(static_cast<char*>(dest), static_cast<std::streamsize>(bytes)));
+    };
+    IMAGE_DOS_HEADER dos{};
+    IMAGE_NT_HEADERS64 nt{};
+    if (!read(0, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 ||
+        !read(dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE ||
+        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+    out.machine = nt.FileHeader.Machine;
+    if (out.machine != IMAGE_FILE_MACHINE_ARM64) return false;
+    out.size = nt.OptionalHeader.SizeOfImage;
+    if (nt.OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+        const auto& exceptions = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+        out.exception_rva = exceptions.VirtualAddress;
+        out.exception_size = exceptions.Size;
+        if (out.exception_rva > out.size || out.exception_size > out.size - out.exception_rva) return false;
     }
+    const auto header_size = nt.OptionalHeader.SizeOfHeaders;
+    const auto table = static_cast<std::size_t>(dos.e_lfanew) + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
+                       nt.FileHeader.SizeOfOptionalHeader;
+    if (header_size > out.size || table + nt.FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER) > header_size)
+        return false;
     out.base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, out.size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    if (!out.base) return false;
-    std::memcpy(out.base, file.data(), std::min<std::size_t>(header_size, file.size()));
-    const std::size_t table = optional + optional_size;
-    for (unsigned i = 0; i < sections; ++i) {
-        const std::size_t s = table + i * 40;
-        const std::uint32_t virtual_size = get<std::uint32_t>(file, s + 8);
-        const std::uint32_t rva = get<std::uint32_t>(file, s + 12);
-        const std::uint32_t raw_size = get<std::uint32_t>(file, s + 16);
-        const std::uint32_t raw_offset = get<std::uint32_t>(file, s + 20);
-        std::uint32_t copy = std::min(raw_size, virtual_size ? virtual_size : raw_size);
-        if (rva >= out.size) continue;
-        copy = std::min<std::uint32_t>(copy, out.size - rva);
-        if (raw_offset + std::size_t{copy} > file.size()) copy = static_cast<std::uint32_t>(file.size() - raw_offset);
-        std::memcpy(out.base + rva, file.data() + raw_offset, copy);
+    if (!out.base || !read(0, out.base, header_size)) return false;
+    for (unsigned i = 0; i < nt.FileHeader.NumberOfSections; ++i) {
+        IMAGE_SECTION_HEADER section;
+        std::memcpy(&section, out.base + table + i * sizeof(section), sizeof(section));
+        const auto rva = section.VirtualAddress;
+        auto copy = section.SizeOfRawData;
+        if (section.Misc.VirtualSize) copy = std::min(copy, section.Misc.VirtualSize);
+        if (!copy) continue;
+        if (rva > out.size || copy > out.size - rva || !read(section.PointerToRawData, out.base + rva, copy))
+            return false;
     }
     return true;
 }
@@ -141,7 +143,7 @@ void parse_file(const fs::path& path, ParseStats& stats, std::vector<std::string
             ++stats.failures[unwind_status_name(status)];
             if (examples.size() < 10) {
                 char line[256];
-                std::snprintf(line, sizeof(line), "%ls rva=0x%x unwind=0x%x: %s", path.filename().c_str(),
+                std::snprintf(line, sizeof(line), "%ls rva=0x%lx unwind=0x%lx: %s", path.filename().c_str(),
                               entry.BeginAddress, entry.UnwindData, unwind_status_name(status));
                 examples.push_back(line);
             }
@@ -287,7 +289,7 @@ void simulate_function(std::uint64_t image_base, const Arm64RuntimeFunction& rf,
         ++stats.mismatches;
         if (examples.size() < 12) {
             char line[256];
-            std::snprintf(line, sizeof line, "%s rva=0x%x %s offset %u (%s, unwind=0x%08x): %s", g_current_file.c_str(), rf.BeginAddress,
+            std::snprintf(line, sizeof line, "%s rva=0x%lx %s offset %u (%s, unwind=0x%08lx): %s", g_current_file.c_str(), rf.BeginAddress,
                           where, offset, info.packed ? "packed" : "xdata", rf.UnwindData, why.c_str());
             examples.push_back(line);
         }

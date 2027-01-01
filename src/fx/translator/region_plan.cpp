@@ -1320,6 +1320,10 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     bool deferred_inline = false;
     unsigned inlined_total = 0;
     constexpr unsigned kMaxInlinedPerRegion = 1024;
+    // Large interpreters exhaust both copy budgets early in the graph
+    // walk. Keep room for late calls to tiny getters and refcount helpers.
+    // Only reuse already analysed bodies once both normal budgets are full.
+    const unsigned tiny_limit = kMaxInlinedPerRegion + (wide_inline ? 256u : 0u);
     // Apart: a copied fast path may not be taken, a whole leaf always is.
     unsigned fast_total = 0;
     constexpr unsigned kMaxFastPathsPerRegion = 512;
@@ -1475,6 +1479,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     const auto inline_body = [&](std::uint64_t target) -> std::int32_t {
         for (std::size_t k = 0; k < body_list.size(); ++k)
             if (body_list[k].target == target) return body_list[k].count ? static_cast<std::int32_t>(k) : -1;
+        if (inlined_total >= kMaxInlinedPerRegion && fast_total >= kMaxFastPathsPerRegion) return -1;
         const unsigned limit = wide_inline ? std::max(overrides.inline_max, PlanOverrides::kOptimizedInlineMax) : overrides.inline_max;
         // Optimized translations (hot code): larger leaves, and local subroutines
         // inside a function (PlanOverrides::kOptimizedInlineMax).
@@ -1717,14 +1722,16 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             if (pi.flow == Flow::interpret) ++plan.interpret_count;
             const auto target = static_cast<std::uint64_t>(pi.inst.imm);
             if (pi.flow == Flow::call && pi.inst.kind == Kind::branch_link && inline_on &&
-                (inlined_total < kMaxInlinedPerRegion || fast_total < kMaxFastPathsPerRegion)) {
+                (inlined_total < tiny_limit || fast_total < kMaxFastPathsPerRegion)) {
                 const auto body = inline_body(target);
                 const auto count = body < 0 ? 0u : body_list[static_cast<std::size_t>(body)].count;
                 const bool fast = body >= 0 && body_list[static_cast<std::size_t>(body)].fast;
+                const bool tiny = wide_inline && count && count <= 4 && !body_list[body].partial &&
+                                  bodies[body_list[body].first + count - 1].inst.kind == Kind::ret;
                 if (body >= 0 && defer_inline) {
                     deferred_inline = true;   // tier 0 stays a plain call; the tier-1 translation inlines it
                 } else if (body >= 0 && (fast ? fast_total + count <= kMaxFastPathsPerRegion
-                                              : inlined_total + count <= kMaxInlinedPerRegion)) {
+                                              : inlined_total + count <= (tiny ? tiny_limit : kMaxInlinedPerRegion))) {
                     (fast ? fast_total : inlined_total) += count;
                     pi.inline_call = true;
                     pi.inline_body = body;
@@ -3047,14 +3054,21 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         }
         std::int32_t use_benefit[32];   // uses only (convention registers pay nothing at entries and exits)
         std::copy(std::begin(benefit), std::end(benefit), std::begin(use_benefit));
+        // Tier 2's loop weights (8 per level) assume that the loops run, but
+        // many are skipped or run once per call. Giving up a convention
+        // register (a store at every entry, a reload at every exit) or pinning
+        // a vector (a load and a store) must pay even then: charge their
+        // entries and exits 16 times. Other GPR pins are cheap enough as they
+        // are. Not with switch_weights(), which estimates real frequencies.
+        const std::int32_t boundary = plan.optimize && !by_frequency ? 16 : 1;
         for (int c = 0; c < 8; ++c) {
             const std::int32_t cw = -exit_weight(c);
             exits[c].fold(benefit, cw);
-            vexits[c].fold(vbenefit, cw);
+            vexits[c].fold(vbenefit, cw * boundary);
         }
         for (unsigned r = 0; r < 32; ++r) {
             benefit[r] += entry_sum - exit_cost[r];
-            vbenefit[r] += entry_sum - vexit_cost[r];
+            vbenefit[r] += (entry_sum - vexit_cost[r]) * boundary;
         }
         std::int32_t weight[32];
         for (unsigned r = 0; r < 32; ++r) weight[r] = benefit[r];
@@ -3101,7 +3115,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                     plan.pin_host[g] = conv.host[g];
                     host_used |= 1u << static_cast<unsigned>(conv.host[g]);
                 }
-            const std::int32_t evict_cost = -entry_sum + exit_sum;
+            const std::int32_t evict_cost = (exit_sum - entry_sum) * boundary;
             // Diagnostics: TRANSMUTE_FX_TRACE_PINS=<hex region start> prints the weights.
             static const std::uint64_t trace_pc = [] {
                 const char* v = std::getenv("TRANSMUTE_FX_TRACE_PINS");

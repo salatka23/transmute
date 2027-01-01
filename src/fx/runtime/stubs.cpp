@@ -79,7 +79,6 @@ constexpr std::int32_t kHostMxcsr = 32;
 constexpr std::int32_t kGuestMxcsr = 36;
 constexpr std::int32_t kOldHostRsp = 40;
 constexpr std::int32_t kXmmSave = 64;
-constexpr std::int32_t kBridgeFrame = 0x68;
 
 constexpr Gp kSaved[8] = {Gp::rbx, Gp::rbp, Gp::rdi, Gp::rsi, Gp::r12, Gp::r13, Gp::r14, Gp::r15};
 
@@ -254,11 +253,12 @@ void generate_stubs() {
         a.shr(32, Gp::rax, kFastLookupBits);
         a.xor_(32, Gp::rax, Gp::rcx);
         a.and_(32, Gp::rax, kFastLookupMask4);
-        a.lea(64, Gp::r8, ptr(Gp::r9, Gp::rax, 4));
-        a.cmp(64, Gp::rcx, ptr(Gp::r8));
+        // load_globals only writes callee-saved registers, so both loads
+        // can use the scaled index directly without a dependent LEA.
+        a.cmp(64, Gp::rcx, ptr(Gp::r9, Gp::rax, 4));
         a.jcc_short(Cond::ne, slow);
         if (!live) load_globals(a);
-        a.jmp(ptr(Gp::r8, 8));
+        a.jmp(ptr(Gp::r9, Gp::rax, 4, 8));
     };
     a.align(64);
     const auto indirect_offset = a.size();
@@ -460,6 +460,7 @@ void generate_stubs() {
     a.add(64, Gp::rsp, kSysvFrame);
     a.ret();
 #else
+    constexpr std::int32_t kBridgeFrame = 0x68;
     a.mov(64, ptr(Gp::rsp, 8), Gp::rcx);
     a.mov(64, ptr(Gp::rsp, 16), Gp::rdx);
     a.mov(64, ptr(Gp::rsp, 24), Gp::r8);

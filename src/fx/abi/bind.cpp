@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -40,8 +41,17 @@ constexpr std::size_t kCodeChunk = 64 * 1024;
 
 // ---- registries --------------------------------------------------------------------
 
+// Only misses for the same key need to wait for each other's code generation
+// and host registration. Hits never take a creation lock. The maps still
+// share one short critical section, including during rehash.
+struct alignas(64) CreationLock {
+    std::mutex mutex;
+};
+
 struct Registry {
-    std::mutex create;          // serialises thunk creation (never held by lookups)
+    std::array<CreationLock, 32> creators;
+    std::mutex& creation_lock(std::size_t hash) { return creators[hash % creators.size()].mutex; }
+
     std::shared_mutex mutex;    // guards the maps below
     std::unordered_map<std::uint64_t, std::unique_ptr<ThunkRecord>> thunks;     // by thunk address
     std::unordered_map<std::string, std::uint64_t> bound;                       // bind_host_function cache
@@ -111,7 +121,7 @@ std::string dll_key(std::string_view dll) {
     return lower(dll);
 }
 
-// Creates and registers a thunk. Caller holds r.create (not r.mutex): the
+// Creates and registers a thunk. Caller holds its creation lock, not r.mutex: the
 // runtime's register_host_entry may query is_abi_thunk.
 std::uint64_t install_thunk(Registry& r, const std::vector<std::uint8_t>& bytes, const void* native,
                             const Signature* sig, bool is_override, std::string name,
@@ -252,7 +262,7 @@ std::uint64_t bind_host_pointer(const void* host_address, const Signature* sig) 
         std::shared_lock lock(r.mutex);
         if (const auto it = r.typed.find(key); it != r.typed.end()) return it->second;
     }
-    std::lock_guard create(r.create);
+    std::lock_guard create(r.creation_lock(CallbackKeyHash{}(key)));
     {
         std::shared_lock lock(r.mutex);
         if (const auto it = r.typed.find(key); it != r.typed.end()) return it->second;
@@ -485,7 +495,7 @@ std::uint64_t bind_host_function(std::string_view dll, std::string_view function
     const OverrideHandler handler = find_override(module, name);
     if (handler == nullptr && host_address == nullptr) return 0;
 
-    std::lock_guard create(r.create);
+    std::lock_guard create(r.creation_lock(std::hash<std::string>{}(key)));
     {
         std::shared_lock lock(r.mutex);
         if (const auto it = r.bound.find(key); it != r.bound.end()) return it->second;
@@ -534,7 +544,7 @@ std::uint64_t bind_unknown_host_target(const void* host_address) {
     const Signature* sig = unknown_signature();
     const auto exported = host_export_name(host_address);
     if (!exported.empty()) sig = lookup_signature(exported);
-    std::lock_guard create(r.create);
+    std::lock_guard create(r.creation_lock(std::hash<std::uint64_t>{}(address)));
     {
         std::shared_lock lock(r.mutex);
         if (const auto it = r.unknown.find(address); it != r.unknown.end()) return it->second;

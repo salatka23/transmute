@@ -37,17 +37,37 @@ constexpr std::size_t kPage = 4096;
 constexpr std::size_t kMetaBlock = 64 * 1024;   // the host's allocation granularity
 constexpr std::uint32_t kNone = ~std::uint32_t{0};
 
+// A stream owns its current chunk's bump pointers, commits and metadata.
+// Take the pool lock only to retire/acquire a chunk. A retired chunk is
+// immutable on the allocation side until reclaim returns it to the pool.
+struct alignas(64) Stream {
+    host::RwLock lock;
+    std::uint32_t current = kNone;
+};
+
 struct ArenaState {
     std::uint8_t* base{};
-    host::RwLock lock;
+    // Keep lookup reads away from the pool lock and mutable chunk metadata.
+    // Only multi-chunk runs need a non-identity entry.
+    std::atomic<std::uint32_t> heads[kArenaChunks]{};
+    Stream streams[kCodeStreams];
+    alignas(64) host::RwLock lock;
     ArenaChunk chunks[kArenaChunks];
     std::uint32_t permanent = kNone;              // chunk permanent allocations bump in
-    std::uint32_t current[kCodeStreams] = {kNone, kNone};
     std::uint64_t sequence = 0;
     std::size_t free_chunks = 0;
     std::size_t budget = kArenaChunks;            // chunks that may be in use (TRANSMUTE_FX_ARENA_MB)
 };
 ArenaState g_arena;
+
+// Global snapshots take the streams in index order, then the pool. No
+// holder of the pool lock may acquire a stream lock.
+struct ArenaSnapshotLock {
+    static_assert(kCodeStreams == 2);
+    SharedLock stable{g_arena.streams[0].lock};
+    SharedLock volatile_code{g_arena.streams[1].lock};
+    SharedLock pool{g_arena.lock};
+};
 
 // Unwind description of the arena (see arena_install_unwind).
 std::vector<host::UnwindEntry> g_precise;
@@ -95,7 +115,7 @@ std::size_t round_up(std::size_t value, std::size_t granularity) noexcept {
     return (value + granularity - 1) & ~(granularity - 1);
 }
 
-// Arena lock held. Commits the head chunk's bytes [0, end) (bottom-up, in
+// Stream lock held (permanent: pool lock). Commits [0, end) (bottom-up, in
 // kArenaCommitChunk steps, never into its counter pages).
 bool commit_bottom(ArenaChunk& c, std::uint32_t index, std::size_t end) {
     if (end <= c.committed) return true;
@@ -136,13 +156,14 @@ void take_run(std::uint32_t index, std::uint32_t span, ChunkState state, CodeStr
     head.meta_next = head.meta_end = nullptr;
     for (std::uint32_t i = 1; i < span; ++i) {
         ArenaChunk& tail = g_arena.chunks[index + i];
-        tail.head = index;   // before the state: region_at reads both without the arena lock
+        tail.head = index;
         tail.state = ChunkState::tail;
+        g_arena.heads[index + i].store(index, std::memory_order_release);
     }
     g_arena.free_chunks -= span;
 }
 
-// Arena lock held. Room for `bytes` of code (aligned) and, with `counter`, an
+// Stream lock held. Room for `bytes` of code (aligned) and, with `counter`, an
 // entry counter in head chunk `c`.
 bool fits(const ArenaChunk& c, std::size_t offset, std::size_t bytes, bool counter) {
     std::size_t floor = c.floor;
@@ -153,7 +174,7 @@ bool fits(const ArenaChunk& c, std::size_t offset, std::size_t bytes, bool count
     return offset <= floor && bytes <= floor - offset;
 }
 
-// Arena lock held. The next entry counter of code chunk `c` (on counter pages
+// Stream lock held. The next entry counter of code chunk `c` (on counter pages
 // of their own at its top: translated code decrements them on every tier-0
 // region entry, and stores near code would invalidate it in the instruction
 // cache). fits() was checked.
@@ -170,7 +191,7 @@ std::uint32_t* take_counter(ArenaChunk& c, std::uint32_t index) {
     return c.counter_next++;
 }
 
-// Arena lock held. `bytes` of region metadata from the blocks chunk `c` owns.
+// Stream lock held. `bytes` of region metadata from the blocks chunk `c` owns.
 void* take_metadata(ArenaChunk& c, std::size_t bytes) {
     bytes = round_up(bytes, 16);
     if (static_cast<std::size_t>(c.meta_end - c.meta_next) < bytes) {
@@ -187,13 +208,6 @@ void* take_metadata(ArenaChunk& c, std::size_t bytes) {
     return p;
 }
 
-// Arena lock held. Retires stream `stream`'s current chunk (it is full).
-void retire_current(CodeStream stream) {
-    auto& current = g_arena.current[static_cast<unsigned>(stream)];
-    if (current != kNone) g_arena.chunks[current].current = false;
-    current = kNone;
-}
-
 } // namespace
 
 void arena_initialize() {
@@ -201,6 +215,7 @@ void arena_initialize() {
                                                               /*top_down=*/true));
     if (!base) fatal("fx runtime: cannot reserve the code arena");
     g_arena.base = base;
+    for (std::uint32_t i = 0; i < kArenaChunks; ++i) g_arena.heads[i].store(i, std::memory_order_relaxed);
     g_arena.free_chunks = kArenaChunks;
     // TRANSMUTE_FX_ARENA_MB=<MiB>: at most that much of the arena in use
     // (16 MiB up to the whole reservation); reclaim keeps code within it.
@@ -224,12 +239,11 @@ std::uint32_t arena_chunk_of(std::uint64_t address) noexcept {
     const auto offset = address - reinterpret_cast<std::uint64_t>(g_arena.base);
     if (offset >= kArenaReserve) return kNone;
     const auto index = static_cast<std::uint32_t>(offset / kArenaChunk);
-    const ArenaChunk& c = g_arena.chunks[index];
-    return c.state == ChunkState::tail ? c.head : index;
+    return g_arena.heads[index].load(std::memory_order_acquire);
 }
 
 ArenaUsage arena_usage() noexcept {
-    SharedLock lock(g_arena.lock);
+    ArenaSnapshotLock lock;
     ArenaUsage u;
     for (std::uint32_t i = 0; i < kArenaChunks; ++i) {
         const ArenaChunk& c = g_arena.chunks[i];
@@ -253,6 +267,10 @@ std::size_t arena_used() noexcept {
 }
 
 bool arena_lock_free() noexcept {
+    for (auto& stream : g_arena.streams) {
+        if (!stream.lock.try_lock()) return false;
+        stream.lock.unlock();
+    }
     if (!g_arena.lock.try_lock()) return false;
     g_arena.lock.unlock();
     return true;
@@ -284,23 +302,25 @@ void* arena_allocate(std::size_t size, std::size_t alignment) {
 CodeBlock code_allocate(std::size_t code_bytes, std::size_t meta_bytes, bool counter, CodeStream stream) {
     code_bytes = round_up(std::max<std::size_t>(code_bytes, 1), 16);
     if (code_bytes > kArenaReserve / 4) throw std::bad_alloc();
-    const auto s = static_cast<unsigned>(stream);
+    auto& s = g_arena.streams[static_cast<unsigned>(stream)];
     for (unsigned attempt = 0;; ++attempt) {
         CodeBlock block;
         bool took = false;
         std::size_t free_chunks = 0;
         {
-            ExclusiveLock lock(g_arena.lock);
-            std::uint32_t index = g_arena.current[s];
+            ExclusiveLock lock(s.lock);
+            std::uint32_t index = s.current;
             if (index == kNone || !fits(g_arena.chunks[index], g_arena.chunks[index].top, code_bytes, counter)) {
-                retire_current(stream);
+                ExclusiveLock pool(g_arena.lock);
+                if (index != kNone) g_arena.chunks[index].current = false;
                 const std::size_t need = code_bytes + (counter ? kPage : 0);
                 const auto span = static_cast<std::uint32_t>(round_up(need, kArenaChunk) / kArenaChunk);
-                index = find_free_run(span);
+                s.current = index = find_free_run(span);
                 if (index != kNone) {
                     take_run(index, span, ChunkState::code, stream);
                     g_arena.chunks[index].current = true;
-                    g_arena.current[s] = index;
+                    const std::size_t used = kArenaChunks - g_arena.free_chunks;
+                    free_chunks = g_arena.budget - used;
                     took = true;
                 }
             }
@@ -314,8 +334,6 @@ CodeBlock code_allocate(std::size_t code_bytes, std::size_t meta_bytes, bool cou
                 c.top += code_bytes;
                 block.meta = take_metadata(c, meta_bytes);
                 c.pending.fetch_add(1, std::memory_order_relaxed);
-                const std::size_t used = kArenaChunks - g_arena.free_chunks;
-                free_chunks = used < g_arena.budget ? g_arena.budget - used : 0;
             }
         }
         if (block.code) {
@@ -333,7 +351,7 @@ void code_release(const CodeBlock& block) noexcept {
 }
 
 void arena_code_chunks(std::vector<ChunkSummary>& out) {
-    SharedLock lock(g_arena.lock);
+    ArenaSnapshotLock lock;
     out.clear();
     for (std::uint32_t i = 0; i < kArenaChunks; ++i) {
         const ArenaChunk& c = g_arena.chunks[i];
@@ -374,6 +392,7 @@ void arena_free_chunk(std::uint32_t index) {
         part.state = ChunkState::free;
         part.reused = true;
         part.head = index + i;
+        if (i != 0) g_arena.heads[index + i].store(index + i, std::memory_order_release);
         part.span = 1;
     }
     g_arena.free_chunks += span;

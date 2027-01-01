@@ -1452,6 +1452,29 @@ unsigned emit_unsigned_select(EmitContext& ctx, std::span<const std::uint32_t> w
     return 2;
 }
 
+// Two CMHI operations against the same threshold can share its sign-bit
+// bias. Toggling each lane's high bit maps unsigned order to signed order,
+// so the two PCMPGT results are already in the desired polarity.
+unsigned emit_cmhi_pair(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    if (words.size() < 2 || (words[0] & 0xff20fc00u) != 0x6e203400u ||
+        ((words[0] ^ words[1]) & 0xfffffc00u) || !neon_on(neon_no_mask_fusion)) return 0;
+    const unsigned size = bits(words[0], 23, 22), m = bits(words[0], 20, 16);
+    const unsigned a = bits(words[0], 9, 5), b = bits(words[1], 9, 5);
+    const unsigned d = words[0] & 31u, e = words[1] & 31u;
+    if (size == 3 || a == m || b == m || d == b || d == m || d == e) return 0;
+    V v(ctx);
+    if (!v.avx) return 0;
+    const Xmm x = ctx.read_vec(a), y = ctx.read_vec(b), limit = ctx.read_vec(m);
+    const Xmm t = v.temp(), first = ctx.write_vec(d), second = ctx.write_vec(e);
+    const Mem sign = v.k(splat(size, 1ull << ((8u << size) - 1)));
+    v.op(op::pxor, t, limit, sign);
+    v.op(op::pxor, first, x, sign);
+    v.op(op::pxor, second, y, sign);
+    v.op(kCmpGt[size], first, first, t);
+    v.op(kCmpGt[size], second, second, t);
+    return 2;
+}
+
 // MOV Vd.16B, Vs.16B is ORR with identical sources. A destructive update
 // of the copy can instead read Vs directly with a three-operand instruction.
 unsigned emit_copy_update(EmitContext& ctx, std::span<const std::uint32_t> words) {
@@ -1533,6 +1556,7 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
     if (const auto n = emit_copy_update(ctx, words)) return n;
     if (const auto n = emit_movemask(ctx, words)) return n;
     if (const auto n = emit_unsigned_select(ctx, words)) return n;
+    if (const auto n = emit_cmhi_pair(ctx, words)) return n;
     if (const auto n = emit_mask_count(ctx, words)) return n;
     if (const auto n = emit_addv_extract(ctx, words)) return n;
     if (const auto n = emit_shrn_movemask(ctx, words)) return n;

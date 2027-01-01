@@ -6,12 +6,16 @@
 #include "fx/cache/cache.hpp"
 #include "fx/cache/cache_internal.hpp"
 #include "fx/cache/test_support.hpp"
+#include "fx/host/env.hpp"
+#include "fx/host/text.hpp"
+#include "fx/host/time.hpp"
 #include "fx/testing/test.hpp"
 
-#include <windows.h>
-
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <string>
 
 using namespace transmute::fx;
 using namespace transmute::fx::cache_test;
@@ -89,11 +93,149 @@ private:
 
 struct EnvScope {
     const wchar_t* name;
-    EnvScope(const wchar_t* n, const wchar_t* value) : name(n) { SetEnvironmentVariableW(n, value); }
-    ~EnvScope() { SetEnvironmentVariableW(name, nullptr); }
+    std::wstring old;
+    void set(const wchar_t* value) const {
+#if defined(_WIN32)
+        _wputenv_s(name, value);
+#else
+        const auto key = host::to_utf8(name);
+        if (*value) setenv(key.c_str(), host::to_utf8(value).c_str(), 1);
+        else unsetenv(key.c_str());
+#endif
+    }
+    EnvScope(const wchar_t* n, const wchar_t* value) : name(n) {
+        old.resize(host::get_env(n, nullptr, 0));
+        if (!old.empty()) old.resize(host::get_env(n, old.data(), old.size()));
+        set(value);
+    }
+    ~EnvScope() { set(old.c_str()); }
 };
 
+ExternalAotRequest many_starts(const FakeModule& m, unsigned count) {
+    ExternalAotRequest req;
+    req.base = m.base();
+    req.size = m.size();
+    for (unsigned i = count; i > 0; --i) {
+        const auto rva = 0x1000u + i * 8;
+        put(m, rva, {kAdd, kRet});
+        req.function_starts.push_back(m.base() + rva);
+        if (i % 7 == 0) req.function_starts.push_back(m.base() + rva);
+    }
+    return req;
+}
+
+std::atomic<unsigned> entered{};
+std::atomic<bool> release_workers{};
+
+TranslatedRegion gated_translate(std::uint64_t pc, const CodeSource& source, const TranslateOptions& opts) {
+    entered.fetch_add(1);
+    while (!release_workers.load()) host::sleep_ms(1);
+    return stub_translate(pc, source, opts);
+}
+
+bool await_workers(unsigned count) {
+    const auto deadline = host::monotonic_ms() + 10000;
+    while (entered.load() < count && host::monotonic_ms() < deadline) host::sleep_ms(1);
+    return entered.load() == count;
+}
+
 } // namespace
+
+FX_TEST(external_aot_concurrent_batches_publish_both_modules) {
+    EnvScope delay(L"TRANSMUTE_FX_BACKGROUND_AOT_DELAY", L"0");
+    EnvScope workers(L"TRANSMUTE_FX_EXTERNAL_AOT", L"4");
+    EnvScope recorded(L"TRANSMUTE_FX_EXTERNAL_AOT_RECORDED", L"0");
+    TempDir dir(L"xaotbatch");
+    FakeModule a(64 * 1024, 51), b(64 * 1024, 52);
+    constexpr unsigned count = 4099;   // partial final batch
+    const auto first = many_starts(a, count), second = many_starts(b, count);
+    start_session(dir);
+    cache_module_loaded(a.info(kImageHash ^ 51, L"first.dylib"));
+    cache_module_loaded(b.info(kImageHash ^ 52, L"second.dylib"));
+    entered = 0;
+    release_workers = false;
+    cache_detail::external_aot_start(first, &gated_translate);
+    const bool concurrent = await_workers(4);
+    // A second registration cannot replace the first module's translator.
+    cache_detail::external_aot_start(second, &stub_translate);
+    release_workers = true;
+    FX_CHECK(concurrent);
+    cache_detail::external_aot_testing_wait_idle(20000);
+    const auto stats = cache_external_aot_stats();
+    FX_CHECK_EQ(entered.load(), count);
+    FX_CHECK_EQ(stats.static_regions, std::uint64_t{2 * count});
+    FX_CHECK_EQ(stats.cold_files, std::uint64_t{2});
+    FX_CHECK_EQ(stats.discarded, std::uint64_t{0});
+    for (const auto* req : {&first, &second}) {
+        TranslatedRegion got;
+        for (unsigned i = 1; i <= count; ++i) {
+            const auto pc = req->base + 0x1000 + i * 8;
+            FX_CHECK(cache_lookup(pc, got) && got.guest_start == pc);
+        }
+    }
+    cache_detail::testing_reset(false);
+}
+
+FX_TEST(external_aot_stop_interrupts_claimed_batches) {
+    EnvScope delay(L"TRANSMUTE_FX_BACKGROUND_AOT_DELAY", L"0");
+    EnvScope workers(L"TRANSMUTE_FX_EXTERNAL_AOT", L"8");
+    EnvScope recorded(L"TRANSMUTE_FX_EXTERNAL_AOT_RECORDED", L"0");
+    TempDir dir(L"xaotstop");
+    FakeModule m(64 * 1024, 53);
+    const auto req = many_starts(m, 4099);
+    start_session(dir);
+    cache_module_loaded(m.info(kImageHash ^ 53, L"stop.dylib"));
+    entered = 0;
+    release_workers = false;
+    cache_detail::external_aot_start(req, &gated_translate);
+    const bool concurrent = await_workers(8);
+    const bool idle = cache_detail::external_aot_stop(0);
+    release_workers = true;
+    FX_CHECK(concurrent);
+    FX_CHECK(!idle);
+    FX_CHECK(cache_detail::external_aot_stop(10000));
+    FX_CHECK_EQ(entered.load(), 8u);
+    FX_CHECK(dir.files(L"*.fxa").empty());
+    cache_detail::testing_reset(false);
+}
+
+FX_TEST(external_aot_recorded_batches_respect_the_guest_frontier) {
+    EnvScope workers(L"TRANSMUTE_FX_EXTERNAL_AOT", L"4");
+    EnvScope recorded(L"TRANSMUTE_FX_EXTERNAL_AOT_RECORDED", L"17");
+    EnvScope no_static(L"TRANSMUTE_FX_EXTERNAL_AOT_STATIC", L"0");
+    EnvScope no_flow(L"TRANSMUTE_FX_EXTERNAL_AOT_DEPTH", L"0");
+    TempDir dir(L"xaotfrontier");
+    FakeModule m(64 * 1024, 54);
+    const auto request = many_starts(m, 64);
+    const auto info = m.info(kImageHash ^ 54, L"frontier.dylib");
+    const auto pc = [&](unsigned i) { return m.base() + 0x1000 + 8 * i; };
+    const auto use = [&](unsigned i) { cache_store(stub_translate(pc(i), ModuleMemory(m), {})); };
+    cache_detail::set_source_fingerprint_for_tests(0x1111);
+    start_session(dir);
+    cache_module_loaded(info);
+    for (unsigned i = 1; i <= 64; ++i) use(i);
+    cache_flush();
+
+    cache_detail::set_source_fingerprint_for_tests(0x2222);
+    start_session(dir);
+    cache_module_loaded(info);
+    cache_detail::external_aot_start(request, &stub_translate);
+    cache_detail::external_aot_testing_wait_idle(10000);
+    use(1);
+    cache_detail::external_aot_testing_wait_idle(10000);
+    FX_CHECK_EQ(cache_external_aot_stats().recorded_jobs, std::uint64_t{17});
+    use(55);   // Skip the intervening starts, then stop at the end of the list.
+    cache_detail::external_aot_testing_wait_idle(10000);
+    FX_CHECK_EQ(cache_external_aot_stats().recorded_jobs, std::uint64_t{26});
+    for (unsigned i = 1; i <= 64; ++i) {
+        const auto accept = [](void*, const std::uint8_t*, std::size_t) { return true; };
+        const auto rva = static_cast<std::uint32_t>(pc(i) - m.base());
+        const bool present = cache_detail::external_aot_lookup(m.base(), rva, accept, nullptr);
+        FX_CHECK_EQ(present, (i >= 2 && i <= 18) || i > 55);
+    }
+    cache_detail::testing_reset(false);
+    cache_detail::set_source_fingerprint_for_tests(0);
+}
 
 FX_TEST(external_aot_flow_ahead_serves_lookups_and_promotes_used_regions) {
     EnvScope no_static(L"TRANSMUTE_FX_BACKGROUND_AOT_DELAY", L"100000");   // a busy machine's slow test process
@@ -149,7 +291,7 @@ FX_TEST(external_aot_static_phase_writes_the_cold_file) {
     start_session(dir);
     cache_module_loaded(info);
     cache_detail::external_aot_start(request_for(m, false), &stub_translate);
-    for (int i = 0; i < 1000 && cache_external_aot_stats().cold_files == 0; ++i) Sleep(5);
+    for (int i = 0; i < 1000 && cache_external_aot_stats().cold_files == 0; ++i) host::sleep_ms(5);
     FX_CHECK_EQ(cache_external_aot_stats().cold_files, std::uint64_t{1});
     FX_CHECK_EQ(cache_external_aot_stats().regions, std::uint64_t{5});
     FX_CHECK_EQ(dir.files(L"*.fxa").size(), std::size_t{1});
@@ -164,7 +306,7 @@ FX_TEST(external_aot_static_phase_writes_the_cold_file) {
     FX_CHECK_EQ(cache_stats().cold_hits, std::uint64_t{1});
     cache_detail::external_aot_start(request_for(m, false), &stub_translate);
     cache_detail::external_aot_testing_wait_idle(10000);
-    Sleep(50);
+    host::sleep_ms(50);
     cache_detail::external_aot_testing_wait_idle(10000);
     FX_CHECK_EQ(cache_external_aot_stats().regions, std::uint64_t{0});
     cache_detail::testing_reset(false);

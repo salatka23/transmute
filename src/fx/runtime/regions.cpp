@@ -1232,7 +1232,9 @@ private:
 
 template <typename T, typename Source>
 RegionArray<T> place_array(std::uint8_t*& at, const Source& source) noexcept {
-    static_assert(std::is_trivially_copyable_v<T>);
+    // Arena reclamation skips destructors. Guest ranges (std::pair) can
+    // require construction even from a contiguous source on libstdc++.
+    static_assert(std::is_trivially_destructible_v<T>);
     static_assert(alignof(T) <= 16);
     const std::size_t n = source.size();
     if (n == 0) return {nullptr, 0};
@@ -1240,7 +1242,7 @@ RegionArray<T> place_array(std::uint8_t*& at, const Source& source) noexcept {
     p = (p + alignof(T) - 1) & ~(alignof(T) - 1);
     auto* dst = reinterpret_cast<T*>(p);
     const std::size_t bytes = n * sizeof(T);
-    if constexpr (requires { source.data(); }) {
+    if constexpr (std::is_trivially_copyable_v<T> && requires { source.data(); }) {
         std::memcpy(dst, source.data(), bytes);
     } else {
         for (std::size_t i = 0; i < n; ++i) std::construct_at(dst + i, source[i]);

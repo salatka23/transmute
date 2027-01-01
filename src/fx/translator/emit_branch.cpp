@@ -88,8 +88,11 @@ static Gp probe_target(const Plan& plan, const PlanInst& pi, std::uint64_t lent,
     const auto h = (plan.pinned & ~static_cast<std::uint32_t>(lent) & (1u << d.rn)) ? plan.pin_host[d.rn] : cached;
     if (h < 0) return Gp::rcx;
     const auto r = x64::gp(static_cast<unsigned>(h));
-    if (r == Gp::rax || (r == Gp::rdx && (d.kind == Kind::branch_link_reg ||
-                                          (pi.segment && !(conv.guest_mask & (1u << 30)))))) return Gp::rcx;
+    // A plain BR can probe a cached RAX directly. If NZCV needs RAX,
+    // e_indirect first saves the target and drops the clobbered cache entry.
+    if (r == Gp::rax && (d.kind != Kind::branch_reg || pi.segment || cached != h)) return Gp::rcx;
+    if (r == Gp::rdx && (d.kind == Kind::branch_link_reg ||
+                         (pi.segment && !(conv.guest_mask & (1u << 30))))) return Gp::rcx;
     for (auto m = plan.evicted | (plan.globals & static_cast<std::uint32_t>(lent)); m; m &= m - 1)
         if (conv.host[std::countr_zero(m)] == h) return Gp::rcx;
     return r;
@@ -658,7 +661,15 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
     auto& ht = host_tables_.emplace_back();
     ht.label = a_.new_label();
     ht.table = pi.table;
-    ht.absolute = t.carry && !t.by_target;
+    // Small local switches can afford an extra four bytes and a guest
+    // relocation per case. Compare against the full PC in memory instead
+    // of reconstructing it with MOVSXD + MOVABS + ADD on every dispatch.
+    // Keep the relative format for large tables and for exits outside the
+    // dispatch's image page (a target may belong to a different module).
+    ht.absolute = !t.by_target && (t.carry ||
+        (plan_.optimize && t.count <= 64 &&
+         std::all_of(plan_.table_pcs.begin() + t.first, plan_.table_pcs.begin() + t.first + t.count,
+                     [&](auto pc) { return (pc & 3) == 0 && (pc >> 12) == (pi.pc >> 12); })));
     // One label per distinct target: in-region blocks (multiway edges), else a linkable direct exit.
     const auto case_label = [&](std::uint32_t k) {
         const auto target = plan_.table_targets[t.first + k];
@@ -733,11 +744,13 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
     if (ht.absolute) {
         // Two scratch registers suffice. The full-width comparison also
         // guards entry after the index mask, and a table changed at run time.
-        a_.lea(64, Gp::rcx, x64::rip(ht.label));
-        a_.cmp(64, target_host, ptr(Gp::rcx, entry_at, 8));
+        // Without cache carry RCX can hold the unpinned guest target.
+        const auto base = t.carry ? Gp::rcx : Gp::r8;
+        a_.lea(64, base, x64::rip(ht.label));
+        a_.cmp(64, target_host, ptr(base, entry_at, 8));
         a_.jcc(Cond::ne, generic);
-        a_.movsx(64, idx, ptr(Gp::rcx, entry_at, 4, static_cast<std::int32_t>(8 * t.count)), 32);
-        a_.add(64, idx, Gp::rcx);
+        a_.movsx(64, idx, ptr(base, entry_at, 4, static_cast<std::int32_t>(8 * t.count)), 32);
+        a_.add(64, idx, base);
         a_.jmp(idx);
     } else {
         a_.lea(64, Gp::r8, x64::rip(ht.label));
@@ -855,7 +868,12 @@ void RegionEmitter::emit_shadow_dispatch(const PlanInst& pi) {
     // Interleaved 16-byte {pc, host}. Keep RCX = target, RDX = slot and
     // RAX = shadow for the miss stub, even on a hit in a scrubbed slot.
     const auto slow = a_.new_label();
-    a_.and_(32, Gp::rdx, static_cast<std::int32_t>(kTableShadowSlots - 1));
+    // A byte load or UBFX can already have produced a valid slot on
+    // every incoming path. Entry after that writer must still mask it.
+    if (!plan_.optimize || pi.inst.kind != Kind::branch_reg || pi.shadow_rshift || pi.shadow_sub_stride ||
+        !isel_on(isel_no_zext) ||
+        !zero_extended(index_, static_cast<unsigned>(pi.shadow_index), std::countr_zero(kTableShadowSlots)))
+        a_.and_(32, Gp::rdx, static_cast<std::int32_t>(kTableShadowSlots - 1));
     a_.mov(64, Gp::rax, ctx_mem(offsetof(GuestContext, table_shadow)));
     a_.lea(64, Gp::r8, ptr(Gp::rax, Gp::rdx, 8));
     a_.cmp(64, Gp::rcx, ptr(Gp::r8, Gp::rdx, 8));
@@ -892,6 +910,21 @@ void RegionEmitter::emit_shadow_dispatch(const PlanInst& pi) {
     else emit_slow();
 }
 
+// BL already materialized the link PC in this region. Its MOVABS immediate
+// is immutable after relocation, unlike a link field or an inline-cache key.
+// Compare against those bytes directly without allocating another register.
+static bool compare_link_pc(x64::Assembler& a, const TranslatedRegion& out, Gp lr, std::uint64_t pc) {
+    const auto n = std::min<std::size_t>(out.fixups.size(), 8);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& f = out.fixups[out.fixups.size() - i - 1];
+        if (f.kind != FixupKind::guest_address_imm64 || f.value != pc) continue;
+        const auto back = static_cast<std::int32_t>(a.size() - f.offset);
+        a.cmp(64, lr, x64::rip(a.bound_label(), -back));
+        return true;
+    }
+    return false;
+}
+
 // RET X30 of an inlined callee that reloaded x30 from its frame: into the
 // continuation if it is still the call's return address, else an ordinary
 // return (cold). Host flags mostly stay live to that exit alone, so they are
@@ -901,8 +934,12 @@ void RegionEmitter::e_checked_return(const PlanInst& pi) {
     if (keep) take(Gp::rcx);
     else prepare_clobber();
     const auto lr = in_reg(val(30));
-    const auto t = keep ? Gp::rcx : alloc();
-    fixup_imm64(t, pi.link_pc);
+    if (keep) fixup_imm64(Gp::rcx, pi.link_pc);
+    else if (!plan_.optimize || !compare_link_pc(a_, out_, lr, pi.link_pc)) {
+        const auto t = alloc();
+        fixup_imm64(t, pi.link_pc);
+        a_.cmp(64, lr, t);
+    }
     const auto miss = add_stub(Stub::K::indirect_exit, flags_, current_dirty(), 0, 30, dirty_snap());
     if (keep) {   // rcx = x30 - link_pc
         const auto hit = a_.new_label();
@@ -912,7 +949,6 @@ void RegionEmitter::e_checked_return(const PlanInst& pi) {
         a_.jmp(miss);
         a_.bind(hit);
     } else {
-        a_.cmp(64, lr, t);
         a_.jcc(Cond::ne, miss);
     }
     jump_edge(pi.taken, index_, pi.taken == index_ + 1);
@@ -962,7 +998,11 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
         // exit_pins reloads LR directly into its convention register.
         target = x64::gp(static_cast<unsigned>(translator_register_convention().host[30]));
     }
-    if (target == Gp::rcx) {
+    if (d.kind == Kind::branch_reg && target == Gp::rax && is_host(flags_)) {
+        take_value(Gp::rcx, val(d.rn));
+        cache_drop_guest(gc_, d.rn);
+        target = Gp::rcx;
+    } else if (target == Gp::rcx) {
         take_value(Gp::rcx, val(d.rn));
     }
     materialize_state(flags_, false, true);   // a region exit: the raw form (region_emitter.cpp)

@@ -39,6 +39,7 @@
 #include "fx/host/sample.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -66,6 +67,11 @@ struct ThreadProfile {
 
 constexpr std::size_t kStackCopy = 32 * 1024;
 constexpr unsigned kStackDepth = 24;
+// Bound each histogram independently so a long tail of PCs cannot crowd
+// out region or caller data. Keep counting known keys and all samples.
+constexpr std::size_t kMaxKeys = 65536;
+constexpr std::size_t kMaxStackFrames = 32768;   // also bounds the report's symbol cache
+constexpr std::size_t kMaxThreadIds = 4096;
 
 struct Profile {
     std::wstring path;
@@ -75,9 +81,12 @@ struct Profile {
     bool background = false;   // also sample runtime background threads (preloaders)
     bool stacks = false;
     std::map<std::vector<std::uint64_t>, std::uint64_t> folded;   // host frames (leaf first) -> samples
+    std::size_t stack_frames = 0;
+    std::uint64_t omitted_details = 0;
     std::uint64_t stack_samples = 0;
     std::uint64_t ticks = 0;
     std::uint64_t samples = 0;
+    std::uint64_t host_samples = 0;
     std::uint64_t stub_samples = 0;
     std::uint64_t arena_unknown = 0;
     std::unordered_map<std::uint64_t, std::uint64_t> guest_pcs;   // guest pc -> samples
@@ -88,6 +97,7 @@ struct Profile {
     std::unordered_map<std::uint64_t, std::uint64_t> host_callers; // guest x30 of host samples -> samples
     std::unordered_map<std::uint64_t, std::uint64_t> wait_callers; // guest x30 of ntdll samples -> samples
     std::map<std::uint32_t, ThreadProfile> threads;
+    ThreadProfile other_threads;
     std::unordered_map<std::uint32_t, host::sample::Thread> handles;
     std::uint64_t ntdll_begin = 0, ntdll_end = 0;
     bool symbols = false;
@@ -101,6 +111,26 @@ struct Profile {
     bool dirty = false;              // samples or a reset since the last report
     unsigned resets = 0;
     unsigned windows = 0;            // enables
+
+    // True for a newly recorded key (its metadata must be saved too).
+    bool count(std::unordered_map<std::uint64_t, std::uint64_t>& counts, std::uint64_t key) {
+        if (counts.size() < kMaxKeys) return ++counts[key] == 1;
+        const auto it = counts.find(key);
+        if (it != counts.end()) ++it->second;
+        else ++omitted_details;
+        return false;
+    }
+
+    void count_stack(const std::vector<std::uint64_t>& frames) {
+        ++stack_samples;
+        if (stack_frames + frames.size() <= kMaxStackFrames) {
+            if (++folded[frames] == 1) stack_frames += frames.size();
+        } else if (auto it = folded.find(frames); it != folded.end()) {
+            ++it->second;
+        } else {
+            ++omitted_details;
+        }
+    }
 };
 
 Profile* g_profile = nullptr;
@@ -125,22 +155,33 @@ void set_enabled_locked(Profile& p, bool enabled) {
     p.dirty = true;
 }
 
-// g_profile_lock held: forgets every sample (handles and symbols stay).
+void close_handles(Profile& p) {
+    for (const auto& [id, handle] : p.handles)
+        if (handle) host::sample::close_thread(handle);
+    p.handles.clear();
+}
+
+// g_profile_lock held: release the high-water bucket arrays as well as nodes.
 void reset_locked(Profile& p) {
     p.folded.clear();
+    p.stack_frames = 0;
+    p.omitted_details = 0;
     p.stack_samples = 0;
     p.ticks = 0;
     p.samples = 0;
+    p.host_samples = 0;
     p.stub_samples = 0;
     p.arena_unknown = 0;
-    p.guest_pcs.clear();
-    p.regions.clear();
-    p.region_info.clear();
-    p.host_rips.clear();
-    p.arena_rips.clear();
-    p.host_callers.clear();
-    p.wait_callers.clear();
+    decltype(p.guest_pcs){}.swap(p.guest_pcs);
+    decltype(p.regions){}.swap(p.regions);
+    decltype(p.region_info){}.swap(p.region_info);
+    decltype(p.host_rips){}.swap(p.host_rips);
+    decltype(p.arena_rips){}.swap(p.arena_rips);
+    decltype(p.host_callers){}.swap(p.host_callers);
+    decltype(p.wait_callers){}.swap(p.wait_callers);
     p.threads.clear();
+    p.other_threads = {};
+    close_handles(p);
     p.enabled_ms = 0;
     p.enabled_at = host::monotonic_ms();
     ++p.resets;
@@ -214,18 +255,24 @@ std::string guest_location(std::uint64_t pc, std::uint64_t* function_begin = nul
 }
 
 template <typename Map>
-std::vector<std::pair<typename Map::key_type, std::uint64_t>> sorted(const Map& map) {
-    std::vector<std::pair<typename Map::key_type, std::uint64_t>> out(map.begin(), map.end());
-    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+std::vector<std::pair<typename Map::key_type, std::uint64_t>> sorted(const Map& map, std::size_t limit = SIZE_MAX) {
+    using Item = std::pair<typename Map::key_type, std::uint64_t>;
+    const auto more = [](const auto& a, const auto& b) { return a.second > b.second; };
+    if (map.size() > limit) {
+        // Avoid copying all the symbol and folded-stack strings just for a top list.
+        std::vector<Item> out(limit);
+        std::partial_sort_copy(map.begin(), map.end(), out.begin(), out.end(), more);
+        return out;
+    }
+    std::vector<Item> out(map.begin(), map.end());
+    std::sort(out.begin(), out.end(), more);
     return out;
 }
 
 void write_callers(FILE* f, const char* title, const std::unordered_map<std::uint64_t, std::uint64_t>& callers,
                    double total) {
     std::fprintf(f, "\n== %s (guest x30, top 40)\n", title);
-    unsigned shown = 0;
-    for (const auto& [lr, n] : sorted(callers)) {
-        if (++shown > 40) break;
+    for (const auto& [lr, n] : sorted(callers, 40)) {
         std::fprintf(f, "%6.2f%% %8llu  %s\n", 100.0 * n / total, static_cast<unsigned long long>(n),
                      guest_location(lr).c_str());
     }
@@ -236,10 +283,12 @@ void write_callers(FILE* f, const char* title, const std::unordered_map<std::uin
 void dump_regions(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& hot) {
     Profile& p = *g_profile;
     std::unordered_map<std::uint64_t, std::vector<std::pair<std::uint32_t, std::uint64_t>>> offsets;
+    const auto limit = std::min<std::size_t>(hot.size(), p.window.dump_regions);
+    for (std::size_t i = 0; i < limit; ++i) offsets.try_emplace(hot[i].first);
     for (const auto& [rip, n] : p.arena_rips) {
         RegionSample r{};
         if (!sample_region(rip, r)) continue;
-        offsets[r.code].emplace_back(r.offset, n);
+        if (auto it = offsets.find(r.code); it != offsets.end()) it->second.emplace_back(r.offset, n);
     }
     ReportFile index_file(p.path + L".regions.txt", "w");
     FILE* index = index_file.f;
@@ -294,14 +343,15 @@ void write_stacks(FILE* f, double total) {
         return it->second;
     };
     for (const auto& [frames, n] : p.folded) {
-        std::vector<const std::string*> seen;
+        std::array<const std::string*, kStackDepth> seen;
+        auto last = seen.begin();
         std::string key, path;
         unsigned fx_frames = 0;
         bool own = false;
         for (std::size_t i = 0; i < frames.size(); ++i) {
             const std::string& s = name(frames[i]);
-            if (std::find_if(seen.begin(), seen.end(), [&](const std::string* x) { return *x == s; }) == seen.end()) {
-                seen.push_back(&s);
+            if (std::find_if(seen.begin(), last, [&](const std::string* x) { return *x == s; }) == last) {
+                *last++ = &s;
                 inclusive[s] += n;
             }
             if (i < 6) {
@@ -324,27 +374,19 @@ void write_stacks(FILE* f, double total) {
     }
     std::fprintf(f, "\n== host stacks: %llu samples unwound; first non-system frame (top 50)\n",
                  static_cast<unsigned long long>(p.stack_samples));
-    unsigned shown = 0;
-    for (const auto& [s, n] : sorted(first_own)) {
-        if (++shown > 50) break;
+    for (const auto& [s, n] : sorted(first_own, 50)) {
         std::fprintf(f, "%6.2f%% %8llu  %s\n", 100.0 * n / total, static_cast<unsigned long long>(n), s.c_str());
     }
     std::fprintf(f, "\n== host stacks: leaf | innermost runtime frames (top 60)\n");
-    shown = 0;
-    for (const auto& [s, n] : sorted(runtime_path)) {
-        if (++shown > 60) break;
+    for (const auto& [s, n] : sorted(runtime_path, 60)) {
         std::fprintf(f, "%6.2f%% %8llu  %s\n", 100.0 * n / total, static_cast<unsigned long long>(n), s.c_str());
     }
     std::fprintf(f, "\n== host stacks: inclusive by symbol (top 80)\n");
-    shown = 0;
-    for (const auto& [s, n] : sorted(inclusive)) {
-        if (++shown > 80) break;
+    for (const auto& [s, n] : sorted(inclusive, 80)) {
         std::fprintf(f, "%6.2f%% %8llu  %s\n", 100.0 * n / total, static_cast<unsigned long long>(n), s.c_str());
     }
     std::fprintf(f, "\n== host stacks: folded (leaf first, 6 frames; top 80)\n");
-    shown = 0;
-    for (const auto& [s, n] : sorted(folded)) {
-        if (++shown > 80) break;
+    for (const auto& [s, n] : sorted(folded, 80)) {
         std::fprintf(f, "%6.2f%% %8llu  %s\n", 100.0 * n / total, static_cast<unsigned long long>(n), s.c_str());
     }
 }
@@ -466,10 +508,8 @@ void write_report() {
     FILE* f = report.f;
     if (!f) return;
     const double total = p.samples ? static_cast<double>(p.samples) : 1.0;
-    std::uint64_t arena = 0;
-    for (const auto& [pc, n] : p.guest_pcs) arena += n;
-    std::uint64_t host = 0;
-    for (const auto& [rip, n] : p.host_rips) host += n;
+    const auto host = p.host_samples;
+    const auto arena = p.samples - host - p.stub_samples - p.arena_unknown;
     std::fprintf(f, "fx sampling profile: %llu samples, %llu ticks, interval %u us\n",
                  static_cast<unsigned long long>(p.samples), static_cast<unsigned long long>(p.ticks), p.interval_us);
     std::fprintf(f, "translated %.1f%%  stubs %.1f%%  arena-unknown %.1f%%  host %.1f%%\n", 100.0 * arena / total,
@@ -478,13 +518,20 @@ void write_report() {
     std::fprintf(f, "window: %.1f s sampled, %s, %u enable(s), %u reset(s)%s\n", sampled_ms / 1000.0,
                  p.enabled ? "sampling" : "paused", p.windows, p.resets,
                  p.start_at ? " (delayed start pending)" : "");
+    if (p.omitted_details)
+        std::fprintf(f, "detail limits reached: %llu histogram updates omitted (sample totals include all)\n",
+                     static_cast<unsigned long long>(p.omitted_details));
 
     std::fprintf(f, "\n== threads: samples translated%% stubs%% ntdll%% host-other%%\n");
-    for (const auto& [id, t] : p.threads) {
+    const auto write_thread = [&](std::uint32_t id, const ThreadProfile& t) {
         const double n = t.samples ? static_cast<double>(t.samples) : 1.0;
-        std::fprintf(f, "  %6lu %8llu  %5.1f %5.1f %5.1f %5.1f\n", id, static_cast<unsigned long long>(t.samples),
+        if (id) std::fprintf(f, "  %6lu", static_cast<unsigned long>(id));
+        else std::fprintf(f, "   other");
+        std::fprintf(f, " %8llu  %5.1f %5.1f %5.1f %5.1f\n", static_cast<unsigned long long>(t.samples),
                      100.0 * t.translated / n, 100.0 * t.stubs / n, 100.0 * t.ntdll / n, 100.0 * t.host_other / n);
-    }
+    };
+    for (const auto& [id, t] : p.threads) write_thread(id, t);
+    if (p.other_threads.samples) write_thread(0, p.other_threads);
 
     // Host side: by module, then by symbol.
     std::map<std::string, std::uint64_t> host_modules, host_symbols;
@@ -497,9 +544,7 @@ void write_report() {
     for (const auto& [name, n] : sorted(host_modules))
         std::fprintf(f, "%6.2f%% %8llu  %s\n", 100.0 * n / total, static_cast<unsigned long long>(n), name.c_str());
     std::fprintf(f, "\n== host symbols (top 60)\n");
-    unsigned shown = 0;
-    for (const auto& [name, n] : sorted(host_symbols)) {
-        if (++shown > 60) break;
+    for (const auto& [name, n] : sorted(host_symbols, 60)) {
         std::fprintf(f, "%6.2f%% %8llu  %s\n", 100.0 * n / total, static_cast<unsigned long long>(n), name.c_str());
     }
     write_callers(f, "ntdll samples by guest caller", p.wait_callers, total);
@@ -521,7 +566,7 @@ void write_report() {
     for (const auto& [begin, fn] : functions) by_samples.emplace_back(begin, fn.samples);
     std::sort(by_samples.begin(), by_samples.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
     std::fprintf(f, "\n== guest functions (top 80): %% of all samples, cumulative, %% of translated\n");
-    shown = 0;
+    unsigned shown = 0;
     double cumulative = 0;
     const double translated = arena ? static_cast<double>(arena) : 1.0;
     for (const auto& [begin, n] : by_samples) {
@@ -559,14 +604,6 @@ void write_report() {
     report.commit();
 }
 
-struct Raw {
-    std::uint32_t thread;
-    std::uint64_t rip;
-    std::uint64_t lr;
-    unsigned depth;                       // host frames in `frames` (stacks)
-    std::uint64_t frames[kStackDepth];
-};
-
 std::uint32_t sampler_main(void*) {
     namespace sample = host::sample;
     Profile& p = *g_profile;
@@ -574,7 +611,8 @@ std::uint32_t sampler_main(void*) {
     sample::wait_module(p.ntdll_begin, p.ntdll_end);
     const sample::Timer timer = sample::create_timer();
     std::vector<std::pair<std::uint32_t, GuestContext*>> threads;
-    std::vector<Raw> raw;
+    std::vector<std::uint64_t> frames;
+    if (p.stacks) frames.reserve(kStackDepth);
     std::vector<std::uint8_t> stack_copy(p.stacks ? kStackCopy : 0);
     std::uint64_t last_report = host::monotonic_ms();
     const std::uint64_t arena = reinterpret_cast<std::uint64_t>(arena_base());
@@ -632,11 +670,12 @@ std::uint32_t sampler_main(void*) {
             for (unsigned i = 0; i < n; ++i)
                 if (const std::uint32_t id = g_background_threads[i].load(std::memory_order_relaxed)) threads.emplace_back(id, nullptr);
         }
-        raw.clear();
-        raw.reserve(threads.size());
         for (const auto& [id, ctx] : threads) {
             auto it = p.handles.find(id);
-            if (it == p.handles.end()) it = p.handles.emplace(id, sample::open_thread(id)).first;
+            if (it == p.handles.end()) {
+                if (p.handles.size() == kMaxThreadIds) close_handles(p);
+                it = p.handles.emplace(id, sample::open_thread(id)).first;
+            }
             const sample::Thread h = it->second;
             if (!h) continue;
             if (!sample::suspend(h)) continue;
@@ -649,36 +688,35 @@ std::uint32_t sampler_main(void*) {
             if (in_host && p.stacks) copied = sample::copy_stack(host::rsp(registers.context()), stack_copy.data(), kStackCopy);
             sample::resume(h);
             if (!ok) continue;
-            raw.push_back(Raw{id, pc, lr, 0, {}});
-            // Unwound after the resume: the host's unwinder may take loader locks.
-            if (copied)
-                raw.back().depth = sample::unwind_copy(registers, stack_copy.data(), copied, raw.back().frames, kStackDepth,
-                                                       &arena_pc);
-        }
-        for (const Raw& s : raw) {
+            // Only after resume: aggregation, including host unwinding, may
+            // allocate or take loader locks. Reuse one frame buffer per tick.
             ++p.samples;
-            ThreadProfile& t = p.threads[s.thread];
+            ThreadProfile& t = p.threads.size() < kMaxThreadIds || p.threads.contains(id)
+                                   ? p.threads[id] : p.other_threads;
             ++t.samples;
-            if (in_arena(s.rip)) {
-                if (s.rip - arena < kStubAreaSize) { ++p.stub_samples; ++t.stubs; continue; }
+            if (!in_host) {
+                if (pc - arena < kStubAreaSize) { ++p.stub_samples; ++t.stubs; continue; }
                 RegionSample r{};
-                if (!sample_region(s.rip, r)) { ++p.arena_unknown; ++t.stubs; continue; }
+                if (!sample_region(pc, r)) { ++p.arena_unknown; ++t.stubs; continue; }
                 ++t.translated;
-                ++p.arena_rips[s.rip];
-                ++p.guest_pcs[r.guest_pc];
-                if (++p.regions[r.code] == 1) p.region_info[r.code] = r;
+                p.count(p.arena_rips, pc);
+                p.count(p.guest_pcs, r.guest_pc);
+                if (p.count(p.regions, r.code)) p.region_info.emplace(r.code, r);
             } else {
-                ++p.host_rips[s.rip];
-                if (s.depth) {
-                    ++p.stack_samples;
-                    ++p.folded[std::vector<std::uint64_t>(s.frames, s.frames + s.depth)];
+                ++p.host_samples;
+                p.count(p.host_rips, pc);
+                if (copied) {
+                    frames.resize(kStackDepth);
+                    frames.resize(sample::unwind_copy(registers, stack_copy.data(), copied, frames.data(), kStackDepth,
+                                                       &arena_pc));
+                    if (!frames.empty()) p.count_stack(frames);
                 }
-                if (s.rip >= p.ntdll_begin && s.rip < p.ntdll_end) {
+                if (pc >= p.ntdll_begin && pc < p.ntdll_end) {
                     ++t.ntdll;
-                    ++p.wait_callers[s.lr];
+                    p.count(p.wait_callers, lr);
                 } else {
                     ++t.host_other;
-                    ++p.host_callers[s.lr];
+                    p.count(p.host_callers, lr);
                 }
             }
         }
@@ -702,9 +740,16 @@ void profiler_flush() {
     if (g_profile_stopped) return;
     g_profile_stopped = true;
     write_report();
+    reset_locked(*g_profile);
+    g_profile_wake->set();
 }
 
 void profiler_start_if_requested() {
+    // The Linux wide environment adapter converts the variable name on
+    // the heap. Use the narrow probe for the common unset and "0" cases.
+    char probe[2]{};
+    const auto length = host::get_env("TRANSMUTE_FX_SAMPLE", probe, sizeof(probe));
+    if (!length || (length == 1 && probe[0] == '0')) return;
     constexpr std::size_t kValue = 260;   // MAX_PATH
     wchar_t value[kValue]{};
     const auto n = host::get_env(L"TRANSMUTE_FX_SAMPLE", value, kValue);

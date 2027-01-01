@@ -5,9 +5,11 @@
 #include "fx/abi/abi_internal.hpp"
 
 #include <algorithm>
-#include <cstdio>
+#include <array>
+#include <cstdint>
 #include <iterator>
 #include <string_view>
+#include <utility>
 
 namespace transmute::fx::abi {
 namespace {
@@ -17,9 +19,79 @@ struct Entry {
     const char* sig;
 };
 
-constexpr Entry kGenerated[] = {
+// An inline constexpr member keeps MSVC from emitting a second, unpacked
+// copy in builds that retain unreferenced data for debugging.
+struct Generated {
+    static constexpr Entry entries[] = {
 #include "fx/abi/generated/sigdb_table.inc"
+    };
 };
+
+// Pack the generator's literals at compile time. Each record is a name
+// length, the name bytes and a NUL-terminated signature. A block needs only
+// two relocations, instead of two per function. Small independent blocks
+// also keep each constant evaluation within the compiler's step budget.
+constexpr std::size_t kBlockSize = 128;
+constexpr std::size_t kGeneratedCount = std::size(Generated::entries);
+
+template <std::size_t First>
+consteval auto pack_block() {
+    constexpr auto count = std::min(kBlockSize, kGeneratedCount - First);
+    constexpr auto bytes = [] {
+        std::size_t size = 0;
+        for (auto i = First; i < First + count; ++i) {
+            const auto& e = Generated::entries[i];
+            size += 2 + std::string_view(e.name).size() + std::string_view(e.sig).size();
+        }
+        return size;
+    }();
+    static_assert(bytes <= UINT16_MAX);
+    struct Block {
+        std::uint16_t offsets[count];
+        char text[bytes];
+    } block{};
+    std::size_t pos = 0;
+    for (auto i = First; i < First + count; ++i) {
+        const auto& e = Generated::entries[i];
+        const std::string_view name(e.name);
+        if (name.size() > 127 || (i && name < Generated::entries[i - 1].name))
+            throw "regenerate sigdb_table.inc: invalid name length or sort order";
+        block.offsets[i - First] = static_cast<std::uint16_t>(pos);
+        block.text[pos++] = static_cast<char>(name.size());
+        for (char c : name) block.text[pos++] = c;
+        for (const char* s = e.sig; *s; ++s) block.text[pos++] = *s;
+        block.text[pos++] = '\0';
+    }
+    return block;
+}
+
+template <std::size_t I>
+constexpr auto kBlock = pack_block<I * kBlockSize>();
+
+struct BlockView {
+    const std::uint16_t* offsets;
+    const char* text;
+};
+template <std::size_t... I>
+constexpr auto block_views(std::index_sequence<I...>) {
+    return std::array{BlockView{kBlock<I>.offsets, kBlock<I>.text}...};
+}
+constexpr auto kBlocks = block_views(std::make_index_sequence<(kGeneratedCount + kBlockSize - 1) / kBlockSize>{});
+
+const char* find_generated(std::string_view name) noexcept {
+    std::size_t lo = 0, hi = kGeneratedCount;
+    while (lo < hi) {
+        const auto mid = (lo + hi) / 2;
+        const auto& block = kBlocks[mid / kBlockSize];
+        const char* record = block.text + block.offsets[mid % kBlockSize];
+        const auto length = static_cast<unsigned char>(*record);
+        const int cmp = name.compare(std::string_view(record + 1, length));
+        if (!cmp) return record + 1 + length;
+        if (cmp < 0) hi = mid;
+        else lo = mid + 1;
+    }
+    return nullptr;
+}
 
 // Sorted by name (strcmp order). Consulted before the generated table.
 constexpr Entry kBuiltin[] = {
@@ -309,12 +381,7 @@ constexpr bool entry_less(const Entry& a, const Entry& b) {
 static_assert(std::is_sorted(std::begin(kBuiltin), std::end(kBuiltin), entry_less), "kBuiltin must be sorted");
 static_assert(std::is_sorted(std::begin(kOpenGl), std::end(kOpenGl), entry_less), "kOpenGl must be sorted");
 
-const char* find(const Entry* begin, const Entry* end, std::string_view name, bool is_sorted) noexcept {
-    if (!is_sorted) {
-        for (const auto* it = begin; it != end; ++it)
-            if (std::string_view(it->name) == name) return it->sig;
-        return nullptr;
-    }
+const char* find(const Entry* begin, const Entry* end, std::string_view name) noexcept {
     const auto* it = std::lower_bound(begin, end, name, [](const Entry& e, std::string_view key) {
         return std::string_view(e.name) < key;
     });
@@ -325,17 +392,10 @@ const char* find(const Entry* begin, const Entry* end, std::string_view name, bo
 } // namespace
 
 const char* lookup_signature_text(std::string_view name) noexcept {
-    // The generator sorts the table (too large for a constexpr check); if a
-    // hand edit broke the order, say so once and fall back to a linear scan.
-    static const bool generated_sorted = [] {
-        const bool ok = std::is_sorted(std::begin(kGenerated), std::end(kGenerated), entry_less);
-        if (!ok) std::fprintf(stderr, "fx abi: generated/sigdb_table.inc is not sorted; regenerate it\n");
-        return ok;
-    }();
-    if (const char* sig = find(std::begin(kBuiltin), std::end(kBuiltin), name, true)) return sig;
+    if (const char* sig = find(std::begin(kBuiltin), std::end(kBuiltin), name)) return sig;
     if (name.size() > 2 && (name[0] == 'g' || name[0] == 'w'))
-        if (const char* sig = find(std::begin(kOpenGl), std::end(kOpenGl), name, true)) return sig;
-    return find(std::begin(kGenerated), std::end(kGenerated), name, generated_sorted);
+        if (const char* sig = find(std::begin(kOpenGl), std::end(kOpenGl), name)) return sig;
+    return find_generated(name);
 }
 
 const Signature* lookup_signature(std::string_view name) {
@@ -345,7 +405,7 @@ const Signature* lookup_signature(std::string_view name) {
     return sig ? sig : unknown_signature();
 }
 
-std::size_t generated_signature_count() noexcept { return std::size(kGenerated); }
+std::size_t generated_signature_count() noexcept { return kGeneratedCount; }
 std::size_t opengl_signature_count() noexcept { return std::size(kOpenGl); }
 const char* opengl_signature_name(std::size_t i) noexcept { return i < std::size(kOpenGl) ? kOpenGl[i].name : nullptr; }
 

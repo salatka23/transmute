@@ -978,6 +978,12 @@ FX_TEST(table_dispatch_changed_table) {
             for (const auto& [b, e] : region.guest_ranges) covered |= base + 4 * at >= b && base + 4 * at < e;
             FX_CHECK(covered);
             for (const auto& e : region.exits) FX_CHECK(e.target_pc != base + 4 * at);
+            if (core::default_plan_overrides().tier2) {
+                bool relocated = false;
+                for (const auto& fixup : region.fixups)
+                    relocated |= fixup.kind == FixupKind::guest_address_imm64 && fixup.value == base + 4 * at;
+                FX_CHECK(relocated);
+            }
         }
     }
     // Translate and run once with index 0 (x14 = 0 - step... set directly).
@@ -2294,6 +2300,46 @@ FX_TEST(table_dispatch_window_long_cases) {
             r.machine.options.window_forward = static_cast<std::uint32_t>(4 * s.handler_at[5]);
             rerun(r, s, code, start, label + " outside the window");
             FX_CHECK(program_regions(r, s) > 1u);
+        }
+    }
+}
+
+// A cached branch target may share RAX with the NZCV materializer. Exercise
+// the first fill, both hits and the lookup after the site fills, with and
+// without live host flags. The destination consumes the flags immediately.
+FX_TEST(core_br_cached_target_and_flags) {
+    using namespace a64;
+    DiffRunner r;
+    const auto base = r.program_base();
+    auto* program = reinterpret_cast<std::uint32_t*>(base);
+    const BufferCode code(base, base + 9 * 4);
+    r.machine.inline_lookup = false;
+    r.machine.options.optimize = 1;
+    for (bool compare : {false, true}) {
+        for (unsigned target : {2u, 9u, 16u}) {
+            program[0] = compare ? add_imm(true, true, true, 31, 0, 0) : nop();
+            program[1] = ldst_uimm(3, 1, 0, 1, target);
+            program[2] = br(target);
+            for (unsigned i = 0; i < 3; ++i) {
+                program[3 + i * 2] = csel(true, false, 4, 0, 0, 3, 5);
+                program[4 + i * 2] = brk(20 + i);
+            }
+            r.machine.reset();
+            for (unsigned i : {0u, 1u, 0u, 1u, 2u, 2u}) {
+                const auto pc = base + (3 + i * 2) * 4;
+                auto ctx = r.context(4620 + i);
+                ctx.pc = base;
+                ctx.x[0] = i;
+                ctx.x[1] = r.data_base();
+                ctx.x[3] = 33;
+                ctx.x[4] = 44;
+                ctx.nzcv = i ? 0x40000000u : 0;
+                std::memcpy(reinterpret_cast<void*>(ctx.x[1]), &pc, sizeof pc);
+                const auto res = r.machine.run(ctx, code, kReturnToHostPc);
+                FX_REQUIRE(res.ok && res.reason == ExitReason::brk && res.arg == 20 + i);
+                FX_CHECK_EQ(ctx.x[target], pc);
+                FX_CHECK_EQ(ctx.x[5], (compare ? !i : i != 0) ? 33u : 44u);
+            }
         }
     }
 }

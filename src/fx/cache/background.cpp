@@ -29,11 +29,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cwchar>
 #include <cwctype>
 #include <iterator>
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace transmute::fx {
@@ -50,7 +52,9 @@ constexpr std::size_t kMaxCommandLine = 30000;
 
 struct Background {
     host::RwLock lock;
-    host::CondVar wake;
+    // One scheduler. Remember a request or shutdown even if it arrives
+    // between unlocking the queue and entering the wait.
+    host::AutoResetEvent wake;
     std::wstring program;   // empty: disabled
     unsigned threads = 0;
     std::vector<std::wstring> pending;
@@ -107,6 +111,7 @@ std::uint32_t scheduler_main(void*) {
                     b.lock.unlock();
                     return 0;
                 }
+                unsigned long timeout = host::kWaitForever;
                 if (!b.pending.empty()) {
                     const std::uint64_t now = host::monotonic_ms();
                     if (now >= b.earliest_ms && (now - b.last_ms >= kQuietMs || now - b.first_ms >= kMaxDelayMs)) break;
@@ -114,9 +119,16 @@ std::uint32_t scheduler_main(void*) {
                                                   kMaxDelayMs - std::min(kMaxDelayMs, now - b.first_ms));
                     if (now < b.earliest_ms) wait = std::max(wait, b.earliest_ms - now);
                     wait = std::max<std::uint64_t>(wait, 1);
-                    b.wake.wait_for(b.lock, static_cast<unsigned long>(wait));
-                } else {
-                    b.wake.wait_for(b.lock, host::kWaitForever);
+                    timeout = static_cast<unsigned long>(std::min<std::uint64_t>(wait, host::kWaitForever - 1));
+                }
+                b.lock.unlock();
+                const bool signaled = b.wake.wait_for(timeout);
+                b.lock.lock();
+                if (!signaled && timeout == host::kWaitForever) {
+                    // The host could not wait on the event.
+                    b.scheduler = false;
+                    b.lock.unlock();
+                    return 0;
                 }
             }
             // One command line's worth; the rest goes to the next helper.
@@ -137,7 +149,7 @@ std::uint32_t scheduler_main(void*) {
             threads = b.threads;
             b.lock.unlock();
         }
-        start_helper(program, threads, batch);
+        if (!b.stopping.load()) start_helper(program, threads, batch);
     }
 }
 
@@ -244,7 +256,7 @@ void cache_enable_background_aot(const std::wstring& program, unsigned threads) 
 void cache_prepare_exit() noexcept {
     Background& b = B();
     b.stopping.store(true);
-    b.wake.notify_all();
+    b.wake.set();
     // In-process translation of external modules: stop between two regions.
     cache_detail::external_aot_stop(200);
 }
@@ -265,9 +277,10 @@ void set_background_thread_qos(void* thread) noexcept {
 void background_aot_request(const std::wstring& image_path) {
     Background& b = B();
     if (b.stopping.load() || image_path.empty()) return;
+    auto key = lower(image_path);
     bool start = false, wake = false;
     b.lock.lock();
-    if (!b.program.empty() && b.requested.insert(lower(image_path)).second) {
+    if (!b.stopping.load() && !b.program.empty() && b.requested.insert(std::move(key)).second) {
         const std::uint64_t now = host::monotonic_ms();
         if (b.pending.empty()) {
             b.first_ms = now;
@@ -294,7 +307,7 @@ void background_aot_request(const std::wstring& image_path) {
     }
     // Further appends only extend the quiet period. The single scheduler
     // rechecks last_ms and the original maximum deadline when it wakes.
-    if (wake && !start) b.wake.notify_one();
+    if (wake && !start) b.wake.set();
 }
 
 bool background_aot_quiescent() noexcept {

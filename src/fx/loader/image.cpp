@@ -8,6 +8,7 @@
 #include <mutex>
 #include <cstdio>
 #include <cstring>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -233,7 +234,7 @@ std::uint8_t* map_image_view(HANDLE file, const PeHeaders& headers, const MapOpt
     return view;
 }
 
-void finish_image(MappedImage& out, PeHeaders& headers, const std::vector<std::uint8_t>& head) {
+void finish_image(MappedImage& out, PeHeaders& headers, std::span<const std::uint8_t> head) {
     out.image_hash = compute_image_hash(out.file_size, out.last_write_time, headers, head.data(), head.size());
     std::uint64_t text_begin = UINT64_MAX, text_end = 0;
     for (const auto& s : headers.sections) {
@@ -333,7 +334,8 @@ bool read_image_headers(const std::wstring& path, PeHeaders& out, std::string& e
         error = win32_error("cannot query image file");
         return false;
     }
-    std::vector<std::uint8_t> head(static_cast<std::size_t>(std::min<std::int64_t>(size.QuadPart, 8192)));
+    std::uint8_t buffer[8192];
+    const std::span head(buffer, static_cast<std::size_t>(std::min<std::int64_t>(size.QuadPart, sizeof(buffer))));
     if (head.empty() || !read_at(file.get(), 0, head.data(), head.size())) {
         error = "cannot read image headers";
         return false;
@@ -371,8 +373,10 @@ bool map_image(const std::wstring& path, const MapOptions& options, MappedImage&
         (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
         info.ftLastWriteTime.dwLowDateTime;
 
-    // Headers: one read of the first 4 KiB (more only if SizeOfHeaders is larger).
-    std::vector<std::uint8_t> head(static_cast<std::size_t>(std::min<std::uint64_t>(file_size, 4096)));
+    // Keep only the identity prefix. Oversized section tables need a temporary
+    // parse buffer, but even a large SizeOfHeaders needs no heap copy.
+    std::uint8_t prefix[4096];
+    const std::span head(prefix, static_cast<std::size_t>(std::min<std::uint64_t>(file_size, sizeof(prefix))));
     if (head.empty() || !read_at(file.get(), 0, head.data(), head.size())) {
         error = "cannot read image headers";
         return false;
@@ -384,9 +388,9 @@ bool map_image(const std::wstring& path, const MapOptions& options, MappedImage&
         if (head.size() >= 0x40) std::memcpy(&nt, head.data() + 0x3c, 4);
         const std::uint64_t want = std::min<std::uint64_t>(file_size, std::max<std::uint64_t>(nt + 0x2000ull, 4096));
         if (want <= head.size()) return false;
-        head.resize(static_cast<std::size_t>(want));
-        if (!read_at(file.get(), 0, head.data(), head.size()) ||
-            !parse_pe_headers(head, headers, error)) {
+        std::vector<std::uint8_t> extended(static_cast<std::size_t>(want));
+        if (!read_at(file.get(), 0, extended.data(), extended.size()) ||
+            !parse_pe_headers(extended, headers, error)) {
             return false;
         }
     }
@@ -397,14 +401,6 @@ bool map_image(const std::wstring& path, const MapOptions& options, MappedImage&
         return false;
     }
     if (!validate_image_layout(headers, file_size, error)) return false;
-    if (headers.size_of_headers > head.size()) {
-        head.resize(headers.size_of_headers);
-        if (!read_at(file.get(), 0, head.data(), head.size())) {
-            error = "cannot read image headers";
-            return false;
-        }
-    }
-
     const std::uint64_t size = align_up(headers.size_of_image, kPage);
     const PeDirectory relocs = headers.dir(dir_basereloc);
     if (options.image_view && image_views_enabled() && headers.section_alignment >= kPage) {
@@ -476,7 +472,11 @@ bool map_image(const std::wstring& path, const MapOptions& options, MappedImage&
         return false;
     };
 
-    std::memcpy(base, head.data(), headers.size_of_headers);
+    const auto copied = std::min<std::size_t>(head.size(), headers.size_of_headers);
+    std::memcpy(base, head.data(), copied);
+    if (copied < headers.size_of_headers &&
+        !read_at(file.get(), copied, base + copied, headers.size_of_headers - copied))
+        return fail(win32_error("cannot read image headers"));
 
     // Sections in file order so reads are sequential.
     std::vector<const PeSection*> order;
@@ -564,9 +564,9 @@ void unmap_image(MappedImage& image) noexcept {
         if (image.view) UnmapViewOfFile(image.base);
         else VirtualFree(image.base, 0, MEM_RELEASE);
     }
-    image.base = nullptr;
-    image.size = 0;
-    image.view = false;
+    // The loader keeps retired modules alive for lock-free GuestModule
+    // readers. Nothing needs the private section table once the view is gone.
+    image = MappedImage{};
 }
 
 } // namespace transmute::fx::loader

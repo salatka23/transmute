@@ -10,7 +10,9 @@
 
 #include <windows.h>
 
+#include <barrier>
 #include <stdexcept>
+#include <thread>
 
 using namespace rtt;
 
@@ -38,6 +40,48 @@ bool throws(void (*fn)(std::uint64_t, std::uint64_t), std::uint64_t a, std::uint
 }
 
 } // namespace
+
+FX_TEST(shared_memory_concurrent_alias_snapshot_replacement) {
+    rt::ensure_initialized();
+    const auto a = reserve_guest_space_above(std::uint64_t{1} << 36, 0x40000);
+    FX_REQUIRE(a);
+    const auto b = a + 0x10000, c = a + 0x20000;
+    map_shared_guest_memory(a, 0x1000, 0, PAGE_READWRITE);
+    alias_guest_memory(b, a, 0x1000, PAGE_READWRITE);
+
+    constexpr unsigned readers = 16, rounds = 32;
+    std::barrier phase(readers + 1);
+    std::atomic<unsigned> errors{0};
+    std::vector<std::thread> threads;
+    for (unsigned t = 0; t < readers; ++t) {
+        threads.emplace_back([&] {
+            for (unsigned i = 0; i < rounds; ++i) {
+                phase.arrive_and_wait();
+                // The third address comes and goes, but the original pair
+                // and the gap must be correct in every published snapshot.
+                for (unsigned j = 0; j < 256; ++j) {
+                    if (!rt::shared_memory_has_alias(a, a + 1) ||
+                        !rt::shared_memory_has_alias(b, b + 1) ||
+                        rt::shared_memory_has_alias(b + 0x1000, c)) ++errors;
+                }
+                phase.arrive_and_wait();
+                if (rt::shared_memory_has_alias(c, c + 1) != (i % 2 == 0)) ++errors;
+            }
+        });
+    }
+    for (unsigned i = 0; i < rounds; ++i) {
+        phase.arrive_and_wait();
+        if (i % 2 == 0) alias_guest_memory(c, a, 0x1000, PAGE_READWRITE);
+        else unmap_shared_guest_memory(c, 0x1000);
+        phase.arrive_and_wait();
+    }
+    for (auto& thread : threads) thread.join();
+    FX_CHECK_EQ(errors.load(), 0u);
+    unmap_shared_guest_memory(b, 0x1000);
+    FX_CHECK_EQ(rt::shared_memory_retired_alias_sets(), 0u);
+    unmap_shared_guest_memory(a, 0x1000);
+    FX_CHECK(release_guest_space(a, 0x40000));
+}
 
 FX_TEST(shared_memory_alias_sees_the_same_pages) {
     rt::ensure_initialized();
