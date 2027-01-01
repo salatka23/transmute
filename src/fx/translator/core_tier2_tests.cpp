@@ -355,6 +355,69 @@ FX_TEST(core_tier2_dictionary_scan_differential) {
     }
 }
 
+FX_TEST(core_tier2_inline_return_link_paths) {
+    using namespace a64;
+    register_families();
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    const auto base = r.program_base();
+    for (bool merge : {false, true}) {
+        const std::vector<std::uint32_t> prog{
+            ldst_uimm(3, 0, 0, 1, 2), bl(5),  // store the replacement LR, then call
+            movw(false, 2, 0, 1, 3), b(7),    // normal return
+            movw(false, 2, 0, 2, 3), b(5),    // replacement return
+            cbz(true, true, 2, 0), ret(),      // first path keeps LR
+            ldst_uimm(3, 1, 0, 1, 30), merge ? b(-2) : ret(),
+        };
+        std::memcpy(reinterpret_cast<void*>(base), prog.data(), prog.size() * 4);
+        const BufferCode code(base, base + prog.size() * 4);
+        core::Plan plan;
+        core::build_plan(base, code, r.machine.options, {}, plan);
+        FX_REQUIRE(plan.inlined_calls == 1);
+        unsigned returns = 0;
+        for (const auto& pi : plan.insts) {
+            if (!pi.inline_ret) continue;
+            ++returns;
+            // A backward edge from the reload makes the shared RET checked
+            // even though the planner saw its unchanged-LR path first.
+            FX_CHECK_EQ(pi.flow == core::Flow::cond, merge || pi.pc == base + 9 * 4);
+        }
+        FX_CHECK_EQ(returns, merge ? 1u : 2u);
+        for (unsigned k = 0; k < 4; ++k) {
+            auto ctx = r.context(4600 + k);
+            ctx.x[0] = k & 1;
+            ctx.x[1] = r.data_base() + 64;
+            ctx.x[2] = base + (k & 2 ? 4 : 2) * 4;
+            FX_REQUIRE(r.run(prog, ctx, "inline LR path and merge"));
+            FX_CHECK_EQ(r.actual.x[3], k == 3 ? 2u : 1u);
+        }
+    }
+}
+
+FX_TEST(core_tier2_branch_forwarding_width_and_flags) {
+    using namespace a64;
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    for (bool wide : {false, true}) {
+        for (bool nz : {false, true}) {
+            for (unsigned k = 0; k < 8; ++k) {
+                auto ctx = r.context(4800 + k);
+                ctx.x[8] = (k & 1 ? 1ull << 63 : 0) | (k & 2 ? 1ull << 31 : 0) | (k & 4 ? 8ull : 0);
+                const auto check = [&](std::uint32_t producer, std::uint32_t branch) {
+                    const std::vector<std::uint32_t> prog{
+                        producer, branch, add_imm(true, false, false, 1, 1, 1),
+                        csel(true, false, 2, 0, 0, 1, 3),   // consume producer Z
+                    };
+                    FX_CHECK(r.run(prog, ctx, "branch operand width and live NZCV"));
+                };
+                check(logic_shift(wide, 3, 0, false, 8, 0, 8, 0), tbz(nz, wide ? 63 : 31, 2, 0));
+                check(logic_imm(wide, 3, wide, wide ? 61 : 29, 0, 8, 0), tbz(nz, 3, 2, 0));
+                check(add_imm(wide, true, true, 0, 8, 0), cbz(!wide, nz, 2, 0));
+            }
+        }
+    }
+}
+
 FX_TEST(core_tier2_branch_operand_remains_dirty_until_tested) {
     DiffRunner r;
     r.machine.options.optimize = 1;

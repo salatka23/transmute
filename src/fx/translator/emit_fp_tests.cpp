@@ -126,6 +126,103 @@ FX_TEST(fp_scalar_clean_factor_and_reversed_compare) {
     }
 }
 
+FX_TEST(fp_three_input_minmax_reduction) {
+    if (!fp_host_features().avx || !fpx::fp_on(fpx::fp_old_minmax) || fpx::fp_tiny_before_on()) return;
+    // Pin V0..V5 to the corresponding XMMs, including in-place updates.
+    // The guard must run before any input is overwritten on a miss.
+    struct Pinned final : EmitContext {
+        using Gp = x64::Gp;
+        using Xmm = x64::Xmm;
+        testing::MemoryEmitContext mem;
+        std::vector<std::function<void()>> cold;
+        unsigned scratch = 6;
+        explicit Pinned(x64::Assembler& a) : mem(a, 0x140001000) {}
+        x64::Assembler& as() override { return mem.as(); }
+        std::uint64_t pc() const override { return mem.pc(); }
+        Gp read_gpr(unsigned i, bool sp) override { return mem.read_gpr(i, sp); }
+        Gp write_gpr(unsigned i, bool sp) override { return mem.write_gpr(i, sp); }
+        Gp copy_gpr(unsigned i, bool sp) override { return mem.copy_gpr(i, sp); }
+        Gp temp_gpr() override { return mem.temp_gpr(); }
+        Xmm read_vec(unsigned i) override { return x64::xmm(i); }
+        Xmm write_vec(unsigned i) override { return x64::xmm(i); }
+        Xmm temp_vec() override { return x64::xmm(scratch++); }
+        bool vec_pinned(unsigned i) const override { return i < 6; }
+        bool host_flags_live() const override { return false; }
+        void clobber_host_flags() override {}
+        void set_flags(FlagsProducer p) override { mem.set_flags(p); }
+        void set_nzcv(Gp g) override { mem.set_nzcv(g); }
+        Gp get_nzcv() override { return mem.get_nzcv(); }
+        x64::Cond condition(unsigned c) override { return mem.condition(c); }
+        void mark_may_fault() override { mem.mark_may_fault(); }
+        Gp call_helper(unsigned id, std::initializer_list<HelperArg> args, HelperEffects effects) override {
+            return mem.call_helper(id, args, effects);
+        }
+        bool can_defer_cold() const override { return true; }
+        void defer_cold(std::function<void()> fn) override { cold.push_back(std::move(fn)); }
+    };
+    for (unsigned ft : {0u, 1u}) {
+        const auto sign = 1ULL << (ft ? 63 : 31);
+        const auto one = ft ? d2b(1) : f2b(1);
+        const auto inf = ft ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+        const auto quiet = inf | (ft ? 1ULL << 51 : 1ULL << 22) | 9;
+        const std::uint64_t values[]{0, sign, 1, sign | 1, one, sign | one, inf, quiet, inf | 3};
+        for (unsigned op : {0x18u, 0x1eu}) {
+            const std::uint32_t words[]{
+                enc::v3(1, 0, ft, op, 3, 0, 1), enc::v3(1, 0, ft + 2, op, 4, 0, 1),
+                enc::v3(1, 0, ft, 0x1a, 5, 5, 5),   // FADD must also run on a finite tie
+                enc::v3(1, 0, ft, op, 3, 3, 2), enc::v3(1, 0, ft + 2, op, 2, 4, 2)};
+            x64::Assembler a;
+            Pinned ctx(a);
+            a.sub(64, x64::Gp::rsp, 40);
+            for (unsigned i = 0; i < 3; ++i) a.movdqu(x64::xmm(i), x64::ptr(x64::Gp::r15, v_disp(i)));
+            a.movdqu(x64::xmm(5), x64::ptr(x64::Gp::r15, v_disp(5)));
+            const auto start = a.size();
+            FX_REQUIRE(fp_emit(ctx, words) == std::size(words) && ctx.cold.size() == 1);
+            // VCMP*_EQ_UQ with a RIP-relative zero operand checks the third input.
+            unsigned guards = 0;
+            for (auto i = start; i + 6 < a.size(); ++i)
+                if (a.data()[i] == 0xc2 && (a.data()[i + 1] & 0xc7) == 5 && a.data()[i + 6] == fpx::pred_eq_uq)
+                    ++guards;
+            FX_CHECK_EQ(guards, 1u);
+            for (unsigned i = 2; i < 6; ++i) a.movdqu(x64::ptr(x64::Gp::r15, v_disp(i)), x64::xmm(i));
+            const std::uint32_t mrs = 0xd53b443cu;   // MRS X28, FPSR
+            FX_REQUIRE(fp_emit(ctx.mem, std::span(&mrs, 1)) == 1);
+            ctx.mem.end_instruction();
+            a.add(64, x64::Gp::rsp, 40);
+            a.ret();
+            ctx.cold.front()();
+            a.finalize();
+            testing::Snippet snippet(a.bytes());
+            for (const auto fpcr : {0u, 1u << 24}) {
+                for (auto x : values) for (auto y : values) for (auto z : values) {
+                    GuestContext c{};
+                    c.fpcr = fpcr;
+                    c.v[0][0] = x;
+                    c.v[1][0] = y;
+                    c.v[2][0] = z;
+                    c.v[5][0] = one;
+                    // The other lanes (0, 1, -1) never trigger the guard.
+                    c.v[1][1] = one;
+                    c.v[2][1] = sign | one;
+                    if (!ft) {
+                        for (unsigned h : {0u, 1u}) {
+                            c.v[1][h] |= one << 32;
+                            c.v[2][h] |= (sign | one) << 32;
+                        }
+                    }
+                    auto expected = c;
+                    for (auto w : words) FX_REQUIRE(testing::oracle_step(expected, w));
+                    FX_REQUIRE(testing::oracle_step(expected, mrs));
+                    expected.x[28] &= ~0x80ULL;   // MXCSR does not mirror IDC
+                    snippet.run(c, fp_mxcsr_for_fpcr(fpcr));
+                    c.pc += 4 * (std::size(words) + 1);
+                    FX_REQUIRE(compare_fp(expected, c, exact_opt(), fpcr, "three-input minmax"));
+                }
+            }
+        }
+    }
+}
+
 // ---- driver ------------------------------------------------------------------------------
 
 namespace transmute::fx::fptest {

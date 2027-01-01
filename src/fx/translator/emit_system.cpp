@@ -72,6 +72,7 @@ unsigned emit_hint(EmitContext& ctx, std::uint32_t w) {
 }
 
 Mem release_pending_mem();
+bool reaches_counter_read(std::span<const std::uint32_t> words, std::size_t from);
 
 unsigned emit_barrier(EmitContext& ctx, std::span<const std::uint32_t> words) {
     const auto w = words[0];
@@ -98,8 +99,20 @@ unsigned emit_barrier(EmitContext& ctx, std::span<const std::uint32_t> words) {
         // xx00 encodings (which behave as SY) need store->load ordering.
         if ((crm & 3u) != 3u && (crm & 3u) != 0u) return 1;
         if (!legacy_ordering() && ctx.follows_locked_access()) {
-            // The locked operation already drained guest stores.
-            ctx.as().mov(8, release_pending_mem(), 0);
+            // The locked operation already drained guest stores. When host
+            // flags are dead, skip the store if release_pending is already 0 so
+            // tight CAS loops do not put a dirty byte in the store buffer.
+            if (!ctx.host_flags_live()) {
+                auto& a = ctx.as();
+                ctx.clobber_host_flags();
+                const x64::Label skip = a.new_label();
+                a.cmp(8, release_pending_mem(), 0);
+                a.jcc_short(Cond::e, skip);
+                a.mov(8, release_pending_mem(), 0);
+                a.bind(skip);
+            } else {
+                ctx.as().mov(8, release_pending_mem(), 0);
+            }
             return 1;
         }
         // A full DMB followed in straight-line code by only stores and
@@ -108,8 +121,8 @@ unsigned emit_barrier(EmitContext& ctx, std::span<const std::uint32_t> words) {
         if (!legacy_ordering() && reaches_full_barrier(words, 1)) return 1;
         full_barrier(ctx);
         return 1;
-    case 6:   // ISB: order execution, including a following ordinary counter read.
-        ctx.as().lfence();
+    case 6:   // ISB: serialize a following non-self-synchronized counter read; no-op otherwise.
+        if (reaches_counter_read(words, 1)) ctx.as().lfence();
         return 1;
     case 7:   // SB
         return 1;
@@ -124,16 +137,31 @@ unsigned emit_pstate(EmitContext& ctx, std::uint32_t w) {
     if (op1 != 0 || crm != 0 || op2 > 2) return 0;
     auto& a = ctx.as();
     ctx.clobber_host_flags();
-    const Gp n = ctx.get_nzcv();
+    const Gp n = ctx.get_nzcv();   // fresh scratch register holding NZCV
     if (op2 == 0) {   // CFINV
-        const Gp t = ctx.temp_gpr();
-        a.mov(32, t, n);
-        a.xor_(32, t, 0x20000000);
-        ctx.set_nzcv(t);
+        a.xor_(32, n, 0x20000000);
+        ctx.set_nzcv(n);
         return 1;
     }
-    const Gp t = ctx.temp_gpr(), u = ctx.temp_gpr(), r = ctx.temp_gpr();
+    if (host().bmi2) {
+        const Gp u = ctx.temp_gpr();
+        if (op2 == 1) {   // XAFLAG: nibble table 0x6328 indexed by ((Z<<1)|C)*4 = (n>>27)&0xc
+            a.shr(32, n, 27);
+            a.and_(32, n, 0xc);
+            a.mov_imm(u, 0x6328u);
+        } else {          // AXFLAG: nibble table 0x46444240 indexed by ((Z<<2)|(C<<1)|V)*4 = (n>>26)&0x1c
+            a.shr(32, n, 26);
+            a.and_(32, n, 0x1c);
+            a.mov_imm(u, 0x46444240u);
+        }
+        a.shrx(32, u, u, n);
+        a.shl(32, u, 28);
+        ctx.set_nzcv(u);
+        return 1;
+    }
+    const Gp t = ctx.temp_gpr(), u = ctx.temp_gpr();
     if (op2 == 1) {   // XAFLAG
+        const Gp r = ctx.temp_gpr();
         a.mov(32, t, n);
         a.shr(32, t, 1);                 // Z@29 C@28
         a.mov(32, u, n);
@@ -155,6 +183,7 @@ unsigned emit_pstate(EmitContext& ctx, std::uint32_t w) {
         a.and_(32, u, n);
         a.and_(32, u, 0x40000000);       // Z' = Z & C
         a.or_(32, r, u);
+        ctx.set_nzcv(r);
     } else {          // AXFLAG
         a.mov(32, t, n);
         a.shl(32, t, 2);                 // V@30
@@ -165,10 +194,9 @@ unsigned emit_pstate(EmitContext& ctx, std::uint32_t w) {
         a.not_(32, u);
         a.and_(32, u, n);
         a.and_(32, u, 0x20000000);       // C' = C & !V
-        a.mov(32, r, t);
-        a.or_(32, r, u);
+        a.or_(32, t, u);
+        ctx.set_nzcv(t);
     }
-    ctx.set_nzcv(r);
     return 1;
 }
 
@@ -180,11 +208,11 @@ unsigned emit_sys(EmitContext& ctx, std::uint32_t w) {
         const Gp base = ctx.copy_gpr(rt);
         const Xmm zero = ctx.temp_vec();
         ctx.clobber_host_flags();
-        a.and_(64, base, -64);
+        a.and_(64, base, -64);           // movups avoids the f3 prefix of movdqu (1 byte shorter/store)
         a.pxor(zero, zero);
         for (int i = 0; i < 4; ++i) {
             ctx.mark_may_fault();
-            a.movdqu(x64::ptr(base, 16 * i), zero);
+            a.movups(x64::ptr(base, 16 * i), zero);
         }
         return 1;
     }
@@ -209,15 +237,20 @@ unsigned emit_sys(EmitContext& ctx, std::uint32_t w) {
 
 void emit_counter(EmitContext& ctx, unsigned rt, bool synchronized) {
     auto& a = ctx.as();
+    if (rt == 31) {
+        if (synchronized) a.lfence();
+        return;
+    }
     if (!host().invariant_tsc || timer_multiplier() == 0) {
         if (synchronized) a.lfence();
         const Gp r = ctx.call_helper(helper_system_counter, {}, HelperEffects::pure);
-        const Gp d = ctx.write_gpr(rt);
-        a.mov(64, d, r);
+        ctx.store_gpr(rt, r);
         return;
     }
     FixedGprs fx(ctx, {Gp::rax, Gp::rdx});
-    const Gp scale = fx.temp(), result = fx.temp();
+    const Gp scale = fx.temp();
+    const bool keep_rax = fx.claimed(Gp::rax);
+    const Gp result = keep_rax ? Gp::rax : fx.temp();
     ctx.clobber_host_flags();
     fx.save({});
     if (synchronized) a.lfence();   // CNT{P,V}CTSS includes the effect of a preceding ISB
@@ -227,41 +260,41 @@ void emit_counter(EmitContext& ctx, unsigned rt, bool synchronized) {
     a.mov(64, scale, x64::ptr(kCtx, helper_disp(helper_system_timer_data)));
     a.unary(4, 64, x64::ptr(scale, 0));          // mul qword [scale]: rdx:rax = tsc * mult
     a.shrd(64, Gp::rax, Gp::rdx, 32);
-    a.mov(64, result, Gp::rax);
+    if (!keep_rax) a.mov(64, result, Gp::rax);
     fx.restore();
-    const Gp d = ctx.write_gpr(rt);
-    a.mov(64, d, result);
+    ctx.store_gpr(rt, result);
 }
 
 // Virtualize the user-readable performance cycle counter with the host TSC.
 // A renderer uses this register for elapsed-cycle measurements, independently of
 // the fixed-frequency architectural timer exposed by CNTVCT/CNTFRQ.
 void emit_cycle_counter(EmitContext& ctx, unsigned rt) {
+    if (rt == 31) return;
     auto& a = ctx.as();
     FixedGprs fx(ctx, {Gp::rax, Gp::rdx});
-    const Gp result = fx.temp();
+    const bool keep_rax = fx.claimed(Gp::rax);
+    const Gp result = keep_rax ? Gp::rax : fx.temp();
     ctx.clobber_host_flags();
     fx.save({});
     a.rdtsc();
     a.shl(64, Gp::rdx, 32);
     a.or_(64, Gp::rax, Gp::rdx);
-    a.mov(64, result, Gp::rax);
+    if (!keep_rax) a.mov(64, result, Gp::rax);
     fx.restore();
-    a.mov(64, ctx.write_gpr(rt), result);
+    ctx.store_gpr(rt, result);
 }
 
 void emit_random(EmitContext& ctx, unsigned rt, bool reseed) {
     auto& a = ctx.as();
     const Gp value = ctx.temp_gpr(), flags = ctx.temp_gpr();
-    a.mov_imm(flags, 0);
     ctx.clobber_host_flags();
+    a.xor_(32, flags, flags);
     // rdrand/rdseed r64: REX.W 0F C7 /6 or /7. CF=1 on success, value 0 otherwise.
     a.emit_rr(0, true, {0x0f, 0xc7}, (reseed && host().rdseed) ? 7u : 6u, x64::id(value));
     a.setcc(Cond::nc, flags);
     a.shl(32, flags, 30);                        // failure: NZCV = 0100
     ctx.set_nzcv(flags);
-    const Gp d = ctx.write_gpr(rt);
-    a.mov(64, d, value);
+    ctx.store_gpr(rt, value);
 }
 
 unsigned emit_mrs(EmitContext& ctx, std::uint32_t w) {
@@ -269,36 +302,39 @@ unsigned emit_mrs(EmitContext& ctx, std::uint32_t w) {
     const unsigned rt = rd_of(w);
     switch (w & 0xffffffe0u) {
     case 0xd53bd040u: {   // TPIDR_EL0
+        if (rt == 31) return 1;
         const Gp d = ctx.write_gpr(rt);
         a.mov(64, d, ctx_mem(offsetof(GuestContext, tpidr_el0)));
         return 1;
     }
     case 0xd53bd060u: {   // TPIDRRO_EL0
+        if (rt == 31) return 1;
         const Gp d = ctx.write_gpr(rt);
         a.mov(64, d, ctx_mem(offsetof(GuestContext, tpidrro_el0)));
         return 1;
     }
     case 0xd53b4200u: {   // NZCV
+        if (rt == 31) return 1;
         ctx.clobber_host_flags();
         const Gp n = ctx.get_nzcv();
-        const Gp t = ctx.temp_gpr();
-        a.mov(32, t, n);
-        a.and_(32, t, static_cast<std::int32_t>(0xf0000000u));
-        const Gp d = ctx.write_gpr(rt);
-        a.mov(64, d, t);
+        a.and_(32, n, static_cast<std::int32_t>(0xf0000000u));
+        ctx.store_gpr(rt, n);
         return 1;
     }
     case 0xd53b00e0u: {   // DCZID_EL0
+        if (rt == 31) return 1;
         const Gp d = ctx.write_gpr(rt);
         a.mov_imm(d, kSystemDczidEl0);
         return 1;
     }
     case 0xd53b0020u: {   // CTR_EL0
+        if (rt == 31) return 1;
         const Gp d = ctx.write_gpr(rt);
         a.mov_imm(d, kSystemCtrEl0);
         return 1;
     }
     case 0xd53be000u: {   // CNTFRQ_EL0
+        if (rt == 31) return 1;
         const Gp d = ctx.write_gpr(rt);
         a.mov_imm(d, kSystemCounterFrequency);
         return 1;
@@ -334,6 +370,12 @@ unsigned emit_msr(EmitContext& ctx, std::uint32_t w) {
         return 1;
     }
     case 0xd51b4200u: {   // NZCV
+        if (rt == 31) {
+            const Gp t = ctx.temp_gpr();
+            a.mov_imm(t, 0);
+            ctx.set_nzcv(t);
+            return 1;
+        }
         const Gp t = ctx.copy_gpr(rt);
         ctx.clobber_host_flags();
         a.and_(32, t, static_cast<std::int32_t>(0xf0000000u));
@@ -395,6 +437,21 @@ void acquire_fence(EmitContext& ctx) {
     if (legacy_ordering()) return;
     auto& a = ctx.as();
     ctx.clobber_host_flags();
+    if (ctx.can_defer_cold()) {
+        // Common path (release_pending == 0) falls straight through with no
+        // taken branch and moves the rare 9-byte locked fence to the cold area.
+        const x64::Label cold = a.new_label(), back = a.new_label();
+        a.cmp(8, release_pending_mem(), 0);
+        a.jcc(x64::Cond::ne, cold);
+        a.bind(back);
+        ctx.defer_cold([&a, cold, back]() {
+            a.bind(cold);
+            a.lock();
+            a.alu(x64::Alu::and_, 8, release_pending_mem(), 0);
+            a.jmp(back);
+        });
+        return;
+    }
     const x64::Label skip = a.new_label();
     a.cmp(8, release_pending_mem(), 0);
     a.jcc_short(x64::Cond::e, skip);
@@ -420,6 +477,31 @@ bool is_register_only(std::uint32_t w) {
     if ((w & 0x0e000000u) == 0x0a000000u) return true;    // DP register
     if ((w & 0x0e000000u) == 0x0e000000u) return true;    // DP SIMD & FP
     return (w & 0xfffff01fu) == 0xd503201fu;              // NOP, YIELD, BTI, PAC hints...
+}
+
+// Barriers that are architectural no-ops under x86-64 TSO (DMB *LD/*ST, SB, SSBB/PSSBB).
+bool is_tso_noop_barrier(std::uint32_t w) {
+    if ((w & 0xfffff01fu) != 0xd503301fu) return false;
+    const unsigned op2 = (w >> 5) & 7u, crm = (w >> 8) & 15u;
+    if (op2 == 5) return (crm & 3u) == 1u || (crm & 3u) == 2u;   // DMB *LD / *ST
+    if (op2 == 4) return crm == 0 || crm == 4;                   // SSBB / PSSBB
+    return op2 == 7;                                             // SB
+}
+
+bool reaches_counter_read(std::span<const std::uint32_t> words, std::size_t from) {
+    constexpr std::size_t kScan = 16;
+    for (std::size_t i = from; i < words.size() && i < from + kScan; ++i) {
+        const auto w = words[i];
+        const auto sys = w & 0xffffffe0u;
+        if (sys == 0xd53be020u || sys == 0xd53be040u || sys == 0xd53b9d00u) return true;   // CNTPCT/CNTVCT/PMCCNTR
+        if (sys == 0xd53be0a0u || sys == 0xd53be0c0u) return false;                        // self-synchronized
+        if ((w & 0xfffff01fu) == 0xd503301fu) {
+            if (((w >> 5) & 7u) == 6u) return false;   // another ISB will serialize
+            continue;
+        }
+        if (!is_register_only(w) && (w & 0x0a000000u) != 0x08000000u) return false;
+    }
+    return false;
 }
 
 // A store that reads no guest memory (plain, pair, release, SIMD structure).
@@ -456,7 +538,7 @@ bool reaches_full_barrier(std::span<const std::uint32_t> words, std::size_t from
     for (std::size_t i = from; i < words.size() && i < from + kScan; ++i) {
         const auto w = words[i];
         if (is_fence_word(w)) return true;
-        if (!is_register_only(w) && !is_plain_store(w)) return false;
+        if (!is_register_only(w) && !is_plain_store(w) && !is_tso_noop_barrier(w)) return false;
     }
     return false;
 }
@@ -484,9 +566,6 @@ FixedGprs::FixedGprs(EmitContext& ctx, std::initializer_list<Gp> fixed) : ctx_(c
             }
             if (!matched) { spare_[spares_++] = t; break; }
         }
-    }
-    for (unsigned i = 0; i < count_; ++i) {
-        if (!claimed_[i]) copy_[i] = ctx.temp_vec();
     }
 }
 
@@ -526,7 +605,10 @@ void FixedGprs::save(std::initializer_list<Gp*> operands) {
     }
     saved_ = true;
     for (unsigned i = 0; i < count_; ++i) {
-        if (!claimed_[i]) a.movq(copy_[i], fixed_[i]);
+        if (!claimed_[i]) {
+            copy_[i] = ctx_.temp_vec();
+            a.movq(copy_[i], fixed_[i]);
+        }
     }
 }
 
@@ -564,21 +646,25 @@ void FixedXmm0::restore() {
 }
 
 bool decode_bit_mask(unsigned n, unsigned imms, unsigned immr, bool is64, std::uint64_t& value) {
-    if (!is64 && n) return false;
+    static constexpr std::uint64_t kRep[7] = {
+        0ULL,
+        0x5555555555555555ULL,
+        0x1111111111111111ULL,
+        0x0101010101010101ULL,
+        0x0001000100010001ULL,
+        0x0000000100000001ULL,
+        0x0000000000000001ULL,
+    };
+    if (n > static_cast<unsigned>(is64)) return false;
     const unsigned combined = (n << 6) | (~imms & 0x3fu);
-    if (combined == 0) return false;
-    unsigned len = 31 - static_cast<unsigned>(std::countl_zero(combined));
-    if (len < 1) return false;
-    const unsigned esize = 1u << len;
-    const unsigned levels = esize - 1;
-    const unsigned s = imms & levels, r = immr & levels;
+    if (combined < 2u) return false;
+    const unsigned len = static_cast<unsigned>(std::bit_width(combined)) - 1u;
+    const unsigned levels = (1u << len) - 1u;
+    const unsigned s = imms & levels;
     if (s == levels) return false;
-    const std::uint64_t emask = esize == 64 ? ~0ULL : ((1ULL << esize) - 1);
-    const std::uint64_t welem = (s + 1 == 64) ? ~0ULL : ((1ULL << (s + 1)) - 1);
-    std::uint64_t elem = r == 0 ? welem : (((welem >> r) | (welem << (esize - r))) & emask);
-    std::uint64_t result = 0;
-    for (unsigned i = 0; i < 64; i += esize) result |= elem << i;
-    value = is64 ? result : (result & 0xffffffffULL);
+    const std::uint64_t welem = (1ULL << (s + 1u)) - 1ULL;
+    const std::uint64_t rotated = std::rotr(welem * kRep[len], static_cast<int>(immr & levels));
+    value = is64 ? rotated : static_cast<std::uint32_t>(rotated);
     return true;
 }
 

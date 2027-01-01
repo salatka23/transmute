@@ -353,6 +353,51 @@ constexpr std::uint32_t bic_16b(unsigned d, unsigned n, unsigned m) { return 0x4
 
 } // namespace
 
+// Exercise the check and its consumer together for every mismatch mask.
+FX_TEST(neon_fusion_movemask_single_flag_all_lanes) {
+    KnobGuard guard;
+    neon::neon_set_knobs_for_testing(0);
+    neon_set_feature_level(2);
+    if (!neon::features().avx2) return;
+    const auto words = ushr_sequence(2, 2, 1, 13);
+    const auto* facts = neon_family_facts();
+    FamilyFactWant want[4]{};
+    FX_REQUIRE(facts->want(words, want) == 1 && want[0].vec == 1);
+    for (bool reg : {false, true}) {
+        auto c = special_context(42, 2);
+        x64::Assembler a;
+        a.sub(64, x64::Gp::rsp, 40);
+        testing::MemoryEmitContext load(a, c.pc);
+        const auto flag = x64::ptr(x64::Gp::r15, ctx_disp(offsetof(GuestContext, vspill)));
+        facts->check(load, reg ? load.read_vec(1) : x64::Xmm{}, reg, x64::ptr(x64::Gp::r15, v_disp(1)),
+                     want[0].value, flag);
+        load.end_instruction();
+        const Facts state{.flags_live = false, .guarded = true};
+        FactContext ctx(a, c, state);
+        FX_REQUIRE(emit_neon(ctx, words) == words.size() && ctx.cold.size() == 1);
+        ctx.end();
+        a.add(64, x64::Gp::rsp, 40);
+        a.ret();
+        for (auto& fn : ctx.cold) fn();
+        a.finalize();
+        testing::Snippet snippet(a.bytes());
+        for (unsigned miss = 0; miss < 16; ++miss) {
+            unsigned expected_flag = 0;
+            for (unsigned lane = 0; lane < 4; ++lane) {
+                if ((miss >> lane) & 1u) expected_flag |= 0xfu << (4 * lane);
+                set_lane(c, 1, lane, lane + ((miss >> lane) & 1u));
+                set_lane(c, 2, lane, 0x80000000u);
+            }
+            auto expected = c;
+            for (auto word : words) FX_REQUIRE(testing::oracle_step(expected, word));
+            snippet.run(c);
+            c.pc += 4 * words.size();
+            FX_CHECK_EQ(c.vspill[0][0] & 0xffffu, expected_flag);
+            FX_REQUIRE(testing::compare_contexts(expected, c, "single movemask guard"));
+        }
+    }
+}
+
 // A following load into Vd can fault before it overwrites the sum. Observe
 // both architectural results at that boundary, including the guard miss.
 struct MaskFault {

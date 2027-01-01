@@ -1400,7 +1400,7 @@ const FamilyEmitter& fp_family() {
         if (b & fpx::fp_select_mask) n += "+selectmask";
         // The core keeps V zero-above facts across labels (Plan::vzero_join; its
         // knob novzjoin is in the layout bits): cached fp code must follow it.
-        n += "+vzj+fpdrv+ws+ucvt+w3+reduce2+neoncopy+vscvt+step2+pairzero+fcmp3+mask64+fma3";
+        n += "+vzj+fpdrv+ws+ucvt+w3+reduce2+neoncopy+vscvt+step2+pairzero+fcmp3+mask64+fma3+mm3";
         return n;
     }();
     static const FamilyEmitter family{name.c_str(), &fp_emit, &fp_describe, nullptr, fpx::fp_family_facts()};

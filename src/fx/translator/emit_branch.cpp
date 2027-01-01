@@ -74,9 +74,27 @@ unsigned RegionEmitter::inline_cache_entries(const PlanInst& pi) const {
     return limit;
 }
 
-// A BLR's inline cache (RegionExit::ic_offset), target in rcx, state flushed.
+// With the return cache the only scratch written by an import veneer after
+// its BR operand is read is RAX (and RDX for an unpinned LR). For BLR also
+// exclude the call's scratch and the new LR. A convention register is always
+// available after exit_pins, even if it was evicted or lent in this region.
+// Other pins / cache entries must survive those restores.
+static Gp probe_target(const Plan& plan, const Inst& d, std::uint64_t lent, std::int8_t cached) {
+    if (d.rn == 31 || (d.kind == Kind::branch_link_reg && d.rn == 30)) return Gp::rcx;
+    const auto& conv = translator_register_convention();
+    if ((conv.guest_mask >> d.rn) & 1u) return x64::gp(static_cast<unsigned>(conv.host[d.rn]));
+    const auto h = (plan.pinned & ~static_cast<std::uint32_t>(lent) & (1u << d.rn)) ? plan.pin_host[d.rn] : cached;
+    if (h < 0) return Gp::rcx;
+    const auto r = x64::gp(static_cast<unsigned>(h));
+    if (r == Gp::rax || r == Gp::rdx || (d.kind == Kind::branch_link_reg && r == Gp::r8)) return Gp::rcx;
+    for (auto m = plan.evicted | (plan.globals & static_cast<std::uint32_t>(lent)); m; m &= m - 1)
+        if (conv.host[std::countr_zero(m)] == h) return Gp::rcx;
+    return r;
+}
+
+// A BR/BLR inline cache (RegionExit::ic_offset), state flushed.
 // An entry:
-//   cmp rcx, [rip + slot]   ; its target (data after the stubs), kInlineCacheEmpty until filled
+//   cmp target, [rip + slot] ; data after the stubs, kInlineCacheEmpty until filled
 //   je rel32                ; the target's entry once linked; initially the lookup
 // Consecutive probes use kInlineCacheStride bytes per key, in one or two
 // independently aligned pairs. DS prefixes on the cmp (no-ops) align
@@ -85,16 +103,21 @@ unsigned RegionEmitter::inline_cache_entries(const PlanInst& pi) const {
 // the lookup. The miss and the lookup are cold with Plan::cold_layout.
 // Clobbers rax, rdx, r9 and EFLAGS.
 void RegionEmitter::emit_inline_cache(unsigned entries) {
-    if (!entries) return emit_indirect_jump();
+    const auto target = use_return_cache() ? probe_target(plan_, cur_->inst, lent_, gc_.host[cur_->inst.rn]) : Gp::rcx;
+    if (!entries) {
+        if (target != Gp::rcx) a_.mov(64, Gp::rcx, target);
+        return emit_indirect_jump();
+    }
     const bool cold = plan_.cold_layout && !cold_;
     Stub s{Stub::K::ic_miss, a_.new_label(), FlagsState::ctx, 0, 0, static_cast<std::int32_t>(ic_slots_.size())};
     s.lookup = a_.new_label();
     s.slots = a_.new_label();
+    s.arg = x64::id(target);   // ic_miss: source for both fill and unlinked lookup
     ic_slots_.push_back({s.slots, static_cast<std::uint32_t>(out_.exits.size()), entries});
     for (unsigned entry = 0; entry < entries; ++entry) {
-        // cmp rcx, [rip + d] is 7 bytes and je's opcode 2.
+        // cmp r64, [rip + d] is 7 bytes and je's opcode 2.
         for (auto pad = (4 - (a_.size() + 9) % 4) % 4; pad != 0; --pad) a_.db(0x3e);
-        a_.cmp(64, Gp::rcx, x64::rip(s.slots, static_cast<std::int32_t>(kInlineCacheStride * entry)));
+        a_.cmp(64, target, x64::rip(s.slots, static_cast<std::int32_t>(kInlineCacheStride * entry)));
         if (!entry) s.field = a_.bound_label();   // first je's opcode
         const auto field_offset = static_cast<std::uint32_t>(a_.jcc(Cond::e, s.lookup));
         if (field_offset % 4 != 0) throw std::logic_error("inline cache je not patchable");
@@ -116,11 +139,12 @@ void RegionEmitter::emit_inline_cache(unsigned entries) {
 // entry is filled: ExitReason::link for its je's field.
 void RegionEmitter::emit_inline_cache_miss(const Stub& s) {
     const auto empty = static_cast<std::int32_t>(kInlineCacheEmpty);
+    const auto target = x64::gp(static_cast<unsigned>(s.arg));
     const auto& site = ic_slots_[static_cast<std::size_t>(s.target)];
     const auto key = [&](unsigned i) { return x64::rip(s.slots, static_cast<std::int32_t>(kInlineCacheStride * i)); };
     a_.cmp(64, key(site.entries - 1), empty);
     a_.jcc_short(Cond::ne, s.lookup);
-    a_.mov(64, ctx_mem(offsetof(GuestContext, pc)), Gp::rcx);
+    a_.mov(64, ctx_mem(offsetof(GuestContext, pc)), target);
     // The runtime treats only neighbours in a 16-byte pair as siblings.
     // Before filling the next pair, recheck the first pair for a concurrent
     // fill. Keys are immutable once published. Only the final probe is
@@ -129,7 +153,7 @@ void RegionEmitter::emit_inline_cache_miss(const Stub& s) {
         const auto next = a_.new_label();
         if (i == 2) {
             for (unsigned j = 0; j < 2; ++j) {
-                a_.cmp(64, Gp::rcx, key(j));
+                a_.cmp(64, target, key(j));
                 a_.jcc_short(Cond::e, s.lookup);
             }
         }
@@ -143,6 +167,7 @@ void RegionEmitter::emit_inline_cache_miss(const Stub& s) {
         a_.bind(next);
     }
     a_.bind(s.lookup);
+    if (target != Gp::rcx) a_.mov(64, Gp::rcx, target);
     emit_indirect_jump();
 }
 
@@ -259,8 +284,10 @@ void RegionEmitter::e_compare_branch(const PlanInst& pi) {
     }
     // ALU/shift -> CBZ/CBNZ: host ZF already equals (Rd == 0), so skip
     // prepare_clobber() and test (preserving live host flags across the branch).
-    const bool reuse_zf = zf_inst_ == index_ - 1 && !pi.leader && zf_guest_ == d.rd && zf_bits_ == bits &&
-                          !flags_saved_ && bool_reader_ < 0;
+    // A W-register ALU result clears X[63:32]. The converse (CBZ W
+    // following an X producer) cannot use a full-width ZF.
+    const bool reuse_zf = zf_inst_ == index_ - 1 && !pi.leader && zf_guest_ == d.rd &&
+                          (zf_bits_ == bits || (zf_bits_ == 32 && d.sf)) && !flags_saved_ && bool_reader_ < 0;
     if (reuse_zf) {
         if (is_host(flags_) && !pi.flags_live_in) flags_ = FlagsState::ctx;
         cond_branch(d.op == 0 ? Cond::e : Cond::ne, pi.taken, target, pi.fall, pi.pc + 4);
@@ -299,6 +326,20 @@ void RegionEmitter::e_test_branch(const PlanInst& pi) {
         cond_branch(d.op == 0 ? x64::invert(cset_cond_) : cset_cond_, pi.taken, target, pi.fall, pi.pc + 4);
         return;
     }
+    // A full-width logic result supplies SF as well as ZF. For a one-bit
+    // AND mask, nonzero is exactly the tested bit, even below the sign bit.
+    if (!pi.leader && index_ > 0 && zf_inst_ == index_ - 1 && zf_guest_ == d.rd && !flags_saved_ && bool_reader_ < 0) {
+        const auto& prev = plan_.insts[index_ - 1].inst;
+        const bool sign = bit + 1 == zf_bits_ && logic_flags_inst_ == zf_inst_;
+        const bool one_bit = prev.kind == Kind::logic_imm && (prev.op == 0 || prev.op == 3) &&
+                             static_cast<std::uint64_t>(prev.imm) == (1ull << bit);
+        if (sign || one_bit) {
+            if (is_host(flags_) && !pi.flags_live_in) flags_ = FlagsState::ctx;
+            const auto c = sign ? Cond::s : Cond::ne;
+            cond_branch(d.op == 0 ? x64::invert(c) : c, pi.taken, target, pi.fall, pi.pc + 4);
+            return;
+        }
+    }
     prepare_clobber();
     Cond taken_if_set;
     Gp r = v.is_reg() ? v.r : cached_gpr(v.g);
@@ -308,6 +349,10 @@ void RegionEmitter::e_test_branch(const PlanInst& pi) {
     if (r == Gp::none) {
         a_.test(8, ptr(Gp::r15, x_disp(v.g) + static_cast<std::int32_t>(bit / 8)), static_cast<std::int32_t>(1u << (bit % 8)));
         taken_if_set = Cond::ne;
+    } else if (bit == 31 || bit == 63) {
+        // The sign test has no immediate, and unlike BT can fuse with Jcc.
+        a_.test(bit + 1, r, r);
+        taken_if_set = Cond::s;
     } else if (bit < 32) {
         // TBZ/TBNZ only consume ZF, including when bit 7 is set.
         a_.test(bit < 8 ? 8 : 32, r, static_cast<std::int32_t>(1u << bit));
@@ -317,6 +362,28 @@ void RegionEmitter::e_test_branch(const PlanInst& pi) {
         taken_if_set = Cond::b;
     }
     cond_branch(d.op == 0 ? x64::invert(taken_if_set) : taken_if_set, pi.taken, target, pi.fall, pi.pc + 4);
+}
+
+// A local continuation has a stable guest key in LR, also when the call
+// goes through an inlined import veneer. Compute its host address only on
+// a miss. The runtime retargets replaced entries and scrubbed slots safely
+// redispatch through x30. Host leaves and thunks still need top on a hit.
+static void cache_return(RegionEmitter& emitter, std::uint64_t return_pc, Gp lr, x64::Label host) {
+    auto& a = emitter.as();
+    const auto slot = static_cast<std::int32_t>((return_pc >> 2) & (kRsbEntries - 1));
+    const auto offset = ctx_disp(offsetof(GuestContext, rsb)) + slot * static_cast<std::int32_t>(sizeof(RsbEntry));
+    const auto fill = a.new_label(), done = a.new_label();
+    a.cmp(64, lr, ptr(Gp::r15, offset));
+    a.jcc(Cond::ne, fill);
+    a.bind(done);
+    a.mov(8, ptr(Gp::r15, ctx_disp(offsetof(GuestContext, rsb_top))), (slot + 1) & (kRsbEntries - 1));
+    emitter.defer_cold([&a, fill, done, offset, lr, host]() {
+        a.bind(fill);
+        a.mov(64, ptr(Gp::r15, offset), lr);
+        a.lea(64, Gp::rax, x64::rip(host));
+        a.mov(64, ptr(Gp::r15, offset + 8), Gp::rax);
+        a.jmp(done);
+    });
 }
 
 void RegionEmitter::e_call(const PlanInst& pi) {
@@ -335,7 +402,9 @@ void RegionEmitter::e_call(const PlanInst& pi) {
     const bool hw_rsb = use_hw_rsb();
     // The target first (before x30 changes: BLR x30), while the register
     // cache may still hold it in rax/rdx/r8.
-    if (indirect) take_value(Gp::rcx, val(d.rn));
+    if (indirect && (!use_return_cache() || pi.shadow_base >= 0 ||
+                     probe_target(plan_, d, lent_, gc_.host[d.rn]) == Gp::rcx))
+        take_value(Gp::rcx, val(d.rn));
     else if (hw_rsb) take(Gp::rcx);
     take(Gp::rax);
     take(Gp::rdx);
@@ -451,26 +520,8 @@ void RegionEmitter::e_call(const PlanInst& pi) {
         return;
     }
     if (use_return_cache() && !keep_flags && pi.continuation >= 0 && pi.continuation != recursive_continuation_) {
-        // The guest PC is already in ret_reg. An exact match means the slot
-        // can serve this return, including after replacement (the runtime
-        // retargets it) or invalidation (rsb_redispatch reads x30). Leave the
-        // host address calculation on the fill path. Host leaves and thunks
-        // still need top to identify this slot, even on a hit.
-        const auto slot = static_cast<std::int32_t>((return_pc >> 2) & (kRsbEntries - 1));
-        const auto offset = ctx_disp(offsetof(GuestContext, rsb)) + slot * static_cast<std::int32_t>(sizeof(RsbEntry));
         const auto host = entry_labels_[plan_.insts[pi.continuation].entry_slot];
-        const auto fill = a_.new_label(), done = a_.new_label();
-        a_.cmp(64, ret_reg, ptr(Gp::r15, offset));
-        a_.jcc(Cond::ne, fill);
-        a_.bind(done);
-        a_.mov(8, ctx_mem(offsetof(GuestContext, rsb_top)), (slot + 1) & (kRsbEntries - 1));
-        defer_cold([this, fill, done, offset, ret_reg, host]() {
-            a_.bind(fill);
-            a_.mov(64, ptr(Gp::r15, offset), ret_reg);
-            a_.lea(64, Gp::rax, x64::rip(host));
-            a_.mov(64, ptr(Gp::r15, offset + 8), Gp::rax);
-            a_.jmp(done);
-        });
+        cache_return(*this, return_pc, ret_reg, host);
     } else {
         rsb_push(return_pc, pi.continuation, ret_reg, keep_flags);
     }
@@ -490,7 +541,6 @@ void RegionEmitter::e_call(const PlanInst& pi) {
             };
             load_after_exit(Gp::rdx, static_cast<unsigned>(pi.shadow_index));
             load_after_exit(Gp::r9, static_cast<unsigned>(pi.shadow_base));
-            if (pi.shadow_index32) a_.mov(32, Gp::rdx, Gp::rdx);
             emit_shadow_dispatch(pi);
         } else {
             emit_inline_cache(inline_cache_entries(pi));
@@ -636,7 +686,10 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
         core_counters().tables.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    if (!byte_index) {
+    // The planner checks that every path here executed the index bound.
+    // Only the bounds check is redundant. A changed guest table can still
+    // send us to any target, so always compare the full PC below.
+    if (!byte_index && (!t.proven_bounded || t.guard_index64)) {
         a_.cmp(index_bits, idx, static_cast<std::int32_t>(t.count));
         a_.jcc(Cond::ae, generic);
     }
@@ -763,7 +816,6 @@ void RegionEmitter::e_shadow_branch(const PlanInst& pi) {
     take_value(Gp::rcx, val(pi.inst.rn));                                            // target
     take_value(Gp::rdx, val(static_cast<unsigned>(pi.shadow_index)));                // index (or handle)
     if (pi.shadow_base >= 0) take_value(Gp::r9, val(static_cast<unsigned>(pi.shadow_base)));   // table (or entry ptr)
-    if (pi.shadow_index32) a_.mov(32, Gp::rdx, Gp::rdx);
     materialize_state(flags_, false, true);   // a region exit: the raw form; clobbers rax only
     flags_ = FlagsState::ctx;
     exit_pins(current_dirty());
@@ -771,6 +823,8 @@ void RegionEmitter::e_shadow_branch(const PlanInst& pi) {
 }
 
 void RegionEmitter::emit_shadow_dispatch(const PlanInst& pi) {
+    // An unshifted index is masked below, including for a UXTW load.
+    if (pi.shadow_index32 && (pi.shadow_rshift || pi.shadow_sub_stride)) a_.mov(32, Gp::rdx, Gp::rdx);
     if (pi.shadow_rshift) a_.shr(64, Gp::rdx, pi.shadow_rshift);
     if (pi.shadow_sub_stride) {
         a_.mov(64, Gp::rax, Gp::rdx);
@@ -905,6 +959,13 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
             restored |= conv.host[std::countr_zero(m)] == static_cast<std::int8_t>(x64::id(v.r));
         if (!restored) target = v.r;
     }
+    if (d.kind == Kind::branch_reg && use_return_cache())
+        target = probe_target(plan_, d, lent_, gc_.host[d.rn]);
+    if (d.kind == Kind::ret && d.rn == 30 && plan_.cold_layout && gc_.host[30] < 0 &&
+        ((plan_.evicted | (plan_.globals & static_cast<std::uint32_t>(lent_))) & (1u << 30))) {
+        // exit_pins reloads LR directly into its convention register.
+        target = x64::gp(static_cast<unsigned>(translator_register_convention().host[30]));
+    }
     if (target == Gp::rcx) {
         take_value(Gp::rcx, val(d.rn));
     }
@@ -923,7 +984,10 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
         const bool pinned_lr = (conv.guest_mask & (1u << 30)) != 0;
         const auto lr = pinned_lr ? x64::gp(static_cast<unsigned>(conv.host[30])) : Gp::rdx;
         if (!pinned_lr) a_.mov(64, lr, gmem(30));
-        rsb_push(pi.link_pc, pi.continuation, lr, false);
+        if (use_return_cache() && pi.continuation >= 0 && pi.continuation != recursive_continuation_)
+            cache_return(*this, pi.link_pc, lr, entry_labels_[plan_.insts[pi.continuation].entry_slot]);
+        else
+            rsb_push(pi.link_pc, pi.continuation, lr, false);
         emit_inline_cache(inline_cache_entries(pi));
         return;
     }

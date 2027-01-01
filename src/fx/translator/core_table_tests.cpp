@@ -877,6 +877,43 @@ FX_TEST(table_dispatch_load_alias_and_live_fallback) {
     }
 }
 
+// A second edge into the dispatch block can bypass a perfectly good CMP.
+// The third byte is outside the recognized table, but the guest can load it.
+FX_TEST(table_dispatch_edge_bypasses_bound) {
+    using namespace a64;
+    DiffRunner r;
+    const auto base = r.program_base();
+    r.machine.inline_lookup = false;
+    for (const bool bypass : {false, true}) {
+        const std::uint32_t words[]{
+            bypass ? cbz(true, true, 3, 1) : nop(),
+            add_imm(false, true, true, 31, 0, 2), bcond(2, 8),  // cmp w0, #2; b.hs default
+            adr(false, 8 * 4, 9), adr(false, 4 * 4, 10),
+            ldst_reg(0, 1, 0, 2, false, 9, 8),
+            add_shift(true, false, false, 0, 8, 2, 10, 8), br(8),
+            brk(10), brk(11), brk(12), 0x00020100,
+        };
+        std::memcpy(reinterpret_cast<void*>(base), words, sizeof words);
+        const BufferCode code(base, base + sizeof words);
+        core::Plan plan;
+        core::build_plan(base, code, {}, {}, plan);
+        FX_REQUIRE(plan.tables.size() == 1);
+        FX_CHECK_EQ(plan.tables.front().count, 2u);
+        FX_CHECK_EQ(plan.tables.front().proven_bounded, !bypass);
+        r.machine.reset();
+        for (unsigned index : {0u, 1u, 2u}) {
+            auto ctx = r.context(7400 + index);
+            ctx.pc = base;
+            ctx.x[0] = 0xff00000000000000ull | index;   // only W0 is used
+            ctx.x[1] = 1;
+            const auto result = r.machine.run(ctx, code, kReturnToHostPc);
+            FX_REQUIRE(result.ok && result.reason == ExitReason::brk);
+            FX_CHECK_EQ(result.arg, 10u + index);
+            if (tables_enabled() && bypass && index == 2) FX_CHECK(result.lookups != 0);
+        }
+    }
+}
+
 // The run-time check: a table rewritten after translation (no retranslation)
 // still sends the BR where the guest's own computation points.
 FX_TEST(table_dispatch_changed_table) {
@@ -2224,15 +2261,15 @@ FX_TEST(core_blr_polymorphic_vtable) {
     const auto base = r.program_base();
     auto* program = reinterpret_cast<std::uint32_t*>(base);
     program[0] = ldst_uimm(3, 1, 0, 16, 8);
-    program[1] = ldst_uimm(3, 1, 1, 8, 9);
     program[3] = brk(29);
     const BufferCode code(base, base + 14 * 4);
     r.machine.inline_lookup = false;
     std::uint64_t table[2]{};
     const auto object = reinterpret_cast<std::uint64_t>(table);
     const auto& overrides = core::default_plan_overrides();
-    for (bool call : {false, true}) {
-        program[2] = call ? blr(9) : br(9);
+    const auto probe = [&](unsigned target, bool call) {
+        program[1] = ldst_uimm(3, 1, 1, 8, target);
+        program[2] = call ? blr(target) : br(target);
         for (unsigned i = 0; i < 5; ++i) {
             program[4 + 2 * i] = movw(true, 2, 0, i + 1, 0);
             program[5 + 2 * i] = call ? ret() : brk(29);
@@ -2253,6 +2290,7 @@ FX_TEST(core_blr_polymorphic_vtable) {
                 FX_REQUIRE(res.ok && res.reason == ExitReason::brk && res.arg == 29);
                 FX_CHECK_EQ(ctx.x[0], i + 1);
                 if (call) FX_CHECK_EQ(ctx.x[30], base + 12);
+                if (!call || target != 30) FX_CHECK_EQ(ctx.x[target], table[1]);
                 const bool first = r.machine.regions.size() != before;
                 FX_CHECK_EQ(res.ic_fills, first && i < width ? 1u : 0u);
                 if (!call || (!first && core::codegen_on(core::knob_hw_rsb)))
@@ -2267,6 +2305,12 @@ FX_TEST(core_blr_polymorphic_vtable) {
             }
             FX_CHECK_EQ(slots, width);
         }
+    };
+    // Convention host, local register and LR. BLR x30 must probe with
+    // the old LR even when the new one is in its convention register.
+    for (const auto target : {8u, 9u, 30u}) {
+        probe(target, false);
+        probe(target, true);
     }
 }
 

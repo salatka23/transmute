@@ -52,6 +52,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <cwctype>
 #include <memory>
@@ -203,9 +204,37 @@ struct ModuleFiles {
     pe::MappedFile main_file;
     MainView main{};
     bool has_main{};
+    // One bit per hashed entry RVA, including secondary entries. A clear
+    // bit avoids both dependent reads of the mapped bucket/index pair.
+    // Keep this small and skip very large files rather than faulting in
+    // their whole index on open. Journals and cold files remain independent.
+    std::vector<std::uint64_t> main_bits;
+    unsigned main_shift{};
     std::vector<pe::MappedFile> journal_files;
     std::vector<JournalRef> jindex;  // sorted by (rva, rank)
     mutable std::atomic<const ColdFile*> cold{nullptr};
+
+    std::uint32_t main_bit(std::uint32_t rva) const noexcept {
+        return (rva * 0x9e3779b9u) >> main_shift;
+    }
+
+    void index_main() {
+        if (main.index_count < 256 || main.index_count > 65536) return;
+        const unsigned bits = std::bit_ceil(main.index_count) * 8;
+        main_shift = 32 - std::countr_zero(bits);
+        main_bits.resize(bits / 64);
+        for (std::uint32_t i = 0; i < main.index_count; ++i) {
+            const auto bit = main_bit(main.index[i].rva);
+            main_bits[bit / 64] |= 1ull << (bit % 64);
+        }
+    }
+
+    bool may_have_main(std::uint32_t rva) const noexcept {
+        if (main_bits.empty()) return has_main;
+        const auto bit = main_bit(rva);
+        return (main_bits[bit / 64] >> (bit % 64)) & 1;
+    }
+
     ModuleFiles() = default;
     ModuleFiles(const ModuleFiles&) = delete;
     ModuleFiles& operator=(const ModuleFiles&) = delete;
@@ -583,6 +612,7 @@ ModuleFiles* build_files(Global& g, const OpenTask& task) {
         host::vm::prefetch(f->main_file.data(), f->main_file.size());
         if (cachefmt::open_main(f->main_file.data(), f->main_file.size(), f->key, f->main)) {
             f->has_main = true;
+            f->index_main();
         } else {
             g.files_rejected.fetch_add(1);
             f->main_file.close();
@@ -793,7 +823,7 @@ bool lookup_files(Global& g, const CacheModule& m, const ModuleFiles& f, std::ui
         for (unsigned n = 0; it != f.jindex.end() && it->rva == rva && n < kMaxCandidates; ++it, ++n)
             if (try_record(g, m, it->record, it->avail, rva, out)) return true;
     }
-    if (f.has_main) {
+    if (f.may_have_main(rva)) {
         std::uint64_t offsets[kMaxCandidates];
         const unsigned n = cachefmt::main_find(f.main, rva, offsets, kMaxCandidates);
         const auto end = f.main.records_offset + f.main.records_size;

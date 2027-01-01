@@ -75,31 +75,52 @@ Mem RegionEmitter::index_address(Gp base, unsigned rm, unsigned option, unsigned
                                  std::int32_t fact_index) {
     const auto iv = val(rm);
     if (iv.is_zero()) return ptr(base, disp);
+    const unsigned base_opt = option & 7u;
+    const unsigned mul_code = option >> 4;
     Gp index;
+    bool index_is_temp = false;
     if (folded(rm)) {   // an access indexed by the folded register itself
         index = fold_value();
-        if (option == 2) a_.mov(32, index, index);
-        else if (option == 6) a_.movsx(64, index, index, 32);
+        index_is_temp = true;
+        if (base_opt == 2) a_.mov(32, index, index);
+        else if (base_opt == 6) a_.movsx(64, index, index, 32);
     } else {
         unsigned facts =
-            (option == 2 || option == 6) && isel_on(isel_no_zext) ? ext_facts(plan_, fact_index, rm) : 0u;
-        if (option == 2 && !facts && isel_on(isel_no_zext) && zero_extended(fact_index, rm, 32)) facts = ext_zero32;
+            (base_opt == 2 || base_opt == 6) && isel_on(isel_no_zext) ? ext_facts(plan_, fact_index, rm) : 0u;
+        if (base_opt == 2 && !(facts & ext_zero32) && isel_on(isel_no_zext) && zero_extended(fact_index, rm, 32))
+            facts |= ext_zero32;
+        if (base_opt == 6 && !(facts & ext_sign32) && isel_on(isel_no_zext) && zero_extended(fact_index, rm, 65))
+            facts |= ext_sign32;
         const Gp ir = iv.is_reg() ? iv.r : cached_gpr(iv.g);
-        if (option == 2 && !(facts & ext_zero32)) {   // UXTW
+        if (base_opt == 2 && !(facts & ext_zero32)) {   // UXTW
             index = alloc();
+            index_is_temp = true;
             if (ir != Gp::none) a_.mov(32, index, ir);
             else a_.mov(32, index, gmem(iv.g));
-        } else if (option == 6 && !(facts & ext_sign32)) {   // SXTW
+        } else if (base_opt == 6 && !(facts & ext_sign32)) {   // SXTW
             index = alloc();
+            index_is_temp = true;
             if (ir != Gp::none) a_.movsx(64, index, ir, 32);
             else a_.movsx(64, index, gmem(iv.g), 32);
         } else {   // LSL / SXTX, or an already extended W index
             index = in_reg(iv);
         }
     }
+    if (mul_code != 0) {
+        // Flag-free pre-scale for folded SMADDL/UMADDL (k = m * (1 << shift)):
+        // mul_code 1 -> 3x, 2 -> 5x, 3 -> 9x, 4 -> 4x, 5 -> 8x.
+        const Gp t = index_is_temp ? index : alloc();
+        if (mul_code <= 3) {
+            const unsigned mscale = mul_code == 1 ? 2u : (mul_code == 2 ? 4u : 8u);
+            a_.lea(64, t, ptr(index, index, mscale));
+        } else {
+            a_.lea(64, t, x64::ptr_index(index, mul_code == 4 ? 4u : 8u));
+        }
+        return ptr(base, t, 1u << shift, disp);
+    }
     if (shift <= 3) return ptr(base, index, 1u << shift, disp);
     // Q scales by 16. Double once and let the access scale by eight.
-    const Gp t = alloc();
+    const Gp t = index_is_temp ? index : alloc();
     a_.lea(64, t, ptr(index, index, 1));
     return ptr(base, t, 8, disp);
 }
@@ -158,17 +179,58 @@ unsigned RegionEmitter::fold_family_access(const Inst& d) {
     switch (d.kind) {
     case Kind::add_sub_imm: f.imm = static_cast<std::int32_t>(d.op ? -d.imm : d.imm); break;
     case Kind::add_sub_shift:
-        if (d.op != 0 || d.shift != 0 || d.amount > 3 || d.rn == 31) return 0;   // ADD Xn, Xm, LSL #0..3
+        if (d.op != 0 || d.shift != 0 || d.amount > 4 || d.rn == 31) return 0;   // ADD Xn, Xm, LSL #0..4
         f.rm = static_cast<std::uint8_t>(d.rm);
         f.option = 3;
         f.amount = static_cast<std::uint8_t>(d.amount);
         break;
     case Kind::add_sub_ext:
-        if (d.op != 0 || d.amount > 3 || (d.shift & 2) == 0) return 0;   // UXTW/UXTX/SXTW/SXTX #0..3
+        if (d.op != 0 || d.amount > 4 || (d.shift & 2) == 0) return 0;   // UXTW/UXTX/SXTW/SXTX #0..4
         f.rm = static_cast<std::uint8_t>(d.rm);
         f.option = static_cast<std::uint8_t>(d.shift);
         f.amount = static_cast<std::uint8_t>(d.amount);
         break;
+    case Kind::dp3: {
+        // SMADDL/UMADDL xD, wN, #k, xA with flag-free LEA+SIB scale k into a
+        // SIMD/FP access (e.g. Cycles k = 0xc = 3 * 4).
+        if ((d.op != dp3_smaddl && d.op != dp3_umaddl) || d.ra >= 31 || d.rn >= 31 || d.rm >= 31) return 0;
+        const bool sign = d.op == dp3_smaddl;
+        std::uint64_t nval = 0, mval = 0;
+        const bool nc = known_constant(plan_, index_, d.rn, nval);
+        const bool mc = known_constant(plan_, index_, d.rm, mval);
+        if (nc == mc) return 0;
+        const auto raw = mc ? mval : nval;
+        const auto k = sign ? static_cast<std::uint64_t>(static_cast<std::int32_t>(raw))
+                            : static_cast<std::uint32_t>(raw);
+        unsigned mul_code = 0, sh = 0;
+        switch (k) {
+        case 1: mul_code = 0; sh = 0; break;
+        case 2: mul_code = 0; sh = 1; break;
+        case 4: mul_code = 0; sh = 2; break;
+        case 8: mul_code = 0; sh = 3; break;
+        case 16: mul_code = 0; sh = 4; break;
+        case 3: mul_code = 1; sh = 0; break;
+        case 6: mul_code = 1; sh = 1; break;
+        case 12: mul_code = 1; sh = 2; break;
+        case 24: mul_code = 1; sh = 3; break;
+        case 5: mul_code = 2; sh = 0; break;
+        case 10: mul_code = 2; sh = 1; break;
+        case 20: mul_code = 2; sh = 2; break;
+        case 40: mul_code = 2; sh = 3; break;
+        case 9: mul_code = 3; sh = 0; break;
+        case 18: mul_code = 3; sh = 1; break;
+        case 36: mul_code = 3; sh = 2; break;
+        case 72: mul_code = 3; sh = 3; break;
+        case 32: mul_code = 4; sh = 3; break;
+        case 64: mul_code = 5; sh = 3; break;
+        default: return 0;
+        }
+        f.rn = static_cast<std::uint8_t>(d.ra);
+        f.rm = static_cast<std::uint8_t>(mc ? d.rn : d.rm);
+        f.option = static_cast<std::uint8_t>((mul_code << 4) | (sign ? 6u : 2u));
+        f.amount = static_cast<std::uint8_t>(sh);
+        break;
+    }
     default: return 0;
     }
     if (indexed && f.rm < 32) return 0;   // three registers: no x64 form
@@ -241,7 +303,7 @@ bool may_fold_into_fault(const Plan& plan, std::int32_t j, unsigned g) {
     const auto& pj = plan.insts[static_cast<std::size_t>(j)];
     const auto k = pj.inst.kind;
     if (k != Kind::add_sub_imm && k != Kind::add_sub_shift && k != Kind::add_sub_ext &&
-        k != Kind::bitfield && k != Kind::move_wide && k != Kind::adr)
+        k != Kind::bitfield && k != Kind::move_wide && k != Kind::adr && k != Kind::dp3)
         return false;
     std::uint32_t chain = 1u << g;
     for (std::int32_t off = 1; off <= 3 && j + off < n; ++off) {
@@ -488,7 +550,7 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
     if (c.kind == Kind::add_sub_imm && (c.op || c.imm != 0) && c.s && c.rd == 31 && c.rn == d.rd &&
         gpr_dead_after(alu_index, d.rd)) {
         const auto imm = c.op ? c.imm : -c.imm;   // ARM immediates are at most 24 bits
-        if (imm == static_cast<std::int32_t>(imm) && (imm != 0 || disp8(m))) {
+        if (imm == static_cast<std::int32_t>(imm)) {
             mark_may_fault();
             a_.alu(x64::Alu::cmp, bits, m, static_cast<std::int32_t>(imm));
             fault_close();
@@ -497,14 +559,15 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
             return 1;
         }
     }
-    // 2. LDR Wt/Xt, [mem]; TST Wt/Xt, #imm (dead load destination; avoid imm32 0/1 AOT pattern).
+    // 2. LDR Wt/Xt, [mem]; TST Wt/Xt, #imm (dead load destination; avoid imm32 0/1 AOT pattern
+    // unless [base] has no disp/SIB).
     if (c.kind == Kind::logic_imm && c.op == 3 && c.s && c.rd == 31 && c.rn == d.rd &&
         gpr_dead_after(alu_index, d.rd)) {
         const auto kval = static_cast<std::uint64_t>(c.imm) & (is64 ? ~0ULL : 0xffffffffULL);
         const bool fits = is64 ? static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(kval))) == kval
                                : true;
         const auto i32 = static_cast<std::int32_t>(static_cast<std::uint32_t>(kval));
-        if (fits && i32 != 0 && i32 != 1) {
+        if (fits && i32 != 0 && (i32 != 1 || (m.disp == 0 && m.index == Gp::none))) {
             mark_may_fault();
             a_.test(bits, m, i32);
             fault_close();
@@ -823,7 +886,9 @@ unsigned RegionEmitter::e_load_store(const Inst& d, unsigned index_mask_bits, st
             const auto& c = pb.inst;
             const unsigned lbits = 8u << d.size;
             const unsigned bbits = c.sf ? 64u : 32u;
-            const bool compare = c.kind == Kind::compare_branch && lbits <= bbits && disp8(m);
+            // CMP [m], 0 encodes as 80/83 /7 00 (1-byte imm8 = 0, never 4 zero
+            // bytes), so disp32 displacements stay relocation-audit clean.
+            const bool compare = c.kind == Kind::compare_branch && lbits <= bbits;
             // TEST r/m64 sign-extends imm32. Bit 31 would also test the high half.
             // Before an imm32 of 1, a disp8 of 0x40 or a SIB can resemble
             // a module VA to the relocation audit. Allow a plain [base] only.
@@ -868,12 +933,24 @@ unsigned RegionEmitter::e_load_store(const Inst& d, unsigned index_mask_bits, st
     if (d.mem == MemOp::store) {
         const auto v = val(d.rd);
         Gp value = Gp::none;
+        bool clobbered_flags = index_mask_bits != 0 && index_mask_bits != 8 && index_mask_bits != 16;
         if (!v.is_zero()) value = in_reg(v);
-        if (value == Gp::none && !disp8(m)) value = zero_reg();   // avoid [disp32][imm 0] byte patterns
+        if (value == Gp::none && !disp8(m)) {
+            value = zero_reg();   // avoid [disp32][imm 0] byte patterns
+            clobbered_flags = true;
+        }
         mark_may_fault();
         if (value == Gp::none) a_.mov(size * 8, m, 0);
         else access(d, value, m, size, d.mem, d.sf);
         fault_close();
+        // A plain non-writeback store does not modify EFLAGS or any guest GPR:
+        // forward adjacent ALU->CBZ/CBNZ ZF tracking across the store (e.g.
+        // CPython Py_DECREF: sub x8, x8, #1; str x8, [x0]; cbnz x8, ...).
+        if (!writeback && !clobbered_flags && !cur_->leader && zf_inst_ == index_ - 1 && !flags_saved_ &&
+            bool_reader_ < 0) {
+            zf_inst_ = load_index;
+            if (logic_flags_inst_ == index_ - 1) logic_flags_inst_ = load_index;
+        }
     } else {
         // A load whose destination is also the written-back base keeps the
         // writeback (as the reference interpreter does).
@@ -919,8 +996,10 @@ void RegionEmitter::e_load_store_pair(const Inst& d) {
         const auto v1 = val(d.rd), v2 = val(d.ra);
         const auto reg_of = [&](const Val& v) { return v.is_zero() ? Gp::none : in_reg(v); };
         auto r1 = reg_of(v1), r2 = reg_of(v2);
+        bool clobbered_flags = false;
         if ((r1 == Gp::none && !disp8(m1)) || (r2 == Gp::none && !disp8(m2))) {   // see e_load_store
             const auto z = zero_reg();
+            clobbered_flags = true;
             if (r1 == Gp::none) r1 = z;
             if (r2 == Gp::none) r2 = z;
         }
@@ -930,6 +1009,11 @@ void RegionEmitter::e_load_store_pair(const Inst& d) {
         if (r2 == Gp::none) a_.mov(size * 8, m2, 0);
         else a_.mov(size * 8, m2, r2);
         fault_close();
+        if (!writeback && !clobbered_flags && !cur_->leader && zf_inst_ == index_ - 1 && !flags_saved_ &&
+            bool_reader_ < 0) {
+            zf_inst_ = index_;
+            if (logic_flags_inst_ == index_ - 1) logic_flags_inst_ = index_;
+        }
     } else {
         const bool keep1 = d.rd != 31 && !(writeback && d.rd == d.rn) && d.rd != d.ra;
         const bool keep2 = d.ra != 31 && !(writeback && d.ra == d.rn);

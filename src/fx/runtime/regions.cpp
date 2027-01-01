@@ -411,12 +411,12 @@ private:
 struct State {
     host::RwLock map;
     std::mutex translate;
-    FlatMap<MapEntry, 2, 32768> entries;
+    FlatMap<MapEntry, 2, 8192> entries;
     // Code address -> region (incl. dead) is each code chunk's `regions`
     // (ArenaChunk), sorted. Code is bump allocated within a chunk, so installs
     // append (concurrent installs may insert slightly out of order).
-    ExitRefs<16384, 16384> links;                              // target pc -> linked exits
-    ExitRefs<8192, 8192> pending;                              // target pc -> unlinked exits (live regions)
+    ExitRefs<8192, 8192> links;                                // target pc -> linked exits
+    ExitRefs<2048, 2048> pending;                              // target pc -> unlinked exits (live regions)
     PageLists pages;                                           // guest page -> live regions
     std::unordered_map<std::uint64_t, host::vm::Protection> protected_pages;  // page -> guest protection
     // Lock-free summary for saved_page_protection(): count of entries in
@@ -1410,9 +1410,9 @@ const void* publish_region_locked(const PreparedRegion& prepared, std::uint64_t 
         return nullptr;
     }
     const bool newly_protected = protect_pages(*region, pages.data(), pages.size());
-    bool immutable_clean = source && !newly_protected && epoch != 0 &&
-                           g.epoch.load(std::memory_order_acquire) == epoch &&
-                           !in_non_image_code_memory(pc);
+    const bool registered = source && in_non_image_code_memory(pc);
+    bool immutable_clean = source && !registered && !newly_protected && epoch != 0 &&
+                           g.epoch.load(std::memory_order_acquire) == epoch;
     if (immutable_clean) {
         for (const auto& [rb, re] : region->guest_ranges) {
             if (in_non_image_code_memory(rb) || (re > rb && in_non_image_code_memory(re - 1))) {
@@ -1422,7 +1422,7 @@ const void* publish_region_locked(const PreparedRegion& prepared, std::uint64_t 
         }
     }
     if (source && !immutable_clean && !verify_reads(*source)) return nullptr;   // modified meanwhile: retry
-    if (source && in_non_image_code_memory(pc) && !page_explicit_flush(pc & ~(kPage - 1)))
+    if (registered && !page_explicit_flush(pc & ~(kPage - 1)))
         region->guest_hash = guest_bytes_hash(*region);
     if (!source && newly_protected) {
         if (recheck) *recheck = true;
@@ -1617,11 +1617,11 @@ TranslateOptions jit_translate_options() noexcept {
 }
 
 namespace {
-// The first-tier options for `pc`: registered (non-image) code gets its own
+// The first-tier options: registered (non-image) code gets its own
 // budget and window (TierConfig::jit_*). Formation only: not in the cache key.
-TranslateOptions first_tier_options(std::uint64_t pc) {
+TranslateOptions first_tier_options(bool registered) {
     TranslateOptions topts = jit_translate_options();
-    if (in_non_image_code_memory(pc)) {
+    if (registered) {
         topts.lazy_max_instructions = tier_config().jit_budget;
         topts.lazy_split_calls = tier_config().jit_split;
         topts.fast_tier0 = tier_config().jit_fast_tier0;
@@ -1982,7 +1982,6 @@ const void* translate_and_install(std::uint64_t pc) {
     InFlightClaim claim(pc);
     if (seq != current_install_seq())
         if (const void* host = find_entry(pc)) return host;
-    const TranslateOptions topts = first_tier_options(pc);
     const bool cache = options().enable_translation_cache;
     bool try_cache = cache;
     unsigned cache_attempts = 0;
@@ -2051,7 +2050,7 @@ const void* translate_and_install(std::uint64_t pc) {
         if (!source.read(pc, word)) return nullptr;
         try {
             TickScope t{g_counters.jit_ticks};
-            translate_region(pc, source, topts, region);
+            translate_region(pc, source, first_tier_options(registered), region);
         } catch (const std::runtime_error&) {
             return nullptr;
         }
@@ -2106,7 +2105,7 @@ const void* translate_and_install(std::uint64_t pc) {
             if (!source.read(pc, word)) return nullptr;
             TranslatedRegion region;
             try {
-                region = translate_region(pc, source, topts);
+                region = translate_region(pc, source, first_tier_options(in_non_image_code_memory(pc)));
             } catch (const std::runtime_error&) {
                 return nullptr;
             }
@@ -2516,6 +2515,20 @@ bool preload_following(std::uint64_t base, std::uint64_t pc) {
     return true;
 }
 
+std::uint32_t preload_main(void*);
+
+// The caller reserved a slot under g_preload.lock. Never wait for a new
+// thread: module_ready can run under the host loader lock.
+void launch_preloader() {
+    if (host::ThreadHandle thread = host::create_thread(preload_main, nullptr, 256 * 1024,
+                                                       host::kThreadStackReservation, nullptr)) {
+        host::close_thread(thread);
+    } else {
+        ExclusiveLock lock(g_preload.lock);
+        --g_preload.threads;
+    }
+}
+
 std::uint32_t preload_main(void*) {
     t_preloader = true;
     profiler_note_background_thread();
@@ -2535,6 +2548,7 @@ std::uint32_t preload_main(void*) {
             }
         }
         std::uint64_t base = 0, sequence = 0;
+        bool share_tail = false;
         PreloadRange job{};
         {
             ExclusiveLock lock(g_preload.lock);
@@ -2559,12 +2573,16 @@ std::uint32_t preload_main(void*) {
                     job = pick->ranges.back();
                     pick->ranges.pop_back();
                     ++pick->chunks;
+                    // Give small images and the initial burst of DLLs a
+                    // chance to finish without starting an extra thread.
+                    share_tail = pick->chunks > 8 && g_preload.max_threads > 1 &&
+                                 g_preload.modules.size() == 1;
                     ++g_preload.busy;
                     break;
                 }
                 // Nothing queued: the startup burst is over. From now on this
                 // thread leaves performance cores to the guest (background QoS).
-                if (!background) {
+                if (!background && !g_preload.busy) {
                     background = true;
                     set_background_thread_qos(host::current_thread());
                 }
@@ -2577,6 +2595,30 @@ std::uint32_t preload_main(void*) {
         try {
             std::uint64_t pcs[kPreloadChunk];
             found = cache_region_starts(base, cursor, job.end, pcs, kPreloadChunk);
+            // A single large image used to have just one worker: its tail
+            // wasn't queued until all 32 installs finished. Hand the next
+            // range to a peer while this chunk is being prepared. Keep
+            // budgeted preloads serial within the module.
+            if (share_tail && found == kPreloadChunk && cursor < job.end && !preload_budget_bytes()) {
+                bool start = false, notify = false;
+                {
+                    ExclusiveLock lock(g_preload.lock);
+                    if (g_preload.modules.size() == 1) {
+                        auto& m = g_preload.modules.front();
+                        if (m.base == base && m.sequence == sequence) {
+                            m.ranges.push_back({cursor, job.end});
+                            job.end = cursor;   // already queued
+                            if (g_preload.threads < 2) {
+                                ++g_preload.threads;
+                                start = true;
+                            }
+                            notify = g_preload.busy < g_preload.threads;
+                        }
+                    }
+                }
+                if (start) launch_preloader();
+                if (notify) g_preload.wake.notify_one();
+            }
             preload_entries(pcs, region, found);
         } catch (const std::exception&) {
             found = 0;   // arena exhausted or similar: guest threads report it if it matters
@@ -2599,8 +2641,7 @@ std::uint32_t preload_main(void*) {
             }
             if (g_preload.stopping && g_preload.busy == 0) g_preload.wake.notify_all();
         }
-        // This worker immediately polls the queue again. A continuation
-        // replaces one consumed range, so it creates no extra parallel work.
+        // This worker immediately polls the queue again.
     }
 }
 
@@ -2629,16 +2670,7 @@ void module_ready(std::uint64_t base, std::uint64_t sequence) {
             start = true;
         }
     }
-    if (start) {
-        // Never waited for: safe even under the host loader lock.
-        if (host::ThreadHandle thread = host::create_thread(preload_main, nullptr, 256 * 1024,
-                                                            host::kThreadStackReservation, nullptr)) {
-            host::close_thread(thread);   // background QoS once the queue drains (preload_main)
-        } else {
-            ExclusiveLock lock(g_preload.lock);
-            --g_preload.threads;
-        }
-    }
+    if (start) launch_preloader();
     g_preload.wake.notify_one();
 }
 
@@ -3583,7 +3615,7 @@ void register_host_entry(std::uint64_t guest_pc, const void* host_code) {
 // covers it. rbx (host callee-saved) carries x30 across the call. The FP
 // handoff (fp_boundary.hpp) makes ctx.fpsr/ctx.fpcr architectural for the
 // callback and loads them into MXCSR after it ([rsp+8], shadow space outside
-// the call, is its scratch slot; ThreadState::fp_host marks the callback).
+// the call, is its scratch slot; fp_mxcsr_live marks the boundary).
 //   mov rbx, [x30]; mov [pc], rbx
 //   ctx.fpsr |= flags(MXCSR); ctx.fp_mxcsr_live = 0
 //   lea rcx, [ctx]; mov rdx, user; mov rax, callback; call rax
@@ -3607,22 +3639,34 @@ const void* host_callback_code(HostCallback callback, void* user) {
     // R12 is callee-saved. This is a flushed-state trampoline, so the
     // convention registers are reloaded before the guest continuation.
     constexpr auto activity = static_cast<std::int32_t>(offsetof(rt::ThreadState, guest_inactive_seq));
-    a.mov(64, Gp::r12, field(offsetof(GuestContext, thread)));
     rt::emit_fp_state_to_context(a, ptr(Gp::rsp, 8));
-    // At deeper nesting an interrupted outer guest may still have a
-    // pending compare. Keep the same conservative rule as the resetter.
-    const auto nested = a.new_label();
+    // Parking only helps a peer reset full inline caches. Before the
+    // first such site, leave this thread active across the call and skip
+    // the locked unpark. A concurrent first fill may defer a reset, never
+    // permit an unsafe one. Nested calls must stay active in either case.
+    const auto active = a.new_label(), invoke = a.new_label(), resumed = a.new_label();
+    a.mov_imm64(Gp::rax, reinterpret_cast<std::uint64_t>(&rt::g_inline_cache_reset_at));
+    a.cmp(64, ptr(Gp::rax), -1);
+    a.jcc_short(x64::Cond::e, active);
+    a.mov(64, Gp::r12, field(offsetof(GuestContext, thread)));
     a.cmp(32, ptr(Gp::r12, offsetof(rt::ThreadState, guest_active_depth)), 1);
-    a.jcc_short(x64::Cond::ne, nested);
+    a.jcc_short(x64::Cond::ne, active);
     a.mov(64, ptr(Gp::r12, activity), static_cast<std::int32_t>(rt::ThreadState::kHostCallback));
-    a.bind(nested);
+    a.jmp(invoke);
+    a.bind(active);
+    a.xor_(32, Gp::r12, Gp::r12);
+    a.bind(invoke);
     a.lea(64, Gp::rcx, ptr(Gp::r15, -kContextBias));
-    a.mov_imm64(Gp::rdx, reinterpret_cast<std::uint64_t>(user));
+    if (user) a.mov_imm64(Gp::rdx, reinterpret_cast<std::uint64_t>(user));
+    else a.xor_(32, Gp::rdx, Gp::rdx);
     a.mov_imm64(Gp::rax, reinterpret_cast<std::uint64_t>(callback));
     a.call(Gp::rax);
+    a.test(64, Gp::r12, Gp::r12);
+    a.jcc_short(x64::Cond::z, resumed);
     // Store -> load barrier before any translated comparison can run.
     a.mov_imm(Gp::rax, rt::ThreadState::kActive);
     a.xchg(64, ptr(Gp::r12, activity), Gp::rax);
+    a.bind(resumed);
     rt::emit_fp_state_from_context(a, ptr(Gp::rsp, 8));
     const x64::Label redirect = a.new_label(), miss = a.new_label(), interrupt = a.new_label();
     a.cmp(64, Gp::rbx, field(offsetof(GuestContext, pc)));

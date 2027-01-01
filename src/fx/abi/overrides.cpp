@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstring>
 #include <iterator>
@@ -129,25 +130,35 @@ R o_LoadLibraryExW(GuestContext& ctx, const OverrideBinding&) {
     return kReturn;
 }
 
-std::uint64_t module_handle(const std::wstring* name) {
-    if (name == nullptr) {
-        if (const auto base = main_guest_module_base()) return base;
-        return reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr));
-    }
-    return guest_get_module_handle(*name);
+// The loader already knows the main image. Avoid building a vector of
+// every loaded module for GetModuleHandle(NULL).
+std::uint64_t main_module_handle() {
+    const auto base = guest_get_module_handle_ex(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, nullptr);
+    return base ? base : reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr));
+}
+
+// Most import queries use a short DLL name. Convert it once on the stack,
+// keeping the dynamically sized path for long names and unusual code pages.
+template <typename F>
+std::uint64_t with_module_name_a(std::uint64_t address, F lookup) {
+    wchar_t buffer[MAX_PATH];
+    const auto saved = GetLastError();
+    const int n = MultiByteToWideChar(CP_ACP, 0, reinterpret_cast<const char*>(address), -1,
+                                      buffer, static_cast<int>(std::size(buffer)));
+    if (n > 0) return lookup(buffer);
+    SetLastError(saved);
+    return lookup(guest_ansi_to_wide(address).c_str());
 }
 
 R o_GetModuleHandleA(GuestContext& ctx, const OverrideBinding&) {
-    if (ctx.x[0] == 0) { ctx.x[0] = module_handle(nullptr); return kReturn; }
-    const auto name = guest_ansi_to_wide(ctx.x[0]);
-    ctx.x[0] = module_handle(&name);
+    if (ctx.x[0] == 0) { ctx.x[0] = main_module_handle(); return kReturn; }
+    ctx.x[0] = with_module_name_a(ctx.x[0], guest_get_module_handle);
     if (ctx.x[0] == 0) SetLastError(ERROR_MOD_NOT_FOUND);
     return kReturn;
 }
 R o_GetModuleHandleW(GuestContext& ctx, const OverrideBinding&) {
-    if (ctx.x[0] == 0) { ctx.x[0] = module_handle(nullptr); return kReturn; }
-    const auto name = guest_wide(ctx.x[0]);
-    ctx.x[0] = module_handle(&name);
+    if (ctx.x[0] == 0) { ctx.x[0] = main_module_handle(); return kReturn; }
+    ctx.x[0] = guest_get_module_handle(reinterpret_cast<const wchar_t*>(ctx.x[0]));
     if (ctx.x[0] == 0) SetLastError(ERROR_MOD_NOT_FOUND);
     return kReturn;
 }
@@ -163,13 +174,10 @@ R module_handle_ex(GuestContext& ctx, bool wide) {
         ctx.x[0] = FALSE;
         return kReturn;
     }
-    std::wstring name;
-    auto* arg = reinterpret_cast<const wchar_t*>(ctx.x[1]);
-    if (!wide && arg && !(flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)) {
-        name = guest_ansi_to_wide(ctx.x[1]);
-        arg = name.c_str();
-    }
-    const auto handle = guest_get_module_handle_ex(flags, arg);
+    const auto lookup = [flags](const wchar_t* name) { return guest_get_module_handle_ex(flags, name); };
+    const auto handle = !wide && ctx.x[1] && !(flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)
+                            ? with_module_name_a(ctx.x[1], lookup)
+                            : lookup(reinterpret_cast<const wchar_t*>(ctx.x[1]));
     *out = reinterpret_cast<HMODULE>(handle);
     ctx.x[0] = handle != 0;
     return kReturn;
@@ -563,7 +571,7 @@ intptr_t spawn_child(HMODULE crt, int mode, const std::wstring& file, bool searc
     const auto image = spawn_image(file, search);
     const bool translated = !image.empty() && is_arm64_image(image);
     using Spawn = intptr_t(__cdecl*)(int, const wchar_t*, const wchar_t* const*, const wchar_t* const*);
-    auto spawn = crt ? reinterpret_cast<Spawn>(GetProcAddress(crt, search && !translated ? "_wspawnvpe" : "_wspawnve"))
+    auto spawn = crt ? std::bit_cast<Spawn>(GetProcAddress(crt, search && !translated ? "_wspawnvpe" : "_wspawnve"))
                      : nullptr;
     if (!spawn) return -1;
 
@@ -638,7 +646,7 @@ R o_system(GuestContext& ctx, const OverrideBinding& b) {
     }
     const auto crt = calling_crt(b);
     using Errno = int*(__cdecl*)();
-    const auto get_errno = crt ? reinterpret_cast<Errno>(GetProcAddress(crt, "_errno")) : nullptr;
+    const auto get_errno = crt ? std::bit_cast<Errno>(GetProcAddress(crt, "_errno")) : nullptr;
     if (!get_errno) {
         ctx.x[0] = call_native4(b, ctx) & 0xffffffffULL;
         return kReturn;
@@ -1224,14 +1232,15 @@ void track_add(std::uint64_t begin, std::uint64_t end) {
 void track_remove(std::uint64_t begin, std::uint64_t end) {
     auto& r = code_ranges();
     std::lock_guard lock(r.mutex);
-    std::map<std::uint64_t, std::uint64_t> keep;
-    for (auto it = r.ranges.begin(); it != r.ranges.end();) {
-        if (it->second <= begin || it->first >= end) { ++it; continue; }
-        if (it->first < begin) keep.emplace(it->first, begin);
-        if (it->second > end) keep.emplace(end, it->second);
+    // Disjoint runs: only the predecessor can straddle the left edge.
+    auto it = r.ranges.lower_bound(begin);
+    if (it != r.ranges.begin() && std::prev(it)->second > begin) --it;
+    while (it != r.ranges.end() && it->first < end) {
+        const auto [lo, hi] = *it;
         it = r.ranges.erase(it);
+        if (lo < begin) r.ranges.emplace_hint(it, lo, begin);
+        if (hi > end) r.ranges.emplace_hint(it, end, hi);
     }
-    r.ranges.insert(keep.begin(), keep.end());
     r.any = !r.ranges.empty() || !r.initial_exec.empty();
 }
 
@@ -1291,10 +1300,10 @@ void became_code(std::uint64_t begin, std::uint64_t end) {
     track_add(begin, end);
 }
 
-void stopped_being_code(std::uint64_t begin, std::uint64_t end, bool unregister) {
+void stopped_being_code(std::uint64_t begin, std::uint64_t end) {
     if (end <= begin) return;
     invalidate_guest_code(begin, end - begin);
-    if (unregister && track_intersects(begin, end)) {
+    if (track_intersects(begin, end)) {
         unregister_guest_code_memory(begin, end - begin);
         track_remove(begin, end);
     }
@@ -1309,7 +1318,7 @@ void track_virtual_alloc(std::uint64_t result, std::uint64_t requested, std::uin
     const auto begin = page_down(result);
     const auto end = page_up(start + std::max<std::uint64_t>(size, 1));
     if (is_exec(protect)) became_code(begin, end);
-    else if (track_intersects(begin, end)) stopped_being_code(begin, end, true);
+    else if (track_intersects(begin, end)) stopped_being_code(begin, end);
 }
 
 // VirtualAlloc(address, size, type, protect)
@@ -1363,9 +1372,10 @@ void protect_common(GuestContext& ctx, std::uint64_t address, std::uint64_t size
         auto* old = reinterpret_cast<DWORD*>(old_out);
         *old = exec_equivalent(*old);
     }
-    if (was_code || is_exec(protect)) invalidate_guest_code(begin, end - begin);
-    if (is_exec(protect)) became_code(begin, end);
-    else if (was_code) stopped_being_code(begin, end, true);
+    if (is_exec(protect)) {
+        invalidate_guest_code(begin, end - begin);
+        became_code(begin, end);
+    } else if (was_code) stopped_being_code(begin, end);
 }
 
 // VirtualProtect(address, size, protect, old*)
@@ -1433,7 +1443,7 @@ R free_common(GuestContext& ctx, std::uint64_t address, std::uint64_t size, DWOR
               const std::pair<std::uint64_t, std::uint64_t>& extent, bool tracked) {
     (void)address; (void)size;
     if (ok_value && (type & MEM_RELEASE)) forget_exec_allocation(extent.first);
-    if (ok_value && tracked) stopped_being_code(extent.first, extent.second, true);
+    if (ok_value && tracked) stopped_being_code(extent.first, extent.second);
     ctx.x[0] = static_cast<std::uint32_t>(ok_value);
     return kReturn;
 }
@@ -1520,7 +1530,7 @@ R unmap_common(GuestContext& ctx, const OverrideBinding& b, std::uint64_t view, 
     }
     const auto ok = call_native4(b, ctx) & 0xffffffffULL;
     if (ok && local) forget_exec_allocation(extent.first);
-    if (ok && tracked) stopped_being_code(extent.first, extent.second, true);
+    if (ok && tracked) stopped_being_code(extent.first, extent.second);
     ctx.x[0] = ok;
     return kReturn;
 }
@@ -1733,11 +1743,11 @@ R o_RtlRaiseException(GuestContext& ctx, const OverrideBinding&) {
 // ============================================================================
 
 struct OverrideEntry {
-    const char* name;
+    std::string_view name;
     OverrideHandler handler;
 };
 
-// Sorted by name (strcmp order); checked at first use.
+// Sorted by name (strcmp order); checked at compile time.
 constexpr OverrideEntry kOverrides[] = {
     {"AddDllDirectory", o_AddDllDirectory},
     {"AddVectoredContinueHandler", o_AddVectoredContinueHandler},
@@ -1965,15 +1975,15 @@ void sync_fpcr_from_mxcsr(GuestContext& ctx) noexcept {
 
 static_assert(std::is_sorted(std::begin(kOverrides), std::end(kOverrides),
                              [](const OverrideEntry& a, const OverrideEntry& b) {
-                                 return std::string_view(a.name) < std::string_view(b.name);
+                                 return a.name < b.name;
                              }),
               "kOverrides must be sorted by name");
 
 OverrideHandler find_override(std::string_view dll, std::string_view name) noexcept {
     (void)dll;   // names are unique across the DLLs we override; the CRT table is shared
     const auto* it = std::lower_bound(std::begin(kOverrides), std::end(kOverrides), name,
-        [](const OverrideEntry& e, std::string_view key) { return std::string_view(e.name) < key; });
-    if (it != std::end(kOverrides) && std::string_view(it->name) == name) return it->handler;
+        [](const OverrideEntry& e, std::string_view key) { return e.name < key; });
+    if (it != std::end(kOverrides) && it->name == name) return it->handler;
     if (const auto handler = find_crt_override(name)) return handler;
     return find_fiber_override(name);
 }

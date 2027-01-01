@@ -38,22 +38,12 @@ void write_functions(GuestCode& code, unsigned n, std::uint32_t (*value)(unsigne
     }
 }
 
-// An arena address the test keeps without pinning its chunk: reclaim scans
-// thread stacks conservatively, and a plain pointer in the test's frame is a
-// reference like any other.
-struct Hidden {
-    static constexpr std::uint64_t kMask = 0xa5a5'5a5a'a5a5'5a5aull;
-    std::uint64_t value;
-    explicit Hidden(const void* p) : value(reinterpret_cast<std::uint64_t>(p) ^ kMask) {}
-};
-
-// Arena addresses only in frames that have returned (cleared by reclaim_run).
+// Keep a chunk index, never an arena address. Even decoding a masked pointer
+// for a state check can leave the address in a volatile register (MSVC: R10)
+// until the conservative scan suspends the waiting thread.
 __declspec(noinline) bool has_entry(std::uint64_t pc) { return rt::find_entry(pc) != nullptr; }
-__declspec(noinline) Hidden entry_of(std::uint64_t pc) { return Hidden(rt::find_entry(pc)); }
-
-__declspec(noinline) std::uint32_t chunk_state_of(Hidden host) {
-    const std::uint32_t chunk = rt::arena_chunk_of(host.value ^ Hidden::kMask);
-    return chunk == ~0u ? ~0u : static_cast<std::uint32_t>(rt::arena_chunk(chunk).state);
+__declspec(noinline) std::uint32_t entry_chunk(std::uint64_t pc) {
+    return rt::arena_chunk_of(reinterpret_cast<std::uint64_t>(rt::find_entry(pc)));
 }
 
 struct MiniScope {
@@ -76,26 +66,34 @@ struct BudgetScope {
 
 FX_TEST(reclaim_frees_dead_chunks_and_reuses_them) {
     init();
+    ensure_thread_context();   // the waiting caller still participates in the scan
     MiniScope mini(kPad);
     constexpr unsigned kFunctions = 48;   // 12 MiB of regions: 6 chunks
     GuestCode code({}, 0x4000);
     write_functions(code, kFunctions, [](unsigned i) { return i + 1; });
-    for (unsigned i = 0; i < kFunctions; ++i) FX_CHECK_EQ(run(code.at(4 * i)), i + 1);
-    FX_REQUIRE(has_entry(code.at(0)));
-    const Hidden first = entry_of(code.at(0));
-    FX_CHECK_EQ(chunk_state_of(first), static_cast<std::uint32_t>(rt::ChunkState::code));
-    const auto s0 = runtime_stats();
-
+    // Let the thread that handled the entry pointers exit before the scan.
+    // This also discards any addresses left by invalidation or guest calls.
+    std::uint32_t first = ~0u;
+    RuntimeStats s0{};
+    std::thread producer([&] {
+        for (unsigned i = 0; i < kFunctions; ++i) FX_CHECK_EQ(run(code.at(4 * i)), i + 1);
+        first = entry_chunk(code.at(0));
+        FX_REQUIRE(first < rt::kArenaChunks);
+        FX_CHECK(rt::arena_chunk(first).state == rt::ChunkState::code);
+        s0 = runtime_stats();
+        invalidate_guest_code(code.base(), 0x4000);
+    });
+    producer.join();
+    FX_REQUIRE(first < rt::kArenaChunks);
     // Dead but not yet reclaimed: the code stays mapped.
-    invalidate_guest_code(code.base(), 0x4000);
-    FX_CHECK_EQ(chunk_state_of(first), static_cast<std::uint32_t>(rt::ChunkState::code));
+    FX_CHECK(rt::arena_chunk(first).state == rt::ChunkState::code);
     rt::ReclaimResult r;
     FX_REQUIRE(rt::reclaim_run(false, &r));
     FX_CHECK(r.scanned);
     FX_CHECK_EQ(r.evicted, 0u);
     // The stream's current chunk stays (allocation may continue there); the full ones go.
     FX_CHECK(r.freed >= 4u);
-    FX_CHECK_EQ(chunk_state_of(first), static_cast<std::uint32_t>(rt::ChunkState::free));
+    FX_CHECK(rt::arena_chunk(first).state == rt::ChunkState::free);
     const auto s1 = runtime_stats();
     FX_CHECK(s1.reclaimed_bytes - s0.reclaimed_bytes >= 4 * rt::kArenaChunk);
     FX_CHECK(s1.arena_committed + 4 * kPad * 7 <= s0.arena_committed);
@@ -148,7 +146,8 @@ FX_TEST(reclaim_keeps_a_chunk_a_thread_is_running) {
         FX_REQUIRE(entered.load() == 1u);
     }
     FX_REQUIRE(has_entry(pc));
-    const Hidden host = entry_of(pc);
+    const auto chunk = entry_chunk(pc);
+    FX_REQUIRE(chunk < rt::kArenaChunks);
     set_region_factory(pc, nullptr);
     invalidate_guest_code(code.base(), 0x4000);   // dead; the thread keeps spinning in it
     {
@@ -160,12 +159,12 @@ FX_TEST(reclaim_keeps_a_chunk_a_thread_is_running) {
         FX_REQUIRE(rt::reclaim_run(false, &r));
         FX_CHECK(r.scanned);
         FX_CHECK(r.pinned >= 1u);
-        FX_CHECK_EQ(chunk_state_of(host), static_cast<std::uint32_t>(rt::ChunkState::code));
+        FX_CHECK(rt::arena_chunk(chunk).state == rt::ChunkState::code);
         release = 1;
         spinner.join();
         FX_CHECK_EQ(result, 77u);   // finished in its (kept) dead code
         FX_REQUIRE(rt::reclaim_run(false, &r));
-        FX_CHECK_EQ(chunk_state_of(host), static_cast<std::uint32_t>(rt::ChunkState::free));
+        FX_CHECK(rt::arena_chunk(chunk).state == rt::ChunkState::free);
         invalidate_guest_code(other.base(), 0x4000);
     }
     FX_CHECK_EQ(run(pc), 4242u);   // translated again (movz x0, #4242)

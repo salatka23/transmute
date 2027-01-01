@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -109,6 +110,9 @@ GuestArgs& guest_args() {
         a->wcmdln_storage = guest_command_line();
         a->acmdln_storage = wide_to_ansi(a->wcmdln_storage);
         a->wide_storage = parse_command_line(a->wcmdln_storage.c_str());
+        a->narrow_storage.reserve(a->wide_storage.size());
+        a->wargv.reserve(a->wide_storage.size() + 1);
+        a->argv.reserve(a->wide_storage.size() + 1);
         for (const auto& w : a->wide_storage) a->narrow_storage.push_back(wide_to_ansi(w));
         for (auto& w : a->wide_storage) a->wargv.push_back(w.data());
         for (auto& n : a->narrow_storage) a->argv.push_back(n.data());
@@ -244,7 +248,7 @@ void run_exit_table(GuestContext& ctx, std::vector<std::uint64_t>& table) {
 void flush_host_streams() {
     static const auto flushall = [] {
         HMODULE ucrt = GetModuleHandleW(L"ucrtbase.dll");
-        return ucrt ? reinterpret_cast<int(__cdecl*)()>(GetProcAddress(ucrt, "_flushall")) : nullptr;
+        return ucrt ? std::bit_cast<int(__cdecl*)()>(GetProcAddress(ucrt, "_flushall")) : nullptr;
     }();
     if (flushall) flushall();
     else std::fflush(nullptr);
@@ -368,7 +372,7 @@ R o_abort(GuestContext& ctx, const OverrideBinding& b) {
     trace_exit(b.name.c_str(), 3, ctx.x[30]);
     static const auto raise_fn = [] {
         HMODULE ucrt = GetModuleHandleW(L"ucrtbase.dll");
-        return ucrt ? reinterpret_cast<int(__cdecl*)(int)>(GetProcAddress(ucrt, "raise")) : nullptr;
+        return ucrt ? std::bit_cast<int(__cdecl*)(int)>(GetProcAddress(ucrt, "raise")) : nullptr;
     }();
     if (raise_fn) raise_fn(22);   // SIGABRT
     flush_host_streams();
@@ -490,7 +494,7 @@ R o_fenv_control(GuestContext& ctx, const OverrideBinding& b) {
 }
 
 struct OverrideEntry {
-    const char* name;
+    std::string_view name;
     OverrideHandler handler;
 };
 
@@ -563,14 +567,14 @@ constexpr OverrideEntry kCrtOverrides[] = {
 
 static_assert(std::is_sorted(std::begin(kCrtOverrides), std::end(kCrtOverrides),
                              [](const OverrideEntry& a, const OverrideEntry& b) {
-                                 return std::string_view(a.name) < std::string_view(b.name);
+                                 return a.name < b.name;
                              }),
               "kCrtOverrides must be sorted by name");
 
 OverrideHandler find_crt_override(std::string_view name) noexcept {
     const auto* it = std::lower_bound(std::begin(kCrtOverrides), std::end(kCrtOverrides), name,
-        [](const OverrideEntry& e, std::string_view key) { return std::string_view(e.name) < key; });
-    if (it != std::end(kCrtOverrides) && std::string_view(it->name) == name) return it->handler;
+        [](const OverrideEntry& e, std::string_view key) { return e.name < key; });
+    if (it != std::end(kCrtOverrides) && it->name == name) return it->handler;
     return nullptr;
 }
 

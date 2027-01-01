@@ -408,8 +408,8 @@ FamilyFactDef mask_fact_def(std::uint32_t w, unsigned vec, Value& value) {
     return FamilyFactDef::unknown;
 }
 
-// flag = 0 iff all 128 bits equal `value`: pcmpeqd; pmovmskb (0xffff iff
-// equal); lea +1 (low 16 bits zero iff equal); 16-bit store. No EFLAGS.
+// Invert the byte equality mask without touching EFLAGS. A matching
+// vector leaves a zero word, so two adjacent guards still share a CMP.
 void mask_fact_check(EmitContext& ctx, Xmm reg, bool in_reg, const Mem& slot, const Value& value, const Mem& flag) {
     auto& as = ctx.as();
     begin_instruction_constants(as);
@@ -422,7 +422,7 @@ void mask_fact_check(EmitContext& ctx, Xmm reg, bool in_reg, const Mem& slot, co
     src.mem = slot;
     lanes_equal(v, t, src, value);
     emit_vpmovmskb(as, v.avx, r, t);
-    as.lea(32, r, x64::ptr(r, 1));
+    as.not_(32, r);
     as.mov(16, flag, r);
     flush_instruction_constants(as);
 }

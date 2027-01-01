@@ -5,10 +5,12 @@
 #include "fx/common/cpu_features.hpp"
 #include "fx/testing/harness.hpp"
 #include "fx/testing/test.hpp"
+#include "fx/translator/core_decode.hpp"
 #include "fx/translator/core_isel.hpp"
 #include "fx/translator/core_test_encode.hpp"
 #include "fx/translator/core_test_gen.hpp"
 #include "fx/translator/core_test_machine.hpp"
+#include "fx/translator/emit_context.hpp"
 #include "fx/translator/region_emitter.hpp"
 #include "fx/translator/translator.hpp"
 
@@ -258,7 +260,7 @@ FX_TEST(isel_constants_and_cached_sources_differential) {
             const unsigned d = rng.pick(kTemp);
             switch (rng.below(6)) {
             case 0: w.push_back(add_imm(rng.chance(50), rng.chance(50), false, d, t, rng.below(4096))); break;
-            case 1: w.push_back(g.bitfield() & ~(31u << 5) | (t << 5)); break;
+            case 1: w.push_back((g.bitfield() & ~(31u << 5)) | (t << 5)); break;
             case 2: w.push_back(extr(sf, t, rng.below(sf ? 64 : 32), t, d)); break;
             case 3: w.push_back(csel(sf, false, t, rng.below(14), 1, rng.chance(50) ? t : 10u, d)); break;
             case 4: w.push_back(add_shift(sf, false, false, 0, t, rng.below(4), rng.chance(50) ? t : 10u, d)); break;
@@ -3750,4 +3752,430 @@ FX_TEST(core_wave11_load_alu_adrp_and_pair_faults) {
             2, "wave11 chained fold first add must commit", true, 4096 - 16, 4096, 0, 4096);
     }
     r.machine.options.optimize = saved_opt;
+}
+
+namespace {
+
+// Minimal scoped family emitter for ARM64 128-bit STR/LDR Qt, [Xn, #uimm]
+// with address_base hook so core_isel_tests exercises fold_family_access
+// directly without requiring fx_emit_neon.
+bool g_qmem_enabled = false;
+
+bool is_str_q(std::uint32_t w) { return (w & 0xffc00000u) == 0x3d800000u; }
+bool is_ldr_q(std::uint32_t w) { return (w & 0xffc00000u) == 0x3dc00000u; }
+std::uint32_t str_q_uimm(unsigned rt, unsigned rn, unsigned off) {
+    return 0x3d800000u | (((off / 16u) & 0xfffu) << 10) | (rn << 5) | rt;
+}
+std::uint32_t ldr_q_uimm(unsigned rt, unsigned rn, unsigned off) {
+    return 0x3dc00000u | (((off / 16u) & 0xfffu) << 10) | (rn << 5) | rt;
+}
+
+bool qmem_addr_base(std::uint32_t w, unsigned& base, bool& indexed) {
+    if (!g_qmem_enabled || (!is_str_q(w) && !is_ldr_q(w))) return false;
+    base = (w >> 5) & 31u;
+    indexed = false;
+    return true;
+}
+
+bool qmem_describe(std::uint32_t w, InstructionUse& use) {
+    if (!g_qmem_enabled || (!is_str_q(w) && !is_ldr_q(w))) return false;
+    const unsigned rn = (w >> 5) & 31u;
+    const unsigned rt = w & 31u;
+    use.gpr_read = 1u << rn;
+    if (is_str_q(w)) use.vec_read = 1u << rt;
+    else use.vec_write = 1u << rt;
+    use.may_fault = true;
+    return true;
+}
+
+unsigned qmem_emit(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    if (!g_qmem_enabled || words.empty()) return 0;
+    const auto w = words[0];
+    if (!is_str_q(w) && !is_ldr_q(w)) return 0;
+    const unsigned rn = (w >> 5) & 31u;
+    const unsigned rt = w & 31u;
+    const auto disp = static_cast<std::int32_t>(((w >> 10) & 0xfffu) * 16u);
+    EmitContext::GuestAddress ga;
+    ga.base = rn;
+    ga.disp = disp;
+    const auto m = ctx.address(ga);
+    if (is_str_q(w)) {
+        const auto v = ctx.read_vec(rt);
+        ctx.mark_may_fault();
+        ctx.as().movups(m, v);
+    } else {
+        const auto v = ctx.write_vec(rt);
+        ctx.mark_may_fault();
+        ctx.as().movups(v, m);
+    }
+    return 1;
+}
+
+struct ScopedQmemFamily {
+    ScopedQmemFamily() {
+        static bool registered = false;
+        if (!registered) {
+            registered = true;
+            register_family_emitter({"core-isel-qmem", &qmem_emit, &qmem_describe, &qmem_addr_base, nullptr});
+        }
+        g_qmem_enabled = true;
+    }
+    ~ScopedQmemFamily() { g_qmem_enabled = false; }
+};
+
+} // namespace
+
+// Regression for Clang libLLVM-20.dll+0x183c7d0:
+// Folded ADD X8, X26, #imm + STR Q30/Q13, [X8] (fold_family_access) and core
+// ADD + STR / ADD + ADD chains do NOT materialize X8 into its host register.
+// known_adr_from_writer / e_adr must never compute deltas from stale X8!
+// Also exercises Wave 12 fold_family_access with SMADDL (k=12) and ADD LSL #4.
+FX_TEST(core_wave12_known_adr_folded_add_regression) {
+    ScopedQmemFamily qmem;
+    using namespace a64;
+    auto& r = runner();
+    const auto saved_opt = r.machine.options.optimize;
+    const auto page_base = r.program_base() & ~0xfffULL;
+    auto* const dst_page = reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(page_base + 0x2000));
+    auto* const src_page = reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(page_base + 0x8000));
+    std::memset(dst_page, 0xaa, 0x400);
+    std::uint8_t sentinel[16]{};
+    for (unsigned i = 0; i < 16; ++i) sentinel[i] = static_cast<std::uint8_t>(0x30 + i * 7);
+    std::memcpy(src_page + 0x10 + 0x580, sentinel, 16);
+
+    // 1. Exact libLLVM-20.dll+0x183c7d0 shape with X8 hot (pinned candidate):
+    //    ADRP+ADD x8 (populates X8's host reg); ADRP+ADD x26 (relocatable base);
+    //    ADD x8, x26, #0x118; STR Q30, [x8] (folded -> X8 NOT written!);
+    //    ADD x8, x26, #0x198; STR Q13, [x8] (folded -> X8 NOT written!);
+    //    ADRP+ADD x8 (must NOT delta from stale X8 thinking it holds x26+0x198!);
+    //    LDR Q18, [x8, #0x580].
+    const std::vector<std::uint32_t> llvm_repro = {
+        adr(true, 4, 8),                                   // adrp x8, page+4
+        add_imm(true, false, false, 8, 8, 0x40),           // add x8, x8, #0x40 (writes X8!)
+        add_imm(true, false, false, 0, 8, 1),              // observe X8 to encourage pinning
+        add_imm(true, false, false, 1, 8, 2),
+        adr(true, 2, 26),                                  // adrp x26, page+2 (writable scratch page)
+        add_imm(true, false, false, 26, 26, 0x00),         // x26 = page_base + 0x2000
+        add_imm(true, false, false, 8, 26, 0x118),         // folded into STR Q30, [x8]!
+        str_q_uimm(30, 8, 0),
+        add_imm(true, false, false, 8, 26, 0x198),         // folded into STR Q13, [x8]!
+        str_q_uimm(13, 8, 0),
+        adr(true, 8, 8),                                   // adrp x8, page+8
+        add_imm(true, false, false, 8, 8, 0x10),           // add x8, x8, #0x10
+        ldr_q_uimm(18, 8, 0x580),                          // ldr q18, [x8, #0x580] -> sentinel!
+        // Also test core ADD+STR folding followed by ADRP+ADD into same X8:
+        add_imm(true, false, false, 8, 26, 0x220),
+        ldst_uimm(3, 0, 0, 8, 1),                          // str x1, [x8] (folded core store!)
+        adr(true, 8, 8),
+        add_imm(true, false, false, 8, 8, 0x590),          // x8 = page_base + 0x8590
+        ldst_uimm(3, 1, 0, 8, 2),                          // ldr x2, [x8] -> first 8 bytes of sentinel
+        // Also test chained ADD+ADD followed by ADRP+ADD into same X8:
+        add_imm(true, false, false, 8, 26, 0x240),
+        add_imm(true, false, false, 9, 8, 0x10),           // consumes x8 into x9
+        adr(true, 8, 8),
+        add_imm(true, false, false, 8, 8, 0x598),          // x8 = page_base + 0x8598
+        ldst_uimm(3, 1, 0, 8, 3),                          // ldr x3, [x8] -> second 8 bytes of sentinel
+        nop(),
+    };
+
+    // 2. Wave 12 fold_family_access with SMADDL (k=12) and ADD LSL #4 into LDR/STR Q:
+    const std::vector<std::uint32_t> qmem_fold_prog = {
+        movw(false, 2, 0, 12, 10),                         // w10 = 12 (0xc)
+        dp3(true, 1, false, 10, 16, 4, 8),                 // smaddl x8, w4, w10, x16 (x8 dead after!)
+        ldr_q_uimm(18, 8, 0),                              // ldr q18, [x8]
+        add_shift(true, false, false, 0, 5, 4, 16, 8),     // add x8, x16, x5, lsl #4 (x8 dead after!)
+        str_q_uimm(18, 8, 16),                             // str q18, [x8, #16]
+        movw(true, 2, 0, 0, 8),                            // kill x8
+        nop(),
+    };
+
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        auto ctx = r.context(0x19000 + static_cast<unsigned>(opt));
+        ctx.x[4] = 3;   // 3 * 12 = 36 bytes into data_base
+        ctx.x[5] = 4;   // 4 << 4 = 64 bytes into data_base
+        ctx.v[30][0] = 0x1122334455667788ULL;
+        ctx.v[30][1] = 0x99aabbccddeeff00ULL;
+        ctx.v[13][0] = 0xfedcba9876543210ULL;
+        ctx.v[13][1] = 0x0123456789abcdefULL;
+        FX_CHECK(r.run(llvm_repro, ctx, "wave12 libLLVM-20 folded ADD known_adr opt=" + std::to_string(opt)));
+        FX_CHECK_EQ(std::memcmp(r.actual.v[18], sentinel, 16), 0);
+        FX_CHECK_EQ(std::memcmp(dst_page + 0x118, ctx.v[30], 16), 0);
+        FX_CHECK_EQ(std::memcmp(dst_page + 0x198, ctx.v[13], 16), 0);
+        FX_CHECK(r.run(qmem_fold_prog, ctx, "wave12 fold_family_access smaddl+lsl4 opt=" + std::to_string(opt)));
+    }
+    r.machine.options.optimize = saved_opt;
+}
+
+// Wave 12: SUB/ADD #imm -> [STR/STP] -> CBZ/CBNZ ZF forwarding (CPython Py_DECREF),
+// plus CFG-wide sign_extended32 (movsxd elimination) with positive & negative tests.
+FX_TEST(core_wave12_sub_str_cbnz_and_sign32_cfg) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved_opt = r.machine.options.optimize;
+
+    // 1. SUB/ADD #imm; [STR/STP]; CBZ/CBNZ (32-bit & 64-bit, zero & nonzero, live flags, writeback negative).
+    for (const bool wide : {false, true}) {
+        const std::vector<std::uint32_t> decref_prog = {
+            // (a) Classic CPython Py_DECREF: SUB x8, x8, #1; STR x8, [x16]; CBNZ x8, skip
+            add_imm(wide, true, false, 8, 8, 1),
+            ldst_uimm(wide ? 3u : 2u, 0, 0, 16, 8),
+            cbz(wide, true, 2, 8),
+            add_imm(true, false, false, 0, 0, 11),
+            // (b) ADD #imm; STP; CBZ (both operands stored non-writeback)
+            add_imm(wide, false, false, 9, 9, 1),
+            ldst_pair(wide ? 2u : 0u, 2, false, 2, 8, 16, 9),
+            cbz(wide, false, 2, 9),
+            add_imm(true, false, false, 0, 0, 17),
+            // (c) Direct SUB #imm; CBZ (no intervening store)
+            add_imm(wide, true, false, 10, 10, 4),
+            cbz(wide, false, 2, 10),
+            add_imm(true, false, false, 0, 0, 23),
+            // (d) Live flags preserved across SUB #imm; STR; CBNZ!
+            add_shift(true, true, true, 0, 2, 0, 1, 31),       // cmp x1, x2
+            add_imm(wide, true, false, 11, 11, 1),
+            ldst_uimm(wide ? 3u : 2u, 0, 1, 16, 11),
+            cbz(wide, true, 2, 11),
+            add_imm(true, false, false, 0, 0, 29),
+            csel(true, false, 2, 11, 0, 1, 4),                 // csel x4, x1, x2, lt (observes cmp!)
+            // (e) Writeback STR between SUB and CBNZ (must NOT drop writeback!)
+            add_imm(true, false, false, 12, 16, 32),
+            add_imm(wide, true, false, 13, 13, 1),
+            ldst_imm9(wide ? 3u : 2u, 0, 8, 1, 12, 13),        // str r13, [x12], #8
+            cbz(wide, true, 2, 13),
+            add_imm(true, false, false, 0, 0, 37),
+            nop(),
+        };
+        for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+            r.machine.options.optimize = opt;
+            const std::uint64_t vals[] = {0ull, 1ull, 2ull, 4ull, ~0ull, 0xffffffffull, 0x100000001ULL};
+            for (std::size_t i = 0; i < std::size(vals); ++i) {
+                auto ctx = r.context(0x19100 + (wide ? 64u : 0u) + static_cast<unsigned>(opt) * 16u + static_cast<unsigned>(i));
+                ctx.x[1] = i;
+                ctx.x[2] = 3;
+                ctx.x[8] = vals[i];
+                ctx.x[9] = vals[(i + 4) % std::size(vals)];
+                ctx.x[10] = vals[(i + 3) % std::size(vals)];
+                ctx.x[11] = vals[i];
+                ctx.x[13] = vals[i];
+                FX_CHECK(r.run(decref_prog, ctx, "wave12 sub+str+cbnz"));
+            }
+        }
+        // VEH fault exactness: faulting STR after SUB #imm must observe post-SUB x8 and untouched flags!
+        r.machine.options.optimize = 1;
+        check_fold_fault(
+            {add_shift(true, true, true, 0, 2, 0, 1, 31),
+             add_imm(wide, true, false, 8, 8, 1),
+             ldst_uimm(wide ? 3u : 2u, 0, 0, 9, 8),
+             cbz(wide, true, 2, 8),
+             add_imm(true, false, false, 0, 0, 1),
+             csel(true, false, 2, 11, 0, 1, 4)},
+            1, "wave12 sub+str+cbnz fault", false, 0, 0, 0, 0);
+    }
+
+    // 2. CFG-wide sign_extended32 (movsxd elimination) across diamond merge vs
+    //    negative arms (ADD W wrapping to 0x80000000 or 64-bit MOV with dirty upper).
+    const auto sign_merge = [](unsigned arm_mode) {
+        // arm_mode: 0 = both arms sign_extended32 (LDRB + LDRSW),
+        //           1 = arm A is ADD W (unsigned32, NOT sign_extended32 when bit31=1!),
+        //           2 = arm A is 64-bit MOV X (dirty upper bits!).
+        const std::uint32_t arm_a =
+            arm_mode == 0 ? ldst_uimm(0, 1, 0, 16, 5)                   // ldrb w5, [x16] (0..255 -> sign32!)
+            : arm_mode == 1 ? add_imm(false, false, false, 5, 7, 1)     // add w5, w7, #1 (0x80000000 -> NOT sign32!)
+                            : logic_shift(true, 1, 0, false, 7, 0, 31, 5); // mov x5, x7 (dirty upper!)
+        return std::vector<std::uint32_t>{
+            movw(false, 2, 0, 4, 2),                                    // movz w2, #4
+            movw(false, 0, 0, 1, 3),                                    // movn w3, #1 (-2)
+            ldst_pair(0, 2, false, 0, 3, 16, 2),                        // stp w2, w3, [x16]
+            cbz(true, false, 3, 1),                                     // cbz x1, B
+            arm_a,                                                      // A
+            b(2),                                                       // b J
+            ldst_uimm(2, 2, 1, 16, 5),                                  // B: ldrsw x5, [x16, #4] (sign32!)
+            add_ext(true, false, false, 5, 6, 2, 16, 8),                // J: add x8, x16, w5, sxtw #2
+            ldst_reg(2, 1, 5, 6, true, 16, 6),                          // ldr w6, [x16, w5, sxtw #2]
+            movw(false, 2, 0, 12, 10),
+            dp3(true, 1, false, 10, 16, 5, 11),                         // smaddl x11, w5, #12, x16
+            bitfield(true, 0, 0, 31, 5, 12),                            // sxtw x12, w5
+            nop(),
+        };
+    };
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        for (unsigned mode = 0; mode < 3; ++mode) {
+            for (unsigned arm = 0; arm < 2; ++arm) {
+                auto ctx = r.context(0x19200 + mode * 16 + arm + static_cast<unsigned>(opt) * 64);
+                ctx.x[1] = arm;
+                // Keep [x16 + sxtw(w5)*4] inside data buffer by placing x16 near middle and using -1/-2/4!
+                ctx.x[16] = r.data_base() + 128;
+                ctx.x[7] = mode == 1 ? 0xfffffffeULL : 0xdeadbeef00000003ULL;   // mode 1: w7+1 = 0xffffffff (-1!)
+                FX_CHECK(r.run(sign_merge(mode), ctx, "wave12 sign32 merge mode=" + std::to_string(mode)));
+            }
+        }
+    }
+    r.machine.options.optimize = saved_opt;
+    if (core::isel_on(core::isel_no_zext)) {
+        FX_CHECK(translate_words(sign_merge(0), true).stats.hot_bytes <
+                 translate_words(sign_merge(2), true).stats.hot_bytes);
+    }
+}
+
+// Wave 12: SMADDL/UMADDL 2-LEA + load/store/pair folding (LEA scale & general IMUL),
+// ADD LSL/SXTW/UXTW #4, BFI/BFXIL constant folding, AVX RBIT, and core::decode checks.
+FX_TEST(core_wave12_smaddl_lea_fold_bfi_rbit_and_decode) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved_opt = r.machine.options.optimize;
+    const auto kill = [](unsigned g) { return movw(true, 2, 0, 0, g); };
+
+    // 1. SMADDL/UMADDL 2-LEA (k = 6, 10, 12, 16, 18, 20, 24, 32, 36, 40, 64, 72) with live flags,
+    //    plus SMADDL+LDR/STR/LDP/STP folding for k=12, k=0xf0, and variable wN*wM.
+    const std::vector<std::uint32_t> smaddl_prog = {
+        add_shift(true, true, true, 0, 2, 0, 1, 31),       // cmp x1, x2 (live flags!)
+        movw(false, 2, 0, 12, 10),
+        dp3(true, 1, false, 10, 16, 4, 11),                // smaddl x11, w4, #12, x16 (2-LEA!)
+        movw(false, 2, 0, 24, 10),
+        dp3(true, 5, false, 10, 16, 4, 12),                // umaddl x12, w4, #24, x16 (2-LEA!)
+        movw(false, 2, 0, 36, 10),
+        dp3(true, 1, false, 10, 16, 4, 13),                // smaddl x13, w4, #36, x16 (2-LEA!)
+        movw(false, 2, 0, 72, 10),
+        dp3(true, 1, false, 10, 16, 4, 14),                // smaddl x14, w4, #72, x16 (2-LEA!)
+        movw(false, 2, 0, 64, 10),
+        dp3(true, 5, false, 10, 16, 4, 15),                // umaddl x15, w4, #64, x16 (2-LEA!)
+        csel(true, false, 2, 12, 0, 1, 19),                // csel x19, x1, x2, gt (checks live flags!)
+        // Folded SMADDL (k=12 -> LEA/SIB) + LDR & LDP & STR:
+        movw(false, 2, 0, 12, 10),
+        dp3(true, 1, false, 10, 16, 4, 8),
+        ldst_uimm(2, 1, 1, 8, 20),                         // ldr w20, [x8, #4] (x8 dead!)
+        dp3(true, 1, false, 10, 16, 4, 8),
+        ldst_pair(2, 2, true, 0, 22, 8, 21),               // ldp x21, x22, [x8]
+        dp3(true, 1, false, 10, 16, 4, 8),
+        ldst_uimm(2, 0, 0, 8, 20),                         // str w20, [x8]
+        // Folded SMADDL (k=0xf0 -> general IMUL) + LDR & LDP:
+        movw(false, 2, 0, 0xf0, 10),
+        dp3(true, 1, false, 10, 16, 5, 8),
+        ldst_uimm(3, 1, 2, 8, 23),                         // ldr x23, [x8, #16]
+        dp3(true, 1, false, 10, 16, 5, 8),
+        ldst_pair(2, 2, true, 1, 25, 8, 24),               // ldp x24, x25, [x8, #8]
+        // Folded SMADDL (variable w4*w6) + LDR:
+        dp3(true, 1, false, 6, 16, 4, 8),
+        ldst_uimm(3, 1, 0, 8, 26),                         // ldr x26, [x8]
+        kill(8),
+        // ADD LSL/SXTW/UXTW #4 (standalone 2-LEA with live flags + folded into LDR/STR):
+        add_shift(true, true, true, 0, 2, 0, 1, 31),
+        add_shift(true, false, false, 0, 5, 4, 16, 27),    // add x27, x16, x5, lsl #4
+        add_ext(true, false, false, 4, 6, 4, 16, 28),      // add x28, x16, w4, sxtw #4
+        csel(true, false, 2, 11, 0, 1, 29),                // checks live flags!
+        add_shift(true, false, false, 0, 5, 4, 16, 8),
+        ldst_uimm(3, 1, 1, 8, 8),                          // self-fold LDR x8, [x16 + x5*16 + 8]
+        add_ext(true, false, false, 5, 2, 4, 16, 9),
+        ldst_uimm(2, 1, 0, 9, 9),                          // self-fold LDR w9, [x16 + uxtw(w5)*16]
+        nop(),
+    };
+
+    // 2. BFI/BFXIL constant folding (known_constant + fused MOVZ/MOVN+BFI) & AVX RBIT (32 & 64).
+    const std::vector<std::uint32_t> bfi_rbit_prog = {
+        // Live flags across BFI/BFXIL & RBIT!
+        add_shift(true, true, true, 0, 2, 0, 1, 31),
+        // Fused MOVZ+BFI (ins == 0, ins == fmask, mixed bits) in 32-bit and 64-bit:
+        movw(false, 2, 0, 0, 8),
+        bitfield(false, 1, 24, 7, 8, 19),                  // bfi w19, w8, #8, #8 (ins == 0 -> and!)
+        movw(false, 2, 0, 0xff, 8),
+        bitfield(false, 1, 16, 7, 8, 20),                  // bfi w20, w8, #16, #8 (ins == fmask -> or!)
+        movw(false, 2, 0, 0x5a, 8),
+        bitfield(false, 1, 20, 7, 8, 21),                  // bfi w21, w8, #12, #8 (mixed!)
+        movw(true, 2, 0, 0x3c, 8),
+        bitfield(true, 1, 56, 7, 8, 22),                   // bfi x22, x8, #8, #8 (64-bit mixed)
+        // Non-adjacent known_constant BFXIL:
+        movw(true, 2, 0, 0x1234, 9),
+        add_imm(true, false, false, 0, 0, 1),
+        bitfield(true, 1, 4, 11, 9, 23),                   // bfxil x23, x9, #4, #8 (ins = 0x23)
+        kill(8),
+        // RBIT 32-bit and 64-bit (in-place and distinct, verifying live flags preserved!):
+        dp1(false, 0, 19, 19),                             // rbit w19, w19
+        dp1(false, 0, 20, 24),                             // rbit w24, w20
+        dp1(true, 0, 22, 22),                              // rbit x22, x22
+        dp1(true, 0, 23, 25),                              // rbit x25, x23
+        csel(true, false, 2, 12, 0, 1, 26),                // checks live cmp x1, x2!
+        nop(),
+    };
+
+    const std::uint64_t rbit_cases[] = {
+        0ull, 1ull, 0x80000000ull, 0x8000000000000000ull, ~0ull,
+        0x12345678u, 0x0123456789abcdefULL, 0xa55af00f5aa50ff0ULL,
+    };
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        for (std::size_t i = 0; i < std::size(rbit_cases); ++i) {
+            auto ctx = r.context(0x19300 + static_cast<unsigned>(opt) * 32 + static_cast<unsigned>(i));
+            ctx.x[1] = i;
+            ctx.x[2] = 4;
+            ctx.x[4] = (i & 1) ? 3u : 0xfffffffeULL;   // tests negative w4 in SMADDL too!
+            ctx.x[5] = (i % 3);
+            ctx.x[6] = 16;
+            ctx.x[16] = r.data_base() + 512;
+            ctx.x[19] = rbit_cases[i];
+            ctx.x[20] = rbit_cases[(i + 1) % std::size(rbit_cases)];
+            ctx.x[21] = rbit_cases[(i + 2) % std::size(rbit_cases)];
+            ctx.x[22] = rbit_cases[(i + 3) % std::size(rbit_cases)];
+            ctx.x[23] = rbit_cases[(i + 4) % std::size(rbit_cases)];
+            FX_CHECK(r.run(smaddl_prog, ctx, "wave12 smaddl/add4"));
+            FX_CHECK(r.run(bfi_rbit_prog, ctx, "wave12 bfi/rbit"));
+        }
+    }
+
+    // VEH fault exactness on folded SMADDL (k=12 and k=0xf0) + LDR / LDP (with live and dead flags!):
+    // check_fold_fault initializes runtime x10 = 3, so 3*12 = 36 and 3*0xf0 = 720 stay inside the 8 KiB guarded page.
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        check_fold_fault(
+            {movw(false, 2, 0, 12, 12),
+             add_shift(true, true, true, 0, 2, 0, 1, 31),
+             dp3(true, 1, false, 12, 9, 10, 8), ldst_uimm(3, 1, 0, 8, 20),
+             kill(8), csel(true, false, 2, 12, 0, 1, 21)},
+            2, "wave12 smaddl k=12 + ldr fault", true, 0, 0, 0, 36);
+        check_fold_fault(
+            {movw(false, 2, 0, 0xf0, 12),
+             dp3(true, 1, false, 12, 9, 10, 8), ldst_pair(2, 2, true, 0, 21, 8, 20),
+             kill(8)},
+            1, "wave12 smaddl k=0xf0 + ldp fault", true, 0, 0, 0, -1);
+        check_fold_fault(
+            {movw(false, 2, 0, 0xf0, 12),
+             add_shift(true, true, true, 0, 2, 0, 1, 31),
+             dp3(true, 1, false, 12, 9, 10, 8), ldst_uimm(3, 1, 0, 8, 20),
+             kill(8), csel(true, false, 2, 12, 0, 1, 21)},
+            2, "wave12 smaddl k=0xf0 + ldr live flags fault", false, 0, 0, 0, 720);
+    }
+    r.machine.options.optimize = saved_opt;
+
+    // 3. Exhaustive condition_holds + targeted core::decode edge-case verification.
+    for (unsigned nzcv = 0; nzcv < 16; ++nzcv) {
+        const std::uint32_t pstate = nzcv << 28;
+        const bool n = (nzcv >> 3) & 1u;
+        const bool z = (nzcv >> 2) & 1u;
+        const bool c = (nzcv >> 1) & 1u;
+        const bool v = nzcv & 1u;
+        for (unsigned cond = 0; cond < 16; ++cond) {
+            bool base = false;
+            switch (cond >> 1) {
+            case 0: base = z; break;
+            case 1: base = c; break;
+            case 2: base = n; break;
+            case 3: base = v; break;
+            case 4: base = c && !z; break;
+            case 5: base = n == v; break;
+            case 6: base = (n == v) && !z; break;
+            default: base = true; break;
+            }
+            const bool expected = (cond & 1u) && cond < 14 ? !base : base;
+            FX_CHECK_EQ(core::condition_holds(cond, pstate), expected);
+        }
+    }
+    // Targeted core::decode edge cases: invalid 32-bit shift (imm6 >= 32), UDF, LDAR, RETAA, PRFM.
+    core::Inst di{};
+    FX_CHECK(!core::decode(0x0b018000u, 0x1000, di) && di.kind == core::Kind::unknown);   // ADD W0, W0, W1, LSL #32
+    FX_CHECK(core::decode(0x00000000u, 0x1000, di) && di.kind == core::Kind::udf);        // UDF #0
+    FX_CHECK(!core::decode(0xc8dffc00u, 0x1000, di) && di.kind == core::Kind::unknown);   // LDAR X0, [X0]
+    FX_CHECK(core::decode(0xd65f0bffu, 0x1000, di) && di.kind == core::Kind::ret && di.rn == 30);   // RETAA
+    FX_CHECK(core::decode(0xf9800000u, 0x1000, di) && di.kind == core::Kind::nop &&
+             di.mem == core::MemOp::prefetch);                                            // PRFM
 }

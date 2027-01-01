@@ -428,7 +428,8 @@ unsigned scan_bound(const CodeSource& code, std::uint64_t ld_pc, unsigned limit,
                 count = 1u << (d.imms - d.amount + 1);
             else if (d.kind == Kind::logic_imm && d.op == 0 && (static_cast<std::uint64_t>(d.imm) & (static_cast<std::uint64_t>(d.imm) + 1)) == 0)
                 count = static_cast<unsigned>(std::min<std::uint64_t>(static_cast<std::uint64_t>(d.imm) + 1, kMaxTableEntries + 1));
-            else if (d.kind == Kind::load_store && d.mem == MemOp::load && d.size == 0 && d.rd == ri)
+            else if (d.kind == Kind::load_store && d.mem == MemOp::load && d.size == 0 && d.rd == ri &&
+                     (d.rn != ri || (d.mode != AddrMode::pre && d.mode != AddrMode::post)))
                 count = 256;
             if (count != 0) {
                 if (bound_pc) *bound_pc = pc;
@@ -1306,7 +1307,6 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         std::uint64_t target;
         std::uint32_t first, count;   // bodies[first, first + count), or count 0: not inlinable
         bool partial{};              // some path leaves the copy, with the caller's LR
-        bool checked{};              // it reloads x30: its RETs check the return address
         bool fast{};                 // only call-free paths copied (kMaxFastPathsPerRegion)
     };
     thread_local std::vector<Body> body_list;
@@ -1373,15 +1373,16 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     // The call-free paths from `target` to a RET X30, appended to `bodies`
     // (sorted by pc): instructions from which such a RET can be reached
     // without a call, a trap or another indirect branch. Branches to the rest
-    // become direct exits. `checked`: x30 is reloaded (from the frame).
+    // become direct exits. Only RETs reachable after a reload check x30.
     // `partial`: there are such exits (else every path was copied).
-    const auto fast_paths = [&](std::uint64_t target, std::uint64_t lo, std::uint64_t hi, bool& checked, bool& partial) {
+    const auto fast_paths = [&](std::uint64_t target, std::uint64_t lo, std::uint64_t hi, bool& partial) {
         constexpr std::size_t kScan = 4 * PlanOverrides::kFastPathMax;
-        enum : std::uint8_t { usable = 1, good = 2, copied = 4 };
+        enum : std::uint8_t { usable = 1, good = 2, copied = 4, reloaded = 8 };
         thread_local std::vector<PlanInst> scan;
         thread_local std::vector<std::uint8_t> state;
         scan.clear();
         body_stack.assign(1, target);
+        bool has_ret = false;
         const auto inside = [&](std::uint64_t a) { return a >= lo && a < hi && (a & 3) == 0; };
         while (!body_stack.empty()) {
             const auto pc = body_stack.back();
@@ -1391,6 +1392,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             if (scan.size() >= kScan || !code.read(pc, word)) continue;   // not followed: not good
             PlanInst& pi = scan.emplace_back();
             describe_inst(pi, pc, word);
+            has_ret |= pi.inst.kind == Kind::ret && pi.inst.rn == 30;
             const auto t = static_cast<std::uint64_t>(pi.inst.imm);
             if (pi.flow == Flow::normal && pc + 4 == hi) {
                 if (const auto end = tail_end(pc, hi, true)) hi = end;
@@ -1398,6 +1400,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             if ((pi.flow == Flow::jump || pi.flow == Flow::cond) && inside(t)) body_stack.push_back(t);
             if ((pi.flow == Flow::normal || pi.flow == Flow::cond) && inside(pc + 4)) body_stack.push_back(pc + 4);
         }
+        if (!has_ret) return false;
         std::sort(scan.begin(), scan.end(), [](const PlanInst& a, const PlanInst& b) { return a.pc < b.pc; });
         const auto at = [&](std::uint64_t pc) -> std::int32_t {
             const auto it = std::lower_bound(scan.begin(), scan.end(), pc, [](const PlanInst& p, std::uint64_t v) { return p.pc < v; });
@@ -1421,7 +1424,8 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 const auto& pi = scan[static_cast<std::size_t>(i)];
                 if (!is(i, usable) || is(i, good)) continue;
                 const auto t = static_cast<std::uint64_t>(pi.inst.imm);
-                if ((pi.flow != Flow::normal && is(at(t), good)) || (pi.flow != Flow::jump && is(at(pi.pc + 4), good))) {
+                const bool falls = pi.flow != Flow::jump && i + 1 < n && scan[i + 1].pc == pi.pc + 4;
+                if ((falls && is(i + 1, good)) || (pi.flow != Flow::normal && is(at(t), good))) {
                     state[static_cast<std::size_t>(i)] |= good;
                     changed = true;
                 }
@@ -1430,22 +1434,34 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         std::size_t count = 0;
         body_stack.assign(1, target);
         while (!body_stack.empty()) {
-            const auto i = at(body_stack.back());
+            // Use the low bit of each aligned PC for the path's LR state.
+            // A merge or loop reached later with a reloaded LR revisits
+            // the suffix once, without charging the copy budget twice.
+            const auto item = body_stack.back();
+            const auto i = at(item & ~1ull);
             body_stack.pop_back();
             if (!is(i, good)) {
                 partial = true;
                 continue;
             }
-            if (is(i, copied)) continue;
-            state[static_cast<std::size_t>(i)] |= copied;
-            if (++count > fast_limit) return false;
+            auto& s = state[static_cast<std::size_t>(i)];
+            if (s & copied) {
+                if (!(item & 1) || (s & reloaded)) continue;
+            } else if (++count > fast_limit) return false;
+            s |= copied;
+            if (item & 1) s |= reloaded;
             const auto& pi = scan[static_cast<std::size_t>(i)];
-            checked |= ((pi.writes >> 30) & 1u) != 0;
-            if (pi.flow == Flow::jump || pi.flow == Flow::cond) body_stack.push_back(static_cast<std::uint64_t>(pi.inst.imm));
-            if (pi.flow == Flow::normal || pi.flow == Flow::cond) body_stack.push_back(pi.pc + 4);
+            const auto check = (item & 1) | ((pi.writes >> 30) & 1u);
+            if (pi.flow == Flow::jump || pi.flow == Flow::cond)
+                body_stack.push_back(static_cast<std::uint64_t>(pi.inst.imm) | check);
+            if (pi.flow == Flow::normal || pi.flow == Flow::cond) body_stack.push_back((pi.pc + 4) | check);
         }
-        for (std::int32_t i = 0; i < n; ++i)
-            if (is(i, copied)) bodies.push_back(scan[static_cast<std::size_t>(i)]);
+        for (std::int32_t i = 0; i < n; ++i) {
+            if (!is(i, copied)) continue;
+            auto& pi = scan[static_cast<std::size_t>(i)];
+            if (pi.inst.kind == Kind::ret && !is(i, reloaded)) pi.reads = 0;
+            bodies.push_back(pi);
+        }
         return count != 0;
     };
     const auto inline_body = [&](std::uint64_t target) -> std::int32_t {
@@ -1469,10 +1485,10 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         const auto reject = [&] {
             if (bounded && !overrides.no_fast_paths) {
                 bodies.resize(first);
-                bool checked = false, partial = false;
-                if (fast_paths(target, lo, hi, checked, partial)) {
+                bool partial = false;
+                if (fast_paths(target, lo, hi, partial)) {
                     const auto copied = static_cast<std::uint32_t>(bodies.size() - first);
-                    body_list.push_back({target, first, copied, partial, checked, true});
+                    body_list.push_back({target, first, copied, partial, true});
                     return static_cast<std::int32_t>(body_list.size() - 1);
                 }
                 prefix = 0;
@@ -2096,7 +2112,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 if (copy.inst.kind == Kind::ret && copy.flow == Flow::indirect) {
                     copy.inline_ret = true;
                     copy.link_pc = plan.insts[i].link_pc;
-                    if (!body.checked) copy.reads = 0;   // emits no code
+                    if (!body.fast) copy.reads = 0;   // whole leaf: LR is unchanged throughout
                     copy.may_fault = false;
                 } else if (copy.inst.kind == Kind::branch_reg && copy.flow == Flow::indirect) {
                     copy.link_pc = plan.insts[i].link_pc;
@@ -2419,7 +2435,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         for (std::int32_t j = bidx; ok && j < br; ++j) {
             const auto& pj = plan.insts[static_cast<std::size_t>(j)];
             const auto& nxt = plan.insts[static_cast<std::size_t>(j + 1)];
-            if (pj.fall != j + 1 || nxt.entry || nxt.leader) ok = false;
+            if (pj.fall != j + 1 || nxt.entry || nxt.leader || nxt.pc != pj.pc + 4 || pj.conservative_writes) ok = false;
             if (!code.image_code(pj.pc)) ok = false;
         }
         for (std::uint32_t k = 0; ok && k < tbl.count; ++k) {

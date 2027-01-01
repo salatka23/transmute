@@ -1184,7 +1184,7 @@ FX_TEST(preloader_installs_and_links_cached_regions_ahead_of_use) {
 FX_TEST(preload_batches_recheck_writable_pages_and_link_across_chunks) {
     init();
     GuestCode code({});
-    constexpr unsigned count = 70;
+    constexpr unsigned count = 326;   // long enough for a second worker, plus a partial chunk
     std::vector<std::uint64_t> starts;
     for (unsigned i = 0; i < count; ++i) {
         const auto pc = code.at(i);

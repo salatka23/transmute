@@ -1260,6 +1260,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
     // minmax step) and the destination is overwritten before escaping (or
     // dead immediately after the chain), one vmin/vmax is bit-exact.
     bool sz_dead[kMaxChain]{};
+    unsigned signed_zero_steps = 0;
     for (unsigned i = len; i-- > 0;) {
         if (!is_vec128_mm(chain[i])) continue;
         const unsigned g = chain[i].rd;
@@ -1283,6 +1284,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         }
         if (dead && !overwritten) dead = e.ctx.vec_sz_dead_after(len, g, es);
         sz_dead[i] = dead;
+        if (!dead) ++signed_zero_steps;
     }
     // Record the first chain step where each initial minmax input is read
     // (before any write to it) so vec_fp_const / vec_fp_non_nan query the
@@ -1456,6 +1458,13 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
     // For two independent pairs, equal nonzero lanes are common. Guard
     // one operand per pair against zero instead of rejecting every tie.
     const bool pair_guard = strict_count == 2 && ((fp_knob_bits() & fp_pair_guard) || len == 2);
+    // For a three-input reduction, compare A with B and C with zero.
+    // If both comparisons are ordered and unequal, at most one input
+    // per lane can be zero, even under DAZ. Every min/max result is
+    // selected from those same inputs (pass_dests cannot feed min/max),
+    // so the entire chain can omit the signed-zero corrections.
+    const bool triple_guard = !preserve_flags && !mem_cand && n_nan == 3 && nan_inputs == orig_nan_inputs &&
+                              best_mm >= 3 && signed_zero_steps >= 2;
     for (unsigned i = 0; i < strict_count; ++i) {
         nan_list[2 * i] = steps[i].a;
         nan_list[2 * i + 1] = steps[i].b;
@@ -1475,7 +1484,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         e.as.vex_rr(vex_of(op::ptest), false, x64::id(t0), 0, x64::id(t0));
         e.as.jcc(x64::Cond::ne, cold);
     } else if (n_nan > 0) {
-        const auto pred = strict_count ? pred_eq_uq : pred_unord;
+        const auto pred = strict_count || triple_guard ? pred_eq_uq : pred_unord;
         const auto emit_unord_pair = [&](Xmm dst, const Opnd& x, const Opnd& y) {
             if (!x.is_mem) {
                 e.op_i(cmp, dst, x.reg, y, pred);
@@ -1488,7 +1497,8 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         };
         emit_unord_pair(t0, nan_list[0], n_nan > 1 ? nan_list[1] : nan_list[0]);
         for (unsigned p = 2; p < n_nan; p += 2) {
-            emit_unord_pair(t1, nan_list[p], p + 1 < n_nan ? nan_list[p + 1] : nan_list[p]);
+            if (triple_guard) e.op_i(cmp, t1, nan_list[p].reg, Opnd::at(e.ksplat(es, 0)), pred);
+            else emit_unord_pair(t1, nan_list[p], p + 1 < n_nan ? nan_list[p + 1] : nan_list[p]);
             e.op(or_, t0, t0, t1);
         }
         if (preserve_flags) {
@@ -1540,7 +1550,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         if (emit_pass(st)) continue;
         const bool is_max = st.kind == K::fmax || st.kind == K::fmaxnm;
         const SseOp mm = is_max ? max_op : min_op;
-        if (i < strict_count || sz_dead[i]) {
+        if (triple_guard || i < strict_count || sz_dead[i]) {
             if (!st.a.is_mem) {
                 e.op(mm, st.d, st.a.reg, st.b);
             } else if (!st.b.is_mem) {

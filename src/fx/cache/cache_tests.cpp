@@ -1395,6 +1395,36 @@ std::wstring write_cold_file(const FakeModule& m, const GuestModule& info, const
 
 } // namespace
 
+FX_TEST(cache_main_filter_preserves_secondary_journal_and_cold_entries) {
+    TempDir dir(L"filter");
+    FakeModule a(4u << 20, 21);
+    const auto info = a.info(kImageHash);
+    const auto main = plan(300, 0x1000, 0x2000);
+    const auto journal = plan(8, 0x2000, 0x2000);
+    const auto cold = plan(8, 0x300000, 0x2000);
+    start_session(dir, false);
+    cache_module_loaded(info);
+    store_all(a, main, 1);
+    cache_flush();
+
+    start_session(dir, false);
+    cache_module_loaded(info);
+    store_all(a, journal, 1);
+    cache_flush();
+    FX_REQUIRE(dir.files(L"*.fxj").size() == 1);
+    write_cold_file(a, info, cold, 1);
+
+    start_session(dir, false);
+    cache_module_loaded(info);
+    FX_CHECK(entry_count(a, main, 1) > main.size());
+    for (const auto* records : {&main, &journal, &cold})
+        FX_CHECK_EQ(check_all(a, *records, 1), static_cast<unsigned>(entry_count(a, *records, 1)));
+    FX_CHECK(cache_stats().cold_hits >= cold.size());
+    TranslatedRegion got;
+    FX_CHECK(!cache_lookup(a.base() + 0x380000, got));
+    cache_detail::testing_reset(false);
+}
+
 FX_TEST(cache_cold_aot_file_is_a_fallback_and_promotes_used_records) {
     TempDir dir(L"cold");
     FakeModule a(4u << 20, 21);
