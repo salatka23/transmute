@@ -101,7 +101,7 @@ struct PixelBuffer {
         }
         // A null TexImage2D source gets deterministic zeroes. Never let
         // a driver allocate uninitialized texels that could be read back.
-        data.resize(size);
+        if (output || !address) data.resize(size);
         return GL_NO_ERROR;
     }
 
@@ -111,11 +111,15 @@ struct PixelBuffer {
             std::reverse(data.data()+i,data.data()+i+swap);
     }
 
-    void unpack(Memory& memory) {
-        if (!address) return;
+    const void* unpack(Memory& memory) {
+        if (!address) return data.data();
+        if (pitch==row && swap<=1)
+            if (auto bytes=graphics::flat_bytes(memory,address,row*height); !bytes.empty()) return bytes.data();
+        data.resize(row*height);
         if (pitch==row) memory.read(address,data.data(),data.size());
         else for (Va i=0;i<height;++i) memory.read(address+i*pitch,data.data()+i*row,row);
         swap_bytes();
+        return data.data();
     }
 
     void pack(Memory& memory) {
@@ -304,19 +308,20 @@ Va texture_image(Context& ctx, Call& c, Name name) {
         if (bytes>TextureBudget::max_bytes-(total-charge)) return ctx.reject(GL_OUT_OF_MEMORY);
     }
     PixelBuffer buffer;
+    const void* source{};
     if (width && height) {
         const auto& store=get ? ctx.pixels.pack : ctx.pixels.unpack;
         if (auto error=buffer.prepare(store,info,width,height,address,get)) return ctx.reject(error);
-        if (!get) buffer.unpack(c.memory);
+        if (!get) source=buffer.unpack(c.memory);
     }
     driver_error(ctx);
     if (get) {
         glGetTexImage(target,level,format,type,buffer.data.data());
         if (!driver_error(ctx)) buffer.pack(c.memory);
     } else if (sub) {
-        glTexSubImage2D(target,level,x,y,width,height,format,type,buffer.data.data());
+        glTexSubImage2D(target,level,x,y,width,height,format,type,source);
     } else {
-        glTexImage2D(target,level,internal,width,height,0,format,type,buffer.data.data());
+        glTexImage2D(target,level,internal,width,height,0,format,type,source);
         if (!driver_error(ctx)) {
             total=total-charge+bytes;
             charge=bytes;

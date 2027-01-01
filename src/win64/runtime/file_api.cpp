@@ -15,14 +15,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
-#include <unordered_map>
 #include <variant>
+#include <vector>
 
 namespace transmute::win64 {
 namespace {
@@ -61,16 +63,87 @@ constexpr std::string_view plain[]{
     "SystemTimeToTzSpecificLocalTime", "TzSpecificLocalTimeToSystemTime", "GetSystemTime", "GetLocalTime"
 };
 
+constexpr bool paired_known(std::string_view s) noexcept {
+    switch (s.size()) {
+    case 8: return s == "MoveFile" || s == "CopyFile";
+    case 10: return s == "CreateFile" || s == "DeleteFile" || s == "MoveFileEx" || s == "CopyFileEx";
+    case 11: return s == "ReplaceFile" || s == "GetTempPath";
+    case 12: return s == "GetTempPath2" || s == "GetDriveType";
+    case 13: return s == "FindFirstFile";
+    case 14: return s == "CreateHardLink";
+    case 15: return s == "CreateDirectory" || s == "RemoveDirectory" || s == "FindFirstFileEx" ||
+                    s == "GetFullPathName" || s == "GetTempFileName" || s == "GetFileSecurity" ||
+                    s == "SetFileSecurity" || s == "OpenFileMapping";
+    case 16: return s == "GetDiskFreeSpace";
+    case 17: return s == "GetFileAttributes" || s == "SetFileAttributes" || s == "GetVolumePathName" ||
+                    s == "CreateFileMapping";
+    case 18: return s == "GetDiskFreeSpaceEx";
+    case 19: return s == "GetFileAttributesEx" || s == "SetCurrentDirectory" || s == "GetCurrentDirectory";
+    case 20: return s == "MoveFileWithProgress" || s == "GetVolumeInformation";
+    case 21: return s == "GetCompressedFileSize";
+    case 22: return s == "GetLogicalDriveStrings";
+    case 24: return s == "GetFinalPathNameByHandle";
+    default: return false;
+    }
+}
+
+constexpr bool plain_known(std::string_view s) noexcept {
+    switch (s.size()) {
+    case 8: return s == "ReadFile" || s == "LockFile" || s == "CancelIo";
+    case 9: return s == "WriteFile" || s == "FindClose";
+    case 10: return s == "LockFileEx" || s == "UnlockFile" || s == "CancelIoEx" || s == "ReOpenFile";
+    case 11: return s == "CloseHandle" || s == "GetFileType" || s == "GetFileSize" || s == "GetFileTime" ||
+                    s == "SetFileTime";
+    case 12: return s == "UnlockFileEx" || s == "SetEndOfFile" || s == "GetLocalTime";
+    case 13: return s == "GetFileSizeEx" || s == "MapViewOfFile" || s == "GetSystemTime";
+    case 14: return s == "SetFilePointer" || s == "NtQuerySection";
+    case 15: return s == "DuplicateHandle" || s == "ReadFileScatter" || s == "WriteFileGather" ||
+                    s == "DeviceIoControl" || s == "MapViewOfFileEx" || s == "UnmapViewOfFile" ||
+                    s == "FlushViewOfFile" || s == "FindNextStreamW" ||
+                    s == "AreFileApisANSI" || s == "CompareFileTime";
+    case 16: return s == "SetFilePointerEx" || s == "FlushFileBuffers" || s == "FindFirstStreamW" ||
+                    s == "SetFileApisToOEM" || s == "GetLogicalDrives";
+    case 17: return s == "SetFileApisToANSI";
+    case 19: return s == "GetOverlappedResult";
+    case 20: return s == "GetHandleInformation" || s == "SetHandleInformation" ||
+                    s == "NtUnmapViewOfSection" || s == "ZwUnmapViewOfSection" ||
+                    s == "FileTimeToSystemTime" || s == "SystemTimeToFileTime";
+    case 21: return s == "ReadDirectoryChangesW" || s == "FileTimeToDosDateTime" || s == "DosDateTimeToFileTime";
+    case 22: return s == "CreateIoCompletionPort" || s == "GetTimeZoneInformation";
+    case 23: return s == "FileTimeToLocalFileTime" || s == "LocalFileTimeToFileTime";
+    case 26: return s == "GetFileInformationByHandle" || s == "SetFileInformationByHandle" ||
+                    s == "FindNextChangeNotification";
+    case 27: return s == "FindCloseChangeNotification";
+    case 28: return s == "GetFileInformationByHandleEx" || s == "FindFirstChangeNotificationW" ||
+                    s == "FindFirstChangeNotificationA";
+    case 29: return s == "GetVolumeInformationByHandleW" || s == "GetDynamicTimeZoneInformation" ||
+                    s == "GetTimeZoneInformationForYear";
+    case 31: return s == "SystemTimeToTzSpecificLocalTime" || s == "TzSpecificLocalTimeToSystemTime";
+    case 34: return s == "SetFileCompletionNotificationModes";
+    default: return false;
+    }
+}
+
+// Compile-time verification that every entry in paired[] and plain[] is covered.
+static_assert([] {
+    for (auto p : paired) {
+        if (p == "FindNextFile") continue;
+        if (!paired_known(p)) return false;
+    }
+    for (auto p : plain) if (!plain_known(p)) return false;
+    return true;
+}());
+
 std::string_view operation(std::string_view name) {
     if (name == "ReadFile" || name == "WriteFile" || name == "CloseHandle" ||
         name == "SetFilePointerEx" || name == "GetFileInformationByHandleEx") return name;
     if (name == "FindNextFileW" || name == "FindNextFileA") return "FindNextFile";
-    if (name.ends_with('A') || name.ends_with('W')) {
+    if (!name.empty() && (name.back() == 'A' || name.back() == 'W')) {
         const auto stem = name.substr(0,name.size()-1);
-        if (std::ranges::find(paired, stem) != std::end(paired)) return stem;
+        if (paired_known(stem)) return stem;
     }
     if (nt_file_service(name) || nt_open_service(name) || CompletionPorts::service(name)) return name;
-    return std::ranges::find(plain, name) != std::end(plain) ? name : std::string_view{};
+    return plain_known(name) ? name : std::string_view{};
 }
 
 Va failure(std::string_view op) {
@@ -115,7 +188,9 @@ struct Request {
             // A split UTF-16 unit needs one checked two-byte read.
             const auto left = (page_size - address % page_size) / sizeof(T);
             const auto count = std::min({chunk.size(), 32768-result.size(), std::max<std::size_t>(1,left)});
-            call.memory.read(address,chunk.data(),count*sizeof(T));
+            const auto* src = direct_span(call.memory,address,count*sizeof(T),fast_read);
+            if (src) std::memcpy(chunk.data(),src,count*sizeof(T));
+            else call.memory.read(address,chunk.data(),count*sizeof(T));
             const auto end = std::char_traits<T>::find(chunk.data(),count,T{});
             if (end && result.empty()) return {chunk.data(),static_cast<std::size_t>(end-chunk.data())};
             result.append(chunk.data(),end ? end-chunk.data() : count);
@@ -148,8 +223,10 @@ struct Request {
         if (part) check_range(call.memory, part, sizeof(Va), Write);
         // Check and write the terminator together with the text, including
         // the final NUL of a drive-list MULTI_SZ.
-        if (wide) call.memory.write(result, text.c_str(), (length + 1) * sizeof(char16_t));
-        else call.memory.write(result, narrow.c_str(), length + 1);
+        const auto bytes = (length + 1) * (wide ? sizeof(char16_t) : 1);
+        const void* src = wide ? static_cast<const void*>(text.c_str()) : static_cast<const void*>(narrow.c_str());
+        if (auto* dst = direct_span(call.memory, result, bytes, fast_write)) std::memcpy(dst, src, bytes);
+        else call.memory.write(result, src, bytes);
         if (part) {
             const auto offset = wide ? text.rfind(u'\\') + 1 : narrow.rfind('\\') + 1;
             const Va address = offset == length ? 0 : result + offset * (wide ? 2 : 1);
@@ -194,7 +271,8 @@ void write_info(Memory& memory, Va address, const FileInfo& info, Layout layout)
         std::memcpy(result.data() + 44, name.data(), name.size());
         length = 320;
     }
-    memory.write(address, result.data(), length);
+    if (auto* dst = direct_span(memory, address, length, fast_write)) std::memcpy(dst, result.data(), length);
+    else memory.write(address, result.data(), length);
 }
 
 // FILETIME counts 100 ns units since 1601-01-01. The guest timezone is UTC,
@@ -340,11 +418,16 @@ Dword transfer_data(File& file,Memory& memory,bool write,Va buffer,Dword bytes,b
         const auto n = std::min<std::size_t>(bytes - done, chunk.size());
         std::size_t processed;
         if (write) {
-            memory.read(buffer + done, chunk.data(), n);
+            if (const auto* src = direct_span(memory, buffer + done, n, fast_read)) std::memcpy(chunk.data(), src, n);
+            else memory.read(buffer + done, chunk.data(), n);
             processed = positioned ? file.write_at(chunk.data(), n, offset + done) : file.write(chunk.data(), n);
         } else {
             processed = positioned ? file.read_at(chunk.data(), n, offset + done) : file.read(chunk.data(), n);
-            memory.write(buffer + done, chunk.data(), processed);
+            if (processed) {
+                if (auto* dst = direct_span(memory, buffer + done, processed, fast_write))
+                    std::memcpy(dst, chunk.data(), processed);
+                else memory.write(buffer + done, chunk.data(), processed);
+            }
         }
         done += static_cast<Dword>(processed);
         if (processed < n) break;
@@ -364,30 +447,30 @@ Completed completed(Memory& memory, Va overlap, const FileApi::Events& events) {
     return signal;
 }
 
-Va transfer(Request r, OpenFile& object, bool write, CompletionPorts& ports, const FileApi::Events& events) {
-    auto& file = *object.file;
+Va transfer_file(Request r, File& file, Dword access, const CompletionPorts::Binding& completion,
+                 bool write, CompletionPorts& ports, const FileApi::Events& events) {
     auto& memory = r.call.memory;
     const auto bytes = r.dword(2);
     const auto buffer = r.arg(1), overlap = r.arg(4);
     if (!overlap && !r.arg(3)) throw FileError(87, "missing I/O byte count");
     r.output(3, Dword{0});
-    if (!(object.access & (write ? 6u : 1u))) throw FileError(5,"invalid file access");
+    if (!(access & (write ? 6u : 1u))) throw FileError(5,"invalid file access");
     check_range(memory, buffer, bytes, write ? Read : Write);
     Va offset{};
     bool notify{};
     Completed done_event;
     if (overlap) {
-        if (object.state->completion.port) notify = !(memory.read<Va>(overlap + 24) & 1);
+        if (completion.port) notify = !(memory.read<Va>(overlap + 24) & 1);
         check_range(memory, overlap, 16, Write);
         done_event = completed(memory, overlap, events);
         offset = memory.read<Va>(overlap + 16);
         if (offset > INT64_MAX || bytes > INT64_MAX - offset) throw FileError(87, "invalid file offset");
     }
-    const bool append = write && (object.access & 6) == 4;
+    const bool append = write && (access & 6) == 4;
     if (append) offset = file.size();
     const auto done = transfer_data(file,memory,write,buffer,bytes,overlap!=0 || append,offset);
     // On a synchronous handle the place in OVERLAPPED moves the position too.
-    if ((append || overlap) && !object.state->completion.overlapped && done) file.seek(offset + done,0);
+    if ((append || overlap) && !completion.overlapped && done) file.seek(offset + done,0);
     if (overlap && !write && bytes && !done) {
         memory.write(overlap, Va{0xc0000011}); // STATUS_END_OF_FILE
         memory.write(overlap + 8, Va{0});
@@ -399,8 +482,12 @@ Va transfer(Request r, OpenFile& object, bool write, CompletionPorts& ports, con
     }
     r.output(3, done);
     if (done_event) done_event();
-    if (notify) ports.complete(object.state->completion, overlap, done);
+    if (notify) ports.complete(completion, overlap, done);
     return 1;
+}
+
+Va transfer(Request r, OpenFile& object, bool write, CompletionPorts& ports, const FileApi::Events& events) {
+    return transfer_file(r, *object.file, object.access, object.state->completion, write, ports, events);
 }
 
 // ReadFileScatter and WriteFileGather (file, pages[], bytes, reserved,
@@ -452,6 +539,99 @@ struct SectionHandle {
 };
 using Handle = std::variant<OpenFile, Search, SectionHandle>;
 
+class FileHandleTable {
+public:
+    static constexpr std::size_t capacity = static_cast<std::size_t>(handle_limit - first_handle);
+
+    static Dword flags_of(const Handle& entry) noexcept {
+        if (const auto* object = std::get_if<OpenFile>(&entry)) return object->handle_flags;
+        if (const auto* section = std::get_if<SectionHandle>(&entry)) return section->handle_flags;
+        return 0;
+    }
+
+    static bool is_inheritable(const Handle& entry) noexcept {
+        return !std::holds_alternative<Search>(entry) && (flags_of(entry) & 1) != 0;
+    }
+
+    Handle* find(Va token) noexcept {
+        if (token < first_handle || token >= handle_limit) return nullptr;
+        const auto idx = static_cast<std::size_t>(token - first_handle);
+        return idx < slots_.size() && slots_[idx].has_value() ? &*slots_[idx] : nullptr;
+    }
+
+    const Handle* find(Va token) const noexcept {
+        if (token < first_handle || token >= handle_limit) return nullptr;
+        const auto idx = static_cast<std::size_t>(token - first_handle);
+        return idx < slots_.size() && slots_[idx].has_value() ? &*slots_[idx] : nullptr;
+    }
+
+    Va insert(Handle object, Va exact = 0) {
+        if (exact) {
+            if (exact < first_handle || exact >= handle_limit) throw FileError(6,"handle value in use");
+            const auto idx = static_cast<std::size_t>(exact - first_handle);
+            if (idx >= slots_.size()) slots_.resize(idx + 1);
+            if (slots_[idx].has_value()) throw FileError(6,"handle value in use");
+            if (is_inheritable(object)) ++inheritable_count_;
+            slots_[idx].emplace(std::move(object));
+            ++live_count_;
+            return exact;
+        }
+        if (live_count_ >= capacity) throw FileError(4, "file handle table full");
+        for (;;) {
+            const auto token = next_++;
+            if (next_ == handle_limit) next_ = first_handle;
+            const auto idx = static_cast<std::size_t>(token - first_handle);
+            if (idx >= slots_.size()) slots_.resize(idx + 1);
+            if (!slots_[idx].has_value()) {
+                if (is_inheritable(object)) ++inheritable_count_;
+                slots_[idx].emplace(std::move(object));
+                ++live_count_;
+                return token;
+            }
+        }
+    }
+
+    void erase(Va token) noexcept {
+        if (token < first_handle || token >= handle_limit) return;
+        const auto idx = static_cast<std::size_t>(token - first_handle);
+        if (idx >= slots_.size() || !slots_[idx].has_value()) return;
+        if (is_inheritable(*slots_[idx])) --inheritable_count_;
+        slots_[idx].reset();
+        --live_count_;
+    }
+
+    void set_flags(Va token, Dword mask, Dword value) {
+        auto* entry = find(token);
+        if (!entry || std::holds_alternative<Search>(*entry)) throw FileError(6,"bad file or section handle");
+        auto& f = std::holds_alternative<OpenFile>(*entry) ? std::get<OpenFile>(*entry).handle_flags
+                                                           : std::get<SectionHandle>(*entry).handle_flags;
+        const bool had = (f & 1) != 0;
+        f = (f & ~mask) | (value & mask);
+        const bool has = (f & 1) != 0;
+        if (had != has) inheritable_count_ += has ? 1 : ~std::size_t{0};
+    }
+
+    std::vector<Va> inheritable() const {
+        if (!inheritable_count_) return {};
+        std::vector<Va> result;
+        result.reserve(inheritable_count_);
+        for (std::size_t i = 0; i < slots_.size(); ++i)
+            if (slots_[i] && is_inheritable(*slots_[i])) result.push_back(first_handle + i);
+        return result;
+    }
+
+    void cancel_all_locks() {
+        for (auto& slot : slots_)
+            if (slot) if (auto* file = std::get_if<OpenFile>(&*slot)) file->file->cancel_locks();
+    }
+
+private:
+    std::vector<std::optional<Handle>> slots_;
+    std::size_t live_count_{};
+    std::size_t inheritable_count_{};
+    Va next_{first_handle};
+};
+
 Dword file_access(Dword access) {
     auto granted = access & 0x0fffffffu;
     if (access & 0x80000000u) granted |= 0x120089u; // FILE_GENERIC_READ
@@ -498,7 +678,7 @@ struct FileApi::Impl {
     Events events; // set once, before any program runs
     std::atomic<bool> stopping{};
     Variables variables;
-    std::unordered_map<Va, Handle> handles;
+    FileHandleTable handles;
     std::map<std::u16string, std::weak_ptr<FileSection>> named;
     ObjectNames own_names;
     ObjectNames* names{&own_names}; // the process's, once bound
@@ -507,31 +687,20 @@ struct FileApi::Impl {
     std::function<void(Va,Va)> images;
     std::map<Va, std::shared_ptr<File>> origins; // the files behind them
     std::set<Va> placed; // the views that took the place of a placeholder
-    Va next_handle{first_handle}, next_view{view_base};
+    Va next_view{view_base};
     Dword next_temp{};
-    bool ansi{true}; // both virtual code pages use UTF-8
+    std::atomic<bool> ansi{true}; // both virtual code pages use UTF-8
 
     explicit Impl(Files& files) : files(files) {}
 
-    Va add(Handle object, Va exact) {
-        if (!exact) return add(std::move(object));
-        if (exact < first_handle || exact >= handle_limit || !handles.try_emplace(exact,std::move(object)).second)
-            throw FileError(6,"handle value in use");
-        return exact;
-    }
-    Va add(Handle object) {
-        if (handles.size() >= handle_limit - first_handle) throw FileError(4, "file handle table full");
-        for (;;) {
-            auto token = next_handle++;
-            if (next_handle == handle_limit) next_handle = first_handle;
-            if (handles.try_emplace(token, std::move(object)).second) return token;
-        }
+    Va add(Handle object, Va exact = 0) {
+        return handles.insert(std::move(object), exact);
     }
 
     template<class T> T& get(Va token) {
-        auto it = handles.find(token);
-        if (it == handles.end() || !std::holds_alternative<T>(it->second)) throw FileError(6, "bad file handle");
-        return std::get<T>(it->second);
+        auto* entry = handles.find(token);
+        if (!entry || !std::holds_alternative<T>(*entry)) throw FileError(6, "bad file handle");
+        return std::get<T>(*entry);
     }
 
     Va lock_file(std::string_view op, Request r) {
@@ -804,13 +973,13 @@ struct FileApi::Impl {
             write_info(m, r.arg(extended ? 2 : 1), entries.front(), layout);
             return add(Search{std::move(entries)});
         }
-        const auto it = handles.find(r.arg(0));
-        if (it == handles.end() || !std::holds_alternative<Search>(it->second)) throw FileError(6,"bad search handle");
+        auto* entry = handles.find(r.arg(0));
+        if (!entry || !std::holds_alternative<Search>(*entry)) throw FileError(6,"bad search handle");
         if (op == "FindClose") {
-            handles.erase(it);
+            handles.erase(r.arg(0));
             return 1;
         }
-        auto& search = std::get<Search>(it->second);
+        auto& search = std::get<Search>(*entry);
         if (search.stream != (op == "FindNextStreamW")) throw FileError(6, "wrong search type");
         if (search.next >= search.entries.size()) {
             r.call.error(search.stream ? 38 : 18);
@@ -1008,14 +1177,12 @@ struct FileApi::Impl {
         return 1;
     }
 
-    auto find_handle(Va token) {
-        auto it = handles.find(token);
-        if (it == handles.end() || std::holds_alternative<Search>(it->second))
+    Handle& handle(Va token) {
+        auto* entry = handles.find(token);
+        if (!entry || std::holds_alternative<Search>(*entry))
             throw FileError(6,"bad file or section handle");
-        return it;
+        return *entry;
     }
-
-    Handle& handle(Va token) { return find_handle(token)->second; }
 
     static Dword& flags(Handle& entry) {
         if (auto* object = std::get_if<OpenFile>(&entry)) return object->handle_flags;
@@ -1023,14 +1190,13 @@ struct FileApi::Impl {
     }
 
     bool try_close(Va token) {
-        const auto it = find_handle(token);
-        auto& entry = it->second;
+        auto& entry = handle(token);
         if (flags(entry) & 2) return false;
         if (auto* object = std::get_if<OpenFile>(&entry)) {
             changes.close(token);
             if (object->state.use_count() == 1) object->file->cancel_locks();
         }
-        handles.erase(it);
+        handles.erase(token);
         return true;
     }
 
@@ -1086,10 +1252,9 @@ struct FileApi::Impl {
             return 1;
         }
         if (op == "SetHandleInformation") {
-            auto& current = flags(handle(r.arg(0)));
             const auto mask = r.dword(1);
             if (mask & ~3u) throw FileError(87,"invalid file handle flags");
-            current = (current & ~mask) | (r.dword(2) & mask);
+            handles.set_flags(r.arg(0), mask, r.dword(2));
             return 1;
         }
         if (op == "CloseHandle") return try_close(r.arg(0)) ? 1 : r.call.protected_close();
@@ -1254,8 +1419,8 @@ struct FileApi::Impl {
                 [this](Va token) { close(token); });
         }
         if (nt_file_service(op)) {
-            const auto found = handles.find(r.arg(0));
-            auto* file = found == handles.end() ? nullptr : std::get_if<OpenFile>(&found->second);
+            auto* entry = handles.find(r.arg(0));
+            auto* file = entry ? std::get_if<OpenFile>(entry) : nullptr;
             return nt_file_call(files, file, op, r.call);
         }
         if (op.starts_with("Find")) return search(op, r);
@@ -1265,9 +1430,9 @@ struct FileApi::Impl {
             op.starts_with("GetDiskFreeSpace") || op == "GetDriveType" || op == "GetFullPathName" ||
             op.starts_with("GetTempPath") || op == "GetTempFileName" || op.starts_with("GetVolume") ||
             op == "GetCompressedFileSize") return disk(op, r);
-        if (op == "AreFileApisANSI") return ansi;
+        if (op == "AreFileApisANSI") return ansi.load(std::memory_order_relaxed);
         if (op == "SetFileApisToOEM" || op == "SetFileApisToANSI") {
-            ansi = op == "SetFileApisToANSI";
+            ansi.store(op == "SetFileApisToANSI", std::memory_order_relaxed);
             return 0;
         }
         if (op == "GetSystemTime" || op == "GetLocalTime" || op == "GetTimeZoneInformation" ||
@@ -1336,16 +1501,22 @@ Va FileApi::add_file(std::shared_ptr<File> file, std::u16string path, unsigned a
 
 bool FileApi::native_transfer(FileTransfer& io) {
     if (io.handle<first_handle || io.handle>=handle_limit) return false;
-    std::lock_guard lock(impl_->mutex);
-    auto& object=impl_->get<OpenFile>(io.handle);
-    auto& file=*object.file;
-    io.completion=object.state->completion;
+    FilePtr file_ref;
+    Dword access{};
+    {
+        std::lock_guard lock(impl_->mutex);
+        auto& object=impl_->get<OpenFile>(io.handle);
+        file_ref=object.file;
+        access=object.access;
+        io.completion=object.state->completion;
+    }
+    auto& file=*file_ref;
     const bool asynchronous=io.completion.overlapped;
     if ((io.apc && io.completion.port) || (io.extended && !asynchronous))
         throw FileError(87,"invalid completion mode");
-    if (!(object.access & (io.write ? 6u : 1u))) throw FileError(5,"invalid file access");
+    if (!(access & (io.write ? 6u : 1u))) throw FileError(5,"invalid file access");
     auto at=io.offset;
-    if (io.write && (at==UINT64_MAX || (object.access&6)==4)) at=file.size();
+    if (io.write && (at==UINT64_MAX || (access&6)==4)) at=file.size();
     const bool positioned=at!=FileTransfer::current;
     if (asynchronous && !positioned) throw FileError(87,"missing file offset");
     if (positioned && (at>INT64_MAX || io.length>INT64_MAX-at))
@@ -1376,9 +1547,9 @@ Va FileApi::section_handle(const SectionRequest& request, bool& existing) {
 
 std::shared_ptr<void> FileApi::file_identity(Va handle) {
     std::lock_guard lock(impl_->mutex);
-    const auto it = impl_->handles.find(handle);
-    if (it == impl_->handles.end() || !std::holds_alternative<OpenFile>(it->second)) return nullptr;
-    return std::get<OpenFile>(it->second).state;
+    const auto* entry = impl_->handles.find(handle);
+    if (!entry || !std::holds_alternative<OpenFile>(*entry)) return nullptr;
+    return std::get<OpenFile>(*entry).state;
 }
 
 Va FileApi::map_view(Memory& memory, const ViewRequest& request) {
@@ -1405,9 +1576,9 @@ std::u16string FileApi::mapped_file(Va address) {
 
 std::optional<FileApi::SectionInfo> FileApi::section_info(Va handle) {
     std::lock_guard lock(impl_->mutex);
-    const auto it = impl_->handles.find(handle);
-    if (it == impl_->handles.end() || !std::holds_alternative<SectionHandle>(it->second)) return std::nullopt;
-    const auto& item = std::get<SectionHandle>(it->second);
+    const auto* entry = impl_->handles.find(handle);
+    if (!entry || !std::holds_alternative<SectionHandle>(*entry)) return std::nullopt;
+    const auto& item = std::get<SectionHandle>(*entry);
     return SectionInfo{item.section->size(),item.section->protection(),item.rights,item.section,
                        item.section->layout() ? item.section->layout()->preferred_base() : 0};
 }
@@ -1424,25 +1595,21 @@ std::shared_ptr<File> FileApi::inherited_stream(Va token, bool input) {
 
 std::vector<Va> FileApi::inheritable() const {
     std::lock_guard lock(impl_->mutex);
-    std::vector<Va> result;
-    for (auto& [token,handle] : impl_->handles)
-        if (!std::holds_alternative<Search>(handle) && (Impl::flags(handle) & 1)) result.push_back(token);
-    std::ranges::sort(result); // preserve token order for inheritance
-    return result;
+    return impl_->handles.inheritable();
 }
 
 std::optional<Transfer> FileApi::export_handle(Va token) {
     std::lock_guard lock(impl_->mutex);
-    const auto it = impl_->handles.find(token);
-    if (it == impl_->handles.end() || std::holds_alternative<Search>(it->second)) return std::nullopt;
+    auto* entry = impl_->handles.find(token);
+    if (!entry || std::holds_alternative<Search>(*entry)) return std::nullopt;
     Transfer out;
-    out.flags = Impl::flags(it->second);
-    if (const auto* section = std::get_if<SectionHandle>(&it->second)) {
+    out.flags = Impl::flags(*entry);
+    if (const auto* section = std::get_if<SectionHandle>(entry)) {
         out.access = section->rights;
         section->section->pass(impl_->files,out);
         return out;
     }
-    const auto& object = std::get<OpenFile>(it->second);
+    const auto& object = std::get<OpenFile>(*entry);
     out.kind = Transfer::Kind::file;
     out.access = object.access;
     Files::Passport passport;
@@ -1523,8 +1690,7 @@ void FileApi::request_stop() {
     impl_->changes.request_stop();
     impl_->ports.request_stop();
     std::lock_guard lock(impl_->mutex);
-    for (auto& [token, handle] : impl_->handles)
-        if (auto* file = std::get_if<OpenFile>(&handle)) file->file->cancel_locks();
+    impl_->handles.cancel_all_locks();
 }
 
 bool FileApi::supports(std::string_view name) { return !operation(name).empty(); }
@@ -1533,22 +1699,93 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
     const auto op = operation(name);
     if (op.empty()) return std::nullopt;
     try {
-        // These calls are already unambiguous. Keep the same table lock,
-        // transfer checks and completion path as on_file, without probing
-        // every other kind of kernel object on each block or directory row.
-        if (op == "ReadFile" || op == "WriteFile" || op == "SetFilePointerEx" || op == "GetFileInformationByHandleEx") {
+        // Snapshot handle metadata under the table lock, then release the lock
+        // before running synchronous disk I/O so multi-threaded callers (Go/Clang)
+        // never serialize unrelated handles behind a single file's syscalls.
+        if (op == "ReadFile" || op == "WriteFile") {
             const auto handle = call.arg(0);
-            if ((op == "ReadFile" || op == "WriteFile") &&
-                (handle < first_handle || handle >= handle_limit)) return std::nullopt;
+            if (handle < first_handle || handle >= handle_limit) return std::nullopt;
+            FilePtr file;
+            Dword access{};
+            CompletionPorts::Binding completion;
+            {
+                std::lock_guard lock(impl_->mutex);
+                auto& object = impl_->get<OpenFile>(handle);
+                file = object.file;
+                access = object.access;
+                completion = object.state->completion;
+            }
+            return transfer_file(Request{call,false}, *file, access, completion, op == "WriteFile",
+                                 impl_->ports, impl_->events);
+        }
+        if (op == "SetFilePointerEx") {
+            const auto handle = call.arg(0);
+            FilePtr file;
+            Dword mode{};
+            {
+                std::lock_guard lock(impl_->mutex);
+                auto& object = impl_->get<OpenFile>(handle);
+                file = object.file;
+                mode = object.mode;
+            }
+            const Request r{call,false};
+            if (r.arg(2)) check_range(call.memory, r.arg(2), 8, Write);
+            const auto distance = std::bit_cast<std::int64_t>(r.arg(1));
+            const auto origin = r.dword(3);
+            if (mode & 8) {
+                const auto base = origin == 1 ? file->seek(0, 1) : origin == 2 ? file->size() : 0;
+                if ((base + Va(distance)) % FileSpace::sector_size) throw FileError(87, "unaligned file pointer");
+            }
+            const auto pos = file->seek(distance, origin);
+            r.output(2, pos);
+            return 1;
+        }
+        if (op == "GetFileInformationByHandleEx") {
             std::lock_guard lock(impl_->mutex);
-            return impl_->on_file(op,Request{call,false},impl_->get<OpenFile>(handle));
+            return impl_->on_file(op,Request{call,false},impl_->get<OpenFile>(call.arg(0)));
         }
         if (op == "FindNextFile") {
             std::lock_guard lock(impl_->mutex);
             return impl_->search(op,Request{call,name.ends_with('W')});
         }
-        // Files synchronizes path lookups. Neither query needs the handle
-        // table, which may be busy with an unrelated synchronous transfer.
+        if (op == "FindFirstFile" || op == "FindFirstFileEx") {
+            const Request r{call,name.ends_with('W')};
+            const bool extended = op == "FindFirstFileEx";
+            if (extended && (r.dword(1) > 1 || r.dword(3) > 1 || (r.dword(5) & ~7u)))
+                throw FileError(87, "unsupported search flags");
+            auto entries = impl_->search(r.path(0));
+            write_info(call.memory, r.arg(extended ? 2 : 1), entries.front(),
+                       r.wide ? Layout::find_wide : Layout::find_ansi);
+            std::lock_guard lock(impl_->mutex);
+            return impl_->add(Search{std::move(entries)});
+        }
+        if (op == "CreateFile") {
+            const Request r{call,name.ends_with('W')};
+            const auto flags = inherit_flag(r,3);
+            Request::PathBuffer buffer;
+            const auto fname = r.path(0,buffer);
+            const auto disposition = r.dword(4), access = r.dword(1);
+            if (disposition == 5 && !(access & 0x50000000)) throw FileError(87, "truncation needs GENERIC_WRITE");
+            auto path = impl_->files.absolute(fname);
+            const auto options = r.dword(5);
+            if ((fname.ends_with(u'\\') || fname.ends_with(u'/')) && !(options & 0x02000000)) {
+                const bool folder = [&] {
+                    try { return bool(impl_->files.info(path).attributes & 0x10); }
+                    catch (const FileError& e) {
+                        if (e.code != 2 || disposition == 3 || disposition == 5) throw;
+                        return false;
+                    }
+                }();
+                throw FileError(folder ? 3 : 123, "name of a directory");
+            }
+            auto object = impl_->files.open(path, access, r.dword(2), disposition, options);
+            const bool may_create = disposition == 2 || disposition == 4;
+            call.error(may_create && object->existed() ? 183 : 0);
+            std::lock_guard lock(impl_->mutex);
+            return impl_->add_file(std::move(object),std::move(path),access,options,flags);
+        }
+        // Path, directory, time, and attribute operations do not touch the
+        // handle table; run them outside impl_->mutex.
         if (op == "GetFileAttributes" || op == "GetFileAttributesEx") {
             const Request r{call,name.ends_with('W')};
             Request::PathBuffer buffer;
@@ -1556,6 +1793,31 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
             if (r.dword(1) != 0) throw FileError(87, "invalid attribute info level");
             write_info(call.memory,r.arg(2),impl_->files.info(r.path(0,buffer)),Layout::attributes);
             return 1;
+        }
+        if (op == "GetFullPathName" || op == "GetCurrentDirectory" || op == "SetCurrentDirectory" ||
+            op == "GetLogicalDrives" || op == "GetLogicalDriveStrings" || op == "GetDriveType" ||
+            op == "GetDiskFreeSpace" || op == "GetDiskFreeSpaceEx" || op == "GetVolumePathName" ||
+            op == "GetCompressedFileSize" || op == "GetTempPath" || op == "GetTempPath2") {
+            return impl_->disk(op, Request{call,name.ends_with('W')});
+        }
+        if (op == "CreateDirectory" || op == "RemoveDirectory" || op == "DeleteFile" || op == "SetFileAttributes") {
+            const Request r{call,name.ends_with('W')};
+            if (op == "CreateDirectory") impl_->files.make_directory(r.path(0));
+            else if (op == "SetFileAttributes") impl_->files.set_attributes(r.path(0), r.dword(1));
+            else impl_->files.remove(r.path(0), op == "RemoveDirectory");
+            return 1;
+        }
+        if (op == "AreFileApisANSI") return impl_->ansi.load(std::memory_order_relaxed);
+        if (op == "SetFileApisToOEM" || op == "SetFileApisToANSI") {
+            impl_->ansi.store(op == "SetFileApisToANSI", std::memory_order_relaxed);
+            return 0;
+        }
+        if (op == "GetSystemTime" || op == "GetLocalTime" || op == "GetTimeZoneInformation" ||
+            op == "GetDynamicTimeZoneInformation" || op == "GetTimeZoneInformationForYear" ||
+            op == "SystemTimeToTzSpecificLocalTime" || op == "TzSpecificLocalTimeToSystemTime" ||
+            op.starts_with("FileTimeTo") || op == "SystemTimeToFileTime" || op == "DosDateTimeToFileTime" ||
+            op == "LocalFileTimeToFileTime" || op == "CompareFileTime") {
+            return convert_time(op, Request{call,name.ends_with('W')});
         }
         if (CompletionPorts::service(op) || (op == "CloseHandle" && CompletionPorts::owns(call.arg(0))))
             return impl_->ports.dispatch(op,call);
@@ -1598,9 +1860,9 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
         if (op == "NtQuerySection") {
             // (handle, class, buffer, length, returned). SectionBasicInformation:
             // base address, attributes (SEC_FILE or SEC_COMMIT) and size.
-            const auto it = impl_->handles.find(call.arg(0));
-            if (it == impl_->handles.end() || !std::holds_alternative<SectionHandle>(it->second)) return 0xc0000008u;
-            const auto& section = *std::get<SectionHandle>(it->second).section;
+            const auto* entry = impl_->handles.find(call.arg(0));
+            if (!entry || !std::holds_alternative<SectionHandle>(*entry)) return 0xc0000008u;
+            const auto& section = *std::get<SectionHandle>(*entry).section;
             if (Dword(call.arg(1)) == 1) {
                 if (Dword(call.arg(3)) < 64) return 0xc0000004u;
                 if (!section.layout()) return 0xc0000049u; // STATUS_SECTION_NOT_IMAGE

@@ -260,13 +260,15 @@ private:
             skipping_ = state_.unicode_skip;
             return;
         }
-        // Text-producing words.
-        static const std::map<std::string, char16_t> symbols{
-            {"tab", u'\t'}, {"line", 0x0b}, {"emdash", 0x2014}, {"endash", 0x2013}, {"emspace", u' '},
-            {"enspace", u' '}, {"qmspace", 0x2005}, {"bullet", 0x2022}, {"lquote", 0x2018},
-            {"rquote", 0x2019}, {"ldblquote", 0x201c}, {"rdblquote", 0x201d}, {"zwj", 0x200d},
-            {"zwnj", 0x200c}, {"ltrmark", 0x200e}, {"rtlmark", 0x200f}, {"cell", u'\t'}};
-        if (auto it = symbols.find(word); it != symbols.end()) {
+        // Text-producing words (sorted for binary search).
+        constexpr std::pair<std::string_view, char16_t> symbols[]{
+            {"bullet", 0x2022}, {"cell", u'\t'}, {"emdash", 0x2014}, {"emspace", u' '},
+            {"endash", 0x2013}, {"enspace", u' '}, {"ldblquote", 0x201c}, {"line", 0x0b},
+            {"lquote", 0x2018}, {"ltrmark", 0x200e}, {"qmspace", 0x2005}, {"rdblquote", 0x201d},
+            {"rquote", 0x2019}, {"rtlmark", 0x200f}, {"tab", u'\t'}, {"zwj", 0x200d},
+            {"zwnj", 0x200c}};
+        if (auto it = std::ranges::lower_bound(symbols, std::string_view(word), {}, &std::pair<std::string_view, char16_t>::first);
+            it != std::end(symbols) && it->first == word) {
             flush_bytes();
             if (skipping_ > 0) { --skipping_; return; }
             emit(it->second);
@@ -283,10 +285,11 @@ private:
             return;
         }
         if (state_.destination == Destination::Numbering) {
-            static const std::map<std::string, std::uint16_t> kinds{
-                {"pnlvlblt", 1}, {"pnlvlbody", 2}, {"pnlvlcont", 0}, {"pndec", 2}, {"pnlcltr", 3}, {"pnucltr", 4},
-                {"pnlcrm", 5}, {"pnucrm", 6}};
-            if (auto it = kinds.find(word); it != kinds.end()) list_.numbering = it->second;
+            constexpr std::pair<std::string_view, std::uint16_t> kinds[]{
+                {"pndec", 2}, {"pnlcltr", 3}, {"pnlcrm", 5}, {"pnlvlblt", 1}, {"pnlvlbody", 2},
+                {"pnlvlcont", 0}, {"pnucltr", 4}, {"pnucrm", 6}};
+            if (auto it = std::ranges::lower_bound(kinds, std::string_view(word), {}, &std::pair<std::string_view, std::uint16_t>::first);
+                it != std::end(kinds) && it->first == word) list_.numbering = it->second;
             else if (word == "pnstart") list_.numbering_start = std::uint16_t(value);
             else if (word == "pnindent") list_.numbering_tab = std::uint16_t(value);
             else if (word == "pntxtb") state_.destination = Destination::Before;
@@ -322,10 +325,11 @@ private:
             } else if (word == "fcharset") current_font_.charset = std::uint8_t(value);
             else if (word == "fnil" || word == "froman" || word == "fswiss" || word == "fmodern" ||
                      word == "fscript" || word == "fdecor" || word == "ftech" || word == "fbidi") {
-                static const std::map<std::string, std::uint8_t> families{
-                    {"fnil", 0x00}, {"froman", 0x10}, {"fswiss", 0x20}, {"fmodern", 0x30},
-                    {"fscript", 0x40}, {"fdecor", 0x50}, {"ftech", 0x00}, {"fbidi", 0x00}};
-                current_font_.pitch = std::uint8_t((current_font_.pitch & 0x0f) | families.at(word));
+                constexpr std::pair<std::string_view, std::uint8_t> families[]{
+                    {"fbidi", 0x00}, {"fdecor", 0x50}, {"fmodern", 0x30}, {"fnil", 0x00},
+                    {"froman", 0x10}, {"fscript", 0x40}, {"fswiss", 0x20}, {"ftech", 0x00}};
+                auto it = std::ranges::lower_bound(families, std::string_view(word), {}, &std::pair<std::string_view, std::uint8_t>::first);
+                current_font_.pitch = std::uint8_t((current_font_.pitch & 0x0f) | it->second);
             } else if (word == "fprq") current_font_.pitch = std::uint8_t((current_font_.pitch & 0xf0) | (value & 3));
             return;
         }

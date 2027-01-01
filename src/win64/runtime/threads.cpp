@@ -74,7 +74,7 @@ struct DirectWaiter {
 struct ThreadData {
     host::ThreadClock clock;
     int priority{};
-    Word ideal{64};
+    std::atomic<Word> ideal{64};
     std::u16string description;
     bool completed{};
     bool alerted{};
@@ -90,7 +90,8 @@ struct ThreadData {
     std::unique_ptr<Cpu> staged; // SetThreadContext image applied when the thread resumes
     std::shared_ptr<UserSync::Parker> parker; // inside a UserSync wait
     std::optional<Word> terminate; // pending TerminateThread exit code
-    Va entry{}, affinity{0xff};
+    Va entry{};
+    std::atomic<Va> affinity{0xff};
     std::vector<Va> arguments;
     struct Apc {
         Va callback;
@@ -848,6 +849,21 @@ struct ThreadApi::Impl final : UserSync::Blocking {
         return object;
     }
 
+    // Borrowed lookup while holding `mutex`: avoids shared_ptr refcount traffic
+    // on non-blocking operations that never release the lock.
+    Object* get_raw(Va handle, Word any = 0) {
+        if (handle == current_thread) return self_raw();
+        const auto& item = handles.at(handle);
+        if (any && !(item.access & any)) throw Failure{5};
+        return item.object.get();
+    }
+
+    Object* get_raw(Va handle, Kind kind, Word any = 0) {
+        auto* object = get_raw(handle, any);
+        if (object->kind != kind) throw Failure{invalid_handle};
+        return object;
+    }
+
     void cancel_timer(Object::Timer& timer) {
         alarms.erase({timer.due,timer.id});
         timer.due=time::Deadline::max();
@@ -1207,13 +1223,14 @@ struct ThreadApi::Impl final : UserSync::Blocking {
 
     Va processor_info(string_view name, Call& call) {
         const bool query = name.starts_with("Get");
-        const auto task = get(call.arg(0),Kind::Thread,query ? 0x840 : 0x20);
+        auto* task = get_raw(call.arg(0),Kind::Thread,query ? 0x840 : 0x20);
         const auto arg = call.arg(1);
-        const auto old = task->thread->ideal == 64 ? 0u : task->thread->ideal;
+        const auto cur_ideal = task->thread->ideal.load(std::memory_order_relaxed);
+        const auto old = cur_ideal == 64 ? 0u : cur_ideal;
         if (name == "SetThreadIdealProcessor") {
             if (Word(arg) == 64) return old; // MAXIMUM_PROCESSORS means query
             if (Word(arg) >= 8) throw Failure{invalid_parameter};
-            task->thread->ideal = Word(arg);
+            task->thread->ideal.store(Word(arg), std::memory_order_relaxed);
             return old;
         }
         // PROCESSOR_NUMBER and GROUP_AFFINITY use a single virtual group.
@@ -1225,17 +1242,17 @@ struct ThreadApi::Impl final : UserSync::Blocking {
                 const auto value = call.memory.read<Word>(arg);
                 if (value & ~0x70000u) throw Failure{invalid_parameter};
                 if (call.arg(2)) call.memory.write<Word>(call.arg(2),old<<16);
-                task->thread->ideal = value>>16;
+                task->thread->ideal.store(value>>16, std::memory_order_relaxed);
             }
         } else {
             using Affinity = std::array<Va,2>;
-            const Affinity previous{task->thread->affinity,0};
+            const Affinity previous{task->thread->affinity.load(std::memory_order_relaxed),0};
             if (query) call.memory.write(arg,previous);
             else {
                 const auto group = call.memory.read<Affinity>(arg);
                 if (!group[0] || group[0] > 0xff || group[1]) throw Failure{invalid_parameter};
                 if (call.arg(2)) call.memory.write(call.arg(2),previous);
-                task->thread->affinity = group[0];
+                task->thread->affinity.store(group[0], std::memory_order_relaxed);
             }
         }
         return 1;
@@ -1469,21 +1486,22 @@ struct ThreadApi::Impl final : UserSync::Blocking {
 
     // Release the threads that wait now, one for an automatic event, and
     // leave the event nonsignaled.
-    void pulse(const Handle& object) {
+    void pulse_raw(Object& object) {
         bool manual = false;
         {
-            StateLock access(*object);
-            auto& state = *object->state;
+            StateLock access(object);
+            auto& state = *object.state;
             state.count = 0;
             if (!state.waiting) return;
             ++state.pulses;
             manual = state.manual != 0;
             state.pulse_tokens = manual ? UINT32_MAX : std::min(state.waiting,state.pulse_tokens+1);
-            access.changed(*object);
+            access.changed(object);
         }
-        if (object->direct_count) object->wake_direct(manual ? UINT32_MAX : 1u);
-        if (object->waiters > object->direct_count) changed.notify_all();
+        if (object.direct_count) object.wake_direct(manual ? UINT32_MAX : 1u);
+        if (object.waiters > object.direct_count) changed.notify_all();
     }
+    void pulse(const Handle& object) { pulse_raw(*object); }
 
     // Generic rights stand for the rights of the object's type. An unknown
     // bit stays set, so that opening the object can refuse it.
@@ -1575,12 +1593,12 @@ struct ThreadApi::Impl final : UserSync::Blocking {
         return nullptr;
     }
 
-    void signal(const Handle& object, Word amount = 1, Memory* memory = nullptr, Va previous = 0) {
+    void signal_raw(Object& object, Word amount = 1, Memory* memory = nullptr, Va previous = 0) {
         Word wake_count = 1;
         {
-            StateLock access(*object);
-            auto& state = *object->state;
-            switch (object->kind) {
+            StateLock access(object);
+            auto& state = *object.state;
+            switch (object.kind) {
             case Kind::Event:
                 state.count = 1;
                 if (state.manual) wake_count = UINT32_MAX;
@@ -1593,7 +1611,7 @@ struct ThreadApi::Impl final : UserSync::Blocking {
                 wake_count = amount;
                 break;
             case Kind::Mutex:
-                if (!object->owned_by(identity())) throw Failure{288}; // ERROR_NOT_OWNER
+                if (!object.owned_by(identity())) throw Failure{288}; // ERROR_NOT_OWNER
                 if (--state.count) return;
                 state.owner = 0;
                 break;
@@ -1603,17 +1621,23 @@ struct ThreadApi::Impl final : UserSync::Blocking {
             case Kind::Opaque:
                 throw Failure{invalid_handle};
             }
-            access.changed(*object);
+            access.changed(object);
         }
-        if (object->direct_count) object->wake_direct(wake_count);
-        if (object->waiters > object->direct_count) changed.notify_all();
+        if (object.direct_count) object.wake_direct(wake_count);
+        if (object.waiters > object.direct_count) changed.notify_all();
     }
 
-    void reset(const Handle& event) {
-        if (!event->share) { event->own.count = 0; return; }
-        StateLock access(*event);
-        event->state->count = 0;
+    void signal(const Handle& object, Word amount = 1, Memory* memory = nullptr, Va previous = 0) {
+        signal_raw(*object, amount, memory, previous);
     }
+
+    void reset_raw(Object& event) {
+        if (!event.share) { event.own.count = 0; return; }
+        StateLock access(event);
+        event.state->count = 0;
+    }
+
+    void reset(const Handle& event) { reset_raw(*event); }
 
     void deliver(Lock& lock, Call& call, const Handle& task) {
         auto& td = *task->thread;
@@ -1881,31 +1905,45 @@ struct ThreadApi::Impl final : UserSync::Blocking {
     Va invoke_op(Lock& lock, ThreadOp op, string_view name, Call& call) {
         switch (op) {
         case ThreadOp::SetEvent:
-            signal(get(call.arg(0), Kind::Event, 2));
+            signal_raw(*get_raw(call.arg(0), Kind::Event, 2));
             return 1;
         case ThreadOp::ResetEvent:
-            reset(get(call.arg(0), Kind::Event, 2));
+            reset_raw(*get_raw(call.arg(0), Kind::Event, 2));
             return 1;
         case ThreadOp::PulseEvent:
-            pulse(get(call.arg(0), Kind::Event, 2));
+            pulse_raw(*get_raw(call.arg(0), Kind::Event, 2));
             return 1;
         case ThreadOp::ReleaseMutex:
-            signal(get(call.arg(0), Kind::Mutex)); // any handle of the owner will do
+            signal_raw(*get_raw(call.arg(0), Kind::Mutex)); // any handle of the owner will do
             return 1;
         case ThreadOp::ReleaseSemaphore:
-            signal(get(call.arg(0), Kind::Semaphore, 2), call.arg(1), &call.memory, call.arg(2));
+            signal_raw(*get_raw(call.arg(0), Kind::Semaphore, 2), call.arg(1), &call.memory, call.arg(2));
             return 1;
         case ThreadOp::WaitForSingleObject:
         case ThreadOp::WaitForSingleObjectEx:
         case ThreadOp::SignalObjectAndWait: {
             const auto index = op == ThreadOp::SignalObjectAndWait ? 1u : 0u;
-            const auto object = wait_handle(lock, call.arg(index));
+            const auto target_handle = call.arg(index);
             const Word milliseconds = call.arg(index + 1);
+            const bool alertable = (op != ThreadOp::WaitForSingleObject) && call.arg(index + 2);
+            // Zero-refcount fast path for already-signaled or non-blocking
+            // waits on local non-mutex handles (Go semasleep/event polls).
+            if (!index && !alertable && owns(target_handle)) {
+                auto* raw = get_raw(target_handle, synchronize);
+                if (!raw->share && raw->kind != Kind::External && raw->kind != Kind::Mutex) {
+                    if (raw->ready({})) {
+                        raw->acquire({}, 0);
+                        return 0;
+                    }
+                    if (!milliseconds) return wait_timeout;
+                }
+            }
+            const auto object = wait_handle(lock, target_handle);
             if (index) {
                 const auto token = call.arg(0);
-                signal(get(token, get(token)->kind == Kind::Mutex ? 1 : 2));
+                auto* sig = get_raw(token);
+                signal_raw(*get_raw(token, sig->kind == Kind::Mutex ? 1 : 2));
             }
-            const bool alertable = (op != ThreadOp::WaitForSingleObject) && call.arg(index + 2);
             if (!object->share && object->kind != Kind::External)
                 return wait_single(lock, object, milliseconds, alertable ? &call : nullptr);
             return wait_objects(lock, std::span(&object, 1), false, milliseconds, alertable ? &call : nullptr);
@@ -2000,9 +2038,9 @@ struct ThreadApi::Impl final : UserSync::Blocking {
         case ThreadOp::OpenThread:
             return open_thread(call);
         case ThreadOp::GetThreadId:
-            return get(call.arg(0), Kind::Thread, 0x840)->id.load(std::memory_order_relaxed);
+            return get_raw(call.arg(0), Kind::Thread, 0x840)->id.load(std::memory_order_relaxed);
         case ThreadOp::GetProcessIdOfThread:
-            get(call.arg(0), Kind::Thread, 0x840);
+            get_raw(call.arg(0), Kind::Thread, 0x840);
             return call.process_id();
         case ThreadOp::GetThreadDescription:
         case ThreadOp::SetThreadDescription:
@@ -2014,7 +2052,7 @@ struct ThreadApi::Impl final : UserSync::Blocking {
         case ThreadOp::SetThreadGroupAffinity:
             return processor_info(name, call);
         case ThreadOp::GetThreadTimes: {
-            const auto time = get(call.arg(0),Kind::Thread,0x840)->thread->clock.sample();
+            const auto time = get_raw(call.arg(0),Kind::Thread,0x840)->thread->clock.sample();
             for (unsigned i=1;i<=4;++i) if (!call.arg(i)) throw Failure{998};
             call.memory.write(call.arg(1),time.created);
             call.memory.write(call.arg(2),time.exited);
@@ -2023,9 +2061,9 @@ struct ThreadApi::Impl final : UserSync::Blocking {
             return 1;
         }
         case ThreadOp::GetThreadPriority:
-            return static_cast<Word>(get(call.arg(0),Kind::Thread,0x840)->thread->priority);
+            return static_cast<Word>(get_raw(call.arg(0),Kind::Thread,0x840)->thread->priority);
         case ThreadOp::SetThreadPriority: {
-            const auto task=get(call.arg(0),Kind::Thread,0x420);
+            auto* task=get_raw(call.arg(0),Kind::Thread,0x420);
             const auto priority=static_cast<int>(call.arg(1));
             if ((priority < -2 || priority > 2) && priority!=-15 && priority!=15)
                 throw Failure{invalid_parameter};
@@ -2034,17 +2072,17 @@ struct ThreadApi::Impl final : UserSync::Blocking {
             return 1;
         }
         case ThreadOp::GetExitCodeThread: {
-            const auto object = get(call.arg(0), Kind::Thread, 0x840);
+            auto* object = get_raw(call.arg(0), Kind::Thread, 0x840);
             call.memory.write(call.arg(1), object->exit_code);
             return 1;
         }
         case ThreadOp::SetThreadAffinityMask: {
             // Maintain the guest mask without changing the Mac's scheduling
             // policy. Darwin is free to migrate the native worker.
-            const auto task = get(call.arg(0), Kind::Thread, 0x420);
+            auto* task = get_raw(call.arg(0), Kind::Thread, 0x420);
             const auto mask = call.arg(1);
             if (!mask || (mask & ~Va{0xff})) throw Failure{invalid_parameter};
-            return std::exchange(task->thread->affinity, mask);
+            return task->thread->affinity.exchange(mask, std::memory_order_relaxed);
         }
         case ThreadOp::SetWaitableTimer:
         case ThreadOp::SetWaitableTimerEx:
@@ -2098,12 +2136,18 @@ bool ThreadApi::has_live_thread(unsigned id) const {
 }
 
 unsigned ThreadApi::virtual_processor(unsigned current) {
+    const auto compute = [current](const Object& task) noexcept -> unsigned {
+        const auto& td = *task.thread;
+        const auto ideal = td.ideal.load(std::memory_order_relaxed);
+        const auto affinity = td.affinity.load(std::memory_order_relaxed);
+        if (ideal < 8 && (affinity & (Va{1} << ideal))) return ideal;
+        if (current < 8 && (affinity & (Va{1} << current))) return current;
+        return static_cast<unsigned>(std::countr_zero(affinity));
+    };
+    const auto& sc = self_cache();
+    if (sc.instance == impl_->instance_id && sc.task) return compute(*sc.task);
     Lock lock(impl_->mutex);
-    const auto* task = impl_->self_raw();
-    const auto& td = *task->thread;
-    if (td.ideal < 8 && (td.affinity & (Va{1} << td.ideal))) return td.ideal;
-    if (current < 8 && (td.affinity & (Va{1} << current))) return current;
-    return std::countr_zero(td.affinity);
+    return compute(*impl_->self_raw());
 }
 
 ObjectNames& ThreadApi::object_names() { return impl_->names; }

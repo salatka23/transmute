@@ -251,6 +251,10 @@ public:
     // The implementation behind a guest interface pointer, if it is ours.
     template<class T> std::shared_ptr<T> as(Va pointer) const { return std::dynamic_pointer_cast<T>(share(pointer)); }
 
+    template<class T> const T* find_state() const {
+        auto it = states_.find(&typeid(T));
+        return it == states_.end() ? nullptr : static_cast<const T*>(it->second.get());
+    }
     template<class T> T& state() {
         auto& slot = states_[&typeid(T)];
         if (!slot) slot = std::make_unique<T>();

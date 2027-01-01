@@ -65,7 +65,7 @@ void with_target(Gui& gui, Graphics& g, const std::function<void(const Target&)>
         return;
     }
     const bool found = gui.with_dc(g.dc, [&](const gdi::Target& dc, gdi::Bitmaps& bitmaps) {
-        const auto area = dc.surface->area();
+        const auto area = dc.target_area();
         const auto base = g.base;
         std::vector<Rect> limits;
         // The clip of a memory DC stays what it was, but a window's visible

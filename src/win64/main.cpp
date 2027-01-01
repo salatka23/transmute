@@ -2,6 +2,7 @@
 #include "win64/host/darwin/process.hpp"
 #include "win64/host/darwin/time_zone.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <fstream>
@@ -236,7 +237,7 @@ class Profile {
     std::uint64_t start_{Profiler::now()};
     std::optional<std::uint32_t> code_;
     Counters counters_;
-    std::uint64_t workers_{};
+    std::uint64_t workers_{}, stop_ns_{};
 
 public:
     explicit Profile(const std::string& path) {
@@ -252,6 +253,7 @@ public:
         code_ = code;
         counters_ = counters;
         workers_ = runtime.statistics().workers;
+        stop_ns_ = profiler.teardown.ns; // without the span that is open now
     }
 
     ~Profile() {
@@ -274,7 +276,13 @@ public:
         group("phases",{{"runtime_ctor_ns",p.runtime_ctor.ns}, {"load_ns",p.load.ns - p.dll_init.ns},
                         {"dll_init_ns",p.dll_init.ns}, {"cache_load_ns",p.cache_load.ns}, {"run_ns",p.run.ns},
                         {"cache_save_ns",p.cache_save.ns}, {"teardown_ns",p.teardown.ns}});
-        group("translation",{{"decode_lower_ns",c.decode_lower_ns}, {"publish_ns",c.publish_ns},
+        // Runtime::run() stops and joins the workers and detaches the DLLs.
+        // The rest is the report and the way out of the process.
+        group("teardown",{{"stop_ns",stop_ns_}, {"exit_ns",p.teardown.ns - stop_ns_}});
+        // preload + lower = decode_lower: blocks from a store and new ones.
+        const auto restored = std::min<std::uint64_t>(p.restore_ns,c.decode_lower_ns);
+        group("translation",{{"preload_ns",restored}, {"lower_ns",c.decode_lower_ns - restored},
+                             {"decode_lower_ns",c.decode_lower_ns}, {"publish_ns",c.publish_ns},
                              {"arena_publishes",c.arena_publishes}, {"slab_recycles",c.slab_recycles},
                              {"guest_code_bytes",c.guest_code_bytes}, {"host_code_bytes",c.code_bytes}});
         group("hub_exits",{{"exit_untranslated",c.exit_untranslated}, {"exit_slot_conflict",c.exit_slot_conflict},

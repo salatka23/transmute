@@ -253,12 +253,14 @@ struct Source {
 
 // Guest registers map to host registers as in regs.hpp. Inside a block:
 //   x0, x1, x9, x10, x16, x17  scratch. x1 has a guest address during its access.
-//   x11, x12, x13              host addresses of checked stack or structure ranges
+//   x11                        checked stack or structure range
+//   x12, x13                   R14/R15, or extra ranges in the ten-pin layout
 //   x13                        guard_window instead, in code that uses it
-//   x14, x15                   Frame::flat_table and flat_base
-//   x21..x24                   operands that Held refers to
+//   x14, x15                   flat_table (or a held operand) and flat_base
+//   x21..x24                   R10..R13, or held operands in the ten-pin layout
 //   v0..v7, v16..v18           scratch
-//   v19..v31                   guest vectors
+//   v8..v15                    linked XMM homes
+//   v19..v31                   cached vectors
 // The emitters in integer.cpp use x9..x15 and x21..x24 freely. Before one runs,
 // detach() empties all of those.
 class Emitter final : public IntegerCode {
@@ -293,15 +295,16 @@ public:
         // lasts beyond one instruction. So if every single instruction fits,
         // any block does. Such code has no guarded accesses either, whose
         // positions have just 16 bits.
-        bool try_loop = true;
+        bool try_loop = true, try_extended = linked && !carefully;
         for (careful = carefully;;) {
             guard_mode = careful && guard == Guard::On ? Guard::Avoid : guard;
             reset();
             try {
-                return lower_block(try_loop);
+                return lower_block(try_loop,try_extended);
             } catch (const Retry&) {
                 if (careful) throw std::logic_error("A64 block does not fit");
-                if (linked && loop_head) try_loop = false;
+                if (extended) try_extended = false;
+                else if (linked && loop_head) try_loop = false;
                 else careful = true;
             }
         }
@@ -382,7 +385,7 @@ private:
         Flags flags;
         U locks{};                    // vector registers with values that Cpu does not have at the start
         U opened{}, untested{};       // host registers of the windows opened since the start
-        bool save_nzcv{}, save_flat{}, save_guard{};
+        bool save_nzcv{}, save_flat{}, save_guard{}, spare_used{};
         U save_windows{};
         std::size_t first_fault{}, fault_count{};
     };
@@ -431,10 +434,18 @@ private:
     std::size_t next_flags{}; // next instruction that observes or replaces status
     bool keep{};      // and some of them are older
     U spare_locks{}, spares_used{};
-    std::array<U,regs::pinned_count> pins{};
+    // A block that needs the fixed-register integer emitters can borrow
+    // the extension registers for the duration of this block. Common ALU,
+    // branch, load/store and vector blocks address their homes directly.
+    std::array<U,regs::chain_pins> pins{};
+    static constexpr U base_pins = (1u << regs::pinned_count) - 1;
+    static constexpr U all_pins = (1u << regs::chain_pins) - 1;
+    U resident{};
+    bool extended{}, xmm_live{};
+    bool pinned(U g) const { return g < pins.size() && (resident & (1u << g)); }
     std::array<U,4> spares{};
     U overwritten{};
-    std::array<std::size_t,regs::pinned_count> first_write{};
+    std::array<std::size_t,regs::chain_pins> first_write{};
 
     std::array<Window,3> windows{}; // in x11, x12 and x13
     struct WindowEntry {
@@ -499,7 +510,9 @@ private:
         spare_locks = spares_used = 0;
         pins_read = pins_written = 0;
         overwritten = 0;
-        for (U g = 0; g < pins.size(); ++g) pins[g] = regs::pin(g);
+        for (U g = 0; g < pins.size(); ++g) pins[g] = regs::chain_pin(g);
+        resident = base_pins;
+        extended = xmm_live = false;
         spares = {lhs,rhs,result,aux};
         windows = {};
         window_entries.clear();
@@ -691,7 +704,7 @@ private:
 
     void emit_fault(const Snapshot& s) {
         if (s.transfer_frame) pop_frame();
-        if (s.fp_replay) replay_pins(false);
+        if (s.fp_replay) finish_replay();
         flags = s.flags;
         live = Nzcv::None; // the failing access need not have the hot tail's NZCV
         const bool settled = !linked && (flags.count ? settle_inline() : flags.settled);
@@ -700,6 +713,7 @@ private:
         store_rip(s.rip);
         if (linked) {
             refund(s.retired);
+            shared_pins();
             leave_chain(offsetof(ChainContext,leave));
             return;
         }
@@ -781,6 +795,12 @@ private:
     }
     // Reserve a spare register until the end of the instruction.
     U spare() {
+        if (extended) {
+            if ((spare_locks & (1u << 14)) || held_in(14)) throw Retry{};
+            spare_locks |= 1u << 14;
+            spares_used |= 1u << 14;
+            return 14;
+        }
         for (U r : spares) {
             if ((spare_locks & (1u << r)) || held_in(r)) continue;
             spare_locks |= 1u << r;
@@ -887,7 +907,13 @@ private:
         const bool subtract = !logical(h.op) && h.op != Op::Add && h.op != Op::Inc;
         const bool unit = !logical(h.op) && right.immediate && (right.value & 15) == 1;
         emit_status_bits(*this,cpu,frame,value,subtract,unit,step ? std::optional(9u) : std::nullopt);
-        if (!unit && !logical(h.op) && (!right.immediate || (right.value & 15))) {
+        if (right.immediate && !logical(h.op) && (right.value & 15) == 8) {
+            // At a half-nibble step, AF is exactly bit 3 of a difference,
+            // or its inverse for a sum. Common in stack adjustments.
+            if (subtract) lsr(17,value,3);
+            else rr(0x2a600000 | (3 << 10),17,zr,value);
+            insert(9,17,1,4);
+        } else if (!unit && !logical(h.op) && (!right.immediate || (right.value & 15))) {
             U left = h.lhs;
             if (!compare) arithmetic(h.op != Op::Add && h.op != Op::Inc,left = 16,value,right,false,false);
             rr(0x4a000000,17,left,value,false);
@@ -910,7 +936,10 @@ private:
             else rr(h.op == Op::Add ? 0x4b000000 : 0x0b000000,left = 16,value,right,wide);
         }
         if (steps(h.op)) imm(right = 17,1);
+        // The narrow status sequence uses x12 for parity.
+        if (extended) mov(0,12);
         inline_status(h.op,h.bits,left,right,value);
+        if (extended) mov(12,0);
         live = nzcv_for(h.op);
         close_windows(1u << 11 | 1u << 12);
     }
@@ -988,7 +1017,7 @@ private:
             live = kind;
         } else hold(h,kind);
     }
-    // Free x21..x24. NZCV stays.
+    // Free the held operands. NZCV stays.
     void spill_flags() {
         if (!flags.count) return;
         close_group(); // its cold code can skip what follows
@@ -997,6 +1026,10 @@ private:
     }
     // Do so if fewer than `wanted` of them are free.
     void make_room(unsigned wanted) {
+        if (extended) {
+            if (held_in(14)) spill_flags();
+            return;
+        }
         for (U r : spares) wanted += held_in(r);
         if (wanted > 4) spill_flags();
     }
@@ -1216,13 +1249,53 @@ private:
 
     // ---- guest registers ----
 
+    // The local loop borrows x23/x24 for its counter and floor. Guarded
+    // memory borrows x13. Save just those pins, once outside the loop.
+    void chain_layout(bool try_extended, bool try_loop) {
+        const auto& last = block.back();
+        const bool fixed = careful || !std::ranges::all_of(block,keeps_windows);
+        // IntegerCode borrows GPRs, but its pure helpers preserve the
+        // vector homes. Only Cpu helpers and detached SIMD need them
+        // synchronized. Exact FP replay does so on its own cold edge.
+        xmm_live = !fixed || std::ranges::none_of(block,[](const Decoded& d) {
+            return d.op == Op::Div || d.op == Op::Idiv || d.op == Op::X87 || d.op == Op::Simd;
+        });
+        extended = try_extended && !fixed && !std::ranges::any_of(block,[](const Decoded& d) {
+            // Fixed-register NEON sequences and exact FP replay use the
+            // ten-pin ABI for their explicit GPR operands.
+            return d.op == Op::Simd && ((d.src.kind == Kind::Reg && !regs::pinned(d.src.reg)) ||
+                                        (d.dst.kind == Kind::Reg && !regs::pinned(d.dst.reg)));
+        });
+        if (extended) {
+            resident = all_pins;
+            if (guard_mode == Guard::On && std::ranges::any_of(block,[](const Decoded& d) {
+                return d.op != Op::Lea && (d.dst.kind == Kind::Mem || d.src.kind == Kind::Mem ||
+                    d.op == Op::Push || d.op == Op::Pop || d.op == Op::Leave || d.op == Op::Call || d.op == Op::Ret);
+            })) resident &= ~(1u << 15);
+            if (try_loop && !guest && link_options().direct &&
+                (last.op == Op::Jmp || last.op == Op::Jcc) && last.dst.kind == Kind::Imm &&
+                last.dst.imm == block.front().rip) resident &= ~(3u << 12);
+        }
+        shared_pins(true);
+    }
+    void xmm_pins(bool save) {
+        for (U h = 0; h < regs::xmm_pins; h += 2) {
+            const U v = regs::first_xmm + h;
+            if (save) stp_q(v,v + 1,cpu,half_at(h));
+            else ldp_q(v,v + 1,cpu,half_at(h));
+        }
+    }
+    void shared_pins(bool save = false) {
+        if (resident != all_pins) transfer_pins(all_pins & ~resident,save);
+        if (!xmm_live) xmm_pins(save);
+    }
     // A standalone block need not carry the full dispatcher's register
     // assignment. In straight-line code the memory stubs preserve unused
     // caller-saved pins too. Borrow those before saving more pairs on SP.
     // Fixed-register integer emitters and FP replay keep the full ABI.
     void choose_pins() {
         U used = 0, defined = 0;
-        const auto note = [&](U g) { if (regs::pinned(g)) used |= 1u << g; };
+        const auto note = [&](U g) { if (g < pins.size()) used |= 1u << g; };
         for (const auto& d : block) {
             if (!keeps_windows(d)) return;
             if (d.op == Op::Push || d.op == Op::Pop || d.op == Op::Call || d.op == Op::Ret || d.op == Op::Leave)
@@ -1235,7 +1308,7 @@ private:
                 } else if (o->kind == Kind::Reg) {
                     // emit_neon can name this pin directly.
                     if (d.op == Op::Simd && o->reg >= regs::caller_saved_pins) return;
-                    if (o == &d.dst && o->width >= 32 && regs::pinned(o->reg) && !(used & (1u << o->reg)) &&
+                    if (o == &d.dst && o->width >= 32 && o->reg < pins.size() && !(used & (1u << o->reg)) &&
                         (d.op == Op::Mov || d.op == Op::Movzx || d.op == Op::Movsx || d.op == Op::Lea ||
                          d.op == Op::Movbe || d.op == Op::Simd)) {
                         defined |= 1u << o->reg;
@@ -1253,7 +1326,11 @@ private:
             return r;
         };
         for (U g = regs::caller_saved_pins; free && g < pins.size(); ++g)
-            if (used & (1u << g)) pins[g] = take();
+            if (used & (1u << g)) {
+                pins[g] = take();
+                resident |= 1u << g;
+            }
+        overwritten &= resident;
         if (std::popcount(free) >= 2) {
             cpu = take();
             frame = take();
@@ -1261,7 +1338,7 @@ private:
         for (auto& r : spares) if (free) r = take();
     }
     U guest_reg(U g, U scratch) {
-        if (!regs::pinned(g)) {
+        if (!pinned(g)) {
             load(scratch,cpu,reg(g));
             return scratch;
         }
@@ -1284,13 +1361,13 @@ private:
     // Where to compute the next value of a guest register. The caller then
     // passes it to wrote(), with what was added if that is constant.
     U target(U g, U scratch) {
-        if (!regs::pinned(g)) return scratch;
+        if (!pinned(g)) return scratch;
         if (keep) protect(pins[g]);
         pins_written |= 1u << g;
         return pins[g];
     }
     void wrote(U g, U value, std::optional<std::int64_t> added = {}, const Decoded* lea = nullptr) {
-        if (!regs::pinned(g)) store(value,cpu,reg(g));
+        if (!pinned(g)) store(value,cpu,reg(g));
         changed(g,added,lea);
     }
     void changed(U g, std::optional<std::int64_t> added = {}, const Decoded* lea = nullptr) {
@@ -1324,7 +1401,7 @@ private:
             return wrote(o.reg,next);
         }
         U next = target(o.reg,9);
-        if (o.width == 64 && !regs::pinned(o.reg)) next = value;
+        if (o.width == 64 && !pinned(o.reg)) next = value;
         mov(next,value,o.width == 64);
         wrote(o.reg,next);
     }
@@ -1464,9 +1541,13 @@ private:
         }
     }
 
+    // A later instruction may borrow x14 even when the first access of
+    // the loop did not. The back edge must never reuse it as a table.
+    bool transient_table() const { return extended && (loop_head || (spares_used & (1u << 14))); }
     void flat() {
         static_assert(offsetof(Frame,flat_table) == offsetof(Frame,flat_base) + 8);
-        if (!flat_ready) ldp(15,14,frame,offsetof(Frame,flat_base));
+        if (transient_table()) ldp(15,17,frame,offsetof(Frame,flat_base));
+        else if (!flat_ready) ldp(15,14,frame,offsetof(Frame,flat_base));
         flat_ready = true;
     }
     // Reads for update need the table, which tells whether the write may fault.
@@ -1498,7 +1579,8 @@ private:
     void check_page(U address, unsigned rights, Sites& slow) {
         flat();
         extract(16,address,34,12);
-        emit(0x38606800u | (16u << 16) | (14u << 5) | 16);  // LDRB w16,[x14,x16]
+        const U table = transient_table() ? 17 : 14;
+        emit(0x38606800u | (16u << 16) | (table << 5) | 16); // LDRB w16,[table,x16]
         if (rights & writes) slow.add(branch_bit(16,1,false));
         if (rights & reads) slow.add(branch_bit(16,0,false));
     }
@@ -1579,7 +1661,7 @@ private:
         // cannot make a rejected access succeed. Keep the alignment phase.
         if (lo > 0 && lo <= 32 && !(lo & (align - 1)) && hi <= static_cast<std::int64_t>(page_size)) lo = 0;
 
-        const unsigned slots = guard_mode == Guard::On ? guard_base - window_register : windows.size();
+        const unsigned slots = extended ? 1 : guard_mode == Guard::On ? guard_base - window_register : windows.size();
         unsigned chosen = slots - 1;
         for (unsigned i = slots; i-- > 0;) {
             if (!windows[i].open) {
@@ -1720,6 +1802,10 @@ private:
             return at_register({m.base,m.index,m.scale},m.disp,bytes,rights,align);
         address(d,o,1);
         Access a{bytes,false,0,0,1,false,0,m.disp,guards(rights)};
+        // A 32-bit effective address is already bounded. Unaligned reads
+        // may fault and restart, stores still need the single-page proof.
+        if (a.guarded && m.addr32 && !m.segmented() && align == 1 && (rights == reads || bytes == 1))
+            a.constant = true;
         if (m.base == no_reg && m.index == no_reg && !m.segmented()) {
             auto at = static_cast<Va>(m.disp) + (m.rip_relative ? d.next : 0);
             if (m.addr32) at = static_cast<std::uint32_t>(at);
@@ -1832,6 +1918,12 @@ private:
     };
     bool transfer(const Decoded& d, Transfer& t) const {
         if (d.lock) return false;
+        // A trailing RET is one more stack read. Only retire its POP
+        // predecessors here: canonicality still precedes committing RET.
+        if (d.op == Op::Ret) {
+            t = {Rsp,10,8,reads,0,8,false,true};
+            return true;
+        }
         const bool stack = d.op == Op::Push || d.op == Op::Pop;
         if (!stack && d.op != Op::Mov && d.op != Op::Movsx && d.op != Op::Movzx) return false;
         const bool store = stack ? d.op == Op::Push : d.dst.kind == Kind::Mem;
@@ -1879,17 +1971,26 @@ private:
             if (!covers(w,t.base,at,t.bytes,t.rights,align(t))) break;
         }
         if (n < 2) return false;
-        if (first.step) protect(regs::pin(Rsp));
+        const bool returning = block[retired + n - 1].op == Op::Ret;
+        if (returning) {
+            leave_state(false);
+            if (!w.open) return false;
+        } else if (first.step) protect(regs::pin(Rsp));
         const auto at = [&](std::size_t i) {
             return static_cast<U>(run[i].disp + static_cast<std::int64_t>(i) * first.step - w.lo);
         };
         for (std::size_t i = 0; i < n; ++i) {
             const auto& insn = block[retired + i];
-            const auto reg = run[i].rights == reads || first.step ? insn.dst.reg : insn.src.reg;
-            (run[i].rights == reads ? pins_written : pins_read) |= 1u << reg;
-            if (run[i].rights == reads) changed(reg);
+            if (insn.op != Op::Ret) {
+                const auto reg = run[i].rights == reads || first.step ? insn.dst.reg : insn.src.reg;
+                (run[i].rights == reads ? pins_written : pins_read) |= 1u << reg;
+                if (run[i].rights == reads) changed(reg);
+            }
             run[i].fault = snapshots.size();
-            snapshots.push_back({flags,save_halves(),insn.rip,retired + i});
+            // The checked transfer may have its own temporary call
+            // frame. Keep its failure distinct from a later target fault
+            // at the same RET. The cold emitter sets the final frame bit.
+            snapshots.push_back({flags,save_halves(),insn.rip,retired + i,false,true});
         }
         Sites miss;
         check(a,first.rights,align(first),miss);
@@ -1925,7 +2026,7 @@ private:
                 (t.sign ? t.wide ? 0x00400000u : 0x00800000u : 0u);
             host_access(word,t.pin,current,unused);
         }
-        if (first.step) add_to(Rsp,static_cast<int>(n) * first.step);
+        if (first.step) add_to(Rsp,static_cast<int>(n - returning) * first.step);
         const auto back = mark();
         cold([=,this] {
             bind(miss);
@@ -1953,12 +2054,16 @@ private:
                     fault(t.fault);
                     if (t.sign) extend(t.pin,0,t.bytes * 8,0,true,t.wide);
                     else if (t.rights == reads) mov(t.pin,0);
-                    if (t.step) offset(regs::pin(Rsp),regs::pin(Rsp),t.step);
+                    if (t.step && (!returning || i + 1 < n)) offset(regs::pin(Rsp),regs::pin(Rsp),t.step);
                 }
             });
             jump_back(back);
         });
         retired += n - 1;
+        if (returning) {
+            current_rip = block[retired].rip;
+            return_to(block[retired]);
+        }
         return true;
     }
 
@@ -2038,6 +2143,23 @@ private:
     // ---- guest vectors ----
 
     static constexpr U scratch_at = offsetof(Frame,vector_scratch);
+    bool in_xmm(U h) const { return xmm_live && h < regs::xmm_pins; }
+    // A rename may outlive the next write to a home (or swap two homes).
+    // Only the ordinary cache registers can own such aliases. Read-only
+    // consumers can take a home directly until the end of the instruction.
+    void load_half_value(U v, U h) {
+        if (in_xmm(h)) mov_v(v,regs::first_xmm + h);
+        else mem(0x3dc00000,v,cpu,half_at(h),16);
+    }
+    void commit_xmm(U h, const Half& x) {
+        const U home = regs::first_xmm + h;
+        if (x.dirty) {
+            if (x.state == Half::Register) mov_v(home,x.reg);
+            else if (x.low_bytes) return mov_v(home,x.low);
+            else zero_v(home);
+        }
+        if (x.low_bytes && (x.dirty || x.low_dirty)) insert_low(home,x.low,x.low_bytes);
+    }
     static U half_at(U h) { return h < 16 ? offsetof(Cpu,xmm) + 16 * h : offsetof(Cpu,ymm_hi) + 16 * (h - 16); }
 
     bool vector_locked(U v) const { return ((vector_locks | loop_locks | (group ? group->locks : 0)) >> v) & 1; }
@@ -2138,6 +2260,10 @@ private:
         for (; dirty; dirty &= dirty - 1) {
             const auto h = static_cast<U>(std::countr_zero(dirty));
             const auto& x = hs[h];
+            if (in_xmm(h)) {
+                commit_xmm(h,x);
+                continue;
+            }
             if (!x.dirty) {
                 if (x.low_dirty) mem(x.low_bytes == 4 ? 0xbd000000 : 0xfd000000,x.low,cpu,half_at(h),x.low_bytes);
             } else if (x.state == Half::Register && x.low_bytes) {
@@ -2174,6 +2300,11 @@ private:
         referenced = 0;
     }
 
+    U vector_input(U h) {
+        const auto& x = halves[h];
+        if (in_xmm(h) && x.state == Half::Memory && !x.low_bytes) return regs::first_xmm + h;
+        return vread(h);
+    }
     // The register with all 128 bits.
     U vread(U h) {
         const Half x = halves[h];
@@ -2186,7 +2317,7 @@ private:
         if (x.state == Half::Register) touch(x.reg);
         if (x.low_bytes) touch(x.low);
         const U v = in_place ? x.reg : valloc();
-        if (x.state == Half::Memory) mem(0x3dc00000,v,cpu,half_at(h),16);
+        if (x.state == Half::Memory) load_half_value(v,h);
         else if (x.state == Half::Zero) zero_v(v);
         else mov_v(v,x.reg);
         if (x.low_bytes) insert_low(v,x.low,x.low_bytes);
@@ -2214,6 +2345,7 @@ private:
         if (x.low_bytes >= bytes) return touch(x.low);
         if (x.low_bytes || x.state == Half::Zero) return vread(h);
         if (x.state == Half::Register) return touch(x.reg);
+        if (in_xmm(h)) return regs::first_xmm + h;
         const U v = valloc();
         mem(bytes == 8 ? 0xfd400000 : 0xbd400000,v,cpu,half_at(h),bytes);
         set_half(h,{Half::Memory,0,static_cast<std::uint8_t>(v),static_cast<std::uint8_t>(bytes),false,false});
@@ -2246,7 +2378,7 @@ private:
         for (U h = 0; h < 32; ++h) {
             if (half_at(h) != offset) continue;
             if (halves[h].state == Half::Zero && !halves[h].low_bytes) zero_v(v);
-            else mov_v(v,vread(h));
+            else mov_v(v,vector_input(h));
             return true;
         }
         return false;
@@ -2560,6 +2692,8 @@ private:
     // update. Commit the assignment after the FPSR test. On exact replay
     // it must run at its original position, between the two possible faults.
     bool delay_assignment(const Decoded& d) {
+        if (extended && (!regs::pinned(d.dst.reg) ||
+            (d.src.kind == Kind::Reg && !regs::pinned(d.src.reg)) || d.src.kind == Kind::Mem)) return false;
         if (group->delayed || d.lock || !in_pin(d.dst) || d.dst.width < 32 ||
             (d.op != Op::Lea && (d.op != Op::Mov || (d.src.kind != Kind::Imm && !in_pin(d.src)))) ||
             retired + 1 == block.size()) return false;
@@ -2590,6 +2724,7 @@ private:
         g.fault_count = group_faults.size() - g.first_fault;
         g.save_nzcv = live != Nzcv::None && !simd_touches_flags(block[g.last]);
         g.save_flat = flat_ready;
+        g.spare_used = (spares_used & (1u << 14)) != 0;
         g.save_guard = guard_ready;
         for (U i = 0; i < windows.size(); ++i)
             if (windows[i].open && !(g.opened & (1u << (window_register + i)))) g.save_windows |= 1u << i;
@@ -2666,15 +2801,31 @@ private:
         }
     }
 
+    void finish_replay() {
+        replay_pins(false);
+        if (xmm_live) xmm_pins(false);
+        if (extended) {
+            ldp(12,13,cpu,reg(14));
+            load(14,frame,offsetof(Frame,saved) + 8);
+        }
+    }
     void run_exactly(const Group& g, const Halves& end) {
         // The exact path uses cpu_call, which saves every pin to Cpu. Fill
         // only the missing ones here, leaving the hot wrapper out of it.
         replay_pins(true);
-        if (!linked) transfer_pins(~(pins_read | pins_written),false);
+        if (!linked) transfer_pins(base_pins & ~(pins_read | pins_written),false);
         if (g.save_nzcv) read_nzcv(9);
         if (g.save_windows & 3) stp(11,12,frame,offsetof(Frame,saved));
         if ((g.save_windows & 4) || g.save_nzcv) stp(13,9,frame,offsetof(Frame,saved) + 16);
         write_back(g.start);
+        if (xmm_live) xmm_pins(true);
+        if (extended) {
+            // Exact FP uses x12..x15 as temporaries and the old Cpu ABI.
+            // A guarded block already has R15 in Cpu.
+            if (pinned(15)) stp(12,13,cpu,reg(14));
+            else store(12,cpu,reg(14));
+            store(14,frame,offsetof(Frame,saved) + 8);
+        }
         default_environment([&] {
             for (auto i = g.first; i <= g.last; ++i) {
                 const auto& d = block[i];
@@ -2683,7 +2834,7 @@ private:
                     assignment(d);
                     continue;
                 }
-                snapshots.push_back({g.flags,{},d.rip,i,!linked});
+                snapshots.push_back({g.flags,{},d.rip,i,true});
                 const auto s = snapshots.size() - 1;
                 if (d.src.kind == Kind::Mem) {
                     address(d,d.src,1);
@@ -2693,11 +2844,12 @@ private:
                 if (neon_fp(d)) {
                     store_rip(d.rip);
                     emit_neon_fp(*this,d,cpu,frame);
+                    if (extended) ldp(12,13,cpu,reg(14));
                     fault_if_failed(s);
                 } else emit_neon(*this,d,cpu,frame);
             }
         });
-        replay_pins(false);
+        finish_replay();
         // A register can be a whole half and the upper part of others. The one
         // that uses the most of it comes last.
         for (const unsigned low : {8,4,0})
@@ -2711,13 +2863,18 @@ private:
         // and the fault tests do not alter it.
         if ((g.save_windows & 4) || g.save_nzcv) ldp(13,9,frame,offsetof(Frame,saved) + 16);
         if (g.save_nzcv) write_nzcv(9);
-        if (g.save_windows & 3) ldp(11,12,frame,offsetof(Frame,saved));
+        if (extended) {
+            if (g.save_windows & 1) load(11,frame,offsetof(Frame,saved));
+        } else if (g.save_windows & 3) ldp(11,12,frame,offsetof(Frame,saved));
         if (g.save_guard) imm(guard_base,guard_window);
         // A load that needed a call came here before the rest of the group, so
         // the windows that later loads open there have no address yet.
         for (U r = window_register; r < window_register + windows.size(); ++r)
             if (g.opened & (1u << r)) no_window(r,!(g.untested & (1u << r)));
-        if (g.save_flat) ldp(15,14,frame,offsetof(Frame,flat_base));
+        if (g.save_flat) {
+            if (extended && g.spare_used) load(15,frame,offsetof(Frame,flat_base));
+            else ldp(15,14,frame,offsetof(Frame,flat_base));
+        }
     }
 
     void floating(const Decoded& d) {
@@ -2766,9 +2923,9 @@ private:
             if (memory) v.second = scratch_in[s.half_source ? 0 : half];
             else if (s.from_gpr) v.second = guest_reg(src,9);
             else if (s.scalar || (s.half_source && count == 1)) v.second = vread_low(src,s.scalar ? in : 8);
-            else v.second = vread(s.half_source ? src : src + 16 * half);
-            if (s.reads_first) v.first = s.scalar ? vread_low(one,in) : vread(one + 16 * half);
-            if (s.fused) v.third = s.scalar ? vread_low(dst,in) : vread(dst + 16 * half);
+            else v.second = vector_input(s.half_source ? src : src + 16 * half);
+            if (s.reads_first) v.first = s.scalar ? vread_low(one,in) : vector_input(one + 16 * half);
+            if (s.fused) v.third = s.scalar ? vread_low(dst,in) : vector_input(dst + 16 * half);
             if (!s.scalar) pair_inputs(start);
             // A packed FMLA/FMLS may consume the destination or a fresh
             // memory addend. Preserve aliases and inputs needed for replay.
@@ -2904,7 +3061,7 @@ private:
         if (is_pure_vector_move(d)) {
             if (!to_vector) {
                 const U out = d.dst.width / 8u;
-                vector_store(d,out < 16 ? vread_low(src,out) : vread(src),out == 32 ? vread(src + 16) : 0);
+                vector_store(d,out < 16 ? vread_low(src,out) : vector_input(src),out == 32 ? vread(src + 16) : 0);
                 return true;
             }
             vector_load(d);
@@ -2937,7 +3094,7 @@ private:
                 if (from_vector) v = low_copy(8);
                 else {
                     v = valloc();
-                    if (regs::pinned(src)) fmov_to_vector(v,guest_reg(src,9),bytes == 8);
+                    if (pinned(src)) fmov_to_vector(v,guest_reg(src,9),bytes == 8);
                     else mem(bytes == 8 ? 0xfd400000 : 0xbd400000,v,cpu,reg(src),bytes);
                 }
                 set_half(dst,{Half::Zero,0,static_cast<std::uint8_t>(v),static_cast<std::uint8_t>(from_vector ? 8 : bytes),true,true});
@@ -2975,8 +3132,8 @@ private:
             std::array<U,2> results{};
             for (U half = 0; half < count; ++half) {
                 const auto start = mark();
-                const U second = memory ? scratch_in[half] : vread(d.src.reg + 16 * half);
-                const U first = unary || (rn && rm) ? second : vread((d.vex ? d.vvvv : d.dst.reg) + 16 * half);
+                const U second = memory ? scratch_in[half] : vector_input(d.src.reg + 16 * half);
+                const U first = unary || (rn && rm) ? second : vector_input((d.vex ? d.vvvv : d.dst.reg) + 16 * half);
                 pair_inputs(start);
                 U renamed = (word & ~0x3e0u) | ((rn ? second : first) << 5);
                 if (!unary) renamed = (renamed & ~0x1f0000u) | ((rm ? second : first) << 16);
@@ -2985,9 +3142,15 @@ private:
                 // input can take the result, even at a loop's home register.
                 const bool reuse = old.state == Half::Register && references[old.reg] == 1 &&
                     (!group || !(group->locks & (1u << old.reg)));
-                emit(renamed | (results[half] = reuse ? touch(old.reg) : valloc()));
+                // Outside a replay group a non-faulting ALU operation
+                // can write its home. Cached aliases always own a copy.
+                const bool home = !group && !loop_head && !half && in_xmm(d.dst.reg) &&
+                    (count == 1 || (old.state == Half::Memory && !old.low_bytes));
+                results[half] = home ? regs::first_xmm + d.dst.reg : reuse ? touch(old.reg) : valloc();
+                emit(renamed | results[half]);
             }
-            for (U half = 0; half < count; ++half) set_half(d.dst.reg + 16 * half,whole(results[half]));
+            for (U half = 0; half < count; ++half)
+                set_half(d.dst.reg + 16 * half,results[half] < regs::first_cached_vector ? Half{} : whole(results[half]));
             if (d.vex && count == 1) set_half(d.dst.reg + 16,zeros());
             return;
         }
@@ -3038,14 +3201,14 @@ private:
         scalar_load(place(d,o,reads),scratch);
         return {scratch};
     }
-    static bool in_pin(const Operand& o) { return o.kind == Kind::Reg && !o.high && regs::pinned(o.reg); }
+    bool in_pin(const Operand& o) const { return o.kind == Kind::Reg && !o.high && pinned(o.reg); }
     // In a register that Held can refer to if the flags are needed.
     Source held_operand(const Decoded& d, const Operand& o, U scratch) {
         return operand(d,o,need && o.kind != Kind::Imm && !in_pin(o) ? spare() : scratch);
     }
     // The same, if the register is about to be overwritten as `dst`.
     Source kept(Source s, const Operand& dst) {
-        if (need && !s.immediate && dst.kind == Kind::Reg && regs::pinned(dst.reg) && s.reg == pins[dst.reg])
+        if (need && !s.immediate && dst.kind == Kind::Reg && pinned(dst.reg) && s.reg == pins[dst.reg])
             s.reg = copy_of(s.reg);
         return s;
     }
@@ -3151,8 +3314,8 @@ private:
             logical(d.op) ? right_operand(0) : kept(right_operand(0),d.dst);
         Source old = value(d.dst,9);
         if (d.op == Op::Neg) old = kept(need && !in_pin(d.dst) ? Source{copy_of(old.reg)} : old,d.dst);
-        const bool in_place = bits >= 32 && regs::pinned(g);
-        const bool persistent = need && d.op != Op::Not && !(regs::pinned(g) && !d.dst.high);
+        const bool in_place = bits >= 32 && pinned(g);
+        const bool persistent = need && d.op != Op::Not && !(pinned(g) && !d.dst.high);
         U out = persistent ? spare() : 10;
         if (in_place) out = target(g,zr);
         compute(d.op,bits,out,old.reg,right,carry,need);
@@ -3162,7 +3325,7 @@ private:
             if (bits == 64 && right.immediate && (d.op == Op::Sub || d.op == Op::Dec)) added = -right.value;
             wrote(g,out,added);
         } else write_register(d.dst,out);
-        computed_flags(d.op,bits,persistent || in_place ? out : regs::pinned(g) ? pins[g] : zr,right,carry,old.reg);
+        computed_flags(d.op,bits,persistent || in_place ? out : pinned(g) ? pins[g] : zr,right,carry,old.reg);
     }
 
     // Shifts and rotates. out may be in, but not the count.
@@ -3222,13 +3385,13 @@ private:
         count = kept(count,d.dst);
         Source old = value(d.dst,need && !rotate && !in_pin(d.dst) ? spare() : 10);
         if (!rotate) old = kept(old,d.dst);
-        const bool persistent = need && rotate && !(regs::pinned(g) && !d.dst.high);
+        const bool persistent = need && rotate && !(pinned(g) && !d.dst.high);
         U out = persistent ? spare() : 0;
-        if (bits >= 32 && regs::pinned(g)) out = target(g,zr);
+        if (bits >= 32 && pinned(g)) out = target(g,zr);
         compute_shift(d.op,bits,out,old.reg,count);
         if (bits >= 32) wrote(g,out);
         else write_register(d.dst,out);
-        const U shown = rotate ? persistent ? out : regs::pinned(g) ? pins[g] : zr : old.reg;
+        const U shown = rotate ? persistent ? out : pinned(g) ? pins[g] : zr : old.reg;
         set_flags(held(d.op,bits,form,shown,count));
     }
 
@@ -3970,8 +4133,8 @@ private:
         };
         if (d.enters_mmx()) mmx_wait();
         if (d.src.kind == Kind::Mem) transfer(d.src);
-        if (d.src.kind == Kind::Reg && regs::pinned(d.src.reg)) pins_read |= 1u << d.src.reg;
-        if (d.dst.kind == Kind::Reg && regs::pinned(d.dst.reg)) pins_written |= 1u << d.dst.reg;
+        if (d.src.kind == Kind::Reg && pinned(d.src.reg)) pins_read |= 1u << d.src.reg;
+        if (d.dst.kind == Kind::Reg && pinned(d.dst.reg)) pins_written |= 1u << d.dst.reg;
         if (fp) {
             uses_all_pins();
             store_rip(d.rip);
@@ -4044,7 +4207,7 @@ private:
     // too (update_fast_link inserts at the front, clear_fast_link promotes
     // the survivor). Only a service can then extend the chain. Share this
     // cold tail across all exits. x9 is the PC, x16 the way-zero entry,
-    // x13 the leave stub (loaded along with the table).
+    // x17 the leave stub (loaded along with the table).
     void dispatch_miss() {
         if (miss_tail) return jump_back(miss_tail);
         miss_tail = mark();
@@ -4056,14 +4219,14 @@ private:
         rr(0x6b000000,zr,9,11);
         const auto service = b_cond(2); // HS
         bind(disabled,mark());
-        br(13);
+        br(17);
         bind(occupied,mark());
         bind(service,mark());
         to_dispatcher();
     }
     void load_table() {
         static_assert(offsetof(ChainContext,table) == offsetof(ChainContext,leave) + 8);
-        ldp(13,16,frame,chain_at(offsetof(ChainContext,leave)));
+        ldp(17,16,frame,chain_at(offsetof(ChainContext,leave)));
     }
     void unpatched(Va pc) {
         literal(9,pc);
@@ -4075,11 +4238,13 @@ private:
     }
 
     // Only the pins, the flags and Cpu keep state from here on.
-    void leave_state() {
+    void leave_state(bool restore = true) {
         close_group();
         flush();
-        if (linked) spill_flags();
-        else settle();
+        if (linked) {
+            spill_flags();
+            if (restore) shared_pins();
+        } else settle();
     }
     // Patch the first instruction of the fallback itself. Only a CALL
     // needs a separate branch, so BL's return address is the next exit.
@@ -4138,7 +4303,7 @@ private:
     }
 
     void end_call(const Decoded& d) {
-        leave_state();
+        leave_state(false);
         const bool constant = d.dst.kind == Kind::Imm;
         if (constant && !canonical_address(d.dst.imm)) return end_trap(0xc0000005);
         U pc = 10;
@@ -4160,6 +4325,7 @@ private:
             }
             return store(pc,cpu,rip_at);
         }
+        shared_pins();
         const bool returns = d.op == Op::Call && link_options().returns;
         const auto host = returns ? push_return() : 0;
         if (constant) constant_exit(d.dst.imm,returns);
@@ -4169,17 +4335,21 @@ private:
         constant_exit(d.next);
     }
     void end_return(const Decoded& d) {
-        leave_state();
-        const std::int64_t bytes = 8 + static_cast<std::int64_t>(d.src.imm);
+        leave_state(false);
         scalar_load(at_register(Rsp,0,8,reads,ordered ? 8 : 1),10);
+        return_to(d);
+    }
+    void return_to(const Decoded& d) {
+        const std::int64_t bytes = 8 + static_cast<std::int64_t>(d.src.imm);
         if (!linked || !link_options().returns) {
             check_target(10);
             add_to(Rsp,bytes);
-            if (linked) lookup_exit(false);
+            if (linked) { shared_pins(); lookup_exit(false); }
             else store(10,cpu,rip_at);
             return;
         }
         const auto s = snapshot();
+        shared_pins();
         mem(0x39400000,9,frame,chain_at(offsetof(ChainContext,return_top)),1);
         emit(0x8b200000 | (9u << 16) | (frame << 5) | 16);   // ADD x16,x20,w9,UXTB
         ldp(11,30,16,static_cast<int>(chain_at(offsetof(ChainContext,returns))));
@@ -4321,6 +4491,7 @@ private:
             store_flags(s.flags);
             write_back(s.halves);
             refund(s.retired);
+            shared_pins();
             constant_exit(d.dst.imm);
         });
     }
@@ -4371,8 +4542,8 @@ private:
         for (const auto& d : block) {
             if (d.op != Op::Lea && (d.dst.kind == Kind::Mem || d.src.kind == Kind::Mem ||
                 d.op == Op::Push || d.op == Op::Pop || d.op == Op::Leave)) {
-                if (guard_mode != Guard::On) flat();
-                else guard();
+                if (guard_mode == Guard::On) guard();
+                else if (!extended) flat();
             }
             if (d.op != Op::Simd) continue;
             const bool inplace = d.dst.kind == Kind::Xmm && d.src.kind == Kind::Xmm &&
@@ -4430,7 +4601,7 @@ private:
             const bool save_low = x.low_bytes && x.low == v && x.state != Half::Zero && x.reg != v;
             if (save_low) mov_v(7,v); // v0..5 can still hold parallel-copy sources
             if (x.state == Half::Register) mov_v(v,x.reg);
-            else if (x.state == Half::Memory) mem(0x3dc00000,v,cpu,half_at(h),16);
+            else if (x.state == Half::Memory) load_half_value(v,h);
             else if (x.low_bytes) { mov_v(v,x.low); continue; }
             else zero_v(v);
             if (x.low_bytes) insert_low(v,save_low ? 7 : x.low,x.low_bytes);
@@ -4439,7 +4610,9 @@ private:
     void store_accumulators() {
         for (unsigned i = 0; i < carried; ++i) {
             const auto [h,v] = accumulators[i];
-            if (i + 1 < carried && half_at(accumulators[i + 1].half) == half_at(h) + 16)
+            if (in_xmm(h)) mov_v(regs::first_xmm + h,v);
+            else if (i + 1 < carried && !in_xmm(accumulators[i + 1].half) &&
+                     half_at(accumulators[i + 1].half) == half_at(h) + 16)
                 stp_q(v,accumulators[++i].home,cpu,static_cast<int>(half_at(h)));
             else mem(0x3d800000,v,cpu,half_at(h),16);
         }
@@ -4471,9 +4644,11 @@ private:
         store_accumulators();
         if (!spill) store_flags(flags);
         const auto external = tbnz(stride,external_bit);
+        shared_pins();
         store_rip(block.front().rip);
         leave_chain(offsetof(ChainContext,leave));
         fix14(external,mark());
+        shared_pins();
         const auto entry = 1 + guard_words;
         const auto word = *a64::branch_to(static_cast<std::int64_t>(entry) - static_cast<std::int64_t>(mark()));
         fix19(loop_probe,mark());
@@ -4485,6 +4660,7 @@ private:
         restore_loop_budget();
         store_accumulators();
         if (!spill) store_flags(flags);
+        shared_pins();
         constant_exit(block.back().next);
     }
 
@@ -4827,15 +5003,15 @@ private:
     // See guard_words. Misses leave with the PC of this block.
     void enter_linked() {
         const auto start = mark();
-        emit(0xd280000d);                                       // MOVZ x13,#index
-        ldp(11,12,frame,static_cast<int>(chain_at(offsetof(ChainContext,rev))));
+        emit(0xd2800011);                                       // MOVZ x17,#index
+        ldp(11,16,frame,static_cast<int>(chain_at(offsetof(ChainContext,rev))));
         static_assert(offsetof(ChainContext,direct_revisions) == offsetof(ChainContext,rev) + 8);
         load(11,11,0);
-        ldr_index(12,12,13);
+        ldr_index(16,16,17);
         load(9,frame,chain_at(offsetof(ChainContext,hop_limit)));
         and_mask(10,regs::budget,regs::budget_shift);
         rr(0x6b000000,zr,9,10);
-        ccmp(11,12,0,8);                                        // HI: EQ if still validated
+        ccmp(11,16,0,8);                                        // HI: EQ if still validated
         const auto refused = b_cond(1);
         if (mark() - start != guard_words) throw std::logic_error("direct entry layout");
         adjust_budget(block.size(),true);
@@ -4877,7 +5053,7 @@ private:
         }
     }
 
-    void lower_block(bool try_loop) {
+    void lower_block(bool try_loop, bool try_extended) {
         const auto& last = block.back();
         if (block.size() > 255) throw std::logic_error("A64 block length");
         standalone_fp = !linked && std::ranges::any_of(block,[](const Decoded& d) {
@@ -4886,6 +5062,7 @@ private:
         if (linked) {
             emit(chain_meta_magic | link_options().meta() | static_cast<U>(guard_mode) << chain_meta_guard_shift);
             enter_linked();
+            chain_layout(try_extended,try_loop);
             if (try_loop) begin_loop();
         } else if (!standalone_fp && !careful) choose_pins();
         if (counted) {
@@ -4899,7 +5076,7 @@ private:
             if (!linked || last.op == Op::Popf || last.op == Op::Clflush) store_rip(last.next);
             if (linked && (last.op == Op::Popf || last.op == Op::Clflush)) to_dispatcher();
             else if (linked) constant_exit(last.next);
-        } else if (strings(last.op) && linked) to_dispatcher();
+        } else if (strings(last.op) && linked) { shared_pins(); to_dispatcher(); }
 
         const auto used_pins = pins_read | pins_written, used_spares = spares_used;
         U preserved = used_spares | (1u << cpu) | (1u << frame);
@@ -4967,9 +5144,9 @@ private:
 
     void transfer_pins(U mask, bool save, U base = zr) {
         if (base == zr) base = cpu;
-        for (U g = 0; g < regs::pinned_count; ++g) {
+        for (U g = 0; g < pins.size(); ++g) {
             if (!(mask & (1u << g))) continue;
-            if (g + 1 < regs::pinned_count && (mask & (1u << (g + 1)))) {
+            if (g + 1 < pins.size() && (mask & (1u << (g + 1)))) {
                 if (save) stp(pins[g],pins[g + 1],base,reg(g));
                 else ldp(pins[g],pins[g + 1],base,reg(g));
                 ++g;

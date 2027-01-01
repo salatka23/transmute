@@ -429,14 +429,13 @@ struct H264Decoder : Transform, CodecSettings {
 
     // Pictures wait here for a program that does not take them; a player
     // fills the decoder before it asks.
-    static constexpr std::size_t most_waiting = 16;
     bool holding() override { return !decoder.ready.empty(); }
     Dword manager(Context&, Va device) override { return device ? e_device : s_ok; }
     Dword feed(Context& x, Va sample) override {
-        if (decoder.ready.size() >= most_waiting) return e_not_accepting;
+        if (decoder.full()) return e_not_accepting;
         std::vector<Byte> bytes;
         if (const auto hr = read_sample(x, sample, bytes); failed(hr)) return hr;
-        decoder.push(bytes, sample_time(x, sample), sample_length(x, sample));
+        decoder.push(std::move(bytes), sample_time(x, sample), sample_length(x, sample));
         return s_ok;
     }
     Dword process(Context& x, Va sample, Dword& status) override {
@@ -460,17 +459,21 @@ struct H264Decoder : Transform, CodecSettings {
         o.time = f.time.value_or(next);
         o.duration = f.duration.value_or(0) > 0 ? *f.duration : frame_length();
         o.key = true; // each picture stands for itself now
-        if (subtype == video_nv12) o.data = f.picture.nv12;
-        else {
-            const Plane from{video_nv12, f.picture.width, f.picture.height, std::ptrdiff_t(f.picture.width), 0};
+        // Keep the frame alive across guest buffer calls, even if they
+        // reenter the transform. A failed write must leave it retryable.
+        const auto picture = f.picture;
+        std::span<const Byte> pixels = picture->nv12;
+        if (subtype != video_nv12) {
+            const Plane from{video_nv12, picture->width, picture->height, std::ptrdiff_t(picture->width), 0};
             const Plane to{subtype, from.width, from.height, std::ptrdiff_t(picture_stride(subtype, from.width).value_or(from.width)), 0};
             const Box whole{0, 0, from.width, from.height};
             o.data.resize(picture_size(subtype, from.width, from.height).value_or(0));
-            if (!convert_picture(from, whole, {}, f.picture.nv12, to, whole, {}, o.data)) return e_fail;
+            if (!convert_picture(from, whole, {}, pixels, to, whole, {}, o.data)) return e_fail;
+            pixels = o.data;
         }
-        if (const auto hr = fill_sample(x, sample, o); failed(hr)) return hr;
+        if (const auto hr = fill_sample(x, sample, o, pixels); failed(hr)) return hr;
         next = *o.time + *o.duration;
-        decoder.ready.pop_front();
+        if (!decoder.ready.empty() && decoder.ready.front().picture == picture) decoder.pop();
         return s_ok;
     }
     void flush() override {

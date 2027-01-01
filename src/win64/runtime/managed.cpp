@@ -38,11 +38,13 @@ Va Runtime::run_managed(GuestThread& t) {
     const auto cli = image.cli_directory();
     if (!cli.size) throw std::runtime_error("_CorExeMain without a CLI header");
 
-    std::vector<std::string> arguments = options_.arguments;
+    std::vector<std::string> parsed;
+    std::span<const std::string> arguments = options_.arguments;
     if (!options_.command_line.empty()) {
         auto parts = split_command_line(utf16(options_.command_line));
-        arguments.clear();
-        for (std::size_t i = 1; i < parts.size(); ++i) arguments.push_back(utf8(parts[i]));
+        if (!parts.empty()) parsed.reserve(parts.size()-1);
+        for (std::size_t i = 1; i < parts.size(); ++i) parsed.push_back(utf8(parts[i]));
+        arguments = parsed;
     }
 
     auto assembly = [&](std::string_view simple) -> std::optional<managed::AssemblyImage> {

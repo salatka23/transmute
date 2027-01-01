@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <cstdlib>
@@ -321,15 +322,31 @@ struct Winsock {
     Network network;
     Loopback loopback;
     std::unique_ptr<HostSockets> host;
-    Resolver resolver;
+    std::once_flag resolver_once;
+    std::optional<Resolver> names;
     unsigned references{};
 
     VirtualMemory& vm;
     std::set<Va> lookups; // WSALookupServiceBegin handles; every query is empty
     Va next_lookup{0x1f0001};
 
-    Winsock(Memory& memory, VirtualMemory& vm, Network mode) : network(mode), resolver(vm,mode), vm(vm) {
+    Winsock(Memory& memory, VirtualMemory& vm, Network mode) : network(mode), vm(vm) {
         if (mode == Network::Host) host = std::make_unique<HostSockets>(memory);
+    }
+
+    Resolver& resolver() {
+        std::call_once(resolver_once,[this] { names.emplace(vm,network); });
+        return *names;
+    }
+
+    void bind(HostSockets::Hooks hooks) {
+        loopback.bind_events(hooks.event,hooks.reset_event,hooks.post,hooks.service,hooks.alerts);
+        if (host) host->bind(std::move(hooks));
+    }
+
+    void stop() {
+        loopback.request_stop();
+        if (host) host->request_stop();
     }
 
     static bool supports(Name name) {
@@ -469,7 +486,7 @@ struct Winsock {
         if (name == "WSASetLastError") { c.error(static_cast<unsigned>(c.arg(0))); return 0; }
         if (name == "htons" || name == "ntohs") return __builtin_bswap16(static_cast<Word>(c.arg(0)));
         if (name == "htonl" || name == "ntohl") return __builtin_bswap32(static_cast<Dword>(c.arg(0)));
-        if (Resolver::supports(name) && !Resolver::needs_startup(name)) return resolver.dispatch(name,c).value();
+        if (Resolver::supports(name) && !Resolver::needs_startup(name)) return resolver().dispatch(name,c).value();
         std::unique_lock lock(mutex);
         if (name == "WSAStartup") {
             const unsigned major = c.arg(0) & 255, minor = (c.arg(0) >> 8) & 255;
@@ -503,7 +520,7 @@ struct Winsock {
         }
         if (Resolver::supports(name)) {
             if (Resolver::slow(name)) lock.unlock();
-            return resolver.dispatch(name,c).value();
+            return resolver().dispatch(name,c).value();
         }
         if (name == "WSACleanup") {
             if (!--references) {
@@ -532,20 +549,49 @@ struct Winsock {
 } // namespace
 
 struct SystemServices::Impl {
+    template<class T> struct Lazy {
+        std::once_flag once;
+        std::optional<T> value;
+        template<class... Args> T& get(Args&&... args) {
+            std::call_once(once,[&] { value.emplace(std::forward<Args>(args)...); });
+            return *value;
+        }
+    };
+
     Files& files;
     VirtualMemory& vm;
-    Winsock winsock;
+    Memory& memory;
+    const Network network;
     DesktopServices desktop;
-    EventProviders events;
-    CertStores certificates;
+    Lazy<EventProviders> events;
+    Lazy<CertStores> certificates;
     SecurityPackages security;
-    Interfaces interfaces;
-    HttpSessions http;
+    Lazy<Interfaces> interfaces;
+    std::mutex init;
+    HostSockets::Hooks hooks;
+    std::unique_ptr<Winsock> sockets;
+    std::atomic<bool> sockets_ready{};
+    std::atomic<bool> http_ready{};
+    bool stopping{};
+    std::optional<HttpSessions> http;
 
     Impl(Files& files, VirtualMemory& vm, Memory& memory, Network network)
-        : files(files), vm(vm), winsock(memory,vm,network), certificates(vm,files), security(vm), interfaces(vm,network),
-          http(network) {
-        http.bind_loopback([this](std::uint16_t port) { return winsock.loopback.dial(port); });
+        : files(files), vm(vm), memory(memory), network(network), security(vm) {}
+
+    // Each service lives until process teardown. Only construction is
+    // serialized here; dispatch and blocking I/O never hold the init lock.
+    Winsock& winsock() {
+        if (sockets_ready.load(std::memory_order_acquire)) return *sockets;
+        std::lock_guard lock(init);
+        if (!sockets) {
+            auto next = std::make_unique<Winsock>(memory,vm,network);
+            next->bind(hooks);
+            if (stopping) next->stop();
+            sockets = std::move(next);
+            hooks = {};
+            sockets_ready.store(true,std::memory_order_release);
+        }
+        return *sockets;
     }
 };
 
@@ -553,26 +599,52 @@ SystemServices::SystemServices(Files& files, VirtualMemory& vm, Memory& memory, 
     : impl_(std::make_unique<Impl>(files, vm, memory, network)) {}
 SystemServices::~SystemServices() = default;
 void SystemServices::request_stop() {
-    impl_->winsock.loopback.request_stop();
-    if (impl_->winsock.host) impl_->winsock.host->request_stop();
-    impl_->http.request_stop();
+    std::unique_lock lock(impl_->init);
+    impl_->stopping = true;
+    auto* sockets = impl_->sockets.get();
+    auto* sessions = impl_->http ? &*impl_->http : nullptr;
+    lock.unlock();
+    if (sockets) sockets->stop();
+    if (sessions) sessions->request_stop();
 }
-HttpSessions& SystemServices::http() { return impl_->http; }
-void SystemServices::join_network(const std::string& group) { impl_->winsock.loopback.join(group); }
-std::string SystemServices::share_network() { return impl_->winsock.loopback.share(); }
-Network SystemServices::network() const { return impl_->winsock.network; }
+HttpSessions& SystemServices::http() {
+    if (impl_->http_ready.load(std::memory_order_acquire)) return *impl_->http;
+    std::lock_guard lock(impl_->init);
+    if (!impl_->http) {
+        std::function<HostFd(std::uint16_t)> dial = [state=impl_.get()](std::uint16_t port) {
+            return state->winsock().loopback.dial(port);
+        };
+        impl_->http.emplace(impl_->network).bind_loopback(std::move(dial));
+        if (impl_->stopping) impl_->http->request_stop();
+        impl_->http_ready.store(true,std::memory_order_release);
+    }
+    return *impl_->http;
+}
+void SystemServices::join_network(const std::string& group) {
+    if (!group.empty()) impl_->winsock().loopback.join(group);
+}
+std::string SystemServices::share_network() { return impl_->winsock().loopback.share(); }
+Network SystemServices::network() const { return impl_->network; }
 void SystemServices::bind_network(HostSockets::Hooks hooks) {
-    impl_->winsock.loopback.bind_events(hooks.event,hooks.reset_event,hooks.post,hooks.service,hooks.alerts);
-    if (impl_->winsock.host) impl_->winsock.host->bind(std::move(hooks));
+    std::unique_lock lock(impl_->init);
+    auto* sockets = impl_->sockets.get();
+    if (!sockets) impl_->hooks = std::move(hooks);
+    else {
+        lock.unlock();
+        sockets->bind(std::move(hooks));
+    }
 }
 bool SystemServices::owns_socket(Va handle) {
-    if (impl_->winsock.host) return impl_->winsock.host->owns(handle);
-    return impl_->winsock.loopback.owns(handle);
+    // Handle probes also run on ordinary files before any Winsock call.
+    if (!impl_->sockets_ready.load(std::memory_order_acquire)) return false;
+    auto& sockets = *impl_->sockets;
+    return sockets.host ? sockets.host->owns(handle) : sockets.loopback.owns(handle);
 }
 std::optional<Va> SystemServices::socket_handle(Name name, Call& c) {
-    if (impl_->winsock.host) return impl_->winsock.host->dispatch(name,c);
+    auto& sockets = impl_->winsock();
+    if (sockets.host) return sockets.host->dispatch(name,c);
     // A private socket is a kernel handle without overlapped I/O.
-    auto& loopback = impl_->winsock.loopback;
+    auto& loopback = sockets.loopback;
     if (name == "SetHandleInformation" || name == "GetHandleInformation") {
         if (name == "GetHandleInformation" && c.arg(1)) c.memory.write<Dword>(c.arg(1),0);
         return 1;
@@ -640,7 +712,7 @@ bool SystemServices::supports(Name name) {
 
 std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va teb) {
     if (auto value=impl_->desktop.dispatch(name,c)) return value;
-    if (EventProviders::supports(name)) return impl_->events.dispatch(name, c, teb);
+    if (EventProviders::supports(name)) return impl_->events.get().dispatch(name, c, teb);
     if (name == "GetLogicalProcessorInformation") return processor_topology(c);
     if (name == "VerSetConditionMask") return set_version_mask(c);
     if (name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA") return verify_version(c, name.ends_with('W'));
@@ -649,15 +721,16 @@ std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va 
         try { return query_information(c, teb, name == "NtQueryInformationProcess"); }
         catch (const MemoryFault&) { return access_fault; }
     }
-    if (library == "crypt32.dll" && CertStores::supports(name)) return impl_->certificates.dispatch(name, c);
+    if (library == "crypt32.dll" && CertStores::supports(name))
+        return impl_->certificates.get(impl_->vm,impl_->files).dispatch(name, c);
     if ((library == "secur32.dll" || library == "sspicli.dll") && SecurityPackages::supports(name))
         return impl_->security.dispatch(name, c);
     if ((library == "wininet.dll" || library == "winhttp.dll") && HttpSessions::supports(name))
-        return impl_->http.dispatch(name, c);
+        return http().dispatch(name, c);
     if ((library == "iphlpapi.dll" || library == "sensapi.dll") && Interfaces::supports(name))
-        return impl_->interfaces.dispatch(name, c);
+        return impl_->interfaces.get(impl_->vm,impl_->network).dispatch(name, c);
     if ((library == "ws2_32.dll" || library == "mswsock.dll") && Winsock::supports(name))
-        return impl_->winsock.dispatch(name, c);
+        return impl_->winsock().dispatch(name, c);
     return std::nullopt;
 }
 

@@ -87,18 +87,18 @@ Va unlock_file(Context& x) { // (file, status block, offset*, length*, key*)
 // Open by OBJECT_ATTRIBUTES for the time of one call.
 struct Opened {
     Context& x;
-    Va handle;
-    Opened(Context& x, Va attributes, Dword access, Dword options) : x(x) {
-        const auto space = CoreOps::scratch(x,32);
+    decltype(CoreOps::scratch(x,32)) space;
+    Va handle{};
+    Opened(Context& x, Va attributes, Dword access, Dword options)
+        : x(x), space(CoreOps::scratch(x,32)) {
         const auto status = Dword(CoreOps::invoke(x,T,"NtOpenFile",
             {space.address,access|0x100000,attributes,space.address+16,7,options|0x20})); // synchronous
         if (status & 0x80000000) throw Status{status};
         handle = x.m.read<Va>(space.address);
     }
-    ~Opened() { CoreOps::invoke(x,T,"NtClose",{handle}); }
+    ~Opened() { if (handle) CoreOps::invoke(x,T,"NtClose",{handle}); }
     Va query(Va out, Va size, Dword kind) {
-        const auto space = CoreOps::scratch(x,16);
-        return Dword(CoreOps::invoke(x,T,"NtQueryInformationFile",{handle,space.address,out,size,kind}));
+        return Dword(CoreOps::invoke(x,T,"NtQueryInformationFile",{handle,space.address+16,out,size,kind}));
     }
 };
 Va file_attributes(Context& x) { // (attributes, FILE_BASIC_INFORMATION* or FILE_NETWORK_OPEN_INFORMATION*)

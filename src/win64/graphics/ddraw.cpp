@@ -1,4 +1,5 @@
 #include "win64/graphics/ddraw_impl.hpp"
+#include "win64/graphics/upload.hpp"
 
 #include "win64/gui/display.hpp"
 #include "win64/runtime/vm.hpp"
@@ -953,6 +954,24 @@ Va Runtime::Impl::copy(Call& c, Surface& target, Rect to, Surface* source, Rect 
         !touch.left && touch.right == whole.right && (bits == 8 || bits == 16 || bits == 24 || bits == 32) &&
         target.pitch == row_bytes(target.format, target.width) &&
         (color || (!from.empty() && !options.target_key && !options.source_key));
+    // A validated, nonoverlapping flat source can be copied straight
+    // through Memory::write. Keep staging for aliases, keys and conversion.
+    if (overwrite && source && !color && !options.mirror_x && !options.mirror_y &&
+        from.width() == to.width() && from.height() == to.height() && to == touch && from.left == 0 &&
+        source->pitch == target.pitch && same_layout(source->format, target.format) &&
+        !(bits == 32 && (target.format.flags & AlphaPixels) && !(source->format.flags & AlphaPixels))) {
+        const auto src = source->storage.memory + std::size_t(target.pitch) * unsigned(from.top);
+        const auto dst = target.storage.memory + std::size_t(target.pitch) * unsigned(touch.top);
+        const auto size = std::size_t(target.pitch) * unsigned(touch.height());
+        if (std::max(src, dst) - std::min(src, dst) >= size) {
+            if (auto bytes = graphics::flat_bytes(memory, src, size); !bytes.empty()) {
+                memory.write(dst, bytes.data(), bytes.size());
+                touched(target);
+                if (target.caps[0] & Primary) show(c, target.block, touch);
+                return ok;
+            }
+        }
+    }
     const auto image = load(target, touch, target_bytes, target_colors, !overwrite);
     const int up = encoded ? 0 : -touch.top;
     Image input;
@@ -1231,7 +1250,8 @@ Va Runtime::Impl::release_dc(Call& c, Surface& s, Va dc) {
         bottom = int(y) + 1;
     }
     self.dc = self.bitmap = self.old_bitmap = self.bits = 0;
-    self.dc_before.clear();
+    if (self.dc_before.capacity() > (1u << 20)) std::vector<std::byte>().swap(self.dc_before);
+    else self.dc_before.clear();
     system(c, "gdi32.dll", "SelectObject", {dc, old});
     system(c, "gdi32.dll", "DeleteDC", {dc});
     system(c, "gdi32.dll", "DeleteObject", {bitmap});
@@ -1590,12 +1610,17 @@ Va Runtime::Impl::gamma_method(Name op, Call& c) {
     if (!c.arg(2) || Dword(c.arg(1)) > 1) return invalid_params;
     if (!(s.caps[0] & Primary)) return invalid_surface_type;
     if (op == "GetGammaRamp") {
-        std::array<std::uint16_t,768> ramp;
-        for (unsigned i = 0; i < 768; ++i) ramp[i] = std::uint16_t((i & 255) * 257);
-        memory.write(c.arg(2), s.ramp.value_or(ramp));
+        if (s.ramp) memory.write(c.arg(2), *s.ramp);
+        else {
+            Surface::GammaRamp ramp;
+            for (unsigned i = 0; i < ramp.size(); ++i) ramp[i] = std::uint16_t((i & 255) * 257);
+            memory.write(c.arg(2), ramp);
+        }
         return ok;
     }
-    s.ramp = memory.read<std::array<std::uint16_t,768>>(c.arg(2));
+    const auto ramp = memory.read<Surface::GammaRamp>(c.arg(2));
+    if (!s.ramp) s.ramp = std::make_unique<Surface::GammaRamp>();
+    *s.ramp = ramp;
     return ok;
 }
 

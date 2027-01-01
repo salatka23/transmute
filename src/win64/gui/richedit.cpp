@@ -35,7 +35,7 @@ std::string_view owner(std::string_view name) {
                ? "riched20.dll" : "riched20.dll";
 }
 
-std::optional<Va> dispatch(std::string_view name, Call& c) {
+std::optional<Va> dispatch(std::string_view name, Call&) {
     if (name == "ShutdownTextServices") return 0;
     if (name == "REExtendedRegisterClass") return 0;
     if (name == "RichEditANSIWndProc" || name == "RichEdit10ANSIWndProc") return 0;

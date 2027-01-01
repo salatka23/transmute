@@ -69,9 +69,28 @@ Va Job::query(Memory& m, Dword kind, Va data, Dword size, Va returned) {
         Shared::Hold hold(arena);
         return share_->object().job;
     }();
-    std::vector<std::byte> out;
+    if (kind == process_ids) {
+        if (size < 16) throw FileError(24, "job process list header");
+        const auto members = arena.members(share_->index());
+        const auto count = Dword(members.size());
+        const Dword fits = std::min<Dword>(count, (size - 8) / 8);
+        std::vector<std::byte> out(8 + 8 * fits);
+        std::memcpy(out.data(), &fits, sizeof(fits));
+        std::memcpy(out.data() + 4, &fits, sizeof(fits));
+        for (Dword i = 0; i < fits; ++i) {
+            const Va pid{members[i]};
+            std::memcpy(out.data() + 8 + 8 * i, &pid, sizeof(pid));
+        }
+        check(m, data, out.size(), true);
+        m.write(data, out.data(), out.size());
+        if (returned) m.write(returned, Dword(out.size()));
+        if (fits < count) throw FileError(234, "job process list truncated"); // ERROR_MORE_DATA
+        return 1;
+    }
+    std::array<std::byte, 144> out{};
+    std::size_t out_size = 0;
     auto put = [&](std::size_t offset, auto value) {
-        if (out.size() < offset + sizeof(value)) out.resize(offset + sizeof(value));
+        if (out_size < offset + sizeof(value)) out_size = offset + sizeof(value);
         std::memcpy(out.data() + offset, &value, sizeof(value));
     };
     switch (kind) {
@@ -79,54 +98,42 @@ Va Job::query(Memory& m, Dword kind, Va data, Dword size, Va returned) {
     case basic_and_io:
         // Times and page faults are not sampled from the host. Terminated
         // processes count only limit violations, which are not enforced.
-        out.resize(kind == basic_accounting ? 48 : 96);
+        out_size = kind == basic_accounting ? 48 : 96;
         put(36, job.total);
         put(40, Dword(arena.members(share_->index()).size()));
         break;
     case basic_limits:
     case extended_limits:
-        out.assign(job.limits.begin(), job.limits.begin() + (kind == basic_limits ? 64 : 144));
+        out_size = kind == basic_limits ? 64 : 144;
+        std::memcpy(out.data(), job.limits.data(), out_size);
         break;
-    case process_ids: {
-        if (size < 16) throw FileError(24, "job process list header");
-        const auto members = arena.members(share_->index());
-        const auto count = Dword(members.size());
-        const Dword fits = std::min<Dword>(count, (size - 8) / 8);
-        out.resize(8 + 8 * fits);
-        put(0, fits);
-        put(4, fits);
-        for (Dword i = 0; i < fits; ++i) put(8 + 8 * i, Va{members[i]});
-        check(m, data, out.size(), true);
-        m.write(data, out.data(), out.size());
-        if (returned) m.write(returned, Dword(out.size()));
-        if (fits < count) throw FileError(234, "job process list truncated"); // ERROR_MORE_DATA
-        return 1;
-    }
     case ui_restrictions: put(0, job.ui); break;
     case end_of_job_time: put(0, job.end_action); break;
-    case cpu_rate: out.assign(job.cpu_rate.begin(), job.cpu_rate.end()); break;
+    case cpu_rate:
+        out_size = job.cpu_rate.size();
+        std::memcpy(out.data(), job.cpu_rate.data(), out_size);
+        break;
     case completion_filter: put(0, job.filter); break;
     default: throw FileError(87, "unsupported job information class");
     }
-    if (size < out.size()) throw FileError(24, "job information length");
-    check(m, data, out.size(), true);
+    if (size < out_size) throw FileError(24, "job information length");
+    check(m, data, out_size, true);
     if (returned) m.check_write(returned, 4);
-    m.write(data, out.data(), out.size());
-    if (returned) m.write(returned, Dword(out.size()));
+    m.write(data, out.data(), out_size);
+    if (returned) m.write(returned, Dword(out_size));
     return 1;
 }
 
 Va Job::set(Memory& m, Dword kind, Va data, Dword size) {
+    std::array<std::byte, 144> buf{};
     auto read = [&](std::size_t length) {
         if (size != length) throw FileError(24, "job information length");
         check(m, data, length, false);
-        std::vector<std::byte> bytes(length);
-        m.read(data, bytes.data(), length);
-        return bytes;
+        m.read(data, buf.data(), length);
     };
-    auto dword = [](const std::vector<std::byte>& bytes, std::size_t offset) {
+    auto dword = [&](std::size_t offset) {
         Dword value{};
-        std::memcpy(&value, bytes.data() + offset, sizeof(value));
+        std::memcpy(&value, buf.data() + offset, sizeof(value));
         return value;
     };
     auto& arena = share_->arena();
@@ -135,49 +142,50 @@ Va Job::set(Memory& m, Dword kind, Va data, Dword size) {
     case basic_limits:
     case extended_limits: {
         const bool extended = kind == extended_limits;
-        const auto bytes = read(extended ? 144 : 64);
-        const auto flags = dword(bytes, 16);
+        read(extended ? 144 : 64);
+        const auto flags = dword(16);
         // Accepted and reported back. Only the process count, breakaway,
         // kill-on-close and die-on-unhandled-exception limits act here
         // (a child runner always exits on an unhandled exception).
         if (flags & ~(extended ? extended_flags : basic_flags)) throw FileError(87, "invalid job limit flags");
-        std::array<std::byte,144> limits{};
-        std::ranges::copy(bytes, limits.begin());
-        arena.limit_job(share_->index(),limits);
+        arena.limit_job(share_->index(), buf);
         return 1;
     }
     case ui_restrictions: {
-        const auto value = dword(read(4), 0);
+        read(4);
+        const auto value = dword(0);
         if (value & ~0x1ffu) throw FileError(87, "invalid UI restrictions");
         const Shared::Hold hold(arena);
         job.ui = value;
         return 1;
     }
     case end_of_job_time: {
-        const auto value = dword(read(4), 0);
+        read(4);
+        const auto value = dword(0);
         if (value > 1) throw FileError(87, "invalid end-of-job action");
         const Shared::Hold hold(arena);
         job.end_action = value;
         return 1;
     }
     case cpu_rate: {
-        const auto bytes = read(8);
+        read(8);
         const Shared::Hold hold(arena);
-        std::memcpy(job.cpu_rate.data(), bytes.data(), 8);
+        std::memcpy(job.cpu_rate.data(), buf.data(), 8);
         return 1;
     }
     case completion_filter: {
-        const auto value = dword(read(4), 0);
+        read(4);
+        const auto value = dword(0);
         if (value & ~0x7feu) throw FileError(87, "invalid completion filter");
         const Shared::Hold hold(arena);
         job.filter = value;
         return 1;
     }
     case completion_port: {
-        const auto bytes = read(16);
+        read(16);
         Va key{}, port{};
-        std::memcpy(&key, bytes.data(), 8);
-        std::memcpy(&port, bytes.data() + 8, 8);
+        std::memcpy(&key, buf.data(), 8);
+        std::memcpy(&port, buf.data() + 8, 8);
         // A null port is accepted and changes nothing. Once associated,
         // the association cannot be changed.
         if (!port) return 1;
@@ -274,11 +282,12 @@ void Jobs::associate(unsigned index, Dword generation, Va port, Va key) {
 
 void Jobs::deliver() {
     std::lock_guard order(delivery_);
-    std::map<Key,CompletionPorts::Binding> bindings;
+    std::vector<std::pair<Key, CompletionPorts::Binding>> bindings;
     {
         std::lock_guard lock(mutex_);
         if (bindings_.empty()) return;
-        bindings = bindings_;
+        bindings.reserve(bindings_.size());
+        for (const auto& item : bindings_) bindings.push_back(item);
     }
     for (const auto& [key,binding] : bindings) {
         for (;;) {

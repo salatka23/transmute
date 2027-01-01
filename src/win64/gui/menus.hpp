@@ -34,6 +34,9 @@ public:
 
 private:
     struct Impl;
+    Impl& ensure_impl();
+    ResourceApi* resources_;
+    handles::Table& table_;
     std::unique_ptr<Impl> impl_;
 };
 

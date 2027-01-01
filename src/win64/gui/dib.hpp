@@ -6,9 +6,9 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
-#include <unordered_map>
 #include <vector>
 
 // Device-independent bitmap formats: BITMAPCOREHEADER and every
@@ -83,9 +83,19 @@ void decode(const Layout& layout, const Byte* bytes, std::span<Color> row, int f
 class Nearest {
 public:
     Byte operator()(std::span<const Color> table, Color color);
-    void clear() { known_.clear(); }
+    void clear() {
+        table_.clear();
+        table_.shrink_to_fit();
+        count_ = 0;
+        has_zero_ = false;
+    }
 private:
-    std::unordered_map<Color, Byte> known_;
+    // Flat open-addressing table: 0 = empty; non-zero entry = (color << 8) | index.
+    // Grows from 2 KB up to 512 KB (at 65536 entries); 0 bytes for >8bpp bitmaps.
+    std::vector<Word> table_;
+    std::uint32_t count_{};
+    Byte zero_value_{};
+    bool has_zero_{};
 };
 void encode(const Layout& layout, Byte* bytes, std::span<const Color> row, Nearest& nearest, int first = 0);
 Color representable(const Layout& layout, Color color, Nearest& nearest);

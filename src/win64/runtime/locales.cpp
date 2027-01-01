@@ -5,9 +5,12 @@
 #include "win64/runtime/core_foundation.hpp"
 
 #include <algorithm>
-#include <map>
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 // The macOS SDK ships only some headers of its ICU library.
@@ -25,6 +28,98 @@ TM_FUNCTION(libicucore.A, uloc_getISO3Language);
 using Text = std::u16string;
 using View = std::u16string_view;
 using Dword = std::uint32_t;
+
+inline void cpu_relax() noexcept {
+#if defined(__aarch64__)
+    __builtin_arm_isb(15);
+#elif defined(__x86_64__) || defined(_M_X64)
+    __builtin_ia32_pause();
+#endif
+}
+
+class StripedRWLock {
+    static constexpr std::size_t stripe_count = 32;
+    struct alignas(128) Stripe { std::atomic<std::uint32_t> readers{0}; };
+    std::array<Stripe, stripe_count> stripes_{};
+    alignas(128) std::atomic<bool> writer_active_{false};
+    std::atomic<bool> writer_waiting_{false};
+    std::mutex writer_mutex_;
+    std::mutex wait_mutex_;
+    std::condition_variable reader_cv_;
+    std::condition_variable drain_cv_;
+
+    static std::size_t own_stripe() noexcept {
+        static std::atomic<std::size_t> next{0};
+        thread_local const std::size_t slot = next.fetch_add(1, std::memory_order_relaxed) & (stripe_count - 1);
+        return slot;
+    }
+    [[gnu::noinline]] void wait_for_writer() {
+        std::unique_lock lk(wait_mutex_);
+        reader_cv_.wait(lk, [&] { return !writer_active_.load(std::memory_order_acquire); });
+    }
+    [[gnu::noinline]] void wake_writer() {
+        std::lock_guard lk(wait_mutex_);
+        drain_cv_.notify_one();
+    }
+
+public:
+    std::size_t lock_shared() {
+        const auto idx = own_stripe();
+        auto& s = stripes_[idx];
+        for (;;) {
+            if (writer_active_.load(std::memory_order_acquire)) { wait_for_writer(); continue; }
+            s.readers.fetch_add(1, std::memory_order_seq_cst);
+            if (!writer_active_.load(std::memory_order_seq_cst)) return idx;
+            if (s.readers.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+                writer_waiting_.load(std::memory_order_seq_cst)) wake_writer();
+            wait_for_writer();
+        }
+    }
+    void unlock_shared(std::size_t idx) {
+        if (stripes_[idx].readers.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+            writer_waiting_.load(std::memory_order_seq_cst)) wake_writer();
+    }
+    void lock() {
+        writer_mutex_.lock();
+        writer_active_.store(true, std::memory_order_seq_cst);
+        for (auto& s : stripes_) {
+            if (s.readers.load(std::memory_order_seq_cst) == 0) continue;
+            for (unsigned spin = 0; spin < 200; ++spin) {
+                if (s.readers.load(std::memory_order_acquire) == 0) break;
+                cpu_relax();
+            }
+            if (s.readers.load(std::memory_order_acquire) != 0) {
+                std::unique_lock lk(wait_mutex_);
+                writer_waiting_.store(true, std::memory_order_seq_cst);
+                drain_cv_.wait(lk, [&] { return s.readers.load(std::memory_order_seq_cst) == 0; });
+                writer_waiting_.store(false, std::memory_order_relaxed);
+            }
+        }
+    }
+    void unlock() {
+        {
+            std::lock_guard lk(wait_mutex_);
+            writer_active_.store(false, std::memory_order_release);
+        }
+        reader_cv_.notify_all();
+        writer_mutex_.unlock();
+    }
+    struct ReadGuard {
+        StripedRWLock& lock;
+        std::size_t stripe;
+        explicit ReadGuard(StripedRWLock& l) : lock(l), stripe(l.lock_shared()) {}
+        ~ReadGuard() { lock.unlock_shared(stripe); }
+        ReadGuard(const ReadGuard&) = delete;
+        ReadGuard& operator=(const ReadGuard&) = delete;
+    };
+    struct WriteGuard {
+        StripedRWLock& lock;
+        explicit WriteGuard(StripedRWLock& l) : lock(l) { lock.lock(); }
+        ~WriteGuard() { lock.unlock(); }
+        WriteGuard(const WriteGuard&) = delete;
+        WriteGuard& operator=(const WriteGuard&) = delete;
+    };
+};
 
 struct Known {
     std::uint16_t id;
@@ -127,26 +222,34 @@ constexpr Sort sorts[]{
     {0x21004,u"zh-SG_stroke"}, {0x30404,u"zh-TW_pronun"}, {0x40411,u"ja-JP_radstr"}, {0x0040a,u"es-ES_tradnl"},
 };
 
-// A name in small letters with its parts separated by '-', or nothing when it
-// cannot be one.
-Text canonical(View name) {
-    auto text = fold_case(name);
+struct ViewHash {
+    using is_transparent = void;
+    std::size_t operator()(View s) const noexcept {
+        std::uint64_t h = 0xcbf29ce484222325ULL;
+        for (const char16_t ch : s) h = (h ^ static_cast<std::uint64_t>(ch)) * 0x100000001b3ULL;
+        return static_cast<std::size_t>(h);
+    }
+};
+
+// Stack-buffered canonicalization: valid locale tags contain only ASCII
+// [a-zA-Z0-9_-] with <=8-char subtags, so no CoreFoundation fold_case call
+// or heap allocation is needed on lookup.
+View canonical_into(View name, std::array<char16_t, 85>& buf) noexcept {
+    if (name.empty() || name.size() > buf.size()) return {};
     std::size_t length = 0;
-    for (auto& ch : text) {
-        if (ch == u'_') ch = u'-';
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        auto ch = name[i];
+        if (ch >= u'A' && ch <= u'Z') ch = static_cast<char16_t>(ch + 32);
+        else if (ch == u'_') ch = u'-';
         if (ch == u'-') {
             if (!length) return {};
             length = 0;
         } else if (!((ch >= u'a' && ch <= u'z') || (ch >= u'0' && ch <= u'9')) || ++length > 8) {
             return {};
         }
+        buf[i] = ch;
     }
-    return length ? text : Text{};
-}
-
-const Known* country(Dword id) {
-    const auto it = std::ranges::find(countries,id,&Known::id);
-    return it == std::end(countries) ? nullptr : it;
+    return length ? View(buf.data(), name.size()) : View{};
 }
 
 // Every language, the listed ones first and then one for each first country.
@@ -163,10 +266,51 @@ const std::vector<Language>& all_languages() {
     return all;
 }
 
+// Immutable O(1) lookup tables initialized once on first use (zero global
+// constructors, 100% lock-free concurrent reads).
+struct Tables {
+    std::unordered_map<Dword, const Known*> by_country_id;
+    std::unordered_map<Dword, const Language*> by_language_id;
+    std::unordered_map<Text, Dword, ViewHash, std::equal_to<>> by_name;
+
+    Tables() {
+        const auto& langs = all_languages();
+        by_country_id.reserve(std::size(countries) * 2);
+        by_language_id.reserve(langs.size() * 2);
+        by_name.reserve((std::size(countries) + langs.size() + std::size(sorts)) * 2);
+        std::array<char16_t, 85> buf;
+        for (const auto& entry : countries) {
+            by_country_id.emplace(entry.id, &entry);
+            if (const auto canon = canonical_into(entry.name, buf); !canon.empty())
+                by_name.try_emplace(Text(canon), entry.id);
+        }
+        for (const auto& entry : langs) {
+            by_language_id.emplace(entry.id, &entry);
+            if (const auto canon = canonical_into(entry.name, buf); !canon.empty())
+                by_name.try_emplace(Text(canon), entry.id);
+        }
+        for (const auto& entry : sorts) {
+            if (const auto canon = canonical_into(entry.name, buf); !canon.empty())
+                by_name.try_emplace(Text(canon), entry.id);
+        }
+    }
+};
+
+const Tables& tables() {
+    static const Tables instance;
+    return instance;
+}
+
+const Known* country(Dword id) {
+    const auto& map = tables().by_country_id;
+    const auto it = map.find(id);
+    return it == map.end() ? nullptr : it->second;
+}
+
 const Language* language(Dword id) {
-    const auto& all = all_languages();
-    const auto it = std::ranges::find(all,id,&Language::id);
-    return it == all.end() ? nullptr : &*it;
+    const auto& map = tables().by_language_id;
+    const auto it = map.find(id);
+    return it == map.end() ? nullptr : it->second;
 }
 
 template<typename Ref> using Owned = std::unique_ptr<std::remove_pointer_t<Ref>,decltype(&CFRelease)>;
@@ -430,35 +574,61 @@ std::optional<Value> make(Dword id, Dword type) {
     }
 }
 
+struct CachedField {
+    std::unique_ptr<Text> text; // stable address across unordered_map rehash
+    std::optional<Dword> number;
+    bool present{};
+};
+
+CachedField build_cached(Dword type, std::optional<Value> made) {
+    if (!made) return {};
+    CachedField out;
+    out.text = std::make_unique<Text>(std::move(made->text));
+    out.present = true;
+    if (made->number) {
+        Dword number = 0;
+        const bool hex = (type & 0xffff) == 1 || (type & 0xffff) == 9;
+        for (const auto ch : *out.text)
+            number = hex ? number*16 + (ch <= u'9' ? ch-u'0' : ch-u'a'+10) : number*10 + (ch-u'0');
+        out.number = number;
+    }
+    return out;
+}
+
 } // namespace
 
 Dword known(Dword id) {
-    if (std::ranges::find(sorts,id,&Sort::id) != std::end(sorts)) return id;
-    id &= 0xffff;
+    if (id > 0xffff) {
+        return std::ranges::find(sorts,id,&Sort::id) != std::end(sorts) ? id : 0;
+    }
     return id && (country(id) || language(id)) ? id : 0;
 }
 
 Dword find(View text) {
-    const auto wanted = canonical(text);
+    std::array<char16_t, 85> buf;
+    const auto wanted = canonical_into(text, buf);
     if (wanted.empty()) return 0;
-    for (const auto& entry : countries) if (canonical(entry.name) == wanted) return entry.id;
-    for (const auto& entry : all_languages()) if (canonical(entry.name) == wanted) return entry.id;
-    for (const auto& entry : sorts) if (canonical(entry.name) == wanted) return entry.id;
-    return 0;
+    const auto& map = tables().by_name;
+    const auto it = map.find(wanted);
+    return it == map.end() ? 0 : it->second;
 }
 
 Dword nearest(View text) {
-    auto wanted = canonical(text);
+    std::array<char16_t, 85> buf;
+    auto wanted = canonical_into(text, buf);
+    const auto& map = tables().by_name;
     while (!wanted.empty()) {
-        if (const auto id = find(wanted)) return id;
+        if (const auto it = map.find(wanted); it != map.end()) return it->second;
         const auto dash = wanted.rfind(u'-');
-        wanted.resize(dash == Text::npos ? 0 : dash);
+        wanted = dash == View::npos ? View{} : wanted.substr(0, dash);
     }
     return 0;
 }
 
 View name(Dword id) {
-    if (const auto sort = std::ranges::find(sorts,id,&Sort::id); sort != std::end(sorts)) return sort->name;
+    if (id > 0xffff) {
+        if (const auto sort = std::ranges::find(sorts,id,&Sort::id); sort != std::end(sorts)) return sort->name;
+    }
     id &= 0xffff;
     if (const auto entry = country(id)) return entry->name;
     const auto entry = language(id);
@@ -492,21 +662,26 @@ void each(const std::function<bool(Dword)>& visit) {
 
 std::optional<Field> field(Dword id, Dword type) {
     if ((type & 0xffff) == 0x5c) return Field{name(id)};
-    static std::mutex mutex;
-    static std::map<std::pair<Dword,Dword>,std::optional<Value>> values;
-    std::lock_guard lock(mutex);
-    auto it = values.find({id,type});
-    if (it == values.end()) it = values.emplace(std::pair{id,type},make(id,type)).first;
-    if (!it->second) return std::nullopt;
-    Field result{it->second->text};
-    if (it->second->number) {
-        Dword number = 0;
-        const bool hex = (type & 0xffff) == 1 || (type & 0xffff) == 9;
-        for (const auto ch : result.text)
-            number = hex ? number*16 + (ch <= u'9' ? ch-u'0' : ch-u'a'+10) : number*10 + (ch-u'0');
-        result.number = number;
+    struct FieldCache {
+        StripedRWLock rwlock;
+        std::unordered_map<std::uint64_t, CachedField> values;
+    };
+    static FieldCache cache;
+    const std::uint64_t key = (static_cast<std::uint64_t>(id) << 32) | type;
+    {
+        StripedRWLock::ReadGuard guard(cache.rwlock);
+        if (const auto it = cache.values.find(key); it != cache.values.end()) {
+            if (!it->second.present) return std::nullopt;
+            return Field{*it->second.text, it->second.number};
+        }
     }
-    return result;
+    // Compute CoreFoundation/ICU field outside any lock so concurrent threads
+    // reading other cached locale fields never stall.
+    auto entry = build_cached(type, make(id, type));
+    StripedRWLock::WriteGuard guard(cache.rwlock);
+    const auto [it, _] = cache.values.try_emplace(key, std::move(entry));
+    if (!it->second.present) return std::nullopt;
+    return Field{*it->second.text, it->second.number};
 }
 
 } // namespace transmute::win64::locales

@@ -34,7 +34,7 @@ std::vector<std::span<const Byte>> split(std::span<const Byte> bytes);
 std::vector<Byte> avc_config(std::span<const std::vector<Byte>> sps, std::span<const std::vector<Byte>> pps);
 
 struct Frame {
-    VideoFrame picture; // of the coded size
+    std::shared_ptr<const VideoFrame> picture; // coded size, shared with error concealment
     std::shared_ptr<const Sps> sps;
     std::optional<mf::Time> time, duration;
     bool key{};
@@ -43,7 +43,9 @@ struct Frame {
 class Decoder {
 public:
     // Takes bytes in the byte stream format, cut anywhere between units.
-    void push(std::span<const Byte> bytes, std::optional<mf::Time> time, std::optional<mf::Time> duration);
+    bool full() const;
+    void pop();
+    void push(std::vector<Byte> bytes, std::optional<mf::Time> time, std::optional<mf::Time> duration);
     void finish(); // no more units belong to the last picture, and none comes before it
     void reset();
     std::deque<Frame> ready;
@@ -61,6 +63,7 @@ private:
     std::optional<Slice> parse_slice(std::span<const Byte> unit, std::shared_ptr<const Sps>& sps) const;
     bool starts_picture(const Slice& s) const;
     int order_of(const Slice& s, const Sps& sps);
+    void resume();
     void complete();
     void release(std::size_t keep);
     bool prepare(const Sps& sps);
@@ -75,7 +78,14 @@ private:
     int previous_msb_{}, previous_lsb_{}, frame_num_offset_{};
     unsigned previous_frame_num_{};
     bool started_{};
-    std::optional<VideoFrame> last_; // shown again where a picture is damaged
+    std::shared_ptr<const VideoFrame> last_; // shown again where a picture is damaged
+    // Keep an oversized input compressed and resume as the caller takes
+    // pictures. Spans refer to input_, never to guest or caller storage.
+    std::vector<Byte> input_;
+    std::vector<std::span<const Byte>> units_;
+    std::size_t cursor_{}, decoded_bytes_{};
+    std::optional<mf::Time> time_, duration_;
+    bool finishing_{};
 };
 
 } // namespace transmute::win64::media::h264

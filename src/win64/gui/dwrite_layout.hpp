@@ -52,33 +52,68 @@ Ptr<TextFormat> create_format(Host& h, Call& c, Factory& f, Settings s);
 
 // Values over text positions 0..2^32-2, as runs of equal values.
 template<class T> class Ranges {
-    std::map<Word, T> at_;
+    T base_;
+    // Strictly sorted transitions at positions > 0; empty for uniform ranges.
+    std::vector<std::pair<Word, T>> extra_;
     static bool same(const T& a, const T& b) {
         if constexpr (std::is_same_v<T, Shared>) return address_of(a) == address_of(b);
         else return a == b;
     }
+    auto upper(Word position) const {
+        return std::upper_bound(extra_.begin(), extra_.end(), position,
+                                [](Word p, const std::pair<Word, T>& e) { return p < e.first; });
+    }
+    auto lower(Word position) {
+        return std::lower_bound(extra_.begin(), extra_.end(), position,
+                                [](const std::pair<Word, T>& e, Word p) { return e.first < p; });
+    }
 public:
-    explicit Ranges(T value) { at_.emplace(0, std::move(value)); }
-    auto find(Word position) const { return std::prev(at_.upper_bound(position)); }
-    const T& operator[](Word position) const { return find(position)->second; }
+    explicit Ranges(T value) : base_(std::move(value)) {}
+    const T& operator[](Word position) const {
+        if (extra_.empty() || position < extra_.front().first) return base_;
+        return std::prev(upper(position))->second;
+    }
     Word next(Word position) const {
-        const auto it = at_.upper_bound(position);
-        return it == at_.end() ? ~0u : it->first;
+        if (extra_.empty()) return ~0u;
+        const auto it = upper(position);
+        return it == extra_.end() ? ~0u : it->first;
     }
     Range range(Word position) const {
-        const auto first = find(position)->first;
-        return {first, next(position) - first};
+        if (extra_.empty()) return {0, ~0u};
+        const auto it = upper(position);
+        const Word first = it == extra_.begin() ? 0 : std::prev(it)->first;
+        const Word end = it == extra_.end() ? ~0u : it->first;
+        return {first, end - first};
     }
     void set(Word start, Word length, const T& value) {
-        const auto end = start + length;
         if (!length) return;
-        if (end != ~0u) at_.insert_or_assign(end, T((*this)[end]));
-        at_.erase(at_.lower_bound(start), end == ~0u ? at_.end() : at_.find(end));
-        at_.emplace(start, value);
-        for (const auto edge : {end, start}) { // merge equal neighbours
-            const auto it = at_.find(edge);
-            if (it != at_.end() && it != at_.begin() && same(std::prev(it)->second, it->second)) at_.erase(it);
+        const auto end = start + length;
+        std::optional<T> after;
+        if (end != ~0u) after.emplace((*this)[end]);
+        if (start == 0) {
+            base_ = value;
+            const auto to = end == ~0u ? extra_.end() : lower(end);
+            extra_.erase(extra_.begin(), to);
+        } else {
+            const auto from = lower(start);
+            const auto to = end == ~0u ? extra_.end() : lower(end);
+            const auto at = extra_.erase(from, to);
+            extra_.emplace(at, start, value);
         }
+        if (end != ~0u) {
+            const auto it = lower(end);
+            if (it != extra_.end() && it->first == end) it->second = std::move(*after);
+            else extra_.emplace(it, end, std::move(*after));
+        }
+        auto merge_at = [&](Word edge) {
+            if (edge == 0 || edge == ~0u) return;
+            const auto it = lower(edge);
+            if (it == extra_.end() || it->first != edge) return;
+            const T& prev = it == extra_.begin() ? base_ : std::prev(it)->second;
+            if (same(prev, it->second)) extra_.erase(it);
+        };
+        merge_at(end);
+        merge_at(start);
     }
 };
 

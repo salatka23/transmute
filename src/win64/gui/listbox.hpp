@@ -96,8 +96,8 @@ struct ListBox {
         if (clearing) return;
         clearing=true;
         auto old=std::move(items);
-        items.clear();
-        selected.clear();
+        std::vector<Ref>().swap(items);
+        std::vector<bool>().swap(selected);
         count=anchor=caret=top=0;
         current=-1;
         dirty=true;

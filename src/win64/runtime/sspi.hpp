@@ -3,6 +3,7 @@
 #include "win64/memory.hpp"
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 
@@ -30,6 +31,9 @@ public:
 
 private:
     struct Impl;
+    VirtualMemory& vm_;
+    const std::uint64_t logon_time_;
+    std::mutex mutex_;
     std::unique_ptr<Impl> impl_;
 };
 

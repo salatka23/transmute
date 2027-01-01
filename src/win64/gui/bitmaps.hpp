@@ -48,6 +48,10 @@ struct Target {
 
     offscreen::Color raw_ink{}, raw_background{};  // as set, before palette lookup
     bool monochrome{};  // a 1-bit device: pattern bits are copied as they are
+    offscreen::Rect bounds{};
+
+    bool valid() const { return surface != nullptr || bitmap != 0; }
+    offscreen::Rect target_area() const { return surface ? surface->area() : bounds; }
 
     // The brush colour at a device pixel, or nothing where a hatch gap is
     // transparent and the destination is left unchanged.
@@ -96,8 +100,11 @@ public:
     Va shell_glyph(shell_images::Glyph glyph, int width, int height);
     // Stock bitmaps survive. The call unmaps the view of a file mapping.
     bool destroy(Va id, Call* c = nullptr);
+    void collect_retired();
     void bind(System system);
     offscreen::Surface* surface(Va id);
+    std::optional<offscreen::Rect> area(Va id) const;
+    bool backed(Va id) const;
     bool contains(Va id) const;
     bool section(Va id) const;
     int depth(Va id) const;

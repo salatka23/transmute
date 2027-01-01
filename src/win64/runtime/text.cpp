@@ -5,11 +5,16 @@
 #include "win64/runtime/collation.hpp"
 #include "win64/runtime/darwin_framework.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/vm.hpp"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -48,13 +53,39 @@ std::basic_string<T> input(Call& c, Va src, int n) {
     return s;
 }
 
-// Capture the input before touching either output (they may overlap it).
 // Terminated strings stop at the current guest page until we know the
 // next page is needed. A split UTF-16 unit is checked as one operand.
 template<class T, std::size_t StackCap = 1024>
 struct UtfInput {
     std::array<T, StackCap> local;
     std::basic_string<T> large;
+
+    // Borrow only for operations which finish reading before any guest
+    // store. A counted input must be completely accessible, even if an
+    // early difference would decide an ordinal comparison.
+    std::basic_string_view<T> view(Memory& memory, Va src, int n,
+                                   std::size_t limit = max_length, bool include_nul = true) {
+        if (src % alignof(T) == 0) {
+            if (n >= 0) {
+                const auto count = static_cast<std::size_t>(n);
+                if (auto* p = direct_span(memory, src, count * sizeof(T), fast_read))
+                    return {reinterpret_cast<const T*>(p), count};
+            } else {
+                const T* first = nullptr;
+                for (std::size_t done = 0; done < limit;) {
+                    const auto cur = src + done * sizeof(T);
+                    const auto count = std::min<std::size_t>(limit - done, (page_size - cur % page_size) / sizeof(T));
+                    const auto* p = reinterpret_cast<const T*>(direct_span(memory, cur, count * sizeof(T), fast_read));
+                    if (!p) break;
+                    if (!done) first = p;
+                    if (const auto* end = std::char_traits<T>::find(p, count, T{}))
+                        return {first, done + static_cast<std::size_t>(end - p) + include_nul};
+                    done += count;
+                }
+            }
+        }
+        return read(memory, src, n, limit, include_nul);
+    }
 
     std::basic_string_view<T> read(Memory& memory, Va src, int n,
                                    std::size_t limit = max_length, bool include_nul = true) {
@@ -107,6 +138,27 @@ bool ascii(std::basic_string_view<T> text) {
     constexpr auto units = sizeof(mask) / sizeof(T);
     const T* p = text.data();
     std::size_t n = text.size();
+#if defined(__aarch64__)
+    while (n >= 32 / sizeof(T)) {
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(p);
+        const auto merged = vorrq_u8(vld1q_u8(bytes), vld1q_u8(bytes + 16));
+        if constexpr (sizeof(T) == 1) {
+            if (vmaxvq_u8(merged) >= 128) return false;
+        } else {
+            if (vmaxvq_u16(vreinterpretq_u16_u8(merged)) >= 128) return false;
+        }
+        p += 32 / sizeof(T);
+        n -= 32 / sizeof(T);
+    }
+#else
+    while (n >= 4 * units) {
+        std::uint64_t w[4];
+        std::memcpy(w, p, sizeof(w));
+        if ((w[0] | w[1] | w[2] | w[3]) & mask) return false;
+        p += 4 * units;
+        n -= 4 * units;
+    }
+#endif
     while (n >= units) {
         std::uint64_t word;
         std::memcpy(&word, p, sizeof(word));
@@ -119,15 +171,43 @@ bool ascii(std::basic_string_view<T> text) {
     return true;
 }
 
+// The required capacity is bounded by the input length, even when the
+// caller passes a very large buffer. No need to initialize unused units.
+template<class T>
+struct UtfOutput {
+    std::array<T, 1024> local;
+    std::unique_ptr<T[]> large;
+
+    T* buffer(std::size_t count) {
+        if (count <= local.size()) return local.data();
+        large.reset(new T[count]);
+        return large.get();
+    }
+};
+
 template<class Out, class In>
 Va ascii_output(Call& c, Va dst, int capacity, std::basic_string_view<In> text) {
     if (!capacity) return text.size();
     const auto count = std::min<std::size_t>(static_cast<std::size_t>(capacity), text.size());
-    std::array<Out, 1024> local;
-    std::basic_string<Out> large;
-    if (count > local.size()) large.resize(count);
-    Out* data = large.empty() ? local.data() : large.data();
-    for (std::size_t i = 0; i < count; ++i) data[i] = static_cast<Out>(static_cast<unsigned char>(text[i]));
+    // Stage the entire result, including for overlapping or aliased views.
+    // A checked destination that faults must not receive a partial store.
+    UtfOutput<Out> output;
+    Out* data = output.buffer(count);
+    std::size_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 16 <= count; i += 16) {
+        auto* out = reinterpret_cast<std::uint8_t*>(data + i);
+        const auto* in = reinterpret_cast<const std::uint8_t*>(text.data() + i);
+        if constexpr (sizeof(In) == 1) {
+            const auto v = vld1q_u8(in);
+            vst1q_u8(out, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(v))));
+            vst1q_u8(out + 16, vreinterpretq_u8_u16(vmovl_high_u8(v)));
+        } else {
+            vst1q_u8(out, vuzp1q_u8(vld1q_u8(in), vld1q_u8(in + 16)));
+        }
+    }
+#endif
+    for (; i < count; ++i) data[i] = static_cast<Out>(static_cast<unsigned char>(text[i]));
     c.memory.write(dst, data, count * sizeof(Out));
     if (count == text.size()) return count;
     c.error(122);
@@ -140,17 +220,13 @@ Va ascii_output(Call& c, Va dst, int capacity, std::basic_string_view<In> text) 
 Va convert_utf8_to_utf16(Call& c, Va dst, int capacity, std::string_view bytes, bool strict) {
     if (ascii(bytes)) return ascii_output<char16_t>(c, dst, capacity, bytes);
 
-    const std::size_t cap = static_cast<std::size_t>(capacity);
-    std::array<char16_t, 1024> local;
-    std::u16string large;
-    if (cap > local.size()) large.reserve(std::min(cap, bytes.size()));
+    const std::size_t cap = std::min<std::size_t>(capacity, bytes.size());
+    UtfOutput<char16_t> output;
+    auto* out = output.buffer(cap);
     std::size_t total = 0;
 
     auto emit = [&](char16_t ch) {
-        if (total < cap) {
-            if (cap <= local.size()) local[total] = ch;
-            else large.push_back(ch);
-        }
+        if (total < cap) out[total] = ch;
         ++total;
     };
 
@@ -197,7 +273,6 @@ Va convert_utf8_to_utf16(Call& c, Va dst, int capacity, std::string_view bytes, 
 
     if (!cap) return total;
     const std::size_t written = std::min(total, cap);
-    const char16_t* out = cap <= local.size() ? local.data() : large.data();
     if (written) c.memory.write(dst, out, written * sizeof(char16_t));
     if (total > cap) {
         c.error(122);
@@ -211,16 +286,14 @@ Va convert_utf8_to_utf16(Call& c, Va dst, int capacity, std::string_view bytes, 
 Va convert_utf16_to_utf8(Call& c, Va dst, int capacity, std::u16string_view text, bool strict) {
     if (ascii(text)) return ascii_output<char>(c, dst, capacity, text);
 
-    const std::size_t cap = static_cast<std::size_t>(capacity);
-    std::array<char, 1024> local;
-    std::string large;
-    if (cap > local.size()) large.reserve(std::min(cap, text.size() * 3));
+    const std::size_t cap = std::min<std::size_t>(capacity, text.size() * 3);
+    UtfOutput<char> output;
+    auto* out = output.buffer(cap);
     std::size_t total = 0, whole = 0;
 
     auto emit_seq = [&](const char* seq, std::size_t n) {
         if (total + n <= cap) {
-            if (cap <= local.size()) std::memcpy(local.data() + total, seq, n);
-            else large.append(seq, n);
+            std::memcpy(out + total, seq, n);
             whole = total + n;
         }
         total += n;
@@ -264,7 +337,6 @@ Va convert_utf16_to_utf8(Call& c, Va dst, int capacity, std::u16string_view text
     }
 
     if (!cap) return total;
-    const char* out = cap <= local.size() ? local.data() : large.data();
     if (total > cap) {
         if (whole) c.memory.write(dst, out, whole);
         c.error(122);
@@ -587,7 +659,7 @@ Va convert(Call& c, bool wide_input) {
     if (!wide_input) {
         if (!page) {
             UtfInput<char> captured;
-            const auto text = captured.read(c.memory, src, n);
+            const auto text = captured.view(c.memory, src, n);
             return convert_utf8_to_utf16(c, dst, capacity, text, (flags & strict) != 0);
         }
         bool exact{};
@@ -596,8 +668,14 @@ Va convert(Call& c, bool wide_input) {
     }
     if (!page) {
         UtfInput<char16_t> captured;
-        const auto text = captured.read(c.memory, src, n);
-        if (c.arg(7)) c.memory.write<unsigned>(c.arg(7), 0);
+        auto text = captured.view(c.memory, src, n);
+        // Read the input before fetching the last stack argument. Its
+        // destination may alias the input, even through a second mapping.
+        if (const auto used = c.arg(7)) {
+            if (text.data() != captured.local.data() && text.data() != captured.large.data())
+                text = captured.read(c.memory, src, static_cast<int>(text.size()));
+            c.memory.write<unsigned>(used, 0);
+        }
         return convert_utf16_to_utf8(c, dst, capacity, text, (flags & strict) != 0);
     }
     const auto text = input<char16_t>(c,src,n);
@@ -618,6 +696,42 @@ Va convert(Call& c, bool wide_input) {
 inline char16_t fast_upper(char16_t ch) {
     if (ch <= 127) return ch >= u'a' && ch <= u'z' ? static_cast<char16_t>(ch - 32) : ch;
     return Text::change_case(ch, true);
+}
+
+// Skip equal blocks without comparing the byte order of UTF-16. For a
+// mismatch the scalar path still decides the order and applies ICU casing.
+int ordinal(std::u16string_view a, std::u16string_view b, bool ignore_case) {
+    const std::size_t common = std::min(a.size(), b.size());
+    std::size_t i = 0;
+#if defined(__aarch64__)
+    auto ascii_upper = [](uint16x8_t v) {
+        const auto letters = vcleq_u16(vsubq_u16(v, vdupq_n_u16('a')), vdupq_n_u16('z' - 'a'));
+        return vsubq_u16(v, vandq_u16(letters, vdupq_n_u16(32)));
+    };
+    for (; i + 8 <= common; i += 8) {
+        auto x = vreinterpretq_u16_u8(vld1q_u8(reinterpret_cast<const std::uint8_t*>(a.data() + i)));
+        auto y = vreinterpretq_u16_u8(vld1q_u8(reinterpret_cast<const std::uint8_t*>(b.data() + i)));
+        if (ignore_case) {
+            x = ascii_upper(x);
+            y = ascii_upper(y);
+        }
+        if (!vminvq_u16(vceqq_u16(x, y))) break;
+    }
+#else
+    if (!ignore_case) return a.compare(b);
+    for (; i + 8 <= common; i += 8)
+        if (std::memcmp(a.data() + i, b.data() + i, 16)) break;
+#endif
+    for (; i < common; ++i) {
+        auto x = a[i], y = b[i];
+        if (x == y) continue;
+        if (ignore_case) {
+            x = fast_upper(x);
+            y = fast_upper(y);
+        }
+        if (x != y) return int(x) - int(y);
+    }
+    return (a.size() > b.size()) - (a.size() < b.size());
 }
 
 inline char16_t fast_change_case(char16_t ch, bool upper) {
@@ -743,20 +857,10 @@ std::optional<Va> Text::dispatch(std::string_view name, Call& c) {
         const auto n0 = static_cast<int>(c.arg(1)), n2 = static_cast<int>(c.arg(3));
         if (!p0 || !p2 || n0 > int(max_length) || n2 > int(max_length)) { c.error(87); return 0; }
         UtfInput<char16_t, 512> ca, cb;
-        const auto a = ca.read(c.memory, p0, n0 < 0 ? -1 : n0, n0 < 0 ? 32768u : max_length, false);
-        const auto b = cb.read(c.memory, p2, n2 < 0 ? -1 : n2, n2 < 0 ? 32768u : max_length, false);
-        if (!static_cast<unsigned>(c.arg(4))) {
-            const int cmp = a.compare(b);
-            return 2 + (cmp > 0) - (cmp < 0);
-        }
-        const std::size_t common = std::min(a.size(), b.size());
-        for (std::size_t i = 0; i < common; ++i) {
-            const char16_t xa = a[i], xb = b[i];
-            if (xa == xb) continue;
-            const char16_t ua = fast_upper(xa), ub = fast_upper(xb);
-            if (ua != ub) return 2 + (ua > ub) - (ua < ub);
-        }
-        return 2 + (a.size() > b.size()) - (a.size() < b.size());
+        const auto a = ca.view(c.memory, p0, n0, n0 < 0 ? 32768u : max_length, false);
+        const auto b = cb.view(c.memory, p2, n2, n2 < 0 ? 32768u : max_length, false);
+        const int cmp = ordinal(a, b, static_cast<unsigned>(c.arg(4)) != 0);
+        return 2 + (cmp > 0) - (cmp < 0);
     }
     if (name == "FindStringOrdinal") {
         // (flags, source, cchSource, value, cchValue, bIgnoreCase). A count

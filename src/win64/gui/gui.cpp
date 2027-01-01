@@ -153,12 +153,6 @@ Rect shifted(Rect r, int x, int y) {
             int(Word(r.right) + Word(x)), int(Word(r.bottom) + Word(y))};
 }
 
-bool valid_size(int x, int y, int width, int height) {
-    return width >= 0 && height >= 0 && width <= 8192 && height <= 8192 &&
-           width * height <= 16 * 1024 * 1024 &&
-           x <= std::numeric_limits<int>::max() - width && y <= std::numeric_limits<int>::max() - height;
-}
-
 // Windows accepts any position and size, and keeps what fits.
 Rect placed(int x, int y, int width, int height) {
     constexpr int far = 1 << 24;
@@ -208,6 +202,30 @@ struct Subclass {
     Va proc, key, data, order;
 };
 
+template<class T>
+struct Box {
+    std::unique_ptr<T> ptr;
+    explicit operator bool() const noexcept { return static_cast<bool>(ptr); }
+    T& operator*() const noexcept { return *ptr; }
+    T* operator->() const noexcept { return ptr.get(); }
+    T* get() const noexcept { return ptr.get(); }
+    template<class... Args>
+    T& emplace(Args&&... args) {
+        ptr = std::make_unique<T>(std::forward<Args>(args)...);
+        return *ptr;
+    }
+    Box& operator=(T value) {
+        ptr = std::make_unique<T>(std::move(value));
+        return *this;
+    }
+    Box& operator=(std::optional<T> value) {
+        if (value) ptr = std::make_unique<T>(std::move(*value));
+        else ptr.reset();
+        return *this;
+    }
+    void reset() noexcept { ptr.reset(); }
+};
+
 struct Window {
     // Capture guest identity before publishing the HWND. The backing-only
     // desktop DC has no HWND and is never registered in the shared map.
@@ -222,53 +240,13 @@ struct Window {
     Va parent{}, owner{};
     Va above() const { return parent ? parent : owner; } // gets its notifications
     Va dpi_context{};
-    Word atom{}, style{}, extended{};
-    std::u16string title, name;
-    acp::Stream characters;
-    std::map<std::pair<Word, std::u16string>, Va> properties;
-    std::vector<Subclass> subclasses;
-    // The encodings of the window procedure and of DWLP_DLGPROC.
-    bool ansi{}, dialog_ansi{};
-    std::set<Word> allowed_messages;
-    Rect deferred_paint{};
-    std::vector<std::uint8_t> extra;
-    // The client area in its own coordinates and in those of the parent's
-    // client area (a top-level window: the screen), and the whole window
-    // with its frame. The surface holds only the client area; the frame
-    // takes space and receives messages, but is not drawn.
-    Rect area{}, screen{}, outer{};
-    Rect normal{};               // `outer` while minimized or maximized
-    bool restore_maximized{};    // a minimized window that was maximized
-    // SetWindowRgn: the system-owned window region in window coordinates.
-    std::optional<std::vector<offscreen::Rect>> shape;
-    std::unique_ptr<offscreen::Surface> surface;
-    std::optional<dialogs::State> dialog;
-    std::optional<dialogs::Task> task;
-    std::shared_ptr<sheets::Sheet> sheet;
     Va control_font{};
-    buttons::State button;
-    buttons::Face face;
-    std::optional<Edit> edit;
-    std::optional<StatusBar> status;
-    theme::State theme;
-    std::array<events::Scroll, 2> scroll;
-    std::optional<controls::Tooltips> tips;
-    std::unique_ptr<lists::View> list;
-    std::unique_ptr<controls::ListBox> list_box;
     Va combo_owner{};            // the combo box that a ComboLBox belongs to
-    std::unique_ptr<controls::Tree> tree;
-    std::optional<controls::Progress> progress;
-    std::optional<controls::UpDown> updown;
-    std::shared_ptr<lists::Header> header;
-    std::unique_ptr<controls::Rebar> rebar;
-    std::shared_ptr<controls::Combo> combo;
-    std::unique_ptr<richedit::Control> rich;
-    std::unique_ptr<controls::Control> custom; // the classes of controls.cpp
-    std::unique_ptr<Staging> kept;             // guest copy of data it returned
-    // The built-in class whose procedure runs this window: its own class,
-    // or the one that a guest superclass passes its messages on to.
-    Word control{};
-    Region dirty;
+    Va own_dc{};                 // CS_OWNDC: keeps its state between uses
+    std::array<Va, 3> icons{};   // WM_SETICON: small, big, small2
+    Word atom{}, style{}, extended{}, control{}, affinity{};
+    // The encodings of the window procedure and of DWLP_DLGPROC.
+    bool ansi{}, dialog_ansi{}, restore_maximized{};
     bool erase{}, destroying{}, internal_paint{}, frame_dirty{};
     bool hidden_by_owner{};      // ShowOwnedPopups(owner, FALSE) hid it
     bool frozen{};               // a control after WM_SETREDRAW(FALSE)
@@ -276,9 +254,47 @@ struct Window {
     // Created with (or moved under) HWND_MESSAGE: never enumerated, shown,
     // hit-tested or broadcast to; it exists to receive messages.
     bool message_only{};
+    std::u16string title, name;
+    acp::Stream characters;
+    std::map<std::pair<Word, std::u16string>, Va> properties;
+    std::vector<Subclass> subclasses;
+    std::set<Word> allowed_messages;
+    std::vector<std::uint8_t> extra;
+    Region dirty;
+    // The client area in its own coordinates and in those of the parent's
+    // client area (a top-level window: the screen), and the whole window
+    // with its frame. The surface holds only the client area; the frame
+    // takes space and receives messages, but is not drawn.
+    Rect deferred_paint{}, area{}, screen{}, outer{}, normal{};
+    std::optional<Word> touch;   // RegisterTouchWindow flags
+    std::optional<Point> icon_at; // where the minimized window is or was
+    buttons::State button;
+    std::array<events::Scroll, 2> scroll;
+    // SetWindowRgn: the system-owned window region in window coordinates.
+    Box<std::vector<offscreen::Rect>> shape;
+    std::unique_ptr<offscreen::Surface> surface;
+    Box<dialogs::State> dialog;
+    Box<dialogs::Task> task;
+    std::shared_ptr<sheets::Sheet> sheet;
+    Box<buttons::Face> face_state;
+    Box<Edit> edit;
+    Box<StatusBar> status;
+    Box<theme::State> theme_state;
+    Box<controls::Tooltips> tips;
+    std::unique_ptr<lists::View> list;
+    std::unique_ptr<controls::ListBox> list_box;
+    std::unique_ptr<controls::Tree> tree;
+    Box<controls::Progress> progress;
+    Box<controls::UpDown> updown;
+    std::shared_ptr<lists::Header> header;
+    std::unique_ptr<controls::Rebar> rebar;
+    std::shared_ptr<controls::Combo> combo;
+    std::unique_ptr<richedit::Control> rich;
+    std::unique_ptr<controls::Control> custom; // the classes of controls.cpp
+    std::unique_ptr<Staging> kept;             // guest copy of data it returned
     // FindText/ReplaceText: the guest FINDREPLACE record and its owner.
     struct Find { Va record{}, owner{}; bool replace{}, ansi{}; };
-    std::optional<Find> find;
+    Box<Find> find;
     // MDIClient: CLIENTCREATESTRUCT values and the active child.
     struct Mdi {
         Va window_menu{}, frame_menu{}, active{};
@@ -286,13 +302,12 @@ struct Window {
         Va augmented{};       // the frame menu that shows the maximized child's buttons
         bool measuring{};     // a request to recompute the scroll ranges is queued
     };
-    std::optional<Mdi> mdi;
-    std::optional<Word> touch;   // RegisterTouchWindow flags
-    std::array<Va, 3> icons{};   // WM_SETICON: small, big, small2
-    std::optional<Point> icon_at; // where the minimized window is or was
+    Box<Mdi> mdi;
     std::unique_ptr<user_services::Extra> more;
-    Word affinity{};             // SetWindowDisplayAffinity
-    Va own_dc{};                 // CS_OWNDC: keeps its state between uses
+
+    buttons::Face& face() { return face_state ? *face_state : face_state.emplace(); }
+    theme::State& theme() { return theme_state ? *theme_state : theme_state.emplace(); }
+    const theme::State* theme_if() const { return theme_state.get(); }
 
     void invalidate(Rect rect, bool clear) {
         rect = intersection(area, rect);
@@ -694,24 +709,32 @@ struct Gui::Impl {
         return dc.bitmap ? *bitmaps.surface(dc.bitmap) : *dc.window->surface;
     }
 
-    gdi::Target target(Va handle) {
+    gdi::Target target(Va handle, bool need_surface = false) {
         auto it = dcs.find(handle);
         if (it == dcs.end()) return {};
         auto& dc = it->second;
         const auto color = resolve(dc, dc.brush == gdi::stock + 18 ? dc.drawing.brush_color : brushes.at(dc.brush));
-        auto& canvas = surface(dc);
+        offscreen::Surface* canvas{};
+        Rect bounds{};
+        if (dc.bitmap && !need_surface && bitmaps.backed(dc.bitmap)) {
+            bounds = *bitmaps.area(dc.bitmap);
+        } else {
+            canvas = &surface(dc);
+            bounds = canvas->area();
+        }
         auto& mapping = dc.drawing.mapping;
         if (mapping.mirrored()) {
             const bool whole = !dc.bitmap && (mapping.origin.x || mapping.origin.y);
-            mapping.width = whole ? dc.window->outer.right - dc.window->outer.left : canvas.area().right;
+            mapping.width = whole ? dc.window->outer.right - dc.window->outer.left : bounds.right;
         }
-        gdi::Target result{&canvas, dc.clip, dc.bitmap, color, resolve(dc, dc.ink), resolve(dc, dc.background),
+        gdi::Target result{canvas, dc.clip, dc.bitmap, color, resolve(dc, dc.ink), resolve(dc, dc.background),
                            dc.drawing.mapping, palettes.at(dc.palette), dc.stretch, dc.brush == gdi::stock + 5};
         if (auto p = patterns.find(dc.brush); p != patterns.end()) result.pattern = &p->second.tile;
         result.origin = {dc.brush_origin.x + mapping.origin.x, dc.brush_origin.y + mapping.origin.y};
         result.transparent = dc.drawing.mode == 1;
         result.raw_ink = dc.ink;
         result.raw_background = dc.background;
+        result.bounds = bounds;
         return result;
     }
 
@@ -886,15 +909,17 @@ struct Gui::Impl {
             if (pens.contains(id)) return std::exchange(dc.pen, id);
             if (brushes.contains(id)) return std::exchange(dc.brush, id);
             if (!id) return 0; // no error
-            if (auto* bitmap = bitmaps.surface(id)) {
+            if (auto area = bitmaps.area(id)) {
                 // The display is a 32-bit device: other device-dependent
                 // depths than its own and monochrome cannot be selected.
                 const int depth = bitmaps.depth(id);
                 if (!dc.initial_bitmap || (id != bitmaps.create_default() && selected(id, &dc)) ||
                     (!bitmaps.section(id) && depth != 1 && depth != 32)) return 0;
-                dc.system = regions::rectangle(bitmap->area());
+                dc.system = regions::rectangle(*area);
                 dc.select(dc.application);
-                return std::exchange(dc.bitmap, id);
+                const Va old = std::exchange(dc.bitmap, id);
+                if (old) bitmaps.collect_retired();
+                return old;
             }
             return fail(c, 6);
         }
@@ -2534,7 +2559,7 @@ struct Gui::Impl {
             if (enabled(win) && buttons::kind(win->style)!=buttons::group) {
                 if (buttons::Face::is_split(win->style)) {
                     ControlHost host(*this,c,win);
-                    if (std::int16_t(second) >= win->area.right-win->face.split_width(host)) {
+                    if (std::int16_t(second) >= win->area.right-win->face().split_width(host)) {
                         drop_down(c,win);
                         return 0;
                     }
@@ -3443,14 +3468,14 @@ struct Gui::Impl {
                     ++stats.paints;
                 }
                 const auto dc = id == paint ? host.open_dc(nullptr) : first;
-                win->face.paint(host, win->button, dc, id == paint);
+                win->face().paint(host, win->button, dc, id == paint);
                 if (id == paint) {
                     host.close_dc(dc);
                     if (!win->destroying) win->surface->present();
                 }
                 return 0;
             }
-            if (auto result = win->face.message(host, id, first, second)) return *result;
+            if (auto result = win->face().message(host, id, first, second)) return *result;
             if (win->destroying && id != nc_destroy) return 0;
             if (auto result=button_message(c,win,id,first,second)) return *result;
         }
@@ -3694,7 +3719,7 @@ struct Gui::Impl {
         hooks.font = [this](Va handle) { return rich_font(handle); };
         hooks.pressed = [this](int vk) { return (keyboard.keys[vk & 0xff] & 128) != 0; };
         hooks.draw = [this](Va dc, const auto& visit) {
-            const auto device = target(dc);
+            const auto device = target(dc, true);
             Point origin{};
             if (!device.surface || !device.mapping.device(origin)) return false;
             visit(*device.surface, device.clip, origin.x, origin.y);
@@ -4322,6 +4347,10 @@ struct Gui::Impl {
         for (auto& [thread, q] : queues)
             std::erase_if(q->pending_bytes,[&](const Message& event){return event.hwnd==win->hwnd;});
         win->registration.reset();
+        win->shape.reset();
+        win->properties.clear();
+        win->allowed_messages.clear();
+        Region().swap(win->dirty);
         std::erase(order, win->hwnd);
     }
 
@@ -4396,6 +4425,10 @@ struct Gui::Impl {
         for (auto& [thread, q] : queues)
             std::erase_if(q->pending_bytes,[&](const Message& event){return event.hwnd==win->hwnd;});
         win->registration.reset();
+        win->shape.reset();
+        win->properties.clear();
+        win->allowed_messages.clear();
+        Region().swap(win->dirty);
         std::erase(order, win->hwnd);
     }
 
@@ -5518,7 +5551,7 @@ struct Gui::Impl {
             if (!composition.empty()) {
                 composition.clear();
                 mirror_title.clear();
-                mirror_frame.clear();
+                std::vector<std::byte>().swap(mirror_frame);
                 endpoint->publish({});
             }
             return;
@@ -5548,7 +5581,10 @@ struct Gui::Impl {
         mirror_pointer = pointing;
         const auto width = unsigned(top->area.right), height = unsigned(top->area.bottom);
         const auto stride = std::size_t(width)*4;
-        mirror_frame.resize(stride*height);
+        const auto needed = stride*height;
+        if (mirror_frame.capacity() > std::max<std::size_t>(needed * 4, 256 * 1024))
+            std::vector<std::byte>(needed).swap(mirror_frame);
+        else mirror_frame.resize(needed);
         for (const auto& layer : layers) {
             const auto origin = layer.clip.top*stride + layer.clip.left*4;
             const auto source = shifted(layer.clip, -layer.bounds.left, -layer.bounds.top);
@@ -6283,10 +6319,11 @@ struct Gui::Impl {
         }
         if (name == "GetLayeredWindowAttributes") {
             // Only after SetLayeredWindowAttributes on a layered window.
-            if (!(win->extended & 0x80000) || !win->theme.layered) return failed(87);
-            if (c.arg(1)) c.memory.write(c.arg(1), win->theme.color_key);
-            if (c.arg(2)) c.memory.write<std::uint8_t>(c.arg(2), std::uint8_t(win->theme.alpha));
-            if (c.arg(3)) c.memory.write(c.arg(3), win->theme.layer_flags);
+            const auto* t = win->theme_if();
+            if (!(win->extended & 0x80000) || !t || !t->layered) return failed(87);
+            if (c.arg(1)) c.memory.write(c.arg(1), t->color_key);
+            if (c.arg(2)) c.memory.write<std::uint8_t>(c.arg(2), std::uint8_t(t->alpha));
+            if (c.arg(3)) c.memory.write(c.arg(3), t->layer_flags);
             return done(1);
         }
         if (name == "RegisterTouchWindow") {
@@ -6625,11 +6662,10 @@ struct Gui::Impl {
             return done(nested("DrawIconEx", c, {c.arg(0), Va(Word(x)), Va(Word(y)), c.arg(3), Va(Word(cx)), Va(Word(cy)), 0, 0,
                                                  Va(cx && cy ? 3 : 0xb)}));
         if (kind == 4) { // DST_BITMAP: copied through a memory DC
-            auto* bitmap = bitmaps.surface(c.arg(3));
-            if (!bitmap) return failed(6);
-            const auto area = bitmap->area();
-            if (!cx) cx = area.right - area.left;
-            if (!cy) cy = area.bottom - area.top;
+            const auto area = bitmaps.area(c.arg(3));
+            if (!area) return failed(6);
+            if (!cx) cx = area->right - area->left;
+            if (!cy) cy = area->bottom - area->top;
             const auto memory = nested("CreateCompatibleDC", c, {c.arg(0)});
             const auto old = nested("SelectObject", c, {memory, c.arg(3)});
             const auto copied = nested("BitBlt", c, {c.arg(0), Va(Word(x)), Va(Word(y)), Va(Word(cx)), Va(Word(cy)), memory, 0, 0, 0xcc0020});
@@ -6981,7 +7017,8 @@ struct Gui::Impl {
         }
         const Word flags = Word(args[8]);
         const bool indirect = name == "UpdateLayeredWindowIndirect"; // knows ULW_EX_NORESIZE
-        if (!(win->extended & 0x80000) || (flags & (indirect ? ~15u : ~7u)) || win->theme.layered) return failed(87);
+        if (!(win->extended & 0x80000) || (flags & (indirect ? ~15u : ~7u)) ||
+            (win->theme_if() && win->theme_if()->layered)) return failed(87);
         auto bounds = window_rect(win);
         int x = bounds.left, y = bounds.top, width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
         if (args[2]) { x = c.memory.read<int>(args[2]); y = c.memory.read<int>(args[2] + 4); }
@@ -6992,8 +7029,8 @@ struct Gui::Impl {
             position(c, win, WindowPos{win->hwnd, 0, x, y, width, height, 0x14}); // NOZORDER | NOACTIVATE
             if (!window(win->hwnd)) return failed(1400);
         }
-        if (flags & 1) win->theme.color_key = Word(args[6]);
-        if (args[7] && (flags & 2)) win->theme.alpha = (c.memory.read<Word>(args[7]) >> 16) & 255;
+        if (flags & 1) win->theme().color_key = Word(args[6]);
+        if (args[7] && (flags & 2)) win->theme().alpha = (c.memory.read<Word>(args[7]) >> 16) & 255;
         if (args[4]) {
             // The window shows the source bitmap; there is no desktop
             // behind an offscreen frame to blend with.
@@ -8964,7 +9001,7 @@ struct Gui::Impl {
         if (dc.suppressed && !(name.starts_with("DrawText") && (c.arg(4) & 0x400)))
             attempted(dc, dc.window->area);
         auto text = text_target(dc);
-        text.dst = target(it->first);
+        text.dst = target(it->first, true);
         const bool wide = name.ends_with('W');
         if (name.starts_with("DrawText")) return gdi::draw_text(c, text, wide, name.starts_with("DrawTextEx"));
         return gdi::text_out(c, text, wide, name.starts_with("Ext"));
@@ -9174,9 +9211,11 @@ struct Gui::Impl {
             }
             win->extended = window_edge(win->extended, win->style);
             if (!(win->extended & 0x80000)) { // the attributes go with WS_EX_LAYERED
-                win->theme.layered = false;
-                win->theme.color_key = win->theme.layer_flags = 0;
-                win->theme.alpha = 0;
+                if (auto* t = win->theme_state.get()) {
+                    t->layered = false;
+                    t->color_key = t->layer_flags = 0;
+                    t->alpha = 0;
+                }
             }
             c.memory.write(page.address, change[0]);
             c.memory.write(page.address + 4, target);
@@ -9501,6 +9540,7 @@ struct Gui::Impl {
                 if (win->own_dc == c.arg(0)) return 1; // stays with its window
             }
             dcs.erase(it);
+            bitmaps.collect_retired();
             return 1;
         }
         if (name == "CreateToolbarEx") return create_toolbar(c);
@@ -9819,7 +9859,9 @@ struct Gui::Impl {
             if (palettes.erase(id)) return 1;
             if (brushes.erase(id)) { patterns.erase(id); return 1; }
             ext_pens.erase(id);
-            return shapes.erase(id) || pens.erase(id) || fonts.erase(id) || bitmaps.destroy(id, &c);
+            const bool erased = shapes.erase(id) || pens.erase(id) || fonts.erase(id) || bitmaps.destroy(id, &c);
+            bitmaps.collect_retired();
+            return erased;
         }
         if (dc_attribute(name)) return dc_attributes(name, c);
         if (name == "DrawEdge" || name == "DrawFrameControl") {
@@ -9952,8 +9994,9 @@ struct Gui::Impl {
         if (theme::supports(name) && name != "SetLayeredWindowAttributes") {
             if (!win) return theme::invalid_handle;
             if (name == "SetWindowTheme") {
-                win->theme.app = c.arg(1) ? c.wide(c.arg(1)) : std::u16string{};
-                win->theme.classes = c.arg(2) ? c.wide(c.arg(2)) : std::u16string{};
+                auto& t = win->theme();
+                t.app = c.arg(1) ? c.wide(c.arg(1)) : std::u16string{};
+                t.classes = c.arg(2) ? c.wide(c.arg(2)) : std::u16string{};
                 send(c, win, 0x31a); // WM_THEMECHANGED
                 return 0;
             }
@@ -9985,11 +10028,12 @@ struct Gui::Impl {
                 // WTA_NONCLIENT with WTA_OPTIONS { flags, mask }
                 if (Word(c.arg(1)) != 1 || !c.arg(2) || Word(c.arg(3)) != 8) return theme::invalid_arg;
                 const Word flags = c.memory.read<Word>(c.arg(2)), mask = c.memory.read<Word>(c.arg(2) + 4);
-                win->theme.nonclient = (win->theme.nonclient & ~mask) | (flags & mask);
+                auto& t = win->theme();
+                t.nonclient = (t.nonclient & ~mask) | (flags & mask);
                 return 0;
             }
             if (name == "EnableThemeDialogTexture") {
-                win->theme.texture = Word(c.arg(1));
+                win->theme().texture = Word(c.arg(1));
                 return 0;
             }
             if (name == "DrawThemeParentBackground") {
@@ -10034,17 +10078,18 @@ struct Gui::Impl {
         if (name == "SetLayeredWindowAttributes") {
             const Word flags = Word(c.arg(3));
             if (!(win->extended & 0x80000) || flags & ~3u) return fail(c, 87);
-            const bool first = !std::exchange(win->theme.layered, true);
-            win->theme.layer_flags = flags;
-            if (flags & 1) win->theme.color_key = Word(c.arg(1));
-            if (flags & 2) win->theme.alpha = Word(c.arg(2)) & 255;
+            auto& t = win->theme();
+            const bool first = !std::exchange(t.layered, true);
+            t.layer_flags = flags;
+            if (flags & 1) t.color_key = Word(c.arg(1));
+            if (flags & 2) t.alpha = Word(c.arg(2)) & 255;
             // Only now does the system show the window, so all of it is painted.
             if (first && shown(win)) redraw(c, win, regions::rectangle(win->area), 0x85);
             return 1;
         }
         if (name=="GetClassNameA") return narrow_text(c,c.arg(1),int(c.arg(2)),win->name);
         if (name == "CreateCaret") {
-            if (c.arg(1) > 1 && !bitmaps.surface(c.arg(1))) return fail(c, 6);
+            if (c.arg(1) > 1 && !bitmaps.contains(c.arg(1))) return fail(c, 6);
             caret = {win->hwnd, c.arg(1), std::max(1, int(c.arg(2))), std::max(1, int(c.arg(3)))};
             return 1;
         }
@@ -10308,50 +10353,147 @@ struct Gui::Impl {
     }
 };
 
+namespace {
+
+void bind_class_procedures(window_classes::Registry& class_table,
+                           const std::function<Va(std::string_view, std::string_view)>& allocate) {
+    class_table.procedures.bind([allocate](std::u16string_view klass, std::string_view encoding) {
+        std::string_view library = "user32.dll";
+        for (const auto& item : window_classes::standard_classes)
+            if (item.name == klass && item.controls)
+                library = item.controls == 0x10000 ? "riched20.dll" : item.controls == 0x20000 ? "msftedit.dll" :
+                          item.controls == 0x40000 ? "riched32.dll" : "comctl32.dll";
+        return allocate(library, utf8(klass) + std::string(window_classes::Procedures::suffix) + std::string(encoding));
+    });
+}
+
+void validate_script(std::vector<GuiCommand>& commands) {
+    for (auto& item : commands) {
+        using Target = GuiCommand::Target;
+        const bool named = item.target == Target::Class || item.target == Target::Title;
+        if ((!named && item.target != Target::Main && item.target != Target::Focus && item.target != Target::Tray) ||
+            (named && item.class_name.empty()) || item.class_name.size() > 256 ||
+            item.class_name.find(u'\0') != item.class_name.npos)
+            throw std::invalid_argument("invalid guest message target");
+        if (item.expected_row) {
+            if (item.target!=Target::Class || folded(item.class_name)!=u"syslistview32" ||
+                item.message!=0x1073 || item.wparam>0x7fffffffu || item.expected_row->size()>32767 ||
+                item.expected_row->find(u'\0')!=item.expected_row->npos)
+                throw std::invalid_argument("invalid list row assertion");
+        } else if (item.target == Target::Tray) {
+            if ((item.message != 0x202 && item.message != 0x205) || item.wparam)
+                throw std::invalid_argument("invalid notification icon action");
+        } else if (!((item.message == close && !item.wparam) ||
+              ((item.message == 0x100 || item.message == 0x101) && item.wparam <= 0xff) ||
+              ((item.message == 0x102 || item.message == command) && item.wparam <= 0xffff)))
+            throw std::invalid_argument("invalid guest message or parameter");
+        if (item.target == Target::Class) item.class_name = folded(std::move(item.class_name));
+    }
+}
+
+} // namespace
+
 Gui::Gui() : Gui(nullptr) {}
-Gui::Gui(ResourceApi* resources) : impl_(std::make_unique<Impl>(resources)) {}
+Gui::Gui(ResourceApi* resources) : resources_(resources) {}
 Gui::~Gui() = default;
-void Gui::bind_files(Files& files) { impl_->files = &files; }
+
+Gui::Impl& Gui::ensure() {
+    if (auto* p = current()) return *p;
+    std::lock_guard lock(init_mutex_);
+    if (impl_) return *impl_;
+    auto created = std::make_unique<Impl>(resources_);
+    created->files = files_;
+    if (thread_count_) created->thread_count = std::move(thread_count_);
+    if (register_service_) {
+        created->register_service = register_service_;
+        bind_class_procedures(created->class_table, register_service_);
+        register_service_ = {};
+    }
+    if (shell_lists_) created->bitmaps.bind_shell_lists(std::move(shell_lists_));
+    if (observe_input_) created->observe_input = std::move(observe_input_);
+    if (pending_richedit_) {
+        created->bind_richedit(std::move(*pending_richedit_));
+        pending_richedit_.reset();
+    }
+    if (pending_show_window_) {
+        created->endpoint = pending_endpoint_ ? std::move(pending_endpoint_) : presentation::native_panel();
+    }
+    if (pending_user_module_) created->class_table.user_module = pending_user_module_;
+    if (pending_common_module_) created->class_table.common_module = pending_common_module_;
+    if (pending_common_controls_) created->common_controls |= pending_common_controls_;
+    created->raw.own_mouse = pending_own_mouse_;
+    created->raw.own_keys = pending_own_keys_;
+    if (!pending_commands_.empty()) {
+        for (auto& cmd : pending_commands_) created->commands.push_back(std::move(cmd));
+        std::vector<GuiCommand>().swap(pending_commands_);
+    }
+    impl_ = std::move(created);
+    impl_ptr_.store(impl_.get(), std::memory_order_release);
+    return *impl_;
+}
+
+void Gui::bind_files(Files& files) {
+    Impl* p = current();
+    if (!p) {
+        std::lock_guard lock(init_mutex_);
+        if (!impl_) { files_ = &files; return; }
+        p = impl_.get();
+    }
+    p->files = &files;
+}
 
 unsigned Gui::choose_path(Call& c, Va owner, std::u16string_view title,
                           std::u16string_view action, std::u16string& field, std::u16string_view label,
                           const FolderHooks* folder) {
-    Impl::Guard guard(impl_->user);
-    Impl::Constructing building(impl_->constructing);
+    auto& impl = ensure();
+    Impl::Guard guard(impl.user);
+    Impl::Constructing building(impl.constructing);
     dialogs::Task task;
     task.parent=owner;
     task.title=title;
     task.content=label;
     task.buttons={{1,std::u16string(action)},{2,u"Cancel"}};
-    try { return unsigned(impl_->scripted_choice(c,std::move(task),&field,folder)); }
+    try { return unsigned(impl.scripted_choice(c,std::move(task),&field,folder)); }
     catch (const regions::Limit&) { return unsigned(fail(c,8)); }
 }
 
 unsigned Gui::confirm_replace(Call& c, Va owner, std::u16string_view path) {
-    Impl::Guard guard(impl_->user);
-    Impl::Constructing building(impl_->constructing);
+    auto& impl = ensure();
+    Impl::Guard guard(impl.user);
+    Impl::Constructing building(impl.constructing);
     dialogs::Task task;
     task.parent=owner;
     task.title=u"Confirm Save As";
     task.content=path;
     task.buttons={{6,u"Yes"},{7,u"No"}};
-    try { return unsigned(impl_->scripted_choice(c,std::move(task))); }
+    try { return unsigned(impl.scripted_choice(c,std::move(task))); }
     catch (const regions::Limit&) { return unsigned(fail(c,8)); }
 }
 
 shell_images::Handles Gui::shell_icon(shell_images::Glyph glyph,unsigned flags) {
-    Impl::Guard guard(impl_->user);
-    return impl_->bitmaps.shell_icon(glyph,flags);
+    auto& impl = ensure();
+    Impl::Guard guard(impl.user);
+    return impl.bitmaps.shell_icon(glyph,flags);
 }
 
 Va Gui::shell_list(int side) {
-    Impl::Guard guard(impl_->user);
-    return impl_->bitmaps.shell_list(side);
+    auto& impl = ensure();
+    Impl::Guard guard(impl.user);
+    return impl.bitmaps.shell_list(side);
 }
-void Gui::bind_shell_lists(std::function<Va(int side)> allocate) { impl_->bitmaps.bind_shell_lists(std::move(allocate)); }
+void Gui::bind_shell_lists(std::function<Va(int side)> allocate) {
+    Impl* p = current();
+    if (!p) {
+        std::lock_guard lock(init_mutex_);
+        if (!impl_) { shell_lists_ = std::move(allocate); return; }
+        p = impl_.get();
+    }
+    p->bitmaps.bind_shell_lists(std::move(allocate));
+}
 Va Gui::shell_glyph(shell_images::Glyph glyph,int width,int height) {
-    Impl::Guard guard(impl_->user);
-    return impl_->bitmaps.shell_glyph(glyph,width,height);
+    auto& impl = ensure();
+    Impl::Guard guard(impl.user);
+    return impl.bitmaps.shell_glyph(glyph,width,height);
 }
 
 bool Gui::supports(std::string_view name) {
@@ -10486,78 +10628,97 @@ bool Gui::supports(std::string_view name) {
 
 std::optional<Va> Gui::dispatch(std::string_view name, Call& c, bool known) {
     if (!known && !supports(name)) return std::nullopt;
-    Impl::Guard guard(impl_->user);
+    auto& impl = ensure();
+    Impl::Guard guard(impl.user);
     try {
-        if (name.find(window_classes::Procedures::suffix) != name.npos) return impl_->direct(name, c);
-        return impl_->invoke(name, c);
+        if (name.find(window_classes::Procedures::suffix) != name.npos) return impl.direct(name, c);
+        return impl.invoke(name, c);
     }
     catch (const regions::Limit&) { return fail(c, 8); }
     catch (const handles::Exhausted& e) { return fail(c, e.error); }
 }
 
 GuiStats Gui::statistics() const {
-    Impl::Guard guard(impl_->user);
-    return impl_->stats;
+    auto* p = current();
+    if (!p) return {};
+    Impl::Guard guard(p->user);
+    return p->stats;
 }
 
 Va Gui::wait_for_input(Call& c, unsigned count, unsigned mask, unsigned flags, unsigned timeout,
                        const std::function<Va(unsigned)>& poll) {
-    Impl::Guard guard(impl_->user);
-    try { return impl_->wait_for_input(c, count, mask, flags, timeout, poll); }
+    auto& impl = ensure();
+    Impl::Guard guard(impl.user);
+    try { return impl.wait_for_input(c, count, mask, flags, timeout, poll); }
     catch (const regions::Limit&) { return fail(c, 8, 0xffffffff); }
 }
 
 void Gui::bind_procedures(const std::function<Va(std::string_view, std::string_view)>& allocate) {
-    Impl::Guard guard(impl_->user);
-    impl_->register_service = allocate;
-    impl_->class_table.procedures.bind([allocate](std::u16string_view klass, std::string_view encoding) {
-        std::string_view library = "user32.dll";
-        for (const auto& item : window_classes::standard_classes)
-            if (item.name == klass && item.controls)
-                library = item.controls == 0x10000 ? "riched20.dll" : item.controls == 0x20000 ? "msftedit.dll" :
-                          item.controls == 0x40000 ? "riched32.dll" : "comctl32.dll";
-        return allocate(library, utf8(klass) + std::string(window_classes::Procedures::suffix) + std::string(encoding));
-    });
+    Impl* p = current();
+    if (!p) {
+        std::lock_guard lock(init_mutex_);
+        if (!impl_) { register_service_ = allocate; return; }
+        p = impl_.get();
+    }
+    Impl::Guard guard(p->user);
+    p->register_service = allocate;
+    bind_class_procedures(p->class_table, allocate);
 }
 
 void Gui::bind_threads(std::function<std::size_t()> count) {
-    Impl::Guard guard(impl_->user);
-    impl_->thread_count = std::move(count);
+    Impl* p = current();
+    if (!p) {
+        std::lock_guard lock(init_mutex_);
+        if (!impl_) { thread_count_ = std::move(count); return; }
+        p = impl_.get();
+    }
+    Impl::Guard guard(p->user);
+    p->thread_count = std::move(count);
 }
 
 void Gui::thread_exit(Call& c) {
     if (!c.has_thread()) return;
-    Impl::Guard guard(impl_->user);
-    if (!impl_->existing_queue(c.thread_id())) return;
-    try { impl_->thread_exit(&c, c.thread_id()); }
+    auto* p = current();
+    if (!p) return;
+    Impl::Guard guard(p->user);
+    if (!p->existing_queue(c.thread_id())) return;
+    try { p->thread_exit(&c, c.thread_id()); }
     catch (const regions::Limit&) {}
 }
 
 void Gui::thread_released(unsigned thread) {
-    Impl::Guard guard(impl_->user);
-    impl_->thread_exit(nullptr, thread);
+    auto* p = current();
+    if (!p) return;
+    Impl::Guard guard(p->user);
+    p->thread_exit(nullptr, thread);
 }
 
 bool Gui::with_dc(Va handle, const std::function<void(const gdi::Target&,gdi::Bitmaps&)>& visit) {
-    Impl::Guard guard(impl_->user);
-    const auto dc = impl_->target(handle);
-    if (!dc.surface) return false;
-    visit(dc,impl_->bitmaps);
+    auto* p = current();
+    if (!p) return false;
+    Impl::Guard guard(p->user);
+    const auto dc = p->target(handle);
+    if (!dc.valid()) return false;
+    visit(dc, p->bitmaps);
     return true;
 }
 
 Va Gui::window_for_dc(Va handle) const {
-    Impl::Guard guard(impl_->user);
-    const auto it = impl_->dcs.find(handle);
-    if (it == impl_->dcs.end() || it->second.bitmap) return 0;
+    auto* p = current();
+    if (!p) return 0;
+    Impl::Guard guard(p->user);
+    const auto it = p->dcs.find(handle);
+    if (it == p->dcs.end() || it->second.bitmap) return 0;
     const auto& win = it->second.window;
     return win && !win->destroying ? win->hwnd : 0;
 }
 
 bool Gui::present_window(Va window, unsigned& width, unsigned& height, bool bgra,
                          std::span<const std::byte> data) {
-    Impl::Guard guard(impl_->user);
-    auto win = impl_->window(window);
+    auto* p = current();
+    if (!p) return false;
+    Impl::Guard guard(p->user);
+    auto win = p->window(window);
     if (!win || win->destroying || !win->surface || win->area.empty()) return false;
     auto target = win->surface->area();
     if (data.empty()) {
@@ -10566,7 +10727,7 @@ bool Gui::present_window(Va window, unsigned& width, unsigned& height, bool bgra
         return true;
     }
     if (!width || !height || width > 16384 || height > 16384 ||
-        data.size() != std::size_t(width) * height * 4 || impl_->update_lock == window)
+        data.size() != std::size_t(width) * height * 4 || p->update_lock == window)
         return false;
     if (width == unsigned(target.right) && height == unsigned(target.bottom)) {
         // COLORREF has RGBA byte order on Darwin. The bitmap writer ignores
@@ -10598,48 +10759,93 @@ bool Gui::present_window(Va window, unsigned& width, unsigned& height, bool bgra
             const auto sy = (2*y+1) * height / (2*target.bottom);
             for (int x = 0; x < target.right; ++x) {
                 const auto sx = (2*x+1) * width / (2*target.right);
-                const auto* p = data.data() + 4*(sy*width + sx);
-                row[x] = std::to_integer<Word>(p[bgra ? 2 : 0]) |
-                         (std::to_integer<Word>(p[1]) << 8) |
-                         (std::to_integer<Word>(p[bgra ? 0 : 2]) << 16);
+                const auto* px = data.data() + 4*(sy*width + sx);
+                row[x] = std::to_integer<Word>(px[bgra ? 2 : 0]) |
+                         (std::to_integer<Word>(px[1]) << 8) |
+                         (std::to_integer<Word>(px[bgra ? 0 : 2]) << 16);
             }
             win->surface->write({0,y,target.right,y+1}, row);
         }
     }
     win->surface->present();
-    if (offscreen::main_thread()) impl_->publish();
+    if (offscreen::main_thread()) p->publish();
     return true;
 }
 
 void Gui::show_window(bool enabled, std::shared_ptr<presentation::Endpoint> endpoint) {
-    Impl::Guard guard(impl_->user);
-    if (impl_->have_app) throw std::logic_error("display opt-in must precede guest window creation");
+    Impl* p = current();
+    if (!p) {
+        std::lock_guard lock(init_mutex_);
+        if (!impl_) {
+            pending_show_window_ = enabled;
+            pending_endpoint_ = enabled ? std::move(endpoint) : nullptr;
+            return;
+        }
+        p = impl_.get();
+    }
+    Impl::Guard guard(p->user);
+    if (p->have_app) throw std::logic_error("display opt-in must precede guest window creation");
     if (enabled && !endpoint) endpoint = presentation::native_panel();
-    impl_->endpoint = enabled ? std::move(endpoint) : nullptr;
+    p->endpoint = enabled ? std::move(endpoint) : nullptr;
 }
 
 void Gui::bind_richedit(richedit::Hooks hooks) {
-    Impl::Guard guard(impl_->user);
-    impl_->bind_richedit(std::move(hooks));
+    Impl* p = current();
+    if (!p) {
+        std::lock_guard lock(init_mutex_);
+        if (!impl_) { pending_richedit_.emplace(std::move(hooks)); return; }
+        p = impl_.get();
+    }
+    Impl::Guard guard(p->user);
+    p->bind_richedit(std::move(hooks));
 }
 
 void Gui::library_loaded(std::string_view library, Va base) {
-    Impl::Guard guard(impl_->user);
-    if (library == "user32.dll") impl_->class_table.user_module = base;
+    Impl* p = current();
+    if (!p) {
+        std::lock_guard lock(init_mutex_);
+        if (!impl_) {
+            if (library == "user32.dll") pending_user_module_ = base;
+            if (library == "comctl32.dll") {
+                pending_common_module_ = base;
+                pending_common_controls_ |= 0xffff;
+            }
+            if (library == "shell32.dll" || library == "comdlg32.dll") pending_common_controls_ |= 0xffff;
+            pending_common_controls_ |= richedit::library_classes(library);
+            return;
+        }
+        p = impl_.get();
+    }
+    Impl::Guard guard(p->user);
+    if (library == "user32.dll") p->class_table.user_module = base;
     if (library == "comctl32.dll") {
         // Version 6 registers every class; InitCommonControlsEx is optional.
-        impl_->class_table.common_module = base;
-        impl_->common_controls |= 0xffff;
+        p->class_table.common_module = base;
+        p->common_controls |= 0xffff;
     }
     // On Windows these import comctl32.
-    if (library == "shell32.dll" || library == "comdlg32.dll") impl_->common_controls |= 0xffff;
-    impl_->common_controls |= richedit::library_classes(library);
+    if (library == "shell32.dll" || library == "comdlg32.dll") p->common_controls |= 0xffff;
+    p->common_controls |= richedit::library_classes(library);
 }
 
-void Gui::observe_input(std::function<void(const InputEvent&)> observe) { impl_->observe_input = std::move(observe); }
+void Gui::observe_input(std::function<void(const InputEvent&)> observe) {
+    Impl* p = current();
+    if (!p) {
+        std::lock_guard lock(init_mutex_);
+        if (!impl_) { observe_input_ = std::move(observe); return; }
+        p = impl_.get();
+    }
+    p->observe_input = std::move(observe);
+}
 void Gui::claim_input(bool mouse, Va window) {
-    Impl::Guard guard(impl_->user);
-    (mouse ? impl_->raw.own_mouse : impl_->raw.own_keys) = window;
+    Impl* p = current();
+    if (!p) {
+        std::lock_guard lock(init_mutex_);
+        if (!impl_) { (mouse ? pending_own_mouse_ : pending_own_keys_) = window; return; }
+        p = impl_.get();
+    }
+    Impl::Guard guard(p->user);
+    (mouse ? p->raw.own_mouse : p->raw.own_keys) = window;
 }
 bool Gui::notify_icon(Call& c, bool wide) {
     constexpr Word add = 0, modify = 1, remove = 2, set_version = 4; // 3: NIM_SETFOCUS
@@ -10656,16 +10862,17 @@ bool Gui::notify_icon(Call& c, bool wide) {
         c.memory.read(data + guid_at, wanted.guid.data(), wanted.guid.size());
         wanted.by_guid = true;
     }
-    Impl::Guard guard(impl_->user);
-    auto& tray = impl_->tray;
+    auto& impl = ensure();
+    Impl::Guard guard(impl.user);
+    auto& tray = impl.tray;
     // The shell drops the icon of a window that no longer exists.
-    std::erase_if(tray, [&](const auto& icon) { return !impl_->window(icon.hwnd); });
+    std::erase_if(tray, [&](const auto& icon) { return !impl.window(icon.hwnd); });
     const auto found = std::ranges::find_if(tray, [&](const auto& icon) {
         return wanted.by_guid ? icon.by_guid && icon.guid == wanted.guid
                               : !icon.by_guid && icon.hwnd == wanted.hwnd && icon.id == wanted.id;
     });
     if (operation == add) {
-        if (found != tray.end() || !impl_->window(wanted.hwnd)) return false;
+        if (found != tray.end() || !impl.window(wanted.hwnd)) return false;
         if (flags & has_message) wanted.callback = c.memory.read<Word>(data + 24);
         tray.push_back(wanted);
         return true;
@@ -10682,37 +10889,29 @@ bool Gui::notify_icon(Call& c, bool wide) {
 }
 
 void Gui::script(std::vector<GuiCommand> commands) {
-    Impl::Guard guard(impl_->user);
-    std::deque<GuiCommand> checked;
-    for (auto& item : commands) {
-        using Target = GuiCommand::Target;
-        const bool named = item.target == Target::Class || item.target == Target::Title;
-        if ((!named && item.target != Target::Main && item.target != Target::Focus && item.target != Target::Tray) ||
-            (named && item.class_name.empty()) || item.class_name.size() > 256 ||
-            item.class_name.find(u'\0') != item.class_name.npos)
-            throw std::invalid_argument("invalid guest message target");
-        if (item.expected_row) {
-            if (item.target!=Target::Class || folded(item.class_name)!=u"syslistview32" ||
-                item.message!=0x1073 || item.wparam>0x7fffffffu || item.expected_row->size()>32767 ||
-                item.expected_row->find(u'\0')!=item.expected_row->npos)
-                throw std::invalid_argument("invalid list row assertion");
-        } else if (item.target == Target::Tray) {
-            if ((item.message != 0x202 && item.message != 0x205) || item.wparam)
-                throw std::invalid_argument("invalid notification icon action");
-        } else if (!((item.message == close && !item.wparam) ||
-              ((item.message == 0x100 || item.message == 0x101) && item.wparam <= 0xff) ||
-              ((item.message == 0x102 || item.message == command) && item.wparam <= 0xffff)))
-            throw std::invalid_argument("invalid guest message or parameter");
-        if (item.target == Target::Class) item.class_name = folded(std::move(item.class_name));
-        checked.push_back(std::move(item));
+    validate_script(commands);
+    Impl* p = current();
+    if (!p) {
+        std::lock_guard lock(init_mutex_);
+        if (!impl_) { pending_commands_ = std::move(commands); return; }
+        p = impl_.get();
     }
-    impl_->commands.swap(checked);
-    impl_->staged.reset();
+    Impl::Guard guard(p->user);
+    std::deque<GuiCommand> checked;
+    for (auto& item : commands) checked.push_back(std::move(item));
+    p->commands.swap(checked);
+    p->staged.reset();
 }
 
 std::size_t Gui::pending_script() const {
-    Impl::Guard guard(impl_->user);
-    return impl_->commands.size();
+    Impl* p = current();
+    if (!p) {
+        std::lock_guard lock(init_mutex_);
+        if (!impl_) return pending_commands_.size();
+        p = impl_.get();
+    }
+    Impl::Guard guard(p->user);
+    return p->commands.size();
 }
 
 } // namespace transmute::win64

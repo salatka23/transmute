@@ -159,7 +159,7 @@ private:
             visible.right = std::max(visible.right, r.right);
             visible.bottom = std::max(visible.bottom, r.bottom);
         }
-        area_ = regions::intersection(regions::intersection(visible, extent), dst.surface->area());
+        area_ = regions::intersection(regions::intersection(visible, extent), dst.target_area());
         if (area_.empty()) return false;
         pixels_.resize(std::size_t(area_.right - area_.left) * (area_.bottom - area_.top));
         return true;

@@ -4,6 +4,8 @@
 #include "win64/host/darwin/state_file.hpp"
 
 #include <fcntl.h>
+#include <os/lock.h>
+#include <sched.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -76,13 +78,24 @@ bool try_lock(int fd, int operation) {
 
 bool exclusive(int fd) { return try_lock(fd,LOCK_EX); }
 
+Va host_page_size() noexcept {
+    static const Va cached = static_cast<Va>(getpagesize());
+    return cached;
+}
+
 void lock_section(int fd, int operation) {
     if (try_lock(fd,operation)) return;
     // A forged metadata file with an unrelated advisory lock must not
     // hang the host. Normal contention lasts for one guest memory access.
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     for (unsigned attempt = 0; !try_lock(fd,operation); ++attempt) {
-        if (attempt < 8) continue;
+        if (attempt < 8) {
+#if defined(__aarch64__)
+            __builtin_arm_isb(15);
+#endif
+            if (attempt >= 4) sched_yield();
+            continue;
+        }
         if (std::chrono::steady_clock::now() > until) throw FileError(33,"section access timeout");
         std::this_thread::sleep_for(std::chrono::microseconds(20));
     }
@@ -127,7 +140,7 @@ struct AccessGate final : MemoryFence {
     Fd fd;
     Key identity{};
     State* shared{};
-    std::mutex local;
+    alignas(128) os_unfair_lock local_ = OS_UNFAIR_LOCK_INIT;
 
     ~AccessGate() override {
         if (shared) munmap(shared, sizeof(State));
@@ -137,14 +150,29 @@ struct AccessGate final : MemoryFence {
         fd.value = darwin::open_state_file(directory,"section-access");
         const auto info = checked_file(fd.value,directory);
         identity = {static_cast<Va>(info.st_dev),static_cast<Va>(info.st_ino)};
+        // Fast path: section-access is already initialized by the first opener.
+        // Avoid flock(LOCK_EX) + flock(LOCK_UN) + second fstat on every section open.
+        if (info.st_size == static_cast<off_t>(sizeof(State))) {
+            auto* mapped = static_cast<State*>(map_pages(fd.value,0,sizeof(State),true));
+            if (__atomic_load_n(&mapped->signature,__ATOMIC_ACQUIRE) == signature) {
+                shared = mapped;
+                return;
+            }
+            munmap(mapped, sizeof(State));
+        } else if (info.st_size != 0) {
+            throw FileError(13,"invalid section access metadata");
+        }
         lock_section(fd.value,LOCK_EX);
         const auto current = checked_file(fd.value,directory);
         if (!current.st_size) {
             const State initial{signature,0};
             if (pwrite(fd.value,&initial,sizeof initial,0) != sizeof initial) fail("initialize section access");
-        } else if (current.st_size != sizeof(State)) throw FileError(13,"invalid section access metadata");
+        } else if (current.st_size != static_cast<off_t>(sizeof(State))) {
+            throw FileError(13,"invalid section access metadata");
+        }
         shared = static_cast<State*>(map_pages(fd.value,0,sizeof(State),true));
-        if (shared->signature != signature) throw FileError(13,"invalid section access signature");
+        if (__atomic_load_n(&shared->signature,__ATOMIC_ACQUIRE) != signature)
+            throw FileError(13,"invalid section access signature");
         if (flock(fd.value,LOCK_UN)) fail("release section access metadata");
     }
 
@@ -155,18 +183,22 @@ struct AccessGate final : MemoryFence {
     }
 
     void lock() override {
-        std::unique_lock lock(local);
-        lock_section(fd.value,LOCK_EX);
+        os_unfair_lock_lock(&local_);
+        try {
+            lock_section(fd.value,LOCK_EX);
+        } catch (...) {
+            os_unfair_lock_unlock(&local_);
+            throw;
+        }
         // An odd value can remain after an abrupt process exit. The held
         // exclusive lease proves that no active writer owns it any longer.
         __atomic_fetch_or(&shared->sequence,1,__ATOMIC_ACQ_REL);
-        lock.release();
     }
 
     void unlock() noexcept override {
         __atomic_fetch_add(&shared->sequence,1,__ATOMIC_RELEASE);
         while (flock(fd.value,LOCK_UN) && errno == EINTR) {}
-        local.unlock();
+        os_unfair_lock_unlock(&local_);
     }
 };
 
@@ -230,7 +262,7 @@ struct FileSection::View final : MemoryView {
         if (private_copy || !owner->impl_->file) return;
         if (!length) length = mapped.size() - offset;
         offset += lead;
-        const auto start = offset - offset % static_cast<std::size_t>(getpagesize());
+        const auto start = offset - offset % static_cast<std::size_t>(host_page_size());
         if (msync(mapped.data()-lead+start, offset-start+length, MS_SYNC)) fail("flush Windows view");
     }
 };
@@ -406,7 +438,7 @@ std::shared_ptr<MemoryView> FileSection::view(Va offset, Va length, unsigned rig
     view->owner = shared_from_this();
     view->private_copy = copy;
     const auto bytes = round_pages(length);
-    view->lead = offset % static_cast<Va>(getpagesize());
+    view->lead = offset % host_page_size();
     const auto pos = (impl_->file ? 0 : data_offset) + offset - view->lead;
     // Darwin MAP_PRIVATE would detach an entire 16 KiB host page. Memory
     // implements FILE_MAP_COPY with sparse private 4 KiB guest pages instead.

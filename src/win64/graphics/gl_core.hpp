@@ -33,8 +33,6 @@ struct State {
     unsigned width{}, height{};
     unsigned draw_binding{}, read_binding{}; // guest-visible names
     unsigned error{};                        // pending guest-visible GL error
-    int interval{1};                         // wglSwapIntervalEXT
-    double next_present{};                   // steady-clock seconds
     std::map<unsigned,Va> extension_strings;
 
     explicit State(State* share);

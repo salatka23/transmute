@@ -557,21 +557,27 @@ Va create_hash(Context& x) { // (algorithm, hash*, object, object size, secret, 
         return 0;
     });
 }
+void hash_input(Context& x, Hasher& hash, Va address, Dword size, Dword chunk) {
+    if (!address && size) throw Status{nt::invalid_parameter};
+    const auto capacity = std::min(size,chunk);
+    if (!capacity) return;
+    auto part = std::make_unique_for_overwrite<std::uint8_t[]>(capacity);
+    for (Dword at = 0; at < size;) {
+        const auto n = std::min(capacity,size-at);
+        x.m.read(address+at,part.get(),n);
+        hash.update(View(part.get(),n));
+        at += n;
+    }
+}
 Va hash_data(Context& x) { // (hash, input, size, flags)
     return run(x,[&]() -> Va {
         const auto hash = objects(x).find<Hasher>(x.arg(0));
         if (!hash) return nt::invalid_handle;
         std::lock_guard lock(hash->mutex);
         if (hash->finished) return nt::invalid_handle;
-        const auto size = x.arg32(2);
-        if (x.arg32(3) || (!x.arg(1) && size)) return nt::invalid_parameter;
-        Bytes part(std::min<Dword>(size,1u << 20));
-        for (Dword at = 0; at < size;) {
-            const auto n = std::min<Dword>(Dword(part.size()),size-at);
-            x.m.read(x.arg(1)+at,part.data(),n);
-            hash->update(View(part).first(n));
-            at += n;
-        }
+        if (x.arg32(3)) return nt::invalid_parameter;
+        // Keep the update boundary if a later guest read faults.
+        hash_input(x,*hash,x.arg(1),x.arg32(2),1u << 20);
         return 0;
     });
 }
@@ -611,7 +617,9 @@ Va hash_once(Context& x) { // (algorithm, secret, size, input, size, output, siz
         const auto hash = make_hash(*provider,secret);
         wipe(secret);
         if (x.arg32(6) != hash->size()) return nt::invalid_parameter;
-        hash->update(input(x,x.arg(3),x.arg32(4)));
+        if (!x.arg(3) && x.arg32(4)) return nt::invalid_parameter;
+        if (x.arg32(4) > (1u << 30)) return no_memory;
+        hash_input(x,*hash,x.arg(3),x.arg32(4),65536);
         const auto value = hash->finish();
         x.m.write(x.arg(5),value.data(),value.size());
         return 0;

@@ -130,10 +130,9 @@ PeDirectory manifest_resources(const Memory& memory, Va base, PeDirectory resour
 // functions that advapi32 exports here (OpenProcessToken from
 // api-ms-win-core-processthreads, for example). kernel32 itself keeps its
 // own, smaller export table.
-bool Runtime::kernelbase_advapi(std::string_view dll, std::string_view name) {
-    if (name.empty()) return false;
-    const auto library = key(dll);
-    return core_host(dll,library) && !system_export(library,name) && system_export("advapi32.dll",name);
+bool Runtime::kernelbase_advapi(std::string_view library, std::string_view name) {
+    return !library.empty() && !name.empty() &&
+           !system_export(library,name) && system_export("advapi32.dll",name);
 }
 
 // ntdll, kernel32 and KernelBase are mapped into every Windows process,
@@ -425,14 +424,17 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         if (!importer) beside_ = main ? LibraryPaths::Beside{} : LibraryPaths::beside(requested,current.path,search_flags);
         // The imports of one library follow each other. No guest code runs
         // before all are bound, so the library that was found stays.
-        struct { std::string_view dll; Va base{}; bool core{}; } library;
+        struct { std::string_view dll; Va base{}; std::string core; } library;
         Va advapi_base{};
         current.image->bind_imports(memory_,base,[&](const PeImport& entry) {
             const auto& dll = entry.dll;
             const auto& symbol = entry.symbol;
             const auto ordinal = entry.ordinal;
-            if (library.dll != dll) library = {dll,0,core_host(dll,key(dll))};
-            const bool advapi = library.core && kernelbase_advapi(dll,symbol);
+            if (library.dll != dll) {
+                library = {dll,0,key(dll)};
+                if (!core_host(dll,library.core)) library.core.clear();
+            }
+            const bool advapi = kernelbase_advapi(library.core,symbol);
             auto& target = advapi ? advapi_base : library.base;
             if (!target) target = load(t,advapi ? std::string_view("advapi32.dll") : dll,false,false,0,&current);
             const auto result = resolve(t,target,symbol,ordinal,true,0,entry.hint);

@@ -43,17 +43,33 @@ void setup(Memory& m) {
     m.protect(code,page_size,rx);
 }
 
-// Exact dispatch bounds, including the first block when either override
-// is zero. By default only the instructions count.
-Va extent(const Memory& m, Va budget, Va length) {
+// Exact dispatch bounds of a step, including the first block when the override
+// is zero. Only the instructions count with flat memory.
+Va granted(const Memory& m, Va budget, Va length) {
     if (budget < length) return budget;
     if (!m.flat().base) return std::min<Va>(budget/length,32)*length;
     const char* limit = std::getenv("TRANSMUTE_CHAIN_LIMIT");
-    const char* hops = std::getenv("TRANSMUTE_CHAIN_HOPS");
     const auto grant = limit ? std::min<Va>(std::strtoull(limit,nullptr,0),jit::regs::max_chain_blocks)
                              : jit::regs::max_chain_blocks;
-    const auto count = hops ? std::strtoull(hops,nullptr,0) : UINT64_MAX;
-    return std::max<Va>(1,std::min<Va>(std::min(budget,grant)/length,count))*length;
+    return std::max<Va>(1,std::min(budget,grant)/length)*length;
+}
+
+// How many blocks each native chain may run. A step goes on with another one.
+Va hops() {
+    const char* v = std::getenv("TRANSMUTE_CHAIN_HOPS");
+    return v ? std::max<Va>(1,std::strtoull(v,nullptr,0)) : UINT64_MAX;
+}
+
+// What a single native chain of a step gets to.
+Va extent(const Memory& m, Va budget, Va length) {
+    const auto all = granted(m,budget,length);
+    return m.flat().base && budget >= length ? std::min(all/length,hops())*length : all;
+}
+
+// Of `steps` calls that ran `blocks` each.
+bool links(const Memory& m, const Counters& s, Va steps, Va blocks) {
+    const auto chains = m.flat().base && blocks ? (blocks-1)/hops()+1 : 1;
+    return s.jit_blocks == steps*blocks && s.native_links == steps*(blocks-chains);
 }
 
 void bounds() {
@@ -66,11 +82,10 @@ void bounds() {
         m.protect(code,page_size,rx);
         Engine jit(m,Mode::Jit);
         auto c=start();
-        constexpr auto budget = jit::regs::max_chain_blocks + 1;
+        const Va budget = hops() == UINT64_MAX ? jit::regs::max_chain_blocks + 1 : 1000;
         jit.step(c,budget,boundary);
         const auto& s=jit.counters();
-        check(c.rip==code && s.jit_instructions==extent(m,budget,1) &&
-              s.jit_blocks==s.jit_instructions && s.native_links+1==s.jit_blocks,
+        check(c.rip==code && s.jit_instructions==granted(m,budget,1) && links(m,s,1,s.jit_instructions),
               "one-instruction chain overflow or wrong limit");
     }
 }
@@ -160,17 +175,30 @@ void special_loops() {
         }
         bool has(Va pc) const { return std::ranges::find(stored,pc) != stored.end(); }
     };
-    for (const bool calls : {false,true}) {
+    enum { Indexed, Calls, Rotated };
+    for (const unsigned kind : {Indexed,Calls,Rotated}) {
+        const bool calls = kind != Indexed;
+        const Va head = kind == Rotated ? inner+11 : inner;
         Memory m;
         m.map(code,page_size,rw);
         m.map(data,3*page_size,rw);
         for (unsigned i=0; i<1024; ++i) m.write(table+4*i,(i+19)*0x45d9f3bu);
         if (calls) {
-            put(m,code,{0x31,0xc9,0xeb,12}); // xor ecx,ecx / jmp inner
-            // test eax,1 / jz even / call odd / jmp join / even: call flip
-            // join: inc ecx / cmp ecx,edx / jnz inner
-            put(m,inner,{0xf7,0xc0,1,0,0,0,0x74,7,0xe8,51,0,0,0,0xeb,5,0xe8,60,0,0,0,
-                         0xff,0xc1,0x39,0xd1,0x75,0xe6});
+            if (kind == Calls) {
+                put(m,code,{0x31,0xc9,0xeb,12}); // xor ecx,ecx / jmp inner
+                // test eax,1 / jz even / call odd / jmp join / even: call flip
+                // join: inc ecx / cmp ecx,edx / jnz inner
+                put(m,inner,{0xf7,0xc0,1,0,0,0,0x74,7,0xe8,51,0,0,0,0xeb,5,0xe8,60,0,0,0,
+                             0xff,0xc1,0x39,0xd1,0x75,0xe6});
+            } else {
+                // No branch to the head alone: the entry and the latch both
+                // lead into it on what a trace takes for the likely path.
+                put(m,code,{0x31,0xc9,0xeb,23}); // xor ecx,ecx / jmp head
+                // even: call flip / join: inc ecx / cmp ecx,edx / jz out
+                // head: test eax,1 / jz even / call odd / jmp join / out:
+                put(m,inner,{0xe8,75,0,0,0,0xff,0xc1,0x39,0xd1,0x74,15,
+                             0xf7,0xc0,1,0,0,0,0x74,0xed,0xe8,40,0,0,0,0xeb,0xeb});
+            }
             put(m,inner+26,{0xff,0xce,0x75,0xd2,0x41,0xff,0xe1}); // dec esi / jnz code / jmp r9
             put(m,inner+64,{0x83,0xc0,3,0xc3});                   // add eax,3 / ret
             put(m,inner+80,{0x83,0xf0,7,0xc3});                   // xor eax,7 / ret
@@ -226,11 +254,14 @@ void special_loops() {
             run(1,100);
             before = special();
             const auto translations = s.translations;
-            check(run(1000,3)<=2 && special()==before+limit && s.translations==translations+1,
+            // The arms and callees of a call loop have had no blocks so far.
+            const auto steps = run(1000,3);
+            check(special()==before+limit && s.translations>translations && s.translations<=translations+(calls ? 7 : 1) &&
+                      steps<=1+s.translations-translations,
                   "a short loop kept its entry");
             const auto exits = s.exit_loop;
             check(run(1000,3)==1 && special()==before+limit && s.exit_loop==exits,"a short loop left the chain");
-            check(cache.has(code) && !cache.has(inner),"stored what only this run has learned");
+            check(cache.has(code) && !cache.has(head),"stored what only this run has learned");
             m.order_accesses();
         }
         // The code of the plain blocks gives way to that of the ordered ones.
@@ -282,10 +313,10 @@ void multi_slab() {
     auto c=start();
     jit.step(c,8,boundary);
     const auto& s=jit.counters();
-    const auto n=extent(m,8,1);
+    const auto n=granted(m,8,1);
     check(s.persistent_hits==records && s.code_bytes>8*1024*1024 && s.arena_publishes==2 &&
           !s.slab_recycles && !s.translations && !s.exit_untranslated &&
-          s.jit_blocks==n && s.native_links+1==n && c.rip==(n%2 ? last : code),"multi-slab preload");
+          links(m,s,1,n) && c.rip==(n%2 ? last : code),"multi-slab preload");
     // Force the broad revision to advance while the image remains current.
     // In checked mode both cross-slab branches enter through guards.
     m.map(data,page_size,rw|Execute,MappingOrigin::GuestAllocation);
@@ -293,7 +324,7 @@ void multi_slab() {
     m.write<std::uint8_t>(data,0x90);
     c=start();
     jit.step(c,8,boundary);
-    check(!s.exit_stale_rev && s.jit_blocks==2*n && s.native_links+2==s.jit_blocks &&
+    check(!s.exit_stale_rev && links(m,s,2,n) &&
           c.rip==(n%2 ? last : code),"unrelated guest write invalidated prelinked image");
 }
 
@@ -552,7 +583,7 @@ void exercise() {
         jit.step(c,limit,boundary);
         const auto count=jit.counters().jit_instructions-before;
         // A successor that does not fit remains for a later prefix decode.
-        const auto want=extent(m,limit,3);
+        const auto want=granted(m,limit,3);
         check(count==want,"wrong chain extent or budget");
         for (Va i=0;i<count;++i) interp.step(expected,1);
         check(c.rip==expected.rip && c.rflags==expected.rflags &&
@@ -570,7 +601,7 @@ void exercise() {
     const auto before=jit.counters().jit_instructions;
     try {
         jit.step(c,20,boundary);
-        if (extent(m,20,3)==3) jit.step(c,17,boundary);
+        if (granted(m,20,3)==3) jit.step(c,17,boundary);
     }
     catch (const MemoryFault& fault) {
         faulted=fault.access==Write && fault.address==data+page_size;

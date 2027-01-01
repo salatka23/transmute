@@ -1,5 +1,7 @@
 #pragma once
 
+#include <os/lock.h>
+
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -11,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -236,17 +239,18 @@ private:
     std::shared_ptr<Share> share(Hold& hold, unsigned index); // with the lock held
     std::string station(Ref process);
     void listen();
-    int search(Hold& hold, std::u16string_view name, bool insensitive);
+    int search(Hold& hold, std::u16string_view name, bool insensitive, std::uint32_t* out_hash = nullptr);
 
     Map* map_{};
     int file_{-1}, directory_{-1};
     unsigned self_{none};
     std::uint32_t host_{};
     std::weak_ptr<Shared> weak_;
-    std::map<unsigned,unsigned> shares_; // of this process, by object; under the arena's lock
+    alignas(128) os_unfair_lock local_lock_ = OS_UNFAIR_LOCK_INIT;
+    std::unordered_map<unsigned,unsigned> shares_; // of this process, by object; under the arena's lock
     std::mutex mutex_; // wakes_, watches_
     std::vector<std::function<void()>> wakes_;
-    std::map<std::pair<unsigned,std::uint32_t>,std::shared_ptr<Watch>> watches_;
+    std::unordered_map<std::uint64_t,std::shared_ptr<Watch>> watches_;
     std::thread bell_thread_;
     std::atomic_bool stopping_{}, ending_{};
 };

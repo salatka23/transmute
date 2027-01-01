@@ -93,17 +93,17 @@ std::optional<Layout> parse(Memory& memory, Va info, const Use& use) {
     if (use.usage == 2) {
         out.table = default_table(1);
     } else if (use.usage == 1) {
-        std::vector<std::uint16_t> indices(count);
+        std::array<std::uint16_t, 256> indices{};
         memory.read(at, indices.data(), count * 2);
         for (Word i = 0; i < count && !use.palette.empty(); ++i)
             out.table[i] = use.palette[indices[i] % use.palette.size()] & white;
     } else if (h.size == 12) {
-        std::vector<Byte> triples(count * 3);
-        memory.read(at, triples.data(), triples.size());
+        std::array<Byte, 256 * 3> triples{};
+        memory.read(at, triples.data(), count * 3);
         for (Word i = 0; i < count; ++i)
             out.table[i] = triples[i*3+2] | Word(triples[i*3+1]) << 8 | Word(triples[i*3]) << 16;
     } else {
-        std::vector<Word> quads(count);
+        std::array<Word, 256> quads{};
         memory.read(at, quads.data(), count * 4);
         for (Word i = 0; i < count; ++i) out.table[i] = swapped(quads[i]) & white;
     }
@@ -169,19 +169,58 @@ void decode(const Layout& layout, const Byte* bytes, std::span<Color> row, int f
 
 Byte Nearest::operator()(std::span<const Color> table, Color color) {
     color &= white;
-    if (auto it = known_.find(color); it != known_.end()) return it->second;
+    if (color == 0) {
+        if (has_zero_) return zero_value_;
+    } else if (!table_.empty()) {
+        const std::size_t mask = table_.size() - 1;
+        const Word key_hi = color << 8;
+        std::size_t slot = ((color * 2654435761u) >> 15) & mask;
+        while (const Word entry = table_[slot]) {
+            if ((entry & 0xffffff00u) == key_hi) return Byte(entry & 0xffu);
+            slot = (slot + 1) & mask;
+        }
+    }
     Byte best = 0;
     int distance = std::numeric_limits<int>::max();
+    const int r = int(color & 255), g = int((color >> 8) & 255), b = int((color >> 16) & 255);
     for (std::size_t i = 0; i < table.size(); ++i) {
-        int sum = 0;
-        for (int shift : {0, 8, 16}) {
-            const int delta = int((table[i] >> shift) & 255) - int((color >> shift) & 255);
-            sum += delta * delta;
+        const Color entry = table[i];
+        const int dr = int(entry & 255) - r;
+        const int dg = int((entry >> 8) & 255) - g;
+        const int db = int((entry >> 16) & 255) - b;
+        const int sum = dr * dr + dg * dg + db * db;
+        if (sum < distance) {
+            distance = sum;
+            best = Byte(i);
+            if (sum == 0) break;
         }
-        if (sum < distance) { distance = sum; best = Byte(i); }
     }
-    if (known_.size() > 65536) known_.clear();
-    known_.emplace(color, best);
+    if (color == 0) {
+        has_zero_ = true;
+        zero_value_ = best;
+        return best;
+    }
+    if (count_ >= 65536) {
+        std::ranges::fill(table_, Word{});
+        count_ = 0;
+    }
+    if (table_.empty() || (count_ + 1) * 2 > table_.size()) {
+        const std::size_t next_size = table_.empty() ? 512 : table_.size() * 2;
+        std::vector<Word> grown(next_size, 0);
+        const std::size_t mask = next_size - 1;
+        for (const Word entry : table_) {
+            if (!entry) continue;
+            std::size_t slot = (((entry >> 8) * 2654435761u) >> 15) & mask;
+            while (grown[slot]) slot = (slot + 1) & mask;
+            grown[slot] = entry;
+        }
+        table_.swap(grown);
+    }
+    const std::size_t mask = table_.size() - 1;
+    std::size_t slot = ((color * 2654435761u) >> 15) & mask;
+    while (table_[slot]) slot = (slot + 1) & mask;
+    table_[slot] = (color << 8) | best;
+    ++count_;
     return best;
 }
 

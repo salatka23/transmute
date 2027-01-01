@@ -414,9 +414,10 @@ struct Stream {
         // A CR can span refills, and Ctrl-Z ends a text stream. Let get()
         // handle both so the guest cursor still counts physical bytes.
         if (text) {
-            std::size_t n = 0;
-            while (n < count && start[n] != '\r' && start[n] != 0x1a) ++n;
-            count = n;
+            if (const auto* cr = static_cast<const char*>(std::memchr(start,'\r',count)))
+                count = static_cast<std::size_t>(cr - start);
+            if (const auto* cz = static_cast<const char*>(std::memchr(start,0x1a,count)))
+                count = static_cast<std::size_t>(cz - start);
         }
         if (!count) return;
         if (!scratch) scratch = process->vm.allocate(buffer_size);
@@ -429,11 +430,12 @@ struct Stream {
 
     void start(int fd) {
         if (started) return;
-        // Keep consoles and stderr immediate. A redirected stdout should
-        // also make complete lines visible to a reader of the pipe.
+        // Keep consoles and stderr unbuffered. Redirected stdout (disk file or
+        // pipe) uses full buffering like Windows MSVCRT/UCRT; interactive stdin
+        // pipe reads flush idle stdout before blocking.
         if (!configured && !capacity && fd < 2 && (file || process->call("GetFileType",{token}) != 2)) {
             capacity = buffer_size;
-            line_flush = fd == 1;
+            line_flush = false;
         }
         started = true;
     }
@@ -685,9 +687,16 @@ struct Stream {
                 if (!used) { eof = true; break; }
                 const auto* p = storage.get()+consumed;
                 const auto available = std::min(limit-n,used-consumed);
-                std::size_t count = 0;
-                while (count < available && (!text || (p[count] != '\r' && p[count] != 0x1a))) {
-                    if (p[count++] == '\n' && line) break;
+                std::size_t count = available;
+                if (line) {
+                    if (const auto* nl = static_cast<const char*>(std::memchr(p,'\n',count)))
+                        count = static_cast<std::size_t>(nl - p) + 1;
+                }
+                if (text) {
+                    if (const auto* cr = static_cast<const char*>(std::memchr(p,'\r',count)))
+                        count = static_cast<std::size_t>(cr - p);
+                    if (const auto* cz = static_cast<const char*>(std::memchr(p,0x1a,count)))
+                        count = static_cast<std::size_t>(cz - p);
                 }
                 if (count) {
                     std::memcpy(out+n,p,count);
@@ -817,16 +826,36 @@ struct Streams::Impl {
     std::map<Va, Va> errors;
     Va error_list{};
     std::map<int, Stream> descriptors;
+    std::array<Stream*, 64> fd_cache{};
     std::map<Va, int> handles;
     std::set<Va> temporary; // handles from tmpfile
     FileApi* file_api{};
     ProcessIO bridge{vm};
     std::function<Va()> iob;
+    Va cached_iob{};
     // Address of the CRT _fmode global. Opens without an explicit text or
     // binary request use its value, which programs may assign directly.
     std::function<Va()> fmode;
     bool binary_default(Memory& memory) const {
         return fmode && memory.read<unsigned>(fmode()) == 0x8000;
+    }
+    Va iob_address() {
+        if (!cached_iob && iob) cached_iob = iob();
+        return cached_iob;
+    }
+    Stream* find_fd(int fd) {
+        if (static_cast<unsigned>(fd) < fd_cache.size()) return fd_cache[static_cast<unsigned>(fd)];
+        const auto entry = descriptors.find(fd);
+        return entry == descriptors.end() ? nullptr : &entry->second;
+    }
+    Stream& emplace_fd(int fd, Stream&& s) {
+        auto& ref = descriptors.emplace(fd,std::move(s)).first->second;
+        if (static_cast<unsigned>(fd) < fd_cache.size()) fd_cache[static_cast<unsigned>(fd)] = &ref;
+        return ref;
+    }
+    void erase_fd(int fd) {
+        if (static_cast<unsigned>(fd) < fd_cache.size()) fd_cache[static_cast<unsigned>(fd)] = nullptr;
+        descriptors.erase(fd);
     }
     Va table{};
     // The guest descriptor mirror is advisory. No handle or pointer is
@@ -928,14 +957,85 @@ struct Streams::Impl {
     }
 
     int descriptor(Va file) {
+        if (const auto base = iob_address()) {
+            const auto offset = file - base;
+            if (offset <= 96 && !(offset % 48)) return static_cast<int>(offset / 48);
+        }
         if (const auto found = handles.find(file); found != handles.end()) return found->second;
-        const auto offset = iob ? file-iob() : failed;
-        return offset <= 96 && !(offset%48) ? static_cast<int>(offset/48) : -1;
+        return -1;
     }
 
     Stream* find(Va file) {
-        const auto entry = descriptors.find(descriptor(file));
-        return entry == descriptors.end() ? nullptr : &entry->second;
+        const auto fd = descriptor(file);
+        return fd < 0 ? nullptr : find_fd(fd);
+    }
+
+    static bool can_fast_write(const Stream* s) noexcept {
+        return s && s->active == Stream::Idle && s->started && !s->published &&
+               s->stream_write && s->writable && !s->reading && !s->queued &&
+               !s->buffer && !s->unicode && s->storage && !s->line_flush;
+    }
+
+    // Append bytes directly into s.storage when everything fits without a flush.
+    static bool append_fast(Stream& s, std::string_view bytes, bool suffix = false, char delimiter = '\0') noexcept {
+        const std::size_t space = s.capacity - s.used;
+        const std::size_t extra = suffix ? (s.text && delimiter == '\n' ? 2u : 1u) : 0u;
+        if (bytes.size() + extra >= space) return false;
+        char* dst = s.storage.get() + s.used;
+        if (!s.text) {
+            if (!bytes.empty()) {
+                std::memcpy(dst,bytes.data(),bytes.size());
+                dst += bytes.size();
+            }
+            if (suffix) *dst++ = delimiter;
+            s.used = static_cast<std::size_t>(dst - s.storage.get());
+            s.can_push = false;
+            return true;
+        }
+        const char* p = bytes.data();
+        std::size_t rem = bytes.size();
+        const auto* nl = rem ? static_cast<const char*>(std::memchr(p,'\n',rem)) : nullptr;
+        if (!nl) {
+            if (rem) {
+                std::memcpy(dst,p,rem);
+                dst += rem;
+            }
+        } else {
+            // Check worst-case bound first; count newlines only near buffer full.
+            if (rem * 2 + extra >= space) {
+                std::size_t newlines = 0;
+                const char* q = nl;
+                while (q) {
+                    ++newlines;
+                    const auto left = rem - static_cast<std::size_t>(q - p) - 1;
+                    q = left ? static_cast<const char*>(std::memchr(q + 1,'\n',left)) : nullptr;
+                }
+                if (rem + newlines + extra >= space) return false;
+            }
+            while (nl) {
+                const auto seg = static_cast<std::size_t>(nl - p);
+                if (seg) {
+                    std::memcpy(dst,p,seg);
+                    dst += seg;
+                }
+                *dst++ = '\r';
+                *dst++ = '\n';
+                p = nl + 1;
+                rem -= seg + 1;
+                nl = rem ? static_cast<const char*>(std::memchr(p,'\n',rem)) : nullptr;
+            }
+            if (rem) {
+                std::memcpy(dst,p,rem);
+                dst += rem;
+            }
+        }
+        if (suffix) {
+            if (delimiter == '\n') *dst++ = '\r';
+            *dst++ = delimiter;
+        }
+        s.used = static_cast<std::size_t>(dst - s.storage.get());
+        s.can_push = false;
+        return true;
     }
 
     // Called with mutex held. ActiveIO owns the entire stream until it
@@ -949,15 +1049,138 @@ struct Streams::Impl {
             const auto ch = s->buffered_get();
             if (ch >= 0) return ch;
         } else if (s->stream_write && s->writable && !s->reading && !s->queued &&
-                   !s->buffer && s->storage && s->used + 1 < s->capacity) {
+                   !s->buffer && !s->unicode && s->storage && !s->line_flush) {
             const auto ch = static_cast<unsigned char>(c.arg(0));
-            if (ch != '\n' || (!s->text && !s->line_flush)) {
+            if (ch == '\n' && s->text) {
+                if (s->used + 2 < s->capacity) {
+                    s->storage[s->used++] = '\r';
+                    s->storage[s->used++] = '\n';
+                    s->can_push = false;
+                    return ch;
+                }
+            } else if (s->used + 1 < s->capacity) {
                 s->storage[s->used++] = static_cast<char>(ch);
                 s->can_push = false;
                 return ch;
             }
         }
         return std::nullopt;
+    }
+
+    std::optional<Va> buffered_output(Call& c, std::string_view name) {
+        const bool to_stdout = stdout_print(name);
+        auto* s = to_stdout ? find_fd(1) : find(c.arg(name == "fputs" ? 1 : 0));
+        if (!can_fast_write(s)) return std::nullopt;
+        Va address = c.arg(0);
+        bool suffix = name == "puts";
+        char delimiter = '\n';
+        if (!suffix && name != "fputs") {
+            const auto index = to_stdout ? 0u : 1u;
+            const auto format = c.arg(index);
+            if (!format || format % page_size > page_size - 5) return std::nullopt;
+            const auto* fmt = reinterpret_cast<const char*>(direct_span(c.memory,format,5,fast_read));
+            if (!fmt || fmt[0] != '%' || fmt[1] != 's') return std::nullopt;
+            const bool character = fmt[2] == '%' && fmt[3] == 'c' && !fmt[4];
+            if (fmt[2] && !character) {
+                if (fmt[2] == '%' || fmt[3]) return std::nullopt;
+                delimiter = fmt[2];
+            }
+            suffix = fmt[2] != 0;
+            if (name.starts_with('v')) {
+                const auto list = c.arg(index + 1);
+                if (!list) return std::nullopt;
+                const auto* args = direct_span(c.memory,list,character ? 2 * sizeof(Va) : sizeof(Va),fast_read);
+                if (!args) return std::nullopt;
+                std::memcpy(&address,args,sizeof(Va));
+                if (character) std::memcpy(&delimiter,args + sizeof(Va),1);
+            } else {
+                address = c.arg(index + 1);
+                if (character) delimiter = static_cast<char>(c.arg(index + 2));
+            }
+        }
+        if (!address) return std::nullopt;
+        const std::size_t avail = s->capacity - s->used;
+        if (avail <= 2) return std::nullopt;
+        const std::size_t page_left = page_size - static_cast<std::size_t>(address % page_size);
+        const std::size_t first_len = std::min(avail - 1,page_left);
+        const auto* p = reinterpret_cast<const char*>(direct_span(c.memory,address,first_len,fast_read));
+        if (!p) return std::nullopt;
+        const auto* end = static_cast<const char*>(std::memchr(p,0,first_len));
+        if (end) {
+            const auto length = static_cast<std::size_t>(end - p);
+            if (!append_fast(*s,{p,length},suffix,delimiter)) return std::nullopt;
+            return name == "fputs" ? 0 : length + suffix;
+        }
+        // Handle strings crossing into one adjacent readable page without falling back.
+        if (first_len == page_left && first_len + 1 < avail) {
+            const std::size_t second_len = std::min<std::size_t>(avail - 1 - first_len,page_size);
+            const auto* p2 = reinterpret_cast<const char*>(direct_span(c.memory,address + first_len,second_len,fast_read));
+            if (p2) {
+                if (const auto* end2 = static_cast<const char*>(std::memchr(p2,0,second_len))) {
+                    const auto length2 = static_cast<std::size_t>(end2 - p2);
+                    const auto total = first_len + length2;
+                    // Contiguous in flat guest memory when p2 == p + first_len.
+                    if (p2 == p + first_len) {
+                        if (!append_fast(*s,{p,total},suffix,delimiter)) return std::nullopt;
+                        return name == "fputs" ? 0 : total + suffix;
+                    }
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<Va> buffered_fwrite(Call& c) {
+        const auto ptr = c.arg(0), width = c.arg(1), count = c.arg(2);
+        if (!ptr || !width || !count || count > (UINT64_MAX - ptr) / width) return std::nullopt;
+        const auto size = width * count;
+        if (size >= buffer_size) return std::nullopt;
+        auto* s = find(c.arg(3));
+        if (!can_fast_write(s)) return std::nullopt;
+        const auto* p = reinterpret_cast<const char*>(direct_span(c.memory,ptr,size,fast_read));
+        if (!p || !append_fast(*s,{p,static_cast<std::size_t>(size)})) return std::nullopt;
+        return count;
+    }
+
+    std::optional<Va> buffered_fgets(Call& c) {
+        const auto out = c.arg(0);
+        const auto cap = static_cast<int>(c.arg(1));
+        if (!out || cap <= 1) return std::nullopt;
+        auto* s = find(c.arg(2));
+        if (!s || s->active != Stream::Idle || !s->started || s->published ||
+            !s->stream_read || !s->readable || !s->reading || s->consumed >= s->used ||
+            s->buffer || s->queued || s->pushed != -1 || s->eof || s->unicode)
+            return std::nullopt;
+        const char* p = s->storage.get() + s->consumed;
+        const std::size_t limit = static_cast<std::size_t>(cap - 1);
+        const std::size_t avail = std::min(limit,s->used - s->consumed);
+        const auto* nl = static_cast<const char*>(std::memchr(p,'\n',avail));
+        if (!nl && avail < limit) return std::nullopt; // need refill or EOF check
+        const std::size_t raw_len = nl ? static_cast<std::size_t>(nl - p) + 1 : avail;
+        std::size_t out_len = raw_len;
+        bool crlf = false;
+        if (s->text) {
+            const auto* cr = static_cast<const char*>(std::memchr(p,'\r',raw_len));
+            if (cr) {
+                if (!nl || cr != p + raw_len - 2) return std::nullopt;
+                crlf = true;
+                out_len = raw_len - 1;
+            }
+            if (std::memchr(p,0x1a,crlf ? raw_len - 2 : raw_len)) return std::nullopt;
+        }
+        auto* dst = reinterpret_cast<char*>(direct_span(c.memory,out,out_len + 1,fast_write));
+        if (!dst) return std::nullopt;
+        if (crlf) {
+            if (out_len > 1) std::memcpy(dst,p,out_len - 1);
+            dst[out_len - 1] = '\n';
+        } else {
+            std::memcpy(dst,p,out_len);
+        }
+        dst[out_len] = '\0';
+        s->consumed += raw_len;
+        s->can_push = true;
+        s->wide_tail = 0;
+        return out;
     }
 
     int available() const {
@@ -1023,7 +1246,7 @@ struct Streams::Impl {
             handles.erase(stream.handle);
             vm.release(stream.handle);
         }
-        descriptors.erase(fd);
+        erase_fd(fd);
     }
 
     Va open(Call& c, std::string_view name, bool high_level) {
@@ -1096,7 +1319,7 @@ struct Streams::Impl {
         else if (result.unicode && !marked && result.writable)
             result.file->write(result.text ? "\xef\xbb\xbf" : "\xff\xfe",result.text ? 3 : 2);
         if (temporary) files.set_disposition(*result.file,9);
-        auto& stream = descriptors.emplace(fd,std::move(result)).first->second;
+        auto& stream = emplace_fd(fd,std::move(result));
         try {
             if (file_api) stream.token = file_api->add_file(stream.file,path,access,stream.no_inherit ? 0 : 1);
             update_descriptor(c.memory,fd);
@@ -1134,7 +1357,7 @@ struct Streams::Impl {
             stream.readable = rights & 1;
             stream.writable = rights & 6;
         }
-        descriptors.emplace(fd,std::move(stream));
+        emplace_fd(fd,std::move(stream));
         update_descriptor(memory,fd);
         return fd;
     }
@@ -1158,7 +1381,7 @@ struct Streams::Impl {
                                                   : bridge.duplicate(stream.token);
         try {
             if (auto old = descriptors.find(fd); old != descriptors.end()) release(fd,old->second);
-            descriptors.emplace(fd,copy);
+            emplace_fd(fd,std::move(copy));
         } catch (...) {
             if (copy.token) {
                 if (copy.file) file_api->close_file(copy.token,*copy.file);
@@ -1443,25 +1666,24 @@ struct Streams::Impl {
     }
 
     Stream& reserve(Lock& lock, int fd, int replace) {
-        const auto initial = descriptors.find(fd);
-        if (initial == descriptors.end()) throw FileError(6,"invalid CRT descriptor");
-        if (replace < 0 && initial->second.active == Stream::Idle) return initial->second;
-        const auto token = initial->second.token;
+        auto* initial = find_fd(fd);
+        if (!initial) throw FileError(6,"invalid CRT descriptor");
+        if (replace < 0 && initial->active == Stream::Idle) return *initial;
+        const auto token = initial->token;
         for (;;) {
-            auto entry = descriptors.find(fd);
-            if (entry == descriptors.end() || entry->second.token != token)
+            auto* entry = find_fd(fd);
+            if (!entry || entry->token != token)
                 throw FileError(6,"closed CRT descriptor");
-            auto target = replace >= 0 && fd != replace ? descriptors.find(replace) : descriptors.end();
-            if (entry->second.active != Stream::Idle ||
-                (target != descriptors.end() && target->second.active != Stream::Idle)) {
+            auto* target = replace >= 0 && fd != replace ? find_fd(replace) : nullptr;
+            if (entry->active != Stream::Idle || (target && target->active != Stream::Idle)) {
                 idle.wait(lock);
                 continue;
             }
-            if (target != descriptors.end() && target->second.used && !target->second.reading) {
-                flush(lock,target->second);
+            if (target && target->used && !target->reading) {
+                flush(lock,*target);
                 continue; // the source may have been closed during the flush
             }
-            return entry->second;
+            return *entry;
         }
     }
 
@@ -1531,6 +1753,17 @@ struct Streams::Impl {
             fd = descriptor(pointer);
             if (fd < 0) throw FileError(6,"invalid FILE pointer");
         }
+        const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" || name == "transmute.fgetwc" || scan;
+        const bool writing = name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" ||
+                             name == "fputwc" || name == "fputws" || name == "fflush" || stream_print(name);
+        // Before a blocking pipe/console read on stdin, flush any buffered stdout
+        // so interactive piped callers never deadlock waiting on a prompt.
+        if (fd == 0 && (reading || name == "_read")) {
+            if (auto* in = find_fd(0); in && !in->file && (!in->reading || in->consumed == in->used)) {
+                if (auto* out = find_fd(1); out && out->active == Stream::Idle && out->used && !out->reading)
+                    flush(lock,*out);
+            }
+        }
         const int replace = name == "_dup2" ? static_cast<int>(c.arg(1)) : -1;
         auto& stream = reserve(lock,fd,replace);
         // A direct call to _filbuf need not have decremented _cnt. Avoid
@@ -1545,9 +1778,6 @@ struct Streams::Impl {
             update_descriptor(c.memory,fd);
             return 0;
         }
-        const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" || name == "transmute.fgetwc" || scan;
-        const bool writing = name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" ||
-                             name == "fputwc" || name == "fputws" || name == "fflush" || stream_print(name);
         try {
             if (reading || writing || name == "_read" || name == "_write") {
                 const auto cell = scan ? error_cell(teb) : 0;
@@ -1580,6 +1810,7 @@ void Streams::bind(FileApi& file_api, ProcessApi& process, std::function<Va()> i
     impl_->fmode = std::move(fmode);
     for (unsigned i=0; i<3; ++i) {
         auto& stream = impl_->descriptors[i];
+        impl_->fd_cache[i] = &stream;
         stream.token = 0x100 + i;
         stream.process = &impl_->bridge;
         stream.readable = i == 0;
@@ -1612,9 +1843,14 @@ void Streams::standard(Memory& memory, const std::array<Va,3>& handles) {
     for (int fd = 0; fd < 3; ++fd) {
         const auto token = handles[static_cast<unsigned>(fd)];
         if (token == 0x100u+unsigned(fd)) continue;
+        impl_->fd_cache[static_cast<unsigned>(fd)] = nullptr;
         auto old = impl_->descriptors.extract(fd);
         try { impl_->from_handle(memory,fd,token,0x4000); }
-        catch (const FileError&) { impl_->descriptors.insert(std::move(old)); }
+        catch (const FileError&) {
+            auto inserted = impl_->descriptors.insert(std::move(old));
+            if (inserted.position != impl_->descriptors.end())
+                impl_->fd_cache[static_cast<unsigned>(fd)] = &inserted.position->second;
+        }
     }
 }
 
@@ -1723,9 +1959,11 @@ std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
         if (name == "_filbuf") name = "fgetc";
         const bool reading = name == "fgetc" || name == "getc";
         const bool byte = reading || name == "fputc" || name == "putc";
+        const bool line_out = name == "fputs" || narrow_print(name);
+        const bool fast_rw = line_out || name == "fwrite" || name == "fgets";
         // Avoid the export and buffer-format scans on common FILE calls.
         const bool query = name == "_fileno" || name == "_isatty" || name == "ferror" || name == "feof";
-        if (!byte && !query && name != "fputs" && name != "fwrite" && !stream_print(name)) {
+        if (!byte && !query && !fast_rw && !supports_common_stream_format(name)) {
             if (!supports(name)) return std::nullopt;
             if (auto result = strings(name, c)) return result;
         }
@@ -1746,6 +1984,12 @@ std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
         }
         if (byte && !filbuf) {
             if (const auto hit = impl_->buffered_char(c,reading)) return hit;
+        } else if (line_out) {
+            if (const auto hit = impl_->buffered_output(c,name)) return hit;
+        } else if (name == "fwrite") {
+            if (const auto hit = impl_->buffered_fwrite(c)) return hit;
+        } else if (name == "fgets") {
+            if (const auto hit = impl_->buffered_fgets(c)) return hit;
         }
         return impl_->call(lock,name,c,teb,filbuf);
     } catch (const FileError& e) {

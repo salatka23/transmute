@@ -1169,7 +1169,7 @@ enum class Entered { Standalone, Linked, Guarded, StaleSelf };
 // allows every access of the corpus. Closed, all of them fault and continue
 // where the host would send them.
 enum class Alias { None, Open, Closed };
-enum class DispatchProbe { Empty, First, Second, Service, Cached, StaleCache, Pinned };
+enum class DispatchProbe { Empty, First, Second, Service, Cached, StaleCache, Pinned, Residency };
 
 DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t> all_words,
                             bool force_checked, Entered entered = Entered::Standalone,
@@ -1329,7 +1329,7 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
 
     static std::vector<jit::FastLink> no_links(jit::fast_table_size);
     std::vector<jit::FastLink> test_links;
-    bool service_called = false;
+    bool service_called = false, pins_observed = false;
     if (linked) {
         if (probe == DispatchProbe::First || probe == DispatchProbe::Second) {
             test_links.resize(jit::fast_table_size);
@@ -1411,6 +1411,26 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
     const auto load_cb = helper(
         [&](transmute::CpuState& s, transmute::GuestMemory&) {
             ++res.dyn_helpers.slow_mem;
+            if (probe == DispatchProbe::Residency && !pins_observed) {
+                // At the first checked load in block two, Cpu must still
+                // contain the initial state. The live values crossed the
+                // link and the access stub in their architectural homes.
+                for (unsigned g = R10; g <= R15; ++g)
+                    if (cpu_box->cpu.gpr[g] != cpu_ref.gpr[g] ||
+                        s.x[jit::regs::chain_pin(g)] != cpu_ref.gpr[g] + cpu_ref.gpr[Rax])
+                        throw std::runtime_error("lost or spilled extended GPR at link");
+                for (unsigned h = 0; h < jit::regs::xmm_pins; ++h) {
+                    if (std::memcmp(cpu_box->cpu.xmm[h],cpu_ref.xmm[h],16))
+                        throw std::runtime_error("spilled XMM at link");
+                    for (unsigned lane = 0; lane < 4; ++lane) {
+                        std::uint32_t in{}, got{};
+                        std::memcpy(&in,cpu_ref.xmm[h] + 4 * lane,4);
+                        std::memcpy(&got,reinterpret_cast<const std::uint8_t*>(&s.v[jit::regs::first_xmm + h]) + 4 * lane,4);
+                        if (got != in + in) throw std::runtime_error("lost XMM at link");
+                    }
+                }
+                pins_observed = true;
+            }
             const Va at = s.x[1];
             const auto access = static_cast<unsigned>(s.x[2]);
             sync_to_real();
@@ -1641,6 +1661,7 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
             throw std::runtime_error("x" + std::to_string(r) + " not preserved");
         }
         if (end.fpcr) throw std::runtime_error("FPCR not restored");
+        if (probe == DispatchProbe::Residency && !pins_observed) throw std::runtime_error("pin probe bypassed");
         if (probe == DispatchProbe::Service && !service_called) throw std::runtime_error("service was bypassed");
         if (chain.guard_fault != (res.guard_faults ? kGuestCodeBase : 0))
             throw std::runtime_error("a faulted access was not reported");
@@ -3235,6 +3256,34 @@ bool check_emitter_sequences() {
             }
         }
         for (const bool ordered : {false,true}) {
+            // All six high GPRs and eight XMMs are dirty on a direct
+            // edge. Force a C++ memory call (which poisons volatile
+            // registers) before consuming them. Also fault on this load.
+            for (const bool fault : {false,true}) {
+                CorpusCase pins;
+                pins.bytes = parse_hex_bytes(
+                    "4901c2 4901c3 4901c4 4901c5 4901c6 4901c7 "
+                    "660ffec0 660ffec9 660ffed2 660ffedb 660ffee4 660ffeed 660ffef6 660ffeff "
+                    "488b1e 4d01da 4d01ec 4d01fe 660ffec1 660ffed3 660ffee5 660ffef7");
+                pins.may_fault = fault;
+                pins.setup = [fault](Cpu& cpu,Memory&) {
+                    if (fault) cpu.gpr[Rsi] = 0;
+                    for (unsigned h = 0; h < jit::regs::xmm_pins; ++h)
+                        for (unsigned i = 0; i < 16; ++i) cpu.xmm[h][i] = static_cast<std::uint8_t>(17 * h + i + 1);
+                };
+                const auto ops = decode_block_bytes(code,kGuestCodeBase,pins.bytes);
+                const auto head = jit::lower(std::span(ops).first(14),true,ordered);
+                const auto next = jit::lower(std::span(ops).subspan(14),true,ordered);
+                const auto r = run_differential(pins,head,true,Entered::Linked,Alias::None,32,true,
+                                                DispatchProbe::Residency,next,ops[14].rip);
+                ++tests;
+                if (r.status != ExecStatus::Pass || r.jit_retired != (fault ? 14 : ops.size()) ||
+                    r.blocks_entered != 2 || !r.dyn_helpers.slow_mem) {
+                    ++failures;
+                    std::cout << "  FAIL linked pins ordered=" << ordered << " fault=" << fault
+                              << " retired=" << r.jit_retired << " " << r.detail << "\n";
+                }
+            }
             // Patch both the self edge and the fallthrough to a second
             // block. ADC consumes the loop's final carry and pinned GPRs.
             CorpusCase tc;
@@ -3270,6 +3319,10 @@ bool check_emitter_sequences() {
             loop("trace_jcc", "4883f90174094801d04883e90175f1", ordered, false, 2);
             loop("byte_scan", "0fb6064883c60183f8ff75f4", ordered);
             loop("byte_scan_fault", "0fb6064883c60183f8ff75f4", ordered, true);
+            // MOV opens a window before ADD borrows x14 for its memory
+            // operand. DEC keeps the carry. The next iteration needs a
+            // valid table again, even if the ADD was the last access.
+            loop("window_carry", "8b06035608ffc975f7", ordered);
             loop("sse2_search", "f30f6f06660f74c1660fd7c04883c6104883e90175ea", ordered);
             loop("mem_copy_unrolled", "488b06488b4e08488b56104c8b461848890748894f08488957104c894718"
                  "4883c6204883c7204983e90175d4", ordered);

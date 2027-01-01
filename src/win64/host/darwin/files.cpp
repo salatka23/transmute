@@ -166,6 +166,123 @@ bool is_dot_transmute_ascii(std::string_view name) noexcept {
     return true;
 }
 
+bool is_reserved_ascii(const char* s, std::size_t len) noexcept {
+    std::size_t stem_len = len;
+    for (std::size_t i = 0; i < len; ++i) {
+        if (s[i] == '.') { stem_len = i; break; }
+    }
+    while (stem_len > 0 && s[stem_len - 1] == ' ') --stem_len;
+    auto up = [](char c) noexcept -> char { return c >= 'a' && c <= 'z' ? static_cast<char>(c - 32) : c; };
+    if (stem_len == 3) {
+        const char c0 = up(s[0]), c1 = up(s[1]), c2 = up(s[2]);
+        return (c0 == 'C' && c1 == 'O' && c2 == 'N') || (c0 == 'P' && c1 == 'R' && c2 == 'N') ||
+               (c0 == 'A' && c1 == 'U' && c2 == 'X') || (c0 == 'N' && c1 == 'U' && c2 == 'L');
+    }
+    if (stem_len == 4) {
+        const char c0 = up(s[0]), c1 = up(s[1]), c2 = up(s[2]), c3 = s[3];
+        if (c3 < '1' || c3 > '9') return false;
+        return (c0 == 'C' && c1 == 'O' && c2 == 'M') || (c0 == 'L' && c1 == 'P' && c2 == 'T');
+    }
+    if (stem_len == 6) {
+        static constexpr char k[] = "CONIN$";
+        for (std::size_t i = 0; i < 6; ++i) if (up(s[i]) != k[i]) return false;
+        return true;
+    }
+    if (stem_len == 7) {
+        static constexpr char k[] = "CONOUT$";
+        for (std::size_t i = 0; i < 7; ++i) if (up(s[i]) != k[i]) return false;
+        return true;
+    }
+    return false;
+}
+
+// Fast zero-allocation ASCII resolver for normal absolute C:\... (or \\?\C:\...)
+// paths with no '.', '..', trailing slashes/dots/spaces, reserved names, or
+// non-ASCII characters. Returns false to fall back to the full resolver.
+bool try_fast_ascii_rel(std::u16string_view path, char (&out)[512], std::size_t& out_len,
+                        std::u16string_view& leaf_out) noexcept {
+    const bool verbatim = path.size() >= 7 && path[0] == u'\\' && path[1] == u'\\' &&
+                          path[2] == u'?' && path[3] == u'\\';
+    std::size_t pos = verbatim ? 4 : 0;
+    if (path.size() <= pos + 3) return false;
+    const char16_t drive = path[pos];
+    if ((drive != u'C' && drive != u'c') || path[pos + 1] != u':') return false;
+    const char16_t sep0 = path[pos + 2];
+    if (sep0 != u'\\' && sep0 != u'/') return false;
+    if (verbatim && sep0 != u'\\') return false; // verbatim paths do not normalize '/'
+    pos += 3;
+    const std::size_t n = path.size();
+    if (n - pos >= sizeof(out)) return false;
+    std::size_t dst = 0;
+    std::size_t comp_start = 0;
+    std::size_t leaf_src_start = pos;
+    bool first_comp = true;
+    auto finish_comp = [&](std::size_t comp_end) noexcept -> bool {
+        const std::size_t clen = comp_end - comp_start;
+        if (!clen) return false;
+        const char* comp = out + comp_start;
+        if (comp[clen - 1] == ' ' || comp[clen - 1] == '.') return false;
+        if (first_comp) {
+            if (is_dot_transmute_ascii({comp, clen})) return false;
+            first_comp = false;
+        }
+        if (clen <= 7 || (clen > 3 && (comp[3] == '.' || (clen > 4 && comp[4] == '.')))) {
+            if (is_reserved_ascii(comp, clen)) return false;
+        }
+        return true;
+    };
+    for (std::size_t i = pos; i < n; ++i) {
+        const char16_t ch = path[i];
+        if (ch == u'\\' || ch == u'/') {
+            if (verbatim && ch == u'/') return false;
+            if (!finish_comp(dst)) return false;
+            out[dst++] = '/';
+            comp_start = dst;
+            leaf_src_start = i + 1;
+            continue;
+        }
+        if (ch < 0x20 || ch >= 0x80) return false;
+        if (ch == u'<' || ch == u'>' || ch == u':' || ch == u'"' || ch == u'|' || ch == u'?' || ch == u'*')
+            return false;
+        out[dst++] = static_cast<char>(ch);
+    }
+    if (!finish_comp(dst)) return false;
+    out[dst] = '\0';
+    out_len = dst;
+    leaf_out = path.substr(leaf_src_start);
+    return true;
+}
+
+bool is_ascii_u16(std::u16string_view s) noexcept {
+    for (char16_t ch : s) if (ch >= 0x80) return false;
+    return true;
+}
+
+// ASCII case-insensitive glob matcher mirroring matches() for directory scans.
+bool matches_ascii_glob(std::u16string_view pattern, std::string_view name) noexcept {
+    const std::size_t pn = pattern.size(), nn = name.size();
+    std::size_t p = 0, n = 0, star_p = std::u16string_view::npos, star_n = 0;
+    auto low = [](char c) noexcept -> char16_t {
+        return static_cast<char16_t>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    };
+    while (n < nn) {
+        if (p < pn && pattern[p] == u'*') {
+            star_p = p++;
+            star_n = n;
+        } else if (p < pn && (pattern[p] == u'?' || pattern[p] == low(name[n]))) {
+            ++p;
+            ++n;
+        } else if (star_p != std::u16string_view::npos) {
+            p = star_p + 1;
+            n = ++star_n;
+        } else {
+            return false;
+        }
+    }
+    while (p < pn && pattern[p] == u'*') ++p;
+    return p == pn;
+}
+
 // Every guest-supplied component is opened relative to a pinned directory.
 // Never use O_TRUNC before checking the opened object's type and identity.
 Descriptor checked(int parent, const char* name, const struct stat& expected, int flags, struct stat* out_actual = nullptr) {
@@ -364,6 +481,68 @@ struct Share {
     std::shared_ptr<Deletion> deletion;
 };
 
+// Shared across all files opened from the same virtual drive. Allows lock-free,
+// zero-allocation probing for <prefix>/.transmute/byte-lock-<ino> on ReadFile
+// and WriteFile so files with no active locks never allocate ByteLocks or take
+// ByteLocks::Domain's global mutex.
+struct LockHint {
+    Descriptor root;
+    dev_t device{};
+    std::atomic<int> state_dir{-1};
+    mutable std::mutex domain_mutex;
+    std::shared_ptr<ByteLocks::Domain> domain;
+
+    LockHint(int drive_fd, dev_t dev)
+        : root(fcntl(drive_fd, F_DUPFD_CLOEXEC, 0)), device(dev) {
+        if (root.get() < 0) fail("pin lock hint root");
+    }
+    ~LockHint() {
+        const int dir = state_dir.load(std::memory_order_relaxed);
+        if (dir >= 0) close(dir);
+    }
+
+    bool has_proxy(ino_t ino) noexcept {
+        int dir = state_dir.load(std::memory_order_acquire);
+        if (dir < 0) {
+            const int opened = openat(root.get(), ".transmute", O_RDONLY | safe_open | O_DIRECTORY);
+            if (opened < 0) return errno != ENOENT;
+            struct stat st{};
+            if (fstat(opened, &st) || st.st_dev != device || st.st_uid != geteuid()) {
+                close(opened);
+                return true;
+            }
+            int expected = -1;
+            if (state_dir.compare_exchange_strong(expected, opened, std::memory_order_acq_rel))
+                dir = opened;
+            else {
+                close(opened);
+                dir = expected;
+            }
+        }
+        char buf[40];
+        static constexpr char prefix[] = "byte-lock-";
+        std::memcpy(buf, prefix, sizeof(prefix) - 1);
+        char digits[24];
+        std::size_t n = 0;
+        std::uint64_t v = static_cast<std::uint64_t>(ino);
+        do {
+            digits[n++] = static_cast<char>('0' + (v % 10));
+            v /= 10;
+        } while (v);
+        char* dst = buf + (sizeof(prefix) - 1);
+        while (n--) *dst++ = digits[n];
+        *dst = '\0';
+        struct stat st{};
+        return !(fstatat(dir, buf, &st, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT);
+    }
+
+    std::shared_ptr<ByteLocks::Domain> ensure_domain() {
+        std::lock_guard lock(domain_mutex);
+        if (!domain) domain = ByteLocks::domain(root.get());
+        return domain;
+    }
+};
+
 } // namespace
 
 struct File::Impl {
@@ -379,18 +558,18 @@ struct File::Impl {
     bool pos_known{true};
     bool shared_cursor{false};
     std::shared_ptr<Share> share;
-    std::shared_ptr<ByteLocks::Domain> lock_domain;
+    std::shared_ptr<LockHint> lock_hint;
     std::mutex locks_mutex;
     std::unique_ptr<ByteLocks> locks;
     std::atomic<ByteLocks*> locks_ptr{nullptr};
-    bool locks_closed{};
+    std::atomic<bool> locks_closed{false};
     mutable std::mutex mutex;
 
     Impl(Descriptor handle, const struct stat& st, std::u16string name, AccessMode access,
-         bool existed, unsigned allowed, std::shared_ptr<ByteLocks::Domain> domain)
+         bool existed, unsigned allowed, std::shared_ptr<LockHint> hint)
         : fd(std::move(handle)), name(std::move(name)), access(access), existed(existed),
           share(std::make_shared<Share>(Share{st.st_dev, st.st_ino, access.required, allowed, {}})),
-          lock_domain(std::move(domain)) {}
+          lock_hint(std::move(hint)) {}
 
     ~Impl() { if (share->deletion) share->deletion->closed(share.get()); }
 
@@ -398,8 +577,8 @@ struct File::Impl {
         if (auto* p = locks_ptr.load(std::memory_order_acquire)) return *p;
         std::lock_guard lock(locks_mutex);
         if (!locks) {
-            locks = std::make_unique<ByteLocks>(lock_domain, share->ino);
-            if (locks_closed) locks->close();
+            locks = std::make_unique<ByteLocks>(lock_hint->ensure_domain(), share->ino);
+            if (locks_closed.load(std::memory_order_acquire)) locks->close();
             locks_ptr.store(locks.get(), std::memory_order_release);
         }
         return *locks;
@@ -407,7 +586,7 @@ struct File::Impl {
 
     void cancel_locks() noexcept {
         std::lock_guard lock(locks_mutex);
-        locks_closed = true;
+        locks_closed.store(true, std::memory_order_release);
         if (locks) locks->close();
     }
 
@@ -429,6 +608,12 @@ struct File::Impl {
         else if (!positioned) offset = current_position();
         if (unbuffered && (offset % FileSpace::sector_size || length % FileSpace::sector_size))
             throw FileError(87, "unaligned unbuffered disk transfer");
+        if (locks_closed.load(std::memory_order_acquire)) throw FileError(995, "lock owner closed");
+        if (auto* p = locks_ptr.load(std::memory_order_acquire)) {
+            p->check(offset, length, write);
+            return;
+        }
+        if (!lock_hint || !lock_hint->has_proxy(share->ino)) return;
         ensure_locks().check(offset, length, write);
     }
 
@@ -603,10 +788,11 @@ void File::set_basic(std::uint64_t creation, std::uint64_t access, std::uint64_t
 
 struct Files::Impl {
     Descriptor drive;
-    std::shared_ptr<ByteLocks::Domain> lock_domain;
+    std::shared_ptr<LockHint> lock_hint;
     dev_t device{};
     ino_t drive_ino{};
     bool case_insensitive{};
+    std::string drive_path;
 
     // Lock order: `shares_mutex` (if acquired) ALWAYS precedes `cwd_mutex`
     // and `File::Impl::mutex`. `cwd_mutex` is a strict leaf lock.
@@ -623,6 +809,9 @@ struct Files::Impl {
         device = st.st_dev;
         drive_ino = st.st_ino;
         case_insensitive = fpathconf(drive.get(), _PC_CASE_SENSITIVE) == 0;
+        std::array<char, PATH_MAX> buf{};
+        if (!fcntl(drive.get(), F_GETPATH, buf.data())) drive_path = buf.data();
+        lock_hint = std::make_shared<LockHint>(drive.get(), device);
     }
 
     explicit Impl(Descriptor root) : drive(std::move(root)) { init_drive_props(); }
@@ -640,10 +829,8 @@ struct Files::Impl {
         init_drive_props();
     }
 
-    std::shared_ptr<ByteLocks::Domain> ensure_lock_domain() {
-        // Caller holds shares_mutex.
-        if (!lock_domain) lock_domain = ByteLocks::domain(drive.get());
-        return lock_domain;
+    const std::shared_ptr<LockHint>& ensure_lock_hint() const noexcept {
+        return lock_hint;
     }
 
     Path resolve_path(std::u16string_view text, bool pattern = false, bool wildcards = false) const {
@@ -774,11 +961,21 @@ struct Files::Impl {
     // Fast miss classifier on case-insensitive APFS when O_NOFOLLOW_ANY
     // returned ENOENT for a multi-component ASCII path.
     // Returns true if the error was thrown; false if caller should fall back.
-    bool classify_missing_parent(const std::string& rel) const {
+    bool classify_missing_parent(std::string_view rel) const {
         const auto slash = rel.rfind('/');
-        if (slash == std::string::npos) throw FileError(2, "file missing");
-        const std::string parent = rel.substr(0, slash);
-        Descriptor pfd(openat(drive.get(), parent.c_str(), safe_open | O_DIRECTORY | O_NOFOLLOW_ANY));
+        if (slash == std::string_view::npos) throw FileError(2, "file missing");
+        char stack_parent[512];
+        std::string heap_parent;
+        const char* parent_cstr = nullptr;
+        if (slash < sizeof(stack_parent)) {
+            std::memcpy(stack_parent, rel.data(), slash);
+            stack_parent[slash] = '\0';
+            parent_cstr = stack_parent;
+        } else {
+            heap_parent.assign(rel.data(), slash);
+            parent_cstr = heap_parent.c_str();
+        }
+        Descriptor pfd(openat(drive.get(), parent_cstr, safe_open | O_DIRECTORY | O_NOFOLLOW_ANY));
         if (pfd.get() >= 0) {
             const auto pst = details(pfd.get());
             if (!safe_node(pst, device)) throw FileError(5, "unsafe file type or link");
@@ -816,7 +1013,7 @@ std::shared_ptr<File> Files::section_file(const File& file, bool write) {
     if (fd.get() < 0) fail("duplicate mapped file");
     const auto st = details(fd.get());
     auto object = std::make_unique<File::Impl>(std::move(fd), st, from.name, from.access, true, 7,
-                                               impl_->ensure_lock_domain());
+                                               impl_->ensure_lock_hint());
     object->shared_cursor = true;
     object->pos_known = false;
     object->share->required = write ? write_share : 0;
@@ -887,12 +1084,8 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
         Descriptor fd(::open("/dev/null", open_flags | O_CLOEXEC));
         if (fd.get() < 0) fail("open null device");
         const auto st = details(fd.get());
-        std::shared_ptr<ByteLocks::Domain> domain;
-        {
-            std::lock_guard lock(impl_->shares_mutex);
-            domain = impl_->ensure_lock_domain();
-        }
-        auto object = std::make_unique<File::Impl>(std::move(fd), st, u"NUL", mode, true, 7, std::move(domain));
+        auto object = std::make_unique<File::Impl>(std::move(fd), st, u"NUL", mode, true, 7,
+                                                   impl_->ensure_lock_hint());
         object->shared_cursor = true;
         object->pos_known = false;
         object->share->deletion = std::make_shared<Deletion>();
@@ -903,15 +1096,27 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
     // openat(O_NOFOLLOW_ANY) + fstat outside shares_mutex, locking shares_mutex
     // only for O(1) per-inode sharing check and registration.
     AccessMode fast_mode(access);
+    const bool simple_native = !native || (!native->root && !native->supersede && !native->allocation);
     const bool can_fast_open = (disposition == existing || disposition == open_always) &&
                                !fast_mode.write && !fast_mode.append &&
-                               !(flags & delete_on_close) &&
-                               (!native || (!native->root && !native->supersede && !native->allocation));
+                               !(flags & delete_on_close) && simple_native;
     if (can_fast_open) {
-        auto parts = impl_->resolve_path(path);
-        if (parts.empty() && !(flags & backup_semantics)) throw FileError(5, "cannot modify drive root");
-        const std::string rel = parts.empty() ? std::string(".") : join_utf8(parts, parts.size());
-        Descriptor fd(openat(impl_->drive.get(), rel.c_str(), O_RDONLY | safe_open | O_NOFOLLOW_ANY));
+        char stack_rel[512];
+        std::size_t rel_len = 0;
+        std::u16string_view fast_leaf;
+        const bool fast_ascii = try_fast_ascii_rel(path, stack_rel, rel_len, fast_leaf);
+        Path parts;
+        std::string heap_rel;
+        const char* rel_cstr = stack_rel;
+        std::string_view rel_view{stack_rel, rel_len};
+        if (!fast_ascii) {
+            parts = impl_->resolve_path(path);
+            if (parts.empty() && !(flags & backup_semantics)) throw FileError(5, "cannot modify drive root");
+            heap_rel = parts.empty() ? std::string(".") : join_utf8(parts, parts.size());
+            rel_cstr = heap_rel.c_str();
+            rel_view = heap_rel;
+        }
+        Descriptor fd(openat(impl_->drive.get(), rel_cstr, O_RDONLY | safe_open | O_NOFOLLOW_ANY));
         if (fd.get() >= 0) {
             const auto st = details(fd.get());
             if (!safe_node(st, impl_->device)) throw FileError(5, "unsafe file type or link");
@@ -927,9 +1132,10 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
             if (direct && fcntl(fd.get(), F_NOCACHE, 1)) fail("set unbuffered file access");
             std::lock_guard lock(impl_->shares_mutex);
             auto deletion = impl_->check_sharing(st, fast_mode.required, share, nullptr, native != nullptr);
-            auto leaf_name = parts.empty() ? std::u16string(u".") : std::move(parts.back());
+            auto leaf_name = fast_ascii ? std::u16string(fast_leaf)
+                                        : (parts.empty() ? std::u16string(u".") : std::move(parts.back()));
             auto object = std::make_unique<File::Impl>(std::move(fd), st, std::move(leaf_name), fast_mode, true,
-                                                       share, impl_->ensure_lock_domain());
+                                                       share, impl_->ensure_lock_hint());
             object->share->deletion = deletion ? std::move(deletion) : std::make_shared<Deletion>();
             object->list_directory = list_directory;
             object->unbuffered = direct;
@@ -937,9 +1143,102 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
             return std::shared_ptr<File>(new File(std::move(object)));
         }
         if (errno == ELOOP) throw FileError(5, "unsafe file type or link");
-        if (errno == ENOENT && disposition == existing && impl_->case_insensitive && is_ascii_utf8(rel))
-            impl_->classify_missing_parent(rel);
+        if (errno == ENOENT && disposition == existing && impl_->case_insensitive &&
+            (fast_ascii || is_ascii_utf8(rel_view)))
+            impl_->classify_missing_parent(rel_view);
         // Fall through to full slow path (e.g. open_always creating a file, or case-sensitive lookup).
+    }
+
+    // Fast path for regular ASCII file creation/open-for-write (e.g. Go/Clang
+    // .o/.a/temp output): open the parent directory with O_NOFOLLOW_ANY outside
+    // shares_mutex, avoiding Path/std::string allocations and component walks.
+    const bool can_fast_write = simple_native && !(flags & (delete_on_close | backup_semantics)) &&
+                                (!native || !native->directory) &&
+                                (fast_mode.write || fast_mode.append) &&
+                                (disposition == create_new || disposition == create_always ||
+                                 disposition == existing || disposition == open_always);
+    if (can_fast_write) {
+        char stack_rel[512];
+        std::size_t rel_len = 0;
+        std::u16string_view fast_leaf;
+        if (try_fast_ascii_rel(path, stack_rel, rel_len, fast_leaf)) {
+            const std::string_view rel_view{stack_rel, rel_len};
+            const auto slash = rel_view.rfind('/');
+            Descriptor parent_owned(-1);
+            int parent_fd = impl_->drive.get();
+            const char* leaf_cstr = stack_rel;
+            bool parent_ok = true;
+            if (slash != std::string_view::npos) {
+                stack_rel[slash] = '\0';
+                leaf_cstr = stack_rel + slash + 1;
+                parent_owned = Descriptor(openat(impl_->drive.get(), stack_rel,
+                                                 safe_open | O_DIRECTORY | O_NOFOLLOW_ANY));
+                if (parent_owned.get() >= 0) {
+                    const auto pst = details(parent_owned.get());
+                    if (!safe_node(pst, impl_->device)) throw FileError(5, "unsafe file type or link");
+                    parent_fd = parent_owned.get();
+                } else {
+                    if (errno == ELOOP) throw FileError(5, "unsafe file type or link");
+                    if (errno == ENOENT && impl_->case_insensitive) throw FileError(3, "directory missing");
+                    parent_ok = false;
+                }
+            }
+            if (parent_ok) {
+                const bool direct = (flags & 0x20000000u) != 0;
+                const bool synchronous = (flags & 0x80000000u) != 0;
+                const int open_flags = (fast_mode.read ? O_RDWR : O_WRONLY) |
+                                       (fast_mode.append ? O_APPEND : 0) | (synchronous ? O_SYNC : 0);
+                std::lock_guard lock(impl_->shares_mutex);
+                struct stat st{};
+                const int rc = fstatat(parent_fd, leaf_cstr, &st, AT_SYMLINK_NOFOLLOW);
+                if (rc != 0 && errno == ENOENT && impl_->case_insensitive) {
+                    if (disposition == existing) throw FileError(2, "file missing");
+                    Descriptor fd(openat(parent_fd, leaf_cstr, safe_open | open_flags | O_CREAT | O_EXCL, 0600));
+                    if (fd.get() < 0) fail("create file");
+                    try {
+                        if (flags & stored_attributes) save_attributes(fd.get(), flags | archive);
+                        if (direct && fcntl(fd.get(), F_NOCACHE, 1)) fail("set unbuffered file access");
+                    } catch (...) {
+                        struct stat actual{};
+                        if (!fstatat(parent_fd, leaf_cstr, &actual, AT_SYMLINK_NOFOLLOW) &&
+                            actual.st_dev == impl_->device && actual.st_ino == details(fd.get()).st_ino)
+                            unlinkat(parent_fd, leaf_cstr, 0);
+                        throw;
+                    }
+                    const auto opened_st = details(fd.get());
+                    auto object = std::make_unique<File::Impl>(std::move(fd), opened_st, std::u16string(fast_leaf),
+                                                               fast_mode, false, share, impl_->ensure_lock_hint());
+                    object->share->deletion = std::make_shared<Deletion>();
+                    object->unbuffered = direct;
+                    impl_->add_share(object->share);
+                    return std::shared_ptr<File>(new File(std::move(object)));
+                }
+                if (rc == 0 && safe_node(st, impl_->device) && S_ISREG(st.st_mode)) {
+                    if (disposition == create_new) throw FileError(80, "file exists");
+                    const bool truncating = disposition == create_always;
+                    auto deletion = impl_->check_sharing(st, fast_mode.required | (truncating ? write_share : 0),
+                                                         share, nullptr, native != nullptr);
+                    struct stat opened_st{};
+                    auto fd = checked(parent_fd, leaf_cstr, st, open_flags, &opened_st);
+                    if (direct && fcntl(fd.get(), F_NOCACHE, 1)) fail("set unbuffered file access");
+                    const auto prior = attributes(fd.get(), opened_st);
+                    if (prior & readonly) throw FileError(5, "read-only file");
+                    if (disposition == create_always && (flags & normal) &&
+                        (prior & (hidden | system_file) & ~flags)) throw FileError(5, "protected file attributes");
+                    if (truncating) {
+                        resize_file(fd.get(), 0);
+                        if (native && (flags & stored_attributes))
+                            save_attributes(fd.get(), prior | flags | archive);
+                    }
+                    auto object = std::make_unique<File::Impl>(std::move(fd), opened_st, std::u16string(fast_leaf),
+                                                               fast_mode, true, share, impl_->ensure_lock_hint());
+                    object->share->deletion = deletion ? std::move(deletion) : std::make_shared<Deletion>();
+                    object->unbuffered = direct;
+                    impl_->add_share(object->share);
+                    return std::shared_ptr<File>(new File(std::move(object)));
+                }
+            }
+        }
     }
 
     std::lock_guard lock(impl_->shares_mutex);
@@ -1055,7 +1354,7 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
     }
     if (!have_st) opened_st = details(fd.get());
     auto object = std::make_unique<File::Impl>(std::move(fd), opened_st, utf16(leaf.name), mode, leaf.exists,
-                                               share, impl_->ensure_lock_domain());
+                                               share, impl_->ensure_lock_hint());
     object->share->deletion = deletion ? std::move(deletion) : std::make_shared<Deletion>();
     object->list_directory = list_directory;
     object->unbuffered = direct;
@@ -1069,6 +1368,20 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
 }
 
 FileInfo Files::info(std::u16string_view path) const {
+    char stack_rel[512];
+    std::size_t rel_len = 0;
+    std::u16string_view fast_leaf;
+    if (try_fast_ascii_rel(path, stack_rel, rel_len, fast_leaf)) {
+        Descriptor fd(openat(impl_->drive.get(), stack_rel, O_RDONLY | safe_open | O_NOFOLLOW_ANY));
+        if (fd.get() >= 0) {
+            const auto st = details(fd.get());
+            if (!safe_node(st, impl_->device)) throw FileError(5, "unsafe file type or link");
+            return metadata(fd.get(), st, std::u16string(fast_leaf));
+        }
+        if (errno == ELOOP) throw FileError(5, "unsafe file type or link");
+        if (errno == ENOENT && impl_->case_insensitive)
+            impl_->classify_missing_parent({stack_rel, rel_len});
+    }
     auto parts = impl_->resolve_path(path);
     if (parts.empty()) {
         const auto st = details(impl_->drive.get());
@@ -1143,6 +1456,8 @@ std::vector<FileInfo> Files::enumerate_directory(int dir, bool root, std::u16str
         itself.push_back(metadata(parent.get(), details(parent.get()), u".."));
     }
     const bool match_all = glob == u"*" || glob == u"*\"*";
+    const bool ascii_glob = !match_all && is_ascii_u16(glob) &&
+                            glob.find_first_of(u"<>\"") == std::u16string_view::npos;
     enumerate_entries(dir, [&](const char* name, std::size_t len, unsigned char d_type) {
         if (d_type != DT_UNKNOWN && d_type != DT_REG && d_type != DT_DIR) return;
         const std::string_view sv(name, len);
@@ -1157,6 +1472,9 @@ std::vector<FileInfo> Files::enumerate_directory(int dir, bool root, std::u16str
                 }
             }
             if (text.empty()) text = utf16(sv);
+        } else if (ascii_glob && is_ascii_utf8(sv)) {
+            if ((root && name[0] == '.' && is_dot_transmute_ascii(sv)) || !matches_ascii_glob(glob, sv)) return;
+            text = utf16(sv);
         } else {
             text = utf16(sv);
             const auto key = fold_case(text);
@@ -1694,7 +2012,7 @@ std::shared_ptr<File> Files::receive(int descriptor, const Passport& passport) {
     std::lock_guard lock(impl_->shares_mutex);
     const auto st = details(fd.get());
     auto object = std::make_unique<File::Impl>(std::move(fd), st, passport.name, mode, true, passport.allowed,
-                                               impl_->ensure_lock_domain());
+                                               impl_->ensure_lock_hint());
     object->shared_cursor = true;
     object->pos_known = false;
     object->list_directory = passport.modes & 16;
@@ -1712,7 +2030,7 @@ std::shared_ptr<File> Files::standard_stream(unsigned index) {
     if (fd.get() < 0) fail("open standard stream");
     std::lock_guard lock(impl_->shares_mutex);
     auto object = std::make_unique<File::Impl>(std::move(fd), st, u"", AccessMode(index ? 0x40000000u : 0x80000000u),
-                                               true, 7, impl_->ensure_lock_domain());
+                                               true, 7, impl_->ensure_lock_hint());
     object->shared_cursor = true;
     object->pos_known = false;
     object->share->deletion = std::make_shared<Deletion>();
@@ -1728,17 +2046,35 @@ std::u16string Files::final_name(const File& file) const {
 std::u16string Files::Impl::path_of(int fd) const {
     // Recover a renamed object's path only if it is still reachable at the
     // same identity from the pinned guest root. No host paths reach the guest.
-    std::array<char, PATH_MAX> root{}, path{};
-    if (fcntl(drive.get(), F_GETPATH, root.data()) ||
-        fcntl(fd, F_GETPATH, path.data())) fail("final handle path");
-    const std::string_view prefix(root.data());
+    std::array<char, PATH_MAX> path{};
+    if (fcntl(fd, F_GETPATH, path.data())) fail("final handle path");
+    std::array<char, PATH_MAX> root_buf{};
+    std::string_view prefix(drive_path);
     std::string_view relative(path.data());
-    if (!relative.starts_with(prefix)) throw FileError(5, "file outside guest root");
+    if (prefix.empty() || !relative.starts_with(prefix)) {
+        if (fcntl(drive.get(), F_GETPATH, root_buf.data())) fail("final handle path");
+        prefix = root_buf.data();
+        if (!relative.starts_with(prefix)) throw FileError(5, "file outside guest root");
+    }
     relative.remove_prefix(prefix.size());
     if ((!relative.empty() && relative.front() != '/') || relative.find('\\') != relative.npos)
         throw FileError(5, "invalid final path");
-    const auto name = relative.empty() ? std::u16string(u"C:\\") : full_name(resolve(utf16(relative), {}));
     const auto pinned = details(fd);
+    if (relative.empty()) {
+        if (pinned.st_ino != drive_ino || pinned.st_dev != device) throw FileError(5, "final handle changed");
+        return u"C:\\";
+    }
+    const std::string_view rel_no_slash = relative.substr(1);
+    const auto name = full_name(resolve(utf16(relative), {}));
+    // Fast O_NOFOLLOW_ANY identity verification avoids walking each parent component.
+    if (is_ascii_utf8(rel_no_slash)) {
+        Descriptor check_fd(openat(drive.get(), rel_no_slash.data(), O_RDONLY | safe_open | O_NOFOLLOW_ANY));
+        if (check_fd.get() >= 0) {
+            const auto st = details(check_fd.get());
+            if (safe_node(st, device) && st.st_ino == pinned.st_ino && st.st_dev == pinned.st_dev)
+                return name;
+        }
+    }
     const auto where = locate(name, true);
     if (!where.leaf.exists || where.leaf.status.st_ino != pinned.st_ino ||
         where.leaf.status.st_dev != pinned.st_dev) throw FileError(5, "final handle changed");

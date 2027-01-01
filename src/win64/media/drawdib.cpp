@@ -33,8 +33,9 @@ void end(Context& x, Drawer& d) {
         vfw::send(x, ic, vfw::icm_decompress_end);
         vfw::close(x, ic);
     }
-    d.input.clear();
-    d.output.clear();
+    std::vector<Byte>().swap(d.input);
+    std::vector<Byte>().swap(d.output);
+    std::vector<Byte>().swap(d.bits);
 }
 
 // Prepares for pictures in the format at `in`.
@@ -116,7 +117,8 @@ Va DrawDibDraw(Context& x) {
             if (!data) data = in + dib.header_bytes();
             Dword mode = flags & flag_not_key ? 0x08000000 : 0;
             if (vfw::decompress(x, d->ic, mode, in, data, out, bits)) return 0;
-            d->bits = read_array<Byte>(x.memory, bits, bytes);
+            d->bits.resize(bytes);
+            x.memory.read(bits, d->bits.data(), bytes);
         } else if (d->bits.size() == bytes) {
             x.memory.write(bits, d->bits.data(), bytes);
         } else {

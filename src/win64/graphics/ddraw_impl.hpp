@@ -167,7 +167,8 @@ struct Surface : Unknown {
     bool lost{};
     Dword priority{}, lod{}, unique{1};
     std::map<Guid, PrivateData> data;
-    std::optional<std::array<std::uint16_t,768>> ramp;
+    using GammaRamp = std::array<std::uint16_t,768>;
+    std::unique_ptr<GammaRamp> ramp;
     // ddrawex.dll surfaces in both kinds of memory keep one device context,
     // which draws straight into their pixels.
     bool shares_dc() const { return (caps[0] & (SystemMemory | VideoMemory)) == (SystemMemory | VideoMemory); }

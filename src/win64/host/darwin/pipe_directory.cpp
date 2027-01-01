@@ -227,6 +227,7 @@ PipeDirectory::Offer PipeDirectory::ask(const Request& request) {
             if (!std::strncmp(entry->d_name,prefix,sizeof prefix-1)) names.emplace_back(entry->d_name);
         closedir(entries);
     }
+    if (names.empty()) return best;
     {
         std::lock_guard lock(mutex_);
         std::erase(names,name_);
@@ -239,7 +240,7 @@ PipeDirectory::Offer PipeDirectory::ask(const Request& request) {
                 unlinkat(where,name.c_str(),0); // it ended without cleaning up
                 break;
             }
-            usleep(5000);
+            usleep(i < 10 ? 200 : 2000);
             opened = socket_at(where,name,false);
         }
         const Fd connection(opened);

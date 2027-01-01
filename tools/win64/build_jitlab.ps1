@@ -46,6 +46,10 @@ inline void os_unfair_lock_lock(os_unfair_lock* lock) noexcept {
     while (lock->flag.test_and_set(std::memory_order_acquire)) {}
 }
 
+inline bool os_unfair_lock_trylock(os_unfair_lock* lock) noexcept {
+    return !lock->flag.test_and_set(std::memory_order_acquire);
+}
+
 inline void os_unfair_lock_unlock(os_unfair_lock* lock) noexcept {
     lock->flag.clear(std::memory_order_release);
 }

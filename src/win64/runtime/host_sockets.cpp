@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -99,12 +100,6 @@ struct Spans {
         }
     }
 };
-
-std::vector<std::byte>& scratch(std::size_t size) {
-    thread_local std::vector<std::byte> buffer;
-    if (buffer.size() < size) buffer.resize(size);
-    return buffer;
-}
 
 // One wake pipe per host thread that waits in poll(2).
 struct WakePipe {
@@ -275,6 +270,24 @@ struct HostSockets::Impl {
     std::thread watcher;
     int watch_read{-1}, watch_write{-1};
 
+    // Both the watcher and callers hold mutex while gathering, sending,
+    // receiving and scattering. No scratch data crosses a wait or callback.
+    // Keep at most one transfer_limit buffer across all guest threads.
+    std::unique_ptr<std::byte[]> transfer;
+    std::size_t transfer_capacity{};
+    std::byte* scratch(std::size_t size) {
+        if (transfer_capacity < size) {
+            const auto next = std::bit_ceil(size);
+            transfer = std::make_unique_for_overwrite<std::byte[]>(next);
+            transfer_capacity = next;
+        }
+        return transfer.get();
+    }
+    void release_transfer() {
+        transfer.reset();
+        transfer_capacity = 0;
+    }
+
     explicit Impl(Memory& m) : memory(m) {}
 
     ~Impl() {
@@ -433,9 +446,9 @@ struct HostSockets::Impl {
         const auto capacity = s.datagram() ? std::min(spans.total,datagram_limit)
                                            : std::min(spans.total,transfer_limit);
         spans.check_write(memory,capacity);
-        auto& buffer = scratch(std::max<std::size_t>(capacity,1));
+        auto* buffer = scratch(std::max<std::size_t>(capacity,1));
         sockaddr_storage peer{};
-        iovec io{buffer.data(),capacity};
+        iovec io{buffer,capacity};
         msghdr message{};
         message.msg_name = &peer;
         message.msg_namelen = sizeof peer;
@@ -454,7 +467,7 @@ struct HostSockets::Impl {
                 if (const auto error = write_address(memory,from,from_length,bytes)) throw Failure{error};
             }
         }
-        spans.scatter(memory,buffer.data(),std::size_t(n));
+        spans.scatter(memory,buffer,std::size_t(n));
         if (!n && !s.datagram() && capacity) s.eof_seen = true;
         return std::size_t(n);
     }
@@ -527,9 +540,9 @@ struct HostSockets::Impl {
             case Op::Send: {
                 const auto remaining = r.spans.total - r.done;
                 const auto size = std::min(remaining,transfer_limit);
-                auto& buffer = scratch(std::max<std::size_t>(size,1));
-                r.spans.gather(memory,buffer.data(),r.done,size);
-                const auto n = try_send(s,buffer.data(),size,r.host_flags,r.has_to ? &r.to : nullptr);
+                auto* buffer = scratch(std::max<std::size_t>(size,1));
+                r.spans.gather(memory,buffer,r.done,size);
+                const auto n = try_send(s,buffer,size,r.host_flags,r.has_to ? &r.to : nullptr);
                 if (!n) return false;
                 r.done += *n;
                 if (r.done < r.spans.total && !s.datagram()) return false;
@@ -849,9 +862,9 @@ struct HostSockets::Impl {
         }
         case Op::Send: {
             const auto size = std::min(r.spans.total,transfer_limit);
-            auto& buffer = scratch(std::max<std::size_t>(size,1));
-            r.spans.gather(memory,buffer.data(),0,size);
-            const auto n = try_send(s,buffer.data(),size,r.host_flags,r.has_to ? &r.to : nullptr);
+            auto* buffer = scratch(std::max<std::size_t>(size,1));
+            r.spans.gather(memory,buffer,0,size);
+            const auto n = try_send(s,buffer,size,r.host_flags,r.has_to ? &r.to : nullptr);
             if (!n) return false;
             r.done = *n;
             if (r.done < r.spans.total && !s.datagram()) return false;
@@ -1046,6 +1059,7 @@ struct HostSockets::Impl {
     Va close_socket(Va token) {
         auto s = get(token);
         sockets.erase(token);
+        if (sockets.empty() && transfer_capacity > 65536) release_transfer();
         s->closed = true;
         cancel(*s,0,wsa_operation_aborted);
         // Wake every blocked caller; each re-checks its socket. The host
@@ -1201,9 +1215,9 @@ struct HostSockets::Impl {
         std::size_t sent = 0;
         for (;;) {
             const auto size = std::min(t.spans.total - sent,transfer_limit);
-            auto& buffer = scratch(std::max<std::size_t>(size,1));
-            t.spans.gather(memory,buffer.data(),sent,size);
-            const auto n = try_send(*s,buffer.data(),size,flags,target);
+            auto* buffer = scratch(std::max<std::size_t>(size,1));
+            t.spans.gather(memory,buffer,sent,size);
+            const auto n = try_send(*s,buffer,size,flags,target);
             if (n) {
                 sent += *n;
                 if (s->datagram() || sent >= t.spans.total) return complete_sync(t,sent);
@@ -2079,6 +2093,7 @@ void HostSockets::reset() {
     std::lock_guard lock(impl_->mutex);
     auto sockets = std::move(impl_->sockets);
     impl_->sockets.clear();
+    impl_->release_transfer();
     for (auto& [_,s] : sockets) {
         s->closed = true;
         impl_->cancel(*s,0,wsa_operation_aborted);

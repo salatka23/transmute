@@ -289,10 +289,18 @@ Va CompletionPorts::dispatch(std::string_view name, Call& c) {
         if (wake) wake();
         return 1;
     }
+    // Queued packets are delivered entirely under mutex_. Pin the port
+    // only when wait can drop the lock and a concurrent close can erase it.
+    auto* port = found->second.get();
+    std::shared_ptr<Port> keep;
+    const auto receive = [&](std::int64_t microseconds, bool alertable) {
+        if (!port->queue.empty()) return Wake::Packet;
+        keep = found->second;
+        return wait(lock, *port, microseconds, alertable);
+    };
     if (name.starts_with("NtRemoveIoCompletion")) {
         // (port, key*, apc context*, IO_STATUS_BLOCK*, timeout*), and for Ex
         // (port, entries*, count, returned*, timeout*, alertable): NTSTATUS.
-        auto port = found->second;
         const bool many = name.ends_with("Ex");
         auto& m = c.memory;
         if (many && !Dword(c.arg(2))) return 0xc000000du;
@@ -309,7 +317,7 @@ Va CompletionPorts::dispatch(std::string_view name, Call& c) {
             }
             microseconds = ticks / 10;
         }
-        switch (wait(lock, *port, microseconds, many && (Dword(c.arg(5)) & 0xff) != 0)) {
+        switch (receive(microseconds, many && (Dword(c.arg(5)) & 0xff) != 0)) {
         case Wake::Timeout:
             if (many) m.write(c.arg(3), 1u); // as Windows reports it
             return 0x102; // STATUS_TIMEOUT
@@ -327,7 +335,8 @@ Va CompletionPorts::dispatch(std::string_view name, Call& c) {
             const auto n = std::min<std::size_t>(Dword(c.arg(2)), queue.size());
             write_batch(m, c.arg(1), queue, n);
             m.write(c.arg(3), Dword(n));
-            queue.erase(queue.begin(), queue.begin() + static_cast<std::ptrdiff_t>(n));
+            if (n == 1) queue.pop_front();
+            else queue.erase(queue.begin(), queue.begin() + static_cast<std::ptrdiff_t>(n));
             return 0;
         }
         const auto packet = port->queue.front();
@@ -357,21 +366,19 @@ Va CompletionPorts::dispatch(std::string_view name, Call& c) {
     // Fast path for non-blocking, non-alertable empty polls (e.g. Go netpoll(0)):
     // avoids shared_ptr refcount churn, steady_clock::now(), and C++ exception unwinding.
     if (!milliseconds && !alertable) {
-        Port& raw = *found->second;
-        if (raw.closed || stopping_) {
+        if (port->closed || stopping_) {
             lock.unlock();
             c.error(abandoned);
             return 0;
         }
-        if (raw.queue.empty()) {
+        if (port->queue.empty()) {
             lock.unlock();
             c.error(timeout);
             return 0;
         }
     }
 
-    auto port = found->second;
-    switch (wait(lock, *port, milliseconds == UINT32_MAX ? -1 : std::int64_t{milliseconds} * 1000, alertable)) {
+    switch (receive(milliseconds == UINT32_MAX ? -1 : std::int64_t{milliseconds} * 1000, alertable)) {
     case Wake::Timeout:
         lock.unlock();
         c.error(timeout);
@@ -416,7 +423,8 @@ Va CompletionPorts::dispatch(std::string_view name, Call& c) {
         throw;
     }
     const auto status = batch ? Va{0} : queue.front().status;
-    queue.erase(queue.begin(), queue.begin() + static_cast<std::ptrdiff_t>(n));
+    if (n == 1) queue.pop_front();
+    else queue.erase(queue.begin(), queue.begin() + static_cast<std::ptrdiff_t>(n));
     if (status) {
         lock.unlock();
         c.error(status == 0xc0000120 ? 995 : status == 0xc000014b ? 109 : status == 0xc0000005 ? 998 : 31);

@@ -220,6 +220,9 @@ struct Encoding {
         // A short write is terminal. Retrying could silently append an
         // extra image header after the already accepted byte prefix.
         finished=true;
+        // The stream callback can retain the encoder and frame indefinitely.
+        // Once committed, neither can refer to the uncompressed frame again.
+        std::vector<Byte>().swap(image.bgra);
         for (Va offset=0;offset<encoded.size();) {
             const auto count=std::min<Va>(chunk,encoded.size()-offset);
             c.memory.write<Word>(scratch.address,0);
@@ -394,7 +397,7 @@ struct Com::Wic {
             }
             if (!count || hr==1) break;
         }
-        return decode_bytes(m,data,bitmap);
+        return decode_bytes(m,std::move(data),bitmap);
     }
 
     // https://learn.microsoft.com/windows/win32/api/wincodec/nf-wincodec-iwicimagingfactory-createdecoderfromfilename
@@ -411,12 +414,12 @@ struct Com::Wic {
             if (!received) return read_error;
             done+=received;
         }
-        const auto hr=decode_bytes(c.memory,data,bitmap);
+        const auto hr=decode_bytes(c.memory,std::move(data),bitmap);
         if (!hr) bitmap->backing=std::move(file);
         return hr;
     }
 
-    Word decode_bytes(Memory& m,std::span<const Byte> data,std::shared_ptr<Bitmap>& bitmap) {
+    Word decode_bytes(Memory& m,std::vector<Byte> data,std::shared_ptr<Bitmap>& bitmap) {
         imaging::Surface decoded;
         auto container=bmp;
         auto status=imaging::decode_bmp(data,decoded);
@@ -440,6 +443,8 @@ struct Com::Wic {
         case imaging::Decode::Unsupported: return unsupported;
         case imaging::Decode::Success: break;
         }
+        // Release the compressed input before allocating the guest bitmap.
+        std::vector<Byte>().swap(data);
         const auto& layout=decoded.layout==imaging::Layout::Bgr24 ? bgr24 :
                            decoded.layout==imaging::Layout::Gray8 ? gray8 :
                            decoded.layout==imaging::Layout::Bgr32 ? bgr32 : formats[0];

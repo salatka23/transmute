@@ -2,12 +2,15 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/gui/input_event.hpp"
+#include "win64/gui/richedit_com.hpp"
 #include "win64/gui/shell_images.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -20,7 +23,6 @@ class Files;
 class ResourceApi;
 namespace gdi { struct Target; class Bitmaps; }
 namespace presentation { class Endpoint; }
-namespace richedit { struct Hooks; }
 
 // Scalar, process-local messages for the offscreen guest queue. Class names
 // are matched at delivery so a script can span creation of new controls.
@@ -139,6 +141,23 @@ public:
 
 private:
     struct Impl;
+    Impl& ensure();
+    Impl* current() const noexcept { return impl_ptr_.load(std::memory_order_acquire); }
+    ResourceApi* resources_{};
+    Files* files_{};
+    std::function<std::size_t()> thread_count_;
+    std::function<Va(std::string_view, std::string_view)> register_service_;
+    std::function<Va(int)> shell_lists_;
+    std::function<void(const InputEvent&)> observe_input_;
+    std::optional<richedit::Hooks> pending_richedit_;
+    std::vector<GuiCommand> pending_commands_;
+    bool pending_show_window_{};
+    std::shared_ptr<presentation::Endpoint> pending_endpoint_;
+    Va pending_user_module_{}, pending_common_module_{};
+    std::uint32_t pending_common_controls_{};
+    Va pending_own_mouse_{}, pending_own_keys_{};
+    mutable std::mutex init_mutex_;
+    std::atomic<Impl*> impl_ptr_{};
     std::unique_ptr<Impl> impl_;
 };
 

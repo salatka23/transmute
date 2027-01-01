@@ -7,6 +7,7 @@
 #include <sys/event.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace transmute::win64::darwin {
 namespace {
@@ -49,14 +50,17 @@ std::vector<std::uint64_t> DirectoryQueue::wait() {
     } while (count<0 && errno==EINTR);
     if (count<0) throw FileError(31,"wait for directory observation");
     std::vector<std::uint64_t> generations;
+    generations.reserve(static_cast<std::size_t>(count));
     for (int i=0;i<count;++i) {
         const auto& event=events[i];
         if (event.flags & EV_ERROR) throw FileError(31,"directory observation event");
         if (event.filter==EVFILT_USER) return {};
         generations.push_back(event.udata);
     }
-    std::sort(generations.begin(),generations.end());
-    generations.erase(std::unique(generations.begin(),generations.end()),generations.end());
+    if (generations.size()>1) {
+        std::sort(generations.begin(),generations.end());
+        generations.erase(std::unique(generations.begin(),generations.end()),generations.end());
+    }
     return generations;
 }
 
@@ -73,7 +77,7 @@ struct DirectoryObserver::Impl {
     std::uint64_t generation;
     bool subtree, metadata;
     dev_t device{};
-    std::map<std::uint64_t,Subscription> subscriptions;
+    std::unordered_map<std::uint64_t,Subscription> subscriptions;
 
     // Each directory owns a distinct descriptor even if other handles are
     // observing the same vnode. Closing one watch cannot remove another.
@@ -127,8 +131,10 @@ DirectoryObserver::Snapshot DirectoryObserver::snapshot() {
             const auto descend=state.subtree && directory;
             const auto index=info.index;
             int child=-1;
+            std::string leaf_utf8;
             if (descend || state.metadata) {
-                child=state.attach(fd,utf8(info.name).c_str(),directory,index);
+                leaf_utf8=utf8(info.name);
+                child=state.attach(fd,leaf_utf8.c_str(),directory,index);
                 if (child<0) continue;
             }
             if (snapshot.size()>=snapshot_limit) throw FileError(1816,"directory notification entry limit");
@@ -150,7 +156,7 @@ DirectoryObserver::Snapshot DirectoryObserver::snapshot() {
                 // Reject a subtree exchanged or moved outside the pinned tree
                 // during traversal. No names from a failed scan are published.
                 struct stat st{};
-                if (fstatat(fd,utf8(leaf).c_str(),&st,AT_SYMLINK_NOFOLLOW) ||
+                if (fstatat(fd,leaf_utf8.c_str(),&st,AT_SYMLINK_NOFOLLOW) ||
                     st.st_dev!=state.device || st.st_ino!=index || !S_ISDIR(st.st_mode))
                     throw FileError(5,"directory changed during observation");
             }

@@ -288,6 +288,28 @@ bool transfer(const Image& target, const Rect& to, const Image& source, const Re
     const bool moves = copy && plain && to.width() == from.width() && to.height() == from.height();
     if (blocky && !(moves && whole_blocks)) {
         if (area.empty()) return true;
+        // DXT to a native 32-bit surface needs only one decoded 4x4
+        // block at a time. Preserve the same alpha bits as the generic
+        // same-layout copy, including clipped blocks and padded pitches.
+        if (block_format(source.format) && bgra32(target.format) && (target.format.flags & Rgb) &&
+            !(target.format.flags & (Luminance | ZBuffer | BumpDuDv)) && plain &&
+            to.width() == from.width() && to.height() == from.height()) {
+            const unsigned left = unsigned(from.left + area.left - to.left);
+            const unsigned top = unsigned(from.top + area.top - to.top);
+            const unsigned right = left + unsigned(area.width()), bottom = top + unsigned(area.height());
+            for (unsigned y = top & ~3u; y < bottom; y += 4)
+                for (unsigned x = left & ~3u; x < right; x += 4) {
+                    const auto block = decode(source.bytes.data() + y / 4 * source.pitch + row_bytes(source.format, x),
+                                              source.format.fourcc);
+                    const auto start = std::max(x, left), count = std::min(x + 4, right) - start;
+                    for (auto row = std::max(y, top); row < std::min(y + 4, bottom); ++row) {
+                        auto* dst = target.bytes.data() + (unsigned(area.top) + row - top) * target.pitch;
+                        std::memcpy(dst + (unsigned(area.left) + start - left) * 4,
+                                    block.data() + (row - y) * 4 + (start - x), count * 4);
+                    }
+                }
+            return true;
+        }
         std::vector<std::byte> in, out;
         auto decoded = [](const Image& i, std::vector<std::byte>& bytes) {
             if (!block_format(i.format)) return i;

@@ -352,22 +352,33 @@ void Image::turn(int kind) {
 
 // Colours by median cut over a histogram of five bits a channel.
 Palette optimal_palette(const Image& image, unsigned count) {
-    std::map<Word, std::array<std::uint64_t, 4>> cells;
+    struct Cell { int rgb[3]; std::array<std::uint64_t, 4> sum; };
+    std::vector<std::uint16_t> index(32768, 0xffff);
+    std::vector<Cell> buckets;
     std::vector<Word> row(std::size_t(image.width));
     for (int y = 0; y < image.height; ++y) {
         image.read(0, y, row);
         for (const auto v : row) {
             if (!(v >> 24)) continue;
-            auto& c = cells[(v >> 9 & 0x7c00) | (v >> 6 & 0x3e0) | (v >> 3 & 31)];
+            const Word key = (v >> 9 & 0x7c00) | (v >> 6 & 0x3e0) | (v >> 3 & 31);
+            auto& slot = index[key];
+            if (slot == 0xffff) {
+                slot = std::uint16_t(buckets.size());
+                buckets.push_back({{int(key >> 10), int(key >> 5 & 31), int(key & 31)}, {}});
+            }
+            auto& c = buckets[slot].sum;
             c[0] += v >> 16 & 255;
             c[1] += v >> 8 & 255;
             c[2] += v & 255;
             ++c[3];
         }
     }
-    struct Cell { int rgb[3]; std::array<std::uint64_t, 4> sum; };
     std::vector<Cell> all;
-    for (const auto& [key, sum] : cells) all.push_back({{int(key >> 10), int(key >> 5 & 31), int(key & 31)}, sum});
+    all.reserve(buckets.size());
+    for (Word key = 0; key < 32768; ++key)
+        if (index[key] != 0xffff) all.push_back(buckets[index[key]]);
+    std::vector<std::uint16_t>().swap(index);
+    std::vector<Cell>().swap(buckets);
     struct Box { std::size_t first, last; int axis, span; std::uint64_t weight; };
     const auto box = [&](std::size_t first, std::size_t last) {
         Box b{first, last, 0, 0, 0};
@@ -561,8 +572,9 @@ std::shared_ptr<Image> decode_png(Bytes data) {
     std::vector<Property> found, texts;
     Word unit_x = 0, unit_y = 0;
     bool real = false;
-    static const std::map<std::string, Word> keywords{{"Title", 0x320}, {"Author", 0x13b}, {"Description", 0x10e}, {"Copyright", 0x8298},
-        {"Software", 0x131}, {"Source", 0x110}, {"Comment", 0x9286}};
+    constexpr std::pair<std::string_view, Word> keywords[]{
+        {"Author", 0x13b}, {"Comment", 0x9286}, {"Copyright", 0x8298}, {"Description", 0x10e},
+        {"Software", 0x131}, {"Source", 0x110}, {"Title", 0x320}};
     while (in.at < data.size()) {
         const auto size = in.get<Word>();
         if (size > data.size() - in.at) break;
@@ -590,8 +602,9 @@ std::shared_ptr<Image> decode_png(Bytes data) {
             found.push_back(property(0x301, 5, {b, b + 8}));
         } else if (name == "tEXt") {
             const auto end = std::ranges::find(body, Byte{});
-            const auto key = keywords.find(std::string(body.begin(), end));
-            if (key != keywords.end() && end != body.end()) {
+            const std::string_view label(reinterpret_cast<const char*>(body.data()), std::size_t(end - body.begin()));
+            const auto key = std::ranges::lower_bound(keywords, label, {}, &std::pair<std::string_view, Word>::first);
+            if (key != std::end(keywords) && key->first == label && end != body.end()) {
                 std::vector<Byte> v(end + 1, body.end());
                 v.push_back(0);
                 texts.push_back(property(key->second, 2, std::move(v)));

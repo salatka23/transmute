@@ -21,7 +21,6 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #ifndef TRANSMUTE_MOLTENVK_DEFAULT
@@ -72,33 +71,58 @@ struct CommandInfo {
 // Per-thread bump storage for converted structures. Calls nest (a debug
 // callback can issue Vulkan calls), so each call restores its mark.
 class Arena {
-    std::vector<std::unique_ptr<std::byte[]>> chunks_;
-    std::vector<std::size_t> sizes_;
-    std::size_t chunk_{}, used_{};
+    struct Chunk { std::unique_ptr<std::byte[]> data; std::size_t size; };
+    static constexpr std::size_t budget = 256u << 10;
+    std::vector<Chunk> chunks_;
+    std::byte* base_{};
+    std::size_t capacity_{}, chunk_{}, used_{}, allocated_{};
+
+    void select(std::size_t index) {
+        chunk_ = index;
+        base_ = chunks_[index].data.get();
+        capacity_ = chunks_[index].size;
+    }
+
+    void grow(std::size_t n) {
+        const auto next = chunks_.empty() ? 0 : chunk_ + 1;
+        if (next == chunks_.size() || n > chunks_[next].size) {
+            const auto size = std::max<std::size_t>(n, std::size_t{1} << 16);
+            chunks_.insert(chunks_.begin() + std::ptrdiff_t(next), Chunk{std::unique_ptr<std::byte[]>(new std::byte[size]), size});
+            allocated_ += size;
+        }
+        select(next);
+        used_ = 0;
+    }
+
+    void trim() {
+        std::size_t keep = 0;
+        allocated_ = 0;
+        if (chunks_.capacity() > 64) std::vector<Chunk>().swap(chunks_);
+        while (keep < chunks_.size() && chunks_[keep].size <= budget - allocated_)
+            allocated_ += chunks_[keep++].size;
+        chunks_.resize(keep);
+        if (!keep) {
+            base_ = nullptr;
+            capacity_ = 0;
+        }
+    }
+
 public:
     struct Mark { std::size_t chunk, used; };
     Mark mark() const { return {chunk_, used_}; }
-    void reset(Mark m) { chunk_ = m.chunk; used_ = m.used; }
+    void reset(Mark m) {
+        used_ = m.used;
+        if (chunk_ != m.chunk) select(m.chunk);
+        // A callback can still be using any earlier chunk. Trim only
+        // when there are no outstanding allocations on this thread.
+        if (allocated_ > budget && !chunk_ && !used_) [[unlikely]] trim();
+    }
     std::byte* alloc(std::size_t n) {
         n = std::max<std::size_t>((n + 15) & ~std::size_t{15}, 16);
-        for (;;) {
-            if (chunk_ < chunks_.size() && used_ + n <= sizes_[chunk_]) {
-                auto* p = chunks_[chunk_].get() + used_;
-                used_ += n;
-                return p;
-            }
-            const auto next = chunks_.empty() ? 0 : chunk_ + 1;
-            if (next < chunks_.size() && n <= sizes_[next]) {
-                chunk_ = next;
-                used_ = 0;
-                continue;
-            }
-            const auto size = std::max<std::size_t>(n, std::size_t{1} << 16);
-            chunks_.insert(chunks_.begin() + std::ptrdiff_t(next), std::unique_ptr<std::byte[]>(new std::byte[size]));
-            sizes_.insert(sizes_.begin() + std::ptrdiff_t(next), size);
-            chunk_ = next;
-            used_ = 0;
-        }
+        if (n > capacity_ - used_) [[unlikely]] grow(n);
+        auto* p = base_ + used_;
+        used_ += n;
+        return p;
     }
 };
 
@@ -274,20 +298,27 @@ void fix(Ctx& x, std::uint16_t type, std::byte* s, bool out) { x.fix(type, s, ou
 
 constexpr std::size_t command_count = std::size(command_table);
 
-const std::unordered_map<std::string_view, std::uint16_t>& command_index() {
-    static const auto table = [] {
-        std::unordered_map<std::string_view, std::uint16_t> map;
-        map.reserve(command_count);
-        for (std::size_t i = 0; i < command_count; ++i) map.emplace(command_table[i].name, std::uint16_t(i));
-        return map;
-    }();
-    return table;
-}
-
+// Use the generated table as the key store. Only a compact array of
+// one-based indices is needed, with no allocation on DLL export probes.
 int find_command(std::string_view name) {
-    const auto& map = command_index();
-    const auto it = map.find(name);
-    return it == map.end() ? -1 : it->second;
+    if (!name.starts_with("vk")) return -1;
+    constexpr auto capacity = std::bit_ceil(command_count * 2);
+    static_assert(command_count < UINT16_MAX);
+    static const auto slots = [] {
+        std::array<std::uint16_t,capacity> result{};
+        for (std::size_t i = 0; i < command_count; ++i) {
+            auto slot = std::hash<std::string_view>{}(command_table[i].name) % capacity;
+            while (result[slot]) slot = (slot + 1) % capacity;
+            result[slot] = std::uint16_t(i + 1);
+        }
+        return result;
+    }();
+    auto slot = std::hash<std::string_view>{}(name) % capacity;
+    while (const auto i = slots[slot]) {
+        if (command_table[i - 1].name == name) return i - 1;
+        slot = (slot + 1) % capacity;
+    }
+    return -1;
 }
 
 // The guest sees a Windows loader. The Metal surface and MoltenVK's own
@@ -346,8 +377,8 @@ namespace vulkan_detail { std::size_t index_of(std::string_view name); }
 struct Vulkan::Impl {
     Memory& memory;
     VirtualMemory& vm;
-    std::function<Va(std::string_view)> register_service;
-    Present present;
+    std::function<Va(std::string_view)>& register_service;
+    Present& present;
 
     std::once_flag loaded;
     void* library{};
@@ -360,7 +391,7 @@ struct Vulkan::Impl {
 
     mutable std::mutex mutex;
     std::vector<void*> instances;
-    std::vector<std::string> unknown_stypes;
+    std::vector<std::uint32_t> unknown_stypes;
 
     struct CallbackRecord {
         Callback kind;
@@ -429,7 +460,7 @@ struct Vulkan::Impl {
     std::atomic<Va> calls{}, presents{}, window_frames{}, mapped_bytes{}, delivered{}, dropped{};
     std::atomic<Va> instance_count{}, device_count{};
 
-    Impl(Memory& m, VirtualMemory& v) : memory(m), vm(v) {}
+    explicit Impl(Vulkan& v) : memory(v.memory_), vm(v.vm_), register_service(v.register_service_), present(v.present_) {}
     ~Impl() {
         for (auto& [handle, surface] : surfaces) vulkan_metal::release_layer(surface.layer);
     }
@@ -489,9 +520,8 @@ struct Vulkan::Impl {
 
     void unknown_stype(std::uint32_t stype) {
         std::lock_guard lock(mutex);
-        const auto text = std::to_string(stype);
-        if (std::ranges::find(unknown_stypes, text) != unknown_stypes.end()) return;
-        unknown_stypes.push_back(text);
+        if (unknown_stypes.size() >= 256 || std::ranges::find(unknown_stypes, stype) != unknown_stypes.end()) return;
+        unknown_stypes.push_back(stype);
         std::fprintf(stderr, "transmute-win64: vulkan-1.dll: dropped unknown pNext sType %u\n", stype);
     }
 
@@ -1597,7 +1627,7 @@ Va Vulkan::Impl::dispatch(std::size_t index, Ctx& x) {
 
 // ---- public interface ----------------------------------------------------
 
-Vulkan::Vulkan(Memory& memory, VirtualMemory& vm) : impl_(std::make_unique<Impl>(memory, vm)) {}
+Vulkan::Vulkan(Memory& memory, VirtualMemory& vm) : memory_(memory), vm_(vm) {}
 Vulkan::~Vulkan() = default;
 
 bool Vulkan::exports(std::string_view name) {
@@ -1623,24 +1653,33 @@ std::string Vulkan::driver_path() {
 }
 
 void Vulkan::bind(std::function<Va(std::string_view)> register_service) {
-    impl_->register_service = std::move(register_service);
+    register_service_ = std::move(register_service);
 }
 
-void Vulkan::bind_present(Present present) { impl_->present = std::move(present); }
+void Vulkan::bind_present(Present present) { present_ = std::move(present); }
 
 std::optional<Va> Vulkan::dispatch(std::string_view name, Call& call) {
     const int index = find_command(name);
     if (index < 0) return std::nullopt;
+    if (!ready_.load(std::memory_order_acquire)) {
+        std::call_once(once_, [this] {
+            impl_ = std::make_unique<Impl>(*this);
+            ready_.store(true, std::memory_order_release);
+        });
+    }
     Ctx x(call, *impl_);
     return impl_->dispatch(std::size_t(index), x);
 }
 
-bool Vulkan::frames_waiting() const { return impl_->frames_waiting.load(std::memory_order_acquire); }
+bool Vulkan::frames_waiting() const {
+    return ready_.load(std::memory_order_acquire) && impl_->frames_waiting.load(std::memory_order_acquire);
+}
 
-void Vulkan::flush_frames() { impl_->flush_frames(); }
+void Vulkan::flush_frames() { if (ready_.load(std::memory_order_acquire)) impl_->flush_frames(); }
 
 VulkanStats Vulkan::statistics() const {
     VulkanStats s;
+    if (!ready_.load(std::memory_order_acquire)) return s;
     s.calls = impl_->calls;
     s.presents = impl_->presents;
     s.window_frames = impl_->window_frames;

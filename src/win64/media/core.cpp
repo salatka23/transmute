@@ -437,22 +437,45 @@ struct Media::Impl : Core {
     }
 };
 
-Media::Media(Memory& memory, VirtualMemory& vm, bool instant_audio, std::string controllers) : impl_(std::make_unique<Impl>(memory, vm)) {
-    impl_->instant_audio = instant_audio;
-    impl_->controllers = std::move(controllers);
-}
+Media::Media(Memory& memory, VirtualMemory& vm, bool instant_audio, std::string controllers)
+    : memory_(memory), vm_(vm), instant_audio_(instant_audio), controllers_(std::move(controllers)) {}
 Media::~Media() = default;
 
-void Media::bind(std::function<Va(Name, Name)> register_service) { impl_->register_service = std::move(register_service); }
+Media::Impl& Media::state() {
+    if (ready_.load(std::memory_order_acquire)) return *impl_;
+    std::call_once(once_, [this] {
+        impl_ = std::make_unique<Impl>(memory_, vm_);
+        impl_->instant_audio = instant_audio_;
+        impl_->controllers = std::move(controllers_);
+        impl_->register_service = std::move(register_service_);
+        impl_->input.signal = std::move(signal_);
+        impl_->claim_input = std::move(claim_);
+        ready_.store(true, std::memory_order_release);
+    });
+    return *impl_;
+}
 
-void Media::bind_input_signal(std::function<void(Va)> set_event) { impl_->input.signal = std::move(set_event); }
-void Media::bind_input_claim(std::function<void(bool, Va)> claim) { impl_->claim_input = std::move(claim); }
-void Media::input(const InputEvent& event) { impl_->input.publish(event); }
+void Media::bind(std::function<Va(Name, Name)> register_service) {
+    (impl_ ? impl_->register_service : register_service_) = std::move(register_service);
+}
+void Media::bind_input_signal(std::function<void(Va)> set_event) {
+    (impl_ ? impl_->input.signal : signal_) = std::move(set_event);
+}
+void Media::bind_input_claim(std::function<void(bool, Va)> claim) {
+    (impl_ ? impl_->claim_input : claim_) = std::move(claim);
+}
+
+// Input arrives under the USER lock. There can be no listeners before
+// the first media call, and publishing must never wait for the Core lock.
+void Media::input(const InputEvent& event) {
+    if (ready_.load(std::memory_order_acquire)) impl_->input.publish(event);
+}
 
 AudioStats Media::audio_statistics() const {
+    if (!ready_.load(std::memory_order_acquire)) return {};
     std::lock_guard lock(impl_->mutex);
-    const auto& output = impl_->state<AudioOutput>();
-    return {output.frames, output.checksum};
+    const auto* output = impl_->find_state<AudioOutput>();
+    return output ? AudioStats{output->frames, output->checksum} : AudioStats{};
 }
 
 bool Media::system_library(Name library) {
@@ -479,7 +502,7 @@ void Media::add_classes(Com& com) {
     for (const auto table : class_tables())
         for (const auto& c : table)
             com.add_aggregate_class(c.id, [this, &c](Call& call, const Guid& iid, Va outer, Va out) {
-                return unsigned(impl_->serve(call, [&](Context& x) -> Va {
+                return unsigned(state().serve(call, [&](Context& x) -> Va {
                     if (outer && !c.aggregates) return class_no_aggregation;
                     const auto object = c.create(x);
                     if (!object) return e_out_of_memory;
@@ -499,7 +522,7 @@ void Media::add_classes(Com& com) {
 
 std::optional<Va> Media::dispatch(Name library, Name name, Call& call) {
     if (name.starts_with("MEDIA:")) {
-        return impl_->serve(call, [&](Context& x) -> Va {
+        return state().serve(call, [&](Context& x) -> Va {
             if (name == "MEDIA:Thread") {
                 const auto it = x.core.jobs.find(x.arg(0));
                 if (it == x.core.jobs.end()) return 0;
@@ -518,7 +541,7 @@ std::optional<Va> Media::dispatch(Name library, Name name, Call& call) {
     }
     const auto* e = find_export(library, name);
     if (!e) return std::nullopt;
-    return impl_->serve(call, [&](Context& x) { return e->call(x); });
+    return state().serve(call, [&](Context& x) { return e->call(x); });
 }
 
 } // namespace transmute::win64

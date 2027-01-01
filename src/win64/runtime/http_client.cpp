@@ -432,13 +432,14 @@ public:
         watcher = parent->watcher;
     }
     void note(Step step, string text = {}, std::optional<Dword> number = {}) {
+        std::lock_guard lock(watching);
+        if (!watcher.callback) return;
         Notice notice{winhttp ? step.http : step.inet,std::move(text),{}};
         if (number) {
             notice.data.resize(4);
             std::memcpy(notice.data.data(),&*number,4);
         }
-        std::lock_guard lock(watching);
-        if (watcher.callback) notices.push_back(std::move(notice));
+        notices.push_back(std::move(notice));
     }
 
     void attach(std::unique_ptr<Transport> t) {
@@ -606,12 +607,14 @@ struct HttpSessions::Impl {
     }
 
     // Open a connection and send the request head and any body given up front.
-    void begin(Handle& r) {
+    void begin(Handle& r, string body = {}) {
         r.disconnect();
         r.response.clear();
+        if (r.response.capacity() > 1024) std::vector<Header>().swap(r.response);
         r.status = 0;
-        r.raw.clear();
-        r.ready.clear();
+        string().swap(r.raw);
+        string().swap(r.ready);
+        string().swap(r.body);
         r.eof = false;
         r.written = 0;
         connect(r);
@@ -648,9 +651,10 @@ struct HttpSessions::Impl {
         r.sent = std::move(head);
         r.note(sending);
         r.transport->send(text.data(),text.size(),r.settings.send);
-        if (!r.body.empty()) r.transport->send(r.body.data(),r.body.size(),r.settings.send);
-        r.written = r.body.size();
-        r.note(sent,{},static_cast<Dword>(text.size()+r.body.size()));
+        if (!body.empty()) r.transport->send(body.data(),body.size(),r.settings.send);
+        r.written = body.size();
+        r.note(sent,{},static_cast<Dword>(text.size()+body.size()));
+        r.body = std::move(body);
         r.stage = Handle::Stage::Sending;
     }
 
@@ -685,13 +689,12 @@ struct HttpSessions::Impl {
                 r.raw.append(buffer,n);
                 taken += n;
             }
-            const string head = r.raw.substr(0,end);
-            r.raw.erase(0,end);
+            const std::string_view head(r.raw.data(),end);
             std::vector<string> lines;
             for (std::size_t at = 0; at < head.size();) {
                 auto next = head.find('\n',at);
                 if (next == string::npos) next = head.size();
-                auto line = head.substr(at,next - at);
+                string line(head.substr(at,next - at));
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 at = next + 1;
                 if (line.empty()) continue;
@@ -699,8 +702,10 @@ struct HttpSessions::Impl {
                     lines.back() += " " + trim(line);
                     continue;
                 }
-                lines.push_back(line);
+                lines.push_back(std::move(line));
             }
+            r.raw.erase(0,end);
+            if (r.raw.capacity() > 65536) string(r.raw).swap(r.raw);
             if (lines.empty() || !lines[0].starts_with("HTTP/")) fail(e_invalid_response);
             const auto& status = lines[0];
             const auto sp = status.find(' ');
@@ -770,7 +775,13 @@ struct HttpSessions::Impl {
                     r.chunk = Handle::Chunk::DataEnd;
                 }
                 const auto line_end = r.raw.find('\n');
-                if (line_end == string::npos) return;
+                if (line_end == string::npos) {
+                    // A size has at most 15 hex digits. The 16th byte
+                    // distinguishes overflow from an ignored extension.
+                    // Trailer and delimiter lines only need an emptiness test.
+                    if (r.raw.size() > 16) r.raw.resize(16);
+                    return;
+                }
                 auto line = r.raw.substr(0,line_end);
                 r.raw.erase(0,line_end + 1);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -810,13 +821,27 @@ struct HttpSessions::Impl {
             r.eof = true;
             return false;
         }
-        r.raw.append(buffer,n);
-        decode(r);
+        if (r.framing == Framing::Chunked) {
+            r.raw.append(buffer,n);
+            decode(r);
+        } else if (r.framing == Framing::Length) {
+            const auto used = std::min<std::uint64_t>(r.remaining,n);
+            r.ready.append(buffer,used);
+            r.remaining -= used;
+            r.eof = !r.remaining;
+        } else r.ready.append(buffer,n);
         return true;
     }
 
-    std::size_t read(Handle& r, char* out, std::size_t size, bool whole) {
+    std::size_t read(Handle& r, Memory& memory, Va address, std::size_t size, bool whole) {
         if (r.stage != Handle::Stage::Received) fail(e_handle_state);
+        // WinHTTP can return one receive. WinINet may need several: stage
+        // only bytes received and publish them after transport success.
+        // Grow in bounded blocks so a large read cannot repeatedly copy
+        // the entire response, or allocate the guest's full buffer on EOF.
+        constexpr std::size_t block_size = 4u << 20;
+        std::vector<string> blocks;
+        string out;
         std::size_t done = 0;
         while (done < size) {
             if (r.ready.empty()) {
@@ -824,13 +849,35 @@ struct HttpSessions::Impl {
                 fill(r);
                 continue;
             }
-            const auto n = std::min(size - done,r.ready.size());
-            std::memcpy(out + done,r.ready.data(),n);
-            r.ready.erase(0,n);
+            const auto n = std::min(size-done,r.ready.size());
+            if (out.size()+n > block_size) blocks.push_back(std::exchange(out,{}));
+            if (out.empty() && n == r.ready.size() && (!whole || r.eof || n == size-done)) {
+                out.swap(r.ready);
+            } else {
+                if (out.empty() && whole && !r.eof && n < size-done) {
+                    // remaining describes either the body or this chunk.
+                    const auto more = r.framing == Framing::Close ? 0 : r.remaining;
+                    const auto expected = n+std::min<std::uint64_t>(more,block_size-n);
+                    out.reserve(std::min(size-done,std::max<std::size_t>(expected,65536)));
+                }
+                out.append(r.ready,0,n);
+                r.ready.erase(0,n);
+            }
             done += n;
         }
-        if (r.eof && r.ready.empty())
+        if (r.eof && r.ready.empty()) {
+            string().swap(r.raw);
+            string().swap(r.ready);
             if (const auto how = find_header(r.response,"Connection"); how && iequal(*how,"close")) r.disconnect();
+        }
+        if (!blocks.empty()) {
+            memory.check_write(address,done);
+            for (const auto& block : blocks) {
+                memory.write(address,block.data(),block.size());
+                address += block.size();
+            }
+        }
+        if (!out.empty()) memory.write(address,out.data(),out.size());
         return done;
     }
 
@@ -856,6 +903,12 @@ struct HttpSessions::Impl {
     // Read the response and follow redirects the handle allows.
     void finish(Handle& r) {
         if (r.stage != Handle::Stage::Sending) fail(e_handle_state);
+        receive(r);
+        // A 401 or 307/308 can replay the upload until the final response.
+        string().swap(r.body);
+    }
+
+    void receive(Handle& r) {
         for (int hop = 0;; ++hop) {
             r.note(receiving);
             r.note(received,{},static_cast<Dword>(read_head(r)));
@@ -863,7 +916,7 @@ struct HttpSessions::Impl {
             if (r.status == 401 && !r.authorized && !r.user.empty() && !(r.streamed && r.written) &&
                 !has_header(r.headers,"Authorization") && schemes(r).first & 1) {
                 r.authorized = true;
-                begin(r);
+                begin(r,std::move(r.body));
                 continue;
             }
             const bool redirect = r.status == 301 || r.status == 302 || r.status == 303 ||
@@ -880,7 +933,7 @@ struct HttpSessions::Impl {
             if (hop == 10) fail(e_redirect_failed);
             if (!keep_method && r.verb != "HEAD" && (r.status == 303 || r.verb == "POST")) {
                 r.verb = "GET";
-                r.body.clear();
+                string().swap(r.body);
                 r.total = 0;
                 std::erase_if(r.headers,[](const Header& h) {
                     return iequal(h.name,"Content-Length") || iequal(h.name,"Content-Type");
@@ -900,7 +953,7 @@ struct HttpSessions::Impl {
             r.secure = target->secure;
             r.path = target->path;
             r.note(redirecting,r.url());
-            begin(r);
+            begin(r,std::move(r.body));
         }
     }
 
@@ -1394,22 +1447,20 @@ struct HttpSessions::Impl {
             std::lock_guard lock(r->mutex);
             if (c.arg(1)) add_headers(r->headers,text_arg(c,c.arg(1),static_cast<Dword>(c.arg(2)),wide),replace | add);
             const auto optional_size = static_cast<Dword>(c.arg(4));
-            r->body.assign(optional_size,'\0');
-            if (optional_size) {
-                if (!c.arg(3)) fail(invalid_parameter);
-                m.read(c.arg(3),r->body.data(),optional_size);
-            }
+            if (optional_size && !c.arg(3)) fail(invalid_parameter);
+            string body(optional_size,'\0');
+            if (optional_size) m.read(c.arg(3),body.data(),optional_size);
             r->streamed = false;
             r->total = winhttp ? std::max<std::uint64_t>(static_cast<Dword>(c.arg(5)),optional_size) : optional_size;
             if (winhttp && c.arg(6)) r->context = c.arg(6);
-            begin(*r);
+            begin(*r,std::move(body));
             if (!winhttp) finish(*r);
             return 1;
         }
         if (name == "HttpSendRequestExW" || name == "HttpSendRequestExA") {
             auto r = request(c.arg(0),false);
             std::lock_guard lock(r->mutex);
-            r->body.clear();
+            string body;
             r->total = 0;
             r->streamed = false;
             if (const auto in = c.arg(1)) {
@@ -1421,11 +1472,11 @@ struct HttpSessions::Impl {
                 const auto data_length = m.read<Dword>(in + 40);
                 r->total = std::max<std::uint64_t>(m.read<Dword>(in + 44),data_length);
                 if (data && data_length) {
-                    r->body.assign(data_length,'\0');
-                    m.read(data,r->body.data(),data_length);
+                    body.assign(data_length,'\0');
+                    m.read(data,body.data(),data_length);
                 }
             }
-            begin(*r);
+            begin(*r,std::move(body));
             return 1;
         }
         if (name == "HttpEndRequestW" || name == "HttpEndRequestA" || name == "WinHttpReceiveResponse") {
@@ -1465,9 +1516,7 @@ struct HttpSessions::Impl {
             const auto size = static_cast<Dword>(c.arg(2));
             if (!c.arg(3) && !winhttp) fail(invalid_parameter);
             if (size && !c.arg(1)) fail(invalid_parameter);
-            string data(size,'\0');
-            const auto n = read(*r,data.data(),size,!winhttp);
-            if (n) m.write(c.arg(1),data.data(),n);
+            const auto n = read(*r,m,c.arg(1),size,!winhttp);
             if (c.arg(3)) m.write<Dword>(c.arg(3),static_cast<Dword>(n));
             return 1;
         }
@@ -1478,9 +1527,7 @@ struct HttpSessions::Impl {
             if (!buffers) fail(invalid_parameter);
             const auto out = m.read<Va>(buffers + 32);
             const auto size = m.read<Dword>(buffers + 40);
-            string data(size,'\0');
-            const auto n = read(*r,data.data(),size,true);
-            if (n) m.write(out,data.data(),n);
+            const auto n = read(*r,m,out,size,true);
             m.write<Dword>(buffers + 40,static_cast<Dword>(n));
             return 1;
         }

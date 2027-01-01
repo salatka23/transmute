@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +31,10 @@ constexpr std::size_t max_records = 262144;
 // A lookup searches the segments one after the other. The save that finds
 // this many writes all their records into a single one.
 constexpr std::size_t max_segments = 8;
+// Of these, for code from private memory of programs. One that generates code
+// with its own addresses in it adds pages that no other run will have. A new
+// file keeps the newest ones, and takes the place of one with twice as many.
+constexpr std::size_t max_page_records = max_records/4, max_page_bytes = max_file/4;
 // Keep the prefix state name stable for upgrades. The authenticated format
 // and runner UUID reject older emitters, layouts and chain metadata.
 constexpr char file_name[] = "blocks-v1";
@@ -131,26 +136,21 @@ struct Payload {
         return state.valid;
     }
 
-    // Only the sequential preload scan looks ahead. Keep it bounded when
-    // the visitor stops at a slab boundary. Random lookups verify just the
-    // chunks intersecting the record, including both ends of a split one.
-    bool prefetch(std::size_t first, std::size_t count) const {
-        if (count == 1) return verify(first);
-        struct Batch { const Payload* payload; std::size_t first, end; } batch{this,first,first+count};
-        const auto jobs = (batch.end+group_size-1)/group_size - first/group_size;
-        dispatch_apply_f(jobs,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),&batch,
-                         [](void* context,std::size_t i) {
-            const auto& job = *static_cast<Batch*>(context);
-            const auto start = (job.first/group_size+i)*group_size;
-            const auto end = std::min(start+group_size,job.end);
-            for (auto chunk = std::max(job.first,start); chunk < end; ++chunk)
-                job.payload->verify(chunk,true);
-        });
-        // dispatch_apply_f has joined all verifiers. A successful batch
-        // lets the scan bypass call_once for each record it fully covers.
-        for (auto i = first; i < first+count; ++i)
-            if (!states[i].valid) return false;
-        return true;
+    // Only preloads look ahead: other cores verify these chunks while this
+    // one publishes the blocks before them. Whoever needs a chunk first does
+    // it, or waits for just that one. Random lookups verify only the chunks
+    // intersecting the record, including both ends of a split one.
+    void read_ahead(dispatch_group_t work, std::size_t first, std::size_t end) const {
+        struct Job { const Payload* payload; std::size_t first, end; };
+        while (first < end) {
+            const auto next = std::min((first/group_size+1)*group_size,end);
+            dispatch_group_async_f(work,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),
+                                   new Job{this,first,next},[](void* context) {
+                const std::unique_ptr<Job> job(static_cast<Job*>(context));
+                for (auto i = job->first; i < job->end; ++i) job->payload->verify(i,true);
+            });
+            first = next;
+        }
     }
 
     static const Payload& from(std::span<const std::byte> descriptor) {
@@ -260,7 +260,7 @@ bool valid(Va pc, unsigned length, std::size_t bytes, std::size_t words) {
 }
 
 PersistentCache::PersistentCache(Files& files,const std::filesystem::path& prefix)
-    : files_(files) {
+    : files_(files), background_(dispatch_group_create()) {
     const auto trusted=installation(prefix);
     Files host(trusted);
     host.update_state("jit-key-v1",key_.size(),[&](Bytes& bytes) {
@@ -284,6 +284,7 @@ PersistentCache::PersistentCache(Files& files,const std::filesystem::path& prefi
 
 void PersistentCache::prepare_process_exit() noexcept {
     for (auto& view : views_) view.release();
+    new Records(std::move(pages_));
     // The last engine has stopped. Leave large private payloads to _exit
     // as well, but still close the pinned file and wipe the key normally.
     if (snapshot_) {
@@ -293,6 +294,8 @@ void PersistentCache::prepare_process_exit() noexcept {
 }
 
 PersistentCache::~PersistentCache() {
+    dispatch_group_wait(background_,DISPATCH_TIME_FOREVER);
+    dispatch_release(background_);
     clear_segments();
     std::fill_n(static_cast<volatile std::byte*>(key_.data()),key_.size(),std::byte{});
 }
@@ -352,7 +355,7 @@ std::optional<PersistentCache::Key> PersistentCache::View::key_for(Va pc, bool o
     return Key{module.identity,module_base,static_cast<std::uint32_t>(rva),ordered};
 }
 
-jit::CodeCache& PersistentCache::new_view() {
+PageCodeCache& PersistentCache::new_view() {
     std::lock_guard lock(journals_mutex_);
     return *views_.emplace_back(std::make_unique<View>(*this));
 }
@@ -524,8 +527,8 @@ std::span<const std::byte> PersistentCache::Segment::record(const Entry& entry) 
 }
 
 jit::CachedBlockView PersistentCache::Segment::view(const Entry& entry, std::size_t verified_end) const {
-    // The forward scan can reuse its last successful batch. For a split
-    // record, a failed batch or a random lookup check each chunk instead.
+    // The forward scan has verified the chunk that it is in. For a split
+    // record, a failed chunk or a random lookup check each chunk instead.
     const auto bytes = entry.offset+entry.size() <= verified_end
         ? std::span<const std::byte>(Payload::from(payload).data.get()+entry.offset,entry.size())
         : record(entry);
@@ -561,7 +564,7 @@ void PersistentCache::View::preload(Va pc, bool ordered, const Visitor& visit) {
         const auto& payload = Payload::from(segment->payload);
         const auto& tail = entries.back();
         const auto stop = chunks(tail.offset+tail.size());
-        std::size_t prefetched = 0, verified = 0;
+        std::size_t current = SIZE_MAX, ahead = 0, verified = 0;
         for (auto it = entries.begin(); it != entries.end(); ++it) {
             if (it->ordered != ordered || it->rva == key->rva ||
                 (!journal.empty() && journal.contains({image.identity,image.base,it->rva,ordered}))) continue;
@@ -576,10 +579,16 @@ void PersistentCache::View::preload(Va pc, bool ordered, const Visitor& visit) {
                 }
             }
             if (duplicate) continue;
-            const auto chunk = it->offset/chunk_size;
-            if (chunk >= prefetched) {
-                prefetched = std::min(stop,chunk+64);
-                verified = payload.prefetch(chunk,prefetched-chunk) ? prefetched*chunk_size : 0;
+            if (const auto chunk = it->offset/chunk_size; chunk != current) {
+                // Up to 4 MiB ahead, in case the visitor stops at a slab
+                // boundary. This thread does the first group by itself.
+                if (chunk+32 >= ahead) {
+                    const auto first = std::max(ahead,(chunk/Payload::group_size+1)*Payload::group_size);
+                    ahead = std::min(stop,(chunk/Payload::group_size+16)*Payload::group_size);
+                    payload.read_ahead(owner.background_,first,ahead);
+                }
+                current = chunk;
+                verified = payload.verify(chunk,true) ? (chunk+1)*chunk_size : 0;
             }
             const auto block = segment->view(*it,verified);
             if (block && !visit(image.base+it->rva,block)) return;
@@ -627,7 +636,96 @@ bool PersistentCache::View::remember(Va pc, unsigned length, std::span<const std
     return true;
 }
 
+PersistentCache::Key PersistentCache::page_key(const PageCodeCache::Page& page, std::uint32_t offset, bool ordered) {
+    return {std::bit_cast<Identity>(page),0,offset,ordered};
+}
+
+void PersistentCache::View::preload(std::span<const Page> names, bool ordered, const PageVisitor& visit) {
+    struct Found {
+        std::size_t page;
+        const Segment* segment;
+        std::span<const Entry> entries;
+    };
+    std::vector<Found> found;
+    for (std::size_t i = 0; i < names.size(); ++i)
+        for (auto segment = owner.segments_.rbegin(); segment != owner.segments_.rend(); ++segment)
+            if (const auto entries = segment->image(page_key(names[i],0,false)); !entries.empty())
+                found.push_back({i,&*segment,entries});
+    if (found.empty()) return;
+    // The names put the pages in an arbitrary order on disk. Start to read what
+    // all of them need, in runs of adjacent chunks.
+    for (const auto& segment : owner.segments_) {
+        const auto& payload = Payload::from(segment.payload);
+        std::vector<bool> wanted(chunks(payload.size)+1);
+        for (const auto& [page,from,entries] : found) {
+            if (from != &segment) continue;
+            const auto last = (entries.back().offset+entries.back().size()-1)/chunk_size;
+            for (auto i = entries.front().offset/chunk_size; i <= last; ++i) wanted[i] = true;
+        }
+        for (auto at = std::ranges::find(wanted,true); at != wanted.end(); at = std::find(at,wanted.end(),true)) {
+            const auto first = at-wanted.begin();
+            at = std::find(at,wanted.end(),false);
+            payload.read_ahead(owner.background_,static_cast<std::size_t>(first),static_cast<std::size_t>(at-wanted.begin()));
+        }
+    }
+    for (auto it = found.begin(); it != found.end(); ++it) {
+        for (const auto& entry : it->entries) {
+            if (entry.ordered != ordered) continue;
+            bool duplicate = false; // in a newer segment
+            for (auto newer = it; !duplicate && newer != found.begin() && (newer-1)->page == it->page;)
+                duplicate = (--newer)->segment->find(page_key(names[it->page],entry.rva,ordered));
+            if (duplicate) continue;
+            const auto block = it->segment->view(entry);
+            if (block && !visit(it->page,entry.rva,block)) return;
+        }
+    }
+}
+
+// Lowering for the disk takes longer than the program has to wait for its own
+// translation. Hand it to other cores in pieces that are worth it.
+void PersistentCache::View::remember(Block&& block) {
+    if (owner.disabled_ || owner.page_count_.fetch_add(1,std::memory_order_relaxed) >= max_page_records) return;
+    pages.push_back(std::move(block));
+    if (pages.size() >= 64) owner.lower_pages(std::exchange(pages,{}));
+}
+
+void PersistentCache::lower_pages(std::vector<PageCodeCache::Block>&& blocks) {
+    struct Work {
+        PersistentCache& owner;
+        std::vector<PageCodeCache::Block> blocks;
+    };
+    auto work = std::make_unique<Work>(Work{*this,std::move(blocks)});
+    dispatch_group_async_f(background_,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),work.release(),
+                           [](void* context) {
+        const std::unique_ptr<Work> job(static_cast<Work*>(context));
+        // Without its words a block is just not in the cache.
+        try {
+            for (const auto& block : job->blocks) job->owner.add_page(block);
+        } catch (const std::exception&) {}
+    });
+}
+
+void PersistentCache::add_page(const PageCodeCache::Block& block) {
+    const auto words = block.lower();
+    if (!valid(block.offset,block.length,block.source.size(),words.size())) return;
+    const auto size = block.source.size()+words.size()*sizeof(std::uint32_t);
+    auto data = std::make_unique_for_overwrite<std::byte[]>(size);
+    std::memcpy(data.get(),block.source.data(),block.source.size());
+    std::memcpy(data.get()+block.source.size(),words.data(),size-block.source.size());
+    std::lock_guard lock(journals_mutex_);
+    const auto total = journal_bytes_+entry_size+size;
+    if (journal_records_ >= max_records || disk_size(total+sizeof(Header),journal_records_+1) > max_file) return;
+    // Another thread, or an earlier translation, may have been first.
+    if (!pages_.try_emplace(page_key(block.page,block.offset,block.ordered),Record{static_cast<std::uint16_t>(block.length),
+            static_cast<std::uint16_t>(block.source.size()),static_cast<std::uint32_t>(size),std::move(data)}).second) return;
+    journal_bytes_ = total;
+    ++journal_records_;
+}
+
 void PersistentCache::save() {
+    for (const auto& view : views_)
+        if (!view->pages.empty()) lower_pages(std::exchange(view->pages,{}));
+    dispatch_group_wait(background_,DISPATCH_TIME_FOREVER);
     if (!journal_records_) return;
     // All engines have stopped. Look at the file again under the prefix
     // lock, to keep what other processes have added since.
@@ -667,6 +765,7 @@ void PersistentCache::save() {
         const auto& records = view->journal;
         if (!records.empty()) journals.push_back({records.begin(),records.end(),journals.size()});
     }
+    if (!direct && !pages_.empty()) journals.push_back({pages_.begin(),pages_.end(),journals.size()});
     std::make_heap(journals.begin(),journals.end(),later);
     std::size_t size = sizeof(Header) + (direct ? journal_bytes_ : 0);
     while (!journals.empty()) {
@@ -690,10 +789,15 @@ void PersistentCache::save() {
     if (!direct && items.empty()) return;
     // Append, or write a file with a single segment. That one prefers this
     // run's translations at capacity, and then the newest ones.
-    std::size_t count = items.size();
-    for (const auto& segment : segments_) count += segment.index.size();
+    std::size_t count = items.size(), page_records = 0, page_bytes = 0;
+    for (const auto& [key,item] : items) if (!key.base) page_bytes += item.bytes.size(), ++page_records;
+    auto page_count = page_records;
+    for (const auto& segment : segments_) {
+        count += segment.index.size();
+        for (const auto& run : segment.runs) if (!run.base) page_count += run.count;
+    }
     const bool whole = segments_.empty() || rejected_ || segments_.size() >= max_segments || count > max_records ||
-                       snapshot_size_+disk_size(size,items.size()) > max_file;
+                       page_count > 2*max_page_records || snapshot_size_+disk_size(size,items.size()) > max_file;
     for (auto segment = segments_.rbegin(); whole && segment != segments_.rend(); ++segment) {
         // Merge each older sorted segment in one pass. Capacity is
         // charged to newer records first, even those later in key order.
@@ -708,12 +812,14 @@ void PersistentCache::save() {
                 const Key key{run.identity,run.base,entry.rva,entry.ordered!=0};
                 while (current != items.end() && current->first < key) merged.push_back(*current++);
                 if (current != items.end() && current->first == key) continue;
+                if (!key.base && (page_records >= max_page_records || page_bytes+entry.size() > max_page_bytes)) continue;
                 const auto record = segment->record(entry);
                 if (record.empty()) continue; // never sign a failed chunk during compaction
                 const Item item{entry.length,entry.source_size,record};
                 merged.emplace_back(key,item);
                 size += bytes;
                 ++used;
+                if (!key.base) page_bytes += entry.size(), ++page_records;
             }
         }
         merged.insert(merged.end(),current,items.end());

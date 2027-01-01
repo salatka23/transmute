@@ -4,6 +4,7 @@
 #include "win64/jit/a64.hpp"
 #include "win64/jit/block.hpp"
 #include "win64/jit/cache.hpp"
+#include "win64/jit/calls.hpp"
 #include "win64/jit/chain.hpp"
 #include "win64/jit/loop.hpp"
 
@@ -26,22 +27,26 @@
 namespace transmute::win64 {
 
 namespace {
-// Unguarded image loops may enter one block per guest instruction.
-// The dispatcher polls for attention and stop between bounded grants.
-// A dispatch always runs its first block, even with a zero limit. The default
-// is all that the block counter in x28 has room for.
-const Va chain_flat_limit = [] {
-    const char* v = std::getenv("TRANSMUTE_CHAIN_LIMIT");
-    return v ? std::min(static_cast<Va>(std::strtoull(v, nullptr, 0)), jit::regs::max_chain_blocks)
-             : jit::regs::max_chain_blocks;
-}();
-// Only guards count hops, so setting this gives every block one. By default
-// the instructions alone bound a grant: no block has less than one.
-const bool chain_hops_set = std::getenv("TRANSMUTE_CHAIN_HOPS") != nullptr;
-const Va chain_flat_hops = [] {
-    const char* v = std::getenv("TRANSMUTE_CHAIN_HOPS");
-    return v ? std::clamp<Va>(std::strtoull(v, nullptr, 0),1,jit::regs::max_chain_blocks) : jit::regs::max_chain_blocks;
-}();
+// The bounds of a chain over flat memory. By default they are all that the
+// block counter in x28 has room for.
+struct ChainBounds {
+    static Va read(const char* name) {
+        const char* v = std::getenv(name);
+        return v ? std::min<Va>(std::strtoull(v, nullptr, 0), jit::regs::max_chain_blocks) : jit::regs::max_chain_blocks;
+    }
+    // Unguarded image loops may enter one block per guest instruction.
+    // The dispatcher polls for attention and stop between bounded grants.
+    // A dispatch always runs its first block, even with a zero limit.
+    Va instructions = read("TRANSMUTE_CHAIN_LIMIT");
+    // Only guards count hops, so setting this gives every block one. By default
+    // the instructions alone bound a grant: no block has less than one.
+    Va hops = std::max<Va>(read("TRANSMUTE_CHAIN_HOPS"), 1);
+    bool hops_set = std::getenv("TRANSMUTE_CHAIN_HOPS") != nullptr;
+};
+const ChainBounds& chain_bounds() {
+    static const ChainBounds bounds;
+    return bounds;
+}
 
 // Under --profile the frame's helper pointers lead here first. Each guest
 // thread runs one engine, whose counters `probe` names while it runs.
@@ -87,14 +92,24 @@ template<class T> Zeroed<T> zeroed(std::size_t count) {
 
 // Memory in chunks that all go away together. Nothing in it has a destructor.
 class Chunks {
+    std::size_t chunk_bytes_ = 64*1024;
     std::vector<std::unique_ptr<std::byte[]>> chunks_;
-    std::span<std::byte> spare_;
+    std::span<std::byte> spare_, last_;
 
 public:
+    Chunks() = default;
+    explicit Chunks(std::size_t chunk_bytes) : chunk_bytes_(chunk_bytes) {}
     void reserve(std::size_t bytes) {
         if (spare_.size() >= bytes) return;
-        const auto size = std::max<std::size_t>(bytes,64*1024);
+        const auto size = std::max(bytes,chunk_bytes_);
         spare_ = {chunks_.emplace_back(std::make_unique_for_overwrite<std::byte[]>(size)).get(),size};
+        last_ = spare_;
+    }
+    // Take back all pieces. The last chunk serves the next ones.
+    void restart() {
+        if (chunks_.empty()) return;
+        chunks_.erase(chunks_.begin(),chunks_.end()-1);
+        spare_ = last_;
     }
     // A multiple of 16 bytes keeps the next piece aligned.
     template<class T> T* take(std::size_t count) {
@@ -140,6 +155,99 @@ public:
         bytes_.fetch_add(size,std::memory_order_relaxed);
     }
 };
+
+// Where the words of a PageCodeCache are. Windows allocates in units of 64 KiB,
+// so bits 12..15 of an address are the same in each run, and here. All that a
+// block can contain is within 2 GiB, and bits 32..47 tell it from other
+// constants. These and bits 16..31 are neither 0 nor 0xffff, but for a few that
+// lower_for_pages() refuses, so an address takes the same instructions wherever
+// the block goes. Above the guarded alias and below the end of flat memory no
+// access depends on where its operand is, as long as movable() holds.
+constexpr Va page_home = 0x2d17'6b3c'0000, page_unit = 65536, near_code = Va{1} << 31;
+constexpr Va home_of(Va page) { return page_home + page % page_unit; }
+constexpr bool movable(Va page) { return page > near_code && page < flat_span - near_code - page_size; }
+
+// Make words for home_of(page) ones for the page. Addresses are in literals, in
+// pairs of a MOVZ or MOVK with a MOVK, and in the exits. An unpatched exit also
+// has the link slot of its target. It only tells an exit that the dispatcher
+// may have something for it, and no exit stays unpatched once its target has a
+// block.
+void move_block(std::span<std::uint32_t> words, Va delta) {
+    // Either is one of three values that end in bits 32..47 of an address. All
+    // that are below 65536 are undefined instructions, so the first is a
+    // literal. The second is MOVK Xn,#bits,LSL #32.
+    constexpr auto lowest = static_cast<std::uint32_t>(page_home >> 32) - 1, movk = 0xf2c00000 | (lowest << 5);
+    const auto literal = [](std::uint32_t word) { return word - lowest < 3; };
+    const auto move = [](std::uint32_t word) { return word - movk < 3*32; };
+    const auto exits = std::size_t{(words[0] >> jit::chain_meta_exit_shift) & 255} * 4;
+    const auto add = [&](std::uint32_t& low, std::uint32_t& high) {
+        const auto value = (low | (Va{high} << 32)) + delta;
+        low = static_cast<std::uint32_t>(value);
+        high = static_cast<std::uint32_t>(value >> 32);
+    };
+    const auto code = words.first(words.size()-exits);
+    for (std::size_t i = 2; i < code.size(); ++i) {
+        for (; i + 8 <= code.size(); i += 8) { // most have none
+            bool any = false;
+            for (std::size_t k = 0; k < 8; ++k) any |= literal(code[i+k]), any |= move(code[i+k]);
+            if (any) break;
+        }
+        if (i == code.size()) break;
+        const auto word = code[i];
+        if (literal(word)) {
+            add(code[i-1],code[i]);
+        } else if (move(word)) {
+            auto& middle = code[i-1]; // MOVK or MOVZ LSL #16
+            if ((middle & 0xdfe0001f) != (0xd2a00000 | (word & 31))) continue;
+            constexpr std::uint32_t half = 0xffff << 5;
+            const auto value = (((middle & half) >> 5) | ((word & half) << 11)) + static_cast<std::uint32_t>(delta / page_unit);
+            middle = (middle & ~half) | ((value & 0xffff) << 5);
+            code[i] = (word & ~half) | ((value >> 16) << 5);
+        }
+    }
+    for (std::size_t i = code.size(); i < words.size(); i += 4) add(words[i],words[i+1]);
+}
+
+// Lower a block of guest memory for the home of its page. Moving is right if
+// what it makes of these words for another address is what lowering makes
+// there. That one has the same link slots.
+std::vector<std::uint32_t> lower_for_pages(std::vector<Decoded>& block, bool ordered, jit::Guard guard) {
+    constexpr Va distance = Va{43} << 26;
+    static_assert(jit::link_index(page_home) == jit::link_index(page_home + distance));
+    const auto lower_at = [&](Va page) {
+        const auto delta = page - (block.front().rip & ~(page_unit-1));
+        for (auto& d : block) {
+            d.rip += delta;
+            d.next += delta;
+            switch (d.op) {
+            case Op::Call: case Op::Jmp: case Op::Jcc: case Op::Loop: case Op::Jcxz:
+                if (d.dst.kind == Kind::Imm) d.dst.imm += delta;
+                break;
+            default: break;
+            }
+        }
+        return jit::lower(block,true,ordered,true,guard);
+    };
+    auto words = lower_at(page_home);
+    if (!jit::has_chain_meta(words)) return {};
+    auto moved = words;
+    move_block(moved,distance);
+    if (moved != lower_at(page_home + distance)) words.clear();
+    return words;
+}
+
+PageCodeCache::Page name_page(Va page, std::span<const std::uint8_t,page_size> bytes) {
+    PageCodeCache::Page name{0x9e3779b97f4a7c15ull + page % page_unit,0xc2b2ae3d27d4eb4full};
+    for (std::size_t i = 0; i < bytes.size(); i += sizeof name) {
+        PageCodeCache::Page words;
+        std::memcpy(words.data(),bytes.data()+i,sizeof words);
+        name[0] = (name[0] ^ words[0]) * 0xff51afd7ed558ccdull;
+        name[1] = (name[1] ^ words[1]) * 0xc4ceb9fe1a85ec53ull;
+        name[0] ^= name[1] >> 29;
+        name[1] ^= name[0] >> 32;
+    }
+    return name;
+}
 } // namespace
 
 class Engine::Translator {
@@ -323,6 +431,7 @@ class Engine::Translator {
     jit::NativeFrame native{jit::frame(memory,failure,0),{}};
     jit::Frame& frame{native.frame};
     jit::ChainContext& chain{native.chain};
+    const ChainBounds& bounds{chain_bounds()};
     Service service;
     std::exception_ptr service_error;
     bool yield_service{};
@@ -335,7 +444,17 @@ class Engine::Translator {
     std::unordered_set<Va> short_loops;
     bool guard_proven{};
     jit::CodeCache* persistent{};
+    PageCodeCache* page_store{}; // the same one, if it can keep guest code
     bool eager{}, preload_full{};
+    // Private executable pages of the program that a miss has led to, for
+    // page_store. Code that changes all the time is not worth a name.
+    struct NamedPage {
+        static constexpr unsigned most_changes = 2;
+        Va generation{};
+        PageCodeCache::Page name{};
+        unsigned changes{};
+    };
+    std::unordered_map<Va,NamedPage> named_pages;
     std::size_t restores{}; // that found a block
     // What translate() works in and returns views of.
     std::array<Decoded,64> decoded;
@@ -419,7 +538,7 @@ class Engine::Translator {
     // change while they run. This thread cannot write to such a page, and
     // C++ sees what a service call did to it, see sweep_images().
     bool needs_guard(const Block& b) const {
-        return chain_hops_set || !frame.flat_base || !b.image_rx();
+        return bounds.hops_set || !frame.flat_base || !b.image_rx();
     }
 
     bool image_only() const {
@@ -446,6 +565,7 @@ class Engine::Translator {
                 chain.returns.fill({});
                 guest_pages.clear();
                 active_pages.clear();
+                named_pages.clear();
                 patches.clear();
                 places.clear();
                 block_count = 0;
@@ -942,6 +1062,8 @@ class Engine::Translator {
         Code code;
         Va generation{}; // this and the rights are from check_pending()
         unsigned rights{};
+        bool guest{};    // or from restore_pages(), with the revision
+        Va revision{};
         Block* cached{};
     };
     std::vector<Pending> pending;
@@ -1015,6 +1137,13 @@ class Engine::Translator {
                 fresh.generation = item.generation;
                 fresh.revision = image_revision;
                 fresh.ordered = image_ordered;
+                if (item.guest) {
+                    fresh.guest_allocation = true;
+                    fresh.revision = item.revision;
+                    auto* source = slab.notes.take<std::uint8_t>(item.source.size());
+                    std::ranges::copy(item.source,source);
+                    fresh.source = {source,item.source.size()};
+                }
                 fresh.slab = static_cast<std::uint8_t>(current_slab);
                 slab.sites.push_back(item.pc);
                 auto& place = places.add(item.pc);
@@ -1059,21 +1188,45 @@ class Engine::Translator {
     // linked. Leave four slabs for translation on demand. Speculation may grow
     // the cache, never recycle it.
     static constexpr std::size_t preload_blocks = 256, preload_places = 16384;
+    struct Filling {
+        Va pc;
+        std::size_t end;
+        Block* first{}; // the one at pc
+    };
+    Filling fill(Va pc) const { return {pc,slabs.empty() ? std::size_t{} : slabs[current_slab].code->used()}; }
+    bool flush(Filling& to) {
+        // More will follow a full piece. Do not grow step by step then.
+        if (pending.size() == preload_blocks) places.reserve(preload_places);
+        if (!pending.empty() && !pending[0].guest) check_pending();
+        if (pending.empty()) return true;
+        if (!pending_current()) return false;
+        if (slabs.empty()) grow_slab();
+        if (auto* block = publish_pending(to.pc)) to.first = block;
+        return true;
+    }
+    // Make room for the last pending block. False if there is no more.
+    bool admit(Filling& to) {
+        const auto bytes = pending.back().code.body.size();
+        to.end = (to.end + 15) & ~std::size_t{15};
+        if (to.end + bytes > slab_bytes) {
+            const auto next = pending.back();
+            pending.pop_back();
+            if (!flush(to)) return false;
+            if (slabs.size() >= preload_slabs || !grow_slab()) {
+                preload_full = true;
+                return false;
+            }
+            pending.push_back(next);
+            to.end = 0;
+        }
+        to.end += bytes;
+        return pending.size() < preload_blocks || flush(to);
+    }
+
     Block* preload(Va pc, Va remaining) {
         const auto start = profile ? Profiler::now() : 0, published = counters.publish_ns;
         const auto ordered = image_ordered;
-        auto end = slabs.empty() ? std::size_t{} : slabs[current_slab].code->used();
-        Block* first = nullptr;
-        const auto flush = [&] {
-            // More will follow a full piece. Do not grow step by step then.
-            if (pending.size() == preload_blocks) places.reserve(preload_places);
-            check_pending();
-            if (pending.empty()) return true;
-            if (!pending_current()) return false;
-            if (slabs.empty()) grow_slab();
-            if (auto* block = publish_pending(pc)) first = block;
-            return true;
-        };
+        auto filling = fill(pc);
         const auto candidate = [&](Va at, jit::CachedBlockView hit) {
             // The engine's own translations come back on demand.
             if (!hit.from_disk || !queue_stored(at,hit,remaining)) return at != pc;
@@ -1081,28 +1234,89 @@ class Engine::Translator {
                 check_pending();
                 if (pending.empty()) return false;
             }
-            const auto bytes = pending.back().code.body.size();
-            end = (end + 15) & ~std::size_t{15};
-            if (end + bytes > slab_bytes) {
-                const auto next = pending.back();
-                pending.pop_back();
-                if (!flush()) return false;
-                if (slabs.size() >= preload_slabs || !grow_slab()) {
-                    preload_full = true;
-                    return false;
-                }
-                pending.push_back(next);
-                end = 0;
-            }
-            end += bytes;
-            return pending.size() < preload_blocks || flush();
+            return admit(filling);
         };
         pending.clear();
         persistent->preload(pc,ordered,std::cref(candidate));
-        flush();
-        if (profile) counters.decode_lower_ns += Profiler::now() - start - (counters.publish_ns - published);
+        flush(filling);
+        if (profile) count_restore(start,published);
         sweep_images();
-        return ordered == image_ordered ? first : nullptr;
+        return ordered == image_ordered ? filling.first : nullptr;
+    }
+
+    void count_restore(std::uint64_t start, std::uint64_t published) {
+        const auto ns = Profiler::now() - start - (counters.publish_ns - published);
+        counters.decode_lower_ns += ns;
+        profiler.restore_ns.fetch_add(ns,std::memory_order_relaxed);
+    }
+
+    // The name of a page of private guest code, by its current content. False
+    // if it has none, or if it has not changed since the last time.
+    bool name_guest_page(Va base, PageCopy& copy) {
+        if (!movable(base) || (memory.rights(base) & (Read|Write|Execute|Guard|WriteWatch)) != (Read|Execute)) return false;
+        const auto page = memory.code_page(base);
+        if (page.origin != MappingOrigin::GuestAllocation) return false;
+        auto& known = named_pages[base];
+        if (known.generation == page.generation || known.changes > NamedPage::most_changes) return false;
+        known.changes += known.generation != 0;
+        known.generation = 0;
+        if (known.changes > NamedPage::most_changes || !copy.read(memory,base)) return false;
+        known.generation = copy.page.generation;
+        known.name = name_page(base,copy.bytes);
+        return true;
+    }
+
+    // A miss in private guest code. Bring in what the store has for a page with
+    // these bytes. The first engine also looks at the pages around it. All of
+    // them are new to it just once, and then cost about a microsecond each.
+    static constexpr Va page_reach = Va{8} << 20;
+    Block* restore_pages(Va pc, Va remaining) {
+        const auto start = profile ? Profiler::now() : 0, published = counters.publish_ns;
+        const auto ordered = image_ordered;
+        const auto home = pc & ~(page_size-1);
+        PageCopy copy;
+        if (!name_guest_page(home,copy)) return nullptr;
+        std::vector<Va> bases{home};
+        if (eager && !preload_full && slabs.size() <= preload_slabs) {
+            for (Va at = home; at - home < page_reach && name_guest_page(at + page_size,copy);) bases.push_back(at += page_size);
+            for (Va at = home; home - at < page_reach && name_guest_page(at - page_size,copy);) bases.push_back(at -= page_size);
+        }
+        std::vector<PageCodeCache::Page> names;
+        names.reserve(bases.size());
+        for (const auto base : bases) names.push_back(named_pages[base].name);
+
+        auto filling = fill(pc);
+        Chunks moved(256*1024); // the words of pending blocks
+        Va stamp{};
+        copy.base = UINT64_MAX;
+        const auto candidate = [&](std::size_t page, std::uint32_t offset, const jit::CachedBlockView& hit) {
+            const auto base = bases[page], at = base + offset;
+            if (copy.base != base) {
+                stamp = revision.load(std::memory_order_acquire);
+                if (!copy.read(memory,base) || copy.page.generation != named_pages[base].generation) copy.page.generation = 0;
+            }
+            if (!copy.page.generation || !copy.holds(at,hit.source) || !queue_stored(at,hit,remaining)) return true;
+            auto* words = moved.take<std::uint32_t>(hit.words.size()/sizeof(std::uint32_t));
+            std::memcpy(words,hit.words.data(),hit.words.size());
+            const std::span block(words,hit.words.size()/sizeof(std::uint32_t));
+            move_block(block,base - home_of(base));
+            auto& item = pending.back();
+            item.code = Code(std::as_bytes(block));
+            item.guest = true;
+            item.generation = copy.page.generation;
+            item.rights = copy.rights;
+            item.revision = stamp;
+            if (profile) counters.guest_code_bytes += hit.source.size();
+            if (!admit(filling)) return false;
+            if (pending.empty()) moved.restart();
+            return true;
+        };
+        pending.clear();
+        page_store->preload(names,ordered,std::cref(candidate));
+        flush(filling);
+        if (profile) count_restore(start,published);
+        sweep_images();
+        return ordered == image_ordered ? filling.first : nullptr;
     }
 
     // Where a block can come from without its guest code being lowered. A
@@ -1177,7 +1391,7 @@ class Engine::Translator {
             pending.erase(std::find_if_not(pending.begin()+1,pending.end(),fits),pending.end());
             if (pending_current()) first = publish_pending(pc);
         }
-        if (profile) counters.decode_lower_ns += Profiler::now() - start - (counters.publish_ns - published);
+        if (profile) count_restore(start,published);
         if (!first) return nullptr;
         ++restores;
         sweep_images();
@@ -1305,6 +1519,13 @@ class Engine::Translator {
                 at = next;
                 extend();
                 if (block.length == length) break;
+                // The head of a call loop needs its own block. Both ways into
+                // it, from before the loop and from the latch, lead through a
+                // trace that would take it along.
+                if (!block.ordered && jit::analyze_calls(memory,std::span(decoded).first(block.length).subspan(length))) {
+                    block.length = static_cast<unsigned>(length);
+                    break;
+                }
                 exits += side;
             }
             if (!valid(block,pc)) return std::nullopt;
@@ -1329,6 +1550,18 @@ class Engine::Translator {
             if (persistent && persistent->remember(pc,block.length,bytes,words,block.ordered))
                 ++counters.persistent_stores;
             if (block.ordered) group->code.remember(pc,block.length,bytes,words);
+        }
+        if (page_store && block.guest_allocation && linked && private_rx && !block.last && !block.budget_prefix) {
+            const auto base = pc & ~(page_size-1);
+            const auto known = named_pages.find(base);
+            if (known != named_pages.end() && known->second.generation == block.generation) {
+                page_store->remember({known->second.name,static_cast<std::uint32_t>(pc-base),block.length,block.ordered,
+                    {block.source.begin(),block.source.end()},
+                    [code = std::vector<Decoded>(instructions.begin(),instructions.end()),ordered = block.ordered,alias]() mutable {
+                        return lower_for_pages(code,ordered,alias);
+                    }});
+                ++counters.persistent_stores;
+            }
         }
         ++counters.translations;
         if (block.guest_allocation) ++counters.guest_jit_blocks;
@@ -1443,6 +1676,8 @@ public:
     // At the end of a thread. Nothing that belongs to it stays behind.
     static void leave(std::unique_ptr<Translator> done) {
         if (std::exchange(done->persistent,nullptr)) attached_translators.fetch_sub(1,std::memory_order_relaxed);
+        done->page_store = nullptr;
+        done->named_pages.clear();
         done->service = nullptr;
         done->service_error = done->failure = nullptr;
         const auto group = std::move(done->group);
@@ -1468,6 +1703,10 @@ public:
     void attach(jit::CodeCache& store) {
         if (!persistent) eager = attached_translators.fetch_add(1,std::memory_order_relaxed) == 0;
         persistent = &store;
+    }
+    void attach(PageCodeCache& store) {
+        attach(static_cast<jit::CodeCache&>(store));
+        page_store = &store;
     }
 
     void bind_services(Service handler) {
@@ -1499,6 +1738,7 @@ public:
         if (search) {
             if (!known && eager && !preload_full && slabs.size() <= preload_slabs) target = preload(pc,remaining);
             if (!target) target = restore(pc,remaining);
+            if (!target && page_store) target = restore_pages(pc,remaining);
             drop_stale();
             if (target) link = {pc,target};
         }
@@ -1537,7 +1777,7 @@ private:
         auto& self = *static_cast<Translator*>(context);
         auto& chain = self.chain;
         if (self.frame.failed || chain.guard_fault ||
-            ((chain_hops_set || !self.frame.flat_base || chain.guest) &&
+            ((self.bounds.hops_set || !self.frame.flat_base || chain.guest) &&
              self.blocks_entered() >= chain.hop_limit)) return 0;
         // A service may touch arbitrary guest memory. Drop any retained
         // operand lock and retire all TLB pointers protected by that lock.
@@ -1560,7 +1800,7 @@ private:
 
     void run_native_chain(Cpu& cpu, const Block& first) {
         const auto& stubs=jit::chain_stubs();
-        if (chain_hops_set || !frame.flat_base) {
+        if (bounds.hops_set || !frame.flat_base) {
             // All native guards in a chain read the same counter. Only a
             // mixed chain needs the broad one. Sample it before checking
             // that the image sweep still covers every image target.
@@ -1647,7 +1887,7 @@ private:
         // The first block fits `remaining`, but not always a measurement's
         // smaller limit. The native chain needs room for all of it.
         const bool flat = frame.flat_base != nullptr;
-        const auto limit = std::max<Va>(first.length, std::min<Va>(remaining, flat ? chain_flat_limit : 256));
+        const auto limit = std::max<Va>(first.length, std::min<Va>(remaining, flat ? bounds.instructions : 256));
         // Blocks do not test TF. Only POPF sets it in generated code, and that
         // returns to the dispatcher.
         const bool single = !service_limit || (cpu.rflags & 0x100);
@@ -1657,7 +1897,7 @@ private:
         const auto grant = [&](Va instructions, Va blocks) {
             chain.budget = (instructions << jit::regs::budget_shift) | blocks;
         };
-        chain.hop_limit = single ? 1 : flat ? chain_flat_hops : 32;
+        chain.hop_limit = single ? 1 : flat ? bounds.hops : 32;
         chain.tlb_tag_hi = next_tlb_tag_hi();
 
         if (first.code) {
@@ -1669,8 +1909,14 @@ private:
             grant(limit - used, 1);
         }
 
-        while (!yield_service && blocks_entered() < chain.hop_limit && instructions_left() && cpu.rip < service_limit &&
-               !(cpu.rflags & 0x100)) {
+        while (!yield_service && instructions_left() && cpu.rip < service_limit && !(cpu.rflags & 0x100)) {
+            // An explicit hop limit is for each native chain. With flat memory
+            // the instructions alone bound the time in here, so go on with new
+            // hops instead of through all callers.
+            if (blocks_entered() >= chain.hop_limit) {
+                if (single || !flat) break;
+                grant(instructions_left(),0);
+            }
             if (flat && access.held()) {
                 access.release();
                 chain.tlb_tag_hi = next_tlb_tag_hi();
@@ -1708,7 +1954,7 @@ private:
                 : image_revision != images.load(std::memory_order_acquire) ||
                       image_ordered != memory.ordered();
             if (stale) break;
-            update_fast_link(pc, *next);
+            if (chain.hop_limit > 1) update_fast_link(pc, *next); // or none could use it
             ++counters.cache_hits;
             run_native_chain(cpu, *next);
         }
@@ -1775,6 +2021,11 @@ Engine::~Engine() {
 }
 
 void Engine::attach(jit::CodeCache& cache) {
+    if (!jit_) throw std::logic_error("a persistent code cache requires the JIT");
+    jit_->attach(cache);
+}
+
+void Engine::attach(PageCodeCache& cache) {
     if (!jit_) throw std::logic_error("a persistent code cache requires the JIT");
     jit_->attach(cache);
 }

@@ -72,10 +72,11 @@ bool invisible(char32_t ch) {
 }
 
 bool complex_script(Short id) {
-    static const std::set<std::string_view> simple{"Zzzz", "Zyyy", "Latn", "Grek", "Cyrl", "Copt", "Armn", "Geor",
-        "Hani", "Hira", "Kana", "Bopo", "Hang", "Yiii", "Cher", "Cans", "Ethi", "Goth", "Runr", "Ogam", "Dsrt",
-        "Shaw", "Ital", "Glag", "Tfng", "Vaii", "Brai", "Lisu", "Osma", "Bamu", "Olck"};
-    return !simple.contains(script_name(id));
+    constexpr std::string_view simple[]{
+        "Armn", "Bamu", "Bopo", "Brai", "Cans", "Cher", "Copt", "Cyrl", "Dsrt", "Ethi", "Geor",
+        "Glag", "Goth", "Grek", "Hang", "Hani", "Hira", "Ital", "Kana", "Latn", "Lisu", "Ogam",
+        "Olck", "Osma", "Runr", "Shaw", "Tfng", "Vaii", "Yiii", "Zyyy", "Zzzz"};
+    return !std::ranges::binary_search(simple, script_name(id));
 }
 // A character drawn as its one nominal glyph whatever surrounds it.
 bool simple_character(char32_t ch) {
@@ -138,10 +139,12 @@ struct Layout {
         const auto wanted = lower == "laoo" ? std::string("lao ") : lower == "yiii" ? std::string("yi  ")
                           : lower == "nkoo" ? std::string("nko ") : lower == "vaii" ? std::string("vai ")
                           : lower == "hira" ? std::string("kana") : lower;
-        static const std::map<std::string, std::string> second{ // the newer Indic shaping tags
+        constexpr std::pair<std::string_view, std::string_view> second[]{ // the newer Indic shaping tags (sorted)
             {"beng", "bng2"}, {"deva", "dev2"}, {"gujr", "gjr2"}, {"guru", "gur2"}, {"knda", "knd2"},
             {"mlym", "mlm2"}, {"mymr", "mym2"}, {"orya", "ory2"}, {"taml", "tml2"}, {"telu", "tel2"}};
-        const auto newer = second.contains(wanted) ? second.at(wanted) : wanted;
+        const auto it = std::ranges::lower_bound(second, std::string_view(wanted), {},
+                                                 &std::pair<std::string_view, std::string_view>::first);
+        const std::string_view newer = it != std::end(second) && it->first == wanted ? it->second : std::string_view(wanted);
         std::size_t script = 0, fallback = 0;
         for (unsigned i = 0; i < u16(table, list); ++i) {
             const auto at = list + 2 + 6 * std::size_t(i);
@@ -172,7 +175,7 @@ struct Layout {
         for (unsigned i = 0; i < u16(table, language + 4); ++i) add(u16(table, language + 6 + 2 * std::size_t(i)));
     }
 
-    static Word four(const std::string& name) {
+    static Word four(std::string_view name) {
         Word out = 0;
         for (char ch : name) out = out << 8 | Byte(ch);
         return out;

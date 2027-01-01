@@ -243,39 +243,63 @@ struct DirectWrite::Impl {
     }
 };
 
-DirectWrite::DirectWrite(Memory& memory, VirtualMemory& vm) : impl_(std::make_unique<Impl>(memory, vm)) {}
+DirectWrite::DirectWrite(Memory& memory, VirtualMemory& vm) : memory_(memory), vm_(vm) {}
 DirectWrite::~DirectWrite() = default;
 
+DirectWrite::Impl& DirectWrite::ensure_impl() {
+    if (auto* p = impl_ptr_.load(std::memory_order_acquire)) return *p;
+    std::lock_guard lock(init_mutex_);
+    if (!impl_) {
+        auto made = std::make_unique<Impl>(memory_, vm_);
+        made->host.service = service_;
+        made->host.services = system_;
+        impl_ptr_.store(made.get(), std::memory_order_release);
+        impl_ = std::move(made);
+    }
+    return *impl_;
+}
+
 void DirectWrite::bind(RegisterService service, SystemCall system) {
-    impl_->host.service = std::move(service);
-    impl_->host.services = std::move(system);
+    std::lock_guard lock(init_mutex_);
+    service_ = std::move(service);
+    system_ = std::move(system);
+    if (impl_) {
+        std::lock_guard guard(impl_->mutex);
+        impl_->host.service = service_;
+        impl_->host.services = system_;
+    }
 }
 
 bool DirectWrite::supports(std::string_view name) { return name == "DWriteCreateFactory"; }
 
 std::optional<Va> DirectWrite::dispatch(std::string_view name, Call& c) {
     if (!supports(name) && !name.starts_with("DWrite.")) return {};
-    return impl_->guarded(c, [&]() -> Va { return supports(name) ? impl_->factory(c) : impl_->host.dispatch(name, c); });
+    auto& impl = ensure_impl();
+    return impl.guarded(c, [&]() -> Va { return supports(name) ? impl.factory(c) : impl.host.dispatch(name, c); });
 }
 
 Va DirectWrite::live_objects() const {
-    std::lock_guard lock(impl_->mutex);
+    auto* p = impl_ptr_.load(std::memory_order_acquire);
+    if (!p) return 0;
+    std::lock_guard lock(p->mutex);
     Va count = 0;
-    for (const auto& [address, entry] : impl_->host.objects) count += !entry.facet && entry.object->refs;
+    for (const auto& [address, entry] : p->host.objects) count += !entry.facet && entry.object->refs;
     return count;
 }
 
 DirectWrite::Drawing DirectWrite::draw_layout(Call& c, Va layout, const View& view) {
-    return impl_->record(c, view, [&](Recorder& to, Drawing& out) {
-        const Pin<TextLayout> held(&impl_->host.get<TextLayout>(layout));
+    auto& impl = ensure_impl();
+    return impl.record(c, view, [&](Recorder& to, Drawing& out) {
+        const Pin<TextLayout> held(&impl.host.get<TextLayout>(layout));
         return Impl::paint(c, *held, to, view, out);
     });
 }
 
 DirectWrite::Drawing DirectWrite::draw_text(Call& c, Va text, std::uint32_t length, Va format, float width, float height,
                                             std::uint32_t measuring, const View& view) {
-    return impl_->record(c, view, [&](Recorder& to, Drawing& out) {
-        auto& h = impl_->host;
+    auto& impl = ensure_impl();
+    return impl.record(c, view, [&](Recorder& to, Drawing& out) {
+        auto& h = impl.host;
         Factory* factory = nullptr;
         if (auto* own = h.as<TextFormat>(format)) factory = own->factory.get();
         else if (auto* other = h.as<TextLayout>(format)) factory = other->factory.get();
@@ -288,8 +312,9 @@ DirectWrite::Drawing DirectWrite::draw_text(Call& c, Va text, std::uint32_t leng
 }
 
 DirectWrite::Drawing DirectWrite::draw_run(Call& c, Va run, const View& view) {
-    return impl_->record(c, view, [&](Recorder& to, Drawing&) {
-        to.run(c, read_run(impl_->host, c, run, {view.x, view.y}), 0);
+    auto& impl = ensure_impl();
+    return impl.record(c, view, [&](Recorder& to, Drawing&) {
+        to.run(c, read_run(impl.host, c, run, {view.x, view.y}), 0);
         return ok;
     });
 }

@@ -4,6 +4,7 @@
 #include "win64/runtime/time_zone.hpp"
 #include "win64/x64/features.hpp"
 
+#include <os/lock.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -28,17 +29,19 @@ constexpr std::size_t interrupt_time = 0x008, system_time = 0x014, time_zone_bia
 constexpr std::uint32_t multiplier = 0x0fa00000; // 15.625 ms per tick in 8.24 fixed point
 
 // Nothing writes this page from the guest, so readers never need to wait.
-struct Fence final : MemoryFence {
-    std::mutex mutex;
-    Key key() const noexcept override { return {SharedUserData::address,static_cast<Va>(getpid())}; }
+struct alignas(128) Fence final : MemoryFence {
+    const Va pid = static_cast<Va>(getpid());
+    os_unfair_lock gate_ = OS_UNFAIR_LOCK_INIT;
+    Key key() const noexcept override { return {SharedUserData::address, pid}; }
     Va stamp() const noexcept override { return 0; }
-    void lock() override { mutex.lock(); }
-    void unlock() noexcept override { mutex.unlock(); }
+    void lock() override { os_unfair_lock_lock(&gate_); }
+    void unlock() noexcept override { os_unfair_lock_unlock(&gate_); }
 };
 
 } // namespace
 
 struct SharedUserData::Impl final : MemoryView {
+    std::size_t native_page_size = static_cast<std::size_t>(getpagesize());
     std::span<std::byte> page;
     mutable Fence gate;
     std::mutex mutex;
@@ -48,13 +51,12 @@ struct SharedUserData::Impl final : MemoryView {
     const std::chrono::steady_clock::time_point boot = std::chrono::steady_clock::now();
 
     Impl() {
-        const auto native = static_cast<std::size_t>(getpagesize());
-        void* p = mmap(nullptr,native,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+        void* p = mmap(nullptr, native_page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (p == MAP_FAILED) throw std::runtime_error("shared user data allocation failed");
         // Only one 4 KiB guest page is published; the rest stays unused.
-        page = {static_cast<std::byte*>(p),page_size};
+        page = {static_cast<std::byte*>(p), page_size};
     }
-    ~Impl() override { munmap(page.data(),static_cast<std::size_t>(getpagesize())); }
+    ~Impl() override { munmap(page.data(), native_page_size); }
 
     std::span<std::byte> bytes() const noexcept override { return page; }
     MemoryFence& fence() const noexcept override { return gate; }

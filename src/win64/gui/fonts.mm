@@ -426,17 +426,20 @@ std::u16string interned(unsigned id) {
 
 std::u16string_view substitute(std::u16string_view family) {
     // The FontSubstitutes Windows installs, and the outline font closest to
-    // each of its bitmap fonts.
-    static const std::map<std::u16string, std::u16string_view> table{
-        {u"ms shell dlg", u"Microsoft Sans Serif"}, {u"ms shell dlg 2", u"Tahoma"},
-        {u"ms sans serif", u"Microsoft Sans Serif"}, {u"helv", u"Microsoft Sans Serif"},
-        {u"ms serif", u"Times New Roman"}, {u"tms rmn", u"Times New Roman"}, {u"times", u"Times New Roman"},
-        {u"courier", u"Courier New"}, {u"arial cyr", u"Arial"}, {u"arial ce", u"Arial"},
-        {u"arial greek", u"Arial"}, {u"arial tur", u"Arial"}, {u"arial baltic", u"Arial"},
-        {u"times new roman cyr", u"Times New Roman"}, {u"times new roman ce", u"Times New Roman"},
-        {u"courier new cyr", u"Courier New"}, {u"courier new ce", u"Courier New"}};
-    const auto it = table.find(fold_case(family));
-    return it == table.end() ? std::u16string_view{} : it->second;
+    // each of its bitmap fonts (sorted by folded key).
+    constexpr std::pair<std::u16string_view, std::u16string_view> table[]{
+        {u"arial baltic", u"Arial"}, {u"arial ce", u"Arial"}, {u"arial cyr", u"Arial"},
+        {u"arial greek", u"Arial"}, {u"arial tur", u"Arial"}, {u"courier", u"Courier New"},
+        {u"courier new ce", u"Courier New"}, {u"courier new cyr", u"Courier New"},
+        {u"helv", u"Microsoft Sans Serif"}, {u"ms sans serif", u"Microsoft Sans Serif"},
+        {u"ms serif", u"Times New Roman"}, {u"ms shell dlg", u"Microsoft Sans Serif"},
+        {u"ms shell dlg 2", u"Tahoma"}, {u"times", u"Times New Roman"},
+        {u"times new roman ce", u"Times New Roman"}, {u"times new roman cyr", u"Times New Roman"},
+        {u"tms rmn", u"Times New Roman"}};
+    const auto key = fold_case(family);
+    const auto it = std::ranges::lower_bound(table, std::u16string_view(key), {},
+                                             &std::pair<std::u16string_view, std::u16string_view>::first);
+    return it != std::end(table) && it->first == key ? it->second : std::u16string_view{};
 }
 
 std::vector<FacePtr> faces(std::u16string_view family) {
@@ -661,12 +664,23 @@ Realized::Glyph Realized::glyph(char32_t ch) const {
         if (!id) id = look(ch);
         return Glyph{id, advance(id)};
     };
-    if (ch >= cache_.size()) return fresh();
+    if (ch >= cache_limit) return fresh();
     // Guarded by the library lock; every caller goes through layout().
     std::scoped_lock hold(library().lock);
-    auto& entry = cache_[ch];
-    if (!entry) entry = fresh();
-    return *entry;
+    CachedGlyph* slot = nullptr;
+    if (ch < page_size) {
+        slot = &ascii_[ch];
+    } else {
+        auto& page = pages_[(ch / page_size) - 1];
+        if (!page) page = std::make_unique<std::array<CachedGlyph, page_size>>();
+        slot = &(*page)[ch % page_size];
+    }
+    if (!slot->populated()) {
+        const auto g = fresh();
+        slot->id = g.id;
+        slot->advance = g.advance;
+    }
+    return {slot->id, slot->advance};
 }
 
 Layout layout(std::u16string_view text, const Style& style, std::span<const Size> steps, bool indices) {

@@ -41,10 +41,10 @@ static void mark_sample(Context& x, Va sample, const Outcome& o) {
         store_items(x, sample, marks);
     }
 }
-Dword fill_sample(Context& x, Va sample, const Outcome& o) {
+Dword fill_sample(Context& x, Va sample, const Outcome& o, std::span<const Byte> data) {
     const auto buffer = first_buffer(x, sample);
     if (!buffer) return e_invalid_arg;
-    if (const auto hr = write_buffer(x, buffer.get(), o.data)) return hr == e_buffer_small ? e_fail : hr;
+    if (const auto hr = write_buffer(x, buffer.get(), data)) return hr == e_buffer_small ? e_fail : hr;
     mark_sample(x, sample, o);
     return s_ok;
 }

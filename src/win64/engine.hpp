@@ -1,8 +1,10 @@
 #pragma once
 
 #include "win64/cpu.hpp"
+#include "win64/jit/cache.hpp"
 #include "win64/memory.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <exception>
@@ -12,7 +14,34 @@
 
 namespace transmute::win64 {
 
-namespace jit { class CodeCache; }
+// A store that also keeps code from private memory of the program. Such code
+// is at another address in each run (V8 copies its 2 MiB of builtins next to
+// its heap), so the bytes of a page name it. The words are for one address
+// that no program uses, from where the engine moves them to the real one.
+class PageCodeCache : public jit::CodeCache {
+public:
+    // Made from the bytes of a page. Two pages may share one, since the engine
+    // compares the guest bytes of every block that it gets.
+    using Page = std::array<std::uint64_t,2>;
+    struct Block {
+        Page page{};
+        std::uint32_t offset{}; // in the page
+        unsigned length{};
+        bool ordered{};
+        std::vector<std::uint8_t> source;
+        // The words to store, or none if they cannot be moved. Costs as much
+        // as two translations. Any thread may do it, at any time.
+        std::function<std::vector<std::uint32_t>()> lower;
+    };
+    using PageVisitor = std::function<bool(std::size_t page, std::uint32_t offset, const jit::CachedBlockView&)>;
+
+    using jit::CodeCache::preload;
+    using jit::CodeCache::remember;
+    virtual void remember(Block&& block) = 0;
+    // Offer the stored blocks of these pages, one page after the other, and
+    // those of a page just once each. A false result ends it.
+    virtual void preload(std::span<const Page> pages, bool ordered, const PageVisitor& visit) = 0;
+};
 
 // `--profile`: where the time of one run goes. main() turns it on before the
 // first Runtime exists. While it is off, each C++ site costs one untaken
@@ -28,6 +57,9 @@ struct Profiler {
     Phase runtime_ctor, load, dll_init, cache_load, run, cache_save, teardown; // load contains dll_init
     // Any guest thread may draw.
     std::atomic<std::uint64_t> metal_pipelines{}, metal_pipeline_ns{}, metal_wait_ns{};
+    // The part of Counters::decode_lower_ns, over all threads, that went into
+    // finding, checking and linking stored blocks. The rest is for new ones.
+    std::atomic<std::uint64_t> restore_ns{};
 
     static std::uint64_t now() {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -105,6 +137,7 @@ public:
     Engine& operator=(const Engine&) = delete;
 
     void attach(jit::CodeCache& cache);
+    void attach(PageCodeCache& cache);
     // Optional, non-reentrant. Return true only after completing a service
     // and when execution may continue immediately at the new PC. False
     // yields the current CPU to the outer dispatch loop.

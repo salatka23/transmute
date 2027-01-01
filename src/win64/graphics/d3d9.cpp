@@ -3,6 +3,7 @@
 #include "win64/abi/call.hpp"
 #include "win64/graphics/d3d9_shader.hpp"
 #include "win64/graphics/vertex_processing.hpp"
+#include "win64/graphics/upload.hpp"
 #include "win64/gui/display.hpp"
 #include "win64/runtime/vm.hpp"
 
@@ -14,7 +15,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <list>
 #include <map>
 #include <set>
 #include <string>
@@ -678,8 +678,8 @@ struct Chain {
 struct PrivateData { std::vector<std::byte> bytes; bool unknown{}; Va object{}; };
 
 // Scoped to one immutable bytecode object (or one fixed-function stage).
-// Keep the most recent variant first. The source cache still deduplicates
-// different keys producing identical MSL, but only on a variant miss.
+// Keep the most recent variant at the front. Contiguous entries avoid
+// per-draw list nodes. The source cache is consulted only on misses.
 template<class Link, class State = std::nullptr_t>
 class ShaderVariants {
     struct Entry {
@@ -687,18 +687,28 @@ class ShaderVariants {
         State state;
         metal::Shader shader;
     };
-    std::list<Entry> entries;
+    std::vector<Entry> entries;
+    // Rotate byte indices, not the fixed-function states and link vectors.
+    std::array<std::uint8_t,32> order{};
 public:
     template<class Compile>
     metal::Shader get(const Link& link, const State& state, Compile compile) {
-        for (auto it = entries.begin(); it != entries.end(); ++it) {
-            if (it->link != link || it->state != state) continue;
-            if (it != entries.begin()) entries.splice(entries.begin(),entries,it);
-            return entries.front().shader;
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            const auto index = order[i];
+            const auto& entry = entries[index];
+            if (entry.link != link || entry.state != state) continue;
+            if (i) {
+                std::memmove(order.data() + 1, order.data(), i);
+                order[0] = index;
+            }
+            return entry.shader;
         }
         auto shader = compile();
-        entries.push_front({link,state,shader});
-        if (entries.size() > 32) entries.pop_back();
+        const auto index = entries.size() == order.size() ? order.back() : std::uint8_t(entries.size());
+        if (index == entries.size()) entries.push_back({link,state,shader});
+        else entries[index] = {link,state,shader};
+        std::memmove(order.data() + 1, order.data(), entries.size() - 1);
+        order[0] = index;
         return shader;
     }
 };
@@ -744,7 +754,6 @@ struct Object {
     Dword references{1}, internal{};
     Va device{};
     Va container{};    // sub-objects forward their reference count here
-    bool ex{};
     // Resources.
     Dword format{}, usage{}, pool{}, width{}, height{}, depth{}, levels{1}, multisample{}, quality{};
     Dword priority{}, lod{}, filter{2}, fvf{}, size{};
@@ -753,16 +762,19 @@ struct Object {
     Dword level{}, face{};
     metal::Image image;                // texture storage, shared by its levels
     metal::Image target_view;          // a level/face as a render target
-    std::map<Dword, metal::Image> views; // sampled views by LOD, sRGB and swizzle
+    // Two encodings per mip plus the sRGB target view. Allocate this
+    // table only for resources that actually need a view.
+    using Views = std::map<Dword, metal::Image>;
+    std::unique_ptr<Views> views;
     Va memory{};                       // system-memory pools and buffers: guest storage
     Va lock{};                         // lock staging buffer
     Dword lock_flags{}, lock_count{};
     Rect lock_rect{};
     Box lock_box{};
     Dword dirty_begin{}, dirty_end{};
-    bool fresh{};                      // managed, and never drawn: every change counts
     Rect dirty_rect{};                 // system-memory textures: changes UpdateTexture has not copied
-    bool dc{}, lockable{true}, counted{};
+    bool fresh{};                      // managed, and never drawn: every change counts
+    bool ex{}, dc{}, lockable{true}, counted{};
     // Swap-chain back buffers, the implicit swap chain and the automatic
     // depth surface: their own count, holding a device reference while it
     // is nonzero; the device or swap chain frees them.
@@ -927,11 +939,22 @@ struct Runtime::Impl {
     std::array<std::array<Va, KindCount>, std::size_t(Api::Count)> tables{};
     std::array<Front, std::size_t(Api::Count)> fronts;
     Va scratch{};
-    std::unordered_map<std::string, metal::Shader> shaders;
-    std::array<std::shared_ptr<ShaderData>, 16> recent_shaders;
+    struct Compiled { metal::Shader shader; std::uint64_t used; };
+    std::unordered_map<std::string, Compiled> shaders;
+    std::size_t source_bytes{};
+    std::uint64_t shader_clock{};
+    static constexpr std::size_t recent_slots = 16;
+    std::unique_ptr<std::shared_ptr<ShaderData>[]> recent_shaders;
     ShaderVariants<VertexLink, FixedVertex> fixed_vertices;
     ShaderVariants<PixelLink, FixedPixel> fixed_pixels;
-    std::map<std::array<Dword,8>, metal::Sampling> samplers;
+    struct SamplerHash {
+        std::size_t operator()(const std::array<Dword,8>& key) const {
+            return std::hash<std::string_view>{}({reinterpret_cast<const char*>(key.data()), sizeof key});
+        }
+    };
+    struct SamplerEntry { metal::Sampling sampler; std::uint64_t used; };
+    std::unordered_map<std::array<Dword,8>, SamplerEntry, SamplerHash> samplers;
+    std::uint64_t sampler_clock{};
     std::map<int, metal::Image> null_textures;
     std::set<Va> dying;
 
@@ -1567,20 +1590,6 @@ struct Runtime::Impl {
         queue().copy_region(loc.owner->image, {loc.level, loc.layer, 0, 0}, plain, {}, s.width, s.height);
     }
 
-    // For synchronous uploads only. A single checked page (including a
-    // guard or alias) sends the entire range through Memory::read.
-    std::span<const std::byte> upload_bytes(Va address, std::size_t size, std::vector<std::byte>& scratch_bytes) {
-        const auto flat = memory.flat();
-        if (flat.base && flat.table && size && address < flat_span && size <= flat_span - address) {
-            const auto first = address / page_size, last = (address + size - 1) / page_size;
-            if (std::all_of(flat.table + first, flat.table + last + 1, [](auto page) { return page & fast_read; }))
-                return {flat.base + address, size};
-        }
-        scratch_bytes.resize(size);
-        memory.read(address, scratch_bytes.data(), size);
-        return scratch_bytes;
-    }
-
     // Writes or reads one 2D subresource between guest D3D layout and storage.
     void upload_level(Object& o, const metal::Image& image, Dword level, Dword layer, Va source, Dword pitch) {
         const auto* f = format_info(o.format);
@@ -1589,7 +1598,7 @@ struct Runtime::Impl {
         const auto rows = row_count(*f, h);
         const auto out_pitch = storage_pitch(*f, w);
         std::vector<std::byte> scratch_bytes;
-        const auto in = upload_bytes(source, std::size_t(pitch) * rows, scratch_bytes);
+        const auto in = graphics::upload_bytes(memory, source, std::size_t(pitch) * rows, scratch_bytes);
         if (f->convert == Convert::None && pitch == out_pitch) {
             queue().upload(image, in, out_pitch, level, layer);
             return;
@@ -1605,8 +1614,10 @@ struct Runtime::Impl {
         if (f->flags & DepthFormat) return;
         const auto rows = row_count(*f, h);
         const auto in_pitch = storage_pitch(*f, w);
-        std::vector<std::byte> in(std::size_t(in_pitch) * rows), out(std::size_t(pitch) * rows);
+        std::vector<std::byte> in(std::size_t(in_pitch) * rows);
         host.stats.readback_bytes += queue().read(image, in, in_pitch, level, layer);
+        if (f->convert == Convert::None && pitch == in_pitch) return memory.write(target, in.data(), in.size());
+        std::vector<std::byte> out(std::size_t(pitch) * rows);
         for (Dword y = 0; y < rows; ++y) from_storage(*f, in.data() + std::size_t(y) * in_pitch, out.data() + std::size_t(y) * pitch, w);
         memory.write(target, out.data(), out.size());
     }
@@ -1802,9 +1813,8 @@ struct Runtime::Impl {
         } else if (!(s.lock_flags & 0x10)) {
             const auto* f = format_info(s.format);
             const auto size = std::size_t(row_pitch(*f, s.width)) * row_count(*f, s.height);
-            std::vector<std::byte> bytes(size);
-            memory.read(s.lock, bytes.data(), size);
-            store_surface(s, bytes);
+            std::vector<std::byte> scratch;
+            store_surface(s, graphics::upload_bytes(memory, s.lock, size, scratch));
         }
         return ok;
     }
@@ -1903,8 +1913,7 @@ struct Runtime::Impl {
             o.format = kind == IndexBuffer ? format : VertexData;
             o.fvf = kind == VertexBuffer ? format : 0;
             o.memory = allocate(size);
-            std::vector<std::byte> zero(size);
-            o.buffer = queue().vertices(zero);
+            o.buffer = queue().zero_vertices(size);
         } catch (...) {
             destroy(p);
             throw;
@@ -1949,7 +1958,7 @@ struct Runtime::Impl {
     void sync_buffer(Object& o) {
         if (o.dirty_begin < o.dirty_end) {
             std::vector<std::byte> scratch_bytes;
-            const auto bytes = upload_bytes(o.memory + o.dirty_begin, o.dirty_end - o.dirty_begin, scratch_bytes);
+            const auto bytes = graphics::upload_bytes(memory, o.memory + o.dirty_begin, o.dirty_end - o.dirty_begin, scratch_bytes);
             queue().update_buffer(o.buffer, o.dirty_begin, bytes);
         }
         // A draw between Lock and Unlock must not hide subsequent writes.
@@ -2203,13 +2212,17 @@ struct Runtime::Impl {
             base = v.lock;
             if (!(flags & 0x2000)) {
                 const auto in_row = storage_pitch(*f, v.width);
-                std::vector<std::byte> in(std::size_t(in_row) * v.height * v.depth), bytes(std::size_t(slice) * v.depth);
+                std::vector<std::byte> in(std::size_t(in_row) * v.height * v.depth);
                 queue().read_volume(owner.image, v.level, in, in_row, std::size_t(in_row) * v.height);
-                for (Dword z = 0; z < v.depth; ++z)
-                    for (Dword y = 0; y < v.height; ++y)
-                        from_storage(*f, in.data() + (std::size_t(z) * v.height + y) * in_row,
-                                     bytes.data() + std::size_t(z) * slice + std::size_t(y) * row, v.width);
-                memory.write(base, bytes.data(), bytes.size());
+                if (f->convert == Convert::None && row == in_row) memory.write(base, in.data(), in.size());
+                else {
+                    std::vector<std::byte> bytes(std::size_t(slice) * v.depth);
+                    for (Dword z = 0; z < v.depth; ++z)
+                        for (Dword y = 0; y < v.height; ++y)
+                            from_storage(*f, in.data() + (std::size_t(z) * v.height + y) * in_row,
+                                         bytes.data() + std::size_t(z) * slice + std::size_t(y) * row, v.width);
+                    memory.write(base, bytes.data(), bytes.size());
+                }
             }
         }
         v.lock_count = 1;
@@ -2238,8 +2251,11 @@ struct Runtime::Impl {
         const auto w = std::max<Dword>(1, o.width >> level), h = std::max<Dword>(1, o.height >> level);
         const auto d = std::max<Dword>(1, o.depth >> level);
         const auto row = row_pitch(*f, w), out_row = storage_pitch(*f, w);
-        std::vector<std::byte> bytes(std::size_t(row) * h * d), out(std::size_t(out_row) * h * d);
-        memory.read(source, bytes.data(), bytes.size());
+        std::vector<std::byte> scratch;
+        const auto bytes = graphics::upload_bytes(memory, source, std::size_t(row) * h * d, scratch);
+        if (f->convert == Convert::None && row == out_row)
+            return queue().upload_volume(o.image, level, bytes, row, std::size_t(row) * h);
+        std::vector<std::byte> out(std::size_t(out_row) * h * d);
         for (Dword y = 0; y < h * d; ++y)
             to_storage(*f, bytes.data() + std::size_t(y) * row, out.data() + std::size_t(y) * out_row, w);
         queue().upload_volume(o.image, level, out, out_row, std::size_t(out_row) * h);
@@ -2373,6 +2389,10 @@ struct Runtime::Impl {
         if (dst->format != A8R8G8B8) return invalid_call;
         const auto* f = format_info(dst->format);
         const auto pitch = row_pitch(*f, dst->width);
+        if (dst->width == ch.front_width && dst->height == ch.front_height && pitch == ch.front_width * 4) {
+            store_surface(*dst, ch.front);
+            return ok;
+        }
         std::vector<std::byte> bytes(std::size_t(pitch) * dst->height);
         for (Dword y = 0; y < std::min(dst->height, ch.front_height); ++y)
             std::memcpy(bytes.data() + std::size_t(y) * pitch, ch.front.data() + std::size_t(y) * ch.front_width * 4,
@@ -3149,14 +3169,17 @@ struct Runtime::Impl {
         // Bytecode addresses are mutable. Hash only selects a slot; compare
         // the complete stream before sharing parsed code and Metal variants.
         const auto key = std::string_view(reinterpret_cast<const char*>(tokens.data()), tokens.size() * sizeof(Dword));
-        auto& slot = recent_shaders[std::hash<std::string_view>{}(key) % recent_shaders.size()];
-        auto shader = slot;
+        const auto index = std::hash<std::string_view>{}(key) % recent_slots;
+        auto shader = recent_shaders ? recent_shaders[index] : nullptr;
         if (!shader || shader->program.tokens != tokens) {
             auto program = parse(tokens);
             if (program) {
                 shader = std::make_shared<ShaderData>();
                 shader->program = std::move(*program);
-                if (tokens.size() <= 4096) slot = shader;
+                if (tokens.size() <= 4096) {
+                    if (!recent_shaders) recent_shaders = std::make_unique<std::shared_ptr<ShaderData>[]>(recent_slots);
+                    recent_shaders[index] = shader;
+                }
             } else shader.reset();
         }
         if (!shader || shader->program.pixel == vertex) {
@@ -3269,7 +3292,7 @@ struct Runtime::Impl {
     }
 
     // Copies a pixel rectangle between D3D-layout images of one format.
-    void copy_pixels(const FormatInfo& f, const std::vector<std::byte>& src, Dword src_pitch, Rect from,
+    void copy_pixels(const FormatInfo& f, std::span<const std::byte> src, Dword src_pitch, Rect from,
                      std::vector<std::byte>& dst, Dword dst_pitch, std::int32_t x, std::int32_t y) {
         if (f.flags & Block) {
             const auto bw = (from.right - from.left + 3) / 4, bh = (from.bottom - from.top + 3) / 4;
@@ -3319,8 +3342,19 @@ struct Runtime::Impl {
             at[1] + (r.bottom - r.top) > std::int32_t(dst->height)) return invalid_call;
         const auto* f = format_info(src->format);
         if ((f->flags & Block) && ((r.left | r.top | at[0] | at[1]) & 3)) return invalid_call;
-        Dword sp{}, dp{};
-        auto a = surface_bytes(*src, sp);
+        const auto loc = locate(*src);
+        const auto sp = row_pitch(*f, src->width);
+        std::vector<std::byte> scratch;
+        const auto a = graphics::upload_bytes(memory, system_address(*loc.owner, loc.level, loc.layer),
+                                               std::size_t(sp) * row_count(*f, src->height), scratch);
+        // No destination readback when the transfer replaces every byte.
+        if (src->width == dst->width && src->height == dst->height && !r.left && !r.top &&
+            r.right == int(src->width) && r.bottom == int(src->height) &&
+            !(f->flags & (Packed | Planar | Block)) && sp == src->width * f->bytes) {
+            store_surface(*dst, a);
+            return ok;
+        }
+        Dword dp{};
         auto b = surface_bytes(*dst, dp);
         copy_pixels(*f, a, sp, r, b, dp, at[0], at[1]);
         store_surface(*dst, b);
@@ -3382,16 +3416,19 @@ struct Runtime::Impl {
                     if (dst->image) upload_volume(*dst, l, system_address(*src, l + skip, 0));
                     continue;
                 }
-                Dword pitch{};
-                auto bytes = surface_bytes(from, pitch);
+                const auto& f = *format_info(src->format);
+                const auto pitch = row_pitch(f, from.width);
+                std::vector<std::byte> scratch;
+                const auto bytes = graphics::upload_bytes(memory, system_address(*src, l + skip, face),
+                                                          std::size_t(pitch) * row_count(f, from.height), scratch);
                 const Rect whole{0, 0, std::int32_t(from.width), std::int32_t(from.height)};
                 const auto part = scale(dirty, l + skip, whole);
                 if (part.left || part.top || part.right != whole.right || part.bottom != whole.bottom) {
-                    auto merged = surface_bytes(to, pitch);
-                    copy_pixels(*format_info(src->format), bytes, pitch, part, merged, pitch, part.left, part.top);
-                    bytes = std::move(merged);
-                }
-                store_surface(to, bytes);
+                    Dword dst_pitch{};
+                    auto merged = surface_bytes(to, dst_pitch);
+                    copy_pixels(f, bytes, pitch, part, merged, dst_pitch, part.left, part.top);
+                    store_surface(to, merged);
+                } else store_surface(to, bytes);
             }
         }
         src->dirty_rect = {};
@@ -3640,11 +3677,12 @@ struct Runtime::Impl {
         if (!srgb) return base;
         const auto storage = format_info(s.format)->storage;
         if (storage != metal::Format::Bgra8 && storage != metal::Format::Rgba8) return base;
-        auto it = s.views.find(0x80000000u);
-        if (it != s.views.end()) return it->second;
+        if (!s.views) s.views = std::make_unique<Object::Views>();
+        auto it = s.views->find(0x80000000u);
+        if (it != s.views->end()) return it->second;
         auto view = queue().view(loc.owner->image, loc.level, 1, loc.layer, 1, false, false,
                                  storage == metal::Format::Bgra8 ? metal::Format::Bgra8Srgb : metal::Format::Rgba8Srgb);
-        return s.views[0x80000000u] = view;
+        return (*s.views)[0x80000000u] = view;
     }
 
     metal::Image null_texture(int type) {
@@ -3678,8 +3716,10 @@ struct Runtime::Impl {
         const Dword lod = std::min(t.lod, t.levels - 1);
         const bool can_srgb = srgb && (f->storage == metal::Format::Bgra8 || f->storage == metal::Format::Rgba8);
         const Dword key = lod | (can_srgb ? 0x100u : 0u);
-        auto it = t.views.find(key);
-        if (it != t.views.end()) return it->second;
+        if (t.kind == Texture && !lod && !can_srgb && f->swizzle == rgba) return t.image;
+        if (!t.views) t.views = std::make_unique<Object::Views>();
+        auto it = t.views->find(key);
+        if (it != t.views->end()) return it->second;
         metal::Image view = t.image;
         if (t.kind == CubeTexture)
             view = queue().view(t.image, lod, t.levels - lod, 0, 6, false, true,
@@ -3690,14 +3730,17 @@ struct Runtime::Impl {
                                 can_srgb ? std::optional(f->storage == metal::Format::Bgra8 ? metal::Format::Bgra8Srgb : metal::Format::Rgba8Srgb)
                                          : std::nullopt);
         if (f->swizzle != rgba) view = queue().swizzle(view, f->swizzle);
-        return t.views[key] = view;
+        return (*t.views)[key] = view;
     }
 
     metal::Sampling sampler_for(const std::array<Dword,14>& st, bool shadow = false) {
         const std::array<Dword,8> key{st[SampAddressU], st[SampAddressV], st[SampAddressW], st[SampMagFilter],
                                       st[SampMinFilter], st[SampMipFilter], st[SampMaxMipLevel], shadow};
         auto it = samplers.find(key);
-        if (it != samplers.end()) return it->second;
+        if (it != samplers.end()) {
+            it->second.used = ++sampler_clock;
+            return it->second.sampler;
+        }
         auto address = [](Dword a) {
             switch (a) {
             case 2: case 5: return metal::Address::Mirror;
@@ -3710,16 +3753,34 @@ struct Runtime::Impl {
         auto sampler = queue().sampler(st[SampMinFilter] >= 2, st[SampMagFilter] >= 2, address(st[SampAddressU]),
                                        address(st[SampAddressV]), address(st[SampAddressW]), st[SampMipFilter] == 2,
                                        base, none ? base : 16.f, shadow ? metal::Compare::LessEqual : metal::Compare::Never);
-        return samplers[key] = sampler;
+        if (samplers.size() == 256)
+            samplers.erase(std::ranges::min_element(samplers, {}, [](const auto& pair) { return pair.second.used; }));
+        samplers.emplace(key, SamplerEntry{sampler, ++sampler_clock});
+        return sampler;
     }
 
-    metal::Shader compile(const std::string& msl, metal::Stage stage) {
-        auto it = shaders.find(msl);
-        if (it != shaders.end()) return it->second;
+    metal::Shader compile(std::string msl, metal::Stage stage) {
+        if (auto it = shaders.find(msl); it != shaders.end()) {
+            it->second.used = ++shader_clock;
+            return it->second.shader;
+        }
         if (trace_enabled() && std::getenv("TRANSMUTE_D3D9_MSL")) std::fprintf(stderr, "%s\n", msl.c_str());
         auto shader = queue().compile(msl, stage);
         ++host.stats.translated_shaders;
-        return shaders[msl] = shader;
+        // The driver owns the binary. Limit both the number of retained
+        // handles and actual string capacity. Only cold compilation evicts.
+        constexpr std::size_t budget = 8u << 20;
+        const auto bytes = msl.capacity() + 1;
+        if (bytes <= budget) {
+            while (shaders.size() >= 512 || source_bytes + bytes > budget) {
+                auto oldest = std::ranges::min_element(shaders, {}, [](const auto& pair) { return pair.second.used; });
+                source_bytes -= oldest->first.capacity() + 1;
+                shaders.erase(oldest);
+            }
+            auto entry = shaders.emplace(std::move(msl), Compiled{shader, ++shader_clock});
+            source_bytes += entry.first->first.capacity() + 1;
+        }
+        return shader;
     }
 
     Va clear(Va device, DeviceData& d, Args& c) {
@@ -3880,7 +3941,7 @@ struct Runtime::Impl {
             }
             const bool strip16 = index_size == 2 && (type == 3 || type == 5);
             if (up || type == 6 || strip16)
-                index_bytes = upload_bytes(address, std::size_t(count) * index_size, index_scratch);
+                index_bytes = graphics::upload_bytes(memory, address, std::size_t(count) * index_size, index_scratch);
             if (up || strip16) {
                 for (Dword i = 0; i < count; ++i) {
                     std::uint32_t v = 0;
@@ -3987,7 +4048,7 @@ struct Runtime::Impl {
             if (up) {
                 const Dword vertices = indexed ? max_index + 1 : first_vertex + count;
                 std::vector<std::byte> scratch_bytes;
-                const auto up_data = upload_bytes(up_vertices, std::size_t(vertices) * up_stride, scratch_bytes);
+                const auto up_data = graphics::upload_bytes(memory, up_vertices, std::size_t(vertices) * up_stride, scratch_bytes);
                 res.streams[0] = {queue().vertices(up_data), up_stride, 0};
                 continue;
             }

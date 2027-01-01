@@ -8,6 +8,7 @@
 #include "win64/graphics/ddraw.hpp"
 #include "win64/graphics/dxbc.hpp"
 #include "win64/graphics/dxgi.hpp"
+#include "win64/graphics/upload.hpp"
 #include "win64/runtime/vm.hpp"
 
 #include <algorithm>
@@ -403,8 +404,11 @@ struct Object {
     std::shared_ptr<ShaderCode> code;
     std::vector<metal::Attribute> attributes;
     std::unique_ptr<Chain> chain;
-    SamplerDesc sampler_desc{};
-    metal::Sampling sampler;
+    struct Sampling {
+        SamplerDesc desc;
+        metal::Sampling state;
+    };
+    std::unique_ptr<Sampling> sampler;
     std::unique_ptr<BlendDesc> blend_desc;
     std::unique_ptr<raster::Depth> depth_desc;
     std::unique_ptr<raster::State> raster_desc;
@@ -527,9 +531,9 @@ Dword feature_level(Call& c) {
 struct Graphics::Impl {
     Memory& memory;
     VirtualMemory& vm;
-    mutable std::mutex mutex;
-    RegisterService register_service;
-    Present present;
+    std::mutex& mutex;
+    RegisterService& register_service;
+    Present& present;
     GraphicsStats stats; // outlives queue, including its final drain
     std::unique_ptr<metal::Queue> queue;
     std::array<metal::Image,6> null_textures;
@@ -541,13 +545,15 @@ struct Graphics::Impl {
         std::vector<std::byte> bytes;
         std::shared_ptr<ShaderCode> code;
     };
-    std::array<Translation,32> translations;
+    static constexpr std::size_t translation_slots = 32;
+    std::unique_ptr<Translation[]> translations;
     Va allocated_bytes{};
     std::unique_ptr<d3d9::Runtime> d3d9;
     std::unique_ptr<d3d8::Runtime> d3d8;
     std::unique_ptr<ddraw::Runtime> ddraw;
 
-    Impl(Memory& memory, VirtualMemory& vm) : memory(memory), vm(vm) {}
+    explicit Impl(Graphics& g) : memory(g.memory_), vm(g.vm_), mutex(g.mutex_),
+        register_service(g.register_service_), present(g.present_) {}
 
     Present presenter() {
         return [this](Va window, unsigned& width, unsigned& height, bool bgra, std::span<const std::byte> data) {
@@ -1183,15 +1189,21 @@ struct Graphics::Impl {
         return present_frame(o,Dword(c.arg(1)),Dword(c.arg(2)),params);
     }
 
-    std::vector<std::byte> texels(Va source, Dword pitch, Dword row, Dword height) {
+    std::span<const std::byte> texels(Va source, Dword pitch, Dword row, Dword height,
+                                      std::unique_ptr<std::byte[]>& data) {
         const auto span = Va{height-1} * pitch + row;
         if (!source || pitch < row) throw Failure{invalid};
         if (source > UINT64_MAX - span) throw Failure{bad_pointer};
-        std::vector<std::byte> data(Va{row}*height);
-        if (pitch == row) memory.read(source, data.data(), data.size());
+        if (pitch == row)
+            if (auto bytes = graphics::flat_bytes(memory, source, span); !bytes.empty()) return bytes;
+        // Every byte is written before submission. For padded input, do
+        // not touch padding that might cross a checked page.
+        const auto size = Va{row} * height;
+        data = std::make_unique_for_overwrite<std::byte[]>(size);
+        if (pitch == row) memory.read(source, data.get(), size);
         else for (Va y = 0; y < height; ++y)
-            memory.read(source + y*pitch, data.data() + y*row, row);
-        return data;
+            memory.read(source + y*pitch, data.get() + y*row, row);
+        return {data.get(),size};
     }
 
     Va create_texture(Va d, Call& c) {
@@ -1252,7 +1264,8 @@ struct Graphics::Impl {
                 const auto source = memory.read<Va>(initial + index*16);
                 const auto pitch = memory.read<Dword>(initial + index*16 + 8);
                 const auto row = desc.row_bytes(desc.mip_width(level));
-                auto data = texels(source,pitch,row,desc.rows(desc.mip_height(level)));
+                std::unique_ptr<std::byte[]> scratch;
+                auto data = texels(source,pitch,row,desc.rows(desc.mip_height(level)),scratch);
                 queue->upload(image,data,row,level,layer);
             }
         }
@@ -1480,7 +1493,7 @@ struct Graphics::Impl {
         if (!out) return 1;
         // Identical immutable state objects on a device have COM identity.
         for (auto& [id, obj] : objects) {
-            if (obj.kind == Sampler && obj.device == device && obj.sampler_desc == desc) {
+            if (obj.kind == Sampler && obj.device == device && obj.sampler->desc == desc) {
                 memory.write(out, id);
                 ++obj.references;
                 return 0;
@@ -1489,10 +1502,9 @@ struct Graphics::Impl {
         auto sampler = queue->sampler(desc.filter & 0x10, desc.filter & 4, u, v, w,
                                       desc.filter & 1, desc.minimum, desc.maximum,
                                       compare ? raster::comparison(desc.comparison) : metal::Compare::Never);
+        auto state = std::make_unique<Object::Sampling>(desc, std::move(sampler));
         auto id = create(Sampler, device);
-        auto& obj = get(id);
-        obj.sampler = std::move(sampler);
-        obj.sampler_desc = desc;
+        get(id).sampler = std::move(state);
         memory.write(out, id);
         return 0;
     }
@@ -1557,8 +1569,8 @@ struct Graphics::Impl {
         if (entry == obj.maps.end()) throw Failure{invalid_call};
         const auto& mapping = entry->second.mapping;
         if (entry->second.mode != 1) {
-            std::vector<std::byte> data(mapping.size);
-            memory.read(mapping.address, data.data(), data.size());
+            std::vector<std::byte> scratch;
+            const auto data = graphics::upload_bytes(memory, mapping.address, mapping.size, scratch);
             if (obj.kind == Buffer) queue->update_buffer(obj.buffer, 0, data);
             else queue->upload(obj.texture,data,mapping.pitch,index % obj.desc.mips,index / obj.desc.mips);
         }
@@ -1585,8 +1597,8 @@ struct Graphics::Impl {
         if (buffer) {
             if (dst.buffer_desc.bind == constant_buffer && c.arg(3))
                 throw std::runtime_error("D3D11 constant buffer requires a full update");
-            std::vector<std::byte> data(box.right - box.left);
-            memory.read(c.arg(4), data.data(), data.size());
+            std::vector<std::byte> scratch;
+            const auto data = graphics::upload_bytes(memory, c.arg(4), box.right - box.left, scratch);
             queue->update_buffer(dst.buffer, box.left, data);
         } else {
             const auto format = dst.desc.encoding();
@@ -1594,7 +1606,8 @@ struct Graphics::Impl {
                 throw std::runtime_error("D3D11 misaligned compressed texture update");
             const auto pitch = Dword(c.arg(5)), row = dst.desc.row_bytes(box.right-box.left);
             if (pitch < row) throw std::runtime_error("D3D11 short UpdateSubresource source pitch");
-            auto data = texels(c.arg(4),pitch,row,dst.desc.rows(box.bottom-box.top));
+            std::unique_ptr<std::byte[]> scratch;
+            auto data = texels(c.arg(4),pitch,row,dst.desc.rows(box.bottom-box.top),scratch);
             queue->upload_region(dst.texture, box.left, box.top, box.right-box.left, box.bottom-box.top,
                                  data,level,index / dst.desc.mips);
         }
@@ -1603,18 +1616,26 @@ struct Graphics::Impl {
 
     std::shared_ptr<ShaderCode> program(Va address, Va length, dxbc::Stage stage) {
         if (!address || !length || length > (1u << 20)) throw Failure{invalid};
-        std::vector<std::byte> bytes(length);
-        memory.read(address, bytes.data(), bytes.size());
-        // Never trust a guest address or a hash alone. Bound retained blobs
-        // to 2 MiB and leave unusually large containers uncached.
-        const std::string_view key(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        auto& slot = translations[std::hash<std::string_view>{}(key) % translations.size()];
-        if (slot.code && slot.code->program.stage == stage && slot.bytes == bytes) return slot.code;
+        std::vector<std::byte> bytes;
+        const auto input = graphics::upload_bytes(memory, address, length, bytes);
+        // Verify every byte on hits. Translate an owned snapshot on misses
+        // so the guest cannot change the container between parser passes.
+        const std::string_view key(reinterpret_cast<const char*>(input.data()), input.size());
+        const auto index = std::hash<std::string_view>{}(key) % translation_slots;
+        if (translations) {
+            const auto& slot = translations[index];
+            if (slot.code && slot.code->program.stage == stage && std::ranges::equal(slot.bytes, input)) return slot.code;
+        }
+        if (bytes.empty()) bytes.assign(input.begin(), input.end());
         auto result = dxbc::translate(bytes, stage);
         if (!result) throw Failure{invalid};
         auto code = std::make_shared<ShaderCode>();
         code->program = std::move(*result);
-        if (length <= 65536) slot = {std::move(bytes),code};
+        // At most 2 MiB of containers and 4 MiB of generated source.
+        if (length <= 65536 && code->program.msl.capacity() <= (4u << 20) / translation_slots) {
+            if (!translations) translations = std::make_unique<Translation[]>(translation_slots);
+            translations[index] = {std::move(bytes),code};
+        }
         return code;
     }
 
@@ -1719,9 +1740,9 @@ struct Graphics::Impl {
         if (c.arg(2) && !source) return invalid;
         if (!out) return 1;
         if (allocated_bytes + desc.size > graphics_budget) return no_memory;
-        std::vector<std::byte> data(desc.size);
-        if (source) memory.read(source, data.data(), data.size());
-        auto buffer = queue->vertices(data);
+        std::vector<std::byte> scratch;
+        auto buffer = source ? queue->vertices(graphics::upload_bytes(memory, source, desc.size, scratch))
+                             : queue->zero_vertices(desc.size);
         const auto p = create(Buffer, d);
         auto& o = get(p);
         o.buffer = std::move(buffer);
@@ -1961,10 +1982,10 @@ struct Graphics::Impl {
                 else {
                     const auto& state = get(samplers[sampler],Sampler,ctx.device);
                     const bool compare = program.comparison_samplers & bit;
-                    if (compare != bool(state.sampler_desc.filter & 0x80))
+                    if (compare != bool(state.sampler->desc.filter & 0x80))
                         throw std::runtime_error(std::string("D3D11 expected ") +
                             (compare ? "comparison" : "ordinary") + " sampler s" + std::to_string(sampler));
-                    resources.samplers[i] = state.sampler;
+                    resources.samplers[i] = state.sampler->state;
                 }
             }
         }
@@ -2586,7 +2607,7 @@ struct Graphics::Impl {
         else if (o.kind == DepthState && op == "DepthDescription") memory.write(c.arg(1), *o.depth_desc);
         else if (o.kind == RasterState && op == "RasterDescription") memory.write(c.arg(1), *o.raster_desc);
         else if (o.kind == BlendState && op == "BlendDescription") memory.write(c.arg(1), *o.blend_desc);
-        else if (o.kind == Sampler && op == "SamplerDescription") memory.write(c.arg(1), o.sampler_desc);
+        else if (o.kind == Sampler && op == "SamplerDescription") memory.write(c.arg(1), o.sampler->desc);
         else if (((o.kind == ShaderView && op == "ShaderViewDescription") ||
                   (o.kind == UnorderedView && op == "UnorderedViewDescription")) && get(o.resource).kind == Buffer) {
             const bool raw = get(o.resource).buffer_desc.misc & raw_buffer;
@@ -2609,17 +2630,22 @@ struct Graphics::Impl {
     }
 };
 
-Graphics::Graphics(Memory& memory, VirtualMemory& vm) : impl_(std::make_unique<Impl>(memory, vm)) {}
+Graphics::Graphics(Memory& memory, VirtualMemory& vm) : memory_(memory), vm_(vm) {}
 Graphics::~Graphics() = default;
 
+Graphics::Impl& Graphics::state() {
+    if (!impl_) impl_ = std::make_unique<Impl>(*this);
+    return *impl_;
+}
+
 void Graphics::bind(RegisterService register_service) {
-    std::lock_guard lock(impl_->mutex);
-    impl_->register_service = std::move(register_service);
+    std::lock_guard lock(mutex_);
+    register_service_ = std::move(register_service);
 }
 
 void Graphics::bind_present(Present present) {
-    std::lock_guard lock(impl_->mutex);
-    impl_->present = std::move(present);
+    std::lock_guard lock(mutex_);
+    present_ = std::move(present);
 }
 
 bool Graphics::supports(Name name) {
@@ -2639,14 +2665,15 @@ std::optional<Va> Graphics::dispatch(Name name, Call& call) {
     if (!supports(name) && !name.starts_with("D3D11.") && !name.starts_with("D3D9.") && !name.starts_with("D3D8.") &&
         !name.starts_with("DDRAW."))
         return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
-    if (name.starts_with("D3D9.") || d3d9::Runtime::exports(name)) return impl_->direct3d9().dispatch(name, call);
-    if (name.starts_with("DDRAW.") || ddraw::Runtime::exports(name)) return impl_->direct_draw().dispatch(name, call);
-    if (name.starts_with("D3D8.") || d3d8::Runtime::exports(name)) return impl_->direct3d8().dispatch(name, call);
+    std::lock_guard lock(mutex_);
+    auto& impl = state();
+    if (name.starts_with("D3D9.") || d3d9::Runtime::exports(name)) return impl.direct3d9().dispatch(name, call);
+    if (name.starts_with("DDRAW.") || ddraw::Runtime::exports(name)) return impl.direct_draw().dispatch(name, call);
+    if (name.starts_with("D3D8.") || d3d8::Runtime::exports(name)) return impl.direct3d8().dispatch(name, call);
     try {
-        if (name.starts_with("CreateDXGIFactory")) return impl_->create_factory(name,call);
-        if (supports(name)) return impl_->factory(call, name == "D3D11CreateDeviceAndSwapChain");
-        return impl_->method(name.substr(6), call);
+        if (name.starts_with("CreateDXGIFactory")) return impl.create_factory(name,call);
+        if (supports(name)) return impl.factory(call, name == "D3D11CreateDeviceAndSwapChain");
+        return impl.method(name.substr(6), call);
     } catch (const Failure& error) {
         return error.code;
     } catch (const MemoryFault&) {
@@ -2663,12 +2690,13 @@ std::vector<Graphics::ClassId> Graphics::classes() {
 }
 
 unsigned Graphics::create(const ClassId& id, const ClassId& iid, Va out) {
-    std::lock_guard lock(impl_->mutex);
-    return unsigned(impl_->direct_draw().create(std::bit_cast<d3d9::Guid>(id), std::bit_cast<d3d9::Guid>(iid), out));
+    std::lock_guard lock(mutex_);
+    return unsigned(state().direct_draw().create(std::bit_cast<d3d9::Guid>(id), std::bit_cast<d3d9::Guid>(iid), out));
 }
 
 GraphicsStats Graphics::statistics() const {
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(mutex_);
+    if (!impl_) return {};
     if (impl_->queue) impl_->queue->flush();
     auto result = impl_->stats;
     result.live_objects = impl_->objects.size() + (impl_->d3d9 ? impl_->d3d9->live() : 0) + (impl_->ddraw ? impl_->ddraw->live() : 0);

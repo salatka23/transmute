@@ -1,6 +1,6 @@
 #pragma once
 
-#include "win64/jit/cache.hpp"
+#include "win64/engine.hpp"
 
 #include <array>
 #include <atomic>
@@ -13,6 +13,8 @@
 #include <set>
 #include <shared_mutex>
 #include <string_view>
+
+struct dispatch_group_s;
 
 namespace transmute::win64 {
 
@@ -31,7 +33,7 @@ public:
     ~PersistentCache();
     void register_image(Va base, std::u16string_view path, const PeImage& image);
     void discard_image(Va base);
-    jit::CodeCache& new_view();
+    PageCodeCache& new_view();
     // The file, or a record that was looked up, was damaged or of another runner.
     bool rejected() const { return rejected_; }
     void save();
@@ -45,6 +47,8 @@ private:
         Identity identity;
         Va size;
     };
+    // Code from private memory of the program has the name of its page for an
+    // identity, no base, and its offset in the page for an RVA.
     struct Key {
         Identity identity;
         Va base;
@@ -85,7 +89,7 @@ private:
         std::span<const std::byte> bytes() const { return {data.get(),size}; }
     };
     using Records = std::map<Key,Record>;
-    struct View final : jit::CodeCache {
+    struct View final : PageCodeCache {
         explicit View(PersistentCache& owner) : owner(owner) {}
         PersistentCache& owner;
         Records journal;
@@ -105,7 +109,14 @@ private:
                       std::span<const std::uint32_t> words) override {
             return remember(pc,length,source,words,false);
         }
+        std::vector<Block> pages; // that lower_pages() has not had yet
+        void remember(Block&& block) override;
+        void preload(std::span<const Page> names, bool ordered, const PageVisitor& visit) override;
     };
+    static Key page_key(const PageCodeCache::Page& page, std::uint32_t offset, bool ordered);
+    // Lower these blocks in the background. Only save() waits for it.
+    void lower_pages(std::vector<PageCodeCache::Block>&& blocks);
+    void add_page(const PageCodeCache::Block& block);
     jit::CachedBlockView restore(const Key& key, std::size_t* next = nullptr) const;
     // Read the file under the prefix lock unless we already have this snapshot.
     void open(int directory, std::uint64_t device);
@@ -124,6 +135,9 @@ private:
     std::mutex journals_mutex_;
     std::vector<std::unique_ptr<View>> views_;
     std::size_t journal_bytes_{}, journal_records_{};
+    dispatch_group_s* background_; // work for the other cores. It uses segments_ and pages_.
+    std::atomic<std::size_t> page_count_{}; // of blocks offered to lower_pages()
+    Records pages_;                         // what it has made of them
     bool disabled_{};
     std::atomic<bool> rejected_{};
 };

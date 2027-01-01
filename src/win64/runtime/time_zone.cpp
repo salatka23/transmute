@@ -3,13 +3,15 @@
 #include "win64/host/darwin/time_zone.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <map>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace transmute::win64 {
 namespace {
@@ -20,6 +22,7 @@ constexpr struct { std::string_view key, names; } table[]{
 };
 // The years with rules of their own; earlier and later ones follow the nearest.
 constexpr int first_year = 1900, last_year = 2100;
+constexpr std::size_t year_span = static_cast<std::size_t>(last_year - first_year + 1);
 constexpr std::int64_t second_ticks = 10000000, minute_ticks = 60*second_ticks, unix_epoch = 11644473600;
 
 std::u16string wide(std::string_view text) { return {text.begin(),text.end()}; } // ASCII only
@@ -66,6 +69,16 @@ std::int64_t transition(const ZoneDate& rule, int in_year) {
     const Seconds at = Seconds(date.time_since_epoch().count())*86400+(rule[4]*60+rule[5])*60+rule[6];
     return (at+unix_epoch)*second_ticks+rule[7]*10000;
 }
+
+struct KeyHash {
+    using is_transparent = void;
+    std::size_t operator()(std::u16string_view s) const noexcept {
+        std::uint64_t h = 0xcbf29ce484222325ULL;
+        for (const char16_t ch : s) h = (h ^ static_cast<std::uint64_t>(ch)) * 0x100000001b3ULL;
+        return static_cast<std::size_t>(h);
+    }
+};
+
 } // namespace
 
 std::int64_t file_time_now() {
@@ -102,7 +115,9 @@ struct TimeZone::Data {
     std::mutex mutex;
     int from = 1, to = 0; // the years whose states are loaded
     std::vector<host::ZoneState> states;
-    std::map<int,ZoneRules> known;
+    // Lock-free publish-once year rule cache across [first_year, last_year].
+    std::array<std::atomic<bool>, year_span> valid{};
+    std::array<ZoneRules, year_span> rules{};
 
     void load(int first, int last) {
         if (first >= from && last <= to) return;
@@ -154,8 +169,10 @@ ZoneRules TimeZone::current() const { return year(this_year()); }
 ZoneRules TimeZone::year(int in) const {
     auto& data = *data_;
     in = std::clamp(in,first_year,last_year);
+    const auto idx = static_cast<std::size_t>(in - first_year);
+    if (data.valid[idx].load(std::memory_order_acquire)) return data.rules[idx];
     const std::lock_guard lock(data.mutex);
-    if (const auto found = data.known.find(in); found != data.known.end()) return found->second;
+    if (data.valid[idx].load(std::memory_order_relaxed)) return data.rules[idx];
     constexpr int around = 6; // enough years for every weekday to come five times in a month
     data.load(std::max(in-around,first_year),std::min(in+around,last_year));
     const auto facts = data.facts(in);
@@ -182,12 +199,15 @@ ZoneRules TimeZone::year(int in) const {
         out.to_daylight = facts.start ? date(&Facts::start) : ZoneDate{0,1,std::uint16_t(first.c_encoding()),1};
         out.to_standard = facts.end ? date(&Facts::end) : ZoneDate{0,12,std::uint16_t(last.c_encoding()),5,23,59,59,999};
     }
-    return data.known[in] = out;
+    data.rules[idx] = out;
+    data.valid[idx].store(true, std::memory_order_release);
+    return out;
 }
 
 const std::vector<std::u16string>& TimeZone::keys() {
     static const auto result = [] {
         std::vector<std::u16string> out;
+        out.reserve(std::size(table));
         for (const auto& row : table) out.push_back(wide(row.key));
         return out;
     }();
@@ -195,19 +215,31 @@ const std::vector<std::u16string>& TimeZone::keys() {
 }
 
 const TimeZone* TimeZone::find(std::u16string_view key) {
-    static std::mutex mutex;
-    static std::map<std::u16string_view,std::unique_ptr<TimeZone>> zones;
-    const auto row = std::ranges::find_if(table,[&](const auto& item) { return std::ranges::equal(item.key,key); });
-    if (row == std::end(table)) return nullptr;
-    const std::lock_guard lock(mutex);
-    auto& zone = zones[key];
-    if (!zone) {
-        zone = std::make_unique<TimeZone>(std::u16string(key),std::string(row->names.substr(0,row->names.find(' '))));
-        auto made = std::move(zone);
-        zones.erase(key);
-        return (zones[made->key] = std::move(made)).get();
-    }
-    return zone.get();
+    struct Cache {
+        std::unordered_map<std::u16string_view, std::size_t, KeyHash, std::equal_to<>> index;
+        std::array<std::atomic<const TimeZone*>, std::size(table)> zones{};
+        std::mutex mutex;
+        std::vector<std::unique_ptr<TimeZone>> owned;
+
+        Cache() {
+            const auto& all = TimeZone::keys();
+            index.reserve(all.size() * 2);
+            for (std::size_t i = 0; i < all.size(); ++i) index.emplace(all[i], i);
+        }
+    };
+    static Cache cache;
+    const auto it = cache.index.find(key);
+    if (it == cache.index.end()) return nullptr;
+    const auto idx = it->second;
+    if (const auto* existing = cache.zones[idx].load(std::memory_order_acquire)) return existing;
+    const auto& row = table[idx];
+    auto built = std::make_unique<TimeZone>(std::u16string(key), std::string(row.names.substr(0, row.names.find(' '))));
+    const std::lock_guard lock(cache.mutex);
+    if (const auto* existing = cache.zones[idx].load(std::memory_order_relaxed)) return existing;
+    const TimeZone* ptr = built.get();
+    cache.owned.push_back(std::move(built));
+    cache.zones[idx].store(ptr, std::memory_order_release);
+    return ptr;
 }
 
 const TimeZone& TimeZone::local() {

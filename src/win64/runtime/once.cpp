@@ -2,17 +2,91 @@
 #include "win64/abi/call.hpp"
 #include "win64/runtime/vm.hpp"
 
+#include <array>
+#include <condition_variable>
+
 namespace transmute::win64 {
+namespace {
+
+struct OnceWaiter {
+    const InitOnce* owner{};
+    Va address{};
+    std::condition_variable* cv{};
+    OnceWaiter* prev{};
+    OnceWaiter* next{};
+    bool linked{};
+};
+
+// Per-InitOnce intrusive waiter registry guarded by each InitOnce's own
+// mutex_ (all callers hold mutex_ on the same `owner`, and only access nodes
+// belonging to their bucket). Using a per-thread condvar wakes only threads
+// waiting on the exact completed INIT_ONCE instead of thundering-herd
+// broadcasting `changed_` across unrelated INIT_ONCE initializations.
+struct WaiterRegistry {
+    std::mutex lock;
+    OnceWaiter* head{};
+    OnceWaiter* tail{};
+
+    void link(OnceWaiter& w) noexcept {
+        std::lock_guard g(lock);
+        w.prev = tail;
+        w.next = nullptr;
+        if (tail) tail->next = &w;
+        else head = &w;
+        tail = &w;
+        w.linked = true;
+    }
+    void unlink(OnceWaiter& w) noexcept {
+        std::lock_guard g(lock);
+        if (!w.linked) return;
+        if (w.prev) w.prev->next = w.next;
+        else head = w.next;
+        if (w.next) w.next->prev = w.prev;
+        else tail = w.prev;
+        w.prev = w.next = nullptr;
+        w.linked = false;
+    }
+    void wake(const InitOnce* owner, Va address) noexcept {
+        std::lock_guard g(lock);
+        for (auto* w = head; w; w = w->next) {
+            if (w->owner == owner && w->address == address) w->cv->notify_one();
+        }
+    }
+    void wake_all(const InitOnce* owner) noexcept {
+        std::lock_guard g(lock);
+        for (auto* w = head; w; w = w->next) {
+            if (w->owner == owner) w->cv->notify_one();
+        }
+    }
+};
+
+WaiterRegistry& waiter_registry() {
+    static WaiterRegistry registry;
+    return registry;
+}
+
+std::condition_variable& once_wait_cv() {
+    thread_local std::condition_variable cv;
+    return cv;
+}
+
+} // namespace
 
 bool InitOnce::supports(std::string_view name) {
-    if (!name.starts_with("InitOnce")) return false;
-    return name == "InitOnceExecuteOnce" || name == "InitOnceBeginInitialize" ||
-           name == "InitOnceComplete" || name == "InitOnceInitialize";
+    if (name.size() < 16 || !name.starts_with("InitOnce")) return false;
+    switch (name[8]) {
+    case 'E': return name == "InitOnceExecuteOnce";
+    case 'B': return name == "InitOnceBeginInitialize";
+    case 'C': return name == "InitOnceComplete";
+    case 'I': return name == "InitOnceInitialize";
+    default: return false;
+    }
 }
 
 void InitOnce::request_stop() {
     std::lock_guard lock(mutex_);
     stopping_ = true;
+    waiter_registry().wake_all(this);
     changed_.notify_all();
 }
 
@@ -21,16 +95,17 @@ std::optional<Va> InitOnce::dispatch(std::string_view name, Call& c, Va thread) 
     constexpr unsigned check = 1, asynchronous = 2, failed = 4;
     constexpr Va sync_pending = 1, complete = 2, async_pending = 3;
     // High bit of the owner slot marks that at least one waiter slept on this
-    // INIT_ONCE, avoiding unnecessary condvar broadcasts on uncontended runs.
+    // INIT_ONCE, avoiding unnecessary condvar wakeups on uncontended runs.
     constexpr Va has_waiter = Va{1} << 63;
 
     const Va once = c.arg(0);
     auto& memory = c.memory;
     auto fail = [&](unsigned code = 87) -> Va { c.error(code); return 0; };
-    if (!once || once % sizeof(Va)) return fail();
+    if (!once || (once & (sizeof(Va) - 1))) return fail();
 
-    const bool execute = name == "InitOnceExecuteOnce";
-    const bool begin = name == "InitOnceBeginInitialize";
+    const char op = name[8];
+    const bool execute = op == 'E';
+    const bool begin = op == 'B';
     if (execute || begin) {
         const auto flags = execute ? 0u : static_cast<unsigned>(c.arg(1));
         if ((flags != 0 && flags != check && flags != asynchronous) ||
@@ -57,14 +132,14 @@ std::optional<Va> InitOnce::dispatch(std::string_view name, Call& c, Va thread) 
             wake = (it->second & has_waiter) != 0;
             owners_.erase(it);
         }
-        if (wake) changed_.notify_all();
+        if (wake) waiter_registry().wake(this, once);
     };
-    if (name == "InitOnceInitialize") {
+    if (op == 'I') {
         publish(0);
         return 0;
     }
     const auto flags = execute ? 0u : static_cast<unsigned>(c.arg(1));
-    if (name == "InitOnceComplete") {
+    if (op == 'C') {
         const auto state = memory.read<Va>(once);
         const auto context = c.arg(2);
         if ((context & 3) || (flags == failed && context) ||
@@ -102,7 +177,14 @@ std::optional<Va> InitOnce::dispatch(std::string_view name, Call& c, Va thread) 
         if ((it->second & ~has_waiter) == (thread & ~has_waiter)) return fail(1131); // recursive synchronous attempt
         if (stopping_) return fail(995);
         it->second |= has_waiter;
-        changed_.wait(lock);
+        auto& cv = once_wait_cv();
+        OnceWaiter waiter{this, once, &cv};
+        waiter_registry().link(waiter);
+        struct Unlink {
+            OnceWaiter& w;
+            ~Unlink() { waiter_registry().unlink(w); }
+        } unlink_guard{waiter};
+        cv.wait(lock);
     }
 
     // The callback gets the caller's own context pointer, and sees what is

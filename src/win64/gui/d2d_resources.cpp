@@ -117,9 +117,22 @@ Va Bitmap::call(Call& c, Table, Word slot) {
         if (left >= right || top >= bottom) return;
         right = std::min(right, left + Word(whole.right) - x);
         bottom = std::min(bottom, top + Word(whole.bottom) - y);
-        const std::vector<Word> kept(source.data); // both may be the same
-        for (Word row = 0; row < bottom - top; ++row)
-            std::copy_n(kept.begin() + long((top + row) * std::size_t(source.width) + left), right - left, pixels->row(int(y + row)).begin() + x);
+        const Word w = right - left, h = bottom - top;
+        const bool same = &source == pixels.get();
+        if (same && y > top) {
+            for (Word row = h; row-- > 0;) {
+                const auto* src = source.data.data() + (std::size_t(top + row) * std::size_t(source.width) + left);
+                auto* dst = pixels->row(int(y + row)).data() + x;
+                std::memmove(dst, src, std::size_t(w) * sizeof(Word));
+            }
+        } else {
+            for (Word row = 0; row < h; ++row) {
+                const auto* src = source.data.data() + (std::size_t(top + row) * std::size_t(source.width) + left);
+                auto* dst = pixels->row(int(y + row)).data() + x;
+                if (same) std::memmove(dst, src, std::size_t(w) * sizeof(Word));
+                else std::memcpy(dst, src, std::size_t(w) * sizeof(Word));
+            }
+        }
         if (backing != Memory) store(c, {int(x), int(y), int(x + right - left), int(y + bottom - top)});
     };
     switch (slot) {
@@ -336,12 +349,11 @@ static Rect on_surface(Rect r, gdi::Point origin) {
 void Bitmap::load(Call& c) {
     stale = false;
     seen = engine.batch;
-    const auto n = std::size_t(pixels->width);
     if (backing == Dc) {
         const bool found = engine.gui.with_dc(handle, [&](const gdi::Target& dc, gdi::Bitmaps& bitmaps) {
             selected = dc.bitmap;
             const auto area = on_surface(this->area, dc.mapping.origin);
-            const auto visible = cut(area, dc.surface->area());
+            const auto visible = cut(area, dc.target_area());
             for (int y = visible.top; y < visible.bottom; ++y) {
                 const auto row = pixels->row(y - area.top).subspan(std::size_t(visible.left - area.left), std::size_t(visible.right - visible.left));
                 const Rect line{visible.left, y, visible.right, y + 1};
@@ -384,7 +396,7 @@ void Bitmap::store(Call& c, Rect r) {
             // A GDI region limits publication, not the contents of the
             // pixels. It may change before EndDraw.
             const auto area = on_surface(this->area, dc.mapping.origin);
-            const auto visible = cut({area.left + r.left, area.top + r.top, area.left + r.right, area.top + r.bottom}, dc.surface->area());
+            const auto visible = cut({area.left + r.left, area.top + r.top, area.left + r.right, area.top + r.bottom}, dc.target_area());
             for (const auto part : dc.clip) {
                 const auto to = cut(visible, part);
                 for (int y = to.top; y < to.bottom; ++y) {

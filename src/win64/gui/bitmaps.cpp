@@ -206,36 +206,51 @@ struct Bitmap {
         memory->check_write(bits + Va(row_of(line.top)) * Va(layout.stride()) + from, to - from);
     }
     // The bytes that hold one row's pixels [left, right), at their offsets.
-    void load(int y, int left, int right, std::vector<Byte>& row) {
+    void load(int y, int left, int right, Byte* row) {
         const auto pitch = std::size_t(layout.stride());
-        row.resize(pitch);
         const auto [from, to] = bytes_of(left, right);
         const auto at = std::size_t(row_of(y)) * pitch + from;
-        if (bits) memory->read(bits + at, row.data() + from, to - from);
-        else std::memcpy(row.data() + from, raw.data() + at, to - from);
+        if (bits) memory->read(bits + at, row + from, to - from);
+        else std::memcpy(row + from, raw.data() + at, to - from);
     }
-    void save(int y, int left, int right, const std::vector<Byte>& row) {
+    void load(int y, int left, int right, std::vector<Byte>& row) {
+        row.resize(std::size_t(layout.stride()));
+        load(y, left, right, row.data());
+    }
+    void save(int y, int left, int right, const Byte* row) {
         const auto [from, to] = bytes_of(left, right);
         const auto at = std::size_t(row_of(y)) * std::size_t(layout.stride()) + from;
-        if (bits) memory->write(bits + at, row.data() + from, to - from);
-        else std::memcpy(raw.data() + at, row.data() + from, to - from);
+        if (bits) memory->write(bits + at, row + from, to - from);
+        else std::memcpy(raw.data() + at, row + from, to - from);
+    }
+    void save(int y, int left, int right, const std::vector<Byte>& row) {
+        save(y, left, right, row.data());
     }
 
     // Transfer one row with the fourth byte of 32-bit pixels. A stored row
     // comes back as the bitmap represents it.
     void blend_row(Rect line, std::span<Color> colors, bool store) {
         if (backed()) {
+            const auto pitch = std::size_t(layout.stride());
+            std::array<Byte, 16384> stack_row;
+            std::vector<Byte> heap_row;
+            Byte* row = stack_row.data();
+            if (pitch > stack_row.size()) {
+                heap_row.resize(pitch);
+                row = heap_row.data();
+            }
             if (!store) {
-                load(line.top, line.left, line.right, scratch_);
-                dib::decode(layout, scratch_.data(), colors, line.left);
+                load(line.top, line.left, line.right, row);
+                dib::decode(layout, row, colors, line.left);
                 return;
             }
-            if (layout.depth < 8) load(line.top, line.left, line.right, scratch_);
-            else scratch_.resize(std::size_t(layout.stride()));
-            dib::encode(layout, scratch_.data(), colors, nearest, line.left);
-            save(line.top, line.left, line.right, scratch_);
-            if (!exact()) dib::decode(layout, scratch_.data(), colors, line.left);
-            surface().write(line, colors);
+            if (layout.depth < 8) load(line.top, line.left, line.right, row);
+            dib::encode(layout, row, colors, nearest, line.left);
+            save(line.top, line.left, line.right, row);
+            if (surface_) {
+                if (!exact()) dib::decode(layout, row, colors, line.left);
+                surface_->write(line, colors);
+            }
             return;
         }
         const std::size_t first = std::size_t(line.top) * std::size_t(width()) + std::size_t(line.left);
@@ -263,10 +278,11 @@ struct Bitmap {
                     std::fill_n(alpha.begin() + std::ptrdiff_t(y) * width() + r.left, r.right - r.left, Byte{});
             return;
         }
+        if (store && !surface_) return;
         std::vector<Color> colors(std::size_t(r.right - r.left));
         for (int y = r.top; y < r.bottom; ++y) {
             const Rect line{r.left, y, r.right, y + 1};
-            if (store) surface().read(line, colors);
+            if (store) surface_->read(line, colors);
             blend_row(line, colors, store);
             if (!store) surface().write(line, colors);
         }
@@ -285,7 +301,6 @@ struct Bitmap {
 
 private:
     std::unique_ptr<Surface> surface_;
-    std::vector<Byte> scratch_;
 };
 
 struct ImageList {
@@ -512,7 +527,7 @@ struct Bitmaps::Impl {
 
     Target target(const Lookup& dc, Va id) {
         auto result = dc(id);
-        if (!result.surface) throw Invalid{6};
+        if (!result.valid()) throw Invalid{6};
         if (result.bitmap) {
             const auto& bm = object(result.bitmap);
             result.monochrome = bm.layout.depth == 1 && !bm.bits;
@@ -612,7 +627,7 @@ struct Bitmaps::Impl {
         std::span<const Color> palette = dib::system_colors;
         if (usage == 1) {
             const auto device = dc(c.arg(0));
-            if (!device.surface) return fail(6);
+            if (!device.valid()) return fail(6);
             if (!device.palette.empty()) palette = device.palette;
         }
         const auto h = dib::read_header(c.memory, c.arg(1));
@@ -682,6 +697,17 @@ struct Bitmaps::Impl {
         if (id) object(id).sync(area, store);
     }
 
+    Image snapshot(const Target& dev, Rect r) {
+        const auto area = dev.target_area();
+        if (r.empty() || r.left < 0 || r.top < 0 || r.right > area.right || r.bottom > area.bottom)
+            throw Invalid{};
+        Image image(r.right - r.left, r.bottom - r.top);
+        if (!dev.bitmap) { dev.surface->read(r, image.colors); return image; }
+        auto& bm = object(dev.bitmap);
+        for (int y = r.top; y < r.bottom; ++y)
+            bm.blend_row({r.left, y, r.right, y + 1}, {&image.at(0, y - r.top), std::size_t(image.width)}, false);
+        return image;
+    }
     Image snapshot(Surface& surface, Va bitmap, Rect r) {
         const auto area = surface.area();
         if (r.empty() || r.left < 0 || r.top < 0 || r.right > area.right || r.bottom > area.bottom)
@@ -695,7 +721,12 @@ struct Bitmaps::Impl {
     }
     Image snapshot(Va bitmap) {
         auto& bm = object(bitmap);
-        return snapshot(bm.surface(), bitmap, bm.area());
+        const auto r = bm.area();
+        if (r.empty()) throw Invalid{};
+        Image image(r.right - r.left, r.bottom - r.top);
+        for (int y = r.top; y < r.bottom; ++y)
+            bm.blend_row({r.left, y, r.right, y + 1}, {&image.at(0, y - r.top), std::size_t(image.width)}, false);
+        return image;
     }
     // Image lists, icons and cursors reserve the fourth byte.
     Image opaque(Va bitmap) {
@@ -713,7 +744,7 @@ struct Bitmaps::Impl {
     // Visit the drawable pixels of a device rectangle, a row at a time.
     template<class Paint>
     void paint(const Target& dst, Rect region, bool load, Paint paint) {
-        region = cut(region, dst.surface->area());
+        region = cut(region, dst.target_area());
         if (region.empty()) return;
         std::vector<Color> row;
         for (const auto& clip : dst.clip) {
@@ -836,20 +867,34 @@ struct Bitmaps::Impl {
     // The colours a source device gives a destination. Monochrome bitmaps
     // take the destination's text and background colours; a monochrome
     // destination keeps 1 bits for the source's background colour.
-    void convert(const Target& dst, const Target& src, Image& image) {
+    struct Converter {
+        enum Kind { none, to_mono, from_mono } kind{none};
+        Color key{}, ink{}, background{};
+        void apply(std::span<Color> colors) const {
+            if (kind == to_mono) {
+                for (auto& color : colors) color = (color & white) == key ? white : 0;
+            } else if (kind == from_mono) {
+                for (auto& color : colors) color = color & white ? background : ink;
+            }
+        }
+    };
+    Converter converter(const Target& dst, const Target& src) {
         auto* from = src.bitmap ? &object(src.bitmap) : nullptr;
         auto* to = dst.bitmap ? &object(dst.bitmap) : nullptr;
         const bool mono = from && from->layout.depth == 1;
         const bool colours = mono && !from->bits;  // black and white stand for 0 and 1
         const bool to_mono = to && to->layout.depth == 1 && (!to->bits || !mono);
         if (to_mono) {
-            if (colours) return;
+            if (colours) return {};
             const Color key = mono ? from->layout.table[from->nearest(from->layout.table, src.background)]
                                    : from ? from->representable(src.background) : src.background & white;
-            for (auto& color : image.colors) color = (color & white) == key ? white : 0;
-        } else if (colours) {
-            for (auto& color : image.colors) color = color & white ? dst.background & white : dst.ink & white;
+            return {Converter::to_mono, key, 0, 0};
         }
+        if (colours) return {Converter::from_mono, 0, dst.ink & white, dst.background & white};
+        return {};
+    }
+    void convert(const Target& dst, const Target& src, Image& image) {
+        converter(dst, src).apply(image.colors);
     }
 
     Va blend(Call& c, const Lookup& dc) {
@@ -865,10 +910,11 @@ struct Bitmaps::Impl {
         auto to = rectangle(int(c.arg(1)), int(c.arg(2)), w, h);
         auto from = rectangle(int(c.arg(6)), int(c.arg(7)), sw, sh);
         if (!dst.mapping.rectangle(to) || !src.mapping.rectangle(from)) throw Invalid{534};
-        const auto limit = src.surface->area();
+        const auto limit = src.target_area();
         if (src.mapping.mirrored()) std::swap(from.left, from.right);
         if (from.left > from.right || from.top > from.bottom) throw Invalid{};
-        if (dst.surface == src.surface && std::max(to.left, from.left) < std::min(to.right, from.right) &&
+        const bool same_target = dst.bitmap ? (dst.bitmap == src.bitmap) : (dst.surface == src.surface);
+        if (same_target && std::max(to.left, from.left) < std::min(to.right, from.right) &&
             std::max(to.top, from.top) < std::min(to.bottom, from.bottom)) throw Invalid{}; // no overlap
         if (std::min(from.left, from.right) < 0 || std::min(from.top, from.bottom) < 0 ||
             std::max(from.left, from.right) > limit.right || std::max(from.top, from.bottom) > limit.bottom)
@@ -876,11 +922,10 @@ struct Bitmaps::Impl {
         const Axis across(to.left, to.right, from.left, from.right, 0, limit.right, dst.mapping.mirrored() != src.mapping.mirrored());
         const Axis down(to.top, to.bottom, from.top, from.bottom, 0, limit.bottom);
         if (!opacity || !across.count || !down.count) return 1;
-        Image image = snapshot(*src.surface, src.bitmap,
-                               {across.from, down.from, across.from + across.extent, down.from + down.extent});
-        convert(dst, src, image);
-        // Only a 32-bit source has a fourth byte to blend.
-        if (src.bitmap && !object(src.bitmap).layout.native()) for (auto& color : image.colors) color |= 0xff000000;
+        const auto conv = converter(dst, src);
+        const bool force_opaque = src.bitmap && !object(src.bitmap).layout.native();
+        std::vector<Color> src_row(std::size_t(across.extent));
+        int cached_sy = -1;
 
         // AC_SRC_OVER receives premultiplied BGRA, not the straight-alpha
         // colors used by image lists. With pixel alpha the global opacity
@@ -900,9 +945,15 @@ struct Bitmaps::Impl {
         paint(dst, {across.to, down.to, across.to + across.count, down.to + down.count}, true,
               [&](Rect line, std::span<Color> row) {
             const int sy = down.merge(line.top).first;
+            if (sy != cached_sy) {
+                row_transfer(src, {across.from, down.from + sy, across.from + across.extent, down.from + sy + 1}, src_row, false);
+                conv.apply(src_row);
+                if (force_opaque) for (auto& color : src_row) color |= 0xff000000;
+                cached_sy = sy;
+            }
             for (int i = line.left; i < line.right; ++i) {
                 auto& pixel = row[std::size_t(i - line.left)];
-                pixel = over(image.at(across.merge(i).first, sy), pixel);
+                pixel = over(src_row[std::size_t(across.merge(i).first)], pixel);
             }
         });
         return 1;
@@ -949,9 +1000,9 @@ struct Bitmaps::Impl {
         auto src = target(dc, c.arg(5));
         auto from = extent(int(c.arg(6)), int(c.arg(7)), int(c.arg(stretch ? 8 : 3)), int(c.arg(stretch ? 9 : 4)));
         if (!src.mapping.rectangle(from) || turned(src)) throw Invalid{};
-        const auto limit = src.surface->area();
+        const auto limit = src.target_area();
         if (turned(dst)) {
-            Picture image(snapshot(*src.surface, src.bitmap, limit));
+            Picture image(snapshot(src, limit));
             convert(dst, src, image);
             const Rect upright{std::min(from.left, from.right), std::min(from.top, from.bottom),
                                std::max(from.left, from.right), std::max(from.top, from.bottom)};
@@ -961,13 +1012,15 @@ struct Bitmaps::Impl {
         const Axis across(box.left, box.right, from.left, from.right, 0, limit.right, dst.mapping.mirrored() != src.mapping.mirrored());
         const Axis down(box.top, box.bottom, from.top, from.bottom, 0, limit.bottom);
         if (!across.count || !down.count) return 1;
-        // Snapshot before drawing, including when source and target overlap.
+        // Snapshot before drawing when source and target may overlap or scale.
         Rect used{across.from, down.from, across.from + across.extent, down.from + down.extent};
+        const Rect dst_box{across.to, down.to, across.to + across.count, down.to + down.count};
+        const Rect dst_bounds = dst.target_area();
         if (!across.stretched() && !across.mirrored) {
             // Read only what a clipped destination shows.
             Rect shown{};
             for (auto r : dst.clip) {
-                r = cut(r, cut(dst.surface->area(), {across.to, down.to, across.to + across.count, down.to + down.count}));
+                r = cut(r, cut(dst_bounds, dst_box));
                 if (r.empty()) continue;
                 shown = shown.empty() ? r : Rect{std::min(shown.left, r.left), std::min(shown.top, r.top),
                                                  std::max(shown.right, r.right), std::max(shown.bottom, r.bottom)};
@@ -978,9 +1031,50 @@ struct Bitmaps::Impl {
             if (!down.stretched() && !down.mirrored) {
                 used.top += shown.top - down.to;
                 used.bottom = used.top + (shown.bottom - shown.top);
+                const bool same = dst.bitmap ? (dst.bitmap == src.bitmap) : (dst.surface == src.surface);
+                const bool overlap = same && std::max(shown.left, used.left) < std::min(shown.right, used.right) &&
+                                     std::max(shown.top, used.top) < std::min(shown.bottom, used.bottom);
+                if (!overlap) {
+                    const bool brush = needs_brush(rop);
+                    if (dst.hollow && brush) return 1;
+                    const auto conv = converter(dst, src);
+                    const bool load = (rop != 0xcc && rop != 0xf0) || (brush && dst.pattern && dst.pattern->kind == Pattern::hatch);
+                    std::vector<Color> src_row, dst_row;
+                    for (const auto& clip : dst.clip) {
+                        const auto r = cut(clip, cut(dst_bounds, dst_box));
+                        if (r.empty()) continue;
+                        const auto width = std::size_t(r.right - r.left);
+                        src_row.resize(width);
+                        if (rop != 0xcc) dst_row.resize(width);
+                        for (int y = r.top; y < r.bottom; ++y) {
+                            const int sx = across.from + (r.left - across.to);
+                            const int sy = down.from + (y - down.to);
+                            row_transfer(src, {sx, sy, sx + int(width), sy + 1}, src_row, false);
+                            conv.apply(src_row);
+                            const Rect line{r.left, y, r.right, y + 1};
+                            if (rop == 0xcc) {
+                                row_transfer(dst, line, src_row, true);
+                                continue;
+                            }
+                            if (load) row_transfer(dst, line, dst_row, false);
+                            else std::ranges::fill(dst_row, Color{});
+                            for (std::size_t k = 0; k < width; ++k) {
+                                Color pat{};
+                                if (brush) {
+                                    const auto value = dst.brush_at(r.left + int(k), y);
+                                    if (!value) continue;
+                                    pat = *value;
+                                }
+                                dst_row[k] = raster(rop, pat, src_row[k], dst_row[k]);
+                            }
+                            row_transfer(dst, line, dst_row, true);
+                        }
+                    }
+                    return 1;
+                }
             }
         }
-        Picture image(snapshot(*src.surface, src.bitmap, used));
+        Picture image(snapshot(src, used));
         convert(dst, src, image);
         transfer(dst, across, down, &image, used.left, used.top, rop);
         return 1;
@@ -1004,7 +1098,7 @@ struct Bitmaps::Impl {
         const Point last{p[1].x + p[2].x - p[0].x, p[1].y + p[2].y - p[0].y};
         const Rect bounds{std::min({p[0].x, p[1].x, p[2].x, last.x}), std::min({p[0].y, p[1].y, p[2].y, last.y}),
                           std::max({p[0].x, p[1].x, p[2].x, last.x}) + 1, std::max({p[0].y, p[1].y, p[2].y, last.y}) + 1};
-        Picture image(snapshot(*src.surface, src.bitmap, src.surface->area()));
+        Picture image(snapshot(src, src.target_area()));
         convert(dst, src, image);
         std::optional<Image> mask;
         if (c.arg(7)) {
@@ -1097,7 +1191,7 @@ struct Bitmaps::Impl {
         // Scan s of the picture is row start + lines - 1 - s of these lines
         // and lands at device row at.y + h - 1 - (s - sy).
         const std::int64_t shift = std::int64_t(at.y) + h - 1 + sy - (std::int64_t(start) + lines - 1);
-        const auto bounds = dst.surface->area();
+        const auto bounds = dst.target_area();
         const auto visible = cut(rectangle(at.x, at.y, w, h), bounds);
         const std::int64_t first = std::max<std::int64_t>(visible.top - shift, 0);
         const std::int64_t end = std::min<std::int64_t>(visible.bottom - shift, lines);
@@ -1166,7 +1260,7 @@ struct Bitmaps::Impl {
         const Word usage = Word(c.arg(6));
         if (!at || usage > 1) throw Invalid{};
         const auto device = dc(c.arg(0));
-        if (!device.surface) throw Invalid{};
+        if (!device.valid()) throw Invalid{};
         auto h = dib::read_header(c.memory, at);
         if (h.size != 12 && h.size < 40) throw Invalid{};
         if (!h.depth) {
@@ -1274,7 +1368,7 @@ struct Bitmaps::Impl {
         auto [data, length] = find(c, module, name, 2);
         if (length < 12) throw Invalid{13};
         const auto h = dib::read_header(c.memory, data);
-        const auto layout = dib::parse(c.memory, data, {.encoded = true});
+        const auto layout = dib::parse(c.memory, data, {.usage = 0, .palette = {}, .indices = false, .encoded = true, .lax = false});
         if (!layout) throw Invalid{13};
         const Va header = dib::table_address(h, data) - data +
                           Va(h.depth <= 8 ? dib::table_entries(h) : h.size == 12 ? 0 : h.colors) * (h.size == 12 ? 3 : 4);
@@ -1765,7 +1859,7 @@ struct Bitmaps::Impl {
             auto dst = target(dc, c.arg(0));
             const auto start = device(dst, int(c.arg(1)), int(c.arg(2)));
             const Color key = Color(c.arg(3)) & 0xffffff;
-            const auto bounds = dst.surface->area();
+            const auto bounds = dst.target_area();
             auto visible = [&](int x, int y) {
                 if (!bounds.contains(x, y)) return false;
                 return std::ranges::any_of(dst.clip, [&](Rect r) { return r.contains(x, y); });
@@ -1778,20 +1872,22 @@ struct Bitmaps::Impl {
                 box = {std::min(box.left, part.left), std::min(box.top, part.top),
                        std::max(box.right, part.right), std::max(box.bottom, part.bottom)};
             }
-            sync(dst.bitmap, box, false);
             const int w = box.right - box.left, h = box.bottom - box.top;
             std::vector<Color> pixels(std::size_t(w) * std::size_t(h));
-            dst.surface->read(box, pixels);
+            for (int y = 0; y < h; ++y)
+                row_transfer(dst, {box.left, box.top + y, box.right, box.top + y + 1},
+                             {&pixels[std::size_t(y) * std::size_t(w)], std::size_t(w)}, false);
             auto at = [&](int x, int y) -> Color& { return pixels[std::size_t(y - box.top) * std::size_t(w) + std::size_t(x - box.left)]; };
             auto inside = [&](Color color) { return type == 0 ? (color & 0xffffff) != key : (color & 0xffffff) == key; };
             if (!inside(at(start.x, start.y))) return 0;
+            if (dst.hollow) return 1;
             std::vector<bool> seen(pixels.size());
-            std::vector<Point> pending{start}, filled;
+            std::vector<Point> pending{start};
             seen[std::size_t(start.y - box.top) * std::size_t(w) + std::size_t(start.x - box.left)] = true;
             while (!pending.empty()) {
                 const auto p = pending.back();
                 pending.pop_back();
-                filled.push_back(p);
+                if (const auto brush = dst.brush_at(p.x, p.y)) at(p.x, p.y) = *brush & 0xffffff;
                 const Point next[]{{p.x + 1, p.y}, {p.x - 1, p.y}, {p.x, p.y + 1}, {p.x, p.y - 1}};
                 for (auto q : next) {
                     if (q.x < box.left || q.y < box.top || q.x >= box.right || q.y >= box.bottom) continue;
@@ -1801,11 +1897,9 @@ struct Bitmaps::Impl {
                     pending.push_back(q);
                 }
             }
-            if (dst.hollow) return 1;
-            for (auto p : filled)
-                if (const auto brush = dst.brush_at(p.x, p.y)) at(p.x, p.y) = *brush & 0xffffff;
-            dst.surface->write(box, pixels);
-            sync(dst.bitmap, box, true);
+            for (int y = 0; y < h; ++y)
+                row_transfer(dst, {box.left, box.top + y, box.right, box.top + y + 1},
+                             {&pixels[std::size_t(y) * std::size_t(w)], std::size_t(w)}, true);
             return 1;
         }
         if (name == "CreateDIBitmap") {
@@ -1832,7 +1926,7 @@ struct Bitmaps::Impl {
             const Word vertex_count = Word(c.arg(2)), mesh_count = Word(c.arg(4)), mode = Word(c.arg(5));
             if (!c.arg(1) || !c.arg(3) || !vertex_count || !mesh_count || mode > 2 || vertex_count > (1u << 24) ||
                 mesh_count > (1u << 24)) throw Invalid{};
-            if (!dc(c.arg(0)).surface) throw Invalid{};
+            if (!dc(c.arg(0)).valid()) throw Invalid{};
             struct Vertex { int x, y; std::uint16_t red, green, blue, alpha; };
             static_assert(sizeof(Vertex) == 16);
             std::vector<Vertex> vertices(vertex_count);
@@ -1856,39 +1950,63 @@ struct Bitmaps::Impl {
                     const auto &a = vertex(m, 0), &b = vertex(m, 1);
                     const int left = std::min(a.x, b.x), right = std::max(a.x, b.x);
                     const int top = std::min(a.y, b.y), bottom = std::max(a.y, b.y);
-                    if (left == right || top == bottom || !valid(right - left, bottom - top)) continue;
+                    const int w = right - left, h = bottom - top;
+                    if (!w || !h || !valid(w, h)) continue;
                     // Colours run from the upper-left vertex to the lower-right one.
                     const auto& first = (mode == 0 ? a.x <= b.x : a.y <= b.y) ? a : b;
                     const auto& last = &first == &a ? b : a;
-                    Image image(right - left, bottom - top);
-                    const int span = mode == 0 ? right - left : bottom - top;
-                    for (int y = 0; y < image.height; ++y)
-                        for (int x = 0; x < image.width; ++x) {
-                            const double t = span > 1 ? double(mode == 0 ? x : y) / double(span - 1) : 0;
-                            image.at(x, y) = rgb(first.red + (last.red - first.red) * t,
-                                                 first.green + (last.green - first.green) * t,
-                                                 first.blue + (last.blue - first.blue) * t);
+                    auto box = rectangle(left, top, w, h);
+                    if (!dst.mapping.rectangle(box)) throw Invalid{534};
+                    const Axis across(box.left, box.right, 0, w, 0, w, dst.mapping.mirrored());
+                    const Axis down(box.top, box.bottom, 0, h, 0, h);
+                    const Rect region{across.to, down.to, across.to + across.count, down.to + down.count};
+                    if (mode == 0) {
+                        std::vector<Color> grad(static_cast<std::size_t>(w));
+                        for (int x = 0; x < w; ++x) {
+                            const double t = w > 1 ? double(x) / double(w - 1) : 0;
+                            grad[std::size_t(x)] = rgb(first.red + (last.red - first.red) * t,
+                                                       first.green + (last.green - first.green) * t,
+                                                       first.blue + (last.blue - first.blue) * t);
                         }
-                    draw(dst, left, top, image.width, image.height, &image);
+                        paint(dst, region, false, [&](Rect line, std::span<Color> row) {
+                            for (int i = line.left; i < line.right; ++i)
+                                row[std::size_t(i - line.left)] = grad[std::size_t(across.merge(i).first)];
+                        });
+                    } else {
+                        paint(dst, region, false, [&](Rect line, std::span<Color> row) {
+                            const int sy = down.merge(line.top).first;
+                            const double t = h > 1 ? double(sy) / double(h - 1) : 0;
+                            std::ranges::fill(row, rgb(first.red + (last.red - first.red) * t,
+                                                       first.green + (last.green - first.green) * t,
+                                                       first.blue + (last.blue - first.blue) * t));
+                        });
+                    }
                     continue;
                 }
                 const auto &p = vertex(m, 0), &q = vertex(m, 1), &r = vertex(m, 2);
                 const int left = std::min({p.x, q.x, r.x}), right = std::max({p.x, q.x, r.x}) + 1;
                 const int top = std::min({p.y, q.y, r.y}), bottom = std::max({p.y, q.y, r.y}) + 1;
+                const int w = right - left, h = bottom - top;
                 const double area = double(q.x - p.x) * (r.y - p.y) - double(r.x - p.x) * (q.y - p.y);
-                if (area == 0 || !valid(right - left, bottom - top)) continue;
-                Image image(right - left, bottom - top);
-                for (int y = 0; y < image.height; ++y)
-                    for (int x = 0; x < image.width; ++x) {
-                        const double px = left + x, py = top + y;
+                if (area == 0 || !valid(w, h)) continue;
+                auto box = rectangle(left, top, w, h);
+                if (!dst.mapping.rectangle(box)) throw Invalid{534};
+                const Axis across(box.left, box.right, 0, w, 0, w, dst.mapping.mirrored());
+                const Axis down(box.top, box.bottom, 0, h, 0, h);
+                paint(dst, {across.to, down.to, across.to + across.count, down.to + down.count}, true,
+                      [&](Rect line, std::span<Color> row) {
+                    const double py = top + down.merge(line.top).first;
+                    for (int i = line.left; i < line.right; ++i) {
+                        const double px = left + across.merge(i).first;
                         const double u = ((q.x - px) * (r.y - py) - (r.x - px) * (q.y - py)) / area;
                         const double v = ((r.x - px) * (p.y - py) - (p.x - px) * (r.y - py)) / area;
-                        const double w = 1 - u - v;
-                        if (u < -1e-9 || v < -1e-9 || w < -1e-9) { image.at(x, y) = transparent; continue; }
-                        image.at(x, y) = rgb(u * p.red + v * q.red + w * r.red, u * p.green + v * q.green + w * r.green,
-                                             u * p.blue + v * q.blue + w * r.blue);
+                        const double wb = 1 - u - v;
+                        if (u < -1e-9 || v < -1e-9 || wb < -1e-9) continue;
+                        row[std::size_t(i - line.left)] = rgb(u * p.red + v * q.red + wb * r.red,
+                                                              u * p.green + v * q.green + wb * r.green,
+                                                              u * p.blue + v * q.blue + wb * r.blue);
                     }
-                draw(dst, left, top, image.width, image.height, &image);
+                });
             }
             return 1;
         }
@@ -1903,9 +2021,9 @@ struct Bitmaps::Impl {
             if (!src.mapping.rectangle(area)) throw Invalid{534};
             if (area.left > area.right) std::swap(area.left, area.right);
             if (area.top > area.bottom) std::swap(area.top, area.bottom);
-            const auto bounds = src.surface->area();
+            const auto bounds = src.target_area();
             if (area.left < 0 || area.top < 0 || area.right > bounds.right || area.bottom > bounds.bottom) throw Invalid{};
-            auto image = snapshot(*src.surface, src.bitmap, area);
+            auto image = snapshot(src, area);
             const Color key = Color(c.arg(10)) & 0xffffff;
             for (auto& color : image.colors) if ((color & 0xffffff) == key) color = transparent; else color &= 0xffffff;
             draw(dst, int(c.arg(1)), int(c.arg(2)), w, h, &image);
@@ -1928,28 +2046,33 @@ struct Bitmaps::Impl {
             if (!valid(w, h)) throw Invalid{};
             const auto at = device(dst, int(c.arg(1)), int(c.arg(2)));
             const auto region = rectangle(at.x, at.y, w, h);
-            const auto clipped = cut(region, dst.surface->area());
+            const auto clipped = cut(region, dst.target_area());
             if (clipped.empty()) return 1;
-            auto original = snapshot(*dst.surface, dst.bitmap, clipped);
-            auto restore = [&](Image image) {
+            auto original = snapshot(dst, clipped);
+            auto restore = [&](Image& image) {
                 for (int y = 0; y < image.height; ++y)
                     row_transfer(dst, {clipped.left, clipped.top + y, clipped.right, clipped.top + y + 1},
                                  {&image.at(0, y), std::size_t(image.width)}, true);
             };
             blit_with(back);
-            auto background = snapshot(*dst.surface, dst.bitmap, clipped);
+            auto background = snapshot(dst, clipped);
             restore(original);
+            original.colors = {};
             blit_with(fore);
-            auto foreground = snapshot(*dst.surface, dst.bitmap, clipped);
-            auto mask = opaque(c.arg(8));
-            Image result(clipped.right - clipped.left, clipped.bottom - clipped.top);
-            for (int y = 0; y < result.height; ++y)
-                for (int x = 0; x < result.width; ++x) {
-                    const int px = mx + (clipped.left - region.left) + x, py = my + (clipped.top - region.top) + y;
-                    const bool on = px >= 0 && py >= 0 && px < mask.width && py < mask.height && mask.at(px, py) != 0;
-                    result.at(x, y) = (on ? foreground : background).at(x, y);
+            auto foreground = snapshot(dst, clipped);
+            const int mask_w = mask_bitmap.width(), mask_h = mask_bitmap.height();
+            std::vector<Color> mask_row(static_cast<std::size_t>(mask_w));
+            for (int y = 0; y < foreground.height; ++y) {
+                const int py = my + (clipped.top - region.top) + y;
+                const bool valid_y = py >= 0 && py < mask_h;
+                if (valid_y) mask_bitmap.blend_row({0, py, mask_w, py + 1}, mask_row, false);
+                for (int x = 0; x < foreground.width; ++x) {
+                    const int px = mx + (clipped.left - region.left) + x;
+                    const bool on = valid_y && px >= 0 && px < mask_w && (mask_row[std::size_t(px)] & white) != 0;
+                    if (!on) foreground.at(x, y) = background.at(x, y);
                 }
-            restore(result);
+            }
+            restore(foreground);
             return 1;
         }
         if (name == "GetBitmapBits" || name == "SetBitmapBits") {
@@ -2327,9 +2450,26 @@ bool Bitmaps::destroy(Va id, Call* c) {
     return true;
 }
 
+void Bitmaps::collect_retired() {
+    if (impl_->retired.empty()) return;
+    std::erase_if(impl_->retired, [&](Va id) {
+        if (impl_->selected(id)) return false;
+        impl_->objects.erase(id);
+        return true;
+    });
+}
+
 Surface* Bitmaps::surface(Va id) {
     auto found = impl_->objects.find(id);
     return found == impl_->objects.end() ? nullptr : &found->second.surface();
+}
+std::optional<Rect> Bitmaps::area(Va id) const {
+    auto found = impl_->objects.find(id);
+    return found == impl_->objects.end() ? std::nullopt : std::optional<Rect>(found->second.area());
+}
+bool Bitmaps::backed(Va id) const {
+    auto found = impl_->objects.find(id);
+    return found != impl_->objects.end() && found->second.backed();
 }
 bool Bitmaps::contains(Va id) const { return impl_->objects.find(id) != impl_->objects.end(); }
 bool Bitmaps::section(Va id) const {

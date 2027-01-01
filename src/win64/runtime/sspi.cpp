@@ -168,13 +168,12 @@ struct Context {
 
 struct SecurityPackages::Impl {
     VirtualMemory& vm;
-    std::mutex mutex;
-    const std::uint64_t logon_time = now_filetime(); // the session starts with the process
+    const std::uint64_t logon_time;
     std::map<Va, Credential> credentials;
     std::map<Va, Context> contexts;
     Va next{0x1d0000};
 
-    explicit Impl(VirtualMemory& memory) : vm(memory) {}
+    Impl(VirtualMemory& memory, std::uint64_t started) : vm(memory), logon_time(started) {}
 
     Va handle() { return next++; }
 
@@ -918,7 +917,8 @@ struct SecurityPackages::Impl {
     }
 };
 
-SecurityPackages::SecurityPackages(VirtualMemory& vm) : impl_(std::make_unique<Impl>(vm)) {}
+// The logon session starts with the process, even if its first query is late.
+SecurityPackages::SecurityPackages(VirtualMemory& vm) : vm_(vm), logon_time_(now_filetime()) {}
 SecurityPackages::~SecurityPackages() = default;
 
 bool SecurityPackages::supports(std::string_view name) {
@@ -938,7 +938,8 @@ bool SecurityPackages::supports(std::string_view name) {
 
 std::optional<Va> SecurityPackages::dispatch(std::string_view name, Call& c) {
     if (!supports(name)) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(mutex_);
+    if (!impl_) impl_ = std::make_unique<Impl>(vm_,logon_time_);
     // SECURITY_STATUS and NTSTATUS results are returned, not set as errors.
     try {
         return impl_->dispatch(name, c);

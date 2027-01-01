@@ -115,12 +115,18 @@ struct CrlContext {
 struct Message {
     bool encoding{};
     Dword type{}, version{};
-    Bytes input, content, data;
+    // CryptMsgGetParam can return the original encoding. Once decoded,
+    // input is immutable, so the slices of it need no second allocation.
+    Bytes input, data;
+    View content;
     bool decoded{}, octets{true};
     std::string inner_type{"1.2.840.113549.1.7.1"};
-    std::vector<Bytes> certificates, crls;
+    std::vector<View> certificates, crls;
     std::vector<Signer> signers;
     unsigned references{1};
+    Message() = default;
+    Message(const Message&) = delete;
+    Message& operator=(const Message&) = delete;
 };
 
 struct Chain {
@@ -461,8 +467,8 @@ struct CertStores::Impl {
             decode_message(msg);
             if (msg.type != 2 || msg.inner_type != "1.3.6.1.4.1.311.10.1") throw Failure{0x8009200au}; // CRYPT_E_UNEXPECTED_MSG_TYPE
         } catch (...) { messages.erase(handle); throw; }
-        Bytes content = msg.content;
-        if (msg.octets) content = der::tlv(der::octet_string, content); // never a CTL; kept for the length
+        const auto wrapped = msg.octets ? der::tlv(der::octet_string, msg.content) : Bytes{};
+        const View content = msg.octets ? View(wrapped) : msg.content;
         Layout out(64);
         out.u32(0, x509_encoding | pkcs7_encoding);
         out.u32(16, Dword(encoded.size()));
@@ -750,13 +756,12 @@ struct CertStores::Impl {
         if (auto value = content.optional(der::context | der::constructed)) {
             const auto item = der::read(value->content);
             m.octets = item.tag == der::octet_string;
-            if (m.octets) m.content.assign(item.content.begin(), item.content.end());
-            else m.content.assign(item.whole.begin(), item.whole.end());
+            m.content = m.octets ? item.content : item.whole;
         }
         if (auto list = fields.optional(der::context | der::constructed))
-            for (const auto& item : der::children(*list)) m.certificates.emplace_back(item.whole.begin(), item.whole.end());
+            for (const auto& item : der::children(*list)) m.certificates.push_back(item.whole);
         if (auto list = fields.optional(der::context | der::constructed | 1))
-            for (const auto& item : der::children(*list)) m.crls.emplace_back(item.whole.begin(), item.whole.end());
+            for (const auto& item : der::children(*list)) m.crls.push_back(item.whole);
         for (const auto& item : der::children(fields.next(der::set))) m.signers.push_back(parse_signer(item));
     }
 
@@ -776,7 +781,7 @@ struct CertStores::Impl {
                 const auto body = der::read(items[1].content);
                 if (type == data) {
                     if (body.tag != der::octet_string) throw der::Error{der::bad_tag};
-                    m.content.assign(body.content.begin(), body.content.end());
+                    m.content = body.content;
                 } else if (type == signed_data) {
                     if (body.tag != der::sequence) throw der::Error{der::bad_tag};
                     decode_signed(m, body);
@@ -788,7 +793,7 @@ struct CertStores::Impl {
             throw der::Error{der::bad_tag};
         }
         if (node.tag == der::octet_string && m.type == data) {
-            m.content.assign(node.content.begin(), node.content.end());
+            m.content = node.content;
             m.decoded = true;
             return;
         }
@@ -819,8 +824,7 @@ struct CertStores::Impl {
         while (messages.contains(next_message)) next_message = next_message + 1 == message_limit ? first_message : next_message + 1;
         const auto handle = next_message;
         next_message = next_message + 1 == message_limit ? first_message : next_message + 1;
-        messages.emplace(handle, Message{});
-        messages.at(handle).type = type;
+        messages.try_emplace(handle).first->second.type = type;
         return handle;
     }
 
@@ -926,7 +930,7 @@ struct CertStores::Impl {
                 if (auto signature = embedded_signature(data)) {
                     const auto handle = open_message(0);
                     auto& m = messages.at(handle);
-                    m.input = *signature;
+                    m.input = std::move(*signature);
                     try { decode_message(m); } catch (...) { messages.erase(handle); throw; }
                     if (m.type == 2) return std::pair{10u, handle};
                     messages.erase(handle);
@@ -1894,13 +1898,25 @@ struct CertStores::Impl {
         if (name == "CryptMsgUpdate") {
             auto& msg = message(c.arg(0));
             if (msg.decoded) throw Failure{msg_error};
-            const auto data = In{m, 0}.bytes(c.arg(1), dword(2));
+            // A retry can relocate input. Discard any partial decode first.
+            msg.content = {};
+            msg.certificates.clear();
+            msg.crls.clear();
+            msg.signers.clear();
+            auto& target = msg.encoding ? msg.data : msg.input;
+            const auto old = target.size();
+            const auto count = dword(2);
+            target.resize(old + count);
+            try {
+                if (count) m.read(c.arg(1), target.data() + old, count);
+            } catch (...) {
+                target.resize(old);
+                throw;
+            }
             if (msg.encoding) {
-                msg.data.insert(msg.data.end(), data.begin(), data.end());
                 if (dword(3)) msg.decoded = true;
                 return 1;
             }
-            msg.input.insert(msg.input.end(), data.begin(), data.end());
             try { decode_message(msg); }
             catch (const der::Error& e) {
                 if (e.code == der::end_of_data && !dword(3)) return 1; // more data to come
@@ -2571,11 +2587,14 @@ Va CertStores::Impl::more(Call& c, Text name) {
         decode_message(msg);
         if (msg.type != 2) throw Failure{invalid_msg_type};
         if (detached) {
-            msg.content.clear();
             for (Dword i = 0; i < dword(4); ++i) {
-                const auto part = In{m, 0}.bytes(m.read<Va>(c.arg(5) + 8 * Va(i)), m.read<Dword>(c.arg(6) + 4 * Va(i)));
-                msg.content.insert(msg.content.end(), part.begin(), part.end());
+                const auto address = m.read<Va>(c.arg(5) + 8 * Va(i));
+                const auto count = m.read<Dword>(c.arg(6) + 4 * Va(i));
+                const auto at = msg.data.size();
+                msg.data.resize(at + count);
+                if (count) m.read(address, msg.data.data() + at, count);
             }
+            msg.content = msg.data;
             msg.octets = true;
         }
         if (dword(1) >= msg.signers.size()) throw Failure{0x8009200eu}; // CRYPT_E_NO_SIGNER

@@ -1,6 +1,5 @@
 #include "win64/runtime/small_heap.hpp"
 
-#include <os/lock.h>
 #include <sys/mman.h>
 
 #include <algorithm>
@@ -32,8 +31,7 @@ constexpr unsigned arena_count = 16;
 struct ClassInfo {
     std::uint16_t slot;      // bytes per slot (16..4096)
     std::uint16_t count;     // slots per 64 KiB run (16..4096)
-    std::uint16_t unit_div;  // slot / 16 (1..256)
-    std::uint32_t recip;     // ceil(2^24 / unit_div) for exact division-free index
+    std::uint32_t recip;     // ceil(2^24 / (slot / 16)) for division-free index
 };
 
 constexpr unsigned class_count = 48;
@@ -44,8 +42,7 @@ consteval std::array<ClassInfo, class_count> make_classes() {
     auto add = [&](unsigned bytes) {
         const unsigned u = bytes / slot_unit;
         const std::uint32_t recip = static_cast<std::uint32_t>(((std::uint64_t{1} << 24) + u - 1) / u);
-        c[idx++] = {static_cast<std::uint16_t>(bytes), static_cast<std::uint16_t>(SmallHeap::run_size / bytes),
-                    static_cast<std::uint16_t>(u), recip};
+        c[idx++] = {static_cast<std::uint16_t>(bytes), static_cast<std::uint16_t>(SmallHeap::run_size / bytes), recip};
     };
     for (unsigned s = 16; s <= 256; s += 16) add(s);      // 16 classes: 16..256 (step 16)
     for (unsigned s = 288; s <= 512; s += 32) add(s);     // 8 classes:  288..512 (step 32)
@@ -74,12 +71,27 @@ inline unsigned class_of(Va bytes) {
     return class_map[unit];
 }
 
-class SpinLock {
+// An arena normally has just its allocating thread. A remote free, walk,
+// or another thread assigned the same arena can still arrive at any time.
+// The contended state passes the wake obligation along to the next owner.
+class ArenaLock {
+    static constexpr unsigned idle = 0, held = 1, contended = 2;
+    std::atomic<unsigned> state{};
+
+    [[gnu::noinline]] void slow_lock() {
+        while (state.exchange(contended, std::memory_order_acquire) != idle)
+            state.wait(contended, std::memory_order_relaxed);
+    }
+
 public:
-    void lock() { os_unfair_lock_lock(&lock_); }
-    void unlock() { os_unfair_lock_unlock(&lock_); }
-private:
-    os_unfair_lock lock_ = OS_UNFAIR_LOCK_INIT;
+    void lock() {
+        unsigned expected = idle;
+        if (!state.compare_exchange_strong(expected, held, std::memory_order_acquire,
+                                           std::memory_order_relaxed)) [[unlikely]] slow_lock();
+    }
+    void unlock() {
+        if (state.exchange(idle, std::memory_order_release) == contended) [[unlikely]] state.notify_one();
+    }
 };
 
 struct Arena;
@@ -89,7 +101,7 @@ struct Run {
     Va base{};
     std::unique_ptr<Index[]> slots; // uninitialized beyond `fresh`; no zero-init on resize
     std::uint32_t recip{};
-    std::uint16_t slot{}, unit_div{};
+    std::uint16_t slot{};
     Index count{}, used{}, fresh{}, head{none};
     Index slots_cap{};
     std::uint8_t size_class{};
@@ -97,7 +109,7 @@ struct Run {
 };
 
 struct alignas(128) Arena {
-    SpinLock mutex;
+    ArenaLock mutex;
     std::array<Run*, class_count> open{};
     std::array<Run*, class_count> open_tail{};
     std::array<std::uint16_t, class_count> open_count{};
@@ -187,11 +199,10 @@ struct SmallHeap::Impl {
         if (!run) return false;
         std::lock_guard lock(run->arena->mutex);
         if (run->base != (address & ~(run_size - 1))) return false;
-        const auto offset = static_cast<unsigned>(address - run->base);
-        if (offset & (slot_unit - 1)) [[unlikely]] return false;
+        const unsigned offset = static_cast<unsigned>(address & (run_size - 1));
         const unsigned u = offset >> 4;
         const unsigned q = static_cast<unsigned>((std::uint64_t{u} * run->recip) >> 24);
-        if (q * run->unit_div != u) [[unlikely]] return false;
+        if (q * run->slot != offset) [[unlikely]] return false;
         const auto index = Index(q);
         if (index >= run->fresh || (run->slots[index] & vacant)) [[unlikely]] return false;
         visit(*run, index);
@@ -263,7 +274,6 @@ void SmallHeap::add(Va base, Va bytes) {
     if (!run->arena) run->arena = &arena;
     run->size_class = static_cast<std::uint8_t>(cls);
     run->slot = info.slot;
-    run->unit_div = info.unit_div;
     run->recip = info.recip;
     run->count = info.count;
     run->used = run->fresh = 0;
@@ -293,10 +303,12 @@ SmallHeap::Released SmallHeap::release(Va address) {
     result.owned = owner != nullptr;
     result.valid = impl_->with_block(owner, address, [&](Run& run, Index index) {
         auto& arena = *run.arena;
-        run.slots[index] = vacant | run.head;
-        run.head = index;
         if (run.used-- == run.count) [[unlikely]] arena.link_front(&run);
-        if (run.used) return;
+        if (run.used) {
+            run.slots[index] = vacant | run.head;
+            run.head = index;
+            return;
+        }
         // Emptied run: reset bump allocator for sequential reuse. Keep up to
         // two open runs per class (demoting empty runs to the tail so
         // partially used runs fill first) to absorb bulk alloc/free churn

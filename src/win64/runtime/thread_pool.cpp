@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
-#include <map>
-#include <set>
+#include <memory>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -35,7 +37,7 @@ Deadline filetime(const Call& call, Va pointer) {
     return pointer ? time::deadline(call.memory.read<Va>(pointer)) : never;
 }
 
-enum class Kind { Work, Simple, Item, Timer, Wait, QueueTimer, Registered };
+enum class Kind : std::uint8_t { Work, Simple, Item, Timer, Wait, QueueTimer, Registered };
 
 // TP_POOL: a limit on concurrent callbacks. Every pool shares the workers.
 struct Pool {
@@ -51,7 +53,7 @@ struct Target {
     Kind kind;
     Va id{}, entry{}, context{}, queue{};
     unsigned pending{}, running{};
-    bool armed{}, once{};
+    bool armed{}, in_armed{}, once{};
     Deadline due = never;
     std::uint32_t period{};
     ThreadPool::Ready ready;
@@ -61,9 +63,10 @@ struct Target {
     Va group{}, cancel{}, finalize{};
     bool closed{}, was_set{};
     unsigned executing{}; // running, including callbacks that left the object
+    unsigned waiters{};   // threads blocked in wait_idle / release_group on this target
 
     Target(Kind kind, Va entry, Va context) : kind(kind), entry(entry), context(context) {}
-    bool idle() const { return !(pending || running); }
+    bool idle() const noexcept { return !(pending || running); }
 };
 using Object = std::shared_ptr<Target>;
 
@@ -85,30 +88,113 @@ struct Job {
     unsigned count{};
 };
 
+// Pre-allocated per-worker slot avoiding heap allocations and map lookups on
+// every callback start/finish, and providing targeted single-worker wakeups.
+struct WorkerNode {
+    std::condition_variable cv;
+    Running running{};
+    bool has_running{};
+    bool watching{};
+    bool sleeping{};
+    bool woken{};
+    WorkerNode* next_idle{};
+};
+
+struct ActiveTls {
+    const void* owner{};
+    WorkerNode* node{};
+};
+ActiveTls& active_tls() noexcept {
+    thread_local ActiveTls tls;
+    return tls;
+}
+
 } // namespace
 
 struct ThreadPool::Impl {
     Host host;
+    std::vector<std::unique_ptr<WorkerNode>> nodes;
     std::vector<std::thread> workers;
+    WorkerNode* idle_head{};
+    WorkerNode* watcher{};
     std::deque<Object> pending;
-    std::map<Va, Object> objects;
-    std::set<Va> queues;
-    std::map<Va, std::shared_ptr<Pool>> pools;
-    std::map<Va, std::vector<Object>> groups; // cleanup groups and their members
-    std::map<std::thread::id, Running> active;
+    std::vector<Object> armed; // only currently-armed timers and waits
+    std::unordered_map<Va, Object> objects;
+    std::unordered_set<Va> queues;
+    std::unordered_map<Va, std::shared_ptr<Pool>> pools;
+    std::unordered_map<Va, std::vector<Object>> groups; // cleanup groups and their members
+    std::size_t active_count{};
     std::size_t idle{};
+    std::size_t join_waiters{};
     Va next_object = 0x52000000, next_instance = 0x53000000;
 
     explicit Impl(Host api) : host(std::move(api)) {}
+
+    Running* current_running() const noexcept {
+        const auto& tls = active_tls();
+        return tls.owner == this && tls.node && tls.node->has_running ? &tls.node->running : nullptr;
+    }
+
+    // Wake one idle worker without broadcasting host.changed when a dedicated
+    // worker is parked on idle_head.
+    void wake_one_worker() noexcept {
+        if (idle_head) {
+            auto* w = idle_head;
+            idle_head = w->next_idle;
+            w->next_idle = nullptr;
+            w->sleeping = false;
+            w->woken = true;
+            w->cv.notify_one();
+            return;
+        }
+        if (watcher) host.changed.notify_all();
+    }
+
+    void wake_watcher() noexcept {
+        if (watcher) {
+            host.changed.notify_all();
+            return;
+        }
+        if (idle_head) wake_one_worker();
+    }
+
+    void wake_all_idle() noexcept {
+        while (idle_head) {
+            auto* w = idle_head;
+            idle_head = w->next_idle;
+            w->next_idle = nullptr;
+            w->sleeping = false;
+            w->woken = true;
+            w->cv.notify_one();
+        }
+        host.changed.notify_all();
+    }
+
+    void set_armed(const Object& obj, bool on) {
+        obj->armed = on;
+        if (on) {
+            if (!obj->in_armed) {
+                obj->in_armed = true;
+                armed.push_back(obj);
+            }
+        } else if (obj->in_armed) {
+            obj->in_armed = false;
+            std::erase(armed, obj);
+        }
+    }
 
     // One worker always stays free to watch timers and waits and to start
     // the next callback, so a callback that blocks never holds up another.
     void ensure_workers() {
         if (idle || host.stopping || workers.size() >= max_threads) return;
+        auto node = std::make_unique<WorkerNode>();
+        auto* ptr = node.get();
+        nodes.push_back(std::move(node));
         try {
-            workers.emplace_back([this] { worker(); });
+            workers.emplace_back([this, ptr] { worker(ptr); });
             ++idle;
         } catch (const std::system_error&) {
+            nodes.pop_back();
             if (workers.empty()) throw ThreadFailure{8};
         }
     }
@@ -140,14 +226,15 @@ struct ThreadPool::Impl {
     }
 
     void leave_group(const Object& obj) {
+        if (!obj->group) return;
         if (const auto it = groups.find(obj->group); it != groups.end()) std::erase(it->second, obj);
         obj->group = 0;
     }
 
-    bool blocked(const Object& obj) const { return obj->pool && obj->pool->running >= obj->pool->maximum; }
+    bool blocked(const Object& obj) const noexcept { return obj->pool && obj->pool->running >= obj->pool->maximum; }
 
     Object get(Va id, Kind kind) const {
-        auto it = objects.find(id);
+        const auto it = objects.find(id);
         if (it == objects.end() || it->second->kind != kind) throw ThreadFailure{invalid_handle};
         return it->second;
     }
@@ -173,95 +260,174 @@ struct ThreadPool::Impl {
         ensure_workers();
         // Each object is queued once with a count, so objects take turns.
         if (!obj->pending++) pending.push_back(obj);
-        host.changed.notify_all();
+        wake_one_worker();
     }
 
     Job take(Deadline& wake) {
-        const auto now = Clock::now();
-        for (auto& [id, obj] : objects) {
-            if (!obj->armed || blocked(obj)) continue;
-            const bool waiting = obj->kind == Kind::Wait || obj->kind == Kind::Registered;
-            // Do not repeatedly consume one continuously signaled wait
-            // object before the previous registered callback can reset it.
-            if (waiting && obj->running) continue;
-            const bool signaled = waiting && obj->ready();
-            if (!signaled && now < obj->due) {
-                wake = std::min(wake, obj->due);
-                continue;
+        if (!armed.empty()) {
+            const auto now = Clock::now();
+            for (std::size_t i = 0; i < armed.size();) {
+                auto obj = armed[i];
+                if (!obj->armed) {
+                    obj->in_armed = false;
+                    armed[i] = std::move(armed.back());
+                    armed.pop_back();
+                    continue;
+                }
+                if (blocked(obj)) { ++i; continue; }
+                const bool waiting = obj->kind == Kind::Wait || obj->kind == Kind::Registered;
+                // Do not repeatedly consume one continuously signaled wait
+                // object before the previous registered callback can reset it.
+                if (waiting && obj->running) { ++i; continue; }
+                const bool signaled = waiting && obj->ready();
+                if (!signaled && now < obj->due) {
+                    wake = std::min(wake, obj->due);
+                    ++i;
+                    continue;
+                }
+                if (obj->kind == Kind::Registered && !obj->once) obj->due = relative(obj->period);
+                else if (!waiting && obj->period && !obj->once) obj->due = now + Milliseconds(obj->period);
+                else {
+                    obj->armed = false;
+                    obj->in_armed = false;
+                    armed[i] = std::move(armed.back());
+                    armed.pop_back();
+                }
+                const auto id = obj->id;
+                if (obj->kind == Kind::Registered) return {std::move(obj), {obj->context, !signaled}, 2};
+                if (obj->kind == Kind::QueueTimer) return {std::move(obj), {obj->context, 1}, 2};
+                return {std::move(obj), {next_instance++, obj->context, id, signaled ? 0u : timeout}, waiting ? 4u : 3u};
             }
-            if (obj->kind == Kind::Registered && !obj->once) obj->due = relative(obj->period);
-            else if (!waiting && obj->period && !obj->once) obj->due = now + Milliseconds(obj->period);
-            else obj->armed = false;
-            if (obj->kind == Kind::Registered) return {obj, {obj->context, !signaled}, 2};
-            if (obj->kind == Kind::QueueTimer) return {obj, {obj->context, 1}, 2};
-            return {obj, {next_instance++, obj->context, id, signaled ? 0u : timeout}, waiting ? 4u : 3u};
         }
-        const auto next = std::ranges::find_if(pending, [&](const Object& item) { return !blocked(item); });
-        if (next == pending.end()) return {};
-        auto obj = std::move(*next);
-        pending.erase(next);
+        if (pending.empty()) return {};
+        Object obj;
+        if (!blocked(pending.front())) {
+            obj = std::move(pending.front());
+            pending.pop_front();
+        } else {
+            const auto next = std::ranges::find_if(pending, [&](const Object& item) { return !blocked(item); });
+            if (next == pending.end()) return {};
+            obj = std::move(*next);
+            pending.erase(next);
+        }
         if (--obj->pending) pending.push_back(obj);
-        if (obj->kind == Kind::Item) return {obj, {obj->context}, 1};
-        return {obj, {next_instance++, obj->context, obj->id}, obj->kind == Kind::Simple ? 2u : 3u};
+        if (obj->kind == Kind::Item) return {std::move(obj), {obj->context}, 1};
+        const auto kind = obj->kind;
+        const auto ctx = obj->context;
+        const auto id = obj->id;
+        return {std::move(obj), {next_instance++, ctx, id}, kind == Kind::Simple ? 2u : 3u};
     }
 
     // One callback no longer counts as outstanding.
     void finish(const Object& obj) {
         --obj->running;
         if (obj->completion && obj->idle() && !--obj->completion->remaining) obj->completion->signal();
-        host.changed.notify_all();
+        if (obj->waiters && obj->idle()) host.changed.notify_all();
     }
 
-    void worker() {
+    void worker(WorkerNode* self) {
+        auto& tls = active_tls();
+        const auto prev_tls = tls;
+        tls = {this, self};
+        struct ResetTls {
+            ActiveTls& slot;
+            ActiveTls prev;
+            ~ResetTls() { slot = prev; }
+        } reset_tls{tls, prev_tls};
+
         Lock lock(host.mutex);
         try {
             while (!host.stopping) {
                 auto wake = never;
                 const auto job = take(wake);
                 if (!job.target) {
-                    if (wake == never) host.changed.wait(lock);
-                    else host.changed.wait_until(lock, wake);
+                    if (!watcher) {
+                        watcher = self;
+                        self->watching = true;
+                        if (wake == never) host.changed.wait(lock);
+                        else host.changed.wait_until(lock, wake);
+                        self->watching = false;
+                        if (watcher == self) watcher = nullptr;
+                    } else {
+                        self->sleeping = true;
+                        self->woken = false;
+                        self->next_idle = idle_head;
+                        idle_head = self;
+                        self->cv.wait(lock, [&] { return host.stopping || self->woken; });
+                        if (self->sleeping) {
+                            // Unlink if woken by host.stopping without being popped.
+                            for (WorkerNode** cur = &idle_head; *cur; cur = &(*cur)->next_idle) {
+                                if (*cur == self) { *cur = self->next_idle; break; }
+                            }
+                            self->next_idle = nullptr;
+                            self->sleeping = false;
+                        }
+                        self->woken = false;
+                    }
                     continue;
                 }
                 const auto& obj = job.target;
                 --idle;
                 ensure_workers();
+                // If armed timers/waits exist and no worker is currently watching
+                // host.changed, promote one idle worker to become the watcher.
+                if (!armed.empty() && !watcher && idle_head) wake_one_worker();
                 ++obj->running;
                 ++obj->executing;
                 if (obj->pool) ++obj->pool->running;
-                const auto me = std::this_thread::get_id();
                 const bool item = obj->kind == Kind::Item || obj->kind == Kind::QueueTimer || obj->kind == Kind::Registered;
-                active.emplace(me, Running{obj, item ? 0 : job.args[0]});
+                self->running = Running{obj, item ? 0 : job.args[0], false};
+                self->has_running = true;
+                ++active_count;
                 lock.unlock();
                 host.execute(obj->entry, std::span(job.args).first(job.count));
                 if (obj->finalize) host.execute(obj->finalize, std::span(job.args).first(2));
                 lock.lock();
-                const bool detached = active.at(me).detached;
-                active.erase(me);
+                const bool detached = self->running.detached;
+                self->running = {};
+                self->has_running = false;
+                --active_count;
                 --obj->executing;
                 if (!detached) finish(obj);
                 if (obj->kind == Kind::Simple && obj->idle()) leave_group(obj);
+                const bool freed_pool = obj->pool != nullptr;
                 if (obj->pool) --obj->pool->running;
                 ++idle;
-                host.changed.notify_all();
+                if ((obj->waiters && !obj->executing) || (join_waiters && !active_count && pending.empty()))
+                    host.changed.notify_all();
+                // If freeing a pool slot unblocked more than one queued item (this
+                // worker will immediately take one itself), wake one helper too.
+                if (freed_pool && pending.size() > 1) wake_one_worker();
             }
+            wake_all_idle();
         } catch (...) {
             if (!lock.owns_lock()) lock.lock();
+            if (self->has_running) {
+                self->running = {};
+                self->has_running = false;
+                --active_count;
+            }
             host.failure(std::current_exception());
-            host.changed.notify_all();
+            wake_all_idle();
         }
     }
 
     void wait_idle(Lock& lock, const Object& obj, bool cancel) {
-        if (auto me = active.find(std::this_thread::get_id());
-            me != active.end() && me->second.target == obj && !me->second.detached)
+        if (const auto* me = current_running(); me && me->target == obj && !me->detached)
             throw ThreadFailure{1131}; // ERROR_POSSIBLE_DEADLOCK
         if (cancel && obj->pending) {
             std::erase(pending, obj);
             obj->pending = 0;
-            host.changed.notify_all();
+            if (obj->waiters && obj->idle()) host.changed.notify_all();
         }
-        host.changed.wait(lock, [&] { return host.stopping || obj->idle(); });
+        if (!host.stopping && !obj->idle()) {
+            ++obj->waiters;
+            struct Guard {
+                Target& t;
+                ~Guard() { --t.waiters; }
+            } guard{*obj};
+            host.changed.wait(lock, [&] { return host.stopping || obj->idle(); });
+        }
         host.check_stop();
     }
 
@@ -272,15 +438,15 @@ struct ThreadPool::Impl {
             notify->signal = host.completion_event(completion);
         }
         if (completion == blocking_delete) {
-            const auto me = active.find(std::this_thread::get_id());
-            if (me != active.end() && std::find(list.begin(), list.end(), me->second.target) != list.end())
+            if (const auto* me = current_running();
+                me && std::find(list.begin(), list.end(), me->target) != list.end())
                 throw ThreadFailure{1131};
         }
         if (queue) queues.erase(queue);
         bool in_flight = false;
         for (const auto& obj : list) {
             objects.erase(obj->id);
-            obj->armed = false;
+            set_armed(obj, false);
             if (obj->idle()) continue;
             in_flight = true;
             if (notify) {
@@ -288,7 +454,6 @@ struct ThreadPool::Impl {
                 obj->completion = notify;
             }
         }
-        host.changed.notify_all();
         if (completion == blocking_delete) {
             for (const auto& obj : list) wait_idle(lock, obj, false);
         } else if (notify) {
@@ -309,7 +474,7 @@ struct ThreadPool::Impl {
         std::vector<Object> canceled;
         for (const auto& obj : members) {
             const bool open = !obj->closed;
-            obj->armed = false;
+            set_armed(obj, false);
             const bool dropped = c.arg(1) && obj->pending;
             if (dropped) {
                 std::erase(pending, obj);
@@ -317,10 +482,16 @@ struct ThreadPool::Impl {
             }
             if (c.arg(1) && obj->cancel && open && (obj->kind != Kind::Simple || dropped)) canceled.push_back(obj);
         }
-        host.changed.notify_all();
         for (const auto& obj : members) {
             wait_idle(lock, obj, false);
-            host.changed.wait(lock, [&] { return host.stopping || !obj->executing; });
+            if (!host.stopping && obj->executing) {
+                ++obj->waiters;
+                struct Guard {
+                    Target& t;
+                    ~Guard() { --t.waiters; }
+                } guard{*obj};
+                host.changed.wait(lock, [&] { return host.stopping || !obj->executing; });
+            }
             host.check_stop();
             // A callback may close its own object meanwhile.
             if (obj->closed) std::erase(canceled, obj);
@@ -335,6 +506,10 @@ struct ThreadPool::Impl {
     }
 
     Va dispatch(Lock& lock, string_view name, Call& c, Ready source) {
+        if (name == "SubmitThreadpoolWork") {
+            submit(get(c.arg(0), Kind::Work));
+            return 0;
+        }
         if (name == "QueueUserWorkItem" || name == "TrySubmitThreadpoolCallback") {
             const bool simple = name == "TrySubmitThreadpoolCallback";
             if (!c.arg(0)) throw ThreadFailure{invalid_parameter};
@@ -358,8 +533,11 @@ struct ThreadPool::Impl {
             if (it == pools.end()) throw ThreadFailure{invalid_parameter};
             const auto count = static_cast<unsigned>(c.arg(1));
             // Workers start on demand; a minimum only has to be plausible.
-            if (name.ends_with("Maximum")) it->second->maximum = std::max(1u, count);
-            host.changed.notify_all();
+            if (name.ends_with("Maximum")) {
+                it->second->maximum = std::max(1u, count);
+                if (!pending.empty()) wake_one_worker();
+                if (!armed.empty()) wake_watcher();
+            }
             return 1;
         }
         if (name == "CreateThreadpoolCleanupGroup") {
@@ -373,15 +551,15 @@ struct ThreadPool::Impl {
         }
         if (name == "CloseThreadpoolCleanupGroupMembers") return release_group(lock, c);
         if (name == "CallbackMayRunLong" || name == "DisassociateCurrentThreadFromCallback") {
-            const auto me = active.find(std::this_thread::get_id());
-            if (me == active.end() || !c.arg(0) || me->second.instance != c.arg(0)) throw ThreadFailure{invalid_parameter};
+            auto* me = current_running();
+            if (!me || !c.arg(0) || me->instance != c.arg(0)) throw ThreadFailure{invalid_parameter};
             if (name == "CallbackMayRunLong") {
-                const auto& pool = me->second.target->pool;
+                const auto& pool = me->target->pool;
                 return pool ? pool->running < pool->maximum : workers.size() < max_threads;
             }
-            if (!me->second.detached) {
-                me->second.detached = true;
-                finish(me->second.target);
+            if (!me->detached) {
+                me->detached = true;
+                finish(me->target);
             }
             return 0;
         }
@@ -414,8 +592,8 @@ struct ThreadPool::Impl {
             obj->due = relative(due);
             try { c.memory.write(c.arg(0), obj->id); }
             catch (...) { objects.erase(obj->id); throw; }
-            obj->armed = true;
-            host.changed.notify_all();
+            set_armed(obj, true);
+            wake_watcher();
             return 1;
         }
         if (name == "UnregisterWait" || name == "UnregisterWaitEx") {
@@ -431,8 +609,8 @@ struct ThreadPool::Impl {
             if (!obj->armed) return 1;
             obj->due = relative(static_cast<std::uint32_t>(c.arg(2)));
             obj->period = static_cast<std::uint32_t>(c.arg(3));
-            obj->armed = true;
-            host.changed.notify_all();
+            set_armed(obj, true);
+            wake_watcher();
             return 1;
         }
         const auto kind = name.find("ThreadpoolWork") != name.npos ? Kind::Work :
@@ -444,8 +622,7 @@ struct ThreadPool::Impl {
             return obj->id;
         }
         auto obj = get(c.arg(0), kind);
-        if (name == "SubmitThreadpoolWork") submit(obj);
-        else if (name == "IsThreadpoolTimerSet") return obj->was_set; // stays true after a one-shot timer expires
+        if (name == "IsThreadpoolTimerSet") return obj->was_set; // stays true after a one-shot timer expires
         else if (name.starts_with("Set")) {
             const bool pending_set = obj->armed;
             obj->was_set = c.arg(1) != 0;
@@ -456,21 +633,20 @@ struct ThreadPool::Impl {
                 obj->due = when;
                 obj->ready = std::move(source);
                 obj->period = kind == Kind::Timer ? static_cast<std::uint32_t>(c.arg(2)) : 0;
-                obj->armed = true;
+                set_armed(obj, true);
+                wake_watcher();
             } else {
-                obj->armed = false;
+                set_armed(obj, false);
                 obj->ready = {};
             }
-            host.changed.notify_all();
             if (name.ends_with("Ex")) return pending_set;
         } else if (name.starts_with("WaitFor")) wait_idle(lock, obj, c.arg(1));
         else if (name.starts_with("Close")) {
-            obj->armed = false;
+            set_armed(obj, false);
             obj->closed = true;
             objects.erase(obj->id);
             // Outstanding callbacks still run, and the group waits for them.
             if (obj->idle()) leave_group(obj);
-            host.changed.notify_all();
         }
         return 0;
     }
@@ -500,15 +676,23 @@ Va ThreadPool::dispatch(Lock& lock, string_view name, Call& call, Ready source) 
     // Pool callbacks run guest code on other host threads. Switch direct
     // memory accesses to TSO order before any of them can start.
     call.memory.order_accesses();
-    return impl_->dispatch(lock,name,call,std::move(source));
+    return impl_->dispatch(lock, name, call, std::move(source));
 }
 
 void ThreadPool::join_all() {
     Lock lock(impl_->host.mutex);
-    impl_->host.changed.wait(lock, [&] {
-        return impl_->host.stopping || (impl_->active.empty() && impl_->pending.empty());
-    });
+    if (!impl_->host.stopping && (impl_->active_count || !impl_->pending.empty())) {
+        ++impl_->join_waiters;
+        struct Guard {
+            std::size_t& count;
+            ~Guard() { --count; }
+        } guard{impl_->join_waiters};
+        impl_->host.changed.wait(lock, [&] {
+            return impl_->host.stopping || (!impl_->active_count && impl_->pending.empty());
+        });
+    }
     if (!impl_->host.stopping) return;
+    impl_->wake_all_idle();
     auto workers = std::move(impl_->workers);
     lock.unlock();
     for (auto& worker : workers) worker.join();

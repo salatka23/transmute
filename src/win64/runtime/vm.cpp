@@ -163,7 +163,7 @@ struct Reservation {
         Va start{};
         Run run{};
     };
-    static constexpr std::size_t inline_cap = 4;
+    static constexpr std::size_t inline_cap = 16;
 
     Va end{};
     Word initial{};
@@ -1219,7 +1219,8 @@ struct VirtualMemory::Impl {
                                  ? (stop - begin)
                                  : (stop - begin) - res.charge(begin, stop);
                 if (delta) require_budget(delta);
-                res.commit_range(memory, begin, stop, rights);
+                memory.protect(begin, stop - begin, rights);
+                res.set_range(begin, stop, Run{State::Committed, static_cast<std::uint16_t>(rights)});
                 budget.add(delta);
             }
             if (rights & Execute) res.mark_targets(begin, stop, protect & targets_modifier);
@@ -1374,7 +1375,9 @@ struct VirtualMemory::Impl {
                 throw Failure{invalid_address};
             const unsigned old_rights = res.has_guard() ? memory.rights(begin) : run.rights;
             // Validate the guest out-pointer before changing any page rights.
-            memory.write(old, protection(old_rights) | (res.initial & cache_modifiers));
+            const Word old_prot = protection(old_rights) | (res.initial & cache_modifiers);
+            if (auto* dst = direct_span(memory, old, sizeof(Word), fast_write)) std::memcpy(dst, &old_prot, sizeof(Word));
+            else memory.write(old, old_prot);
             const bool same = !res.has_guard() && !(rights & (Execute | Guard)) &&
                               old_rights == rights && run_end >= stop;
             if (!same) {
@@ -1448,7 +1451,8 @@ struct VirtualMemory::Impl {
                 info.protection = protection(region.rights) | (res.initial & cache_modifiers);
                 info.size = stop - start;
             }
-            memory.write(destination, info);
+            if (auto* dst = direct_span(memory, destination, sizeof(info), fast_write)) std::memcpy(dst, &info, sizeof(info));
+            else memory.write(destination, info);
             return sizeof(info);
         }
         const auto region = memory.region(start);

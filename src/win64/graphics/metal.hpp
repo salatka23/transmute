@@ -218,7 +218,7 @@ public:
     // Unaligned macOS transfers use shared storage without submitting a blit.
     std::optional<std::uint64_t> copy_buffer(const Vertices& dst, unsigned to, const Vertices& src,
                                              unsigned from, unsigned size);
-    // A packed, read-only view, valid until the next queue operation.
+    // A packed, read-only view, valid until image release or the next queue operation.
     // Empty for uncached resources. A hit transfers zero bytes from Metal.
     struct Readback {
         std::span<const std::byte> bytes;
@@ -234,6 +234,7 @@ public:
     Shader compile(std::string_view msl, Stage stage);
     std::uint64_t dispatch(const Shader& shader, const ComputeResources& resources);
     Vertices vertices(std::span<const std::byte> bytes);
+    Vertices zero_vertices(std::size_t size);
     void read_buffer(const Vertices& buffer, std::span<std::byte> bytes, unsigned offset = 0);
     void update_buffer(const Vertices& buffer, unsigned offset, std::span<const std::byte> bytes);
     Sampling sampler(bool min_linear, bool mag_linear, Address u, Address v, Address w,

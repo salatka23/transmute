@@ -188,7 +188,7 @@ struct Automation::TypeLibs {
         std::map<std::pair<std::size_t,bool>,std::weak_ptr<InfoObj>> views;
         std::vector<std::shared_ptr<LibObj>> imports;
         explicit LibObj(TypeLibs& o) : owner(o) {}
-        ~LibObj() { if (self) owner.vm.release(self); }
+        ~LibObj();
     };
 
     Automation& owner;
@@ -202,13 +202,14 @@ struct Automation::TypeLibs {
     std::array<Va,41> cinfo_slots{};
     std::array<Va,6> tables{}; // shared guest vtables
     std::recursive_mutex mutex;
-    // Interface pointer to object and interface number: 0 ITypeLib2/ITypeInfo2,
-    // 1 ICreateTypeLib2/ICreateTypeInfo2, 2 ITypeComp.
-    std::map<Va,std::pair<std::weak_ptr<LibObj>,int>> libs;
-    std::map<Va,std::pair<std::weak_ptr<InfoObj>,int>> infos;
+    // Each object publishes three adjacent interface pointers. Keep one
+    // entry for the allocation. Weak indexes must outlive the owning maps
+    // below so final destruction can remove entries even at teardown.
+    std::map<Va,std::weak_ptr<LibObj>> libs;
+    std::map<Va,std::weak_ptr<InfoObj>> infos;
+    std::map<Text,std::weak_ptr<LibObj>> cache;
     std::map<Va,std::shared_ptr<LibObj>> live_libs;
     std::map<Va,std::shared_ptr<InfoObj>> live_infos;
-    std::map<Text,std::weak_ptr<LibObj>> cache;
     std::map<Va,std::vector<Va>> owned_strings; // per returned FUNCDESC or VARDESC
     std::shared_ptr<Library> stdole;
 
@@ -250,7 +251,7 @@ struct Automation::TypeLibs {
         m.write(lib->self,table(0));
         m.write(lib->self+8,table(1));
         m.write(lib->self+16,table(2));
-        for (int i=0;i<3;++i) libs[lib->self+8*Va(i)]={lib,i};
+        libs[lib->self]=lib;
         live_libs[lib->self]=lib;
         return lib;
     }
@@ -271,7 +272,7 @@ struct Automation::TypeLibs {
         m.write(info->self,table(3));
         m.write(info->self+8,table(4));
         m.write(info->self+16,table(5));
-        for (int i=0;i<3;++i) infos[info->self+8*Va(i)]={info,i};
+        infos[info->self]=info;
         live_infos[info->self]=info;
         add_ref_lib(*lib); // a typeinfo keeps its library alive
         slot=info;
@@ -290,7 +291,7 @@ struct Automation::TypeLibs {
     }
     std::shared_ptr<LibObj> live_libs_lookup(LibObj& lib) {
         const auto it=libs.find(lib.self);
-        return it==libs.end() ? nullptr : it->second.first.lock();
+        return it==libs.end() ? nullptr : it->second.lock();
     }
     Word release_lib(LibObj& lib) {
         if (!lib.refs) return 0;
@@ -879,11 +880,13 @@ struct Automation::TypeLibs {
     // ---- interface methods -------------------------------------------------
 
     template<class T>
-    std::shared_ptr<T> find(std::map<Va,std::pair<std::weak_ptr<T>,int>>& table,Va self,int& iface) {
-        const auto it=table.find(self);
-        if (it==table.end()) return nullptr;
-        iface=it->second.second;
-        return it->second.first.lock();
+    std::shared_ptr<T> find(const std::map<Va,std::weak_ptr<T>>& table,Va self,int& iface) {
+        auto it=table.upper_bound(self);
+        if (it==table.begin()) return nullptr;
+        const auto offset=self-(--it)->first;
+        if (offset>=24 || offset%8) return nullptr;
+        iface=int(offset/8); // ITypeLib2/ITypeInfo2, creation interface, ITypeComp
+        return it->second.lock();
     }
 
     Word query(Memory& m,Va self,Va iid,Va out,bool library,bool writable) {
@@ -935,8 +938,20 @@ struct Automation::TypeLibs {
     Word api(std::string_view name,Call& c);
 };
 
+Automation::TypeLibs::LibObj::~LibObj() {
+    if (!self) return;
+    owner.libs.erase(self);
+    // Reloading a path can replace the entry while an old view is live.
+    const auto it=owner.cache.find(key);
+    if (it!=owner.cache.end() && it->second.expired()) owner.cache.erase(it);
+    owner.vm.release(self);
+}
+
 Automation::TypeLibs::InfoObj::~InfoObj() {
-    if (self && lib) lib->owner.vm.release(self);
+    if (!self || !lib) return;
+    lib->owner.infos.erase(self);
+    lib->views.erase({index,iface});
+    lib->owner.vm.release(self);
 }
 
 // The standard OLE library (stdole2.tlb), built from the public IUnknown,

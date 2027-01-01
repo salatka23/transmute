@@ -11,7 +11,7 @@
 #include <array>
 #include <bit>
 #include <map>
-#include <set>
+#include <span>
 
 namespace transmute::win64 {
 namespace {
@@ -46,33 +46,39 @@ constexpr Guid iid_unknown = guid("00000000-0000-0000-c000-000000000046"),
 
 struct Interface {
     Guid iid;
-    std::vector<std::string_view> methods; // after those of the base interface
+    std::span<const std::string_view> methods; // after those of the base interface
     bool plain{};                          // the base is IUnknown, not IInspectable
 };
 struct Class {
     std::u16string_view name;
-    std::vector<Interface> instance;
+    std::span<const Interface> instance;
 };
-const std::vector<Class>& classes() {
-    static const std::vector<Class> list{
-        {u"Windows.UI.ViewManagement.UISettings",{
-            {guid("85361600-1c63-4627-bcb1-3a89e0bc9c55"),{
-                "HandPreference","CursorSize","ScrollBarSize","ScrollBarArrowSize","ScrollBarThumbBoxSize",
-                "MessageDuration","AnimationsEnabled","CaretBrowsingEnabled","CaretBlinkRate","CaretWidth",
-                "DoubleClickTime","MouseHoverTime","UIElementColor"}},
-            {guid("bad82401-2721-44f9-bb91-2bb228be442f"),{"TextScaleFactor","AddHandler","RemoveHandler"}},
-            {guid("03021be4-5254-4781-8194-5168f7d06d7b"),{"GetColorValue","AddHandler","RemoveHandler"}},
-            {guid("52bb3002-919b-4d6b-9b78-8dd66ff4b93b"),{"AdvancedEffectsEnabled","AddHandler","RemoveHandler"}},
-            {iid_weak_source,{"GetWeakReference"},true},
-        }},
-        {u"Windows.UI.ViewManagement.AccessibilitySettings",{
-            {guid("fe0e8147-c4c0-4562-b962-1327b52ad5b9"),{
-                "HighContrast","HighContrastScheme","AddHandler","RemoveHandler"}},
-            {iid_weak_source,{"GetWeakReference"},true},
-        }},
-    };
-    return list;
-}
+
+constexpr std::string_view settings_methods[]{
+    "HandPreference","CursorSize","ScrollBarSize","ScrollBarArrowSize","ScrollBarThumbBoxSize",
+    "MessageDuration","AnimationsEnabled","CaretBrowsingEnabled","CaretBlinkRate","CaretWidth",
+    "DoubleClickTime","MouseHoverTime","UIElementColor"};
+constexpr std::string_view scale_methods[]{"TextScaleFactor","AddHandler","RemoveHandler"};
+constexpr std::string_view color_methods[]{"GetColorValue","AddHandler","RemoveHandler"};
+constexpr std::string_view effects_methods[]{"AdvancedEffectsEnabled","AddHandler","RemoveHandler"};
+constexpr std::string_view access_methods[]{"HighContrast","HighContrastScheme","AddHandler","RemoveHandler"};
+constexpr std::string_view source_methods[]{"GetWeakReference"}, factory_methods[]{"ActivateInstance"}, weak_methods[]{"Resolve"};
+constexpr Interface settings[]{
+    {guid("85361600-1c63-4627-bcb1-3a89e0bc9c55"),settings_methods},
+    {guid("bad82401-2721-44f9-bb91-2bb228be442f"),scale_methods},
+    {guid("03021be4-5254-4781-8194-5168f7d06d7b"),color_methods},
+    {guid("52bb3002-919b-4d6b-9b78-8dd66ff4b93b"),effects_methods},
+    {iid_weak_source,source_methods,true},
+};
+constexpr Interface accessibility[]{
+    {guid("fe0e8147-c4c0-4562-b962-1327b52ad5b9"),access_methods},
+    {iid_weak_source,source_methods,true},
+};
+constexpr Interface factory_interfaces[]{{iid_factory,factory_methods}}, weak_interfaces[]{{iid_weak,weak_methods,true}};
+constexpr Class classes[]{
+    {u"Windows.UI.ViewManagement.UISettings",settings},
+    {u"Windows.UI.ViewManagement.AccessibilitySettings",accessibility},
+};
 
 enum class Role { Instance, Factory, Weak };
 struct Object {
@@ -81,13 +87,13 @@ struct Object {
     const Class* type{};
     Role role{};
     std::weak_ptr<Object> target; // of a weak reference
-    std::vector<Interface> interfaces;
+    std::span<const Interface> interfaces;
     std::map<Va,Va> handlers; // token -> delegate
 };
 struct Objects {
     std::mutex mutex;
-    std::map<Va,std::shared_ptr<Object>> live; // by interface pointer
-    std::map<std::string,Va> vtables;
+    std::map<Va,std::shared_ptr<Object>> live; // by start of the interface array
+    std::map<Guid,Va> vtables;
     std::map<const Class*,std::shared_ptr<Object>> factories; // one each, never freed
     Va next_token = 1;
 };
@@ -121,18 +127,21 @@ std::span<const CoreOps::Entry> CoreOps::winrt() {
     static constexpr auto self = [](Context& x) -> std::shared_ptr<Object> {
         auto& s = state(x);
         std::lock_guard lock(s.mutex);
-        const auto it = s.live.find(x.arg(0));
-        return it == s.live.end() ? nullptr : it->second;
+        const auto address = x.arg(0);
+        auto it = s.live.upper_bound(address);
+        if (it == s.live.begin()) return nullptr;
+        const auto& object = (--it)->second;
+        const auto offset = address-object->base;
+        return offset%8 || offset/8 >= object->interfaces.size() ? nullptr : object;
     };
     static constexpr auto vtable = [](Context& x, const Interface& type) -> Va {
-        std::string id = type.plain ? "unknown|" : "";
-        for (auto method : type.methods) id += std::string(method)+'|';
         auto& s = state(x);
         {
             std::lock_guard lock(s.mutex);
-            if (const auto it = s.vtables.find(id); it != s.vtables.end()) return it->second;
+            if (const auto it = s.vtables.find(type.iid); it != s.vtables.end()) return it->second;
         }
         std::vector<Va> slots;
+        slots.reserve((type.plain ? 3 : 6)+type.methods.size());
         for (std::string_view method : {"QueryInterface","AddRef","Release"}) slots.push_back(x.r.register_service(L,method,false));
         if (!type.plain)
             for (std::string_view method : {"GetIids","GetRuntimeClassName","GetTrustLevel"})
@@ -141,25 +150,31 @@ std::span<const CoreOps::Entry> CoreOps::winrt() {
         const auto table = x.r.vm_.allocate(8*slots.size(),true);
         if (!table) return 0;
         x.m.write(table,slots.data(),8*slots.size());
-        std::lock_guard lock(s.mutex);
-        return s.vtables.emplace(std::move(id),table).first->second;
+        Va published;
+        {
+            std::lock_guard lock(s.mutex);
+            published = s.vtables.emplace(type.iid,table).first->second;
+        }
+        if (published != table) x.r.vm_.release(table);
+        return published;
     };
     static constexpr auto create = [](Context& x, const Class& type, Role role) -> std::shared_ptr<Object> {
         auto object = std::make_shared<Object>();
         object->type = &type;
         object->role = role;
-        object->interfaces = role == Role::Factory ? std::vector<Interface>{{iid_factory,{"ActivateInstance"}}} :
-            role == Role::Weak ? std::vector<Interface>{{iid_weak,{"Resolve"},true}} : type.instance;
+        object->interfaces = type.instance;
+        if (role == Role::Factory) object->interfaces = factory_interfaces;
+        if (role == Role::Weak) object->interfaces = weak_interfaces;
         object->base = x.r.vm_.allocate(8*object->interfaces.size(),true);
         if (!object->base) return nullptr;
         for (std::size_t i = 0; i < object->interfaces.size(); ++i) {
             const auto table = vtable(x,object->interfaces[i]);
-            if (!table) return nullptr;
+            if (!table) { x.r.vm_.release(object->base); return nullptr; }
             x.m.write<Va>(object->base+8*i,table);
         }
         auto& s = state(x);
         std::lock_guard lock(s.mutex);
-        for (std::size_t i = 0; i < object->interfaces.size(); ++i) s.live.emplace(object->base+8*i,object);
+        s.live.emplace(object->base,object);
         return object;
     };
     static constexpr auto query = [](Context& x, Object& object, Va iid, Va output) -> Va {
@@ -185,7 +200,7 @@ std::span<const CoreOps::Entry> CoreOps::winrt() {
         {
             std::lock_guard lock(s.mutex);
             if (--object->refs) return object->refs;
-            for (std::size_t i = 0; i < object->interfaces.size(); ++i) s.live.erase(object->base+8*i);
+            s.live.erase(object->base);
             handlers.swap(object->handlers);
         }
         for (const auto [token,delegate] : handlers) x.c.callback(x.m.read<Va>(x.m.read<Va>(delegate)+16),std::array<Va,1>{delegate});
@@ -200,7 +215,7 @@ std::span<const CoreOps::Entry> CoreOps::winrt() {
         if (name.empty()) return e_invalidarg;
         const auto scratch = CoreOps::scratch(x,16);
         if (const auto status = Dword(invoke(x,O,"CoGetApartmentType",{scratch.address,scratch.address+4}))) return status;
-        for (const auto& type : classes()) {
+        for (const auto& type : classes) {
             if (type.name != name) continue;
             if (!factory) {
                 const auto object = create(x,type,Role::Instance);
@@ -215,10 +230,13 @@ std::span<const CoreOps::Entry> CoreOps::winrt() {
                 if (const auto it = s.factories.find(&type); it != s.factories.end()) shared = it->second;
             }
             if (!shared) {
-                shared = create(x,type,Role::Factory);
-                if (!shared) return e_outofmemory;
-                std::lock_guard lock(s.mutex);
-                shared = s.factories.emplace(&type,shared).first->second;
+                const auto created = create(x,type,Role::Factory);
+                if (!created) return e_outofmemory;
+                {
+                    std::lock_guard lock(s.mutex);
+                    shared = s.factories.emplace(&type,created).first->second;
+                }
+                if (shared != created) drop(x,created);
             }
             return query(x,*shared,x.arg(1),output);
         }

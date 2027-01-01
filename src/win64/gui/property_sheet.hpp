@@ -579,7 +579,7 @@ private:
         }
     }
 
-    std::optional<Va> command(Host& h, Va w, Va l) {
+    std::optional<Va> command(Host& h, Va w, Va) {
         constexpr Word ids[]{back, next, finish, ok, apply_button, cancel, help_button};
         const Word id = Word(w & 0xffff), code = Word(w >> 16) & 0xffff;
         for (int i = 0; i < int(std::size(ids)); ++i)

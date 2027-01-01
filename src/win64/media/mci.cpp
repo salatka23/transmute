@@ -167,15 +167,20 @@ void send_sound(Context& x, Device& d, std::int64_t to) {
     const auto first = index(d.sent), last = index(to);
     d.sent = to;
     if (first >= last) return;
-    std::vector<Frame> pcm(s.pcm.begin() + first, s.pcm.begin() + last);
-    if (d.muted || d.volume != 1000 || d.sides[0] != 1000 || d.sides[1] != 1000) {
-        const auto left = d.muted ? 0 : d.volume * d.sides[0] / 1000, right = d.muted ? 0 : d.volume * d.sides[1] / 1000;
-        for (auto& f : pcm) {
-            f.left = std::int16_t(f.left * int(left) / 1000);
-            f.right = std::int16_t(f.right * int(right) / 1000);
+    auto& output = x.core.state<AudioOutput>();
+    auto pcm = std::span(s.pcm).subspan(first, last - first);
+    if (!d.muted && d.volume == 1000 && d.sides[0] == 1000 && d.sides[1] == 1000) return output.play(pcm);
+    const auto left = d.muted ? 0 : d.volume * d.sides[0] / 1000, right = d.muted ? 0 : d.volume * d.sides[1] / 1000;
+    std::array<Frame,1024> scaled;
+    while (!pcm.empty()) {
+        const auto count = std::min(pcm.size(), scaled.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            scaled[i].left = std::int16_t(pcm[i].left * int(left) / 1000);
+            scaled[i].right = std::int16_t(pcm[i].right * int(right) / 1000);
         }
+        output.play(std::span(scaled).first(count));
+        pcm = pcm.subspan(count);
     }
-    x.core.state<AudioOutput>().play(pcm);
 }
 
 Rect placed(Context& x, const Device& d) {

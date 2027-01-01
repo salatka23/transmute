@@ -3,9 +3,20 @@
 #include "win64/abi/call.hpp"
 
 #include <array>
+#include <cstring>
 
 namespace transmute::win64 {
 namespace {
+
+const std::byte* direct_read(const Memory& memory, Va address, Va size) noexcept {
+    if (memory.ordered()) return nullptr;
+    const auto view = memory.flat();
+    if (!view.base || !size || address >= flat_span || size > flat_span - address) return nullptr;
+    const auto last = (address + size - 1) / page_size;
+    for (auto page = address / page_size; page <= last; ++page)
+        if ((__atomic_load_n(&view.table[page], __ATOMIC_RELAXED) & fast_read) != fast_read) return nullptr;
+    return view.base + address;
+}
 using Word=std::uint32_t;
 constexpr Word bad_memory=0xc0000005,bad_handle=0xc0000008,invalid=0xc000000d,
     denied=0xc0000022,bad_name=0xc0000033,missing=0xc0000034,collision=0xc0000035,
@@ -83,16 +94,21 @@ NtObjectName nt_object_name(const Memory& memory,Va address) {
     struct Object { Word length,pad; Va root,name; Word flags,pad2; Va security,qos; };
     struct Unicode { std::uint16_t size,capacity; Word pad; Va text; };
     static_assert(sizeof(Object)==48 && sizeof(Unicode)==16);
-    const auto object=memory.read<Object>(address);
+    Object object{};
+    if (const auto* p = direct_read(memory,address,sizeof(Object))) std::memcpy(&object,p,sizeof(Object));
+    else object=memory.read<Object>(address);
     if (object.length!=48) throw Status{invalid};
     if (object.flags & 0x200) throw Status{denied}; // OBJ_KERNEL_HANDLE
     if (object.flags & ~0x1d42u) throw Status{unsupported};
     if (object.security || object.qos) throw Status{unsupported};
     if (!object.name) throw Status{bad_name};
-    const auto text=memory.read<Unicode>(object.name);
+    Unicode text{};
+    if (const auto* p = direct_read(memory,object.name,sizeof(Unicode))) std::memcpy(&text,p,sizeof(Unicode));
+    else text=memory.read<Unicode>(object.name);
     if (!text.size || (text.size & 1) || text.size>text.capacity) throw Status{bad_name};
     std::u16string name(text.size/2,u'\0');
-    memory.read(text.text,name.data(),text.size);
+    if (const auto* p = direct_read(memory,text.text,text.size)) std::memcpy(name.data(),p,text.size);
+    else memory.read(text.text,name.data(),text.size);
     if (name.find(u'\0')!=name.npos) throw Status{bad_name};
     return {object.root,std::move(name),bool(object.flags & 2)};
 }
@@ -166,7 +182,9 @@ Va nt_open_call(Files& files,std::string_view name,Call& c,Word access,
         }
         const auto information=!file->existed() ? created : native.supersede ? superseded :
             disposition>=4 ? overwritten : opened;
-        OpenFile entry{file,files.final_name(*file)};
+        // Absolute NT opens already canonicalized object.path to C:\...; only
+        // root-relative opens need files.final_name() to recover the full path.
+        OpenFile entry{file,object.root ? files.final_name(*file) : std::move(object.path)};
         entry.mode=options & 0x3e;
         entry.access=access;
         entry.handle_flags=object.inherit;

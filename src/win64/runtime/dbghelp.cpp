@@ -10,7 +10,7 @@
 #include <atomic>
 #include <mutex>
 #include <optional>
-#include <set>
+#include <vector>
 
 namespace transmute::win64 {
 namespace {
@@ -19,13 +19,13 @@ using Dword = std::uint32_t;
 using Context = CoreOps::Context;
 using Handler = CoreOps::Handler;
 using Entry = CoreOps::Entry;
-constexpr std::string_view D = "dbghelp.dll", K = "kernel32.dll", N = "ntdll.dll";
+constexpr std::string_view D = "dbghelp.dll", N = "ntdll.dll";
 constexpr unsigned invalid_handle = 6, invalid_parameter = 87, module_not_found = 126, invalid_address = 487;
 constexpr Dword undecorate_option = 2, export_symbols = 4;
 
 struct Session {
     std::mutex mutex;
-    std::set<Va> initialized;
+    std::vector<Va> initialized;
     std::atomic<Dword> options{undecorate_option};
 };
 Session& session(Context& x) { return CoreOps::state<Session>(x,"dbghelp"); }
@@ -33,7 +33,7 @@ Session& session(Context& x) { return CoreOps::state<Session>(x,"dbghelp"); }
 bool initialized(Context& x) {
     auto& state = session(x);
     std::lock_guard lock(state.mutex);
-    if (state.initialized.contains(x.arg(0))) return true;
+    if (std::ranges::find(state.initialized,x.arg(0)) != state.initialized.end()) return true;
     x.c.error(invalid_handle);
     return false;
 }
@@ -41,18 +41,20 @@ bool initialized(Context& x) {
 // The qualified name of a simple decorated symbol: ?method@Class@space@@...
 // Templates, operators and special names stay decorated, as names the
 // undecorator rejects do.
-std::string qualified_name(const std::string& symbol) {
-    if (!symbol.starts_with('?') || symbol.starts_with("??")) return symbol;
+std::string qualified_name(std::string_view symbol) {
+    if (!symbol.starts_with('?') || symbol.starts_with("??")) return std::string(symbol);
     const auto end = symbol.find("@@");
-    if (end == symbol.npos) return symbol;
+    if (end == symbol.npos) return std::string(symbol);
     std::string name;
+    name.reserve(end + 16);
     std::size_t last = end;
     while (last > 0) {
         const auto separator = symbol.rfind('@',last-1);
         const auto start = separator == symbol.npos ? 1 : separator+1;
         const auto part = symbol.substr(start,last-start);
-        if (part.empty() || (part[0] >= '0' && part[0] <= '9') || part[0] == '?') return symbol;
-        name += (name.empty() ? "" : "::") + part;
+        if (part.empty() || (part[0] >= '0' && part[0] <= '9') || part[0] == '?') return std::string(symbol);
+        if (!name.empty()) name += "::";
+        name += part;
         if (start == 1) break;
         last = separator;
     }
@@ -69,6 +71,13 @@ struct Symbol { Va address{}, module{}; std::string name; };
 } // namespace
 
 struct DebugHelp {
+    static std::optional<Va> base_of(Context& x, Va address) {
+        std::lock_guard lock(x.r.modules_mutex_);
+        for (const auto& [base,module] : x.r.modules_)
+            if (module.image && address >= base && address-base < module.image->size())
+                return base;
+        return std::nullopt;
+    }
     static std::optional<Image> image(Context& x, Va address) {
         std::lock_guard lock(x.r.modules_mutex_);
         for (const auto& [base,module] : x.r.modules_)
@@ -76,12 +85,13 @@ struct DebugHelp {
                 return Image{base,module.image->size(),module.path};
         return std::nullopt;
     }
-    // The loaded image with the lowest base at or above `from`.
-    static std::optional<Image> next_image(Context& x, Va from) {
+    static std::vector<Image> all_images(Context& x) {
         std::lock_guard lock(x.r.modules_mutex_);
-        for (auto it = x.r.modules_.lower_bound(from); it != x.r.modules_.end(); ++it)
-            if (it->second.image) return Image{it->first,it->second.image->size(),it->second.path};
-        return std::nullopt;
+        std::vector<Image> out;
+        out.reserve(x.r.modules_.size());
+        for (const auto& [base,module] : x.r.modules_)
+            if (module.image) out.push_back(Image{base,module.image->size(),module.path});
+        return out;
     }
     static std::optional<Symbol> nearest(Context& x, Va address) {
         std::lock_guard lock(x.r.modules_mutex_);
@@ -98,21 +108,22 @@ struct DebugHelp {
     }
     static std::optional<Symbol> named(Context& x, std::string_view name) {
         const auto bang = name.find('!');
-        std::string module_name(bang == name.npos ? "" : name.substr(0,bang));
+        const auto wide_mod = bang == name.npos ? std::u16string{} : service::widen(name.substr(0,bang));
         if (bang != name.npos) name.remove_prefix(bang+1);
         std::lock_guard lock(x.r.modules_mutex_);
         for (const auto& [base,module] : x.r.modules_) {
             if (!module.image) continue;
-            if (!module_name.empty() && !service::same(stem(module.path),service::widen(module_name))) continue;
+            if (!wide_mod.empty() && !service::same(stem(module.path),wide_mod)) continue;
             for (const auto& item : module.image->exports())
                 if (item.rva && item.name == name) return Symbol{base+item.rva,base,item.name};
         }
         return std::nullopt;
     }
-    static std::u16string stem(const std::u16string& path) {
+    static std::u16string_view stem(std::u16string_view path) {
         const auto slash = path.find_last_of(u"\\/");
-        auto name = path.substr(slash == path.npos ? 0 : slash+1);
-        return name.substr(0,name.rfind(u'.'));
+        const auto name = slash == path.npos ? path : path.substr(slash+1);
+        const auto dot = name.rfind(u'.');
+        return dot == name.npos ? name : name.substr(0,dot);
     }
 };
 
@@ -120,7 +131,12 @@ namespace {
 
 // SYMBOL_INFO: MaxNameLen counts characters including the terminator.
 void write_symbol(Context& x, Va info, const Symbol& symbol, bool wide) {
-    const auto name = session(x).options & undecorate_option ? qualified_name(symbol.name) : symbol.name;
+    std::string undecorated;
+    std::string_view name = symbol.name;
+    if (session(x).options & undecorate_option) {
+        undecorated = qualified_name(symbol.name);
+        name = undecorated;
+    }
     const auto capacity = x.m.read<Dword>(info+80);
     x.m.write<Dword>(info+4,0);
     x.m.write<Dword>(info+28,0);
@@ -131,19 +147,25 @@ void write_symbol(Context& x, Va info, const Symbol& symbol, bool wide) {
     x.m.write<Dword>(info+72,10); // SymTagPublicSymbol
     x.m.write<Dword>(info+76,static_cast<Dword>(name.size()));
     if (!capacity) return;
-    const auto shown = name.substr(0,capacity-1);
-    for (std::size_t i = 0; i <= shown.size(); ++i) {
-        const char ch = i < shown.size() ? shown[i] : '\0';
-        if (wide) x.m.write<char16_t>(info+84+2*i,static_cast<unsigned char>(ch));
-        else x.m.write<char>(info+84+i,ch);
+    const auto len = std::min<std::size_t>(name.size(),capacity-1);
+    if (!wide) {
+        if (len) x.m.write(info+84,name.data(),len);
+        x.m.write<char>(info+84+len,'\0');
+        return;
     }
+    std::array<char16_t,256> small_buf;
+    std::u16string heap_buf;
+    char16_t* dst = len+1 <= small_buf.size() ? small_buf.data() : (heap_buf.resize(len+1), heap_buf.data());
+    for (std::size_t i = 0; i < len; ++i) dst[i] = static_cast<unsigned char>(name[i]);
+    dst[len] = u'\0';
+    x.m.write(info+84,dst,(len+1)*2);
 }
 template<bool Wide> Va symbol_from_address(Context& x) {
     // (process, address, displacement*, SYMBOL_INFO*)
     if (!initialized(x)) return 0;
     if (!x.arg(3)) return x.fail(invalid_parameter);
     const auto symbol = DebugHelp::nearest(x,x.arg(1));
-    if (!symbol) return x.fail(DebugHelp::image(x,x.arg(1)) ? invalid_address : module_not_found);
+    if (!symbol) return x.fail(DebugHelp::base_of(x,x.arg(1)) ? invalid_address : module_not_found);
     if (x.arg(2)) x.m.write<Va>(x.arg(2),x.arg(1)-symbol->address);
     write_symbol(x,x.arg(3),*symbol,Wide);
     return 1;
@@ -164,14 +186,20 @@ Va old_symbol(Context& x) {
     if (!symbol) return x.fail(module_not_found);
     if (x.arg(2)) x.m.write<Va>(x.arg(2),x.arg(1)-symbol->address);
     const auto info = x.arg(3);
-    const auto name = session(x).options & undecorate_option ? qualified_name(symbol->name) : symbol->name;
+    std::string undecorated;
+    std::string_view name = symbol->name;
+    if (session(x).options & undecorate_option) {
+        undecorated = qualified_name(symbol->name);
+        name = undecorated;
+    }
     const auto capacity = x.m.read<Dword>(info+24);
     x.m.write<Va>(info+8,symbol->address);
     x.m.write<Dword>(info+16,0);
     x.m.write<Dword>(info+20,0x200);
     if (capacity) {
-        const auto shown = name.substr(0,capacity-1);
-        x.m.write(info+28,shown.c_str(),shown.size()+1);
+        const auto len = std::min<std::size_t>(name.size(),capacity-1);
+        if (len) x.m.write(info+28,name.data(),len);
+        x.m.write<char>(info+28+len,'\0');
     }
     return 1;
 }
@@ -203,7 +231,8 @@ template<bool Wide> Va module_info(Context& x) {
 Va initialize(Context& x) {
     auto& state = session(x);
     std::lock_guard lock(state.mutex);
-    if (!state.initialized.insert(x.arg(0)).second) return x.fail(invalid_parameter);
+    if (std::ranges::find(state.initialized,x.arg(0)) != state.initialized.end()) return x.fail(invalid_parameter);
+    state.initialized.push_back(x.arg(0));
     return 1;
 }
 Va no_line(Context& x) { return initialized(x) ? x.fail(invalid_address) : 0; }
@@ -243,7 +272,7 @@ Va stack_walk(Context& x) {
     if (!(x.m.rights(stack) & Read)) return 0;
     const auto copy = CoreOps::scratch(x,context_size+16);
     const auto next = (copy.address+15) & ~Va{15};
-    std::vector<std::uint8_t> bytes(context_size);
+    std::array<std::uint8_t,context_size> bytes;
     x.m.read(context,bytes.data(),bytes.size());
     x.m.write(next,bytes.data(),bytes.size());
     const Va caller = unwind(x,next) ? x.m.read<Va>(next+0xf8) : 0;
@@ -263,13 +292,7 @@ Va stack_walk(Context& x) {
 
 template<bool Wide> Va enumerate_modules(Context& x) {
     // (process, callback(name, base, size, context), context)
-    std::vector<Image> images;
-    for (Va at = 0;;) {
-        const auto next = DebugHelp::next_image(x,at);
-        if (!next) break;
-        images.push_back(*next);
-        at = next->base+1;
-    }
+    const auto images = DebugHelp::all_images(x);
     for (const auto& image : images) {
         const auto name = service::encoded(image.path,Wide);
         const auto memory = CoreOps::scratch(x,name.size());
@@ -286,16 +309,19 @@ std::span<const CoreOps::Entry> CoreOps::dbghelp() {
     static constexpr Handler load_module = [](Context& x) -> Va {
         // Loaded modules are already known; the base names the module.
         if (!initialized(x)) return 0;
-        const auto image = DebugHelp::image(x,x.arg(4));
-        if (!image) return x.fail(module_not_found);
-        return image->base;
+        const auto base = DebugHelp::base_of(x,x.arg(4));
+        if (!base) return x.fail(module_not_found);
+        return *base;
     };
     static constexpr Entry entries[]{
         {D,"SymInitialize",initialize},{D,"SymInitializeW",initialize},
         {D,"SymCleanup",[](Context& x) -> Va {
             auto& state = session(x);
             std::lock_guard lock(state.mutex);
-            return state.initialized.erase(x.arg(0)) ? 1 : x.fail(invalid_handle);
+            const auto it = std::ranges::find(state.initialized,x.arg(0));
+            if (it == state.initialized.end()) return x.fail(invalid_handle);
+            state.initialized.erase(it);
+            return 1;
         }},
         {D,"SymSetOptions",[](Context& x) -> Va { return session(x).options = x.arg32(0); }},
         {D,"SymGetOptions",[](Context& x) -> Va { return session(x).options; }},
@@ -308,8 +334,8 @@ std::span<const CoreOps::Entry> CoreOps::dbghelp() {
         {D,"SymGetLineFromAddr64",no_line},{D,"SymGetLineFromAddrW64",no_line},
         {D,"SymGetModuleInfo64",module_info<false>},{D,"SymGetModuleInfoW64",module_info<true>},
         {D,"SymGetModuleBase64",[](Context& x) -> Va {
-            const auto image = DebugHelp::image(x,x.arg(1));
-            return image ? image->base : x.fail(module_not_found);
+            const auto base = DebugHelp::base_of(x,x.arg(1));
+            return base ? *base : x.fail(module_not_found);
         }},
         {D,"SymFunctionTableAccess64",[](Context& x) -> Va {
             const auto out = scratch(x,16);

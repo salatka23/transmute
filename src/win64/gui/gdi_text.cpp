@@ -270,13 +270,16 @@ Choice choose(const Font& f) {
     if (!bare.empty() && pick(bare, !name.starts_with(u'@'))) { /* a real face */ }
     else if (const auto other = faces::substitute(bare); !other.empty() && pick(other, false)) { /* keeps the requested name */ }
     else {
-        // Fonts of Windows itself that the host's interface fonts replace.
-        static const std::map<std::u16string, int> own{ // 1 fixed, 2 bold, 4 bitmap
-            {u"segoe ui", 0}, {u"segoe ui variable", 0}, {u"segoe ui variable text", 0}, {u"segoe ui variable display", 0},
-            {u"system", 6}, {u"fixedsys", 5}, {u"terminal", 5}, {u"consolas", 1}, {u"lucida console", 1},
-            {u"cascadia mono", 1}, {u"cascadia code", 1}, {u"monospace", 1}};
-        const auto it = own.find(fold_case(bare));
-        if (it != own.end() && !key.symbol) {
+        // Fonts of Windows itself that the host's interface fonts replace (sorted).
+        constexpr std::pair<std::u16string_view, int> own[]{ // 1 fixed, 2 bold, 4 bitmap
+            {u"cascadia code", 1}, {u"cascadia mono", 1}, {u"consolas", 1}, {u"fixedsys", 5},
+            {u"lucida console", 1}, {u"monospace", 1}, {u"segoe ui", 0}, {u"segoe ui variable", 0},
+            {u"segoe ui variable display", 0}, {u"segoe ui variable text", 0}, {u"system", 6},
+            {u"terminal", 5}};
+        const auto folded = fold_case(bare);
+        const auto it = std::ranges::lower_bound(own, std::u16string_view(folded), {},
+                                                 &std::pair<std::u16string_view, int>::first);
+        if (it != std::end(own) && it->first == folded && !key.symbol) {
             out.mono = it->second & 1;
             out.bold = it->second & 2;
             out.bitmap = it->second & 4;
@@ -287,7 +290,7 @@ Choice choose(const Font& f) {
             if (!pick(family, !key.light || bare.empty())) out.mono = fixed();
         }
     }
-    if (cache.size() > 4096) cache.clear();
+    if (cache.size() >= 2048) cache.clear();
     return cache[key] = out;
 }
 
@@ -297,8 +300,8 @@ offscreen::Style style(const Font& f) {
     s.height = f.attr.height == INT_MIN || std::abs(f.attr.height) > 0x3fff ? -1 : f.attr.height;
     s.weight = choice.bold ? 700 : f.attr.weight;
     // The smallest bitmap of these families is a cell of 13 pixels.
-    static const std::set<std::u16string> small{u"ms sans serif", u"ms serif", u"courier"};
-    const bool raster = small.contains(fold_case(family(f)));
+    const auto folded = fold_case(family(f));
+    const bool raster = folded == u"ms sans serif" || folded == u"ms serif" || folded == u"courier";
     if (s.height > 0 && s.height < 13 && raster) s.height = 13;
     s.mono = choice.mono;
     s.italic = f.attr.italic;
@@ -1144,27 +1147,37 @@ Va glyph_outline(Call& c, const Font& font, const Frame& f, bool wide) {
     return data.size();
 }
 
-const std::vector<std::pair<char16_t, char16_t>>& coverage(const Frame& f) {
-    static std::map<std::pair<unsigned, bool>, std::vector<std::pair<char16_t, char16_t>>> host;
-    static std::map<const faces::Face*, std::pair<faces::FacePtr, std::vector<std::pair<char16_t, char16_t>>>> known;
+using CoverageRanges = std::shared_ptr<const std::vector<std::pair<char16_t, char16_t>>>;
+
+CoverageRanges coverage(const Frame& f) {
+    static std::mutex lock;
+    static std::map<std::pair<unsigned, bool>, CoverageRanges> host;
+    static std::map<const faces::Face*, std::pair<faces::FacePtr, CoverageRanges>> known;
+    static std::uint64_t seen{};
     if (const auto& face = f.face->face) {
-        if (known.size() > 64) known.clear();
-        auto& entry = known[face.get()];
-        if (!entry.first) {
-            entry.first = face;
-            for (auto [low, high] : sfnt::coverage(face->table(sfnt::tag("cmap"))))
-                if (low <= 0xffff) entry.second.push_back({char16_t(low), char16_t(std::min(high, 0xffffu))});
-        }
-        return entry.second;
+        std::scoped_lock hold(lock);
+        if (const auto now = faces::generation(); now != seen) { known.clear(); seen = now; }
+        if (auto it = known.find(face.get()); it != known.end() && it->second.first == face) return it->second.second;
+        auto ranges = std::make_shared<std::vector<std::pair<char16_t, char16_t>>>();
+        for (auto [low, high] : sfnt::coverage(face->table(sfnt::tag("cmap"))))
+            if (low <= 0xffff) ranges->push_back({char16_t(low), char16_t(std::min(high, 0xffffu))});
+        if (known.size() >= 128) known.clear();
+        known[face.get()] = {face, ranges};
+        return ranges;
     }
-    auto& ranges = host[{f.style.weight >= 600, f.style.mono}];
-    if (!ranges.empty()) return ranges;
+    const std::pair<unsigned, bool> key{f.style.weight >= 600, f.style.mono};
+    {
+        std::scoped_lock hold(lock);
+        if (auto it = host.find(key); it != host.end()) return it->second;
+    }
+    auto ranges = std::make_shared<std::vector<std::pair<char16_t, char16_t>>>();
     for (char32_t ch = 0x20; ch < 0xfffe; ++ch) {
         if ((ch >= 0xd800 && ch < 0xe000) || !f.face->glyph(ch).id) continue;
-        if (!ranges.empty() && ranges.back().second + 1 == int(ch)) ranges.back().second = char16_t(ch);
-        else ranges.push_back({char16_t(ch), char16_t(ch)});
+        if (!ranges->empty() && ranges->back().second + 1 == int(ch)) ranges->back().second = char16_t(ch);
+        else ranges->push_back({char16_t(ch), char16_t(ch)});
     }
-    return ranges;
+    std::scoped_lock hold(lock);
+    return host.try_emplace(key, std::move(ranges)).first->second;
 }
 
 struct Kern { Short first, second; int amount; };
@@ -1175,14 +1188,19 @@ std::vector<Kern> kerning(const Frame& f) {
     if (!face) return out;
     const auto pairs = sfnt::kerning(face->table(sfnt::tag("kern")));
     if (pairs.empty()) return out;
-    std::map<unsigned, std::vector<Short>> codes; // the characters of each glyph
-    for (auto [low, high] : coverage(f))
-        for (unsigned ch = low; ch <= high; ++ch) codes[f.face->glyph(ch).id].push_back(Short(ch));
+    const auto ranges = coverage(f);
+    std::vector<std::pair<unsigned, Short>> codes; // (glyph id, char code)
+    for (auto [low, high] : *ranges)
+        for (unsigned ch = low; ch <= high; ++ch) codes.emplace_back(f.face->glyph(ch).id, Short(ch));
+    std::ranges::stable_sort(codes, {}, &std::pair<unsigned, Short>::first);
+    auto range_of = [&](unsigned glyph) {
+        return std::ranges::equal_range(codes, glyph, {}, &std::pair<unsigned, Short>::first);
+    };
     for (const auto& p : pairs) {
-        const auto a = codes.find(p.left), b = codes.find(p.right);
-        if (a == codes.end() || b == codes.end()) continue;
+        const auto a = range_of(p.left), b = range_of(p.right);
+        if (a.empty() || b.empty()) continue;
         const int amount = f.across(double(p.amount) * f.face->em * f.face->stretch / face->units);
-        for (auto x : a->second) for (auto y : b->second) out.push_back({x, y, amount});
+        for (const auto& [ga, x] : a) for (const auto& [gb, y] : b) out.push_back({x, y, amount});
     }
     return out;
 }
@@ -1190,18 +1208,20 @@ std::vector<Kern> kerning(const Frame& f) {
 } // namespace
 
 bool text_query(std::string_view name) {
-    static const std::set<std::string_view> names{
-        "GetTextMetricsW", "GetTextMetricsA", "GetOutlineTextMetricsW", "GetOutlineTextMetricsA",
-        "GetTextExtentPointW", "GetTextExtentPointA", "GetTextExtentPoint32W", "GetTextExtentPoint32A",
-        "GetTextExtentExPointW", "GetTextExtentExPointA", "GetTextExtentPointI", "GetTextExtentExPointI",
-        "GetCharWidthW", "GetCharWidthA", "GetCharWidth32W", "GetCharWidth32A", "GetCharWidthFloatW",
-        "GetCharWidthFloatA", "GetCharWidthI", "GetCharABCWidthsW", "GetCharABCWidthsA", "GetCharABCWidthsFloatW",
-        "GetCharABCWidthsFloatA", "GetCharABCWidthsI", "GetGlyphOutlineW", "GetGlyphOutlineA", "GetGlyphOutline",
-        "GetFontData", "GetCharacterPlacementW", "GetCharacterPlacementA", "GetTextCharsetInfo", "GetTextCharset",
-        "GetFontLanguageInfo", "GetFontUnicodeRanges", "GetKerningPairsW", "GetKerningPairsA", "GetKerningPairs",
-        "GetGlyphIndicesW", "GetGlyphIndicesA", "GetTextFaceW", "GetTextFaceA", "GetTextCharacterExtra",
-        "SetTextCharacterExtra", "SetTextJustification", "GdiGetCodePage", "GdiGetCharDimensions"};
-    return names.contains(name);
+    constexpr std::string_view names[]{
+        "GdiGetCharDimensions", "GdiGetCodePage", "GetCharABCWidthsA", "GetCharABCWidthsFloatA",
+        "GetCharABCWidthsFloatW", "GetCharABCWidthsI", "GetCharABCWidthsW", "GetCharWidth32A",
+        "GetCharWidth32W", "GetCharWidthA", "GetCharWidthFloatA", "GetCharWidthFloatW",
+        "GetCharWidthI", "GetCharWidthW", "GetCharacterPlacementA", "GetCharacterPlacementW",
+        "GetFontData", "GetFontLanguageInfo", "GetFontUnicodeRanges", "GetGlyphIndicesA",
+        "GetGlyphIndicesW", "GetGlyphOutline", "GetGlyphOutlineA", "GetGlyphOutlineW",
+        "GetKerningPairs", "GetKerningPairsA", "GetKerningPairsW", "GetOutlineTextMetricsA",
+        "GetOutlineTextMetricsW", "GetTextCharacterExtra", "GetTextCharset", "GetTextCharsetInfo",
+        "GetTextExtentExPointA", "GetTextExtentExPointI", "GetTextExtentExPointW", "GetTextExtentPoint32A",
+        "GetTextExtentPoint32W", "GetTextExtentPointA", "GetTextExtentPointI", "GetTextExtentPointW",
+        "GetTextFaceA", "GetTextFaceW", "GetTextMetricsA", "GetTextMetricsW",
+        "SetTextCharacterExtra", "SetTextJustification"};
+    return std::ranges::binary_search(names, name);
 }
 
 Va query_text(std::string_view name, Call& c, TextTarget& t) {
@@ -1395,7 +1415,8 @@ Va query_text(std::string_view name, Call& c, TextTarget& t) {
     if (name == "GetFontLanguageInfo") return kerning(f).empty() ? 0 : 0x0008; // GCP_USEKERNING
     if (name == "GetFontUnicodeRanges") {
         // GLYPHSET { cbThis, flAccel, cGlyphsSupported, cRanges, WCRANGE ranges[] }
-        const auto& ranges = coverage(f);
+        const auto ranges_ptr = coverage(f);
+        const auto& ranges = *ranges_ptr;
         const Va size = 16 + 4 * std::max<std::size_t>(1, ranges.size());
         if (!c.arg(1)) return size;
         Word total = 0;

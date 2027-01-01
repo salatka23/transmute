@@ -22,22 +22,27 @@ constexpr Dword no_file = 0xffffffff;
 
 int metric(Context& x, unsigned index) { return int(CoreOps::invoke(x,U,"GetSystemMetrics",{index})); }
 
+// One image of a group or of an icon file.
+struct Image {
+    int width{}, height{}, depth{};
+    Dword size{}, where{}; // a resource identifier or a file offset
+    std::array<std::uint8_t,4> hotspot{}; // cursor hotspot bytes from ICONDIRENTRY
+};
+
 // The icons of one file, in the order that defines their index.
+// For .ico/.cur files only the directory is read up front; the selected
+// image payload is loaded on demand to avoid reading unused resolutions.
 struct Source {
     enum class Kind { Missing, None, Shell, Module, File } kind = Kind::Missing;
     std::u16string path;
     Va module{};
     std::vector<ResourceApi::Listed> groups;
-    Bytes data; // of an .ico or .cur file
+    std::shared_ptr<File> file;
+    std::vector<Image> file_images;
+    bool file_is_icon{true};
     std::size_t count() const {
         return kind == Kind::Shell ? std::size_t(shell_images::count) : kind == Kind::Module ? groups.size() : kind == Kind::File;
     }
-};
-
-// One image of a group or of an icon file.
-struct Image {
-    int width{}, height{}, depth{};
-    Dword size{}, where{}; // a resource identifier or a file offset
 };
 
 const Image* best(const std::vector<Image>& images, int width, int height) {
@@ -53,17 +58,22 @@ const Image* best(const std::vector<Image>& images, int width, int height) {
 }
 
 // ICONDIR and GRPICONDIR: reserved, type, count; entries of 16 or 14 bytes.
-std::vector<Image> images(const Bytes& data, bool group) {
+std::vector<Image> images(std::span<const std::uint8_t> data, bool group, std::uint64_t total_size = 0) {
     std::vector<Image> out;
     const auto word = [&](std::size_t at) { return Dword(data[at] | data[at+1] << 8); };
     if (data.size() < 6) return out;
     const std::size_t entry = group ? 14 : 16;
+    const auto limit = total_size ? total_size : std::uint64_t(data.size());
     const auto count = std::min<std::size_t>(word(4),(data.size()-6)/entry);
+    out.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
         const auto at = 6+entry*i;
         Image image{data[at] ? data[at] : 256,data[at+1] ? data[at+1] : 256,int(word(at+6)),word(at+8) | word(at+10) << 16,
-            group ? word(at+12) : word(at+12) | word(at+14) << 16};
-        if (!group && (image.where > data.size() || image.size > data.size()-image.where)) continue;
+            group ? word(at+12) : word(at+12) | word(at+14) << 16, {}};
+        if (!group) {
+            if (image.where > limit || image.size > limit-image.where) continue;
+            std::copy_n(data.data()+at+4,4,image.hotspot.begin());
+        }
         out.push_back(image);
     }
     return out;
@@ -108,15 +118,26 @@ std::span<const CoreOps::Entry> CoreOps::icons() {
         out.path = x.c.wide(found,32768);
         try {
             const auto file = x.r.files_.open(out.path,0x80000000u,7,3);
-            std::array<std::uint8_t,4> head{};
+            std::array<std::uint8_t,6> head{};
             out.kind = Source::Kind::None;
-            if (file->read_at(head.data(),head.size(),0) != head.size()) return out;
+            const auto got = file->read_at(head.data(),head.size(),0);
+            if (got < 4) return out;
             if (!head[0] && !head[1] && (head[2] == 1 || head[2] == 2) && !head[3]) {
                 const auto size = file->size();
-                if (size > 64u << 20) return out;
-                out.data.resize(std::size_t(size));
-                out.data.resize(file->read_at(out.data.data(),out.data.size(),0));
-                if (!images(out.data,false).empty()) out.kind = Source::Kind::File;
+                if (got < 6 || size > 64u << 20) return out;
+                const auto count = std::min<std::size_t>(Dword(head[4] | head[5] << 8),std::size_t((size-6)/16));
+                const std::size_t dir_bytes = 6+16*count;
+                std::array<std::uint8_t,6+16*32> small_dir;
+                Bytes heap_dir;
+                std::uint8_t* dir = dir_bytes <= small_dir.size() ? small_dir.data()
+                                                                  : (heap_dir.resize(dir_bytes), heap_dir.data());
+                const auto n = file->read_at(dir,dir_bytes,0);
+                out.file_images = images({dir,n},false,size);
+                if (!out.file_images.empty()) {
+                    out.file = file;
+                    out.file_is_icon = head[2] == 1;
+                    out.kind = Source::Kind::File;
+                }
                 return out;
             }
             if (head[0] != 'M' || head[1] != 'Z') return out;
@@ -131,14 +152,13 @@ std::span<const CoreOps::Entry> CoreOps::icons() {
         x.m.write(space.address,bytes.data(),bytes.size());
         return invoke(x,U,"CreateIconFromResourceEx",{space.address,bytes.size(),Va(icon),0x30000,Va(Dword(width)),Va(Dword(height)),flags & ~0x10u});
     };
-    static constexpr auto resource = [](Context& x, Va module, Va type, Va name) -> Bytes {
+    // Zero-copy lookup of a PE resource residing in guest memory.
+    static constexpr auto resource_span = [](Context& x, Va module, Va type, Va name) -> std::pair<Va, Dword> {
         const auto entry = invoke(x,K,"FindResourceW",{module,name,type});
-        if (!entry) return {};
-        Bytes out(Dword(invoke(x,K,"SizeofResource",{module,entry})));
+        if (!entry) return {0,0};
+        const auto size = Dword(invoke(x,K,"SizeofResource",{module,entry}));
         const auto data = invoke(x,K,"LockResource",{invoke(x,K,"LoadResource",{module,entry})});
-        if (!data) return {};
-        x.m.read(data,out.data(),out.size());
-        return out;
+        return data && size ? std::pair{data,size} : std::pair<Va,Dword>{0,0};
     };
     struct Extracted { Va icon{}; Dword id{}; };
     // The icon at `index` in the size asked for, 0 for the size it has.
@@ -149,17 +169,14 @@ std::span<const CoreOps::Entry> CoreOps::icons() {
         if (s.kind == Source::Kind::Shell)
             return {x.r.gui_.shell_glyph(shell_images::Glyph(index),w,h),Dword(index+1)};
         if (s.kind == Source::Kind::File) {
-            const auto all = images(s.data,false);
-            const auto* pick = best(all,w,h);
-            const bool icon = s.data[2] == 1;
-            Bytes bytes;
-            // A cursor image in a file has its hotspot in the directory.
-            if (!icon) {
-                const auto at = 6+16*std::size_t(pick-all.data());
-                bytes.insert(bytes.end(),s.data.begin()+std::ptrdiff_t(at+4),s.data.begin()+std::ptrdiff_t(at+8));
-            }
-            const auto from = s.data.begin()+std::ptrdiff_t(pick->where);
-            bytes.insert(bytes.end(),from,from+std::ptrdiff_t(pick->size));
+            const auto* pick = best(s.file_images,w,h);
+            if (!pick) return {};
+            const bool icon = s.file_is_icon;
+            const std::size_t prefix = icon ? 0 : 4;
+            Bytes bytes(prefix+pick->size);
+            if (!icon) std::copy_n(pick->hotspot.begin(),4,bytes.begin());
+            const auto got = pick->size ? s.file->read_at(bytes.data()+prefix,pick->size,pick->where) : 0;
+            if (got != pick->size) return {};
             return {make(x,bytes,icon,width,height,flags),0};
         }
         Va name{};
@@ -170,10 +187,19 @@ std::span<const CoreOps::Entry> CoreOps::icons() {
             x.m.write(space.address,text->c_str(),text->size()*2+2);
             name = space.address;
         } else name = std::get<Dword>(listed);
-        const auto all = images(resource(x,s.module,14,name),true);
+        const auto [grp_addr,grp_size] = resource_span(x,s.module,14,name);
+        if (!grp_addr) return {};
+        std::array<std::uint8_t,6+14*32> small_grp;
+        Bytes heap_grp;
+        std::uint8_t* grp = grp_size <= small_grp.size() ? small_grp.data()
+                                                         : (heap_grp.resize(grp_size), heap_grp.data());
+        x.m.read(grp_addr,grp,grp_size);
+        const auto all = images({grp,grp_size},true);
         const auto* pick = best(all,w,h);
         if (!pick) return {};
-        return {make(x,resource(x,s.module,3,pick->where),true,width,height,flags),pick->where};
+        const auto [icon_addr,icon_size] = resource_span(x,s.module,3,pick->where);
+        if (!icon_addr) return {};
+        return {invoke(x,U,"CreateIconFromResourceEx",{icon_addr,icon_size,1,0x30000,Va(Dword(width)),Va(Dword(height)),flags & ~0x10u}),pick->where};
     };
     // A negative index names a resource identifier.
     static constexpr auto position = [](const Source& s, int index) -> std::size_t {
@@ -407,8 +433,8 @@ Va CoreOps::shell_image_list(Runtime& r, int) {
         "GetItemFlags","Unsupported",
         "Unsupported","GetOriginalSize","Unsupported","Unsupported","Unsupported","Present","Present","Present", // IImageList2
         "Unsupported","Unsupported","Unsupported","Unsupported"};
-    std::vector<Va> slots;
-    for (const auto method : methods) slots.push_back(r.register_service(L,method,false));
+    std::array<Va,std::size(methods)> slots;
+    for (std::size_t i = 0; i < std::size(methods); ++i) slots[i] = r.register_service(L,methods[i],false);
     const auto base = r.vm_.allocate(16+8*slots.size(),true);
     if (!base) return 0;
     r.memory_.write<Va>(base,base+16);

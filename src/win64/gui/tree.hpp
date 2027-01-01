@@ -267,6 +267,11 @@ struct Tree {
             for (auto child : n->children) removed.push_back(nodes.at(child));
         }
         for (auto& n : removed) nodes.erase(n->id);
+        if (nodes.empty()) {
+            if (nodes.bucket_count() > 64) std::unordered_map<Va,Ref>().swap(nodes);
+            if (roots.capacity() > 64) std::vector<Va>().swap(roots);
+            if (visible.capacity() > 64) std::vector<Va>().swap(visible);
+        }
         changed();
         for (auto it=removed.rbegin();it!=removed.rend();++it)
             notice(h,unicode ? -458 : -409,0,*it,nullptr);

@@ -57,19 +57,22 @@ struct Source {
     double advance(CGGlyph g) const { return CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &g, nullptr, 1); }
 };
 
-using Map = std::map<char32_t, CGGlyph>;
+using Map = std::vector<std::pair<char32_t, CGGlyph>>;
 
 Map characters(const Source& s) {
     Map out;
     if (s.face.symbol) {
         // The symbol encoding keeps bytes at U+F000.
+        out.reserve(224);
         for (char32_t ch = 0x20; ch < 0x100; ++ch)
-            if (const auto g = symbol_glyph(s.font, unsigned(ch))) out.emplace(0xf000 + ch, g);
+            if (const auto g = symbol_glyph(s.font, unsigned(ch))) out.emplace_back(0xf000 + ch, g);
         return out;
     }
     for (const auto [first, last] : sfnt::coverage(s.face.table(tag("cmap"))))
         for (char32_t ch = first; ch <= last && ch < 0x110000; ++ch)
-            if (const auto g = s.glyph(ch); g && ch != 0xffff) out.emplace(ch, g);
+            if (const auto g = s.glyph(ch); g && ch != 0xffff) out.emplace_back(ch, g);
+    std::ranges::sort(out, {}, &std::pair<char32_t, CGGlyph>::first);
+    out.erase(std::unique(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first == b.first; }), out.end());
     return out;
 }
 
@@ -128,7 +131,14 @@ Table cmap(const Source& s) {
             before += spans[i].second - spans[i].first + 1;
         }
         four.u16(0);
-        if (arrays) for (const auto [a, b] : spans) for (auto ch = a; ch <= b; ++ch) four.u16(map.at(ch));
+        if (arrays) {
+            std::size_t cursor = 0;
+            for (const auto [a, b] : spans)
+                for (auto ch = a; ch <= b; ++ch) {
+                    while (cursor < map.size() && map[cursor].first < ch) ++cursor;
+                    four.u16(map[cursor].second);
+                }
+        }
     }
     Writer w;
     const bool symbol = s.face.symbol;
@@ -257,13 +267,18 @@ std::vector<std::uint8_t> described_table(const FacePtr& face, std::uint32_t nam
     if (!face || !face->descriptor || maker == std::end(makers)) return {};
     static std::mutex mutex;
     static std::map<std::pair<FacePtr, std::uint32_t>, Table> made;
+    static std::uint64_t seen{};
     std::lock_guard hold(mutex);
-    const auto [it, fresh] = made.try_emplace({face, name_});
-    if (fresh) @autoreleasepool {
+    if (const auto now = generation(); now != seen) { made.clear(); seen = now; }
+    if (const auto it = made.find({face, name_}); it != made.end()) return it->second;
+    Table built;
+    @autoreleasepool {
         const Source source(*face);
-        if (source.font) it->second = maker->make(source);
+        if (source.font) built = maker->make(source);
     }
-    return it->second;
+    if (made.size() >= 256) made.clear();
+    made.emplace(std::pair{face, name_}, built);
+    return built;
 }
 
 } // namespace transmute::win64::offscreen::fonts

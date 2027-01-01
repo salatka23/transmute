@@ -649,19 +649,79 @@ void Pipe::nowait(bool mode) {
 
 namespace {
 
-// Allocate a wakeup fd only when a synchronous transfer would block. A
-// shutdown() would also close endpoints inherited by another guest process.
+// Cache the runner binary path once per process instead of calling
+// _NSGetExecutablePath twice and allocating a buffer on every CreateProcess.
+const std::string& runner_path() {
+    static const std::string* const path = [] {
+        std::uint32_t length{};
+        _NSGetExecutablePath(nullptr, &length);
+        auto* buf = new std::string(length, '\0');
+        if (_NSGetExecutablePath(buf->data(), &length)) {
+            delete buf;
+            throw FileError(2, "cannot locate native runner");
+        }
+        const auto nul = buf->find('\0');
+        if (nul != std::string::npos) buf->resize(nul);
+        return buf;
+    }();
+    return *path;
+}
+
+// Per-thread reusable non-blocking wakeup pipe for synchronous pipe waits.
+// Avoids pipe() + 3x fcntl() + 2x close() syscalls on every blocking transfer.
+struct ThreadWakePipe {
+    int read_fd{-1};
+    int write_fd{-1};
+    ~ThreadWakePipe() {
+        if (read_fd >= 0) close(read_fd);
+        if (write_fd >= 0) close(write_fd);
+    }
+    bool ensure() noexcept {
+        if (read_fd >= 0) return true;
+        int fds[2];
+        if (pipe(fds)) return false;
+        if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) < 0 ||
+            fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0 || fcntl(fds[1], F_SETFL, O_NONBLOCK) < 0 ||
+            fcntl(fds[1], F_SETNOSIGPIPE, 1) < 0) {
+            close(fds[0]);
+            close(fds[1]);
+            return false;
+        }
+        read_fd = fds[0];
+        write_fd = fds[1];
+        return true;
+    }
+    void drain() noexcept {
+        char scratch[64];
+        for (;;) {
+            const auto n = ::read(read_fd, scratch, sizeof scratch);
+            if (n > 0) continue;
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+    }
+};
+
+// Allocate a wakeup fd lazily once per thread when a synchronous transfer
+// would block. A shutdown() would also close endpoints inherited by another
+// guest process.
 void wait_pipe(int descriptor, short events, Cancellation& stop) {
-    auto wake = private_pipe();
-    Cancellation::Wake interrupt(stop,[&] {
-        const char byte{};
-        write_exact(wake[1].value,&byte,1);
-    });
-    pollfd polls[]{{descriptor,events,0},{wake[0].value,POLLIN,0}};
-    int ready;
-    do { ready = poll(polls,2,-1); } while (ready < 0 && errno == EINTR);
+    thread_local ThreadWakePipe wake;
+    if (!wake.ensure()) fail("pipe");
+    std::atomic<bool> signaled{false};
+    pollfd polls[]{{descriptor, events, 0}, {wake.read_fd, POLLIN, 0}};
+    int ready{};
+    {
+        Cancellation::Wake interrupt(stop, [&] {
+            signaled.store(true, std::memory_order_relaxed);
+            const char byte{};
+            while (::write(wake.write_fd, &byte, 1) < 0 && errno == EINTR) {}
+        });
+        do { ready = poll(polls, 2, -1); } while (ready < 0 && errno == EINTR);
+    }
+    if (signaled.load(std::memory_order_relaxed) || polls[1].revents) wake.drain();
     if (ready < 0) fail("wait for synchronous pipe transfer");
-    if (stop.stop_requested() || polls[1].revents) throw FileError(995,"pipe operation interrupted");
+    if (stop.stop_requested() || polls[1].revents) throw FileError(995, "pipe operation interrupted");
 }
 
 } // namespace
@@ -715,10 +775,7 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
                                     std::shared_ptr<Shared> arena, Shared::Ref place,
                                     std::vector<Inherited> handles) {
     check_process_limit();
-    std::uint32_t length{};
-    _NSGetExecutablePath(nullptr, &length);
-    std::vector<char> host(length);
-    if (_NSGetExecutablePath(host.data(), &length)) throw FileError(2, "cannot locate native runner");
+    const auto& host = runner_path();
     auto executable = duplicate(image.descriptor());
     std::array<char, MAXPATHLEN> path{};
     if (fcntl(executable.value, F_GETPATH, path.data())) fail("child image path");
@@ -726,15 +783,20 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     // Spawn only this executable. No shell, PATH search, arbitrary dylib
     // environment or unrelated open descriptors are inherited. The time zone
     // and the limits chosen for a run hold for its whole process tree.
-    std::vector<char*> argv{host.data()};
+    std::vector<char*> argv;
+    argv.reserve(arguments.size() + 3);
+    argv.push_back(const_cast<char*>(host.c_str()));
     for (auto& arg : arguments) argv.push_back(arg.data());
     argv.push_back(path.data());
     argv.push_back(nullptr);
     char marker[] = "TRANSMUTE_WIN64_CHILD=1";
     std::vector<std::string> settings;
+    settings.reserve(3);
     for (const char* name : {"TRANSMUTE_TIME_ZONE","TRANSMUTE_MAX_PROCESSES","TRANSMUTE_COMMIT_LIMIT"})
         if (const char* value = std::getenv(name)) settings.push_back(std::string(name)+"="+value);
-    std::vector<char*> env{marker};
+    std::vector<char*> env;
+    env.reserve(settings.size() + 2);
+    env.push_back(marker);
     for (auto& setting : settings) env.push_back(setting.data());
     env.push_back(nullptr);
     auto status = private_pipe();
@@ -745,7 +807,14 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     SpawnActions launch;
     if (auto err = posix_spawnattr_setflags(&launch.attributes, POSIX_SPAWN_CLOEXEC_DEFAULT))
         fail("close unrelated descriptors", err);
+    std::size_t extra_fds = 3;
+    std::size_t passed_bytes = 0;
+    for (const auto& item : handles) {
+        extra_fds += item.handle.fds.size();
+        passed_bytes += sizeof(HandleInfo) + item.handle.data.size() + item.handle.fds.size() * sizeof(int);
+    }
     std::vector<Fd> sources;
+    sources.reserve(extra_fds);
     for (int i = 0; i < 3; ++i) {
         const auto& redirect = redirects[i];
         const int from = redirect.pipe ? redirect.pipe->fd_
@@ -768,6 +837,7 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     launch.redirect(link.value,link_fd);
     // Descriptors of inherited handles keep their numbers.
     std::vector<std::uint8_t> passed;
+    passed.reserve(passed_bytes);
     const auto pass = [&](const auto& value) {
         const auto* from = reinterpret_cast<const std::uint8_t*>(&value);
         passed.insert(passed.end(),from,from+sizeof value);
@@ -784,23 +854,189 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
         }
     }
 
-    struct Pending {
+    // Event-driven reaper using GCD read + proc sources on USER_INITIATED QoS:
+    // zero blocked worker threads per live child process.
+    struct Reaper {
         std::shared_ptr<Child> child;
-        Fd status;
+        int status_fd{-1};
         pid_t pid{};
+        dispatch_source_t read_source{};
+        dispatch_source_t proc_source{};
+        std::array<std::byte, sizeof(Status)> buf{};
+        std::size_t filled{0};
+        Status final_status{};
+        bool has_final{false};
+        bool primary_published{false};
+        bool read_done{false};
+        std::atomic<bool> reaped{false};
+
+        ~Reaper() {
+            if (status_fd >= 0) ::close(status_fd);
+        }
+
+        void finish_reap() {
+            if (reaped.exchange(true, std::memory_order_acq_rel)) return;
+            // Observe death without freeing the pid. Reap and publish under
+            // the same mutex used by terminate(), so it can only signal this
+            // exact, unreaped child of our own posix_spawn.
+            siginfo_t info{};
+            while (waitid(P_PID, pid, &info, WEXITED | WNOWAIT) < 0 && errno == EINTR) {}
+            std::unique_lock lock(child->mutex_);
+            int state{};
+            pid_t waited;
+            do { waited = waitpid(pid, &state, 0); } while (waited < 0 && errno == EINTR);
+            std::uint32_t exit_code = 0xc0000001u;
+            ChildReport report{.count = 1, .missing = 1};
+            if (waited == pid && WIFEXITED(state)) {
+                if (has_final && final_status.magic == status_magic) {
+                    exit_code = final_status.code;
+                    report = final_status.report;
+                } else exit_code = static_cast<std::uint32_t>(WEXITSTATUS(state));
+            }
+            if (waited == pid && WIFSIGNALED(state)) {
+                if (child->termination_) exit_code = *child->termination_;
+                else if (child->place_) {
+                    // Another process or a job may have ended it.
+                    child->arena_->ended(child->place_);
+                    if (const auto st = child->arena_->status(child->place_); st && st->code)
+                        exit_code = *st->code;
+                }
+            }
+            child->link_->close();
+            if (child->place_) child->arena_->ended(child->place_, exit_code);
+            child->started_ = true;
+            child->report_ = report;
+            child->code_ = exit_code;
+            if (!child->primary_code_) child->primary_code_ = exit_code;
+            auto wake = std::move(child->wake_);
+            auto observers = std::move(child->observers_);
+            lock.unlock();
+            child->changed_.notify_all();
+            if (wake) wake();
+            for (auto& observer : observers) observer(exit_code);
+            if (dispatch_source_t src = std::exchange(proc_source, nullptr)) {
+                dispatch_source_cancel(src);
+                dispatch_release(src);
+            }
+        }
+
+        void begin_wait_exit(const std::shared_ptr<Reaper>& self) {
+            siginfo_t info{};
+            int res;
+            do { res = waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT); } while (res < 0 && errno == EINTR);
+            if ((res == 0 && info.si_pid == pid) || (res < 0 && errno == ECHILD)) {
+                finish_reap();
+                return;
+            }
+            dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+            dispatch_source_t src = dispatch_source_create(
+                DISPATCH_SOURCE_TYPE_PROC, static_cast<uintptr_t>(pid), DISPATCH_PROC_EXIT, queue);
+            if (!src) {
+                dispatch_async_f(queue, new std::shared_ptr<Reaper>(self), [](void* ctx) {
+                    const std::unique_ptr<std::shared_ptr<Reaper>> holder(static_cast<std::shared_ptr<Reaper>*>(ctx));
+                    (*holder)->finish_reap();
+                });
+                return;
+            }
+            proc_source = src;
+            dispatch_set_context(src, new std::shared_ptr<Reaper>(self));
+            dispatch_source_set_event_handler_f(src, [](void* ctx) {
+                const auto& r = *static_cast<std::shared_ptr<Reaper>*>(ctx);
+                r->finish_reap();
+            });
+            dispatch_set_finalizer_f(src, [](void* ctx) {
+                delete static_cast<std::shared_ptr<Reaper>*>(ctx);
+            });
+            dispatch_activate(src);
+            if (reaped.load(std::memory_order_acquire)) return;
+            info = {};
+            do { res = waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT); } while (res < 0 && errno == EINTR);
+            if ((res == 0 && info.si_pid == pid) || (res < 0 && errno == ECHILD)) {
+                finish_reap();
+            }
+        }
+
+        void on_readable(const std::shared_ptr<Reaper>& self) {
+            if (read_done) return;
+            for (;;) {
+                const auto n = read_retry(status_fd, buf.data() + filled, buf.size() - filled);
+                if (n > 0) {
+                    filled += static_cast<std::size_t>(n);
+                    if (filled == buf.size()) {
+                        Status msg{};
+                        std::memcpy(&msg, buf.data(), sizeof msg);
+                        filled = 0;
+                        // A primary thread can exit long before its process. Publish
+                        // that status immediately so the parent can release a surviving
+                        // worker (e.g. by writing its inherited input pipe).
+                        if (msg.magic == primary_magic && !primary_published) {
+                            primary_published = true;
+                            std::unique_lock lock(child->mutex_);
+                            child->primary_code_ = msg.code;
+                            // Keep the process wake registered for wait-all on both.
+                            auto wake = child->wake_;
+                            lock.unlock();
+                            child->changed_.notify_all();
+                            if (wake) wake();
+                        } else if (msg.magic == status_magic) {
+                            final_status = msg;
+                            has_final = true;
+                        }
+                    }
+                    continue;
+                }
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+                read_done = true;
+                if (dispatch_source_t src = std::exchange(read_source, nullptr)) {
+                    dispatch_source_cancel(src);
+                    dispatch_release(src);
+                }
+                begin_wait_exit(self);
+                return;
+            }
+        }
+
+        void run_blocking() {
+            for (;;) {
+                const auto n = read_retry(status_fd, buf.data() + filled, buf.size() - filled);
+                if (n <= 0) break;
+                filled += static_cast<std::size_t>(n);
+                if (filled == buf.size()) {
+                    Status msg{};
+                    std::memcpy(&msg, buf.data(), sizeof msg);
+                    filled = 0;
+                    if (msg.magic == primary_magic && !primary_published) {
+                        primary_published = true;
+                        std::unique_lock lock(child->mutex_);
+                        child->primary_code_ = msg.code;
+                        auto wake = child->wake_;
+                        lock.unlock();
+                        child->changed_.notify_all();
+                        if (wake) wake();
+                    } else if (msg.magic == status_magic) {
+                        final_status = msg;
+                        has_final = true;
+                    }
+                }
+            }
+            if (status_fd >= 0) ::close(std::exchange(status_fd, -1));
+            finish_reap();
+        }
     };
+
     auto child = std::make_shared<Child>();
-    auto pending = std::make_unique<Pending>(Pending{
-        child, std::move(status[0])});
     child->arena_ = std::move(arena);
     child->place_ = place;
-    if (auto err = posix_spawn(&pending->pid, host.data(), &launch.actions, &launch.attributes, argv.data(), env.data()))
+    pid_t pid{};
+    if (auto err = posix_spawn(&pid, host.c_str(), &launch.actions, &launch.attributes, argv.data(), env.data()))
         fail("spawn native runner", err);
-    if (place) child->arena_->launched(place,pending->pid);
+    if (place) child->arena_->launched(place, pid);
     child->link_ = std::make_shared<Link>(near.release());
     child->started_ = !suspended;
     child->id_ = guest_id;
-    child->host_pid_ = static_cast<std::uint32_t>(pending->pid);
+    child->host_pid_ = static_cast<std::uint32_t>(pid);
+    close(report.release());
+    close(status[1].release());
 
     // Pass a snapshot on an anonymous private fd. Guest PATH and other
     // variables must never influence Darwin startup or appear in argv. It is
@@ -814,6 +1050,9 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
                               static_cast<std::uint32_t>(startup.runtime_data.size()),
                               static_cast<std::uint32_t>(handles.size())};
         std::vector<std::uint8_t> message;
+        message.reserve(sizeof info +
+                        (environment.size() + startup.title.size() + startup.desktop.size()) * sizeof(char16_t) +
+                        startup.runtime_data.size() + passed.size());
         const auto add = [&](const void* data, std::size_t size) {
             const auto* from = static_cast<const std::uint8_t*>(data);
             message.insert(message.end(),from,from+size);
@@ -827,76 +1066,40 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
         close(channel[1].release());
     }
 
-    // Independent reaping avoids zombies even when the guest immediately
-    // closes both handles. No reference into guest memory survives here.
-    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), pending.release(), [](void* context) {
-        std::unique_ptr<Pending> job(static_cast<Pending*>(context));
-        // A primary thread can exit long before its process. Publish
-        // that status immediately so the parent can release a surviving
-        // worker (e.g. by writing its inherited input pipe). The child's
-        // private status descriptor is not inherited by its descendants.
-        Status result{};
-        auto read_status = [&] {
-            auto* p = reinterpret_cast<std::byte*>(&result);
-            std::size_t remaining = sizeof(result);
-            while (remaining) {
-                const auto n = read_retry(job->status.value,p,remaining);
-                if (n <= 0) return false;
-                p += n;
-                remaining -= static_cast<std::size_t>(n);
-            }
-            return true;
-        };
-        bool received = read_status();
-        if (received && result.magic == primary_magic) {
-            std::unique_lock lock(job->child->mutex_);
-            job->child->primary_code_ = result.code;
-            // Keep the process wake registered for wait-all on both.
-            auto wake = job->child->wake_;
-            lock.unlock();
-            job->child->changed_.notify_all();
-            if (wake) wake();
-            received = read_status();
-        }
-        // Observe death without freeing the pid. Reap and publish under
-        // the same mutex used by terminate(), so it can only signal this
-        // exact, unreaped child of our own posix_spawn.
-        siginfo_t info{};
-        while (waitid(P_PID, job->pid, &info, WEXITED | WNOWAIT) < 0 && errno == EINTR) {}
-        std::unique_lock lock(job->child->mutex_);
-        int state{};
-        pid_t waited;
-        do { waited = waitpid(job->pid, &state, 0); } while (waited < 0 && errno == EINTR);
-        std::uint32_t exit_code = 0xc0000001u;
-        ChildReport report{.count = 1, .missing = 1};
-        if (waited == job->pid && WIFEXITED(state)) {
-            if (received && result.magic == status_magic) {
-                exit_code = result.code;
-                report = result.report;
-            } else exit_code = static_cast<std::uint32_t>(WEXITSTATUS(state));
-        }
-        if (waited == job->pid && WIFSIGNALED(state)) {
-            if (job->child->termination_) exit_code = *job->child->termination_;
-            else if (job->child->place_) {
-                // Another process or a job may have ended it.
-                job->child->arena_->ended(job->child->place_);
-                if (const auto status = job->child->arena_->status(job->child->place_); status && status->code)
-                    exit_code = *status->code;
-            }
-        }
-        job->child->link_->close();
-        if (job->child->place_) job->child->arena_->ended(job->child->place_,exit_code);
-        job->child->started_ = true;
-        job->child->report_ = report;
-        job->child->code_ = exit_code;
-        if (!job->child->primary_code_) job->child->primary_code_ = exit_code;
-        auto wake = std::move(job->child->wake_);
-        auto observers = std::move(job->child->observers_);
-        lock.unlock();
-        job->child->changed_.notify_all();
-        if (wake) wake();
-        for (auto& observer : observers) observer(exit_code);
-    });
+    // Independent event-driven reaping avoids zombies even when the guest
+    // immediately closes both handles, without dedicating a blocked GCD
+    // worker thread per live child.
+    auto reaper = std::make_shared<Reaper>();
+    reaper->child = child;
+    reaper->status_fd = status[0].release();
+    reaper->pid = pid;
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    const bool nonblock = fcntl(reaper->status_fd, F_SETFL, O_NONBLOCK) == 0;
+    dispatch_source_t read_src = nonblock
+        ? dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, static_cast<uintptr_t>(reaper->status_fd), 0, queue)
+        : nullptr;
+    if (read_src) {
+        reaper->read_source = read_src;
+        dispatch_set_context(read_src, new std::shared_ptr<Reaper>(reaper));
+        dispatch_source_set_event_handler_f(read_src, [](void* ctx) {
+            const auto r = *static_cast<std::shared_ptr<Reaper>*>(ctx);
+            r->on_readable(r);
+        });
+        dispatch_source_set_cancel_handler_f(read_src, [](void* ctx) {
+            const auto& r = *static_cast<std::shared_ptr<Reaper>*>(ctx);
+            if (r->status_fd >= 0) ::close(std::exchange(r->status_fd, -1));
+        });
+        dispatch_set_finalizer_f(read_src, [](void* ctx) {
+            delete static_cast<std::shared_ptr<Reaper>*>(ctx);
+        });
+        dispatch_activate(read_src);
+    } else {
+        if (nonblock) fcntl(reaper->status_fd, F_SETFL, 0);
+        dispatch_async_f(queue, new std::shared_ptr<Reaper>(reaper), [](void* ctx) {
+            const std::unique_ptr<std::shared_ptr<Reaper>> holder(static_cast<std::shared_ptr<Reaper>*>(ctx));
+            (*holder)->run_blocking();
+        });
+    }
     return child;
 }
 

@@ -53,12 +53,39 @@ struct Items {
         int image{-2};
         bool callback{};
     };
+    struct Cells {
+        using Entry = std::pair<int, Cell>;
+        std::vector<Entry> items;
+        auto end() const noexcept { return items.end(); }
+        auto find(int key) const {
+            if (key >= 0 && std::size_t(key) < items.size() && items[std::size_t(key)].first == key)
+                return items.begin() + key;
+            if (items.size() <= 8) {
+                for (auto it = items.begin(); it != items.end(); ++it)
+                    if (it->first == key) return it;
+                return items.end();
+            }
+            auto it = std::lower_bound(items.begin(), items.end(), key,
+                                       [](const Entry& e, int k) { return e.first < k; });
+            return (it != items.end() && it->first == key) ? it : items.end();
+        }
+        Cell& operator[](int key) {
+            if (items.empty() || key > items.back().first) return items.emplace_back(key, Cell{}).second;
+            if (key == items.back().first) return items.back().second;
+            if (key >= 0 && std::size_t(key) < items.size() && items[std::size_t(key)].first == key)
+                return items[std::size_t(key)].second;
+            auto it = std::lower_bound(items.begin(), items.end(), key,
+                                       [](const Entry& e, int k) { return e.first < k; });
+            if (it != items.end() && it->first == key) return it->second;
+            return items.emplace(it, key, Cell{})->second;
+        }
+    };
     struct Row {
         Va data{};
         Word state{};
         int indent{};
+        Cells cells;
         bool deleting{};
-        std::map<int,Cell> cells;
     };
     using Ref = std::shared_ptr<Row>;
     std::vector<Ref> rows;
@@ -428,6 +455,7 @@ struct Items {
                 int i = locate(j,snapshot[j]);
                 if (i>=0) erase(h,i,!suppress);
             }
+            if (rows.empty() && rows.capacity() > 64) std::vector<Ref>().swap(rows);
             mark = hot = -1;
             dirty = true;
         }

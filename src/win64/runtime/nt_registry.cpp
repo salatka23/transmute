@@ -59,9 +59,11 @@ Place place(std::u16string path) {
         throw Status{path.find(u'\\',1) == path.npos ? nt::name_missing : 0xc000003a}; // STATUS_OBJECT_PATH_NOT_FOUND
     }
     Va root{};
+    static const std::u16string user_prefix = u"\\USER\\" + sids::user_text();
+    static const std::u16string user_classes_prefix = user_prefix + u"_Classes";
     if (take(u"\\MACHINE")) root = machine;
-    else if (take(u"\\USER\\"+sids::user_text()+u"_Classes")) return {current_user,u"Software\\Classes"+path};
-    else if (take(u"\\USER\\"+sids::user_text())) root = current_user;
+    else if (take(user_classes_prefix)) return {current_user, u"Software\\Classes" + path};
+    else if (take(user_prefix)) root = current_user;
     else if (take(u"\\USER")) root = users;
     else throw Status{path.find_first_not_of(u'\\') == path.npos ? nt::denied : nt::name_missing};
     path.erase(0,std::min(path.find_first_not_of(u'\\'),path.size()));
@@ -82,30 +84,67 @@ struct KeyData {
 };
 
 // Copy as much of a result as fits: the fixed part must.
-Va give(Context& x, const Bytes& data, std::size_t fixed, Va buffer, Dword size, Va returned) {
-    put(x,returned,Dword(data.size()));
+Va give(Context& x, std::span<const std::uint8_t> data, std::size_t fixed, Va buffer, Dword size, Va returned) {
+    put(x, returned, Dword(data.size()));
     if (size < fixed) return too_small;
-    x.m.write(buffer,data.data(),std::min<std::size_t>(size,data.size()));
+    x.m.write(buffer, data.data(), std::min<std::size_t>(size, data.size()));
     return size < data.size() ? buffer_overflow : 0;
 }
 
 class Record {
 public:
     template <class T> requires std::is_arithmetic_v<T> Record& add(T value) {
-        const auto at = bytes.size();
-        bytes.resize(at+sizeof value);
-        std::memcpy(bytes.data()+at,&value,sizeof value);
+        append(&value, sizeof value);
         return *this;
     }
     Record& add(std::u16string_view text) {
-        const auto at = bytes.size();
-        bytes.resize(at+text.size()*2);
-        std::memcpy(bytes.data()+at,text.data(),text.size()*2);
+        if (!text.empty()) append(text.data(), text.size() * 2);
         return *this;
     }
-    Record& add(const Bytes& data) { bytes.insert(bytes.end(),data.begin(),data.end()); return *this; }
-    void align(std::size_t to) { bytes.resize((bytes.size()+to-1)/to*to); }
-    Bytes bytes;
+    Record& add(const Bytes& data) {
+        if (!data.empty()) append(data.data(), data.size());
+        return *this;
+    }
+    void align(std::size_t to) {
+        const auto next = (size_ + to - 1) / to * to;
+        if (next == size_) return;
+        const auto pad = next - size_;
+        if (!spilled_ && next <= stack_.size()) {
+            std::memset(stack_.data() + size_, 0, pad);
+            size_ = next;
+            return;
+        }
+        spill(next);
+        heap_.resize(next, 0);
+        size_ = next;
+    }
+    std::span<const std::uint8_t> view() const noexcept {
+        return spilled_ ? std::span<const std::uint8_t>(heap_) : std::span<const std::uint8_t>(stack_.data(), size_);
+    }
+
+private:
+    void spill(std::size_t needed) {
+        if (spilled_) return;
+        heap_.reserve(std::max<std::size_t>(stack_.size() * 2, needed));
+        heap_.assign(stack_.data(), stack_.data() + size_);
+        spilled_ = true;
+    }
+    void append(const void* src, std::size_t n) {
+        if (!spilled_ && size_ + n <= stack_.size()) {
+            std::memcpy(stack_.data() + size_, src, n);
+            size_ += n;
+            return;
+        }
+        spill(size_ + n);
+        const auto at = heap_.size();
+        heap_.resize(at + n);
+        std::memcpy(heap_.data() + at, src, n);
+        size_ = heap_.size();
+    }
+    std::array<std::uint8_t, 512> stack_{};
+    Bytes heap_;
+    std::size_t size_{};
+    bool spilled_{};
 };
 
 } // namespace
@@ -117,10 +156,13 @@ std::span<const CoreOps::Entry> CoreOps::nt_registry() {
         return space;
     };
     static constexpr auto open_key = [](Context& x, const Place& at, Dword access, Dword options) -> Va {
-        const auto name = wide(x,at.path);
-        const auto out = scratch(x,8);
-        check(x,"RegOpenKeyExW",{at.root,name.address,options,access,out.address});
-        return x.m.read<Va>(out.address);
+        const auto text_bytes = at.path.size() * 2 + 2;
+        const auto space = scratch(x, 8 + text_bytes);
+        const Va out_addr = space.address;
+        const Va name_addr = space.address + 8;
+        if (!at.path.empty()) x.m.write(name_addr, at.path.data(), at.path.size() * 2);
+        check(x, "RegOpenKeyExW", {at.root, name_addr, options, access, out_addr});
+        return x.m.read<Va>(out_addr);
     };
     struct KeyHandle {
         Context& x;
@@ -192,27 +234,27 @@ std::span<const CoreOps::Entry> CoreOps::nt_registry() {
         switch (kind) {
         case 0: // KeyBasicInformation
             r.add(key.written).add(Dword{0}).add(name_bytes).add(name);
-            return give(x,r.bytes,16,buffer,size,returned);
+            return give(x,r.view(),16,buffer,size,returned);
         case 1: { // KeyNodeInformation
             const Dword offset = class_bytes ? (24+name_bytes+3) & ~3u : none_offset;
             r.add(key.written).add(Dword{0}).add(offset).add(class_bytes).add(name_bytes).add(name);
             if (class_bytes) { r.align(4); r.add(key.text); }
-            return give(x,r.bytes,24,buffer,size,returned);
+            return give(x,r.view(),24,buffer,size,returned);
         }
         case 2: // KeyFullInformation
             r.add(key.written).add(Dword{0}).add(class_bytes ? Dword{44} : none_offset).add(class_bytes).add(key.keys)
              .add(key.longest_key*2).add(key.longest_class*2).add(key.values).add(key.longest_name*2).add(key.largest).add(key.text);
-            return give(x,r.bytes,44,buffer,size,returned);
+            return give(x,r.view(),44,buffer,size,returned);
         case 3: // KeyNameInformation
             r.add(Dword(key.name.size()*2)).add(key.name);
-            return give(x,r.bytes,4,buffer,size,returned);
+            return give(x,r.view(),4,buffer,size,returned);
         case 4: // KeyCachedInformation
             r.add(key.written).add(Dword{0}).add(key.keys).add(key.longest_key*2).add(key.values).add(key.longest_name*2)
              .add(key.largest).add(name_bytes).add(Dword{0});
-            return give(x,r.bytes,40,buffer,size,returned);
+            return give(x,r.view(),40,buffer,size,returned);
         case 5: // KeyFlagsInformation
             r.add(Dword{0}).add(Dword{0}).add(Dword{0});
-            return give(x,r.bytes,12,buffer,size,returned);
+            return give(x,r.view(),12,buffer,size,returned);
         default: return nt::invalid_parameter;
         }
     };
@@ -235,19 +277,35 @@ std::span<const CoreOps::Entry> CoreOps::nt_registry() {
 
     struct Value { std::u16string name; Dword type{}; Bytes data; };
     static constexpr auto read_value = [](Context& x, Va key, const std::u16string& name) {
-        const auto text = wide(x,name);
-        const auto head = scratch(x,16);
-        Value out{name,0,{}};
+        // Combine name, type/size header, and an inline 256-byte buffer in one
+        // scratch allocation so typical values succeed in 1 VM alloc + 1 query.
+        constexpr Dword inline_cap = 256;
+        const auto name_bytes = name.size() * 2 + 2;
+        const auto name_aligned = (name_bytes + 7) & ~std::size_t{7};
+        const auto buf = scratch(x, 16 + inline_cap + name_aligned);
+        const Va head_addr = buf.address;
+        const Va inline_addr = buf.address + 16;
+        const Va name_addr = buf.address + 16 + inline_cap;
+        if (!name.empty()) x.m.write(name_addr, name.data(), name.size() * 2);
+        x.m.write<Dword>(head_addr + 4, inline_cap);
+        Value out{name, 0, {}};
+        auto error = call(x, "RegQueryValueExW", {key, name_addr, 0, head_addr, inline_addr, head_addr + 4});
+        if (!error) {
+            out.type = x.m.read<Dword>(head_addr);
+            out.data.resize(x.m.read<Dword>(head_addr + 4));
+            if (!out.data.empty()) x.m.read(inline_addr, out.data.data(), out.data.size());
+            return out;
+        }
+        if (error != 234) throw Status{key_status(error)};
         for (;;) {
-            check(x,"RegQueryValueExW",{key,text.address,0,head.address,0,head.address+4});
-            const auto size = x.m.read<Dword>(head.address+4);
-            const auto data = scratch(x,size+8);
-            const auto error = call(x,"RegQueryValueExW",{key,text.address,0,head.address,data.address,head.address+4});
+            const auto size = x.m.read<Dword>(head_addr + 4);
+            const auto data = scratch(x, size + 8);
+            error = call(x, "RegQueryValueExW", {key, name_addr, 0, head_addr, data.address, head_addr + 4});
             if (error == 234) continue; // it grew meanwhile
             if (error) throw Status{key_status(error)};
-            out.type = x.m.read<Dword>(head.address);
-            out.data.resize(x.m.read<Dword>(head.address+4));
-            x.m.read(data.address,out.data.data(),out.data.size());
+            out.type = x.m.read<Dword>(head_addr);
+            out.data.resize(x.m.read<Dword>(head_addr + 4));
+            if (!out.data.empty()) x.m.read(data.address, out.data.data(), out.data.size());
             return out;
         }
     };
@@ -257,20 +315,20 @@ std::span<const CoreOps::Entry> CoreOps::nt_registry() {
         switch (kind) {
         case 0: // KeyValueBasicInformation
             r.add(Dword{0}).add(v.type).add(name).add(v.name);
-            return give(x,r.bytes,12,buffer,size,returned);
+            return give(x,r.view(),12,buffer,size,returned);
         case 1: case 3: { // KeyValueFullInformation(Align64)
             const Dword align = kind == 3 ? 8 : 4;
             const auto offset = (20+name+align-1) & ~(align-1);
             r.add(Dword{0}).add(v.type).add(length ? offset : none_offset).add(length).add(name).add(v.name);
             if (length) { r.align(align); r.add(v.data); }
-            return give(x,r.bytes,20,buffer,size,returned);
+            return give(x,r.view(),20,buffer,size,returned);
         }
         case 2: // KeyValuePartialInformation
             r.add(Dword{0}).add(v.type).add(length).add(v.data);
-            return give(x,r.bytes,12,buffer,size,returned);
+            return give(x,r.view(),12,buffer,size,returned);
         case 4: // KeyValuePartialInformationAlign64
             r.add(v.type).add(length).add(v.data);
-            return give(x,r.bytes,8,buffer,size,returned);
+            return give(x,r.view(),8,buffer,size,returned);
         default: return nt::invalid_parameter;
         }
     };

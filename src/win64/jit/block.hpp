@@ -112,7 +112,7 @@ struct Frame {
     // Host FPSR bits that native guest arithmetic may leave set: IXC once
     // MXCSR.PE is set. See emit_fp_direct.
     Va fp_allowed{};
-    Va saved[4]{}; // x11..x13 and NZCV while a block runs vector code again
+    Va saved[4]{}; // window/spare registers and NZCV during exact FP replay
     const AccessStubs* access{};
     // Load the table and the mask with one LDP, in either order. Index by
     // NZCV and the result byte. The second pair includes AF for a unit step.
@@ -160,7 +160,9 @@ inline constexpr std::uint32_t chain_meta_site_lookup = 2u;
 inline constexpr std::uint32_t chain_meta_returns = 4u;
 inline constexpr std::uint32_t chain_meta_guard_shift = 3u; // two bits, a Guard
 inline constexpr std::uint32_t chain_meta_traces = 32u;
-inline constexpr std::uint32_t chain_meta_options = 63u;
+// Do not dispatch persistent blocks compiled for the ten-pin ABI.
+inline constexpr std::uint32_t chain_meta_extended_pins = 64u;
+inline constexpr std::uint32_t chain_meta_options = 127u;
 inline constexpr std::uint32_t chain_meta_exit_shift = 8u; // eight bits, the number of direct exits
 
 // Linked code with plain accesses may use guest memory without a look at the
@@ -184,7 +186,7 @@ struct LinkOptions {
     bool returns{true};     // RET takes the host address that the matching CALL left
     bool traces{true};      // blocks go on after a forward JMP or Jcc, see continues()
     std::uint32_t meta() const {
-        return (direct ? chain_meta_direct : 0u) | (site_lookup ? chain_meta_site_lookup : 0u) |
+        return chain_meta_extended_pins | (direct ? chain_meta_direct : 0u) | (site_lookup ? chain_meta_site_lookup : 0u) |
                (returns ? chain_meta_returns : 0u) | (traces ? chain_meta_traces : 0u);
     }
 };
@@ -205,7 +207,7 @@ struct DirectExit {
 };
 
 // Linked code starts with a guard that falls into the entry:
-//   guard: movz x13,#index     the code revision must be the one in slot index of
+//   guard: movz x17,#index     the code revision must be the one in slot index of
 //          ...                 ChainContext::direct_revisions, and hops must be left
 //   entry: sub, tbnz, add      charge the block and count it only if it fits
 // The guard is dead until index is patched. Image code is entered directly,

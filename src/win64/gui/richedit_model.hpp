@@ -45,30 +45,30 @@ enum : Word {
 };
 
 struct CharFormat {
+    std::u16string face{u"System"};
     Word effects{cfe_autocolor | cfe_autobackcolor};
     std::int32_t height{200}, offset{};       // twips
     Word color{}, back{0xffffff};             // COLORREF
-    std::uint8_t charset{1}, pitch{0};
-    std::u16string face{u"System"};
+    Word lcid{0x409};
+    Word object{};                            // the embedded object behind a U+FFFC
     std::uint16_t weight{400};
     std::int16_t spacing{}, style{};
-    Word lcid{0x409};
     std::uint16_t kerning{};
+    std::uint8_t charset{1}, pitch{0};
     std::uint8_t underline_type{1}, animation{}, author{};
-    Word object{};                            // the embedded object behind a U+FFFC
     bool operator==(const CharFormat&) const = default;
 };
 
 struct ParaFormat {
-    std::uint16_t numbering{}, effects{};
-    std::int32_t start{}, right{}, offset{};
-    std::uint16_t alignment{1};               // PFA_LEFT
     std::vector<std::int32_t> tabs;
+    std::int32_t start{}, right{}, offset{};
     std::int32_t before{}, after{}, line{};
+    std::uint16_t numbering{}, effects{};
+    std::uint16_t alignment{1};               // PFA_LEFT
     std::int16_t style{};
-    std::uint8_t rule{}, outline{};
     std::uint16_t shading_weight{}, shading_style{}, numbering_start{}, numbering_style{}, numbering_tab{};
     std::uint16_t border_space{}, border_width{}, borders{};
+    std::uint8_t rule{}, outline{};
     bool operator==(const ParaFormat&) const = default;
 };
 
@@ -210,9 +210,12 @@ public:
 
     void clear() {
         for (auto* span : spans) *span = {};
-        text.clear();
-        chars.clear();
-        paras.clear();
+        if (text.capacity() > 4096) std::u16string().swap(text);
+        else text.clear();
+        if (chars.capacity() > 4096) std::vector<std::uint16_t>().swap(chars);
+        else chars.clear();
+        if (paras.capacity() > 4096) std::vector<std::uint16_t>().swap(paras);
+        else paras.clear();
     }
 
     // Plain text of a range; with crlf, paragraph marks become CR LF.

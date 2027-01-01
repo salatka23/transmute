@@ -224,6 +224,7 @@ struct Uniscribe::Impl {
     }
 
     std::vector<Short> character_map(Call& c, Va dc, Cache& at, std::u16string_view text) {
+        if (at.glyphs.size() > 16384) at.glyphs.clear();
         std::u16string unknown;
         for (const auto ch : text) if (!at.glyphs.contains(ch) && unknown.find(ch) == unknown.npos) unknown += ch;
         if (!unknown.empty()) {
@@ -242,6 +243,7 @@ struct Uniscribe::Impl {
 
     // Widths as GDI draws them. Characters stand for glyphs when `direct`.
     std::vector<Abc> widths(Call& c, Va dc, Cache& at, std::span<const Short> glyphs, bool direct) {
+        if (at.widths.size() > 16384) at.widths.clear();
         const Word page = direct ? 0x10000 : 0;
         std::vector<Short> unknown;
         for (const auto g : glyphs)
@@ -352,7 +354,7 @@ struct Uniscribe::Impl {
             bool plain = end == g + 1;
             for (auto i = g; i < end; ++i) plain &= shaped.offsets[i] == std::pair<double, double>{};
             if (!plain) {
-                if (at.clusters.size() > 65536) at.clusters.clear();
+                if (at.clusters.size() > 8192) at.clusters.clear();
                 auto& kept = at.clusters[{out.glyphs.begin() + long(g), out.glyphs.begin() + long(end)}];
                 kept.clear();
                 for (auto i = g; i < end; ++i) {
@@ -1264,17 +1266,38 @@ struct Uniscribe::Impl {
     }
 };
 
-Uniscribe::Uniscribe(Memory& memory, VirtualMemory& vm) : impl_(std::make_unique<Impl>(memory, vm)) {}
+Uniscribe::Uniscribe(Memory& memory, VirtualMemory& vm) : memory_(memory), vm_(vm) {}
 Uniscribe::~Uniscribe() = default;
-void Uniscribe::bind(SystemCall system) { impl_->system = std::move(system); }
+
+Uniscribe::Impl& Uniscribe::ensure_impl() {
+    if (auto* p = impl_ptr_.load(std::memory_order_acquire)) return *p;
+    std::lock_guard lock(init_mutex_);
+    if (!impl_) {
+        auto made = std::make_unique<Impl>(memory_, vm_);
+        made->system = system_;
+        impl_ptr_.store(made.get(), std::memory_order_release);
+        impl_ = std::move(made);
+    }
+    return *impl_;
+}
+
+void Uniscribe::bind(SystemCall system) {
+    std::lock_guard lock(init_mutex_);
+    system_ = std::move(system);
+    if (impl_) {
+        std::lock_guard guard(impl_->mutex);
+        impl_->system = system_;
+    }
+}
 bool Uniscribe::supports(std::string_view name) { return find(name) != nullptr; }
 
 std::optional<Va> Uniscribe::dispatch(std::string_view name, Call& c) {
     const auto* service = find(name);
     if (!service) return {};
-    dwrite::Hold lock(impl_->mutex);
+    auto& impl = ensure_impl();
+    dwrite::Hold lock(impl.mutex);
     const bool pointer = service->id >= string_size;
-    try { return impl_->serve(c, service->id); }
+    try { return impl.serve(c, service->id); }
     catch (const Failure& error) { return pointer ? 0 : error.code; }
     catch (const std::bad_alloc&) { return pointer ? 0 : no_memory; }
 }

@@ -533,10 +533,15 @@ struct Menus::Impl {
     }
 };
 
-Menus::Menus(ResourceApi* api, handles::Table& handles) : impl_(std::make_unique<Impl>(api, handles)) {}
+Menus::Menus(ResourceApi* api, handles::Table& handles) : resources_(api), table_(handles) {}
 Menus::~Menus() = default;
 
-bool Menus::contains(Va menu) const { return impl_->menus.contains(menu); }
+Menus::Impl& Menus::ensure_impl() {
+    if (!impl_) impl_ = std::make_unique<Impl>(resources_, table_);
+    return *impl_;
+}
+
+bool Menus::contains(Va menu) const { return impl_ && impl_->menus.contains(menu); }
 
 bool Menus::destroy(Va menu) {
     if (!contains(menu)) return false;
@@ -545,6 +550,7 @@ bool Menus::destroy(Va menu) {
 }
 
 std::optional<unsigned> Menus::command(Va handle,unsigned message,Va key,unsigned modifiers) const {
+    if (!impl_) return {};
     auto table=impl_->keys.find(handle);
     if (table==impl_->keys.end()) return {};
     bool vk=message==0x100 || message==0x104;
@@ -590,12 +596,14 @@ std::optional<Menus::Selection> Menus::select(Va menu, unsigned id) const {
 }
 
 unsigned Menus::style(Va menu) const {
+    if (!impl_) return 0;
     auto it = impl_->menus.find(menu);
     return it == impl_->menus.end() ? 0 : it->second.details.style;
 }
 
 std::vector<std::pair<unsigned,std::u16string>> Menus::commands(Va menu) const {
     std::vector<std::pair<unsigned,std::u16string>> found;
+    if (!impl_) return found;
     auto visit = [&](auto&& self, Va id) -> void {
         const auto it = impl_->menus.find(id);
         if (it == impl_->menus.end()) return;
@@ -610,8 +618,9 @@ std::vector<std::pair<unsigned,std::u16string>> Menus::commands(Va menu) const {
 
 Va Menus::system_menu(Call& c,unsigned style) {
     try {
-        auto id=impl_->create();
-        auto& menu=impl_->menus.at(id);
+        auto& impl = ensure_impl();
+        auto id=impl.create();
+        auto& menu=impl.menus.at(id);
         auto add=[&](Word command,const char16_t* name,bool enabled=true) {
             Item entry;
             entry.id=command;
@@ -631,7 +640,7 @@ Va Menus::system_menu(Call& c,unsigned style) {
 }
 
 Va Menus::load(Call& c, Va module, Va name) {
-    try { return impl_->load(c, module, name); }
+    try { return ensure_impl().load(c, module, name); }
     catch (const Invalid& e) { c.error(e.code); return 0; }
     catch (const MemoryFault&) { c.error(998); return 0; }
 }
@@ -655,7 +664,7 @@ bool Menus::supports(std::string_view name) {
 std::optional<Va> Menus::dispatch(std::string_view name, Call& c) {
     if (!supports(name)) return std::nullopt;
     try {
-        return impl_->invoke(name, c);
+        return ensure_impl().invoke(name, c);
     } catch (const Invalid& e) {
         c.error(e.code);
     } catch (const MemoryFault&) {

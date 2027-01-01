@@ -128,12 +128,14 @@ std::optional<Va> Runtime::tls_api(std::string_view name, Call& c, GuestThread& 
 }
 
 void Runtime::destroy_fls(GuestThread& t) {
+    const Va teb = t.cpu.gs_base;
     for (unsigned index = 0; index < fls_.size(); ++index) {
         if (!fls_live_[index].load(std::memory_order_acquire)) continue;
+        const auto p = tls_slot(teb, true, index);
+        if (!memory_.read<Va>(p)) continue;
         std::unique_lock lock(tls_mutex_);
         const auto fn = fls_[index].value_or(0);
         if (!fn) continue;
-        const auto p = tls_slot(t.cpu.gs_base, true, index);
         const auto value = memory_.read<Va>(p);
         if (!value) continue;
         memory_.write<Va>(p, 0);
@@ -193,12 +195,18 @@ void Runtime::release_thread(unsigned id, Va teb, Va allocation, Va size) {
         std::lock_guard lock(crt_mutex_);
         crt_random_.erase(teb);
     }
-    std::lock_guard modules_lock(modules_mutex_);
-    std::lock_guard lock(tls_mutex_);
-    std::erase(tebs_, teb);
-    for (auto& [base, module] : modules_) {
-        if (auto slot = module.tls_storage.extract(teb)) vm_.release(slot.mapped());
+    std::vector<Va> tls_blocks;
+    {
+        std::lock_guard modules_lock(modules_mutex_);
+        {
+            std::lock_guard lock(tls_mutex_);
+            std::erase(tebs_, teb);
+        }
+        for (auto& [base, module] : modules_) {
+            if (auto slot = module.tls_storage.extract(teb)) tls_blocks.push_back(slot.mapped());
+        }
     }
+    for (const Va block : tls_blocks) vm_.release(block);
     memory_.unmap(teb, 0x20000);
     if (own_stack) memory_.unmap(allocation, size);
 }

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -53,7 +54,13 @@ public:
 
 private:
     struct Impl;
+    Memory& memory_;
+    VirtualMemory& vm_;
+    mutable std::mutex mutex_;
+    RegisterService register_service_;
+    Present present_;
     std::unique_ptr<Impl> impl_;
+    Impl& state(); // under mutex_
 };
 
 } // namespace transmute::win64

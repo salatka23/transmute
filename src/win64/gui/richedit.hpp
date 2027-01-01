@@ -42,16 +42,16 @@ struct Host {
     offscreen::Rect area;
     bool focused{};
     // SendMessage to the parent window (0 without a parent).
-    std::function<Va(std::uint32_t message, Va w, Va l)> parent;
+    std::function<Va(std::uint32_t message, Va w, Va l)> parent{};
     // Guest memory that stays valid until the message returns.
-    std::function<Va(Va bytes)> scratch;
-    std::function<const gdi::Font*(Va font)> font;
-    std::function<void()> focus;
-    std::function<void(bool)> capture;
+    std::function<Va(Va bytes)> scratch{};
+    std::function<const gdi::Font*(Va font)> font{};
+    std::function<void()> focus{};
+    std::function<void(bool)> capture{};
     // GetKeyState(vk) < 0.
-    std::function<bool(int vk)> pressed;
+    std::function<bool(int vk)> pressed{};
     // Scroll bar range and position (bar 0 horizontal, 1 vertical).
-    std::function<void(int bar, int low, int high, unsigned page, int position)> scrollbar;
+    std::function<void(int bar, int low, int high, unsigned page, int position)> scrollbar{};
     // COM objects, the clipboard and other Win32 services.
     Services* services{};
     // A windowless control (ITextServices) reports to its ITextHost instead

@@ -2,8 +2,10 @@
 
 #include "win64/memory.hpp"
 
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -56,6 +58,12 @@ public:
 
     struct Impl;
 private:
+    Memory& memory_;
+    VirtualMemory& vm_;
+    std::function<Va(std::string_view)> register_service_;
+    Present present_;
+    std::once_flag once_;
+    std::atomic<bool> ready_{};
     std::unique_ptr<Impl> impl_;
 };
 

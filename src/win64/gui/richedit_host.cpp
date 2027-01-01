@@ -340,33 +340,42 @@ Va Services::Impl::services(Call& c, const Ref& node, unsigned slot) {
 
 void Services::draw(Va dc, Rect r, bool transparent, const std::function<void(offscreen::Surface&)>& paint) {
     const int width = r.right - r.left, height = r.bottom - r.top;
-    const auto& hook = impl_->hooks.draw;
+    const auto& hook = hooks_.draw;
     if (!hook || width <= 0 || height <= 0 || width > 16384 || height > 16384) return;
     offscreen::Surface page(width, height, nullptr, 0, 0, true);
-    std::vector<Color> pixels(std::size_t(width) * std::size_t(height));
+    std::vector<Color> row(static_cast<std::size_t>(width));
     auto each_row = [&](offscreen::Surface& surface, int left, int top, const auto& visit_row) {
         const Rect target{left + r.left, top + r.top, left + r.right, top + r.bottom}, whole = surface.area();
         const int x0 = std::max(target.left, whole.left), x1 = std::min(target.right, whole.right);
+        if (x0 >= x1) return;
+        const int px = x0 - target.left;
         for (int y = std::max(target.top, whole.top); y < std::min(target.bottom, whole.bottom); ++y)
-            if (x0 < x1) visit_row(y, x0, x1, std::size_t(y - target.top) * std::size_t(width) + std::size_t(x0 - target.left));
+            visit_row(y, x0, x1, y - target.top, px);
     };
     if (transparent) {
         hook(dc, [&](offscreen::Surface& surface, std::span<const Rect>, int left, int top) {
-            each_row(surface, left, top, [&](int y, int x0, int x1, std::size_t at) {
-                surface.read({x0, y, x1, y + 1}, std::span(pixels).subspan(at, std::size_t(x1 - x0)));
+            each_row(surface, left, top, [&](int y, int x0, int x1, int py, int px) {
+                const auto span = std::span(row).first(std::size_t(x1 - x0));
+                surface.read({x0, y, x1, y + 1}, span);
+                page.write({px, py, px + (x1 - x0), py + 1}, span);
             });
         });
-        page.write({0, 0, width, height}, pixels);
     }
     paint(page);
-    page.read({0, 0, width, height}, pixels);
     hook(dc, [&](offscreen::Surface& surface, std::span<const Rect> clip, int left, int top) {
-        each_row(surface, left, top, [&](int y, int x0, int x1, std::size_t at) {
+        each_row(surface, left, top, [&](int y, int x0, int x1, int py, int px) {
+            bool loaded = false;
             for (const auto& part : clip) {
                 if (y < part.top || y >= part.bottom) continue;
                 const int a = std::max(x0, part.left), b = std::min(x1, part.right);
-                if (a < b) surface.write({a, y, b, y + 1},
-                                         std::span<const Color>(pixels).subspan(at + std::size_t(a - x0), std::size_t(b - a)));
+                if (a < b) {
+                    if (!loaded) {
+                        page.read({px, py, px + (x1 - x0), py + 1}, std::span(row).first(std::size_t(x1 - x0)));
+                        loaded = true;
+                    }
+                    surface.write({a, y, b, y + 1},
+                                  std::span<const Color>(row).subspan(std::size_t(a - x0), std::size_t(b - a)));
+                }
             }
         });
         surface.present();

@@ -398,12 +398,15 @@ jobs:
               for name, p in profiles.items():
                   ph = p["phases"]
                   h = p["helpers"]
+                  tr = p.get("translation") or {}
                   ex = sorted(((k[5:], v) for k, v in p["hub_exits"].items() if v), key=lambda x: -x[1])[:3]
                   top_ex = ",".join(f"{k}:{v}" for k, v in ex)
                   prof_rows.append(
                       f"{name}:w={p['wall_ns']/1e6:.1f} ct={ph['runtime_ctor_ns']/1e6:.1f} "
                       f"ld={ph['load_ns']/1e6:.1f} cL={ph['cache_load_ns']/1e6:.1f} "
-                      f"rn={ph['run_ns']/1e6:.1f} td={ph['teardown_ns']/1e6:.1f} "
+                      f"rn={ph['run_ns']/1e6:.1f}(pre={tr.get('preload_ns',0)/1e6:.1f},"
+                      f"low={tr.get('lower_ns',0)/1e6:.1f},pub={tr.get('publish_ns',0)/1e6:.1f}) "
+                      f"td={ph['teardown_ns']/1e6:.1f} "
                       f"vIO={h['vector_io_calls']} sMm={h['slow_mem_calls']} ex=[{top_ex}]"
                   )
               for i in range(0, len(prof_rows), 3):

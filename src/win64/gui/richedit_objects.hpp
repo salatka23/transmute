@@ -88,11 +88,11 @@ using Ref = std::shared_ptr<Node>;
 
 struct Services::Impl {
     Services& self;
-    Hooks hooks;
+    Hooks& hooks;
     std::map<Va, std::pair<Ref, Table>> faces;   // interface pointer -> object
     std::array<Va, std::size_t(Table::count)> tables{};
     unsigned rtf{};
-    explicit Impl(Services& s) : self(s) {}
+    explicit Impl(Services& s, Hooks& h) : self(s), hooks(h) {}
 
     // Guest memory from the task allocator.
     Va allocate(Call& c, std::size_t bytes);

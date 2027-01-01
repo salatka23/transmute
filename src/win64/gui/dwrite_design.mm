@@ -112,9 +112,11 @@ Metrics describe(const Design& d) {
 
 // "en-us": Windows language identifiers as DirectWrite spells them.
 std::u16string locale_name(unsigned language) {
+    static std::mutex lock;
     static std::map<unsigned, std::u16string> cache;
-    auto [it, fresh] = cache.try_emplace(language, u"en-us");
-    if (!fresh) return it->second;
+    std::scoped_lock hold(lock);
+    if (const auto it = cache.find(language); it != cache.end()) return it->second;
+    std::u16string result = u"en-us";
     NSString* name = CFBridgingRelease(CFLocaleCreateLocaleIdentifierFromWindowsLocaleCode(nullptr, language));
     if (name.length) {
         NSMutableArray<NSString*>* parts = [[name componentsSeparatedByString:TM_STRING("_")] mutableCopy];
@@ -124,9 +126,10 @@ std::u16string locale_name(unsigned language) {
         NSString* joined = [kept componentsJoinedByString:TM_STRING("-")];
         std::u16string out(joined.length, u'\0');
         [joined getCharacters:reinterpret_cast<unichar*>(out.data())];
-        if (!out.empty()) it->second = out;
+        if (!out.empty()) result = std::move(out);
     }
-    return it->second;
+    if (cache.size() >= 512) cache.clear();
+    return cache.emplace(language, std::move(result)).first->second;
 }
 
 bool has_feature(const std::vector<Byte>& table, std::uint32_t feature) {
@@ -265,16 +268,21 @@ bool Design::has(char32_t ch) const { return glyph(ch) != 0; }
 
 bool Design::kerns() const {
     if (!kerning_) {
-        kerning_.emplace();
-        for (const auto& p : sfnt::kerning(table(tag("kern")))) kerning_->emplace(std::pair(Short(p.left), Short(p.right)), p.amount);
+        const auto pairs = sfnt::kerning(table(tag("kern")));
+        auto& out = kerning_.emplace();
+        out.reserve(pairs.size());
+        for (const auto& p : pairs) out.emplace_back((Word(Short(p.left)) << 16) | Word(Short(p.right)), p.amount);
+        std::ranges::stable_sort(out, {}, &std::pair<Word, int>::first);
+        out.erase(std::unique(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first == b.first; }), out.end());
     }
     return !kerning_->empty();
 }
 
 int Design::kerning(Short left, Short right) const {
     if (!kerns()) return 0;
-    const auto it = kerning_->find({left, right});
-    return it == kerning_->end() ? 0 : it->second;
+    const Word key = (Word(left) << 16) | Word(right);
+    const auto it = std::ranges::lower_bound(*kerning_, key, {}, &std::pair<Word, int>::first);
+    return it != kerning_->end() && it->first == key ? it->second : 0;
 }
 
 Shaped Design::shape(std::u16string_view text, bool rtl, std::span<const Feature> features, std::u16string_view locale) const {
@@ -512,12 +520,13 @@ DesignPtr design(const FacePtr& face, const std::vector<Axis>& axes) {
     std::pair<const void*, std::vector<std::pair<Word, float>>> key{face.get(), {}};
     for (const auto& a : axes) key.second.push_back({a.tag, a.value});
     std::scoped_lock hold(lock);
+    if (cache.size() > 512) std::erase_if(cache, [](const auto& kv) { return kv.second.expired(); });
     auto& entry = cache[key];
     if (auto found = entry.lock(); found && found->face == face) return found;
     auto made = std::make_shared<const Design>(face, axes);
     entry = made;
     if (!face->file) {
-        if (recent.size() >= 256) recent.erase(recent.begin(), recent.begin() + 64);
+        if (recent.size() >= 128) recent.erase(recent.begin(), recent.begin() + 32);
         recent.push_back(made);
     }
     return made;

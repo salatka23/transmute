@@ -102,23 +102,32 @@ struct PcmStream : AudioStream {
         if (target(taken + frames) - made > space) frames = std::min<std::uint64_t>(frames, std::uint64_t(space) * from.rate / to.rate);
         while (frames && target(taken + frames) - made > space) --frames;
         const unsigned channels = to.channels, width = from.bits / 8;
-        std::vector<int> pcm = history; // then this data
-        const auto before = pcm.size() / channels;
-        pcm.reserve(pcm.size() + frames * channels);
+        // Equal rates need no intermediate 24-bit stream. Reserve the
+        // exact output for fresh buffers, allowing appends to grow normally.
+        const bool direct = from.rate == to.rate;
+        if (out.empty()) out.reserve((target(taken + frames) - made) * to.align);
+        const auto before = history.size() / channels;
+        std::vector<int> pcm;
+        if (!direct) {
+            pcm.reserve(history.size() + frames * channels);
+            pcm.insert(pcm.end(), history.begin(), history.end());
+        }
+        const auto emit = [&](int sample) {
+            if (direct) save(out, sample, to.bits);
+            else pcm.push_back(sample);
+        };
         for (std::uint64_t i = 0; i < frames; ++i) {
             const auto* p = in.data() + i * from.align;
             const int left = load(p, from.bits), right = from.channels == 2 ? load(p + width, from.bits) : left;
             if (channels == 2) {
-                pcm.push_back(left);
-                pcm.push_back(right);
+                emit(left);
+                emit(right);
             } else {
-                pcm.push_back(from.channels == 2 ? std::clamp(left + right, -0x800000, 0x7fffff) : left);
+                emit(from.channels == 2 ? std::clamp(left + right, -0x800000, 0x7fffff) : left);
             }
         }
         const auto total = pcm.size() / channels;
-        if (from.rate == to.rate) {
-            for (auto i = before * channels; i < pcm.size(); ++i) save(out, pcm[i], to.bits);
-        } else if (total) {
+        if (total) {
             const auto last = target(taken + frames);
             const std::int64_t base = std::int64_t(taken) - std::int64_t(before); // absolute frame of pcm[0]
             const auto frame = [&](std::int64_t n, unsigned c) {
@@ -598,10 +607,8 @@ struct HostDecoder : AudioStream {
             UInt32 frames = UInt32(pcm.size()) / (2u * to.channels);
             const auto status = AudioConverterFillComplexBuffer(converter, supply, this, &frames, &list, nullptr);
             const auto bytes = std::min<std::size_t>(std::size_t(frames) * 2 * to.channels, pcm.size());
-            for (std::size_t i = 0; i < bytes; i += 2) {
-                if (to.bits == 16) ready.insert(ready.end(), pcm.begin() + long(i), pcm.begin() + long(i) + 2);
-                else ready.push_back(Byte(pcm[i + 1] ^ 0x80));
-            }
+            if (to.bits == 16) ready.insert(ready.end(), pcm.begin(), pcm.begin() + long(bytes));
+            else for (std::size_t i = 0; i < bytes; i += 2) ready.push_back(Byte(pcm[i + 1] ^ 0x80));
             if (status || !frames) break;
         }
     }
@@ -728,9 +735,10 @@ struct Chain : AudioStream {
         const auto used = middle.size() < limit ? first->convert(in, limit, middle) : 0;
         const auto taken = second->convert(middle, room, out);
         middle.erase(middle.begin(), middle.begin() + long(taken));
+        if (middle.empty() && middle.capacity() > (1u << 20)) std::vector<Byte>().swap(middle);
         return used;
     }
-    void reset() override { first->reset(); second->reset(); middle.clear(); }
+    void reset() override { first->reset(); second->reset(); std::vector<Byte>().swap(middle); }
 };
 
 } // namespace

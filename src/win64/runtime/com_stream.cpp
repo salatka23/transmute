@@ -107,12 +107,24 @@ void check_source(Memory& memory,Va address,Va count) {
     }
 }
 
+// Small stream reads (headers, integers) need no allocation. Both reads
+// and writes overwrite each byte of a transfer before exposing it.
+struct TransferBuffer {
+    std::array<std::uint8_t,512> local;
+    std::unique_ptr<std::uint8_t[]> large;
+
+    explicit TransferBuffer(Va count) {
+        if (count>local.size()) large=std::make_unique_for_overwrite<std::uint8_t[]>(std::min(count,chunk_size));
+    }
+    std::uint8_t* data() { return large ? large.get() : local.data(); }
+};
+
 // At most one bounded transfer buffer per operation. Check all guest
 // destination pages before publishing any part of a cross-page read.
 void copy_bytes(Memory& memory,Va to,Va from,Va count) {
     if (!count) return;
     memory.check_write(to,count);
-    std::vector<std::uint8_t> buffer(std::min(count,chunk_size));
+    TransferBuffer buffer(count);
     for (Va offset=0;offset<count;) {
         const auto n=std::min(count-offset,chunk_size);
         const auto start=to>from && to-from<count ? count-offset-n : offset;
@@ -151,7 +163,7 @@ struct Stream {
         if (count && storage->file) {
             auto& m=storage->memory;
             m.check_write(destination,count);
-            std::vector<std::uint8_t> bytes(std::min(count,chunk_size));
+            TransferBuffer bytes(count);
             Va done{};
             while (done<count) {
                 const auto n=storage->file->read_at(bytes.data(),std::min(count-done,chunk_size),base+position);
@@ -182,7 +194,7 @@ struct Stream {
         check_source(memory,source,count);
         if (storage->file) {
             if (parent && position+count>size()) return medium_full;
-            std::vector<std::uint8_t> bytes(std::min(Va(count),chunk_size));
+            TransferBuffer bytes(count);
             for (Va done=0;done<count;) {
                 const auto request=std::min(count-done,chunk_size);
                 memory.read(source+done,bytes.data(),request);

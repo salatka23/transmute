@@ -133,11 +133,9 @@ constexpr auto primary_table = make_primary_table();
 
 // 256-byte ModRM classification table (4 cache lines) for branchless memory decode.
 // bits 0..2: disp_len (0, 1, 4; exact for non-SIB and SIB with mode != 0)
-// bit 3: is_reg (mod >= 0xc0)
 // bit 4: has_sib (mod < 0xc0 && (mod & 7) == 4)
 // bit 5: rip_rel ((mod & 0xc7) == 0x05)
 // bit 6: mode0_sib (mod < 0x40 && (mod & 7) == 4)
-constexpr Byte M_IS_REG    = 1u << 3;
 constexpr Byte M_HAS_SIB   = 1u << 4;
 constexpr Byte M_RIP_REL   = 1u << 5;
 constexpr Byte M_MODE0_SIB = 1u << 6;
@@ -147,9 +145,7 @@ consteval std::array<Byte, 256> make_modrm_table() {
     for (unsigned m = 0; m < 256; ++m) {
         const unsigned mode = m >> 6;
         const unsigned rm = m & 7;
-        if (mode == 3) {
-            t[m] = M_IS_REG;
-        } else {
+        if (mode != 3) {
             Byte v = 0;
             if (rm == 4) {
                 v |= M_HAS_SIB;
@@ -393,12 +389,14 @@ template<bool Maybe8 = true>
 // at instruction start and cur <= start + 4.
 template<bool Maybe8 = true>
 [[gnu::always_inline]] inline const Byte* fast_rm(Operand& out, const Byte* cur, Byte mod, unsigned bits, Byte rex) {
-    const Byte meta = modrm_table[mod];
     const unsigned rm = mod & 7;
-    if (meta & M_IS_REG) {
+    // Register operands need no table lookup. Test the mode directly so
+    // its branch does not depend on a second load after the ModRM byte.
+    if (mod >= 0xc0) {
         fast_set_reg<Maybe8>(out, rm | ((rex & 1) << 3), bits, rex);
         return cur;
     }
+    const Byte meta = modrm_table[mod];
     out.kind = Kind::Mem;
     out.width = static_cast<std::uint16_t>(bits);
     auto& a = out.mem;
@@ -409,7 +407,7 @@ template<bool Maybe8 = true>
         const Byte sib = *cur++;
         a.scale = static_cast<Byte>(1u << (sib >> 6));
         const Byte idx = static_cast<Byte>(((sib >> 3) & 7) | ((rex & 2) << 2));
-        if (idx != Rsp) a.index = idx;
+        a.index = idx == Rsp ? no_reg : idx;
         const bool no_base = ((meta & M_MODE0_SIB) != 0) & ((sib & 7) == 5);
         base_reg = no_base ? no_reg : static_cast<Byte>((sib & 7) | ((rex & 1) << 3));
         if (no_base) disp_len = 4;
@@ -1705,10 +1703,12 @@ private:
     Decoder(memory, rip, result, direct, page_left).run();
 }
 
-// Sibling-tail-called from decode() for the non-BinaryRM/non-RelBranch cases.
+// Keep this to eight arguments so the AArch64 call can be a tail branch
+// without an outgoing stack slot.
 [[gnu::noinline]] void decode_secondary(const Memory& memory, Word rip, Decoded& result,
                                         const Byte* direct, const Byte* cur, Byte b, Byte rex,
-                                        unsigned w, PrimaryEntry e) {
+                                        PrimaryEntry e) {
+    const unsigned w = 32u + ((rex & 8u) << 2);
     switch (e.kind()) {
     case PrimaryKind::Simple:
         if (b == 0xc3 || b == 0xcc) {
@@ -1853,7 +1853,6 @@ Decoded decode(const Memory& memory, std::uint64_t rip) {
             const Byte rex = is_rex ? b0 : Byte{0};
             const Byte b = is_rex ? b1 : b0;
             const Byte* cur = direct + 1 + is_rex;
-            const unsigned w = 32u + ((rex & 8u) << 2);
             const auto e = primary_table[b];
             const auto kind = e.kind();
             // Hot path 1 (~44% of real x64 instructions): MOV, ALU, TEST, XCHG, LEA, MOVSXD.
@@ -1870,6 +1869,7 @@ Decoded decode(const Memory& memory, std::uint64_t rip) {
                 Operand& rm_op = to_reg ? result.src : result.dst;
                 const unsigned reg_idx = ((mod >> 3) & 7) | ((rex & 4) << 1);
                 if (!(e.meta & F_BYTE)) [[likely]] {
+                    const unsigned w = 32u + ((rex & 8u) << 2);
                     const unsigned rm_bits = (e.meta & F_MOVSXD) ? 32u : w;
                     fast_set_reg<false>(reg_op, reg_idx, w, rex);
                     cur = fast_rm<false>(rm_op, cur, mod, rm_bits, rex);
@@ -1895,7 +1895,7 @@ Decoded decode(const Memory& memory, std::uint64_t rip) {
                 result.next = next;
                 return result;
             }
-            decode_secondary(memory, rip, result, direct, cur, b, rex, w, e);
+            decode_secondary(memory, rip, result, direct, cur, b, rex, e);
             return result;
         }
     }

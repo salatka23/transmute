@@ -308,6 +308,12 @@ Va directory(Files& files, OpenFile& object, Call& c, Va output, Dword size, Dwo
     return result.size();
 }
 
+void write_guest(Memory& m, Va address, const void* data, std::size_t size) {
+    if (!size) return;
+    if (auto* dst = direct_span(m,address,size,fast_write)) std::memcpy(dst,data,size);
+    else m.write(address,data,size);
+}
+
 Dword file_status(unsigned error) {
     switch (error) {
     case 2: return no_file;
@@ -368,7 +374,7 @@ void get_file_information(Files& files, OpenFile& object, Call& c) try {
     default: throw FileError(87,"invalid file query class");
     }
     if (data.size()>size) throw Status{bad_length};
-    c.memory.write(output,data.data(),data.size());
+    write_guest(c.memory,output,data.data(),data.size());
 } catch (Status status) {
     switch (status.code) {
     case bad_length: throw FileError(24,"file information buffer too small");
@@ -405,8 +411,10 @@ Va nt_file_call(Files& files, OpenFile* object, std::string_view name, Call& c) 
     const bool extended = name == "NtQueryDirectoryFile" || name == "NtDeviceIoControlFile";
     const auto status = c.arg(extended ? 4 : 1);
     auto finish = [&](Dword code, Va bytes = 0) -> Va {
-        try { c.memory.write(status, std::array<Va,2>{code, bytes}); }
-        catch (const MemoryFault&) { return bad_memory; }
+        try {
+            const std::array<Va,2> block{code, bytes};
+            write_guest(c.memory,status,block.data(),sizeof(block));
+        } catch (const MemoryFault&) { return bad_memory; }
         return code;
     };
     try {
@@ -434,12 +442,12 @@ Va nt_file_call(Files& files, OpenFile* object, std::string_view name, Call& c) 
             // The basic record and full UTF-16 byte count survive truncation.
             // Callers asking only for attributes often pass exactly sizeof.
             if (data.size() > size) {
-                c.memory.write(c.arg(2),data.data(),size);
+                write_guest(c.memory,c.arg(2),data.data(),size);
                 return finish(overflow,size);
             }
         }
         if (data.size() > size) return finish(bad_length);
-        c.memory.write(c.arg(2), data.data(), data.size());
+        write_guest(c.memory,c.arg(2),data.data(),data.size());
         return finish(0, data.size());
     } catch (Status error) { return finish(error.code); }
     catch (const FileError& e) { return finish(file_status(e.code)); }

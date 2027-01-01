@@ -1,5 +1,6 @@
 #include "win64/graphics/gl.hpp"
 #include "win64/graphics/gl_core.hpp"
+#include "win64/graphics/upload.hpp"
 
 #include "win64/abi/call.hpp"
 #include "win64/gui/gui.hpp"
@@ -222,14 +223,17 @@ struct Context {
     Frame frame;
     Va owner{}, dc{}, window{};
     GLenum error{};
+    int interval{1}; // wglSwapIntervalEXT
+    double next_present{};
+    unsigned presents{};
     PixelState pixels;
     std::shared_ptr<TextureGroup> textures;
     Texture default_texture;
     std::shared_ptr<Texture> binding;
     GLint max_texture_size{}, max_lights{}, max_clip_planes{};
     Arrays arrays = default_arrays();
-    std::array<SavedClientState,16> client_stack{};
-    unsigned client_depth{};
+    static constexpr unsigned stack_limit=16;
+    std::vector<SavedClientState> client_stack;
     bool begun{}, compiling{}, used{};
     // A WGL_ARB_create_context 3.0+ context runs on a CGL 4.1 core context.
     std::unique_ptr<glcore::State> core;
@@ -358,24 +362,20 @@ Va call_lists(Context& ctx, Call& c) {
 } // namespace
 
 struct Gl::Impl {
-    std::atomic<Va> swaps{}; // frames presented to guest windows
+    std::atomic<Va>& swaps; // frames presented to guest windows
     Gui& gui;
     VirtualMemory& vm;
-    std::mutex mutex;
     TextureBudget texture_budget;
     std::map<Va,std::unique_ptr<Context>> contexts;
     std::map<Va,Va> bindings;
     std::set<Va> formatted;
     std::map<std::string,Va,std::less<>> procedures;
     std::map<std::string,Va,std::less<>> strings;
-    std::function<Va(Name)> register_service;
+    std::function<Va(Name)>& register_service;
     glcore::Host host{vm,[this](Call& c, Name text) { return guest_string(c,text); }};
-    std::map<Va,int> intervals;          // wglSwapIntervalEXT per context
-    std::map<Va,double> next_present;
-    std::map<Va,unsigned> presents;
     Va next = 0x780000;
 
-    Impl(Gui& gui, VirtualMemory& vm) : gui(gui), vm(vm) {}
+    explicit Impl(Gl& gl) : swaps(gl.swaps_), gui(gl.gui_), vm(gl.vm_), register_service(gl.register_service_) {}
     ~Impl() {
         while (!contexts.empty()) destroy(contexts.begin()->first);
         for (const auto& [text, address] : strings) vm.release(address);
@@ -389,8 +389,6 @@ struct Gl::Impl {
             glcore::release(*ctx.core,host);
         }
         contexts.erase(it);
-        intervals.erase(id);
-        next_present.erase(id);
     }
 
     Va procedure(Name name) {
@@ -544,11 +542,11 @@ struct Gl::Impl {
             height=h;
         }
         const auto id=bound_id(ctx);
-        const auto frame=++presents[id];
+        const auto frame=++ctx.presents;
         capture(id,frame,width,height,data);
         if (!gui.present_window(ctx.window,width,height,false,data)) return fail(c,invalid_handle);
         if (sized && (w!=state.width || h!=state.height)) glcore::resize(state,w,h);
-        pace(id);
+        pace(ctx);
         return 1;
     }
 
@@ -558,13 +556,12 @@ struct Gl::Impl {
     }
 
     // wglSwapIntervalEXT(n): one presentation per n 60 Hz refresh periods.
-    void pace(Va id) {
-        auto it=intervals.find(id);
-        const int interval = it==intervals.end() ? 1 : it->second;
+    static void pace(Context& ctx) {
+        const int interval=ctx.interval;
         if (interval<=0) return;
         using clock=std::chrono::steady_clock;
         const double now=std::chrono::duration<double>(clock::now().time_since_epoch()).count();
-        auto& next=next_present[id];
+        auto& next=ctx.next_present;
         if (next>now) std::this_thread::sleep_for(std::chrono::duration<double>(next-now));
         next=std::max(next,now)+interval/60.0;
     }
@@ -709,13 +706,10 @@ struct Gl::Impl {
             if (!ctx) return fail(c,2000);
             const auto interval=std::int32_t(c.arg(0));
             if (interval<0) return fail(c,13);
-            intervals[id]=interval;
+            ctx->interval=interval;
             return 1;
         }
-        if (name=="wglGetSwapIntervalEXT") {
-            auto it=intervals.find(id);
-            return it==intervals.end() ? 1 : Va(Word(it->second));
-        }
+        if (name=="wglGetSwapIntervalEXT") return ctx ? Va(Word(ctx->interval)) : 1;
         if (name=="wglGetCurrentContext") return id;
         if (name=="wglGetCurrentDC") return ctx ? ctx->dc : 0;
         if (name=="wglMakeCurrent") return make_current(c,thread);
@@ -926,9 +920,9 @@ struct Gl::Impl {
     }
 };
 
-Gl::Gl(Gui& gui,VirtualMemory& vm) : impl_(std::make_unique<Impl>(gui,vm)) {}
+Gl::Gl(Gui& gui,VirtualMemory& vm) : gui_(gui), vm_(vm) {}
 Gl::~Gl() = default;
-Va Gl::presents() const { return impl_->swaps.load(std::memory_order_relaxed); }
+Va Gl::presents() const { return swaps_.load(std::memory_order_relaxed); }
 
 namespace {
 // Name -> library for every routed WGL/GDI/OpenGL service. Built once; a
@@ -976,13 +970,15 @@ bool Gl::exported(Name library, Name name) {
 }
 
 void Gl::bind(std::function<Va(Name)> register_service) {
-    impl_->register_service=std::move(register_service);
+    std::lock_guard lock(mutex_);
+    register_service_=std::move(register_service);
 }
 
 std::optional<Va> Gl::dispatch(Name name, Call& c, Va teb) {
     const auto entry = route(name);
     if (entry.library.empty()) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(mutex_);
+    if (!impl_) impl_=std::make_unique<Impl>(*this);
     try {
         if (name=="SwapBuffers" || name.starts_with("wgl")) return impl_->context_api(name,c,teb);
         if (entry.library=="gdi32.dll") return impl_->pixel_format(name,c);

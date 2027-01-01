@@ -257,14 +257,27 @@ std::optional<Instance> find_font(Host& h, Call& c, Factory& f, Va collection, W
 
 std::optional<Instance> host_fallback(const Design& base, std::u16string_view character, std::u16string_view locale,
                                       const Wanted& wanted) {
+    static std::mutex lock;
     static std::map<std::tuple<const void*, std::u16string, std::u16string>, FacePtr> known;
+    static std::uint64_t seen{};
     std::u16string text(character);
     if (mongolian_selector(text[0])) text = u"\u1820";
-    if (known.size() > 4096) known.clear();
-    const auto [it, fresh] = known.try_emplace({base.face.get(), text, std::u16string(locale)});
-    if (fresh) it->second = fallback_face(base, text, locale);
-    if (!it->second) return {};
-    Instance out{it->second, {}, 0, 0, {}};
+    FacePtr found;
+    {
+        std::scoped_lock hold(lock);
+        if (const auto now = offscreen::fonts::generation(); now != seen) { known.clear(); seen = now; }
+        const auto key = std::tuple(static_cast<const void*>(base.face.get()), text, std::u16string(locale));
+        if (const auto it = known.find(key); it != known.end()) found = it->second;
+        else {
+            found = fallback_face(base, text, locale);
+            if (found) {
+                if (known.size() >= 2048) known.clear();
+                known.emplace(key, found);
+            }
+        }
+    }
+    if (!found) return {};
+    Instance out{found, {}, 0, 0, {}};
     const auto d = out.design();
     if (wanted.weight >= 600 && d->weight < 550) out.simulations |= bold_simulation;
     if (wanted.style && !d->style) out.simulations |= oblique_simulation;

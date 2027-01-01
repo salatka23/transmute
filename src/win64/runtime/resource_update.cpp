@@ -98,12 +98,14 @@ Types existing(const Image& image) {
     const auto children = [&](std::size_t at) {
         std::vector<Child> list;
         const unsigned total = load<Word>(file,base+at+12)+load<Word>(file,base+at+14);
+        list.reserve(total);
         for (unsigned i = 0; i < total; ++i) {
             const auto name = load<Dword>(file,base+at+16+i*8);
             Child child{{},load<Dword>(file,base+at+20+i*8)};
             if (name >> 31) {
                 const auto text = base+(name & 0x7fffffff);
                 const auto length = load<Word>(file,text);
+                child.id.name.reserve(length);
                 for (unsigned k = 0; k < length; ++k) child.id.name += load<char16_t>(file,text+2+k*2);
             } else child.id.id = Word(name);
             list.push_back(std::move(child));
@@ -127,18 +129,78 @@ Types existing(const Image& image) {
     return out;
 }
 
+// Look up a single resource (e.g. MUI #1) without copying the whole .rsrc tree.
+std::optional<std::span<const std::uint8_t>> find_mui_resource(const Image& image) {
+    const auto root = image.directory(2);
+    if (!root) return std::nullopt;
+    const auto base = image.offset(root);
+    const auto& file = image.file;
+    if (base >= file.size()) return std::nullopt;
+    const auto match_name = [&](Dword entry_name, std::u16string_view wanted) {
+        if (!(entry_name >> 31)) return false;
+        const auto text = base+(entry_name & 0x7fffffff);
+        const auto length = load<Word>(file,text);
+        if (length != wanted.size()) return false;
+        for (unsigned k = 0; k < length; ++k)
+            if (load<char16_t>(file,text+2+k*2) != wanted[k]) return false;
+        return true;
+    };
+    const auto subdir = [](Dword target) {
+        if (!(target >> 31)) throw FileError(bad_image,"malformed resource directory");
+        return target & 0x7fffffff;
+    };
+    const unsigned type_count = load<Word>(file,base+12)+load<Word>(file,base+14);
+    for (unsigned i = 0; i < type_count; ++i) {
+        if (!match_name(load<Dword>(file,base+16+i*8),u"MUI")) continue;
+        const auto names_at = subdir(load<Dword>(file,base+20+i*8));
+        const unsigned name_count = load<Word>(file,base+names_at+12)+load<Word>(file,base+names_at+14);
+        for (unsigned j = 0; j < name_count; ++j) {
+            const auto id = load<Dword>(file,base+names_at+16+j*8);
+            if ((id >> 31) || Word(id) != 1) continue;
+            const auto langs_at = subdir(load<Dword>(file,base+names_at+20+j*8));
+            const unsigned lang_count = load<Word>(file,base+langs_at+12)+load<Word>(file,base+langs_at+14);
+            if (!lang_count) return std::nullopt;
+            // Lowest language ID matches std::map<Word,Data>::begin().
+            Dword best_target{};
+            Word best_lang = 0xffff;
+            bool found_lang = false;
+            for (unsigned k = 0; k < lang_count; ++k) {
+                const auto lid = load<Dword>(file,base+langs_at+16+k*8);
+                const auto target = load<Dword>(file,base+langs_at+20+k*8);
+                const Word lang = (lid >> 31) ? Word{} : Word(lid);
+                if (!found_lang || lang < best_lang) {
+                    best_lang = lang;
+                    best_target = target;
+                    found_lang = true;
+                }
+            }
+            const auto entry = base+best_target;
+            const auto at = image.offset(load<Dword>(file,entry));
+            const auto size = load<Dword>(file,entry+4);
+            if (at > file.size() || file.size()-at < size) throw FileError(bad_image,"truncated resource");
+            return std::span<const std::uint8_t>(file.data()+at,size);
+        }
+    }
+    return std::nullopt;
+}
+
 // The contents of a resource section that starts at `rva`.
 Bytes section_contents(const Types& types, Dword rva) {
     // Directories, then data entries, then names, then the data itself.
-    std::size_t directories = 16+types.size()*8, entries = 0;
-    for (const auto& [_,names] : types) {
+    std::size_t directories = 16+types.size()*8, entries = 0, payload_est = 0;
+    for (const auto& [type,names] : types) {
         directories += 16+names.size()*8;
-        for (const auto& [__,languages] : names) {
+        if (!type.name.empty()) payload_est += 2+type.name.size()*2;
+        for (const auto& [name,languages] : names) {
             directories += 16+languages.size()*8;
             entries += languages.size();
+            if (!name.name.empty()) payload_est += 2+name.name.size()*2;
+            for (const auto& [__,item] : languages) payload_est += item.bytes.size()+8;
         }
     }
-    Bytes out(directories+entries*16);
+    Bytes out;
+    out.reserve(directories+entries*16+payload_est);
+    out.resize(directories+entries*16);
     std::map<String,Dword> texts;
     const auto text = [&](const String& name) {
         const auto [it,fresh] = texts.try_emplace(name,Dword(out.size()));
@@ -163,6 +225,7 @@ Bytes section_contents(const Types& types, Dword rva) {
         return std::size_t(std::ranges::count_if(map,[](const auto& item) { return !item.first.name.empty(); }));
     };
     std::vector<std::pair<std::size_t,const Data*>> data;
+    data.reserve(entries);
     const auto root = open(strings(types),types.size());
     std::size_t i = 0;
     for (const auto& [type,names] : types) {
@@ -282,7 +345,9 @@ Bytes rebuild(Image image, const Types& types) {
         end = std::max(end,image.address(i)+std::max(image.virtual_size(i),i == at ? 0u : image.raw_size(i)));
     store(file,image.optional+56,Dword(aligned(end,section_align)));
 
-    Bytes out(file.begin(),file.begin()+std::ptrdiff_t(raw));
+    Bytes out;
+    out.reserve(std::size_t(raw)+contents.size()+(file.size()-std::size_t(raw+old)));
+    out.insert(out.end(),file.begin(),file.begin()+std::ptrdiff_t(raw));
     out.insert(out.end(),contents.begin(),contents.end());
     out.insert(out.end(),file.begin()+std::ptrdiff_t(raw+old),file.end());
     if (const auto sum = image.optional+64; load<Dword>(out,sum)) store(out,sum,image_checksum(out,sum));
@@ -296,20 +361,31 @@ struct Handle {
     Va value;
     ~Handle() { if (value != ~Va{}) CoreOps::invoke(x,K,"CloseHandle",{value}); }
 };
+constexpr Va io_chunk = 65536;
 // The bytes of a file; the last error is set when there are none.
+// Stream in bounded guest chunks so large PE files do not double guest VM peak.
 std::optional<Bytes> read_file(Context& x, const String& path) {
     const auto name = CoreOps::scratch(x,(path.size()+1)*2+16);
     x.m.write(name.address,path.c_str(),(path.size()+1)*2);
     const Handle file{x,CoreOps::invoke(x,K,"CreateFileW",{name.address,0x80000000,1,0,3,0,0})};
     if (file.value == ~Va{}) return std::nullopt;
-    const auto field = name.address+(path.size()+1)*2+7 & ~Va{7};
+    const auto field = (name.address+(path.size()+1)*2+7) & ~Va{7};
     if (!CoreOps::invoke(x,K,"GetFileSizeEx",{file.value,field})) return std::nullopt;
     const auto size = x.m.read<Va>(field);
     if (!size || size >> 31) { x.c.error(size ? 8 : file_empty); return std::nullopt; }
-    const auto buffer = CoreOps::scratch(x,size);
-    if (!Dword(CoreOps::invoke(x,K,"ReadFile",{file.value,buffer.address,size,field,0}))) return std::nullopt;
-    Bytes out(x.m.read<Dword>(field));
-    x.m.read(buffer.address,out.data(),out.size());
+    const auto chunk = std::min(size,io_chunk);
+    const auto buffer = CoreOps::scratch(x,chunk);
+    Bytes out(static_cast<std::size_t>(size));
+    std::size_t total = 0;
+    while (total < out.size()) {
+        const auto want = std::min<Va>(chunk,out.size()-total);
+        if (!Dword(CoreOps::invoke(x,K,"ReadFile",{file.value,buffer.address,want,field,0}))) return std::nullopt;
+        const auto got = x.m.read<Dword>(field);
+        if (!got) break;
+        x.m.read(buffer.address,out.data()+total,got);
+        total += got;
+    }
+    out.resize(total);
     return out;
 }
 bool write_file(Context& x, const String& path, const Bytes& bytes) {
@@ -317,10 +393,18 @@ bool write_file(Context& x, const String& path, const Bytes& bytes) {
     x.m.write(name.address,path.c_str(),(path.size()+1)*2);
     const Handle file{x,CoreOps::invoke(x,K,"CreateFileW",{name.address,0x40000000,0,0,3,0,0})};
     if (file.value == ~Va{}) return false;
-    const auto buffer = CoreOps::scratch(x,bytes.size());
-    x.m.write(buffer.address,bytes.data(),bytes.size());
-    return Dword(CoreOps::invoke(x,K,"WriteFile",{file.value,buffer.address,bytes.size(),name.address,0})) &&
-           Dword(CoreOps::invoke(x,K,"SetEndOfFile",{file.value}));
+    const auto chunk = std::min<Va>(std::max<std::size_t>(bytes.size(),1),io_chunk);
+    const auto buffer = CoreOps::scratch(x,chunk);
+    std::size_t total = 0;
+    while (total < bytes.size()) {
+        const auto part = std::min<std::size_t>(std::size_t(chunk),bytes.size()-total);
+        x.m.write(buffer.address,bytes.data()+total,part);
+        if (!Dword(CoreOps::invoke(x,K,"WriteFile",{file.value,buffer.address,part,name.address,0}))) return false;
+        const auto wrote = x.m.read<Dword>(name.address);
+        if (!wrote) return false;
+        total += wrote;
+    }
+    return Dword(CoreOps::invoke(x,K,"SetEndOfFile",{file.value})) != 0;
 }
 
 // ---- Services --------------------------------------------------------------
@@ -328,10 +412,10 @@ bool write_file(Context& x, const String& path, const Bytes& bytes) {
 template<bool W> Va begin(Context& x) { // (file, delete existing)
     if (!x.arg(0)) return x.fail(bad_parameter);
     Update update{service::text(x,x.arg(0),W),0,{}};
-    const auto file = read_file(x,update.path);
+    auto file = read_file(x,update.path);
     if (!file) return 0;
     try {
-        Image image(*file);
+        Image image(std::move(*file));
         // A section may have fewer bytes in the file than it says.
         if (const auto at = image.containing(image.directory(2)); at >= 0)
             image.file.resize(std::max<std::size_t>(image.file.size(),Va(image.raw(unsigned(at)))+image.virtual_size(unsigned(at))));
@@ -397,8 +481,11 @@ Va end(Context& x) { // (handle, discard)
     CoreOps::invoke(x,K,"GlobalFree",{x.arg(0)});
     if (x.arg32(1)) return 1;
     try {
-        const auto file = read_file(x,update->path);
-        return file && write_file(x,update->path,rebuild(Image(*file),update->resources));
+        auto file = read_file(x,update->path);
+        if (!file) return 0;
+        auto rebuilt = rebuild(Image(std::move(*file)),update->resources);
+        update->resources.clear();
+        return write_file(x,update->path,rebuilt);
     } catch (const FileError& e) { return x.fail(e.code); }
 }
 
@@ -413,32 +500,38 @@ Va mui_info(Context& x) {
         x.m.write<Dword>(x.arg(3),0);
         return x.fail(bad_parameter);
     }
-    const auto file = read_file(x,x.c.wide(x.arg(1)));
+    auto file = read_file(x,x.c.wide(x.arg(1)));
     if (!file) return 0;
     Bytes info(fixed);
     try {
-        const auto types = existing(Image(*file));
-        const auto type = types.find(Id{u"MUI",0});
+        const Image image(std::move(*file));
+        const auto mui = find_mui_resource(image);
         store<Dword>(info,8,1); // not language neutral
-        if (type != types.end() && type->second.contains(Id{{},1})) {
-            const auto& bytes = type->second.at(Id{{},1}).begin()->second.bytes;
-            if (bytes.size() < 132 || load<Dword>(bytes,0) != 0xfecdfecd || load<Dword>(bytes,4) > bytes.size())
+        if (mui) {
+            const auto bytes = *mui;
+            const auto load_span = [&](std::size_t at) {
+                if (at > bytes.size() || bytes.size()-at < sizeof(Dword)) throw FileError(bad_image,"malformed resource configuration");
+                Dword value;
+                std::memcpy(&value,bytes.data()+at,sizeof(Dword));
+                return value;
+            };
+            if (bytes.size() < 132 || load_span(0) != 0xfecdfecd || load_span(4) > bytes.size())
                 throw FileError(bad_image,"malformed resource configuration");
             // Offset and size pairs from byte 84: names and numbers of the
             // types in the main file, those in the MUI files, language and
             // fallback language.
-            const auto part = [&](unsigned index) {
-                const auto at = load<Dword>(bytes,84+index*8), size = load<Dword>(bytes,88+index*8);
+            const auto part = [&](unsigned index) -> std::span<const std::uint8_t> {
+                const auto at = load_span(84+index*8), size = load_span(88+index*8);
                 if (at > bytes.size() || bytes.size()-at < size) throw FileError(bad_image,"malformed resource configuration");
-                return Bytes(bytes.begin()+at,bytes.begin()+at+size);
+                return bytes.subspan(at,size);
             };
-            store<Dword>(info,8,(flags & type_flag) ? load<Dword>(bytes,16) << 1 : 0);
+            store<Dword>(info,8,(flags & type_flag) ? load_span(16) << 1 : 0);
             if (flags & checksum_flag) {
                 std::memcpy(info.data()+28,bytes.data()+28,16);
                 std::memcpy(info.data()+12,bytes.data()+44,16);
             }
             info.resize(buffer_at);
-            const auto append = [&](std::size_t field, const Bytes& data) {
+            const auto append = [&](std::size_t field, std::span<const std::uint8_t> data) {
                 if (data.empty()) return;
                 store(info,field,Dword(info.size()));
                 info.insert(info.end(),data.begin(),data.end());
@@ -447,7 +540,7 @@ Va mui_info(Context& x) {
             if (flags & types_flag)
                 for (unsigned i = 0; i < 2; ++i) {
                     // An MUI file lists its own types first.
-                    const auto from = load<Dword>(bytes,16) == 2 ? 1-i : i;
+                    const auto from = load_span(16) == 2 ? 1-i : i;
                     const auto numbers = part(from*2+1);
                     store(info,48+i*12,Dword(numbers.size()/4));
                     append(52+i*12,numbers);

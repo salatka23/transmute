@@ -25,10 +25,10 @@ struct Error { unsigned code; };
 [[noreturn]] void malformed() { throw Error{1812}; }
 
 template<class T>
-T field(const Bytes& data, std::size_t offset) {
-    if (offset > data.size() || sizeof(T) > data.size() - offset) malformed();
+T field(const std::uint8_t* data, std::size_t size, std::size_t offset) {
+    if (offset > size || sizeof(T) > size - offset) malformed();
     T value;
-    std::memcpy(&value, data.data() + offset, sizeof(T));
+    std::memcpy(&value, data + offset, sizeof(T));
     return value;
 }
 
@@ -62,9 +62,11 @@ struct Match {
 
 // Three levels per PE/COFF, type -> name -> language. Keep directory
 // traversal separate from payload consumers (e.g. VERSIONINFO, STRINGTABLE).
+// Reads directly into caller-owned stack buffers without per-node heap copies.
+template<class ReadInto>
 class Directory {
     PeDirectory dir_;
-    const ResourceReader& read_;
+    const ReadInto& read_;
     std::array<std::pair<Va, Va>, 3> parents_{};
     std::size_t name_budget_ = 8u << 20;
     Va image_size_{}; // nonzero for a mapped image: leaves may point anywhere inside it
@@ -78,22 +80,40 @@ class Directory {
             if (at < last && first < end) malformed();
     }
 
-    Bytes bytes(Va offset, Va length) const {
+    void read_into(Va offset, void* dst, Va length) const {
         bounds(offset, length);
-        auto result = read_(Dword(offset), Dword(length));
-        if (result.size() != length) malformed();
-        return result;
+        if (length) read_(Dword(offset), dst, Dword(length));
+    }
+
+    template<class T>
+    T read_value(Va offset) const {
+        T value;
+        read_into(offset, &value, sizeof(T));
+        return value;
     }
 
     bool matches(Va offset, const std::u16string& wanted) {
         if (offset & 1) malformed();
-        auto count = field<Word>(bytes(offset, 2), 0);
-        auto length = 2u * count;
+        const auto count = read_value<Word>(offset);
+        const auto length = 2u * count;
         if (length > name_budget_) malformed();
         name_budget_ -= length;
-        auto raw = bytes(offset + 2, length);
+        bounds(offset + 2, length);
+        if (count <= 128) {
+            std::array<char16_t, 128> raw;
+            if (count) read_(Dword(offset + 2), raw.data(), length);
+            if (count != wanted.size()) return false;
+            bool ascii = true;
+            for (unsigned i = 0; i < count; ++i) {
+                if (raw[i] >= 0x80) { ascii = false; break; }
+                const char16_t ch = (raw[i] >= u'A' && raw[i] <= u'Z') ? char16_t(raw[i] + 32) : raw[i];
+                if (ch != wanted[i]) return false;
+            }
+            if (ascii) return true;
+            return fold_case({raw.data(), count}) == wanted;
+        }
         std::u16string name(count, 0);
-        if (count) std::memcpy(name.data(), raw.data(), length);
+        read_(Dword(offset + 2), name.data(), length);
         return fold_case(name) == wanted;
     }
 
@@ -109,8 +129,9 @@ class Directory {
     }
 
     Dword descend(Dword offset, unsigned level, const Key& wanted) {
-        auto header = bytes(offset, 16);
-        const auto named = field<Word>(header, 12), ids = field<Word>(header, 14);
+        std::array<std::uint8_t, 16> header;
+        read_into(offset, header.data(), header.size());
+        const auto named = field<Word>(header.data(), 16, 12), ids = field<Word>(header.data(), 16, 14);
         const auto count = unsigned(named) + ids;
         const Va start = Va{offset} + 16;
         const Va end = start + 8ull * count;
@@ -120,23 +141,31 @@ class Directory {
         const auto* number = std::get_if<Dword>(&wanted);
         const auto first = number ? named : 0u;
         const auto length = number ? ids : named;
-        auto rows = bytes(start + first * 8, 8u * length);
+        bounds(start + first * 8, 8ull * length);
         Dword selected{};
         unsigned best = 4;
-        for (unsigned i = 0; i < length; ++i) {
-            const auto id = field<Dword>(rows, i * 8);
-            if (bool(id & high) == bool(number)) malformed();
-            if (level == 2) {
-                auto priority = rank(id, *number);
-                if (priority >= best) continue;
-                best = priority;
-            } else {
-                if (number ? id != *number : !matches(id & ~high, std::get<std::u16string>(wanted)))
-                    continue;
-                best = 0;
+        std::array<std::uint8_t, 64 * 8> chunk;
+        for (unsigned done = 0; done < length; ) {
+            const unsigned batch = std::min<unsigned>(64, length - done);
+            read_(Dword(start + (first + done) * 8), chunk.data(), 8u * batch);
+            bool found_best = false;
+            for (unsigned i = 0; i < batch; ++i) {
+                const auto id = field<Dword>(chunk.data(), 8u * batch, i * 8);
+                if (bool(id & high) == bool(number)) malformed();
+                if (level == 2) {
+                    auto priority = rank(id, *number);
+                    if (priority >= best) continue;
+                    best = priority;
+                } else {
+                    if (number ? id != *number : !matches(id & ~high, std::get<std::u16string>(wanted)))
+                        continue;
+                    best = 0;
+                }
+                selected = field<Dword>(chunk.data(), 8u * batch, i * 8 + 4);
+                if (!best) { found_best = true; break; }
             }
-            selected = field<Dword>(rows, i * 8 + 4);
-            if (!best) break;
+            if (found_best) break;
+            done += batch;
         }
         if (best == 4) throw Error{1813 + level};
         if (bool(selected & high) != (level < 2)) malformed();
@@ -149,20 +178,27 @@ class Directory {
 public:
     // Entries of the table at offset, in directory order (names first).
     std::vector<ResourceApi::Listed> entries(Dword offset) {
-        auto header = bytes(offset, 16);
-        const auto named = field<Word>(header, 12), ids = field<Word>(header, 14);
+        std::array<std::uint8_t, 16> header;
+        read_into(offset, header.data(), header.size());
+        const auto named = field<Word>(header.data(), 16, 12), ids = field<Word>(header.data(), 16, 14);
         const unsigned count = unsigned(named) + ids;
-        auto rows = bytes(Va{offset} + 16, 8u * count);
+        bounds(Va{offset} + 16, 8ull * count);
         std::vector<ResourceApi::Listed> keys;
-        for (unsigned i = 0; i < count; ++i) {
-            const auto id = field<Dword>(rows, i * 8);
-            if (!(id & high)) { keys.emplace_back(id); continue; }
-            const auto at = id & ~high;
-            const auto length = field<Word>(bytes(at, 2), 0);
-            auto raw = bytes(Va{at} + 2, 2u * length);
-            std::u16string name(length, 0);
-            if (length) std::memcpy(name.data(), raw.data(), 2u * length);
-            keys.emplace_back(std::move(name));
+        keys.reserve(count);
+        std::array<std::uint8_t, 64 * 8> chunk;
+        for (unsigned done = 0; done < count; ) {
+            const unsigned batch = std::min<unsigned>(64, count - done);
+            read_(Dword(Va{offset} + 16 + done * 8), chunk.data(), 8u * batch);
+            for (unsigned i = 0; i < batch; ++i) {
+                const auto id = field<Dword>(chunk.data(), 8u * batch, i * 8);
+                if (!(id & high)) { keys.emplace_back(id); continue; }
+                const auto at = id & ~high;
+                const auto length = read_value<Word>(at);
+                std::u16string name(length, 0);
+                if (length) read_into(Va{at} + 2, name.data(), 2u * length);
+                keys.emplace_back(std::move(name));
+            }
+            done += batch;
         }
         return keys;
     }
@@ -172,7 +208,7 @@ public:
     // Windows accepts anywhere in the image (packers such as UPX keep
     // resource data in another section). The returned offset then wraps
     // below the directory; image_offset() recovers the signed distance.
-    Directory(PeDirectory directory, const ResourceReader& read, Va image_size = 0)
+    Directory(PeDirectory directory, const ReadInto& read, Va image_size = 0)
         : dir_(directory), read_(read), image_size_(image_size) {
         if (!dir_.rva || !dir_.size || Va{dir_.rva} + dir_.size > (Va{1} << 32)) malformed();
     }
@@ -181,9 +217,10 @@ public:
         auto offset = descend(0, 0, type);
         offset = descend(offset, 1, name);
         offset = descend(offset, 2, language);
-        auto leaf = bytes(offset, 16);
-        const auto rva = field<Dword>(leaf, 0), length = field<Dword>(leaf, 4);
-        if (field<Dword>(leaf, 12)) malformed();
+        std::array<std::uint8_t, 16> leaf;
+        read_into(offset, leaf.data(), leaf.size());
+        const auto rva = field<Dword>(leaf.data(), 16, 0), length = field<Dword>(leaf.data(), 16, 4);
+        if (field<Dword>(leaf.data(), 16, 12)) malformed();
         if (image_size_ && (rva < dir_.rva || Va{rva} - dir_.rva >= dir_.size)) {
             if (Va{rva} + length > image_size_) malformed();
             return {offset, {rva - dir_.rva, length}};
@@ -219,16 +256,32 @@ Va load_string(Call& c, Va root, ResourceEntry block, unsigned slot, bool wide) 
         c.memory.write(output, at);
         return length;
     }
-    std::u16string text(length, 0);
-    if (length) c.memory.read(at, text.data(), 2u * length);
     // One checked store, including the terminator. An invalid output
     // pointer cannot partially replace a caller's cross-page buffer.
     if (wide) {
-        text.resize(std::min(text.size(), std::size_t(capacity - 1)));
-        c.memory.write(output, text.c_str(), (text.size() + 1) * 2);
-        return text.size();
+        const auto copied = std::min<std::size_t>(length, std::size_t(capacity - 1));
+        if (copied <= 255) {
+            std::array<char16_t, 256> buf;
+            if (copied) c.memory.read(at, buf.data(), 2u * copied);
+            buf[copied] = u'\0';
+            c.memory.write(output, buf.data(), (copied + 1) * 2);
+            return copied;
+        }
+        std::u16string text(copied, 0);
+        c.memory.read(at, text.data(), 2u * copied);
+        c.memory.write(output, text.c_str(), (copied + 1) * 2);
+        return copied;
     }
-    auto narrow = utf8(text);
+    std::string narrow;
+    if (length <= 255) {
+        std::array<char16_t, 255> buf;
+        if (length) c.memory.read(at, buf.data(), 2u * length);
+        narrow = utf8({buf.data(), length});
+    } else {
+        std::u16string text(length, 0);
+        c.memory.read(at, text.data(), 2u * length);
+        narrow = utf8(text);
+    }
     if (narrow.size() >= std::size_t(capacity)) {
         std::size_t n = capacity - 1;
         while (n && (narrow[n] & 0xc0) == 0x80) --n;
@@ -243,7 +296,12 @@ Va load_string(Call& c, Va root, ResourceEntry block, unsigned slot, bool wide) 
 std::optional<ResourceEntry> find_resource(PeDirectory directory, const ResourceReader& read,
                                            unsigned type, unsigned name, unsigned language) {
     try {
-        return Directory(directory, read).find(type, name, language).payload;
+        const auto adapter = [&](unsigned offset, void* dst, unsigned length) {
+            auto result = read(offset, length);
+            if (result.size() != length) malformed();
+            std::memcpy(dst, result.data(), length);
+        };
+        return Directory(directory, adapter).find(type, name, language).payload;
     } catch (const Error&) {
         return std::nullopt;
     }
@@ -308,11 +366,9 @@ unsigned ResourceApi::list(Call& c, Va module, Va type, Va name, unsigned depth,
         const auto& image = found->second;
         const auto root = image.root;
         if (!image.directory.size || !image.directory.rva) return 1812;
-        ResourceReader reader = [&](unsigned offset, unsigned length) {
-            Bytes data(length);
-            try { c.memory.read(root + offset, data.data(), data.size()); }
+        const auto reader = [&](unsigned offset, void* dst, unsigned length) {
+            try { c.memory.read(root + offset, dst, length); }
             catch (const MemoryFault&) { malformed(); }
-            return data;
         };
         Directory directory(image.directory, reader);
         Dword offset = 0;
@@ -353,14 +409,12 @@ std::optional<Va> ResourceApi::dispatch(std::string_view name, Call& c) {
             image.loaded.insert(address);
             return address;
         }
-        ResourceReader reader = [&](unsigned offset, unsigned length) {
-            Bytes data(length);
+        const auto reader = [&](unsigned offset, void* dst, unsigned length) {
             try {
-                c.memory.read(root + offset, data.data(), data.size());
+                c.memory.read(root + offset, dst, length);
             } catch (const MemoryFault&) {
                 malformed();
             }
-            return data;
         };
         // A mapped image's SizeOfImage bounds resource data outside the
         // directory (OptionalHeader.SizeOfImage at e_lfanew + 0x50).

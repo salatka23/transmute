@@ -104,7 +104,9 @@ Va native_io(std::string_view name, Call& c, ProcessApi& process, FileApi& files
             io.done=memory.read<Word>(request+8);
         }
         const Word status=(!write && length && !io.done) ? end_of_file : 0;
-        memory.write(request,std::array<Va,2>{status,io.done});
+        const std::array<Va,2> iosb{status,io.done};
+        if (auto* dst = direct_span(memory,request,sizeof(iosb),fast_write)) std::memcpy(dst,iosb.data(),sizeof(iosb));
+        else memory.write(request,iosb);
         if (signal) signal();
         if (apc && (!status || extended)) {
             const bool queued=extended ?

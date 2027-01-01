@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -112,7 +113,16 @@ struct Realized {
     int advance(std::uint16_t id) const; // whole pixels, as GDI lays out text
 
 private:
-    mutable std::array<std::optional<Glyph>, 0x500> cache_;
+    struct CachedGlyph {
+        std::uint16_t id{};
+        std::int32_t advance{std::numeric_limits<std::int32_t>::min()};
+        bool populated() const noexcept { return advance != std::numeric_limits<std::int32_t>::min(); }
+    };
+    static constexpr std::size_t page_size = 128;
+    static constexpr std::size_t page_count = 0x500 / page_size;
+    static constexpr std::size_t cache_limit = page_size * page_count;
+    mutable std::array<CachedGlyph, page_size> ascii_{};
+    mutable std::array<std::unique_ptr<std::array<CachedGlyph, page_size>>, page_count - 1> pages_{};
 };
 std::shared_ptr<const Realized> realize(const Style& style);
 std::shared_ptr<const Realized> realize(const FacePtr& face, const Style& style);

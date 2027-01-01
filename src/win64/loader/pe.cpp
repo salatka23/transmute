@@ -388,7 +388,27 @@ void PeReader::relocations() {
         // The entire block is bounded above. In particular there is no
         // dangling byte, even when the next Go block is not DWORD-aligned.
         const bool bounded = page >= lo && Va{page} + page_size + 7 <= hi;
-        for (Va at = 8; at < size; at += 2) {
+        Va at = 8;
+        const auto entries = (size - 8) / 2;
+        if (bounded && entries <= limit - actions.size()) {
+            // MSVC and Go emit long runs of DIR64s. Grow once for the
+            // block and keep the output cursor local. The section bound
+            // includes the seven possible bytes on the following page.
+            const auto start = actions.size();
+            actions.resize(start + entries);
+            auto* out = actions.data() + start;
+            for (; at < size; at += 2) {
+                Ordinal item;
+                std::memcpy(&item, table.data() + at, sizeof item);
+                if ((item >> 12) != 10) break;
+                const Rva target = page + (item & 0xfff);
+                ordered &= target >= prior_end;
+                prior_end = target + 8;
+                *out++ = {target, true};
+            }
+            if (at < size) actions.resize(start + (at - 8) / 2);
+        }
+        for (; at < size; at += 2) {
             Ordinal item;
             std::memcpy(&item, table.data()+at, sizeof item);
             const auto type = item >> 12;
@@ -465,22 +485,48 @@ bool PeReader::dense_exports(Bytes directory, Rva count) {
     const auto ordinals = bytes(number<Rva>(directory, 36), count * 2, "export ordinals");
     auto dense = std::make_shared<PeImage::DenseExports>();
     dense->rows.reserve(count);
-    dense->names.reserve(std::min<std::size_t>(dir.size, count * 64));
+    // MSVC packs the sorted strings consecutively. Snapshot the bounded
+    // string pool once, then validate the private copy. Other layouts can
+    // use the ordinary name reader below.
+    const auto first = number<Rva>(names);
+    const auto last = number<Rva>(names, 4 * (count - 1));
+    if (last >= first && last - first < name_budget_) {
+        const auto length = last - first + name_view(last, "export name").size() + 1;
+        const auto& s = section(first, 1, "export name");
+        if (length <= name_budget_ + count && contains(s.raw_size, first - s.rva, length)) {
+            const auto* start = file_.data() + s.raw_offset + (first - s.rva);
+            dense->names.assign(start, start + length);
+        }
+    }
+    const bool packed = !dense->names.empty();
+    if (!packed) dense->names.reserve(std::min<std::size_t>(dir.size, count * 64));
+    Rva used = 0;
     for (Rva i = 0; i < count; ++i) {
         const auto target = number<Rva>(eat, i * 4);
         if (!target || (target >= dir.rva && target - dir.rva < dir.size) ||
             number<Ordinal>(ordinals, 2 * i) != i) return false;
         section(target, 1, "export");
-        const auto symbol = name_view(number<Rva>(names, i * 4), "export name");
-        const auto length = static_cast<Rva>(symbol.size());
-        if (dense->names.size()+length > name_budget_) fail("too many import/export names");
-        const auto pos = static_cast<Rva>(dense->names.size());
-        dense->names.insert(dense->names.end(),symbol.begin(),symbol.end());
-        const PeImage::DenseExports::Row row{target,pos,length};
+        const auto rva = number<Rva>(names, i * 4);
+        const auto pos = used;
+        if (packed) {
+            if (rva != first + pos || pos >= dense->names.size()) return false;
+            const auto* start = dense->names.data() + pos;
+            const auto limit = std::min<std::size_t>(65536, dense->names.size() - pos);
+            const auto* end = static_cast<const char*>(std::memchr(start, 0, limit));
+            if (!end || end == start) return false;
+            used += static_cast<Rva>(end - start);
+        } else {
+            const auto symbol = name_view(rva, "export name");
+            if (used + symbol.size() > name_budget_) fail("too many import/export names");
+            dense->names.insert(dense->names.end(), symbol.begin(), symbol.end());
+            used += static_cast<Rva>(symbol.size());
+        }
+        const PeImage::DenseExports::Row row{target, pos, used - pos};
         if (i && dense->name(dense->rows.back()) >= dense->name(row)) return false;
         dense->rows.push_back(row);
+        used += packed;
     }
-    account(dense->names.size());
+    account(used - (packed ? count : 0));
     image_.dense_exports_ = std::move(dense);
     return true;
 }
@@ -634,6 +680,19 @@ void PeReader::exceptions() {
     // of rows. Cache the executable extent and the raw (not zero-filled)
     // unwind extent separately. headers() bounded both by SizeOfImage.
     Rva code_lo = 0, code_hi = 0, unwind_lo = 0, unwind_hi = 0;
+    const auto check_function = [&](Rva start, Rva end) {
+        if (start >= code_lo && end <= code_hi) return;
+        const auto& s = section(start, end - start, "exception function");
+        if (!(section_rights(s) & Execute)) fail("invalid exception function range");
+        code_lo = s.rva;
+        code_hi = s.rva + extent(s);
+    };
+    const auto check_unwind = [&](Rva info, Rva size) {
+        if (info >= unwind_lo && Va{info} + size <= unwind_hi) return;
+        const auto& s = raw_section(info, size, "unwind info");
+        unwind_lo = s.rva;
+        unwind_hi = s.rva + s.raw_size;
+    };
     bool unsorted = false;
     for (std::size_t i = 0; i < table.size(); i += 12) {
         const auto [start, end, unwind] = number<std::array<Rva, 3>>(table, i);
@@ -661,12 +720,7 @@ void PeReader::exceptions() {
         if (i && start == prior_start && end == prior_end) continue;
         if (start >= end || (start >= prior_start && start < prior_end))
             fail("invalid exception function range");
-        if (start < code_lo || end > code_hi) {
-            const auto& s = section(start, end - start, "exception function");
-            if (!(section_rights(s) & Execute)) fail("invalid exception function range");
-            code_lo = s.rva;
-            code_hi = s.rva + extent(s);
-        }
+        check_function(start, end);
         if (start < prior_start) {
             unsorted = true;
             break; // validate the entire private sorted table below
@@ -674,13 +728,7 @@ void PeReader::exceptions() {
         // Bit zero indicates an indirect RUNTIME_FUNCTION, not UNWIND_INFO.
         // Windows does not validate unwind data at load time. A few linker
         // outputs contain unaligned entries; they only matter if unwound.
-        const auto info = unwind & ~1u;
-        const auto size = unwind & 1 ? 12u : 4u;
-        if (info < unwind_lo || Va{info} + size > unwind_hi) {
-            const auto& s = raw_section(info, size, "unwind info");
-            unwind_lo = s.rva;
-            unwind_hi = s.rva + s.raw_size;
-        }
+        check_unwind(unwind & ~1u, unwind & 1 ? 12u : 4u);
         prior_start = start;
         prior_end = end;
     }
@@ -690,22 +738,34 @@ void PeReader::exceptions() {
         // too. Only reorder independent entries, never address-dependent
         // fixups, indirect chains, or overlapping/ambiguous ranges.
         auto& contents = *image_.contents_;
-        for (const auto& r : contents.relocations)
-            if (r.rva < Va{dir.rva} + dir.size && Va{r.rva} + r.width() > dir.rva)
-                fail("relocation in unordered exception table");
+        const auto& fixups = contents.relocations;
+        const auto fixup = std::partition_point(fixups.begin(), fixups.end(),
+            [&](const auto& r) { return Va{r.rva} + r.width() <= dir.rva; });
+        if (fixup != fixups.end() && fixup->rva < Va{dir.rva} + dir.size)
+            fail("relocation in unordered exception table");
         auto& sorted = contents.sorted_exceptions;
         static_assert(sizeof(sorted.front()) == 12);
         sorted.resize(table.size() / 12);
-        std::memcpy(sorted.data(), table.data(), table.size());
-        // Equal starts will be rejected below regardless of the order of
-        // the remaining fields. Only compare the key the unwinder uses.
-        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a[0] < b[0]; });
+        // Go interleaves an ordered group of high RVAs with the ordinary
+        // functions. Split at the final function while making the private
+        // copy. Check the result before relying on this linker convention.
+        const auto split = number<Rva>(table, table.size() - 12);
+        auto low = sorted.begin(), high = sorted.end();
+        for (std::size_t i = 0; i < table.size(); i += 12) {
+            const auto row = number<std::array<Rva, 3>>(table, i);
+            if (row[0] <= split) *low++ = row;
+            else *--high = row;
+        }
+        std::reverse(high, sorted.end());
+        const auto before = [](const auto& a, const auto& b) { return a[0] < b[0]; };
+        if (!std::is_sorted(sorted.begin(), sorted.end(), before))
+            std::sort(sorted.begin(), sorted.end(), before);
         prior_end = 0;
         for (const auto& [start, end, unwind] : sorted) {
-            if (start >= end || start < prior_end || (unwind & 1) ||
-                !(section_rights(section(start, end - start, "exception function")) & Execute))
+            if (start >= end || start < prior_end || (unwind & 1))
                 fail("invalid exception function range");
-            bytes(unwind, 4, "unwind info");
+            check_function(start, end);
+            check_unwind(unwind, 4);
             prior_end = end;
         }
         contents.segments.push_back({dir.rva, {reinterpret_cast<const std::uint8_t*>(sorted.data()), table.size()}});

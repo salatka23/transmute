@@ -75,20 +75,55 @@ using ChildPtr = std::shared_ptr<darwin::Child>;
 constexpr Va first_handle = 0x40000, handle_limit = NamedPipes::first;
 constexpr Dword inherit = 1, protect_from_close = 2;
 constexpr Dword still_active = 259, wait_timeout = 258;
-constexpr std::string_view names[]{
-    "GetStdHandle","SetStdHandle","OpenProcess","IsWow64Process","IsWow64Process2","ResumeThread",
-    "CreateJobObjectA","CreateJobObjectW","OpenJobObjectA","OpenJobObjectW",
-    "SetInformationJobObject","QueryInformationJobObject",
-    "AssignProcessToJobObject","IsProcessInJob","TerminateJobObject","TerminateProcess",
-    "DuplicateHandle", "CreateProcessW", "CreateProcessA", "CreatePipe", "PeekNamedPipe", "GetHandleInformation",
-    "SetHandleInformation", "GetExitCodeProcess", "GetExitCodeThread", "GetProcessId", "GetThreadId", "GetProcessIdOfThread",
-    "GetStartupInfoW", "GetStartupInfoA", "GetProcessTimes", "WaitForSingleObject", "WaitForSingleObjectEx",
-    "CloseHandle", "ReadFile", "WriteFile", "GetFileType",
-    "GetNamedPipeInfo", "SetNamedPipeHandleState", "GetNamedPipeHandleStateW", "GetNamedPipeHandleStateA",
-    "NtQueryInformationFile", "NtQueryVolumeInformationFile",
-    "WaitForDebugEvent", "WaitForDebugEventEx", "ContinueDebugEvent", "DebugActiveProcess",
-    "DebugActiveProcessStop", "DebugSetProcessKillOnExit", "DebugBreakProcess", "CheckRemoteDebuggerPresent"
-};
+constexpr bool process_service_known(std::string_view name) noexcept {
+    switch (name.size()) {
+    case 8: return name == "ReadFile";
+    case 9: return name == "WriteFile";
+    case 10: return name == "CreatePipe";
+    case 11: return name == "CloseHandle" || name == "GetFileType" || name == "OpenProcess" || name == "GetThreadId";
+    case 12: return name == "GetStdHandle" || name == "SetStdHandle" || name == "ResumeThread" || name == "GetProcessId";
+    case 13: return name == "PeekNamedPipe";
+    case 14: return name == "CreateProcessW" || name == "CreateProcessA" || name == "IsProcessInJob" ||
+                    name == "IsWow64Process" || name == "OpenJobObjectA" || name == "OpenJobObjectW";
+    case 15: return name == "DuplicateHandle" || name == "GetStartupInfoW" || name == "GetStartupInfoA" ||
+                    name == "GetProcessTimes" || name == "IsWow64Process2";
+    case 16: return name == "GetNamedPipeInfo" || name == "TerminateProcess" || name == "CreateJobObjectA" ||
+                    name == "CreateJobObjectW";
+    case 17: return name == "GetExitCodeThread" || name == "WaitForDebugEvent" || name == "DebugBreakProcess";
+    case 18: return name == "GetExitCodeProcess" || name == "TerminateJobObject" || name == "DebugActiveProcess" ||
+                    name == "ContinueDebugEvent";
+    case 19: return name == "WaitForSingleObject" || name == "WaitForDebugEventEx";
+    case 20: return name == "GetHandleInformation" || name == "SetHandleInformation" || name == "GetProcessIdOfThread";
+    case 21: return name == "WaitForSingleObjectEx";
+    case 22: return name == "NtQueryInformationFile" || name == "DebugActiveProcessStop";
+    case 23: return name == "SetNamedPipeHandleState" || name == "SetInformationJobObject";
+    case 24: return name == "GetNamedPipeHandleStateW" || name == "GetNamedPipeHandleStateA" ||
+                    name == "AssignProcessToJobObject";
+    case 25: return name == "QueryInformationJobObject" || name == "DebugSetProcessKillOnExit";
+    case 26: return name == "CheckRemoteDebuggerPresent";
+    case 28: return name == "NtQueryVolumeInformationFile";
+    default: return false;
+    }
+}
+
+static_assert([] {
+    constexpr std::string_view expected[]{
+        "GetStdHandle","SetStdHandle","OpenProcess","IsWow64Process","IsWow64Process2","ResumeThread",
+        "CreateJobObjectA","CreateJobObjectW","OpenJobObjectA","OpenJobObjectW",
+        "SetInformationJobObject","QueryInformationJobObject",
+        "AssignProcessToJobObject","IsProcessInJob","TerminateJobObject","TerminateProcess",
+        "DuplicateHandle","CreateProcessW","CreateProcessA","CreatePipe","PeekNamedPipe","GetHandleInformation",
+        "SetHandleInformation","GetExitCodeProcess","GetExitCodeThread","GetProcessId","GetThreadId","GetProcessIdOfThread",
+        "GetStartupInfoW","GetStartupInfoA","GetProcessTimes","WaitForSingleObject","WaitForSingleObjectEx",
+        "CloseHandle","ReadFile","WriteFile","GetFileType",
+        "GetNamedPipeInfo","SetNamedPipeHandleState","GetNamedPipeHandleStateW","GetNamedPipeHandleStateA",
+        "NtQueryInformationFile","NtQueryVolumeInformationFile",
+        "WaitForDebugEvent","WaitForDebugEventEx","ContinueDebugEvent","DebugActiveProcess",
+        "DebugActiveProcessStop","DebugSetProcessKillOnExit","DebugBreakProcess","CheckRemoteDebuggerPresent"
+    };
+    for (auto n : expected) if (!process_service_known(n)) return false;
+    return true;
+}());
 
 // Process-level debugging. Each debuggee is a direct child in its own
 // runner, so the events are those this runner observes: process creation,
@@ -143,6 +178,98 @@ struct Object {
     Dword thread_id() const { return tid ? tid : child->id()+1; }
 };
 
+class ProcessHandleTable {
+public:
+    static constexpr std::size_t capacity = static_cast<std::size_t>(handle_limit - first_handle);
+
+    std::size_t size() const noexcept { return live_count_; }
+
+    Object* find(Va token) noexcept {
+        if (token < first_handle || token >= handle_limit) return nullptr;
+        const auto idx = static_cast<std::size_t>(token - first_handle);
+        return idx < slots_.size() && slots_[idx].has_value() ? &*slots_[idx] : nullptr;
+    }
+
+    const Object* find(Va token) const noexcept {
+        if (token < first_handle || token >= handle_limit) return nullptr;
+        const auto idx = static_cast<std::size_t>(token - first_handle);
+        return idx < slots_.size() && slots_[idx].has_value() ? &*slots_[idx] : nullptr;
+    }
+
+    Va insert(Object object, Va exact = 0) {
+        if (exact) {
+            if (exact < first_handle || exact >= handle_limit) throw FileError(6,"handle value in use");
+            const auto idx = static_cast<std::size_t>(exact - first_handle);
+            if (idx >= slots_.size()) slots_.resize(idx + 1);
+            if (slots_[idx].has_value()) throw FileError(6,"handle value in use");
+            if (object.flags & inherit) ++inheritable_count_;
+            slots_[idx].emplace(std::move(object));
+            ++live_count_;
+            return exact;
+        }
+        if (live_count_ >= capacity) throw FileError(4,"process handle table full");
+        for (;;) {
+            const auto token = next_++;
+            if (next_ == handle_limit) next_ = first_handle;
+            const auto idx = static_cast<std::size_t>(token - first_handle);
+            if (idx >= slots_.size()) slots_.resize(idx + 1);
+            if (!slots_[idx].has_value()) {
+                if (object.flags & inherit) ++inheritable_count_;
+                slots_[idx].emplace(std::move(object));
+                ++live_count_;
+                return token;
+            }
+        }
+    }
+
+    void erase(Va token) noexcept {
+        if (token < first_handle || token >= handle_limit) return;
+        const auto idx = static_cast<std::size_t>(token - first_handle);
+        if (idx >= slots_.size() || !slots_[idx].has_value()) return;
+        if (slots_[idx]->flags & inherit) --inheritable_count_;
+        slots_[idx].reset();
+        --live_count_;
+    }
+
+    void set_flags(Va token, Dword mask, Dword value) noexcept {
+        if (auto* obj = find(token)) {
+            const bool had = (obj->flags & inherit) != 0;
+            obj->flags = (obj->flags & ~mask) | (value & mask);
+            const bool has = (obj->flags & inherit) != 0;
+            if (had != has) inheritable_count_ += has ? 1 : ~std::size_t{0};
+        }
+    }
+
+    void erase_console(const Console* target) noexcept {
+        for (auto& slot : slots_) {
+            if (slot && slot->console.get() == target) {
+                if (slot->flags & inherit) --inheritable_count_;
+                slot.reset();
+                --live_count_;
+            }
+        }
+    }
+
+    void append_inheritable(std::vector<Va>& out) const {
+        if (!inheritable_count_) return;
+        out.reserve(out.size() + inheritable_count_);
+        for (std::size_t i = 0; i < slots_.size(); ++i)
+            if (slots_[i] && (slots_[i]->flags & inherit)) out.push_back(first_handle + i);
+    }
+
+    void clear() noexcept {
+        slots_.clear();
+        live_count_ = 0;
+        inheritable_count_ = 0;
+    }
+
+private:
+    std::vector<std::optional<Object>> slots_;
+    std::size_t live_count_{};
+    std::size_t inheritable_count_{};
+    Va next_{first_handle};
+};
+
 void check_buffer(Memory& memory, Va address, Va length, unsigned access = Write) {
     if (!length) return;
     if (!address || length > UINT64_MAX - address) throw FileError(998, "invalid process buffer");
@@ -168,26 +295,36 @@ struct LaunchImage {
 LaunchImage check_image(File& file) {
     // Reject non-AMD64 launch requests before creating another process.
     // The child's normal PE loader validates the full image and dependencies.
-    std::array<unsigned char, 64> dos{};
-    if (file.read_at(dos.data(), dos.size(), 0) != dos.size() || dos[0] != 'M' || dos[1] != 'Z')
+    // Read 512 bytes once so normal PE headers avoid a second read_at syscall.
+    constexpr std::size_t optional = 24;
+    constexpr std::size_t pe_need = optional + 68 + 2;
+    std::array<unsigned char, 512> initial{};
+    const auto got = file.read_at(initial.data(), initial.size(), 0);
+    if (got < 64 || initial[0] != 'M' || initial[1] != 'Z')
         throw FileError(193, "invalid DOS header");
     Dword offset{};
-    std::memcpy(&offset, dos.data() + 60, sizeof(offset));
-    // Read through Subsystem once, including the fields used for debug launches.
-    constexpr std::size_t optional = 24;
-    std::array<unsigned char, optional + 68 + 2> pe{};
-    const auto size = file.read_at(pe.data(), pe.size(), offset);
-    if (size < optional + 2 || std::memcmp(pe.data(), "PE\0\0", 4))
+    std::memcpy(&offset, initial.data() + 60, sizeof(offset));
+    std::array<unsigned char, pe_need> pe_buf{};
+    const unsigned char* pe = nullptr;
+    std::size_t size = 0;
+    if (offset <= got && got - offset >= pe_need) {
+        pe = initial.data() + offset;
+        size = pe_need;
+    } else {
+        size = file.read_at(pe_buf.data(), pe_buf.size(), offset);
+        pe = pe_buf.data();
+    }
+    if (size < optional + 2 || std::memcmp(pe, "PE\0\0", 4))
         throw FileError(193, "invalid PE signature");
     if (pe[4] != 0x64 || pe[5] != 0x86) throw FileError(216, "expected AMD64 executable");
     if (pe[24] != 0x0b || pe[25] != 0x02 || !(pe[22] & 2) || (pe[23] & 0x20))
         throw FileError(193, "expected PE32+ executable");
     LaunchImage result;
-    std::memcpy(&result.subsystem, pe.data() + optional + 68, sizeof(result.subsystem));
+    std::memcpy(&result.subsystem, pe + optional + 68, sizeof(result.subsystem));
     if (size >= optional + 48) {
         Dword entry{};
-        std::memcpy(&entry, pe.data() + optional + 16, sizeof(entry));
-        std::memcpy(&result.base, pe.data() + optional + 24, sizeof(result.base));
+        std::memcpy(&entry, pe + optional + 16, sizeof(entry));
+        std::memcpy(&result.base, pe + optional + 24, sizeof(result.base));
         if (entry) result.entry = result.base + entry;
     }
     return result;
@@ -253,7 +390,9 @@ Va write_standard(Call& call, unsigned stream) {
     Dword written = 0;
     while (written < size) {
         const auto part = std::min<std::size_t>(size-written,data.size());
-        call.memory.read(call.arg(1)+written,data.data(),part);
+        if (const auto* src = direct_span(call.memory,call.arg(1)+written,part,fast_read))
+            std::memcpy(data.data(),src,part);
+        else call.memory.read(call.arg(1)+written,data.data(),part);
         const auto n = std::fwrite(data.data(),1,part,file);
         written += Dword(n);
         if (n != part) break;
@@ -273,7 +412,10 @@ Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe, Cancellati
         const auto size = std::min<std::size_t>(bytes, chunk.size());
         check_buffer(m, buffer, size);
         const auto [copied, total] = pipe->peek(chunk.data(), size);
-        if (copied) m.write(buffer, chunk.data(), copied);
+        if (copied) {
+            if (auto* dst = direct_span(m, buffer, copied, fast_write)) std::memcpy(dst, chunk.data(), copied);
+            else m.write(buffer, chunk.data(), copied);
+        }
         if (arg(3)) m.write(arg(3), Dword(copied));
         if (arg(4)) m.write(arg(4), Dword(total));
         if (arg(5)) m.write(arg(5), 0u-Dword(copied)); // no messages in a byte pipe
@@ -287,12 +429,17 @@ Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe, Cancellati
     check_buffer(m, buffer, bytes, reading ? Write : Read);
     if (reading) {
         const auto n = pipe->read(chunk.data(),std::min<std::size_t>(bytes,chunk.size()),stop);
-        m.write(buffer, chunk.data(), n);
+        if (n) {
+            if (auto* dst = direct_span(m, buffer, n, fast_write)) std::memcpy(dst, chunk.data(), n);
+            else m.write(buffer, chunk.data(), n);
+        }
         m.write(arg(3), Dword(n));
     } else {
         for (Dword done = 0; done < bytes;) {
             const auto part = std::min<std::size_t>(bytes - done, chunk.size());
-            m.read(buffer + done, chunk.data(), part);
+            if (const auto* src = direct_span(m, buffer + done, part, fast_read))
+                std::memcpy(chunk.data(), src, part);
+            else m.read(buffer + done, chunk.data(), part);
             std::size_t sent{};
             try { sent = pipe->write(chunk.data(),part,stop); }
             catch (const FileError& e) { throw FileError(e.code == 109 ? 232 : e.code,"the reader has gone"); }
@@ -323,7 +470,7 @@ struct ProcessApi::Impl {
     bool console_subsystem{};
     Cancellation stop;
     std::mutex mutex;
-    std::map<Va, Object> handles;
+    ProcessHandleTable handles;
     struct ChildTimes {
         const Va created = time::file_time();
         std::atomic<Va> exited{};
@@ -342,7 +489,6 @@ struct ProcessApi::Impl {
     Inheritance pass_on;
     std::shared_ptr<darwin::Shared> arena;
     darwin::Identifiers identifiers;
-    Va next{first_handle};
     Pipe::Ptr input = Pipe::inherited_stream(0);
     CompletionPorts* ports;
     std::shared_ptr<Jobs> jobs = std::make_shared<Jobs>(ports);
@@ -366,10 +512,7 @@ struct ProcessApi::Impl {
           environment(env), wait_children(wait_children), named(ports,files), ports(ports) {}
 
     Va add(Object object, Va exact) {
-        if (!exact) return add(std::move(object));
-        if (exact < first_handle || exact >= handle_limit || !handles.try_emplace(exact,std::move(object)).second)
-            throw FileError(6,"handle value in use");
-        return exact;
+        return handles.insert(std::move(object), exact);
     }
 
     ChildPtr process_by_id(Dword id) {
@@ -496,18 +639,13 @@ struct ProcessApi::Impl {
     }
 
     Va add(Object object) {
-        if (handles.size() >= handle_limit - first_handle) throw FileError(4, "process handle table full");
-        for (;;) {
-            auto token = next++;
-            if (next == handle_limit) next = first_handle;
-            if (handles.try_emplace(token, std::move(object)).second) return token;
-        }
+        return handles.insert(std::move(object));
     }
 
     Object& get(Va token) {
-        auto it = handles.find(token);
-        if (it == handles.end()) throw FileError(6, "invalid process handle");
-        return it->second;
+        auto* obj = handles.find(token);
+        if (!obj) throw FileError(6, "invalid process handle");
+        return *obj;
     }
 
     Streams file_streams;
@@ -526,14 +664,13 @@ struct ProcessApi::Impl {
             try { return {named.redirect(token,in), -1, {}}; }
             catch (const FileError&) { return {}; }
         }
-        const auto it = handles.find(token);
-        if (it == handles.end()) return {{}, -1, file_streams ? file_streams(token,in) : nullptr};
-        const auto& object = it->second;
-        if (!(object.flags & inherit) || !(object.access & (in ? 0x90000001u : 0x50000006u))) return {};
-        if (object.stream >= 0)
-            return (object.stream == 0) == in && (!in || input) ? darwin::Redirect{{}, object.stream, {}} : darwin::Redirect{};
-        if (!object.pipe || object.pipe->readable() != in) return {};
-        return {object.pipe, -1, {}};
+        const auto* object = handles.find(token);
+        if (!object) return {{}, -1, file_streams ? file_streams(token,in) : nullptr};
+        if (!(object->flags & inherit) || !(object->access & (in ? 0x90000001u : 0x50000006u))) return {};
+        if (object->stream >= 0)
+            return (object->stream == 0) == in && (!in || input) ? darwin::Redirect{{}, object->stream, {}} : darwin::Redirect{};
+        if (!object->pipe || object->pipe->readable() != in) return {};
+        return {object->pipe, -1, {}};
     }
 
     Va standard_token(Memory& memory, unsigned index) const {
@@ -584,11 +721,11 @@ struct ProcessApi::Impl {
             std::array<Va,3> tokens{};
             for (unsigned i=0; i<tokens.size(); ++i) {
                 const auto token = standard_token(call.memory,i);
-                const auto it = handles.find(token);
-                if (it == handles.end() || it->second.console != console) tokens[i] = token;
+                const auto* obj = handles.find(token);
+                if (!obj || obj->console != console) tokens[i] = token;
             }
             set_standard(call.memory,tokens);
-            std::erase_if(handles,[&](const auto& pair) { return pair.second.console == console; });
+            handles.erase_console(console.get());
             auto session = std::move(console);
             lock.unlock();
             session->detach();
@@ -1178,8 +1315,8 @@ struct ProcessApi::Impl {
                 continue;
             }
             if (!inherits && (redirected || windows)) continue;
-            const auto object = handles.find(token);
-            if (object != handles.end() && object->second.console) {
+            const auto* object = handles.find(token);
+            if (object && object->console) {
                 if (windows) value = 0;
                 else host();
                 continue;
@@ -1341,9 +1478,9 @@ struct ProcessApi::Impl {
                                           standard_pipe(index));
             }
             if (handle < first_handle || handle >= handle_limit) return std::nullopt;
-            const auto it = handles.find(handle);
-            if (it == handles.end()) return 0xc0000008u;
-            const auto& object = it->second;
+            const auto* obj_ptr = handles.find(handle);
+            if (!obj_ptr) return 0xc0000008u;
+            const auto& object = *obj_ptr;
             if (object.console)
                 return stream_information(name,call,2,object.device == Console::Device::input,object.access);
             if (object.stream >= 0)
@@ -1427,7 +1564,7 @@ struct ProcessApi::Impl {
             m.write(handle,startup);
             return 0;
         }
-        auto information = [&](Dword& flags) -> std::optional<Va> {
+        auto information = [&](Dword& flags, Va table_handle) -> std::optional<Va> {
             if (name == "GetHandleInformation") {
                 call.memory.write(call.arg(1), flags);
                 return 1;
@@ -1435,7 +1572,8 @@ struct ProcessApi::Impl {
             if (name == "SetHandleInformation") {
                 const auto mask = Dword(call.arg(1));
                 if (mask & ~(inherit | protect_from_close)) throw FileError(87, "invalid handle flags");
-                flags = (flags & ~mask) | (Dword(call.arg(2)) & mask);
+                if (table_handle) handles.set_flags(table_handle, mask, Dword(call.arg(2)));
+                else flags = (flags & ~mask) | (Dword(call.arg(2)) & mask);
                 return 1;
             }
             if (name == "CloseHandle" && (flags & protect_from_close)) return call.protected_close();
@@ -1473,7 +1611,7 @@ struct ProcessApi::Impl {
         if (handle >= 0x100 && handle <= 0x102) {
             auto& flags = standard[handle - 0x100];
             if (!flags) throw FileError(6, "closed standard handle");
-            if (auto result = information(*flags)) return result;
+            if (auto result = information(*flags, 0)) return result;
             if (name == "CloseHandle") { flags.reset(); return 1; }
             return stream(unsigned(handle - 0x100));
         }
@@ -1488,7 +1626,7 @@ struct ProcessApi::Impl {
             throw FileError(6, "not a process handle");
         if (handle < first_handle || handle >= handle_limit) return std::nullopt;
         auto& object = get(handle);
-        if (auto result = information(object.flags)) return result;
+        if (auto result = information(object.flags, handle)) return result;
         if (name == "CloseHandle") {
             handles.erase(handle);
             return 1;
@@ -1598,9 +1736,9 @@ std::optional<Va> ProcessApi::query_process(Call& call) {
     Dword access{};
     {
         std::lock_guard lock(impl_->mutex);
-        const auto it = impl_->handles.find(call.arg(0));
-        if (it == impl_->handles.end()) return invalid_handle;
-        const auto& item = it->second;
+        const auto* item_ptr = impl_->handles.find(call.arg(0));
+        if (!item_ptr) return invalid_handle;
+        const auto& item = *item_ptr;
         if (item.thread || item.pipe || item.job || item.console || item.stream >= 0) return invalid_handle;
         if (!item.child) return std::nullopt;
         child = item.child;
@@ -1692,18 +1830,17 @@ std::optional<unsigned> ProcessApi::standard_stream(Va handle) const {
         if (!impl_->standard[handle - 0x100]) return std::nullopt;
         return unsigned(handle - 0x100);
     }
-    const auto it = impl_->handles.find(handle);
-    if (it == impl_->handles.end() || it->second.stream < 0) return std::nullopt;
-    return unsigned(it->second.stream);
+    const auto* obj = impl_->handles.find(handle);
+    if (!obj || obj->stream < 0) return std::nullopt;
+    return unsigned(obj->stream);
 }
 
 std::optional<ProcessApi::Remote> ProcessApi::remote(Va handle) const {
     std::lock_guard lock(impl_->mutex);
-    const auto it = impl_->handles.find(handle);
-    if (it == impl_->handles.end()) return std::nullopt;
-    const auto& object = it->second;
-    if (object.pipe || object.job || object.console || object.stream >= 0) return std::nullopt;
-    return Remote{object.child,object.thread,object.access,object.thread && object.child ? object.thread_id() : 0};
+    const auto* object = impl_->handles.find(handle);
+    if (!object) return std::nullopt;
+    if (object->pipe || object->job || object->console || object->stream >= 0) return std::nullopt;
+    return Remote{object->child,object->thread,object->access,object->thread && object->child ? object->thread_id() : 0};
 }
 
 ChildPtr ProcessApi::process_by_id(std::uint32_t id) {
@@ -1736,8 +1873,8 @@ std::optional<Transfer> ProcessApi::export_handle(Va handle) {
         object.flags = *flags;
         return impl_->pass(object);
     }
-    const auto it = impl_->handles.find(handle);
-    return it == impl_->handles.end() ? std::nullopt : std::optional(impl_->pass(it->second));
+    const auto* obj = impl_->handles.find(handle);
+    return !obj ? std::nullopt : std::optional(impl_->pass(*obj));
 }
 
 Va ProcessApi::import_handle(Transfer& from, std::uint32_t access, std::uint32_t flags, Va exact) {
@@ -1749,7 +1886,7 @@ Va ProcessApi::import_handle(Transfer& from, std::uint32_t access, std::uint32_t
 std::vector<Va> ProcessApi::inheritable() const {
     auto result = impl_->named.inheritable();
     std::lock_guard lock(impl_->mutex);
-    for (const auto& [handle,object] : impl_->handles) if (object.flags & inherit) result.push_back(handle);
+    impl_->handles.append_inheritable(result);
     return result;
 }
 
@@ -1769,8 +1906,8 @@ Va ProcessApi::insert_job(const std::shared_ptr<void>& job, const std::u16string
 
 std::shared_ptr<void> ProcessApi::job_object(Va handle) const {
     std::lock_guard lock(impl_->mutex);
-    const auto it = impl_->handles.find(handle);
-    return it == impl_->handles.end() ? nullptr : it->second.job;
+    const auto* obj = impl_->handles.find(handle);
+    return !obj ? nullptr : obj->job;
 }
 
 std::optional<std::u16string> ProcessApi::pipe_name(Va handle) {
@@ -1798,9 +1935,9 @@ WaitSource ProcessApi::wait_source(Va handle, std::function<void()> wake) {
     if (NamedPipes::owns(handle)) return impl_->named.wait_source(handle,std::move(wake));
     if (handle < first_handle || handle >= handle_limit) return {{},6};
     std::lock_guard lock(impl_->mutex);
-    auto it = impl_->handles.find(handle);
-    if (it == impl_->handles.end()) return {{},6};
-    const auto& object = it->second;
+    const auto* obj_ptr = impl_->handles.find(handle);
+    if (!obj_ptr) return {{},6};
+    const auto& object = *obj_ptr;
     if (object.job) {
         if (!(object.access & 0x100000)) return {{},5};
         return object.job->wait_source();
@@ -1838,7 +1975,7 @@ ChildReport ProcessApi::finish_children() {
 }
 
 bool ProcessApi::supports(std::string_view name) {
-    return std::ranges::find(names, name) != std::end(names) || NamedPipes::supports(name) || Mailslots::supports(name) ||
+    return process_service_known(name) || NamedPipes::supports(name) || Mailslots::supports(name) ||
            Console::supports(name);
 }
 
@@ -1879,7 +2016,7 @@ std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
             if (auto result = impl_->mailslots.dispatch(name,call)) return result;
         }
         if (!console && name != "CreateFileW" && name != "CreateFileA" &&
-            std::ranges::find(names,name) == std::end(names)) return std::nullopt;
+            !process_service_known(name)) return std::nullopt;
     }
     try {
         if (name=="IsWow64Process" || name=="IsWow64Process2") {

@@ -871,6 +871,165 @@ void unreadable_code() {
     }
 }
 
+// What the cache on disk keeps of private guest code, for the next engine.
+class PageStore final : public PageCodeCache {
+    struct Record {
+        unsigned length;
+        std::vector<std::uint8_t> source;
+        std::vector<std::uint32_t> words;
+    };
+    std::map<std::pair<Page,bool>,std::map<std::uint32_t,Record>> pages_;
+
+public:
+    unsigned stored{}, refused{};
+
+    jit::CachedBlockView lookup(Va, bool) const override { return {}; }
+    bool remember(Va, unsigned, std::span<const std::uint8_t>, std::span<const std::uint32_t>) override { return false; }
+    bool remember(Va, unsigned, std::span<const std::uint8_t>, std::span<const std::uint32_t>, bool) override { return false; }
+    void remember(Block&& block) override {
+        auto words = block.lower();
+        if (words.empty()) { ++refused; return; }
+        if (jit::linked_block(words).exits.size() > 8 || block.source.size() > page_size - block.offset)
+            fail("a guest block that the cache on disk refuses");
+        stored += pages_[{block.page,block.ordered}]
+                      .try_emplace(block.offset,Record{block.length,std::move(block.source),std::move(words)}).second;
+    }
+    void preload(Va, bool, const Visitor&) override {}
+    void preload(std::span<const Page> names, bool ordered, const PageVisitor& visit) override {
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const auto found = pages_.find({names[i],ordered});
+            if (found == pages_.end()) continue;
+            for (const auto& [offset,record] : found->second)
+                if (!visit(i,offset,{record.length,record.source,std::as_bytes(std::span(record.words)),true})) return;
+        }
+    }
+    // As if pages with different bytes had the same name.
+    unsigned damage(unsigned every) {
+        unsigned count = 0, seen = 0;
+        for (auto& [name,blocks] : pages_) for (auto& [offset,record] : blocks)
+            if (seen++ % every == 0) record.source.back() ^= 1, ++count;
+        return count;
+    }
+};
+
+// A program copies code to private memory, at another address in each run and
+// thread. What one engine has translated of it serves all others.
+void copied_code() {
+    constexpr unsigned pages = 512, slots = 4, count = pages * slots;
+    constexpr std::array<Va,5> bases{0x30000120000,0x140560000,0x80010000,0x1f35ffff0000,0x2d1800000000};
+    std::vector<unsigned> order(count);
+    for (unsigned i = 0; i < count; ++i) order[i] = i;
+    Random random(count);
+    std::shuffle(order.begin() + 1,order.end(),random);
+    std::vector<std::uint8_t> code(pages * page_size,0xcc);
+    for (unsigned i = 0; i < count; ++i) {
+        const auto start = order[i] * page_size / slots;
+        auto at = start;
+        const auto put = [&](std::initializer_list<unsigned> bytes) { for (auto b : bytes) code[at++] = static_cast<std::uint8_t>(b); };
+        const auto put32 = [&](std::uint64_t value) {
+            const auto word = static_cast<std::uint32_t>(value);
+            std::memcpy(&code[at],&word,sizeof word);
+            at += sizeof word;
+        };
+        const auto relative = [&](Va to) { put32(to - (at + 4)); };
+        switch (i % 4) {
+        case 0: // ADD EAX,imm32. First of all ADD R8,imm32, which no branch depends on.
+            if (i) put({0x05});
+            else put({0x49,0x81,0xc0});
+            put32(random());
+            break;
+        case 1: // LEA RDX,[RIP+x] of any distance / ADD R8,RDX
+            put({0x48,0x8d,0x15}); put32(random());
+            put({0x49,0x01,0xd0});
+            break;
+        case 2: // XOR EAX,[RIP+x] / CALL x: ROL EAX,3 / RET
+            put({0x33,0x05}); relative(start + 256);
+            put({0xe8}); relative(start + 128);
+            std::ranges::copy(std::array<std::uint8_t,4>{0xc1,0xc0,0x03,0xc3},&code[start + 128]);
+            break;
+        default: // TEST EAX,4 / JZ x / ADD EAX,7 / x:
+            put({0xa9,4,0,0,0,0x74,5,0x05,7,0,0,0});
+        }
+        if (i + 1 == count) put({0x41,0xff,0xe1}); // JMP R9
+        else { put({0xe9}); relative(order[i+1] * page_size / slots); }
+    }
+    const auto run = [](Engine& engine, Va base) {
+        Cpu c;
+        c.rip = base;
+        c.gpr[Rax] = 1;
+        c.gpr[R9] = service;
+        c.gpr[Rsp] = data + stack_size - 64;
+        while (c.rip != service) engine.step(c,1000000,service);
+        return std::array{c.gpr[Rax],c.gpr[R8],c.rflags};
+    };
+    const auto place = [&](Memory& m, Va base) {
+        m.map(data,stack_size,rw);
+        m.map(base,code.size(),rw,MappingOrigin::GuestAllocation);
+        m.write(base,code.data(),code.size());
+        m.protect(base,code.size(),rx);
+    };
+    const auto profiled = [](Memory& m) {
+        const auto previous = profiler.enabled;
+        profiler.enabled = true;
+        auto engine = std::make_unique<Engine>(m,Mode::Jit);
+        profiler.enabled = previous;
+        return engine;
+    };
+    for (const bool ordered : {false,true}) {
+        PageStore store;
+        unsigned all = 0;
+        for (const auto base : bases) {
+            Memory m;
+            if (ordered) m.order_accesses();
+            place(m,base);
+            Engine oracle(m,Mode::Interpreter);
+            const auto want = run(oracle,base);
+            const auto jit = profiled(m);
+            jit->attach(store);
+            const auto& s = jit->counters();
+            if (run(*jit,base) != want) fail("copied code gave another result");
+            if (base == bases[0]) {
+                if (store.refused || store.stored != s.translations || s.translations < count || s.persistent_hits)
+                    fail("copied code was not stored");
+                all = store.stored;
+                continue;
+            }
+            if (s.translations || s.exit_untranslated || s.persistent_hits != all || s.fallback)
+                fail("copied code was translated again");
+            // A later engine gets one page at a time.
+            const auto worker = profiled(m);
+            worker->attach(store);
+            const auto& w = worker->counters();
+            if (run(*worker,base) != want || w.translations || w.persistent_hits != all)
+                fail("a worker translated copied code again");
+            // The program changes one immediate, and then changes it back. Only
+            // that block is translated, the first time that the page has these
+            // bytes. The old one comes back.
+            for (const unsigned change : {1u,0u}) {
+                const auto stored = store.stored;
+                m.protect(base,page_size,rw);
+                m.write(base + 3,static_cast<std::uint8_t>(code[3] ^ change));
+                m.protect(base,page_size,rx);
+                if (run(*jit,base) != run(oracle,base) || s.translations != (base == bases[1]) || s.invalidations != 2 - change)
+                    fail("a change of copied code");
+                if (change && base == bases[1] ? store.stored != stored + 1 : store.stored != stored)
+                    fail("stored a changed page twice or not at all");
+            }
+        }
+        // Blocks that are not what the page has do not get in.
+        Memory m;
+        if (ordered) m.order_accesses();
+        place(m,bases[1]);
+        Engine oracle(m,Mode::Interpreter);
+        const auto damaged = store.damage(7);
+        const auto jit = profiled(m);
+        jit->attach(store);
+        const auto& s = jit->counters();
+        if (run(*jit,bases[1]) != run(oracle,bases[1]) || !s.translations || s.translations > damaged)
+            fail("used a block of another page");
+    }
+}
+
 class Lockstep {
     Memory &m_, &oracle_memory_;
     const Program& program_;
@@ -1248,6 +1407,7 @@ int main(int argc, char** argv) {
         long_program();
         isolation();
         unreadable_code();
+        copied_code();
         for (; seed < first + seeds * stride; seed += stride) {
             if (seed % 6 == 5) threaded(seed,12,totals);
             else single(seed,40,totals);

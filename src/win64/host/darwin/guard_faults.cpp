@@ -80,7 +80,8 @@ bool add_slab(std::uintptr_t base, std::size_t size, std::span<const GuardFaultS
     const auto limit = extent.load();
     auto slot = limit;
     Slab* old = nullptr;
-    for (std::size_t i = 0; i < limit; ++i) {
+    // Consecutive publications normally append to the newest arena.
+    for (std::size_t i = limit; i-- > 0;) {
         auto* slab = slabs[i].load();
         if (!slab) {
             if (slot == limit) slot = i;
@@ -100,7 +101,11 @@ bool add_slab(std::uintptr_t base, std::size_t size, std::span<const GuardFaultS
         std::copy(sites.begin(), sites.end(), old->sites + count);
         old->count.store(total, std::memory_order_release);
     } else {
-        const auto capacity = std::max(total, count * 2);
+        // Avoid copying the growing site list and waiting for readers on
+        // each of the first preload batches. The array is uninitialized,
+        // so only published records touch physical pages.
+        const auto initial = std::min<std::size_t>(size / 256, 32768);
+        const auto capacity = std::max({total, count * 2, initial});
         auto* next = new (std::nothrow) Slab{base, size, capacity, nullptr};
         if (!next) return false;
         next->sites = new (std::nothrow) GuardFaultSite[capacity];
@@ -147,17 +152,16 @@ std::uintptr_t lookup_fault_redirect(std::uintptr_t pc) noexcept {
         const auto* slab = slabs[i].load();
         if (!slab || pc - slab->base >= slab->size) continue;
         const auto offset = pc - slab->base;
-        std::size_t lo = 0, hi = slab->count.load(std::memory_order_acquire);
-        while (lo < hi) {
-            const auto mid = lo + (hi - lo) / 2;
-            const auto site = slab->sites[mid];
-            if (site.fault_pc_off < offset) lo = mid + 1;
-            else if (site.fault_pc_off > offset) hi = mid;
-            else {
-                redirect = slab->base + site.slow_stub_off;
-                break;
-            }
+        // A published slab is never empty. Select the last candidate
+        // at or below pc, keeping the loop trip count independent of pc.
+        auto count = slab->count.load(std::memory_order_acquire);
+        const auto* site = slab->sites;
+        while (count > 1) {
+            const auto half = count / 2;
+            if (site[half].fault_pc_off <= offset) site += half;
+            count -= half;
         }
+        if (site->fault_pc_off == offset) redirect = slab->base + site->slow_stub_off;
         break;
     }
     readers[group].fetch_sub(1);

@@ -102,7 +102,7 @@ public:
 
 private:
     mutable std::optional<std::vector<std::pair<Word, Word>>> coverage_;
-    mutable std::optional<std::map<std::pair<Short, Short>, int>> kerning_;
+    mutable std::optional<std::vector<std::pair<Word, int>>> kerning_;
     mutable std::unordered_map<Short, GlyphMetrics> metrics_;
     mutable std::unordered_map<char32_t, Short> glyphs_;
     mutable std::optional<bool> positions_;       // has GPOS kerning

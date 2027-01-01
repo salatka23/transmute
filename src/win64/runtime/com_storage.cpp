@@ -636,7 +636,9 @@ struct Doc {
     Word mode{};
     bool transacted{},dirty{},remove{};
     unsigned objects{};
-    std::uint64_t generation{}; // file generation this transaction is based on
+    // Only overlapping opens can observe a change of file generation.
+    std::shared_ptr<std::uint64_t> current;
+    std::uint64_t generation{};
 };
 
 struct StatEntry {
@@ -894,13 +896,11 @@ struct Com::Storages {
         }
     }
 
-    std::map<std::u16string,std::uint64_t> generations; // per path, bumped on every write
-
     void flush(Call& c,Doc& d) {
         if (!d.file && !d.ours && !d.lockbytes) { d.dirty=false; return; }
         store(c,d,write_cfb(*d.root));
         d.dirty=false;
-        if (d.file) d.generation=++generations[fold(d.path)];
+        if (d.current) d.generation=++*d.current;
     }
     void flush_direct(Call& c,Doc& d) {
         if (!d.transacted && d.dirty) flush(c,d);
@@ -1265,7 +1265,7 @@ struct Com::Storages {
             if (o->snapshot) o->snapshot=clone_tree(*node);
             if (o->root && d.transacted) {
                 // STGC_ONLYIFCURRENT fails once another opener has committed.
-                if ((Word(c.arg(1))&2) && d.file && generations[fold(d.path)]!=d.generation) return 0x80030103;
+                if ((Word(c.arg(1))&2) && d.current && *d.current!=d.generation) return 0x80030103;
                 d.snapshot=clone_tree(*d.root);
                 flush(c,d);
             } else flush_direct(c,d);
@@ -1407,6 +1407,7 @@ struct Com::Storages {
             if (size>0x7fffffffu) return stg_mediumfull;
             if (size!=data.size()) {
                 data.resize(size);
+                if (data.capacity()>65536 && size<data.capacity()/4) data.shrink_to_fit();
                 o->doc->dirty=true;
             }
             return s_ok;
@@ -1632,7 +1633,7 @@ struct Com::Storages {
         return owner.files_ ? owner.files_->full_path(path) : std::u16string(path);
     }
 
-    void check_sharing(std::u16string_view full,Word mode) {
+    void check_sharing(std::u16string_view full,Word mode,Doc* opening) {
         std::erase_if(docs,[](const auto& w) { return w.expired(); });
         const auto access=mode&stgm_access;
         for (const auto& weak : docs) {
@@ -1642,12 +1643,16 @@ struct Com::Storages {
             if (denies_read(other) || (access && denies_write(other)) || denies_read(mode) ||
                 ((other&stgm_access) && denies_write(mode)))
                 throw StgError{(other&stgm_share)==stgm_exclusive ? 0x80030020u : 0x80030021u};
+            if (opening) {
+                if (!d->current) d->current=std::make_shared<std::uint64_t>();
+                opening->current=d->current;
+            }
         }
     }
 
-    std::shared_ptr<File> open_file(std::u16string_view path,Word mode,Word disposition) {
+    std::shared_ptr<File> open_file(std::u16string_view path,Word mode,Word disposition,Doc* opening=nullptr) {
         if (!owner.files_) throw StgError{stg_filenotfound};
-        check_sharing(full_path(path),mode);
+        check_sharing(full_path(path),mode,opening);
         const auto access=mode&stgm_access;
         const Word desired=0x80000000u|(access ? 0x40000000u : 0u);
         const Word share=denies_write(mode) ? 1 : 3;
@@ -1688,7 +1693,7 @@ struct Com::Storages {
         doc->root->created=doc->root->modified=filetime_now();
         if (path) {
             doc->path=owner.files_ ? owner.files_->full_path(*path) : *path;
-            doc->file=open_file(*path,mode,(mode&stgm_create) ? 2 : 1);
+            doc->file=open_file(*path,mode,(mode&stgm_create) ? 2 : 1,doc.get());
             doc->remove=mode&stgm_deleteonrelease;
             docs.push_back(doc);
         } else if (lockbytes) adopt_lockbytes(c,*doc,lockbytes);
@@ -1704,7 +1709,7 @@ struct Com::Storages {
         doc->transacted=mode&stgm_transacted;
         if (path) {
             doc->path=owner.files_ ? owner.files_->full_path(*path) : *path;
-            doc->file=open_file(*path,mode,3);
+            doc->file=open_file(*path,mode,3,doc.get());
             docs.push_back(doc);
         } else adopt_lockbytes(c,*doc,lockbytes);
         try {
@@ -1717,7 +1722,7 @@ struct Com::Storages {
             throw;
         }
         if (doc->transacted) doc->snapshot=clone_tree(*doc->root);
-        if (doc->file) doc->generation=generations[fold(doc->path)];
+        if (doc->current) doc->generation=*doc->current;
         return publish_root(c,doc,out);
     }
 
@@ -2480,7 +2485,7 @@ struct Com::Storages {
                 stream->type=2;
                 node->children.push_back(stream);
             }
-            stream->data=out;
+            stream->data=std::move(out);
             touch(*o->doc,*node);
             flush_direct(c,*o->doc);
             return 0;
@@ -2681,7 +2686,7 @@ struct Com::Storages {
             const auto path=path_arg(c,c.arg(0));
             if (!path) return stg_invalidname;
             auto doc=std::make_shared<Doc>();
-            doc->file=open_file(*path,0x12,3);
+            doc->file=open_file(*path,0x12,3,doc.get());
             doc->root=read_cfb(load(c,*doc));
             if (c.arg(1)) doc->root->created=m.read<std::uint64_t>(c.arg(1));
             if (c.arg(3)) doc->root->modified=m.read<std::uint64_t>(c.arg(3));
@@ -2756,7 +2761,7 @@ struct Com::Storages {
                 set->clsid=c.arg(2) ? m.read<Guid>(c.arg(2)) : Guid{};
                 set->flags=flags&(propsetflag_nonsimple|propsetflag_ansi|propsetflag_case);
                 set->dirty=true;
-                stream->data.clear();
+                Bytes().swap(stream->data);
             } else {
                 const auto file=parse_props(stream->data);
                 const Section* found=nullptr;

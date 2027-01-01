@@ -86,6 +86,8 @@ public:
 
 private:
     struct Impl;
+    Impl& ensure();
+    Hooks hooks_;
     std::unique_ptr<Impl> impl_;
 };
 

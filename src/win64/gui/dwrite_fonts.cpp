@@ -354,6 +354,8 @@ const Contents& FontFile::contents(Call& c) {
         made = parse(read_stream(host, c, loader, key_memory->address(), Word(key.size())));
     }
     held = made;
+    if (host.store->contents.size() > 256)
+        std::erase_if(host.store->contents, [](const auto& kv) { return kv.second.expired(); });
     host.store->contents[id] = held;
     return *held;
 }

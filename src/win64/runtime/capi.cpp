@@ -1362,11 +1362,16 @@ Va hash_data(Context& x) { // (hash, data, size, flags)
         check(!hash.finished,bad_hash_state);
         const auto size = x.arg32(2);
         check(x.arg(1) || !size,invalid_parameter);
-        for (Dword at = 0; at < size || !at;) {
-            const auto part = read(x,x.arg(1)+at,std::min<Dword>(size-at,1u << 20));
-            hash_update(hash,part);
-            if (part.empty()) break;
-            at += Dword(part.size());
+        if (!size) hash_update(hash,{});
+        else {
+            const auto capacity = std::min<Dword>(size,1u << 20);
+            auto part = std::make_unique_for_overwrite<std::uint8_t[]>(capacity);
+            for (Dword at = 0; at < size;) {
+                const auto n = std::min(capacity,size-at);
+                x.m.read(x.arg(1)+at,part.get(),n);
+                hash_update(hash,View(part.get(),n));
+                at += n;
+            }
         }
         return 1;
     });

@@ -27,6 +27,14 @@ public:
     bool render_target{};
     // All mip, face, sRGB and swizzle views invalidate the same backing.
     std::shared_ptr<std::uint64_t> mutation_generation;
+    // The queue selects a single cached subresource. Its storage dies
+    // with the texture even when the queue receives no further calls.
+    struct Snapshot {
+        std::uint64_t generation{};
+        unsigned level{}, layer{};
+        std::vector<std::byte> bytes;
+    };
+    std::unique_ptr<Snapshot> snapshot;
     void mutate() { ++*mutation_generation; }
 };
 
@@ -480,12 +488,7 @@ struct Queue::Impl {
     struct Work {
         unsigned commands{}, draws{}, indirect{}, dispatches{};
     } work;
-    struct Snapshot {
-        std::weak_ptr<Texture> image;
-        std::uint64_t generation{};
-        unsigned level{}, layer{};
-        std::vector<std::byte> bytes;
-    } snapshot;
+    std::weak_ptr<Texture> snapshot;
 
     id<MTLCommandBuffer> begin() {
         if (!pending) pending = [commands commandBuffer];
@@ -1070,6 +1073,17 @@ Vertices Queue::vertices(std::span<const std::byte> bytes) {
     }
 }
 
+Vertices Queue::zero_vertices(std::size_t size) {
+    if (!size) throw std::invalid_argument("empty Metal vertex buffer");
+    @autoreleasepool {
+        auto buffer = std::make_shared<Buffer>();
+        buffer->object = [impl_->device newBufferWithLength:size options:MTLResourceStorageModeShared];
+        if (!buffer->object) throw std::bad_alloc();
+        std::memset(buffer->object.contents, 0, size);
+        return buffer;
+    }
+}
+
 // Guest mappings never expose Metal pointers. Drain pending GPU access
 // before touching shared storage from the CPU.
 void Queue::read_buffer(const Vertices& buffer, std::span<std::byte> bytes, unsigned offset) {
@@ -1500,19 +1514,29 @@ Queue::Readback Queue::snapshot(const Image& image, unsigned level, unsigned lay
     // view identity distinguishes different base mips, slices and encodings.
     if (size > 64u*1024*1024) return {};
     flush();
-    auto& saved = impl_->snapshot;
-    if (saved.generation == *image->mutation_generation && saved.level == level &&
-        saved.layer == layer && saved.image.lock() == image)
-        return {saved.bytes, 0};
-
-    try { saved.bytes.resize(size); }
-    catch (const std::bad_alloc&) { return {}; }
-    saved.image.reset();
+    auto previous = impl_->snapshot.lock();
+    if (previous == image && image->snapshot) {
+        const auto& saved = *image->snapshot;
+        if (saved.generation == *image->mutation_generation && saved.level == level && saved.layer == layer)
+            return {saved.bytes, 0};
+    }
+    // Reuse storage between similarly sized targets. Do not retain an
+    // old large frame for a small read or grow geometrically past 64 MiB.
+    if (previous && previous != image) image->snapshot = std::move(previous->snapshot);
+    impl_->snapshot.reset();
+    try {
+        if (!image->snapshot) image->snapshot = std::make_unique<Texture::Snapshot>();
+        auto& bytes = image->snapshot->bytes;
+        if (bytes.capacity() < size || bytes.capacity() - size > (1u << 20))
+            std::vector<std::byte>().swap(bytes);
+        bytes.resize(size);
+    } catch (const std::bad_alloc&) { image->snapshot.reset(); return {}; }
+    auto& saved = *image->snapshot;
     @autoreleasepool {
         [image->object getBytes:saved.bytes.data() bytesPerRow:row bytesPerImage:0
                      fromRegion:rect mipmapLevel:level slice:layer];
     }
-    saved.image = image;
+    impl_->snapshot = image;
     saved.generation = *image->mutation_generation;
     saved.level = level;
     saved.layer = layer;

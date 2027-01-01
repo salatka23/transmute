@@ -164,6 +164,8 @@ struct alignas(128) LockShard {
         UserLock* user{};
     };
     SpinLock mutex;
+    // Guarded by mutex. Cache the user, not a vector slot (grow moves slots).
+    Slot recent{};
     std::vector<Slot> slots;
     std::size_t count{};
     std::size_t purge_at{purge_size};
@@ -196,6 +198,7 @@ struct alignas(128) LockShard {
     }
 
     void recycle(UserLock* u) {
+        if (recent.user == u) recent = {};
         if (u->refs.load(std::memory_order_acquire) == 1) {
             if (free_count < max_shard_free) {
                 u->reset();
@@ -323,16 +326,16 @@ void collect(UserLock& user, Wakes& wakes) {
         for (Sleeper* item = user.queue.head; item; item = item->next) {
             if (item->shared) continue;
             user.queue.remove(item);
-            item->signalled.store(true, std::memory_order_release);
             wakes.push(item->parker);
+            item->signalled.store(true, std::memory_order_release);
             return;
         }
         return; // it is already on its way
     }
     while (Sleeper* item = user.queue.head) {
         user.queue.remove(item);
-        item->signalled.store(true, std::memory_order_release);
         wakes.push(item->parker);
+        item->signalled.store(true, std::memory_order_release);
     }
 }
 
@@ -367,7 +370,7 @@ struct UserSync::Impl {
     // pointers are stored in the guest CRITICAL_SECTION. Writing before the
     // state changes leaves the lock alone when the guest page faults.
     // A slim lock holds 1 while it is owned, 16*n+1 for n readers, 0 when free.
-    void publish(Call& call, Va key, UserLock& user, Word depth, Word readers = 0) {
+    [[gnu::always_inline]] void publish(Call& call, Va key, UserLock& user, Word depth, Word readers = 0) {
         if (!user.critical) {
             call.memory.write(key, depth ? Va{1} : readers ? (Va{readers} << 4) | 1 : Va{0});
             return;
@@ -382,6 +385,12 @@ struct UserSync::Impl {
     }
 
     UserLock* find_lock(LockShard& shard, Call& call, Va key, bool critical) {
+        if (key && shard.recent.key == key && shard.recent.user->critical == critical)
+            return shard.recent.user;
+        return lookup(shard, call, key, critical);
+    }
+
+    [[gnu::noinline]] UserLock* lookup(LockShard& shard, Call& call, Va key, bool critical) {
         auto* slot = key ? shard.find(key) : nullptr;
         if (slot && slot->user->critical != critical) {
             // The memory of an idle lock may have been reused.
@@ -402,8 +411,11 @@ struct UserSync::Impl {
             user->depth = word == 1;
             user->readers = Word(word >> 4);
             user->busy.store(word != 0, std::memory_order_relaxed);
-            return shard.insert(key, user);
+            shard.insert(key, user);
+            shard.recent = {key, user};
+            return user;
         }
+        shard.recent = *slot;
         return slot->user;
     }
 
@@ -420,7 +432,7 @@ struct UserSync::Impl {
     }
 
     // The caller holds the shard's lock. Zero or an error code.
-    Word release(Call& call, Va key, UserLock& user, bool shared, Wakes& wakes) {
+    [[gnu::always_inline]] Word release(Call& call, Va key, UserLock& user, bool shared) {
         if (shared) {
             if (!user.readers) return not_owner;
             publish(call, key, user, 0, user.readers - 1);
@@ -432,10 +444,7 @@ struct UserSync::Impl {
             publish(call, key, user, user.depth - 1);
             if (!--user.depth) user.owner = 0;
         }
-        if (user.idle()) {
-            user.busy.store(false, std::memory_order_relaxed);
-            collect(user, wakes);
-        }
+        if (user.idle()) user.busy.store(false, std::memory_order_relaxed);
         return 0;
     }
 
@@ -456,12 +465,12 @@ struct UserSync::Impl {
             return {1};
         }
         if (attempt) return {0};
-        LockGuardRef hold(user); // survives a concurrent initialization
         contend(guard, call, key, *user, who, shared);
         return {1};
     }
 
-    void contend(ShardLock& guard, Call& call, Va key, UserLock& user, Identity who, bool shared) {
+    [[gnu::noinline]] void contend(ShardLock& guard, Call& call, Va key, UserLock& user, Identity who, bool shared) {
+        LockGuardRef hold(&user); // survives a concurrent initialization
         bool counted = false;
         for (unsigned round = 0;; ++round) {
             if (user.ready(who, shared)) {
@@ -505,16 +514,21 @@ struct UserSync::Impl {
 
     Result unlock(Call& call, Va key, bool critical, bool shared) {
         auto& shard = locks[shard_of(key)];
-        Wakes wakes;
-        Word error;
-        {
-            ShardLock guard(shard.mutex);
-            auto* user = find_lock(shard, call, key, critical);
-            if (!user) return {0, invalid_parameter};
-            error = release(call, key, *user, shared, wakes);
-        }
-        wakes.deliver();
+        ShardLock guard(shard.mutex);
+        auto* user = find_lock(shard, call, key, critical);
+        if (!user) return {0, invalid_parameter};
+        const auto error = release(call, key, *user, shared);
+        if (!error && user->idle() && !user->queue.empty()) wake_lock(guard, *user);
         return {0, error};
+    }
+
+    // Keep construction and destruction of the list of shared_ptrs entirely
+    // off the uncontended release path. Select waiters under the shard lock.
+    [[gnu::noinline]] void wake_lock(ShardLock& guard, UserLock& user) {
+        Wakes wakes;
+        collect(user, wakes);
+        guard.unlock();
+        wakes.deliver();
     }
 
     // Sleeps until a wake-up selects this entry of the queue.
@@ -560,6 +574,10 @@ struct UserSync::Impl {
         // re-checking the guest value or releasing its lock, preventing lost wakeups.
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (!shard.waiters.load(std::memory_order_acquire)) return;
+        wake_waiters(shard, key, all);
+    }
+
+    [[gnu::noinline]] void wake_waiters(QueueShard& shard, Va key, bool all) {
         Wakes wakes;
         {
             ShardLock guard(shard.mutex);
@@ -571,8 +589,10 @@ struct UserSync::Impl {
                 }
                 shard.sleepers.remove(item);
                 shard.waiters.fetch_sub(1, std::memory_order_release);
-                item->signalled.store(true, std::memory_order_release);
+                // park() may return without taking the shard lock as soon as
+                // it observes signalled. Take our own reference first.
                 wakes.push(item->parker);
+                item->signalled.store(true, std::memory_order_release);
                 if (!all) break;
                 item = next;
             }
@@ -610,7 +630,10 @@ struct UserSync::Impl {
                 }
             };
             Word error;
-            try { error = release(call, key, *user, flags != 0, wakes); }
+            try {
+                error = release(call, key, *user, flags != 0);
+                if (!error && user->idle()) collect(*user, wakes);
+            }
             catch (...) { withdraw(); throw; }
             if (error) { withdraw(); return {0, error}; }
         }
@@ -621,18 +644,37 @@ struct UserSync::Impl {
         return signalled ? Result{1} : Result{0, timed_out};
     }
 
-    Result wait_address(Call& call) {
+    Result wait_address(Call& call, Va key) {
         // (address, compare address, size, milliseconds)
-        const auto key = call.arg(0), size = call.arg(2);
-        if (size != 1 && size != 2 && size != 4 && size != 8) return {0, invalid_parameter};
-        Va actual{}, expected{};
-        call.memory.read(call.arg(1), &expected, size);
-        // Fast lock-free precheck: mismatched value or zero timeout never blocks.
-        call.memory.read(key, &actual, size);
-        if (actual != expected) return {1};
-        const auto milliseconds = Word(call.arg(3));
-        if (!milliseconds) return {0, timed_out};
+        const auto size = call.arg(2);
+        // Compare at the requested width, with the same aligned atomic
+        // loads as Memory::read in ordered mode. Alignment also proves the
+        // operand cannot straddle a page. Recheck under the queue lock below.
+        const auto compare = [&]<class T>(T) -> Result {
+            const auto view = call.memory.flat();
+            const auto read = [&](Va address) -> T {
+                if (view.base && address < flat_span && !(address & (sizeof(T) - 1)) &&
+                    (__atomic_load_n(&view.table[address / page_size], __ATOMIC_RELAXED) & fast_read))
+                    return __atomic_load_n(reinterpret_cast<const T*>(view.base + address), __ATOMIC_ACQUIRE);
+                return call.memory.read<T>(address);
+            };
+            const auto value = read(call.arg(1));
+            if (read(key) != value) return {1};
+            const auto milliseconds = Word(call.arg(3));
+            if (!milliseconds) return {0, timed_out};
+            return park_address(call, key, sizeof(T), value, milliseconds);
+        };
+        switch (size) {
+        case 4: return compare(Word{});
+        case 8: return compare(Va{});
+        case 2: return compare(std::uint16_t{});
+        case 1: return compare(std::uint8_t{});
+        default: return {0, invalid_parameter};
+        }
+    }
 
+    [[gnu::noinline]] Result park_address(Call& call, Va key, Va size, Va expected, Word milliseconds) {
+        Va actual{};
         auto& queue = addresses[shard_of(key)];
         Sleeper sleeper{own_parker(), nullptr, nullptr, key, false, false, false};
         {
@@ -805,7 +847,7 @@ UserSync::Result UserSync::invoke(Op op, Call& call) {
     case Op::SleepLock: return impl.sleep(call, false);
     case Op::WakeOne: impl.wake(impl.conditions[shard_of(key)], key, false); return {};
     case Op::WakeAll: impl.wake(impl.conditions[shard_of(key)], key, true); return {};
-    case Op::WaitAddress: return impl.wait_address(call);
+    case Op::WaitAddress: return impl.wait_address(call, key);
     case Op::WakeAddressOne: impl.wake(impl.addresses[shard_of(key)], key, false); return {};
     case Op::WakeAddressAll: impl.wake(impl.addresses[shard_of(key)], key, true); return {};
     }

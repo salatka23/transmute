@@ -143,6 +143,13 @@ public:
         size_ += n;
     }
 
+    void append_guest(Memory& memory, Va address, std::size_t n) {
+        ensure(n);
+        if (spilled_) heap_.resize(size_ + n);
+        memory.read(address, (spilled_ ? heap_.data() : local_.data()) + size_, n * sizeof(Char));
+        size_ += n;
+    }
+
     void append_ascii(const char* s, std::size_t n) {
         if (!n) return;
         ensure(n);
@@ -191,24 +198,21 @@ struct GuestText {
     std::array<Char, StackCap> local;
     std::basic_string<Char> heap;
 
-    std::basic_string_view<Char> read(Memory& m, FlatView view, Va address, Va limit = 32768, bool bounded = false) {
+    std::basic_string_view<Char> read(Memory& m, FlatView view, Va address, bool snapshot = false) {
+        constexpr Va limit = 32768;
         const auto n = fast_length<Char>(m, view, address, limit);
-        if (n == limit && !bounded) throw std::runtime_error("unterminated guest string");
+        if (n == limit) throw std::runtime_error("unterminated guest string");
         const auto count = static_cast<std::size_t>(n);
         if (!count) return {};
-        if (count <= local.size()) {
-            if (const auto* p = multi_read_span(view, address, count * sizeof(Char)))
-                std::memcpy(local.data(), p, count * sizeof(Char));
-            else
-                m.read(address, local.data(), count * sizeof(Char));
-            return {local.data(), count};
-        }
-        heap.resize(count);
-        if (const auto* p = multi_read_span(view, address, count * sizeof(Char)))
-            std::memcpy(heap.data(), p, count * sizeof(Char));
-        else
-            m.read(address, heap.data(), count * sizeof(Char));
-        return heap;
+        // Only the loose grammar permits %n, which can overwrite the format
+        // while we are still parsing it. Other outputs are staged until done.
+        const auto* p = multi_read_span(view, address, count * sizeof(Char));
+        if (p && !snapshot && address % alignof(Char) == 0) return {reinterpret_cast<const Char*>(p), count};
+        if (count > local.size()) heap.resize(count);
+        auto* dst = heap.empty() ? local.data() : heap.data();
+        if (p) std::memcpy(dst, p, count * sizeof(Char));
+        else m.read(address, dst, count * sizeof(Char));
+        return {dst, count};
     }
 };
 
@@ -448,10 +452,12 @@ class Arguments {
     unsigned first, sequential{}, highest{};
     bool indirect, positional;
     Va base;
-    std::array<Kind, 100> used{};
+    std::array<Kind, 100> used;
 public:
     Arguments(Call& c, FlatView flat, unsigned arg, bool list, bool numbered)
-        : call(c), view(flat), first(arg), indirect(list), positional(numbered), base(list ? c.arg(arg) : 0) {}
+        : call(c), view(flat), first(arg), indirect(list), positional(numbered), base(list ? c.arg(arg) : 0) {
+        if (positional) used.fill(Kind::unused);
+    }
 
     template<class Char>
     unsigned position(std::basic_string_view<Char> text, std::size_t& i) const {
@@ -528,6 +534,54 @@ constexpr bool is_loose_conv(char type) {
            type == 'C' || type == 'p' || type == 'n';
 }
 
+// Plain narrow conversions have no padding or precision to reconcile. Keep
+// the argument reader and output limit shared with the full grammar, so a
+// line can mix simple substitutions, widths, floating point and literals.
+bool append_plain(FormatOut<char>& out, Arguments& args, Call& c, FlatView view,
+                  std::string_view format, std::size_t& i, std::size_t limit) {
+    char type = format[i];
+    if (type == 'c') {
+        out.push(static_cast<char>(args.get(0, Kind::word)));
+        return true;
+    }
+    if (type == 's') {
+        const auto src = args.get(0, Kind::narrow);
+        const auto n = src ? fast_length<char>(c.memory, view, src, max_output) : 6;
+        if (n == max_output) throw std::runtime_error("unterminated guest string");
+        if (n > limit - out.size()) throw std::length_error("excessive guest printf output");
+        if (!src) out.append("(null)", 6);
+        else if (n) {
+            if (const auto* p = multi_read_span(view, src, n))
+                out.append(reinterpret_cast<const char*>(p), n);
+            else
+                out.append_guest(c.memory, src, n);
+        }
+        return true;
+    }
+    const bool quad = type == 'l' && i + 2 < format.size() && format[i + 1] == 'l';
+    if (quad) type = format[i + 2];
+    if (!is_int_conv(type) && type != 'p') return false;
+    if (quad) i += 2;
+    const auto value = args.get(0, type == 'p' ? Kind::pointer : quad ? Kind::quad : Kind::word);
+    char buf[32];
+    auto* end = buf + sizeof(buf);
+    if (type == 'p') {
+        for (unsigned j = 0; j < 16; ++j) buf[15 - j] = "0123456789ABCDEF"[(value >> (4 * j)) & 15];
+        end = buf + 16;
+    } else if (type == 'd' || type == 'i') {
+        const auto number = quad ? static_cast<std::int64_t>(value) : static_cast<std::int32_t>(value);
+        end = std::to_chars(buf, end, number).ptr;
+    } else {
+        const auto number = quad ? value : static_cast<std::uint32_t>(value);
+        end = std::to_chars(buf, end, number, type == 'u' ? 10 : type == 'o' ? 8 : 16).ptr;
+        if (type == 'X') for (auto* p = buf; p != end; ++p) if (*p >= 'a') *p -= 'a' - 'A';
+    }
+    const auto size = static_cast<std::size_t>(end - buf);
+    if (size > limit - out.size()) throw std::length_error("excessive guest printf output");
+    out.append(buf, size);
+    return true;
+}
+
 template<class Char, class Out>
 void render_into(Out& result, Call& c, FlatView view, std::basic_string_view<Char> text, unsigned arg,
                  RenderOptions options) {
@@ -559,6 +613,9 @@ void render_into(Out& result, Call& c, FlatView view, std::basic_string_view<Cha
         if (result.size() >= limit) throw std::length_error("excessive guest printf output");
         if (options.loose && i + 1 == text.size()) break;
         if (at(++i) == '%') { result.push('%'); continue; }
+        if constexpr (!wide) {
+            if (!user && !options.positional && append_plain(result, arguments, c, view, text, i, limit)) continue;
+        }
         const auto position = arguments.position(text, i);
         bool left = false, zero = false, plus = false, space = false, alternate = false;
         while (true) {
@@ -879,6 +936,9 @@ const Entry* buffer_entry(std::string_view name) {
     if (name.size() < 7) return nullptr;
     const char c0 = name[0];
     if (c0 != '_' && c0 != 's' && c0 != 'v') return nullptr;
+    // Skip the substring search and table scan on the common narrow paths.
+    for (auto index : {0, 1, 8, 9, 26})
+        if (name == buffers[index].name) return &buffers[index];
     if (name.find("printf") == name.npos) return nullptr;
     if (c0 == '_' && name[1] == '_') {
         for (std::size_t i = 26; i < std::size(buffers); ++i)
@@ -924,7 +984,7 @@ Va put_buffer(Call& c, const Entry& entry) {
     try {
         const unsigned args = index + (common ? 2 : 1);
         GuestText<Char, 256> fmt;
-        render_into(text, c, view, fmt.read(c.memory, view, address), args, options);
+        render_into(text, c, view, fmt.read(c.memory, view, address, options.loose), args, options);
     } catch (const std::exception&) {
         if (common && secure && dst) c.memory.write<Char>(dst, 0);
         throw;
@@ -976,7 +1036,7 @@ std::string format_guest(Call& c, Va address, unsigned first, bool indirect) {
     return checked_format([&] {
         const FlatView view = flat_view(c.memory);
         GuestText<char, 256> fmt;
-        return render<char>(c, fmt.read(c.memory, view, address), first,
+        return render<char>(c, fmt.read(c.memory, view, address, c.msvcrt), first,
                             {.indirect = indirect, .legacy = c.legacy_crt, .loose = c.msvcrt});
     });
 }
@@ -985,7 +1045,7 @@ std::u16string format_guest_wide(Call& c, Va address, unsigned first, bool indir
     return checked_format([&] {
         const FlatView view = flat_view(c.memory);
         GuestText<char16_t, 256> fmt;
-        return render<char16_t>(c, fmt.read(c.memory, view, address), first,
+        return render<char16_t>(c, fmt.read(c.memory, view, address, c.msvcrt), first,
                                 {.indirect = indirect, .legacy = c.legacy_crt, .loose = c.msvcrt});
     });
 }

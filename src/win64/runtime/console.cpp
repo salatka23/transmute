@@ -79,19 +79,24 @@ Va report(Call& call, unsigned index, std::size_t count) {
 
 // One screen buffer. CONOUT$ opens the active one; others belong to the
 // handles that CreateConsoleScreenBuffer returned.
+// The cell grid is allocated lazily on first write so processes that open
+// or query a console without writing cells pay zero grid memory.
 struct Console::Screen {
     int width{columns}, height{rows};
     std::vector<Cell> cells;
     int cursor{}; // row*width+column
-    Word color{7}, popup{0xf5};
+    Word color{7}, popup{0xf5}, initial_color{7};
     std::array<Dword,2> cursor_info{25,1};
     Dword mode{processed|wrap};
     Area window{0,0,columns-1,rows-1};
     std::array<Dword,16> palette{0x0c0c0c,0xda3700,0x0ea113,0xdd963a,0x1f0fc5,0x981788,0x009cc1,0xcccccc,
                                  0x767676,0xff783b,0x0cc616,0xd6d661,0x5648e7,0x9e00b4,0xa5f1f9,0xf2f2f2};
 
-    Screen() : cells(std::size_t(columns)*rows,Cell{u' ',7}) {}
+    Screen() = default;
+    std::size_t cell_count() const { return std::size_t(width)*std::size_t(height); }
     Cell blank() const { return {u' ',color}; }
+    Cell default_cell() const { return {u' ',initial_color}; }
+    void materialize() { if (cells.empty()) cells.assign(cell_count(),default_cell()); }
     Area area() const { return {0,0,std::int16_t(width-1),std::int16_t(height-1)}; }
     int index(Va packed) const { // -1 outside the screen
         const auto [x,y] = position(packed);
@@ -110,13 +115,19 @@ struct Console::Screen {
                   std::int16_t(window.right+right),std::int16_t(window.bottom+down)};
     }
     void scroll() {
-        if (cursor < int(cells.size())) return;
-        std::move(cells.begin()+width,cells.end(),cells.begin());
-        std::fill_n(cells.end()-width,width,blank());
+        if (cursor < int(cell_count())) return;
+        if (!cells.empty() || color != initial_color) {
+            materialize();
+            std::move(cells.begin()+width,cells.end(),cells.begin());
+            std::fill_n(cells.end()-width,width,blank());
+        }
         cursor -= width;
     }
     void cell(char16_t ch) {
-        cells[std::size_t(cursor)] = {ch,color};
+        if (!cells.empty() || ch != u' ' || color != initial_color) {
+            materialize();
+            cells[std::size_t(cursor)] = {ch,color};
+        }
         if (cursor%width != width-1 || (mode & wrap)) ++cursor;
         scroll();
     }
@@ -140,11 +151,14 @@ struct Console::Screen {
     void resize(int w, int h) {
         if (w < window.right-window.left+1 || h < window.bottom-window.top+1 || w > 32767 || h > 32767 || w*h > (1 << 22))
             throw FileError(87,"screen buffer smaller than its window");
-        std::vector<Cell> next(std::size_t(w)*std::size_t(h),blank());
-        for (int y = 0; y < std::min(h,height); ++y)
-            std::copy_n(cells.begin()+y*width,std::min(w,width),next.begin()+y*w);
         const int x = std::min(cursor%width,w-1), y = std::min(cursor/width,h-1);
-        cells = std::move(next);
+        if (!cells.empty() || (color != initial_color && (w > width || h > height))) {
+            materialize();
+            std::vector<Cell> next(std::size_t(w)*std::size_t(h),blank());
+            for (int row = 0; row < std::min(h,height); ++row)
+                std::copy_n(cells.begin()+row*width,std::min(w,width),next.begin()+row*w);
+            cells = std::move(next);
+        }
         width = w;
         height = h;
         cursor = y*w+x;
@@ -164,16 +178,21 @@ struct Console::Impl {
     std::mutex mutex;
     std::condition_variable changed;
     std::function<void()> wake;
-    std::shared_ptr<std::atomic_bool> signaled = std::make_shared<std::atomic_bool>(false);
+    std::shared_ptr<std::atomic_bool> signaled;
+    bool ready_flag_{};
     bool detached{};
     std::u16string title;
     Dword input_cp{65001}, output_cp{65001}, input_mode{0xf7};
 
-    // The first screen lives as long as the console. Another one is active
-    // until the last of its handles is closed.
-    const ScreenPtr first = std::make_shared<Screen>();
+    // The first screen is created on demand and lives as long as the console.
+    // Another one is active until the last of its handles is closed.
+    mutable ScreenPtr first;
     std::weak_ptr<Screen> chosen;
-    ScreenPtr active() const { auto screen = chosen.lock(); return screen ? screen : first; }
+    ScreenPtr active() const {
+        if (auto screen = chosen.lock()) return screen;
+        if (!first) first = std::make_shared<Screen>();
+        return first;
+    }
 
     struct Font { // CONSOLE_FONT_INFOEX after its size
         Dword index{};
@@ -186,10 +205,15 @@ struct Console::Impl {
     std::u16string edit, line;
     std::string pending_bytes;
 
+    void set_ready(bool value) {
+        ready_flag_ = value;
+        if (signaled) signaled->store(value,std::memory_order_release);
+    }
+
     // Locks on process handles and on the shared thread monitor are never
     // held while waiting for input. The monitor predicate itself is atomic.
     void publish(Lock& lock) {
-        signaled->store(!events.empty() || !line.empty() || !pending_bytes.empty() || detached);
+        set_ready(!events.empty() || !line.empty() || !pending_bytes.empty() || detached);
         changed.notify_all();
         auto notify = wake;
         lock.unlock();
@@ -235,18 +259,29 @@ struct Console::Impl {
         region.right = std::min(region.right,all.right);
         region.bottom = std::min(region.bottom,all.bottom);
         const auto n = std::size_t(region.right-region.left+1);
-        std::vector<Cell> row(n);
+        std::array<Cell,256> small_row;
+        std::vector<Cell> heap_row;
+        Cell* row = n <= small_row.size() ? small_row.data() : (heap_row.resize(n), heap_row.data());
+        if (!read) s.materialize();
         for (int y = region.top; y <= region.bottom; ++y) {
             const auto address = c.arg(1)+sizeof(Cell)*Va((from.y+y-region.top)*size.x+from.x);
-            const auto line = s.cells.begin()+y*s.width+region.left;
             if (read) {
-                std::copy_n(line,n,row.begin());
-                for (auto& cell : row) cell.ch = narrowed(name,cell.ch);
-                m.write(address,row.data(),n*sizeof(Cell));
+                if (s.cells.empty()) {
+                    const Cell empty{narrowed(name,u' '),s.initial_color};
+                    std::fill_n(row,n,empty);
+                } else {
+                    const auto line = s.cells.begin()+y*s.width+region.left;
+                    std::copy_n(line,n,row);
+                    if (!name.ends_with('W'))
+                        for (std::size_t i = 0; i < n; ++i) row[i].ch = narrowed(name,row[i].ch);
+                }
+                m.write(address,row,n*sizeof(Cell));
             } else {
-                m.read(address,row.data(),n*sizeof(Cell));
-                for (auto& cell : row) cell.ch = character(name,cell.ch);
-                std::ranges::copy(row,line);
+                const auto line = s.cells.begin()+y*s.width+region.left;
+                m.read(address,row,n*sizeof(Cell));
+                if (!name.ends_with('W'))
+                    for (std::size_t i = 0; i < n; ++i) row[i].ch = character(name,row[i].ch);
+                std::copy_n(row,n,line);
             }
         }
         m.write(c.arg(4),region);
@@ -259,14 +294,30 @@ struct Console::Impl {
         const auto to = position(c.arg(3));
         auto fill = m.read<Cell>(c.arg(4));
         fill.ch = character(name,fill.ch);
-        const auto old = s.cells;
-        for (int y = 0; y < s.height; ++y)
-            for (int x = 0; x < s.width; ++x) {
-                if (!clip.contains(x,y)) continue;
+        if (s.cells.empty() && fill.ch == u' ' && fill.attributes == s.initial_color) return 1;
+        s.materialize();
+        const int y0 = std::max<int>(0,clip.top), y1 = std::min<int>(s.height-1,clip.bottom);
+        const int x0 = std::max<int>(0,clip.left), x1 = std::min<int>(s.width-1,clip.right);
+        if (y0 > y1 || x0 > x1) return 1;
+        const Area src_box{std::max<std::int16_t>(0,source.left),std::max<std::int16_t>(0,source.top),
+                           std::min<std::int16_t>(std::int16_t(s.width-1),source.right),
+                           std::min<std::int16_t>(std::int16_t(s.height-1),source.bottom)};
+        std::vector<Cell> saved;
+        const int sw = src_box.empty() ? 0 : src_box.right-src_box.left+1;
+        if (!src_box.empty()) {
+            const int sh = src_box.bottom-src_box.top+1;
+            saved.resize(std::size_t(sw)*std::size_t(sh));
+            for (int sy = 0; sy < sh; ++sy)
+                std::copy_n(s.cells.begin()+(src_box.top+sy)*s.width+src_box.left,std::size_t(sw),
+                            saved.begin()+std::ptrdiff_t(sy)*sw);
+        }
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x) {
                 auto& cell = s.cells[std::size_t(y*s.width+x)];
                 const int sx = x-to.x+source.left, sy = y-to.y+source.top;
                 if (source.contains(sx,sy)) {
-                    if (s.area().contains(sx,sy)) cell = old[std::size_t(sy*s.width+sx)];
+                    if (src_box.contains(sx,sy))
+                        cell = saved[std::size_t(sy-src_box.top)*std::size_t(sw)+std::size_t(sx-src_box.left)];
                 } else if (source.contains(x,y)) cell = fill;
             }
         return 1;
@@ -278,36 +329,87 @@ struct Console::Impl {
         check_count(c,4);
         const auto start = read ? s.index(c.arg(3)) : s.required(c.arg(3));
         if (start < 0) return report(c,4,0);
-        const auto n = std::min(count,Dword(s.cells.size())-Dword(start));
-        const auto first = s.cells.begin()+start;
+        const auto n = std::min(count,Dword(s.cell_count())-Dword(start));
         if (name.ends_with("Attribute")) {
-            std::vector<Word> values(n,Word(c.arg(1)));
+            if (fill) {
+                const auto attr = Word(c.arg(1));
+                if (n && (!s.cells.empty() || attr != s.initial_color)) {
+                    s.materialize();
+                    const auto first = s.cells.begin()+start;
+                    for (Dword i = 0; i < n; ++i) first[i].attributes = attr;
+                }
+                return report(c,4,n);
+            }
+            std::array<Word,256> small_vals;
+            std::vector<Word> heap_vals;
+            Word* values = n <= small_vals.size() ? small_vals.data() : (heap_vals.resize(n), heap_vals.data());
             if (read) {
-                std::transform(first,first+n,values.begin(),[](const Cell& cell) { return cell.attributes; });
-                m.write(c.arg(1),values.data(),2*n);
-            } else {
-                if (!fill && n) m.read(c.arg(1),values.data(),2*n);
+                if (s.cells.empty()) std::fill_n(values,n,s.initial_color);
+                else {
+                    const auto first = s.cells.begin()+start;
+                    for (Dword i = 0; i < n; ++i) values[i] = first[i].attributes;
+                }
+                if (n) m.write(c.arg(1),values,2*n);
+            } else if (n) {
+                m.read(c.arg(1),values,2*n);
+                s.materialize();
+                const auto first = s.cells.begin()+start;
                 for (Dword i = 0; i < n; ++i) first[i].attributes = values[i];
             }
             return report(c,4,n);
         }
         if (read) {
-            std::u16string text(n,u'\0');
-            std::transform(first,first+n,text.begin(),[](const Cell& cell) { return cell.ch; });
-            if (wide) { m.write(c.arg(1),text.data(),2*n); return report(c,4,n); }
+            if (wide) {
+                std::array<char16_t,256> small_text;
+                std::vector<char16_t> heap_text;
+                char16_t* out = n <= small_text.size() ? small_text.data() : (heap_text.resize(n), heap_text.data());
+                if (s.cells.empty()) std::fill_n(out,n,u' ');
+                else {
+                    const auto first = s.cells.begin()+start;
+                    for (Dword i = 0; i < n; ++i) out[i] = first[i].ch;
+                }
+                if (n) m.write(c.arg(1),out,2*n);
+                return report(c,4,n);
+            }
+            std::u16string text(n,u' ');
+            if (!s.cells.empty()) {
+                const auto first = s.cells.begin()+start;
+                for (Dword i = 0; i < n; ++i) text[i] = first[i].ch;
+            }
             auto bytes = Text::encode_bytes(output_cp,text);
             bytes.resize(std::min<std::size_t>(bytes.size(),count));
             m.write(c.arg(1),bytes.data(),bytes.size());
             return report(c,4,bytes.size());
         }
-        std::u16string text(n,fill ? character(name,char16_t(c.arg(1))) : u'\0');
-        if (!fill && wide) m.read(c.arg(1),text.data(),2*n);
-        if (!fill && !wide) {
-            std::string bytes(n,'\0');
-            m.read(c.arg(1),bytes.data(),n);
-            text = Text::decode_bytes(output_cp,bytes);
+        if (fill) {
+            const auto ch = character(name,char16_t(c.arg(1)));
+            if (n && (!s.cells.empty() || ch != u' ')) {
+                s.materialize();
+                const auto first = s.cells.begin()+start;
+                for (Dword i = 0; i < n; ++i) first[i].ch = ch;
+            }
+            return report(c,4,n);
         }
-        for (std::size_t i = 0; i < std::min<std::size_t>(text.size(),n); ++i) first[std::ptrdiff_t(i)].ch = text[i];
+        if (wide) {
+            std::array<char16_t,256> small_text;
+            std::vector<char16_t> heap_text;
+            char16_t* in = n <= small_text.size() ? small_text.data() : (heap_text.resize(n), heap_text.data());
+            if (n) {
+                m.read(c.arg(1),in,2*n);
+                s.materialize();
+                const auto first = s.cells.begin()+start;
+                for (Dword i = 0; i < n; ++i) first[i].ch = in[i];
+            }
+            return report(c,4,n);
+        }
+        std::string bytes(n,'\0');
+        if (n) m.read(c.arg(1),bytes.data(),n);
+        const auto text = Text::decode_bytes(output_cp,bytes);
+        if (!text.empty()) {
+            s.materialize();
+            const auto first = s.cells.begin()+start;
+            for (std::size_t i = 0; i < std::min<std::size_t>(text.size(),n); ++i) first[std::ptrdiff_t(i)].ch = text[i];
+        }
         return report(c,4,n);
     }
     Va information(Name name, Screen& s, Call& c) {
@@ -372,16 +474,29 @@ struct Console::Impl {
             const auto count = Dword(c.arg(2));
             if (count > max_text) throw FileError(8,"console write too large");
             if (c.arg(3)) check_count(c,3);
-            std::u16string text;
             if (name == "WriteConsoleW") {
-                text.resize(count);
-                if (count) m.read(c.arg(1),text.data(),2*count);
+                if (count <= 1024) {
+                    std::array<char16_t,1024> buf;
+                    if (count) m.read(c.arg(1),buf.data(),2*count);
+                    for (Dword i = 0; i < count; ++i) s.put(buf[i]);
+                } else {
+                    std::u16string text(count,u'\0');
+                    m.read(c.arg(1),text.data(),2*count);
+                    for (auto ch : text) s.put(ch);
+                }
             } else {
-                std::string narrow(count,0);
-                if (count) m.read(c.arg(1),narrow.data(),count);
-                text = Text::decode_bytes(output_cp,narrow);
+                std::u16string text;
+                if (count <= 1024) {
+                    std::array<char,1024> narrow;
+                    if (count) m.read(c.arg(1),narrow.data(),count);
+                    text = Text::decode_bytes(output_cp,{narrow.data(),count});
+                } else {
+                    std::string narrow(count,0);
+                    m.read(c.arg(1),narrow.data(),count);
+                    text = Text::decode_bytes(output_cp,narrow);
+                }
+                for (auto ch : text) s.put(ch);
             }
-            for (auto ch : text) s.put(ch);
             s.show_cursor();
             return c.arg(3) ? report(c,3,count) : 1;
         }
@@ -462,7 +577,7 @@ struct Console::Impl {
                 edit += ch;
                 if (edit.size() == 32766) { line.swap(edit); break; }
             }
-            signaled->store(!events.empty() || !line.empty() || !pending_bytes.empty());
+            set_ready(!events.empty() || !line.empty() || !pending_bytes.empty());
         }
     }
 
@@ -473,10 +588,15 @@ struct Console::Impl {
             const auto count = Dword(c.arg(2));
             check_count(c,3);
             if (count > max_records-events.size()) throw FileError(8,"console input queue full");
-            std::vector<Event> records(count);
-            if (count) m.read(c.arg(1),records.data(),count*sizeof(Event));
-            for (auto& record : records) if (record.type == 1) record.ch = character(name,record.ch);
-            events.insert(events.end(),records.begin(),records.end());
+            std::array<Event,64> small_records;
+            std::vector<Event> heap_records;
+            Event* records = count <= small_records.size() ? small_records.data()
+                                                           : (heap_records.resize(count), heap_records.data());
+            if (count) m.read(c.arg(1),records,count*sizeof(Event));
+            if (!name.ends_with('W'))
+                for (Dword i = 0; i < count; ++i)
+                    if (records[i].type == 1) records[i].ch = character(name,records[i].ch);
+            events.insert(events.end(),records,records+count);
             report(c,3,count);
             publish(lock);
             return 1;
@@ -484,8 +604,11 @@ struct Console::Impl {
         require(access & generic_read);
         if (name == "GetNumberOfConsoleInputEvents") return report(c,1,events.size());
         if (name == "FlushConsoleInputBuffer") {
-            events.clear(); line.clear(); edit.clear(); pending_bytes.clear();
-            signaled->store(false);
+            std::deque<Event>{}.swap(events);
+            line.clear(); line.shrink_to_fit();
+            edit.clear(); edit.shrink_to_fit();
+            pending_bytes.clear(); pending_bytes.shrink_to_fit();
+            set_ready(false);
             return 1;
         }
         if (name.starts_with("ReadConsoleInput") || name.starts_with("PeekConsoleInput")) {
@@ -496,12 +619,21 @@ struct Console::Impl {
             if (take) await_input(lock,stop);
             const auto n = std::min<std::size_t>(events.size(),count);
             if (n) {
-                std::vector<Event> records(events.begin(),events.begin()+n);
-                for (auto& record : records) if (record.type == 1) record.ch = narrowed(name,record.ch);
-                m.write(c.arg(1),records.data(),records.size()*sizeof(Event));
-                if (take) events.erase(events.begin(),events.begin()+n);
+                std::array<Event,64> small_records;
+                std::vector<Event> heap_records;
+                Event* records = n <= small_records.size() ? small_records.data()
+                                                           : (heap_records.resize(n), heap_records.data());
+                std::copy_n(events.begin(),n,records);
+                if (!name.ends_with('W'))
+                    for (std::size_t i = 0; i < n; ++i)
+                        if (records[i].type == 1) records[i].ch = narrowed(name,records[i].ch);
+                m.write(c.arg(1),records,n*sizeof(Event));
+                if (take) {
+                    events.erase(events.begin(),events.begin()+n);
+                    if (events.empty() && n >= 256) std::deque<Event>{}.swap(events);
+                }
             }
-            signaled->store(!events.empty() || !line.empty() || !pending_bytes.empty());
+            set_ready(!events.empty() || !line.empty() || !pending_bytes.empty());
             return report(c,3,n);
         }
         if (name != "ReadConsoleW" && name != "ReadConsoleA" && name != "ReadFile")
@@ -519,20 +651,24 @@ struct Console::Impl {
             if (!pending_bytes.empty()) {
                 line = Text::decode_bytes(input_cp,pending_bytes);
                 pending_bytes.clear();
+                if (pending_bytes.capacity() > 16384) pending_bytes.shrink_to_fit();
             }
             n = std::min<std::size_t>(line.size(),count);
             m.write(c.arg(1),line.data(),2*n);
             line.erase(0,n);
+            if (line.empty() && line.capacity() > 16384) line.shrink_to_fit();
         } else {
             if (pending_bytes.empty()) {
                 pending_bytes = Text::encode_bytes(input_cp,line);
                 line.clear();
+                if (line.capacity() > 16384) line.shrink_to_fit();
             }
             n = std::min<std::size_t>(pending_bytes.size(),count);
             m.write(c.arg(1),pending_bytes.data(),n);
             pending_bytes.erase(0,n);
+            if (pending_bytes.empty() && pending_bytes.capacity() > 16384) pending_bytes.shrink_to_fit();
         }
-        signaled->store(!events.empty() || !line.empty() || !pending_bytes.empty());
+        set_ready(!events.empty() || !line.empty() || !pending_bytes.empty());
         return report(c,3,n);
     }
 };
@@ -573,7 +709,8 @@ void Console::detach() {
 WaitSource Console::wait_source(std::function<void()> wake) {
     Lock lock(impl_->mutex);
     impl_->wake = std::move(wake);
-    return {[flag=impl_->signaled] { return flag->load(); }};
+    if (!impl_->signaled) impl_->signaled = std::make_shared<std::atomic_bool>(impl_->ready_flag_);
+    return {[flag=impl_->signaled] { return flag->load(std::memory_order_acquire); }};
 }
 
 Va Console::settings(Name name, Call& c) {
@@ -621,13 +758,12 @@ Console::ScreenPtr Console::create_screen(Call& c) const { // (access, share, at
     if (impl_->detached) throw FileError(6,"detached console");
     const auto model = impl_->active();
     auto screen = std::make_shared<Screen>();
-    screen->color = screen->popup = model->color;
+    screen->color = screen->popup = screen->initial_color = model->color;
     screen->palette = model->palette;
     screen->window = {0,0,std::int16_t(model->window.right-model->window.left),
                       std::int16_t(model->window.bottom-model->window.top)};
     screen->width = screen->window.right+1;
     screen->height = screen->window.bottom+1;
-    screen->cells.assign(std::size_t(screen->width)*std::size_t(screen->height),screen->blank());
     return screen;
 }
 
@@ -659,7 +795,7 @@ Va Console::invoke(Name name, Call& c, Device device, unsigned access, Cancellat
         if (!input) throw FileError(6,"console wait needs input");
         require(access & (generic_read | 0x100000));
         const auto timeout = Dword(c.arg(1));
-        const auto ready = [&] { return stop.stop_requested() || impl_->signaled->load(); };
+        const auto ready = [&] { return stop.stop_requested() || impl_->ready_flag_; };
         if (timeout == UINT32_MAX) impl_->changed.wait(lock,ready);
         else if (!impl_->changed.wait_for(lock,std::chrono::milliseconds(timeout),ready)) return 258;
         impl_->check_active(stop);

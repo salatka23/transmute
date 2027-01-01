@@ -98,6 +98,34 @@ Word hash(std::u16string_view folded) {
     return value;
 }
 
+bool ascii_fold_into(std::u16string_view text, char16_t (&out)[Shared::name_units]) noexcept {
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        char16_t ch = text[i];
+        if (ch >= 128) return false;
+        if (ch >= u'A' && ch <= u'Z') ch = static_cast<char16_t>(ch + 32);
+        out[i] = ch;
+    }
+    return true;
+}
+
+bool equals_folded(std::u16string_view raw, std::u16string_view folded, bool folded_is_ascii) {
+    if (folded_is_ascii) {
+        if (raw.size() != folded.size()) return false;
+        for (std::size_t i = 0; i < raw.size(); ++i) {
+            char16_t ch = raw[i];
+            if (ch >= 128) return fold_case(raw) == folded;
+            if (ch >= u'A' && ch <= u'Z') ch = static_cast<char16_t>(ch + 32);
+            if (ch != folded[i]) return false;
+        }
+        return true;
+    }
+    return fold_case(raw) == folded;
+}
+
+std::uint64_t watch_key(unsigned index, Word generation) noexcept {
+    return (static_cast<std::uint64_t>(index) << 32) | generation;
+}
+
 template<std::size_t N> void copy_text(char16_t (&to)[N], std::u16string_view text) {
     const auto units = std::min(text.size(),N-1);
     std::copy_n(text.data(),units,to);
@@ -194,27 +222,49 @@ Shared::~Shared() {
 }
 
 void Shared::lock() {
+    // Serialize threads inside this process with os_unfair_lock so intra-process
+    // contention never spin-storms or hits usleep(50) on the shared atomic word.
+    os_unfair_lock_lock(&local_lock_);
     auto& owner = map_->owner;
-    Word seen = 0;
-    auto since = std::chrono::steady_clock::now();
-    for (unsigned round = 0;; ++round) {
-        Word expected = 0;
-        if (owner.compare_exchange_strong(expected,host_,std::memory_order_acquire)) break;
-        if (round < 200) continue;
-        if (round < 400) { sched_yield(); continue; }
-        usleep(50);
-        if (round & 63) continue;
-        // The holder may have been killed.
-        const auto passes = map_->passes.load();
-        const auto now = std::chrono::steady_clock::now();
-        if (passes != seen) { seen = passes; since = now; }
-        const bool gone = expected != host_ && kill(static_cast<pid_t>(expected),0) && errno == ESRCH;
-        if ((gone || now-since > std::chrono::seconds(10)) && owner.compare_exchange_strong(expected,host_)) break;
+    Word expected = 0;
+    if (!owner.compare_exchange_strong(expected, host_, std::memory_order_acquire, std::memory_order_relaxed)) {
+        Word seen = 0;
+        std::chrono::steady_clock::time_point since{};
+        bool have_clock = false;
+        for (unsigned round = 0;; ++round) {
+            if (owner.load(std::memory_order_relaxed) == 0) {
+                expected = 0;
+                if (owner.compare_exchange_strong(expected, host_, std::memory_order_acquire, std::memory_order_relaxed))
+                    break;
+            }
+            if (round < 200) {
+#if defined(__aarch64__)
+                __builtin_arm_isb(15);
+#endif
+                continue;
+            }
+            if (round < 400) { sched_yield(); continue; }
+            usleep(50);
+            if (round & 63) continue;
+            // The holder may have been killed.
+            const auto passes = map_->passes.load(std::memory_order_relaxed);
+            const auto now = std::chrono::steady_clock::now();
+            if (!have_clock || passes != seen) { seen = passes; since = now; have_clock = true; }
+            expected = owner.load(std::memory_order_relaxed);
+            if (!expected) continue;
+            const bool gone = expected != host_ && kill(static_cast<pid_t>(expected), 0) && errno == ESRCH;
+            if ((gone || now - since > std::chrono::seconds(10)) &&
+                owner.compare_exchange_strong(expected, host_, std::memory_order_acquire, std::memory_order_relaxed))
+                break;
+        }
     }
-    map_->passes.fetch_add(1,std::memory_order_relaxed);
+    map_->passes.fetch_add(1, std::memory_order_relaxed);
 }
 
-void Shared::unlock() { map_->owner.store(0,std::memory_order_release); }
+void Shared::unlock() {
+    map_->owner.store(0, std::memory_order_release);
+    os_unfair_lock_unlock(&local_lock_);
+}
 
 Shared::Hold::~Hold() {
     shared_.unlock();
@@ -241,12 +291,12 @@ void Shared::ring(unsigned index) {
 void Shared::listen() {
     pthread_setname_np("shared objects");
     auto& mine = process(self_);
+    std::vector<std::function<void()>> wakes;
     while (!stopping_) {
         const auto seen = mine.bell.load();
-        std::vector<std::function<void()>> wakes;
         {
             std::lock_guard guard(mutex_);
-            wakes = wakes_;
+            wakes.assign(wakes_.begin(), wakes_.end());
         }
         for (const auto& wake : wakes) wake();
         if (mine.job_watch.exchange(0)) guard_jobs();
@@ -469,18 +519,16 @@ std::optional<Shared::Status> Shared::status(Ref ref) {
 }
 
 std::vector<Shared::Status> Shared::list() {
-    std::vector<Ref> refs;
-    {
-        Hold hold(*this);
-        for (unsigned i = 0; i < map_->process_high; ++i) {
-            auto& entry = process(i);
-            if (entry.life != Life::running && entry.life != Life::starting) continue;
-            if (alive(entry)) refs.push_back({i,entry.generation});
-            else reap(hold,i);
-        }
-    }
     std::vector<Status> result;
-    for (const auto& ref : refs) if (auto item = status(ref); item && item->running) result.push_back(std::move(*item));
+    Hold hold(*this);
+    for (unsigned i = 0; i < map_->process_high; ++i) {
+        auto& entry = process(i);
+        if (entry.life != Life::running && entry.life != Life::starting) continue;
+        if (!alive(entry)) { reap(hold,i); continue; }
+        Status item{entry.id,entry.parent,entry.host,true,{},{},entry.path};
+        if (entry.has_primary) item.primary = entry.primary;
+        result.push_back(std::move(item));
+    }
     return result;
 }
 
@@ -505,7 +553,7 @@ void Shared::fire(Ref ref) {
     std::vector<std::function<void()>> observers;
     {
         std::lock_guard guard(mutex_);
-        const auto it = watches_.find({ref.index,ref.generation});
+        const auto it = watches_.find(watch_key(ref.index,ref.generation));
         if (it == watches_.end() || std::exchange(it->second->done,true)) return;
         observers.swap(it->second->observers);
     }
@@ -517,7 +565,7 @@ void Shared::on_end(Ref ref, std::function<void()> observer) {
     bool already = false;
     {
         std::lock_guard guard(mutex_);
-        auto& watch = watches_[{ref.index,ref.generation}];
+        auto& watch = watches_[watch_key(ref.index,ref.generation)];
         if (!watch) {
             watch = std::make_shared<Watch>();
             Word host = 0;
@@ -556,7 +604,7 @@ void Shared::watch(unsigned index) {
     const Ref ref{index,process(index).generation};
     {
         std::lock_guard guard(mutex_);
-        if (watches_.contains({ref.index,ref.generation})) return;
+        if (watches_.contains(watch_key(ref.index,ref.generation))) return;
     }
     on_end(ref,{});
 }
@@ -577,7 +625,7 @@ std::string Shared::station(Ref ref) {
                 return {};
             }
         }
-        usleep(attempt < 50 ? 200 : 2000);
+        usleep(attempt < 20 ? 50 : attempt < 60 ? 200 : 2000);
     }
     return {};
 }
@@ -649,15 +697,27 @@ void Shared::drop(Hold& hold, unsigned index, unsigned holder) {
     settle(index);
 }
 
-int Shared::search(Hold& hold, std::u16string_view name, bool insensitive) {
-    if (name.empty() || name.size() >= name_units) return -1;
-    const auto folded = fold_case(name);
+int Shared::search(Hold& hold, std::u16string_view name, bool insensitive, Word* out_hash) {
+    if (name.empty() || name.size() >= name_units) {
+        if (out_hash) *out_hash = hash({});
+        return -1;
+    }
+    char16_t folded_buf[name_units];
+    std::u16string folded_heap;
+    const bool is_ascii = ascii_fold_into(name, folded_buf);
+    std::u16string_view folded;
+    if (is_ascii) folded = {folded_buf, name.size()};
+    else {
+        folded_heap = fold_case(name);
+        folded = folded_heap;
+    }
     const auto key = hash(folded);
+    if (out_hash) *out_hash = key;
     for (unsigned i = 0; i < map_->high; ++i) {
         if (!map_->types[i] || map_->hashes[i] != key) continue;
         const auto& item = object(i);
         const std::u16string_view other(item.name,std::min<std::size_t>(item.units,name_units));
-        if (insensitive ? fold_case(other) != folded : other != name) continue;
+        if (insensitive ? !equals_folded(other, folded, is_ascii) : other != name) continue;
         // The processes that hold it may have been killed.
         for (unsigned p = 0; p < map_->process_high; ++p)
             if (p != self_ && test(item.holders,p) && !alive(process(p))) {
@@ -672,7 +732,8 @@ int Shared::search(Hold& hold, std::u16string_view name, bool insensitive) {
 Shared::Made Shared::create(std::u16string_view name, std::uint8_t type, const SyncState& state) {
     if (self_ == none || name.size() >= name_units) return {};
     Hold hold(*this);
-    if (const auto found = search(hold,name,false); found >= 0) {
+    Word name_hash = hash({});
+    if (const auto found = search(hold,name,false,&name_hash); found >= 0) {
         const auto index = static_cast<unsigned>(found);
         return {share(hold,index),map_->types[index],true};
     }
@@ -700,7 +761,7 @@ Shared::Made Shared::create(std::u16string_view name, std::uint8_t type, const S
     item.units = static_cast<Word>(units);
     std::copy_n(name.data(),units,item.name);
     item.generation = generation;
-    map_->hashes[index] = hash(fold_case(name));
+    map_->hashes[index] = name_hash;
     map_->types[index] = type;
     return {share(hold,index),type,false};
 }

@@ -33,22 +33,34 @@ constexpr Guid iid_text_services{0x40, 0xf7, 0x33, 0x8d, 0x58, 0xcf, 0xce, 0x11,
 
 } // namespace
 
-Services::Services() : impl_(std::make_unique<Impl>(*this)) {}
+Services::Services() = default;
 Services::~Services() = default;
-void Services::bind(Hooks hooks) { impl_->hooks = std::move(hooks); }
+Services::Impl& Services::ensure() {
+    if (!impl_) impl_ = std::make_unique<Impl>(*this, hooks_);
+    return *impl_;
+}
+void Services::bind(Hooks hooks) { hooks_ = std::move(hooks); }
 bool Services::supports(std::string_view name) { return name.starts_with(prefix) || name == "CreateTextServices"; }
 
 Va Services::system(Call& c, std::string_view name, std::initializer_list<Va> args) {
-    if (!impl_->hooks.system) return 0;
-    const std::vector<Va> list(args);
+    if (!hooks_.system) return 0;
     Unlocked unlocked;
-    return impl_->hooks.system(c, name, list);
+    return hooks_.system(c, name, {args.begin(), args.size()});
 }
 
 Va Services::method(Call& c, Va object, unsigned slot, std::initializer_list<Va> args) {
-    std::vector<Va> list{object};
+    const Va target = c.memory.read<Va>(c.memory.read<Va>(object) + Va(slot) * 8);
+    if (args.size() < 16) {
+        std::array<Va, 16> stack;
+        stack[0] = object;
+        std::copy(args.begin(), args.end(), stack.begin() + 1);
+        return c.callback(target, std::span<const Va>(stack.data(), args.size() + 1));
+    }
+    std::vector<Va> list;
+    list.reserve(args.size() + 1);
+    list.push_back(object);
     list.insert(list.end(), args);
-    return c.callback(c.memory.read<Va>(c.memory.read<Va>(object) + Va(slot) * 8), list);
+    return c.callback(target, list);
 }
 
 // ------------------------------------------------------------------ objects
@@ -56,8 +68,12 @@ Va Services::method(Call& c, Va object, unsigned slot, std::initializer_list<Va>
 Va Services::Impl::allocate(Call& c, std::size_t bytes) {
     const Va address = self.system(c, "CoTaskMemAlloc", {Va(std::max<std::size_t>(bytes, 1))});
     if (!address) throw std::bad_alloc();
-    const std::vector<std::uint8_t> zero(bytes);
-    if (bytes) c.memory.write(address, zero.data(), bytes);
+    static constexpr std::array<std::uint8_t, 256> zero{};
+    for (std::size_t offset = 0; offset < bytes; ) {
+        const auto chunk = std::min(bytes - offset, zero.size());
+        c.memory.write(address + offset, zero.data(), chunk);
+        offset += chunk;
+    }
     return address;
 }
 
@@ -109,9 +125,14 @@ void Services::detach(Call& c, Control::Impl& text) {
     if (text.detached) return;
     text.detached = true;
     text.enter = nullptr;
-    for (auto* held : {&text.com_selection, &text.com_object})
-        if (const Va face = std::exchange(*held, 0))
-            if (auto node = impl_->find(face)) impl_->drop(c, node);
+    if (impl_) {
+        for (auto* held : {&text.com_selection, &text.com_object})
+            if (const Va face = std::exchange(*held, 0))
+                if (auto node = impl_->find(face)) impl_->drop(c, node);
+    } else {
+        text.com_selection = 0;
+        text.com_object = 0;
+    }
     if (const Va file = std::exchange(text.file, 0)) system(c, "CloseHandle", {file});
     auto objects = std::exchange(text.objects, {});
     for (const auto& [key, object] : objects)
@@ -120,6 +141,7 @@ void Services::detach(Call& c, Control::Impl& text) {
 }
 
 void Services::collect(Call& c, Control::Impl& text) {
+    if (text.objects.empty()) return;
     std::set<Word> used;
     std::vector<char> seen(text.doc.char_table.size());
     auto scan = [&](const std::vector<std::uint16_t>& chars) {
@@ -150,8 +172,9 @@ Va Services::Impl::text_object(Call& c, const std::shared_ptr<Text>& text) {
 
 Va Services::ole_interface(Call& c, const std::shared_ptr<Control::Impl>& text) {
     if (text->detached) return 0;
-    const Va face = impl_->text_object(c, text);
-    ++impl_->find(face)->refs;
+    auto& impl = ensure();
+    const Va face = impl.text_object(c, text);
+    ++impl.find(face)->refs;
     return face;
 }
 
@@ -204,7 +227,7 @@ Word Services::Impl::query(Call& c, const Ref& node, bool inner, Va iid, Va out)
 
 Va Services::dispatch(std::string_view name, Call& c) {
     try {
-        if (name == "CreateTextServices") return impl_->create_services(c);
+        if (name == "CreateTextServices") return ensure().create_services(c);
         name.remove_prefix(prefix.size());
         unsigned table{}, slot{};
         const auto end = name.data() + name.size();
@@ -212,6 +235,7 @@ Va Services::dispatch(std::string_view name, Call& c) {
         if (first.ec != std::errc{} || first.ptr == end || std::from_chars(first.ptr + 1, end, slot).ec != std::errc{} ||
             table >= unsigned(Table::count))
             return hr::invalid;
+        if (!impl_) return slot == 1 || slot == 2 ? 0 : hr::invalid;
         const auto it = impl_->faces.find(c.arg(0));
         if (it == impl_->faces.end()) return slot == 1 || slot == 2 ? 0 : hr::invalid;
         const Ref node = it->second.first;    // pinned across callbacks
@@ -544,26 +568,28 @@ Word Services::Impl::data(Call& c, const Ref& node, unsigned slot) {
 }
 
 unsigned Services::rtf_format(Call& c) {
-    if (!impl_->rtf) {
+    auto& impl = ensure();
+    if (!impl.rtf) {
         constexpr std::u16string_view name = u"Rich Text Format";
-        Impl::Block block(*impl_, c, (name.size() + 1) * 2);
+        Impl::Block block(impl, c, (name.size() + 1) * 2);
         c.memory.write(block.address, name.data(), name.size() * 2);
-        impl_->rtf = unsigned(system(c, "RegisterClipboardFormatW", {block.address}));
+        impl.rtf = unsigned(system(c, "RegisterClipboardFormatW", {block.address}));
     }
-    return impl_->rtf;
+    return impl.rtf;
 }
 
 bool Services::copy(Call& c, Va window, std::u16string_view text, std::string_view rtf) {
+    auto& impl = ensure();
     const auto rich = rtf.empty() ? 0 : rtf_format(c);
     if (!system(c, "OpenClipboard", {window})) return false;
     system(c, "EmptyClipboard", {});
     std::u16string wide(text);
     bool done = false;
-    if (const Va handle = impl_->global(c, wide.c_str(), (wide.size() + 1) * 2))
+    if (const Va handle = impl.global(c, wide.c_str(), (wide.size() + 1) * 2))
         done = system(c, "SetClipboardData", {13, handle}) != 0;
     if (rich) {
         const std::string bytes(rtf);
-        if (const Va handle = impl_->global(c, bytes.c_str(), bytes.size() + 1))
+        if (const Va handle = impl.global(c, bytes.c_str(), bytes.size() + 1))
             system(c, "SetClipboardData", {rich, handle});
     }
     system(c, "CloseClipboard", {});
@@ -571,17 +597,18 @@ bool Services::copy(Call& c, Va window, std::u16string_view text, std::string_vi
 }
 
 Services::Pasted Services::paste(Call& c, Va window, unsigned format) {
+    auto& impl = ensure();
     Pasted result;
     const auto rich = rtf_format(c);
     if (!system(c, "OpenClipboard", {window})) return result;
     if (!format || format == rich)
-        if (auto bytes = impl_->contents(c, system(c, "GetClipboardData", {rich}))) {
+        if (auto bytes = impl.contents(c, system(c, "GetClipboardData", {rich}))) {
             std::string text(bytes->begin(), bytes->end());
             text.resize(std::min(text.size(), text.find('\0')));
             result.rtf = std::move(text);
         }
     if (!format || format == 13 || format == 1)
-        if (auto bytes = impl_->contents(c, system(c, "GetClipboardData", {13}))) {
+        if (auto bytes = impl.contents(c, system(c, "GetClipboardData", {13}))) {
             std::u16string text(bytes->size() / 2, u'\0');
             std::memcpy(text.data(), bytes->data(), text.size() * 2);
             text.resize(std::min(text.size(), text.find(u'\0')));

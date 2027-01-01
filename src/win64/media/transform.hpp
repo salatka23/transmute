@@ -72,7 +72,8 @@ struct Transform : Object {
 extern const Interface transform_type;
 
 // Puts an outcome into a caller's sample. E_FAIL when its buffer is too small.
-Dword fill_sample(Context& x, Va sample, const Outcome& o);
+Dword fill_sample(Context& x, Va sample, const Outcome& o, std::span<const Byte> data);
+inline Dword fill_sample(Context& x, Va sample, const Outcome& o) { return fill_sample(x, sample, o, o.data); }
 std::optional<Time> sample_time(Context& x, Va sample), sample_length(Context& x, Va sample);
 Dword buffer_room(Context& x, Va sample); // the size of its first buffer
 

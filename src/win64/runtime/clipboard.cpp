@@ -33,6 +33,23 @@ struct Global {
         Access(const Global& global,Va handle) : global(global),handle(handle),address(global.call("GlobalLock",handle)) {}
         ~Access() { if (address && address!=handle) global.call("GlobalUnlock",handle); }
     };
+    Va store_span(const void* data,std::size_t size,unsigned flags=2) const {
+        if (!size || size>data_limit) return 0;
+        const auto handle=call("GlobalAlloc",flags,size);
+        if (!handle) return 0;
+        try {
+            Access locked(*this,handle);
+            if (locked.address && call("GlobalSize",handle)>=size) {
+                memory.write(locked.address,data,size);
+                return handle;
+            }
+        } catch (...) {
+            call("GlobalFree",handle);
+            throw;
+        }
+        call("GlobalFree",handle);
+        return 0;
+    }
 };
 } // namespace
 
@@ -42,6 +59,7 @@ bool Clipboard::load_global(Memory& memory,Va handle,Bytes& bytes) {
     if (!locked.address) return false;
     const auto size=global.call("GlobalSize",handle);
     if (!size || size>data_limit) return false;
+    if (bytes.capacity()>65536 && bytes.capacity()>size*4) Bytes{}.swap(bytes);
     bytes.resize(size);
     memory.read(locked.address,bytes.data(),bytes.size());
     return true;
@@ -188,36 +206,60 @@ void Clipboard::drop_converted() {
 }
 
 // Makes the data of a converted format. Reading it is not a change to the
-// clipboard.
+// clipboard. Avoids intermediate copies of large text payloads.
 unsigned Clipboard::convert(Call& c,Va thread,unsigned id,std::unique_lock<std::mutex>& lock) {
     const auto from=converted_.at(id);
     const auto generation=generation_;
     auto find=[&](unsigned format) { return std::ranges::find(contents_,format,&std::pair<unsigned,Va>::first); };
-    Bytes result;
-    if (id==cf_locale) result={0x09,0x04,0,0};
-    else {
+    Global global{vm_,c.memory};
+    Va handle=0;
+    if (id==cf_locale) {
+        constexpr std::array<std::uint8_t,4> locale{0x09,0x04,0,0};
+        handle=global.store_span(locale.data(),locale.size());
+    } else {
         if (const auto status=render(c,thread,from,lock)) return status;
         if (generation!=generation_ || find(id)==contents_.end()) return bad_data;
         if (find(id)->second) return 0;
-        Bytes bytes;
-        if (!load_global(c.memory,find(from)->second,bytes)) return bad_data;
-        std::string narrow(bytes.begin(),bytes.end());
+        const auto source_handle=find(from)->second;
         if (from==cf_unicode) {
-            std::u16string wide(bytes.size()/2,u'\0');
-            std::memcpy(wide.data(),bytes.data(),wide.size()*2);
-            narrow=utf8(wide);
-        }
-        if (narrow.empty() || narrow.back()) narrow+='\0';
-        if (id==cf_unicode) {
+            std::u16string wide;
+            {
+                Global::Access locked(global,source_handle);
+                if (!locked.address) return bad_data;
+                const auto size=global.call("GlobalSize",source_handle);
+                if (!size || size>data_limit) return bad_data;
+                wide.resize(size/2);
+                if (!wide.empty()) c.memory.read(locked.address,wide.data(),wide.size()*2);
+            }
+            std::string narrow=utf8(wide);
+            std::u16string{}.swap(wide);
+            if (narrow.empty() || narrow.back()) narrow.push_back('\0');
+            handle=global.store_span(narrow.data(),narrow.size());
+        } else if (id==cf_unicode) {
+            std::string narrow;
+            {
+                Global::Access locked(global,source_handle);
+                if (!locked.address) return bad_data;
+                const auto size=global.call("GlobalSize",source_handle);
+                if (!size || size>data_limit) return bad_data;
+                narrow.resize(size);
+                c.memory.read(locked.address,narrow.data(),size);
+            }
+            if (narrow.empty() || narrow.back()) narrow.push_back('\0');
             const auto wide=utf16(narrow);
-            const auto* data=reinterpret_cast<const std::uint8_t*>(wide.data());
-            result.assign(data,data+wide.size()*2);
-        } else result.assign(narrow.begin(),narrow.end());
+            std::string{}.swap(narrow);
+            handle=global.store_span(wide.data(),wide.size()*2);
+        } else {
+            // CF_TEXT <-> CF_OEMTEXT share UTF-8 bytes; ensure NUL termination without extra copies.
+            Bytes bytes;
+            if (!load_global(c.memory,source_handle,bytes)) return bad_data;
+            if (bytes.empty() || bytes.back()) bytes.push_back(0);
+            handle=global.store_span(bytes.data(),bytes.size());
+        }
     }
-    const auto handle=store_global(c.memory,result);
     if (!handle) return no_memory;
     if (!vm_.take_global(handle)) {
-        Global{vm_,c.memory}.call("GlobalFree",handle);
+        global.call("GlobalFree",handle);
         return cant_set;
     }
     find(id)->second=handle;
@@ -391,6 +433,7 @@ std::optional<Va> Clipboard::dispatch(std::string_view name, Call& c, Va thread)
         auto old=retire();
         for (auto item : contents_) if (item.second) vm_.release_global(item.second);
         contents_.clear();
+        if (contents_.capacity() > 64) contents_.shrink_to_fit();
         converted_.clear();
         owner_ = window_;
         dirty_ = true;

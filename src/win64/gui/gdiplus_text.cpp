@@ -34,24 +34,25 @@ std::shared_ptr<Family> find_family(std::u16string_view name) {
     if (name.empty()) return nullptr;
     std::lock_guard guard(mutex);
     if (const auto now = fonts::generation(); now != generation) { known.clear(); generation = now; }
-    const auto [at, fresh] = known.try_emplace(lower(name));
-    if (!fresh) return at->second;
+    const auto key = lower(name);
+    if (const auto it = known.find(key); it != known.end()) return it->second;
     auto faces = fonts::faces(name);
     if (faces.empty())
         if (const auto other = fonts::substitute(name); !other.empty()) faces = fonts::faces(other);
     if (faces.empty()) faces = dwrite::interface_faces(name);
     if (faces.empty()) return nullptr;
+    if (known.size() >= 512) known.clear();
     // A family is known by its own name, whichever name found it.
     const auto own = lower(faces[0]->family);
-    if (own != at->first) {
-        const auto [entry, made] = known.try_emplace(own);
-        if (!made && entry->second) return known[lower(name)] = entry->second;
+    if (own != key) {
+        if (const auto entry = known.find(own); entry != known.end() && entry->second)
+            return known[key] = entry->second;
     }
     auto family = std::make_shared<Family>();
     family->name = faces[0]->family;
     family->faces = std::move(faces);
     known[own] = family;
-    return known[lower(name)] = family;
+    return known[key] = family;
 }
 
 std::vector<std::u16string> installed_families() {

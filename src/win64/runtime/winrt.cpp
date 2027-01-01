@@ -12,7 +12,7 @@
 
 #include <algorithm>
 #include <array>
-#include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 
@@ -47,13 +47,6 @@ struct State {
     Va empty{};            // a shared empty, null-terminated buffer
     Dword reporting = 4;   // RO_ERROR_REPORTING_USESETERRORINFO
 };
-// One table per runtime: each owns its own guest address space.
-State& state(const void* owner) {
-    static std::mutex mutex;
-    static std::map<const void*,State> states;
-    std::lock_guard lock(mutex);
-    return states[owner];
-}
 
 struct View {
     Va data{};
@@ -73,7 +66,14 @@ bool Runtime::winrt_export(std::string_view library, std::string_view name) {
 std::optional<Va> Runtime::winrt_api(std::string_view name, Call& c, GuestThread&) {
     if (std::ranges::find(names,name) == std::end(names)) return std::nullopt;
     auto& m = memory_;
-    auto& s = state(&vm_);
+    // Guest addresses (including the shared empty buffer) expire with this
+    // runtime, even when the next runtime reuses the same host address.
+    auto& s = [this]() -> State& {
+        std::lock_guard guard(core_mutex_);
+        auto& slot = core_state_["winrt.strings"];
+        if (!slot) slot = std::make_shared<State>();
+        return *static_cast<State*>(slot.get());
+    }();
     std::unique_lock lock(s.mutex);
     if (!s.empty) {
         s.empty = vm_.allocate(8,true);
@@ -254,8 +254,7 @@ std::optional<Va> Runtime::winrt_api(std::string_view name, Call& c, GuestThread
         if (!s.buffers.contains(handle)) return e_invalidarg;
         const auto length = m.read<Dword>(handle + length_offset);
         if (m.read<char16_t>(handle + payload_offset + 2ull * length)) return e_invalidarg;
-        s.buffers.erase(handle);
-        s.heap.insert(handle);
+        s.heap.insert(s.buffers.extract(handle));
         m.write<Va>(out,handle);
         return s_ok;
     }
@@ -312,8 +311,6 @@ std::optional<Va> Runtime::winrt_api(std::string_view name, Call& c, GuestThread
         if (create(text,target)) return 0;
         return at + 8 + bytes;
     }
-    lock.unlock();
-
     if (name == "RoGetErrorReportingFlags") {
         if (!c.arg(0)) return e_pointer;
         m.write<Dword>(c.arg(0),s.reporting);
@@ -323,6 +320,7 @@ std::optional<Va> Runtime::winrt_api(std::string_view name, Call& c, GuestThread
         s.reporting = static_cast<Dword>(c.arg(0));
         return s_ok;
     }
+    lock.unlock();
     // Error origination: there is no debugger or error reporting service to
     // notify. The functions report whether the HRESULT is a failure.
     if (name == "RoOriginateError" || name == "RoOriginateErrorW" || name == "RoOriginateLanguageException" ||

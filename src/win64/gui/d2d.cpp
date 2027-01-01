@@ -255,12 +255,28 @@ struct Direct2D::Impl {
 };
 
 Direct2D::Direct2D(Memory& memory, VirtualMemory& vm, Gui& gui, DirectWrite& text)
-    : impl_(std::make_unique<Impl>(memory, vm, gui, text)) {}
+    : memory_(memory), vm_(vm), gui_(gui), text_(text) {}
 Direct2D::~Direct2D() = default;
 
+Direct2D::Impl& Direct2D::ensure_impl() {
+    if (auto* p = impl_ptr_.load(std::memory_order_acquire)) return *p;
+    std::lock_guard lock(init_mutex_);
+    if (!impl_) {
+        auto made = std::make_unique<Impl>(memory_, vm_, gui_, text_);
+        made->engine.service = service_;
+        impl_ptr_.store(made.get(), std::memory_order_release);
+        impl_ = std::move(made);
+    }
+    return *impl_;
+}
+
 void Direct2D::bind(RegisterService service) {
-    std::lock_guard lock(impl_->mutex);
-    impl_->engine.service = std::move(service);
+    std::lock_guard init_lock(init_mutex_);
+    service_ = std::move(service);
+    if (impl_) {
+        std::lock_guard lock(impl_->mutex);
+        impl_->engine.service = service_;
+    }
 }
 
 bool Direct2D::supports(std::string_view name) { return std::ranges::find(d2d::exports, name) != std::end(d2d::exports); }
@@ -268,8 +284,9 @@ bool Direct2D::supports(std::string_view name) { return std::ranges::find(d2d::e
 std::optional<Va> Direct2D::dispatch(std::string_view name, Call& c) {
     const bool method = name.starts_with(d2d::prefix);
     if (!method && !supports(name)) return {};
-    dwrite::Hold lock(impl_->mutex); // released while the program is called
-    auto& engine = impl_->engine;
+    auto& impl = ensure_impl();
+    dwrite::Hold lock(impl.mutex); // released while the program is called
+    auto& engine = impl.engine;
     Va result;
     try { result = method ? d2d::method(engine, name, c) : d2d::flat(engine, name, c); }
     catch (const d2d::Failure& e) { result = e.code; }
@@ -280,9 +297,11 @@ std::optional<Va> Direct2D::dispatch(std::string_view name, Call& c) {
 }
 
 Va Direct2D::live_objects() const {
-    std::lock_guard lock(impl_->mutex);
+    auto* p = impl_ptr_.load(std::memory_order_acquire);
+    if (!p) return 0;
+    std::lock_guard lock(p->mutex);
     Va count{};
-    for (const auto& [address, entry] : impl_->engine.objects) count += !entry.face;
+    for (const auto& [address, entry] : p->engine.objects) count += !entry.face;
     return count;
 }
 

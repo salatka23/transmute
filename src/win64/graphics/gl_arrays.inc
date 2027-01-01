@@ -140,8 +140,8 @@ ClientArray* client_array(Context& ctx, GLenum cap) {
 
 std::optional<GLint> client_parameter(const Context& ctx, GLenum key) {
     if (!key) return std::nullopt;
-    if (key==GL_CLIENT_ATTRIB_STACK_DEPTH) return GLint(ctx.client_depth);
-    if (key==GL_MAX_CLIENT_ATTRIB_STACK_DEPTH) return GLint(ctx.client_stack.size());
+    if (key==GL_CLIENT_ATTRIB_STACK_DEPTH) return GLint(ctx.client_stack.size());
+    if (key==GL_MAX_CLIENT_ATTRIB_STACK_DEPTH) return GLint(Context::stack_limit);
     for (auto k:array_keys) {
         const auto& array=ctx.arrays[k.slot];
         if (key==k.cap) return array.enabled;
@@ -164,17 +164,18 @@ Va get_pointer(Context& ctx, Call& c) {
 
 Va client_stack(Context& ctx, Call& c, bool push) {
     if (push) {
-        if (ctx.client_depth==ctx.client_stack.size()) return ctx.reject(GL_STACK_OVERFLOW);
-        auto& next=ctx.client_stack[ctx.client_depth];
-        next.mask=GLbitfield(c.arg(0));
+        if (ctx.client_stack.size()==Context::stack_limit) return ctx.reject(GL_STACK_OVERFLOW);
+        const auto mask=GLbitfield(c.arg(0));
+        auto& next=ctx.client_stack.emplace_back();
+        next.mask=mask;
         if (next.mask & GL_CLIENT_VERTEX_ARRAY_BIT) next.arrays=ctx.arrays;
         if (next.mask & GL_CLIENT_PIXEL_STORE_BIT) next.pixels=ctx.pixels;
-        ++ctx.client_depth;
     } else {
-        if (!ctx.client_depth) return ctx.reject(GL_STACK_UNDERFLOW);
-        const auto& saved=ctx.client_stack[--ctx.client_depth];
+        if (ctx.client_stack.empty()) return ctx.reject(GL_STACK_UNDERFLOW);
+        const auto& saved=ctx.client_stack.back();
         if (saved.mask & GL_CLIENT_VERTEX_ARRAY_BIT) ctx.arrays=saved.arrays;
         if (saved.mask & GL_CLIENT_PIXEL_STORE_BIT) ctx.pixels=saved.pixels;
+        ctx.client_stack.pop_back();
     }
     return 0;
 }

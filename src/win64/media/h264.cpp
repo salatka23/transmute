@@ -11,6 +11,7 @@ class Bits {
     std::size_t at_{};
 public:
     explicit Bits(std::span<const Byte> unit, std::size_t limit = SIZE_MAX) {
+        data_.reserve(std::min(unit.size(), limit));
         for (std::size_t i = 0; i < unit.size() && data_.size() < limit; ++i) {
             if (i >= 2 && unit[i] == 3 && !unit[i - 1] && !unit[i - 2]) continue;
             data_.push_back(unit[i]);
@@ -237,16 +238,33 @@ bool Decoder::starts_picture(const Slice& s) const {
            s.idr_id != f.idr_id || s.order_lsb != f.order_lsb || s.delta_bottom != f.delta_bottom || s.delta[0] != f.delta[0] || s.delta[1] != f.delta[1];
 }
 
-void Decoder::push(std::span<const Byte> bytes, std::optional<mf::Time> time, std::optional<mf::Time> duration) {
-    for (const auto unit : split(bytes)) {
+bool Decoder::full() const {
+    // The reorder window (up to 16 frames) must still make progress
+    // until at least one frame can be returned. Count it toward the
+    // high-water mark, including for a single multi-picture sample.
+    return !ready.empty() && (ready.size() + waiting_.size() >= 16 || decoded_bytes_ >= (64u << 20));
+}
+
+void Decoder::push(std::vector<Byte> bytes, std::optional<mf::Time> time, std::optional<mf::Time> duration) {
+    input_ = std::move(bytes);
+    units_ = split(input_);
+    time_ = time;
+    duration_ = duration;
+    resume();
+}
+
+void Decoder::resume() {
+    while (cursor_ < units_.size()) {
+        if (full()) return;
+        const auto unit = units_[cursor_++];
         const auto type = unit[0] & 31;
         const auto begin = [&] {
-            unit_.time = std::exchange(time, std::nullopt);
-            unit_.duration = std::exchange(duration, std::nullopt);
+            unit_.time = std::exchange(time_, std::nullopt);
+            unit_.duration = std::exchange(duration_, std::nullopt);
         };
         if (type >= 6 && type <= 9) { // these come before the slices of their picture
             if (unit_.pictures) complete();
-            if (time && !unit_.time) begin();
+            if (time_ && !unit_.time) begin();
             if (type == 7) {
                 if (auto s = Sps::parse(unit)) {
                     sps_bytes_[s->id].assign(unit.begin(), unit.end());
@@ -272,15 +290,27 @@ void Decoder::push(std::span<const Byte> bytes, std::optional<mf::Time> time, st
             else if (!unit_.both_fields || slice->bottom == f.bottom || slice->frame_num != f.frame_num) complete();
         }
         if (!unit_.pictures) {
-            if (time && !unit_.time) begin();
+            if (time_ && !unit_.time) begin();
             unit_.first = *slice;
             unit_.sps = sps;
             unit_.pictures = true;
         }
         const auto size = Dword(unit.size());
+        if (unit_.data.empty()) unit_.data.reserve(4 + unit.size());
         for (const int shift : {24, 16, 8, 0}) unit_.data.push_back(Byte(size >> shift));
         unit_.data.insert(unit_.data.end(), unit.begin(), unit.end());
     }
+    cursor_ = 0;
+    decltype(units_)().swap(units_);
+    decltype(input_)().swap(input_);
+    if (std::exchange(finishing_, false)) finish();
+}
+
+void Decoder::pop() {
+    decoded_bytes_ -= ready.front().picture->nv12.size();
+    ready.pop_front();
+    if (!units_.empty()) resume();
+    else if (finishing_ && !full()) finish();
 }
 
 // The place of a picture in the order of display (8.2.1).
@@ -338,10 +368,9 @@ void Decoder::complete() {
     if (unit.first.idr) release(0), last_.reset();
     const int order = order_of(unit.first, sps);
     if (!prepare(sps)) return;
-    auto picture = host_->decode(unit.data, 0);
-    if (!picture) picture = last_;
-    if (!picture) return;
-    last_ = picture;
+    if (auto decoded = host_->decode(unit.data, 0)) last_ = std::make_shared<VideoFrame>(std::move(*decoded));
+    if (!last_) return;
+    const auto& picture = last_;
     Frame f;
     f.sps = unit.sps;
     f.time = unit.time;
@@ -349,21 +378,28 @@ void Decoder::complete() {
     f.key = unit.first.idr;
     // Put into a picture of whole macroblocks, continued at the edges.
     const auto w = sps.width, h = sps.height;
-    f.picture.width = w;
-    f.picture.height = h;
-    f.picture.nv12.resize(std::size_t(w) * h * 3 / 2);
-    for (Dword y = 0; y < h + h / 2; ++y) {
-        const bool chroma = y >= h;
-        const auto row = chroma ? y - h : y, scale = chroma ? 2u : 1u;
-        const auto rows = std::min(sps.shown.height, picture->height) / scale;
-        const auto from_row = std::min(rows - 1, row < sps.shown.y / scale ? 0 : row - sps.shown.y / scale);
-        const auto* from = picture->nv12.data() + std::size_t(picture->width) * ((chroma ? picture->height : 0) + from_row);
-        auto* to = f.picture.nv12.data() + std::size_t(w) * y;
-        const auto columns = std::min({sps.shown.width, picture->width, w - sps.shown.x}) & ~1u;
-        std::copy_n(from, columns, to + sps.shown.x);
-        for (auto x = sps.shown.x; x-- > 0;) to[x] = to[x + scale];
-        for (auto x = sps.shown.x + columns; x < w; ++x) to[x] = to[x - scale];
+    if (picture->width == w && picture->height == h && sps.shown.width == w && sps.shown.height == h) {
+        f.picture = picture;
+    } else {
+        auto padded = std::make_shared<VideoFrame>();
+        padded->width = w;
+        padded->height = h;
+        padded->nv12.resize(std::size_t(w) * h * 3 / 2);
+        for (Dword y = 0; y < h + h / 2; ++y) {
+            const bool chroma = y >= h;
+            const auto row = chroma ? y - h : y, scale = chroma ? 2u : 1u;
+            const auto rows = std::min(sps.shown.height, picture->height) / scale;
+            const auto from_row = std::min(rows - 1, row < sps.shown.y / scale ? 0 : row - sps.shown.y / scale);
+            const auto* from = picture->nv12.data() + std::size_t(picture->width) * ((chroma ? picture->height : 0) + from_row);
+            auto* to = padded->nv12.data() + std::size_t(w) * y;
+            const auto columns = std::min({sps.shown.width, picture->width, w - sps.shown.x}) & ~1u;
+            std::copy_n(from, columns, to + sps.shown.x);
+            for (auto x = sps.shown.x; x-- > 0;) to[x] = to[x + scale];
+            for (auto x = sps.shown.x + columns; x < w; ++x) to[x] = to[x - scale];
+        }
+        f.picture = std::move(padded);
     }
+    decoded_bytes_ += f.picture->nv12.size();
     waiting_.push_back({std::move(f), order});
     release(sps.reorder);
 }
@@ -376,11 +412,20 @@ void Decoder::release(std::size_t keep) {
     }
 }
 void Decoder::finish() {
+    if (!units_.empty() || (unit_.pictures && full())) {
+        finishing_ = true;
+        return;
+    }
+    finishing_ = false;
     complete();
     release(0);
 }
 void Decoder::reset() {
     unit_ = {};
+    decltype(units_)().swap(units_);
+    decltype(input_)().swap(input_);
+    cursor_ = decoded_bytes_ = 0;
+    finishing_ = false;
     waiting_.clear();
     ready.clear();
     host_.reset();

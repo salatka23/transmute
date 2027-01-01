@@ -2,9 +2,12 @@
 
 #include "win64/memory.hpp"
 
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace transmute::win64 {
@@ -54,7 +57,17 @@ public:
 
 private:
     struct Impl;
+    Memory& memory_;
+    VirtualMemory& vm_;
+    bool instant_audio_;
+    std::string controllers_;
+    std::function<Va(std::string_view, std::string_view)> register_service_;
+    std::function<void(Va)> signal_;
+    std::function<void(bool, Va)> claim_;
+    std::once_flag once_;
+    std::atomic<bool> ready_{};
     std::unique_ptr<Impl> impl_;
+    Impl& state();
 };
 
 } // namespace transmute::win64

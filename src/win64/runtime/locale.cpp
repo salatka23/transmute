@@ -17,12 +17,14 @@
 #include <bit>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <system_error>
+#include <unordered_map>
 
 // The macOS SDK ships only some headers of its ICU library.
 extern "C" {
@@ -467,28 +469,120 @@ Field standard_field(Dword id, Dword type) {
 }
 
 // What the user changed. Fields are views of texts that are never released.
+inline void cpu_relax() noexcept {
+#if defined(__aarch64__)
+    __builtin_arm_isb(15);
+#elif defined(__x86_64__) || defined(_M_X64)
+    __builtin_ia32_pause();
+#endif
+}
+
+class StripedRWLock {
+    static constexpr std::size_t stripe_count = 32;
+    struct alignas(128) Stripe { std::atomic<std::uint32_t> readers{0}; };
+    std::array<Stripe, stripe_count> stripes_{};
+    alignas(128) std::atomic<bool> writer_active_{false};
+    std::atomic<bool> writer_waiting_{false};
+    std::mutex writer_mutex_;
+    std::mutex wait_mutex_;
+    std::condition_variable reader_cv_;
+    std::condition_variable drain_cv_;
+
+    static std::size_t own_stripe() noexcept {
+        static std::atomic<std::size_t> next{0};
+        thread_local const std::size_t slot = next.fetch_add(1, std::memory_order_relaxed) & (stripe_count - 1);
+        return slot;
+    }
+    [[gnu::noinline]] void wait_for_writer() {
+        std::unique_lock lk(wait_mutex_);
+        reader_cv_.wait(lk, [&] { return !writer_active_.load(std::memory_order_acquire); });
+    }
+    [[gnu::noinline]] void wake_writer() {
+        std::lock_guard lk(wait_mutex_);
+        drain_cv_.notify_one();
+    }
+
+public:
+    std::size_t lock_shared() {
+        const auto idx = own_stripe();
+        auto& s = stripes_[idx];
+        for (;;) {
+            if (writer_active_.load(std::memory_order_acquire)) { wait_for_writer(); continue; }
+            s.readers.fetch_add(1, std::memory_order_seq_cst);
+            if (!writer_active_.load(std::memory_order_seq_cst)) return idx;
+            if (s.readers.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+                writer_waiting_.load(std::memory_order_seq_cst)) wake_writer();
+            wait_for_writer();
+        }
+    }
+    void unlock_shared(std::size_t idx) {
+        if (stripes_[idx].readers.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+            writer_waiting_.load(std::memory_order_seq_cst)) wake_writer();
+    }
+    void lock() {
+        writer_mutex_.lock();
+        writer_active_.store(true, std::memory_order_seq_cst);
+        for (auto& s : stripes_) {
+            if (s.readers.load(std::memory_order_seq_cst) == 0) continue;
+            for (unsigned spin = 0; spin < 200; ++spin) {
+                if (s.readers.load(std::memory_order_acquire) == 0) break;
+                cpu_relax();
+            }
+            if (s.readers.load(std::memory_order_acquire) != 0) {
+                std::unique_lock lk(wait_mutex_);
+                writer_waiting_.store(true, std::memory_order_seq_cst);
+                drain_cv_.wait(lk, [&] { return s.readers.load(std::memory_order_seq_cst) == 0; });
+                writer_waiting_.store(false, std::memory_order_relaxed);
+            }
+        }
+    }
+    void unlock() {
+        {
+            std::lock_guard lk(wait_mutex_);
+            writer_active_.store(false, std::memory_order_release);
+        }
+        reader_cv_.notify_all();
+        writer_mutex_.unlock();
+    }
+    struct ReadGuard {
+        StripedRWLock& lock;
+        std::size_t stripe;
+        explicit ReadGuard(StripedRWLock& l) : lock(l), stripe(l.lock_shared()) {}
+        ~ReadGuard() { lock.unlock_shared(stripe); }
+        ReadGuard(const ReadGuard&) = delete;
+        ReadGuard& operator=(const ReadGuard&) = delete;
+    };
+    struct WriteGuard {
+        StripedRWLock& lock;
+        explicit WriteGuard(StripedRWLock& l) : lock(l) { lock.lock(); }
+        ~WriteGuard() { lock.unlock(); }
+        WriteGuard(const WriteGuard&) = delete;
+        WriteGuard& operator=(const WriteGuard&) = delete;
+    };
+};
+
 struct Changes {
     std::once_flag once;
-    std::mutex mutex;
+    StripedRWLock rwlock;
     std::deque<Text> texts;
-    std::map<Dword,Field> fields;
+    std::unordered_map<Dword, Field> fields;
     std::atomic<bool> any{};
     Locale::Reader reader;
 
     void set(Dword type, Text value) {
-        const auto standard = standard_field(en_us,type);
-        std::lock_guard lock(mutex);
+        const auto standard = standard_field(en_us, type);
+        StripedRWLock::WriteGuard lock(rwlock);
         Field field{texts.emplace_back(std::move(value))};
         if (standard.number) field.number = number_in(field.text);
         fields[type] = field;
-        any = true;
+        any.store(true, std::memory_order_release);
     }
     void load() {
         if (!reader) return;
         const auto stored = reader();
-        for (const auto& [type,name,standard] : user_formats) {
+        for (const auto& [type, name, standard] : user_formats) {
             const auto it = stored.find(fold_case(name));
-            if (it != stored.end() && it->second != standard) set(type,it->second);
+            if (it != stored.end() && it->second != standard) set(type, it->second);
         }
     }
 };
@@ -500,14 +594,14 @@ Changes& changes() {
 Field locale_field(Dword id, Dword type, bool user = true) {
     if (id == en_us && user) {
         auto& own = changes();
-        std::call_once(own.once,[&] { own.load(); });
-        if (own.any) {
-            std::lock_guard lock(own.mutex);
+        std::call_once(own.once, [&] { own.load(); });
+        if (own.any.load(std::memory_order_acquire)) {
+            StripedRWLock::ReadGuard lock(own.rwlock);
             const auto it = own.fields.find(type);
             if (it != own.fields.end()) return it->second;
         }
     }
-    return standard_field(id,type);
+    return standard_field(id, type);
 }
 
 Text picture(const SystemTime& st, View format, bool date, Dword flags, Dword id, bool user) {
@@ -1367,32 +1461,90 @@ void Locale::change(unsigned type, std::u16string value) {
 }
 
 bool Locale::supports(std::string_view name) {
-    constexpr std::string_view names[]{
-        "EnumSystemLocalesA", "EnumSystemLocalesW", "EnumSystemLocalesEx", "EnumSystemCodePagesA",
-        "EnumSystemCodePagesW", "GetNumberFormatA", "GetNumberFormatW", "GetNumberFormatEx",
-        "GetCurrencyFormatA", "GetCurrencyFormatW", "GetCurrencyFormatEx",
-        "EnumDateFormatsA", "EnumDateFormatsW", "EnumDateFormatsExA", "EnumDateFormatsExW",
-        "EnumDateFormatsExEx", "EnumTimeFormatsA", "EnumTimeFormatsW", "EnumTimeFormatsEx",
-        "LCMapStringA", "LCMapStringW", "LCMapStringEx", "CompareStringW", "CompareStringA", "CompareStringEx",
-        "GetDateFormatA", "GetDateFormatW", "GetDateFormatEx", "GetTimeFormatA", "GetTimeFormatW",
-        "GetTimeFormatEx", "GetLocaleInfoA", "GetLocaleInfoW", "GetLocaleInfoEx", "IsValidLocale",
-        "IsValidLocaleName", "GetUserDefaultLCID", "GetSystemDefaultLCID", "GetThreadLocale",
-        "GetUserDefaultLangID", "GetSystemDefaultLangID", "GetThreadUILanguage",
-        "GetUserDefaultUILanguage", "GetSystemDefaultUILanguage", "GetUserDefaultLocaleName",
-        "GetSystemDefaultLocaleName", "LocaleNameToLCID", "LCIDToLocaleName",
-        "GetUserPreferredUILanguages", "GetSystemPreferredUILanguages", "GetThreadPreferredUILanguages",
-        "GetCalendarInfoEx", "GetCalendarInfoW", "GetCalendarInfoA", "EnumCalendarInfoExEx",
-        "FindNLSString", "FindNLSStringEx", "ResolveLocaleName", "GetUserGeoID",
-        "GetGeoInfoW", "GetGeoInfoA", "EnumUILanguagesW", "EnumUILanguagesA", "SetThreadUILanguage",
-        "IsValidLanguageGroup", "EnumSystemLanguageGroupsA", "EnumSystemLanguageGroupsW",
-        "EnumLanguageGroupLocalesA", "EnumLanguageGroupLocalesW"};
-    return std::ranges::find(names, name) != std::end(names);
+    if (name.size() < 11) return false;
+    switch (name[0]) {
+    case 'C':
+        return name == "CompareStringW" || name == "CompareStringA" || name == "CompareStringEx";
+    case 'E':
+        switch (name.size()) {
+        case 16: return name == "EnumUILanguagesW" || name == "EnumUILanguagesA" ||
+                        name == "EnumDateFormatsA" || name == "EnumDateFormatsW" ||
+                        name == "EnumTimeFormatsA" || name == "EnumTimeFormatsW";
+        case 17: return name == "EnumTimeFormatsEx";
+        case 18: return name == "EnumSystemLocalesA" || name == "EnumSystemLocalesW" ||
+                        name == "EnumDateFormatsExA" || name == "EnumDateFormatsExW";
+        case 19: return name == "EnumSystemLocalesEx" || name == "EnumDateFormatsExEx";
+        case 20: return name == "EnumSystemCodePagesA" || name == "EnumSystemCodePagesW" ||
+                        name == "EnumCalendarInfoExEx";
+        case 24: return name == "EnumSystemLanguageGroupsA" || name == "EnumSystemLanguageGroupsW";
+        case 25: return name == "EnumLanguageGroupLocalesA" || name == "EnumLanguageGroupLocalesW";
+        default: return false;
+        }
+    case 'F':
+        return name == "FindNLSString" || name == "FindNLSStringEx";
+    case 'G':
+        switch (name.size()) {
+        case 11: return name == "GetGeoInfoW" || name == "GetGeoInfoA";
+        case 12: return name == "GetUserGeoID";
+        case 14: return name == "GetLocaleInfoA" || name == "GetLocaleInfoW" ||
+                        name == "GetDateFormatA" || name == "GetDateFormatW" ||
+                        name == "GetTimeFormatA" || name == "GetTimeFormatW";
+        case 15: return name == "GetLocaleInfoEx" || name == "GetDateFormatEx" ||
+                        name == "GetTimeFormatEx" || name == "GetThreadLocale";
+        case 16: return name == "GetNumberFormatA" || name == "GetNumberFormatW" ||
+                        name == "GetCalendarInfoW" || name == "GetCalendarInfoA";
+        case 17: return name == "GetNumberFormatEx" || name == "GetCalendarInfoEx";
+        case 18: return name == "GetCurrencyFormatA" || name == "GetCurrencyFormatW" ||
+                        name == "GetUserDefaultLCID";
+        case 19: return name == "GetCurrencyFormatEx" || name == "GetThreadUILanguage";
+        case 20: return name == "GetSystemDefaultLCID" || name == "GetUserDefaultLangID";
+        case 22: return name == "GetSystemDefaultLangID";
+        case 24: return name == "GetUserDefaultUILanguage" || name == "GetUserDefaultLocaleName";
+        case 26: return name == "GetSystemDefaultUILanguage" || name == "GetSystemDefaultLocaleName";
+        case 29: return name == "GetUserPreferredUILanguages";
+        case 31: return name == "GetSystemPreferredUILanguages" || name == "GetThreadPreferredUILanguages";
+        default: return false;
+        }
+    case 'I':
+        return name == "IsValidLocale" || name == "IsValidLocaleName" || name == "IsValidLanguageGroup";
+    case 'L':
+        return name == "LCMapStringA" || name == "LCMapStringW" || name == "LCMapStringEx" ||
+               name == "LocaleNameToLCID" || name == "LCIDToLocaleName";
+    case 'R':
+        return name == "ResolveLocaleName";
+    case 'S':
+        return name == "SetThreadUILanguage";
+    default:
+        return false;
+    }
 }
 
 std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
     if (!supports(name)) return std::nullopt;
     try {
+        // Fast path for the most frequent read-only default/query APIs.
+        if (name == "GetUserDefaultLCID" || name == "GetSystemDefaultLCID" || name == "GetThreadLocale" ||
+            name == "GetUserDefaultLangID" || name == "GetSystemDefaultLangID" ||
+            name == "GetThreadUILanguage" || name == "GetUserDefaultUILanguage" ||
+            name == "GetSystemDefaultUILanguage") return en_us;
         const bool extended = name.ends_with("Ex"), wide = !name.ends_with('A');
+        if (name.starts_with("GetLocaleInfo")) {
+            const auto id = extended ? locale_name(c, c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
+            return locale_info(c, id, wide);
+        }
+        if (name.starts_with("LCMapString") || name.starts_with("CompareString")) {
+            // The version and a sort handle change nothing. Only a comparison
+            // looks at the reserved word.
+            if (name == "CompareStringEx" && c.arg(7)) throw FileError(invalid, "reserved comparison argument");
+            const auto flags = static_cast<Dword>(c.arg(1)) & ~use_acp;
+            const bool independent = name == "LCMapStringEx" && !(flags & 0x700);
+            const auto id = independent ? en_us :
+                            extended ? locale_name(c, c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
+            const LocaleNameAscii sort_name(name_for(id, 0));
+            if (name.starts_with("CompareString")) return compare_strings(c, wide, sort_name.sv, flags);
+            if (flags & 0x400) return sort_key(c, wide, sort_name.sv, flags);
+            return map_string(c, wide, id, sort_name, flags);
+        }
         if (name.find("LanguageGroup") != name.npos) return language_group_api(c, name, wide);
         if (name.starts_with("EnumSystem"))
             return enumerate_system(c, name.starts_with("EnumSystemLocales"), extended, wide);
@@ -1409,23 +1561,6 @@ std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
             LocalLocale locale(CFLocaleCreate(nullptr,id == invariant ? CFSTR("en_US_POSIX") : CFSTR("en_US")),CFRelease);
             if (!locale) throw FileError(8,"cannot allocate guest locale");
             return find_string(c,locale.get(),static_cast<Dword>(c.arg(1)));
-        }
-        if (name.starts_with("LCMapString") || name.starts_with("CompareString")) {
-            // The version and a sort handle change nothing. Only a comparison
-            // looks at the reserved word.
-            if (name == "CompareStringEx" && c.arg(7)) throw FileError(invalid,"reserved comparison argument");
-            const auto flags = static_cast<Dword>(c.arg(1)) & ~use_acp;
-            const bool independent = name == "LCMapStringEx" && !(flags & 0x700);
-            const auto id = independent ? en_us :
-                            extended ? locale_name(c,c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
-            const LocaleNameAscii sort_name(name_for(id, 0));
-            if (name.starts_with("CompareString")) return compare_strings(c,wide,sort_name.sv,flags);
-            if (flags & 0x400) return sort_key(c,wide,sort_name.sv,flags);
-            return map_string(c,wide,id,sort_name,flags);
-        }
-        if (name.starts_with("GetLocaleInfo")) {
-            const auto id = extended ? locale_name(c, c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
-            return locale_info(c, id, wide);
         }
         if (name == "IsValidLocaleName") {
             if (!c.arg(0)) return 0;

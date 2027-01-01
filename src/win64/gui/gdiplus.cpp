@@ -303,27 +303,50 @@ std::span<const Entry> matrix_calls() { return matrices; }
 struct GdiPlus::Impl : gdip::Engine { using Engine::Engine; };
 
 GdiPlus::GdiPlus(Memory& memory, VirtualMemory& vm, Gui& gui, Files& files)
-    : impl_(std::make_unique<Impl>(memory, vm, gui, files)) {}
+    : memory_(memory), vm_(vm), gui_(gui), files_(files) {}
 GdiPlus::~GdiPlus() = default;
 
-void GdiPlus::bind(RegisterService service) { impl_->service = std::move(service); }
+GdiPlus::Impl& GdiPlus::ensure_impl() {
+    if (auto* p = impl_ptr_.load(std::memory_order_acquire)) return *p;
+    std::lock_guard lock(init_mutex_);
+    if (!impl_) {
+        auto made = std::make_unique<Impl>(memory_, vm_, gui_, files_);
+        made->service = service_;
+        impl_ptr_.store(made.get(), std::memory_order_release);
+        impl_ = std::move(made);
+    }
+    return *impl_;
+}
+
+void GdiPlus::bind(RegisterService service) {
+    std::lock_guard lock(init_mutex_);
+    service_ = std::move(service);
+    if (impl_) {
+        gdip::Engine::Guard guard(impl_->lock);
+        impl_->service = service_;
+    }
+}
 bool GdiPlus::supports(std::string_view name) {
     // Import classification also asks about names from unrelated DLLs.
     return name.starts_with("Gdip") && gdip::calls().contains(name);
 }
 
 Va GdiPlus::live_objects() const {
-    gdip::Engine::Guard guard(impl_->lock);
-    return impl_->objects.size();
+    auto* p = impl_ptr_.load(std::memory_order_acquire);
+    if (!p) return 0;
+    gdip::Engine::Guard guard(p->lock);
+    return p->objects.size();
 }
 
 std::optional<Va> GdiPlus::dispatch(std::string_view name, Call& c) {
+    if (!name.starts_with("Gdip")) return std::nullopt;
     const auto it = gdip::calls().find(name);
     if (it == gdip::calls().end()) return std::nullopt;
-    gdip::Engine::Guard guard(impl_->lock);
-    gdip::Args args(*impl_, c);
+    auto& impl = ensure_impl();
+    gdip::Engine::Guard guard(impl.lock);
+    gdip::Args args(impl, c);
     // Startup, shutdown and the allocator are all that work on their own.
-    if (impl_->tokens.empty() && !name.starts_with("Gdiplus") && name != "GdipAlloc" && name != "GdipFree") return gdip::GdiplusNotInitialized;
+    if (impl.tokens.empty() && !name.starts_with("Gdiplus") && name != "GdipAlloc" && name != "GdipFree") return gdip::GdiplusNotInitialized;
     try {
         return it->second(args);
     } catch (const gdip::Failure& f) {
