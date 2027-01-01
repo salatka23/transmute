@@ -232,6 +232,42 @@ void leave_for(Code& c, std::size_t stub) {
     c.br(16);
 }
 
+// A chain can also be operating on private pages outside the flat mapping.
+// Only its fast operand functions authorize reading the NativeFrame tail.
+// Frame::ordinary() revokes that authorization before VM reentry. A service
+// or a new batch changes the generation in the tag. Never cross a page or
+// use a read hit as proof of write permission. Keep x0, x1, v1 and NZCV.
+// x17 enters with the last byte and leaves with the host address.
+void cached_page(Code& c, unsigned rights, std::vector<std::size_t>& miss) {
+    c.rr(0x4a000000,16,1,17);
+    c.lsr(16,16,12);
+    miss.push_back(c.cbnz(16));
+    c.lsr(16,1,47);
+    miss.push_back(c.cbnz(16));
+    c.load(16,frame_register,offsetof(Frame,stubs));
+    c.load(16,16,offsetof(ArenaStubs,fast_load));
+    c.load(17,frame_register,offsetof(Frame,load));
+    c.rr(0x4a000000,16,16,17);
+    miss.push_back(c.cbnz(16));
+    c.fmov_to_vector(0,1);
+    for (unsigned bit : {fast_read,fast_write}) {
+        if (!(rights & bit)) continue;
+        const bool write = bit == fast_write;
+        c.extract(16,1,write ? write_tlb_bits : read_tlb_bits,12);
+        c.load(17,frame_register,chain_at(write ? offsetof(ChainContext,write_tlb) :
+                                                offsetof(ChainContext,read_tlb)));
+        c.add(17,17,16,4);
+        c.load(16,frame_register,chain_at(offsetof(ChainContext,tlb_tag_hi)));
+        c.rr(0x2a400000 | (12 << 10),1,16,1); // ORR tag_hi, address, LSR #12
+        c.ldp(16,17,17,0);
+        c.rr(0x4a000000,16,16,1);
+        c.fmov_from_vector(1,0);
+        miss.push_back(c.cbnz(16));
+    }
+    c.and_mask(16,1,12);
+    c.add(17,17,16);
+}
+
 const void* emit_scalar_access(JitArena& arena, unsigned kind) {
     Code c;
     const bool ordered = kind >= 12;
@@ -247,6 +283,18 @@ const void* emit_scalar_access(JitArena& arena, unsigned kind) {
     c.mov(16,zr);
     c.ret();
     land(c,refused);
+    // fast_load already probes single-page reads, but deliberately refuses
+    // load_for_update. Two current hits prove both required permissions.
+    if (update) {
+        refused.clear();
+        c.add_imm(17,1,(1u << size) - 1);
+        cached_page(c,fast_read | fast_write,refused);
+        c.mem(0x39400000u | (size << 30),0,17,0,1u << size);
+        if (ordered) c.dmb_ishld();
+        c.mov(16,zr);
+        c.ret();
+        land(c,refused);
+    }
     leave_for(c,offsetof(ArenaStubs,flat_slow) + 8 * kind);
     return arena.publish(c.words);
 }
@@ -277,9 +325,11 @@ const void* emit_vector_access(JitArena& arena, bool calls) {
     for (const bool writes : {false,true}) {
         if (writes) c.fix14(stores,c.mark());
         const auto masked = c.tbnz(0,9);
-        test_pages(c,writes ? fast_write : fast_read,refused);
+        std::vector<std::size_t> nonflat;
+        test_pages(c,writes ? fast_write : fast_read,nonflat);
         c.load(17,frame_register,offsetof(Frame,flat_base));
         c.add(17,17,1);
+        const auto transfer = c.mark();
         if (writes) barrier(true);
         for (int bit = 5; bit >= 0; --bit) {
             const auto next = bit ? c.tbz(0,static_cast<Code::U>(bit)) : 0;
@@ -304,6 +354,13 @@ const void* emit_vector_access(JitArena& arena, bool calls) {
             finish();
             if (bit) c.fix14(next,c.mark());
         }
+        land(c,nonflat);
+        c.extract(17,0,6);
+        c.sub_imm(17,17,1);
+        c.add(17,17,1);
+        cached_page(c,writes ? fast_write : fast_read,refused);
+        c.fix26(c.b(),transfer);
+
         // Check the span of selected lanes only. A 32-byte operand can
         // touch at most two pages, so both endpoints suffice, even for
         // sparse masks. Check before the first store, including split lanes.
@@ -316,7 +373,7 @@ const void* emit_vector_access(JitArena& arena, bool calls) {
         }
         finish(); // an empty mask cannot fault even at an invalid address
         c.fix19(any,c.mark());
-        c.lsr(17,1,std::countr_zero(flat_span));
+        c.lsr(17,1,47);
         refused.push_back(c.cbnz(17)); // no wraparound adding lane offsets
         c.fmov_to_vector(0,1);
         c.emit(0x5ac01211); // CLZ w17,w16
@@ -340,6 +397,7 @@ const void* emit_vector_access(JitArena& arena, bool calls) {
             c.fmov_from_vector(1,0);
             c.load(17,frame_register,offsetof(Frame,flat_base));
             c.add(17,17,1);
+            const auto lanes = c.mark();
             if (writes) barrier(true);
             const Code::U load_word = width == 8 ? 0xf9400000 : width == 4 ? 0xb9400000 : 0x39400000;
             const Code::U store_word = load_word - 0x00400000;
@@ -360,7 +418,13 @@ const void* emit_vector_access(JitArena& arena, bool calls) {
             finish();
             land(c,denied);
             c.fmov_from_vector(1,0);
-            refused.push_back(c.b());
+            // Never speculate a masked lane. A hit covering the entire
+            // span permits the very same selected loads or stores.
+            c.extract(17,0,6);
+            c.sub_imm(17,17,1);
+            c.add(17,17,1);
+            cached_page(c,writes ? fast_write : fast_read,refused);
+            c.fix26(c.b(),lanes);
         }
     }
     land(c,refused);
@@ -388,28 +452,37 @@ const void* emit_window(JitArena& arena, unsigned bits) {
     return arena.publish(c.words);
 }
 
-const AccessStubs& access_stubs() {
+struct SharedTables {
+    AccessStubs access;
+    std::array<Frame::StatusPair,2> status;
+};
+
+const SharedTables& shared_tables() {
     static JitArena arena(64 * 1024);
-    static const AccessStubs stubs = [] {
-        AccessStubs s;
+    static const SharedTables tables = [] {
+        SharedTables result{};
+        auto& s = result.access;
         for (unsigned kind = 0; kind < s.scalar.size(); ++kind) s.scalar[kind] = emit_scalar_access(arena,kind);
         s.vector = emit_vector_access(arena,true);
         s.try_vector = emit_vector_access(arena,false);
-        for (unsigned borrow = 0; borrow < 2; ++borrow) {
+        for (unsigned kind = 0; kind < 2 * result.status.size(); ++kind) {
             std::array<std::uint32_t,2048> table{};
+            const unsigned borrow = kind & 1;
             for (unsigned i = 0; i < 4096; ++i) {
                 const unsigned nzcv = i >> 8;
                 const unsigned status = ((nzcv >> 1) & 1) ^ borrow;
+                const bool wrap = kind >= 2 && (i & 15) == (borrow ? 15u : 0u);
                 const unsigned flags = status | ((nzcv & 12) << 4) | ((nzcv & 1) << 11) |
-                    ((std::popcount(i & 255) & 1) ? 0u : 4u);
+                    (wrap ? 16u : 0u) | ((std::popcount(i & 255) & 1) ? 0u : 4u);
                 table[i / 2] |= flags << (16 * (i & 1));
             }
-            s.status[borrow] = arena.publish(table);
+            auto& pair = result.status[kind / 2];
+            (borrow ? pair.sub : pair.add) = arena.publish(table);
         }
         for (unsigned bits = 1; bits <= 3; ++bits) s.window[bits - 1] = emit_window(arena,bits);
-        return s;
+        return result;
     }();
-    return stubs;
+    return tables;
 }
 
 } // namespace
@@ -425,7 +498,9 @@ Frame frame(Memory& memory, std::exception_ptr& error, Va budget) {
     f.flat_base = flat.base;
     f.flat_table = flat.table;
     f.stubs = &chain_stubs();
-    f.access = &access_stubs();
+    const auto& tables = shared_tables();
+    f.access = &tables.access;
+    f.status = tables.status;
     return f;
 }
 

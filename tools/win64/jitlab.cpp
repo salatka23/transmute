@@ -585,18 +585,18 @@ void Memory::Batch::write(Va address, const void* src, std::size_t size) {
 std::byte* Memory::Batch::read_page(Va address, void* dst, std::size_t size, bool update) {
     read(address, dst, size, update);
     const Va pva = address & ~(page_size - 1);
-    if ((address - pva) + size > page_size) return nullptr;
+    if (update || size > 16 || (address - pva) + size > page_size) return nullptr;
     auto* p = memory_.impl_->find_page_locked(pva);
-    if (!p || p->view || (p->rights & Guard)) return nullptr;
+    if (!p || p->view || (p->rights & (Guard | WriteWatch))) return nullptr;
     return p->data;
 }
 
 std::byte* Memory::Batch::write_page(Va address, const void* src, std::size_t size) {
     write(address, src, size);
     const Va pva = address & ~(page_size - 1);
-    if ((address - pva) + size > page_size) return nullptr;
+    if (size > 16 || (address - pva) + size > page_size) return nullptr;
     auto* p = memory_.impl_->find_page_locked(pva);
-    if (!p || p->view || (p->rights & (Guard | Execute))) return nullptr;
+    if (!p || p->view || (p->rights & (Guard | Execute | WriteWatch))) return nullptr;
     return p->data;
 }
 
@@ -1169,7 +1169,7 @@ enum class Entered { Standalone, Linked, Guarded, StaleSelf };
 // allows every access of the corpus. Closed, all of them fault and continue
 // where the host would send them.
 enum class Alias { None, Open, Closed };
-enum class DispatchProbe { Empty, First, Second, Service };
+enum class DispatchProbe { Empty, First, Second, Service, Cached, StaleCache, Pinned };
 
 DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t> all_words,
                             bool force_checked, Entered entered = Entered::Standalone,
@@ -1268,6 +1268,10 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
     };
     frame_box->stubs = translate_all(*real_frame.stubs);
     frame_box->access = translate_all(*real_frame.access);
+    for (auto& pair : native.frame.status) {
+        pair.add = reinterpret_cast<const void*>(translate(pair.add));
+        pair.sub = reinterpret_cast<const void*>(translate(pair.sub));
+    }
     native.frame.stubs = reinterpret_cast<const jit::ArenaStubs*>(kA64FrameVa + offsetof(PageAlignedFrame, stubs));
     native.frame.access = reinterpret_cast<const jit::AccessStubs*>(kA64FrameVa + offsetof(PageAlignedFrame, access));
 
@@ -1556,6 +1560,35 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
 
     native.frame.repeat = reinterpret_cast<decltype(jit::Frame::repeat)>(repeat_cb);
     native.frame.settle = reinterpret_cast<decltype(jit::Frame::settle)>(settle_cb);
+    if (probe == DispatchProbe::Pinned) {
+        native.frame.read_window = reinterpret_cast<const std::byte*>(kA64FlatMemVa + kGuestSrcPtr);
+        native.frame.call_slot = reinterpret_cast<std::byte*>(kA64FlatMemVa + kGuestInitialRsp - 8);
+    }
+
+    // Install the same checked operand stubs as the native runner. Give
+    // them private translations of the two data pages, with the flat table
+    // disabled. A stale hit must go to the corresponding C++ callback.
+    std::vector<jit::TlbEntry> tlb;
+    if (probe == DispatchProbe::Cached || probe == DispatchProbe::StaleCache) {
+        constexpr Va base = kA64LinksVa + 0x200000, generation = Va{3} << 36;
+        constexpr auto offset = jit::read_tlb_size * sizeof(jit::TlbEntry);
+        tlb.resize(2 * jit::read_tlb_size);
+        native.frame.load = frame_box->stubs.fast_load;
+        native.frame.store = frame_box->stubs.fast_store;
+        auto& chain = native.chain;
+        chain.slow_load = reinterpret_cast<jit::SlowLoadFn>(load_cb);
+        chain.slow_store = reinterpret_cast<jit::SlowStoreFn>(store_cb);
+        chain.read_tlb = reinterpret_cast<jit::TlbEntry*>(base);
+        chain.write_tlb = reinterpret_cast<jit::TlbEntry*>(base + offset);
+        chain.tlb_tag_hi = probe == DispatchProbe::Cached ? generation : generation * 2;
+        for (const Va page : {kGuestSrcPtr,kGuestDstPtr}) {
+            const auto vpn = page >> 12;
+            const jit::TlbEntry entry{generation | vpn,reinterpret_cast<std::byte*>(kA64FlatMemVa + page)};
+            tlb[vpn % jit::read_tlb_size] = entry;
+            tlb[jit::read_tlb_size + vpn % jit::write_tlb_size] = entry;
+        }
+        engine.map_external_memory(base,reinterpret_cast<std::uint8_t*>(tlb.data()),2 * offset,true);
+    }
 
     engine.set_initial_register(0, kA64CpuVa);
     engine.set_initial_register(1, kA64FrameVa);
@@ -2725,6 +2758,59 @@ bool check_emitter_sequences() {
     Memory code;
     code.map(kGuestCodeBase, 0x4000, Read | Write | Execute);
     unsigned tests = 0, failures = 0;
+    {
+        Memory m;
+        m.map(kGuestSrcPtr,2 * page_size,Read | Write);
+        std::exception_ptr error;
+        jit::NativeFrame native{jit::frame(m,error,1),{}};
+        Memory::Batch batch(m);
+        std::array<jit::TlbEntry,jit::read_tlb_size> reads{};
+        std::array<jit::TlbEntry,jit::write_tlb_size> writes{};
+        native.chain.read_tlb = reads.data();
+        native.chain.write_tlb = writes.data();
+        native.chain.tlb_tag_hi = Va{3} << 36;
+        auto& frame = native.frame;
+        frame.batch = &batch;
+        frame.load = frame.stubs->fast_load;
+        frame.store = frame.stubs->fast_store;
+        jit::vector_memory(&frame,kGuestSrcPtr+3,16,kGuestCodeBase);
+        jit::vector_memory(&frame,kGuestDstPtr+7,16 | 0x80,kGuestCodeBase);
+        const auto src = kGuestSrcPtr >> 12, dst = kGuestDstPtr >> 12;
+        const auto& r = reads[src % reads.size()];
+        const auto& w = writes[dst % writes.size()];
+        if (error || !r.host || !w.host || r.tag != (native.chain.tlb_tag_hi | src) ||
+            w.tag != (native.chain.tlb_tag_hi | dst)) throw std::logic_error("vector page fill");
+        frame.ordinary();
+        if (batch.held() || frame.load == frame.stubs->fast_load) throw std::logic_error("page cache release");
+        ++tests;
+    }
+    for (const bool ordered : {false,true}) for (const bool masked : {false,true}) {
+        CorpusCase tc;
+        // YMM load and store, then a dword RMW. Preserve the compare across
+        // both vector stubs and make the update consume its carry.
+        tc.bytes = parse_hex_bytes(masked ? "48 39 c8 c4 e2 75 8c 06 c4 e2 f5 8e 07 11 47 04" :
+                                            "48 39 c8 c5 fe 6f 06 c5 fe 7f 07 11 47 04");
+        const auto decoded = decode_block_bytes(code,kGuestCodeBase,tc.bytes);
+        const auto words = jit::lower(decoded,true,ordered);
+        for (auto probe : {DispatchProbe::Cached,DispatchProbe::StaleCache}) {
+            for (const bool split : {false,true}) {
+                tc.setup = [split](Cpu& cpu,Memory&) {
+                    cpu.xmm[1][7] = cpu.ymm_hi[1][15] = 0x80;
+                    if (split) cpu.gpr[Rsi] += page_size - 13;
+                };
+                const auto r = run_differential(tc,words,true,Entered::Linked,Alias::None,1024,true,probe);
+                const bool stale = probe == DispatchProbe::StaleCache;
+                ++tests;
+                if (r.status == ExecStatus::Pass && r.jit_retired == decoded.size() &&
+                    r.dyn_helpers.vector_io == (stale ? 2u : unsigned(split)) &&
+                    r.dyn_helpers.slow_mem == (stale ? 2u : 0u)) continue;
+                ++failures;
+                std::cout << "  FAIL cached operands ordered=" << ordered << " masked=" << masked << " stale=" << stale
+                          << " split=" << split << " vIO=" << r.dyn_helpers.vector_io
+                          << " sMm=" << r.dyn_helpers.slow_mem << " " << r.detail << "\n";
+            }
+        }
+    }
     // Generate every rotation and element width independently of the
     // encoder. Include runs that wrap bit zero and the 32-bit aliases.
     for (unsigned size = 2; size <= 64; size *= 2) {
@@ -2773,6 +2859,11 @@ bool check_emitter_sequences() {
     check("488b06488b4e084883c610488b5610488d7610488b5e08"); // ADD and LEA move the base
     check("8b0648ffc68b4e0348ffce8b56084883ee088b5e14"); // INC, DEC and SUB rebase the window
     check("488b04ce48ffc1488b14ce4883c61048ffc9488b1cce4883ee084c8b04ce"); // advance both base and scaled index
+    check("488b44ce08488d74ce10488b164883c608488b5e08"); // fold the index into the new base
+    check("488b04ce488d74ce08488b16", [](Cpu& cpu, Memory& m) {
+        cpu.gpr[Rsi] = kGuestSrcPtr + page_size - 32;
+        m.protect(kGuestDstPtr,page_size,None);
+    }, 2);
     check("488b04ce31c9488b14ce"); // 32-bit index write invalidates the window
     check("488b04ce488b54ce08488904cf488954cf08"); // indexed qword pairs
     check("8b040e8b54310489040f89543904"); // swapped base/index, dword pairs
@@ -2960,6 +3051,23 @@ bool check_emitter_sequences() {
             std::cout << "  FAIL forward skip=" << skip << " retired=" << r.jit_retired << " " << r.detail << "\n";
         }
     }
+    // Keep CMP live across a longer arm using the same read window.
+    for (const bool skip : {false,true}) for (const bool ordered : {false,true}) {
+        CorpusCase tc;
+        tc.bytes = parse_hex_bytes("488b064883f903741e 89d089d089d089d089d089d089d0"
+                                   "89d089d089d089d089d089d0 488b5e08 0f94c2488b5e10");
+        tc.setup = [skip](Cpu& cpu,Memory&) { cpu.gpr[Rcx] = skip ? 3 : 1; };
+        const auto decoded = decode_block_bytes(code,kGuestCodeBase,tc.bytes);
+        const auto words = jit::lower(decoded,true,ordered);
+        for (const bool checked : {false,true}) {
+            const auto r = run_differential(tc,words,checked,Entered::Linked);
+            ++tests;
+            if (r.status == ExecStatus::Pass && r.jit_retired == decoded.size() - (skip ? 14 : 0) &&
+                r.blocks_entered == 1) continue;
+            ++failures;
+            std::cout << "  FAIL long join skip=" << skip << " retired=" << r.jit_retired << " " << r.detail << "\n";
+        }
+    }
     // Both arms join with live flags. An inaccessible skipped load cannot fault,
     // and a load at the join must also work if the other arm opened a window.
     for (const bool skip : {false,true}) for (const bool ordered : {false,true}) {
@@ -2997,6 +3105,31 @@ bool check_emitter_sequences() {
             if (r.status == ExecStatus::Pass && r.jit_retired == decoded.size() - skipped && r.blocks_entered == 1) continue;
             ++failures;
             std::cout << "  FAIL join simd=" << simd << " n=" << n << " " << r.detail << "\n";
+        }
+    }
+    // Test the pinned entry as well as the ordinary linked head used for
+    // short trips. The call's callee and the loop latch follow the head.
+    for (const bool calls : {false,true}) {
+        CorpusCase tc;
+        tc.bytes = parse_hex_bytes(calls ? "4883f9027405e8060000004883e90175ef4801d0c3" :
+                                           "83e00f8b14864883e90175f4");
+        auto head = decode_block_bytes(code,kGuestCodeBase,tc.bytes);
+        if (calls) head.resize(2);
+        unsigned cost = 0;
+        jit::LoopRead read;
+        const auto pinned = calls ? jit::lower_call_loop(code,head,cost) : jit::lower_indexed_loop(head,read);
+        if (pinned.empty() || (calls ? cost != 7 : read.base != Rsi || read.bytes != 64))
+            throw std::logic_error("missing pinned loop entry");
+        for (const bool linked : {false,true}) {
+            tc.budget = linked ? 12 : 3;
+            const auto words = linked ? jit::lower(head,true) : pinned;
+            const auto r = run_differential(tc,words,false,linked ? Entered::Linked : Entered::Standalone,
+                                            Alias::None,1024,true,linked ? DispatchProbe::Empty : DispatchProbe::Pinned);
+            ++tests;
+            if (r.status == ExecStatus::Pass && r.jit_retired == (calls ? (linked ? 2 : 18) : 12)) continue;
+            ++failures;
+            std::cout << "  FAIL pinned loop calls=" << calls << " linked=" << linked
+                      << " retired=" << r.jit_retired << " " << r.detail << "\n";
         }
     }
     // Test the retire and hop counts independently of the interpreter.
@@ -3128,6 +3261,7 @@ bool check_emitter_sequences() {
             loop("wide_sum", "c5fdfec14883e90175f6", ordered); // VPADDD ymm0,ymm0,ymm1
             loop("two_wide_sums", "c5fdfec1c5edfed34883e90175f2", ordered);
             loop("four_sums", "660ffec4660ffecd660ffed6660ffedf4883e90175ea", ordered);
+            loop("six_sums", "660ffec6660ffecf660ffed6660ffedf660ffee6660ffeef4883e90175e2", ordered);
             loop("rotate_four", "660f6fe0660f6fc1660f6fca660f6fd3660f6fdc4883e90175e6", ordered);
             loop("wide_fma", "c4e275b8c24883e90175f5", ordered);
             loop("sum_fault", "0fb606660ffec14883c6014883e90175ef", ordered, true);

@@ -275,6 +275,26 @@ target_link_libraries(transmute-win64 PRIVATE win64_runtime)
 target_link_options(transmute-win64 PRIVATE "LINKER:-dead_strip")
 target_compile_options(transmute-win64 PRIVATE -Wall -Wextra -Wpedantic)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # Release normally ends in -O3 already. Keep those ccache keys intact
+    # and override size-oriented toolchain defaults only on hot sources.
+    string(REGEX MATCHALL "-O([0-3szg]|fast)?" win64_release_opts "${CMAKE_CXX_FLAGS_RELEASE}")
+    if(NOT win64_release_opts MATCHES "(^|;)-O3$")
+        set_property(SOURCE
+            src/win64/engine.cpp src/win64/x64/decode.cpp
+            src/win64/jit/chain.cpp src/win64/jit/block.cpp src/win64/jit/helpers.cpp
+            src/win64/jit/loop.cpp src/win64/jit/calls.cpp src/win64/jit/neon.cpp
+            src/win64/jit/neon_fp.cpp src/win64/jit/integer.cpp
+            src/win64/runtime/hot_services.cpp src/win64/runtime/streams.cpp
+            src/win64/runtime/handles.cpp src/win64/runtime/vm.cpp
+            src/win64/runtime/files.cpp src/win64/host/darwin/files.cpp
+            src/win64/runtime/threads.cpp src/win64/runtime/small_heap.cpp
+            src/win64/runtime/text.cpp src/win64/runtime/locale.cpp
+            src/win64/runtime/environment.cpp src/win64/runtime/registry.cpp
+            src/win64/host/darwin/cache.cpp src/win64/loader/pe.cpp
+            src/win64/runtime/modules.cpp src/win64/host/darwin/memory.cpp
+            APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-O3>")
+    endif()
+    unset(win64_release_opts)
     # Mach-O already supports dead stripping individual functions and data
     # via subsections_via_symbols. Localize the archives at the final link
     # so their other consumers (including the tests) are unaffected. Only

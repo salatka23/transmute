@@ -352,6 +352,9 @@ struct ProcessApi::Impl {
     std::shared_ptr<DebugState> debug = std::make_shared<DebugState>();
     // Guest handle state must never close or modify the runner's file descriptors.
     std::array<std::optional<Dword>,3> standard{inherit,inherit,inherit};
+    // The guest can redirect a standard handle, but cannot replace the
+    // underlying runner descriptor. Cache only successful fstat results.
+    std::array<unsigned,3> standard_types{};
     std::array<Va,3> assigned{0x100,0x101,0x102};
     Va parameters{};
     std::array<Va,2> narrow_startup{}; // title and desktop, for GetStartupInfoA
@@ -1444,7 +1447,11 @@ struct ProcessApi::Impl {
                 throw FileError(5,"missing read access");
         };
         auto stream = [&](unsigned index) -> Va {
-            if (name == "GetFileType") return Pipe::standard_type(index);
+            if (name == "GetFileType") {
+                auto& type = standard_types[index];
+                if (!type) type = Pipe::standard_type(index);
+                return type;
+            }
             if (name == "WriteFile" && index != 0) {
                 lock.unlock();
                 return write_standard(call,index);
@@ -1858,16 +1865,22 @@ std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
             return UINT64_MAX;
         }
     }
-    if (!supports(name)) return std::nullopt;
-    // The local pipe namespace and its handle tokens never cross into the
-    // disk path resolver or the anonymous pipe/process handle table.
-    const bool console = Console::supports(name);
-    if (!console && !name.starts_with("CreateProcess") && !name.starts_with("GetStartupInfo") && name != "CreatePipe") {
-        if (auto result = impl_->named.dispatch(name,call)) return result;
-        if (auto result = impl_->mailslots.dispatch(name,call)) return result;
+    // CRT line output probes the device and writes through these handles
+    // repeatedly. Only invoke() owns their liveness and access checks.
+    const bool io = name == "GetFileType" || name == "WriteFile" || name == "ReadFile";
+    const auto token = io ? call.arg(0) : 0;
+    if (!(token >= 0x100 && token <= 0x102) && !(token >= first_handle && token < handle_limit)) {
+        if (!supports(name)) return std::nullopt;
+        // The local pipe namespace and its handle tokens never cross into the
+        // disk path resolver or the anonymous pipe/process handle table.
+        const bool console = Console::supports(name);
+        if (!console && !name.starts_with("CreateProcess") && !name.starts_with("GetStartupInfo") && name != "CreatePipe") {
+            if (auto result = impl_->named.dispatch(name,call)) return result;
+            if (auto result = impl_->mailslots.dispatch(name,call)) return result;
+        }
+        if (!console && name != "CreateFileW" && name != "CreateFileA" &&
+            std::ranges::find(names,name) == std::end(names)) return std::nullopt;
     }
-    if (!console && name != "CreateFileW" && name != "CreateFileA" &&
-        std::ranges::find(names,name) == std::end(names)) return std::nullopt;
     try {
         if (name=="IsWow64Process" || name=="IsWow64Process2") {
             // Guest images admitted by this runtime are AMD64 PE32+. These

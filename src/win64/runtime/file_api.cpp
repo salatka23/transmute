@@ -62,7 +62,9 @@ constexpr std::string_view plain[]{
 };
 
 std::string_view operation(std::string_view name) {
-    if (name == "ReadFile" || name == "WriteFile" || name == "CloseHandle") return name;
+    if (name == "ReadFile" || name == "WriteFile" || name == "CloseHandle" ||
+        name == "SetFilePointerEx" || name == "GetFileInformationByHandleEx") return name;
+    if (name == "FindNextFileW" || name == "FindNextFileA") return "FindNextFile";
     if (name.ends_with('A') || name.ends_with('W')) {
         const auto stem = name.substr(0,name.size()-1);
         if (std::ranges::find(paired, stem) != std::end(paired)) return stem;
@@ -1531,6 +1533,20 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
     const auto op = operation(name);
     if (op.empty()) return std::nullopt;
     try {
+        // These calls are already unambiguous. Keep the same table lock,
+        // transfer checks and completion path as on_file, without probing
+        // every other kind of kernel object on each block or directory row.
+        if (op == "ReadFile" || op == "WriteFile" || op == "SetFilePointerEx" || op == "GetFileInformationByHandleEx") {
+            const auto handle = call.arg(0);
+            if ((op == "ReadFile" || op == "WriteFile") &&
+                (handle < first_handle || handle >= handle_limit)) return std::nullopt;
+            std::lock_guard lock(impl_->mutex);
+            return impl_->on_file(op,Request{call,false},impl_->get<OpenFile>(handle));
+        }
+        if (op == "FindNextFile") {
+            std::lock_guard lock(impl_->mutex);
+            return impl_->search(op,Request{call,name.ends_with('W')});
+        }
         // Files synchronizes path lookups. Neither query needs the handle
         // table, which may be busy with an unrelated synchronous transfer.
         if (op == "GetFileAttributes" || op == "GetFileAttributesEx") {
@@ -1554,7 +1570,7 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
             }
             return 1;
         }
-        if (op == "CloseHandle" || op == "ReadFile" || op == "WriteFile" ||
+        if (op == "CloseHandle" ||
             op == "GetHandleInformation" || op == "SetHandleInformation" || op == "DuplicateHandle" ||
             op == "GetFileType" || op == "FlushFileBuffers" || op == "GetOverlappedResult") {
             const auto handle = call.arg(op == "DuplicateHandle" ? 1 : 0);

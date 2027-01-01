@@ -2,6 +2,7 @@
 
 #include "win64/jit/a64.hpp"
 #include "win64/jit/block.hpp"
+#include "win64/jit/chain.hpp"
 #include "win64/jit/regs.hpp"
 #include "win64/x64/simd.hpp"
 
@@ -1021,8 +1022,22 @@ void vector_memory(Frame* frame, Va address, unsigned access, Va rip) noexcept {
             }
             return;
         }
-        if (access & store_access) frame->write(address, frame->vector_scratch, n);
-        else frame->read(address, frame->vector_scratch, n);
+        // Share private page translations with scalar operations. The VM
+        // decides whether this transfer can fill the TLB. In particular a
+        // split store is still a single checked operation, even for a YMM.
+        const bool store = access & store_access;
+        if (frame->batch && frame->stubs && frame->load == frame->stubs->fast_load) {
+            auto* page = store ? frame->batch->write_page(address,frame->vector_scratch,n)
+                               : frame->batch->read_page(address,frame->vector_scratch,n,false);
+            if (page && frame->batch->held() && address < (Va{1} << 47)) {
+                auto& chain = reinterpret_cast<NativeFrame*>(frame)->chain;
+                const auto vpn = address >> 12;
+                auto& entry = store ? chain.write_tlb[vpn & (write_tlb_size - 1)]
+                                    : chain.read_tlb[vpn & (read_tlb_size - 1)];
+                entry = {chain.tlb_tag_hi | vpn,page};
+            }
+        } else if (store) frame->write(address,frame->vector_scratch,n);
+        else frame->read(address,frame->vector_scratch,n);
         if (access & load_mxcsr) {
             U value;
             std::memcpy(&value,frame->vector_scratch,sizeof(value));

@@ -71,16 +71,31 @@ private:
         std::span<const Entry> index; // sorted by (rva, ordered) within a run
         std::span<const std::byte> payload;
         std::span<const Entry> image(const Key& key) const;
-        const Entry* find(const Key& key) const;
+        const Entry* find(const Key& key, std::size_t* next = nullptr) const;
         // Empty when the entry does not fit the segment.
         std::span<const std::byte> record(const Entry& entry) const;
         jit::CachedBlockView view(const Entry& entry, std::size_t verified_end = 0) const;
     };
-    using Records = std::map<Key,jit::CachedBlock>;
+    // Same byte layout as a v5 payload record. The local view consumes
+    // unaligned words as bytes too, so no second allocation is needed.
+    struct Record {
+        std::uint16_t length, source_size;
+        std::uint32_t size;
+        std::unique_ptr<std::byte[]> data;
+        std::span<const std::byte> bytes() const { return {data.get(),size}; }
+    };
+    using Records = std::map<Key,Record>;
     struct View final : jit::CodeCache {
         explicit View(PersistentCache& owner) : owner(owner) {}
         PersistentCache& owner;
         Records journal;
+        // Per-engine hints. Only copy module values, never retain an
+        // iterator or a reference across loader changes.
+        mutable std::size_t next_entry{};
+        mutable std::uint64_t revision{};
+        mutable Va module_base{};
+        mutable Module module{};
+        std::optional<Key> key_for(Va pc, bool ordered, std::size_t size) const;
         std::set<Key> preloaded; // one attempt per image and access mode (rva = 0)
         void preload(Va pc, bool ordered, const Visitor& visit) override;
         jit::CachedBlockView lookup(Va pc, bool ordered) const override;
@@ -91,8 +106,7 @@ private:
             return remember(pc,length,source,words,false);
         }
     };
-    std::optional<Key> key(Va pc, bool ordered, std::size_t size) const;
-    jit::CachedBlockView restore(const Key& key) const;
+    jit::CachedBlockView restore(const Key& key, std::size_t* next = nullptr) const;
     // Read the file under the prefix lock unless we already have this snapshot.
     void open(int directory, std::uint64_t device);
     bool read_segments();
@@ -102,6 +116,7 @@ private:
     std::array<std::byte,32> key_{};
     mutable std::shared_mutex modules_mutex_;
     std::map<Va,Module> modules_;
+    std::atomic<std::uint64_t> modules_revision_{1};
     std::unique_ptr<std::byte[]> snapshot_;
     std::size_t snapshot_size_{};
     std::uint64_t inode_{};

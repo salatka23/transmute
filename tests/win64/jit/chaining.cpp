@@ -3,6 +3,7 @@
 #include "win64/jit/chain.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -142,6 +143,100 @@ void image_loops() {
     jit.step(c,100000,boundary);
     check(c.rip == code+68 && !c.gpr[Rcx] && s.jit_instructions == before+100000 &&
           !s.exit_stale_rev,"image self loop stopped at the mutable-code hop limit");
+}
+
+// A table read and a loop with calls, each inside an outer loop. Both have an
+// entry of their own, which shares the grant of the chain around it. After
+// some short runs in a row they become ordinary linked code.
+void special_loops() {
+    constexpr Va inner = code+16, table = data, stack = data+2*page_size;
+    constexpr unsigned limit = 16; // as in the engine
+    struct Recorder final : jit::CodeCache {
+        std::vector<Va> stored;
+        const jit::CachedBlock* lookup(Va) const override { return nullptr; }
+        bool remember(Va pc,unsigned,std::span<const std::uint8_t>,std::span<const std::uint32_t>) override {
+            stored.push_back(pc);
+            return true;
+        }
+        bool has(Va pc) const { return std::ranges::find(stored,pc) != stored.end(); }
+    };
+    for (const bool calls : {false,true}) {
+        Memory m;
+        m.map(code,page_size,rw);
+        m.map(data,3*page_size,rw);
+        for (unsigned i=0; i<1024; ++i) m.write(table+4*i,(i+19)*0x45d9f3bu);
+        if (calls) {
+            put(m,code,{0x31,0xc9,0xeb,12}); // xor ecx,ecx / jmp inner
+            // test eax,1 / jz even / call odd / jmp join / even: call flip
+            // join: inc ecx / cmp ecx,edx / jnz inner
+            put(m,inner,{0xf7,0xc0,1,0,0,0,0x74,7,0xe8,51,0,0,0,0xeb,5,0xe8,60,0,0,0,
+                         0xff,0xc1,0x39,0xd1,0x75,0xe6});
+            put(m,inner+26,{0xff,0xce,0x75,0xd2,0x41,0xff,0xe1}); // dec esi / jnz code / jmp r9
+            put(m,inner+64,{0x83,0xc0,3,0xc3});                   // add eax,3 / ret
+            put(m,inner+80,{0x83,0xf0,7,0xc3});                   // xor eax,7 / ret
+        } else {
+            put(m,code,{0x89,0xfa,0xeb,12}); // mov edx,edi / jmp inner
+            // mov ecx,eax / and ecx,1023 / xor eax,[rbx+rcx*4] / rol eax,1
+            // lea eax,[rax+rdx] / dec edx / jnz inner
+            put(m,inner,{0x89,0xc1,0x81,0xe1,0xff,3,0,0,0x33,4,0x8b,0xd1,0xc0,0x8d,4,0x10,
+                         0xff,0xca,0x75,0xec});
+            put(m,inner+20,{0xff,0xce,0x75,0xd8,0x41,0xff,0xe1}); // dec esi / jnz code / jmp r9
+        }
+        m.protect(code,page_size,rx);
+        Recorder cache;
+        const auto previous = profiler.enabled;
+        profiler.enabled = true;
+        Engine jit(m,Mode::Jit);
+        profiler.enabled = previous;
+        jit.attach(cache);
+        const auto& s = jit.counters();
+        const auto special = [&] { return calls ? s.call_regions : s.indexed_blocks; };
+        unsigned value = 1;
+        // Returns how often it took a call of step().
+        const auto run = [&](unsigned turns, unsigned count) {
+            Cpu c;
+            c.rip = code;
+            c.gpr[Rax] = value;
+            c.gpr[Rbx] = table;
+            c.gpr[Rdx] = c.gpr[Rdi] = count;
+            c.gpr[Rsi] = turns;
+            c.gpr[Rsp] = stack;
+            c.gpr[R9] = boundary;
+            for (unsigned t=0; t<turns; ++t) for (unsigned n=count; n; --n) {
+                if (calls) value = value&1 ? value+3 : value^7;
+                else value = std::rotl(value^((value%1024+19)*0x45d9f3bu),1)+n;
+            }
+            unsigned steps = 0;
+            for (; c.rip != boundary; ++steps) jit.step(c,1000000,boundary);
+            check(c.gpr[Rax]==value && !c.gpr[Rsi] && c.gpr[Rsp]==stack,"result of a special loop");
+            return steps;
+        };
+        run(2,100); // translates all of it
+        if (extent(m,1000000,1) != 1000000) { // results only
+            run(100,3);
+            continue;
+        }
+        if (!m.ordered()) {
+            auto before = special();
+            check(run(200,100)==1 && special()==before+200,"a special loop ended the grant");
+            // Short runs count in a row only.
+            before = special();
+            for (unsigned i=0; i<5*limit; ++i) run(1,i%limit ? 3 : 100);
+            check(special()==before+5*limit,"a loop with some long runs lost its entry");
+            run(1,100);
+            before = special();
+            const auto translations = s.translations;
+            check(run(1000,3)<=2 && special()==before+limit && s.translations==translations+1,
+                  "a short loop kept its entry");
+            const auto exits = s.exit_loop;
+            check(run(1000,3)==1 && special()==before+limit && s.exit_loop==exits,"a short loop left the chain");
+            check(cache.has(code) && !cache.has(inner),"stored what only this run has learned");
+            m.order_accesses();
+        }
+        // The code of the plain blocks gives way to that of the ordered ones.
+        run(2,100);
+        check(run(100,100)==1 && !s.slab_recycles && !s.fallback,"ordered loops in a used slab");
+    }
 }
 
 // Fill each record with unreachable NOPs so a small image crosses an
@@ -537,6 +632,7 @@ int main() try {
     bounds();
     long_loops();
     image_loops();
+    special_loops();
     multi_slab();
     associative_links();
     crowded_set();

@@ -95,21 +95,34 @@ Tag chunk_mac(const Tag& key, std::span<const std::byte> bytes) {
 // directly into the private storage that supplies both restore and merge.
 struct Payload {
     struct Chunk { std::once_flag once; bool valid{}; };
+    // A preload can read adjacent chunks in one syscall. A random lookup
+    // arriving first opts its group out, so no later read can overwrite
+    // bytes already authenticated and exposed to the engine.
+    static constexpr std::size_t group_size = 4;
+    struct Group { std::once_flag once; bool read{}; };
     int fd{};
     off_t offset{};
     const Tag* key{};
     std::atomic<bool>* rejected{};
     std::span<const std::byte> tags;
     std::unique_ptr<Chunk[]> states;
+    std::unique_ptr<Group[]> groups;
     std::unique_ptr<std::byte[]> data;
     std::size_t size{};
 
-    bool verify(std::size_t i) const {
+    bool verify(std::size_t i, bool sequential = false) const {
         auto& state = states[i];
         std::call_once(state.once,[&] {
+            auto& group = groups[i/group_size];
+            std::call_once(group.once,[&] {
+                if (!sequential) return;
+                const auto start = i/group_size * group_size * chunk_size;
+                const auto bytes = std::span(data.get()+start,std::min(group_size*chunk_size,size-start));
+                group.read = read_at(fd,bytes,offset+static_cast<off_t>(start));
+            });
             const auto start = i * chunk_size;
             const auto bytes = std::span(data.get()+start,std::min(chunk_size,size-start));
-            if (read_at(fd,bytes,offset+static_cast<off_t>(start))) {
+            if (group.read || read_at(fd,bytes,offset+static_cast<off_t>(start))) {
                 const auto tag = chunk_mac(*key,bytes);
                 state.valid = !timingsafe_bcmp(tag.data(),tags.data()+i*sizeof(Tag),tag.size());
             }
@@ -123,11 +136,15 @@ struct Payload {
     // chunks intersecting the record, including both ends of a split one.
     bool prefetch(std::size_t first, std::size_t count) const {
         if (count == 1) return verify(first);
-        struct Batch { const Payload* payload; std::size_t first; } batch{this,first};
-        dispatch_apply_f(count,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),&batch,
+        struct Batch { const Payload* payload; std::size_t first, end; } batch{this,first,first+count};
+        const auto jobs = (batch.end+group_size-1)/group_size - first/group_size;
+        dispatch_apply_f(jobs,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),&batch,
                          [](void* context,std::size_t i) {
             const auto& job = *static_cast<Batch*>(context);
-            job.payload->verify(job.first+i);
+            const auto start = (job.first/group_size+i)*group_size;
+            const auto end = std::min(start+group_size,job.end);
+            for (auto chunk = std::max(job.first,start); chunk < end; ++chunk)
+                job.payload->verify(chunk,true);
         });
         // dispatch_apply_f has joined all verifiers. A successful batch
         // lets the scan bypass call_once for each record it fully covers.
@@ -304,24 +321,35 @@ void PersistentCache::register_image(Va base, std::u16string_view path, const Pe
     std::copy_n(tag.begin(),module.identity.size(),module.identity.begin());
     std::unique_lock lock(modules_mutex_);
     modules_.insert_or_assign(base,module);
+    modules_revision_.fetch_add(1,std::memory_order_release);
 }
 
 void PersistentCache::discard_image(Va base) {
     std::unique_lock lock(modules_mutex_);
-    modules_.erase(base);
+    if (modules_.erase(base)) modules_revision_.fetch_add(1,std::memory_order_release);
 }
 
-std::optional<PersistentCache::Key> PersistentCache::key(Va pc, bool ordered, std::size_t size) const {
-    // Never take the loader lock from the translator. A DLL initializer
-    // holding it may itself be waiting for this guest thread.
-    std::shared_lock lock(modules_mutex_);
-    auto it = modules_.upper_bound(pc);
-    if (it==modules_.begin()) return {};
-    const auto& [base,module] = *--it;
-    const auto rva = pc-base;
+std::optional<PersistentCache::Key> PersistentCache::View::key_for(Va pc, bool ordered, std::size_t size) const {
+    // A trace typically stays in one module. A reload at the very same
+    // address must invalidate the copied identity before the next hit.
+    if (pc-module_base >= module.size || revision != owner.modules_revision_.load(std::memory_order_acquire)) {
+        // Never take the loader lock from the translator. A DLL initializer
+        // holding it may itself be waiting for this guest thread.
+        std::shared_lock lock(owner.modules_mutex_);
+        auto it = owner.modules_.upper_bound(pc);
+        if (it==owner.modules_.begin()) return {};
+        const auto limit = it==owner.modules_.end() ? UINT64_MAX : it->first;
+        const auto& [base,image] = *--it;
+        module_base = base;
+        module = image;
+        // A second registration inside the range takes priority from
+        // its base onward. Only cache unambiguous module intervals.
+        revision = image.size <= limit-base ? owner.modules_revision_.load(std::memory_order_relaxed) : 0;
+    }
+    const auto rva = pc-module_base;
     if (rva>=module.size || size>module.size-rva) return {};
     // Emitted words can embed absolute guest addresses. A rebase is a miss.
-    return Key{module.identity,base,static_cast<std::uint32_t>(rva),ordered};
+    return Key{module.identity,module_base,static_cast<std::uint32_t>(rva),ordered};
 }
 
 jit::CodeCache& PersistentCache::new_view() {
@@ -406,6 +434,7 @@ bool PersistentCache::read_segments() {
         payload.size = body-payload.tags.size();
         payload.offset = static_cast<off_t>(at+header.size-payload.size);
         payload.states = std::make_unique<Payload::Chunk[]>(count);
+        payload.groups = std::make_unique<Payload::Group[]>((count+Payload::group_size-1)/Payload::group_size);
         payload.data = std::make_unique_for_overwrite<std::byte[]>(payload.size);
         segment.payload = std::as_bytes(std::span(&payload,1));
         segment.runs.reserve(header.images);
@@ -426,13 +455,15 @@ bool PersistentCache::read_segments() {
         const auto* next = index.data()+header.images*sizeof(ImageRun);
         auto* out = segment.storage.get();
         for (const auto& run : segment.runs) {
+            std::uint64_t previous = 0;
             for (unsigned j = 0; j < run.count; ++j) {
                 DiskEntry e;
                 std::memcpy(&e,next,sizeof e);
                 next += sizeof e;
                 if (e.ordered > 1 || !valid(run.base+e.rva,e.length,e.source_size,e.word_count)) return false;
-                if (j && std::tie(e.rva,e.ordered) <= std::tie(out[-1].rva,out[-1].ordered))
-                    return false;
+                const auto key = (std::uint64_t{e.rva} << 1) | e.ordered;
+                if (j && key <= previous) return false;
+                previous = key;
                 *out = {e.rva,e.ordered,e.length,e.source_size,e.word_count,static_cast<std::uint32_t>(offset)};
                 offset += out->size();
                 ++out;
@@ -447,6 +478,10 @@ bool PersistentCache::read_segments() {
 }
 
 std::span<const PersistentCache::Entry> PersistentCache::Segment::image(const Key& key) const {
+    if (runs.size() == 1) {
+        const auto& run = runs.front();
+        return run.base == key.base && run.identity == key.identity ? index : std::span<const Entry>{};
+    }
     const auto it = std::lower_bound(runs.begin(),runs.end(),key,[](const Run& run,const Key& k) {
         return std::tie(run.identity,run.base) < std::tie(k.identity,k.base);
     });
@@ -454,12 +489,30 @@ std::span<const PersistentCache::Entry> PersistentCache::Segment::image(const Ke
     return index.subspan(it->first,it->count);
 }
 
-const PersistentCache::Entry* PersistentCache::Segment::find(const Key& key) const {
+const PersistentCache::Entry* PersistentCache::Segment::find(const Key& key, std::size_t* next) const {
     const auto entries = image(key);
-    const auto it = std::lower_bound(entries.begin(),entries.end(),key,[](const Entry& entry,const Key& k) {
-        return std::tie(entry.rva,entry.ordered) < std::tie(k.rva,k.ordered);
-    });
-    return it != entries.end() && it->rva == key.rva && it->ordered == key.ordered ? &*it : nullptr;
+    if (entries.empty()) return nullptr;
+    // Fall-throughs often land on the very next block. Always check the
+    // full key, even when the previous lookup used another image or mode.
+    if (next && *next < entries.size()) {
+        const auto& entry = entries[*next];
+        if (entry.rva == key.rva && entry.ordered == key.ordered) {
+            ++*next;
+            return &entry;
+        }
+    }
+    // Select the last entry <= the key. Both halves have the same next
+    // length, so a random branch target needs no unpredictable direction
+    // branch at each level of the search.
+    const auto wanted = (std::uint64_t{key.rva} << 1) | key.ordered;
+    const auto* entry = entries.data();
+    for (auto n = entries.size(); n > 1; n -= n/2) {
+        const auto* mid = entry+n/2;
+        if (((std::uint64_t{mid->rva} << 1) | mid->ordered) <= wanted) entry = mid;
+    }
+    if (entry->rva != key.rva || entry->ordered != key.ordered) return nullptr;
+    if (next) *next = static_cast<std::size_t>(entry - entries.data())+1;
+    return entry;
 }
 
 std::span<const std::byte> PersistentCache::Segment::record(const Entry& entry) const {
@@ -481,15 +534,15 @@ jit::CachedBlockView PersistentCache::Segment::view(const Entry& entry, std::siz
             bytes.subspan(entry.source_size),true};
 }
 
-jit::CachedBlockView PersistentCache::restore(const Key& key) const {
+jit::CachedBlockView PersistentCache::restore(const Key& key, std::size_t* next) const {
     for (auto segment = segments_.rbegin(); segment != segments_.rend(); ++segment)
-        if (const auto* entry = segment->find(key)) return segment->view(*entry);
+        if (const auto* entry = segment->find(key,next)) return segment->view(*entry);
     return {};
 }
 
 void PersistentCache::View::preload(Va pc, bool ordered, const Visitor& visit) {
     if (owner.segments_.empty()) return;
-    const auto key = owner.key(pc,ordered,1);
+    const auto key = key_for(pc,ordered,1);
     if (!key) return;
     const Key image{key->identity,key->base,0,ordered};
     if (preloaded.contains(image) || journal.contains(*key)) return;
@@ -525,7 +578,7 @@ void PersistentCache::View::preload(Va pc, bool ordered, const Visitor& visit) {
             if (duplicate) continue;
             const auto chunk = it->offset/chunk_size;
             if (chunk >= prefetched) {
-                prefetched = std::min(stop,chunk+32);
+                prefetched = std::min(stop,chunk+64);
                 verified = payload.prefetch(chunk,prefetched-chunk) ? prefetched*chunk_size : 0;
             }
             const auto block = segment->view(*it,verified);
@@ -535,20 +588,24 @@ void PersistentCache::View::preload(Va pc, bool ordered, const Visitor& visit) {
 }
 
 jit::CachedBlockView PersistentCache::View::lookup(Va pc, bool ordered) const {
-    const auto key = owner.key(pc,ordered,1);
+    if (journal.empty() && owner.segments_.empty()) return {};
+    const auto key = key_for(pc,ordered,1);
     if (!key) return {};
-    if (auto local=journal.find(*key); local!=journal.end()) return jit::CachedBlockView::of(local->second);
-    return owner.restore(*key);
+    if (auto local=journal.find(*key); local!=journal.end()) {
+        const auto& record = local->second;
+        return {record.length,{reinterpret_cast<const std::uint8_t*>(record.data.get()),record.source_size},
+                record.bytes().subspan(record.source_size),false};
+    }
+    return owner.restore(*key,&next_entry);
 }
 
 bool PersistentCache::View::remember(Va pc, unsigned length, std::span<const std::uint8_t> source,
                                      std::span<const std::uint32_t> words, bool ordered) {
     if (owner.disabled_ || !valid(pc,length,source.size(),words.size())) return false;
-    const auto key = owner.key(pc,ordered,source.size());
+    const auto key = key_for(pc,ordered,source.size());
     if (!key) return false;
     const auto found = journal.lower_bound(*key);
-    const auto previous = found==journal.end() || found->first != *key ? 0 :
-        charge(found->second.source.size(),found->second.words.size());
+    const auto previous = found==journal.end() || found->first != *key ? 0 : entry_size+found->second.size;
     const auto bytes = charge(source.size(),words.size());
     {
         // Bound the sum of all private journals, independent of thread count.
@@ -561,8 +618,12 @@ bool PersistentCache::View::remember(Va pc, unsigned length, std::span<const std
     }
     // Only the pre-publication lowering buffer is copied. Never read a live
     // arena (whose links may already have been patched by another block).
-    journal.insert_or_assign(found,*key,jit::CachedBlock{length,{source.begin(),source.end()},
-                                                         {words.begin(),words.end()},false});
+    const auto size = static_cast<std::uint32_t>(bytes-entry_size);
+    auto data = std::make_unique_for_overwrite<std::byte[]>(size);
+    std::memcpy(data.get(),source.data(),source.size());
+    std::memcpy(data.get()+source.size(),words.data(),words.size_bytes());
+    journal.insert_or_assign(found,*key,Record{static_cast<std::uint16_t>(length),
+        static_cast<std::uint16_t>(source.size()),size,std::move(data)});
     return true;
 }
 
@@ -574,12 +635,24 @@ void PersistentCache::save() {
     const auto directory = state.directory.value;
     open(directory,state.device);
     if (disabled_) return;
-    struct Item { unsigned length; std::span<const std::byte> source, words; };
-    // The usual save has one sorted journal. Keep its references in
-    // order without building and destroying another tree of all blocks.
+    struct Item { std::uint16_t length, source_size; std::span<const std::byte> bytes; };
+    // On a cold save of one image the journal already has the disk order
+    // and its charge gives the exact payload size. Stream it straight to
+    // the output without a second array of keys and spans for every block.
+    const Records* direct = nullptr;
+    if (segments_.empty()) {
+        for (const auto& view : views_) {
+            const auto& records = view->journal;
+            if (records.size() != journal_records_) continue;
+            const auto& first = records.begin()->first;
+            const auto& last = records.rbegin()->first;
+            if (first.base == last.base && first.identity == last.identity) direct = &records;
+            break;
+        }
+    }
     using Row = std::pair<Key,Item>;
     std::vector<Row> items;
-    items.reserve(journal_records_);
+    if (!direct) items.reserve(journal_records_);
     // Merge the already sorted journals. In a tie prefer the first
     // view's translation, unless it is identical to one already on disk.
     struct Cursor {
@@ -590,12 +663,12 @@ void PersistentCache::save() {
         return std::tie(a.it->first,a.view) > std::tie(b.it->first,b.view);
     };
     std::vector<Cursor> journals;
-    for (const auto& view : views_) {
+    if (!direct) for (const auto& view : views_) {
         const auto& records = view->journal;
         if (!records.empty()) journals.push_back({records.begin(),records.end(),journals.size()});
     }
     std::make_heap(journals.begin(),journals.end(),later);
-    std::size_t size = sizeof(Header);
+    std::size_t size = sizeof(Header) + (direct ? journal_bytes_ : 0);
     while (!journals.empty()) {
         if (journals.size() > 1) std::pop_heap(journals.begin(),journals.end(),later);
         auto& next = journals.back();
@@ -603,19 +676,18 @@ void PersistentCache::save() {
         if (++next.it == next.end) journals.pop_back();
         else if (journals.size() > 1) std::push_heap(journals.begin(),journals.end(),later);
         if (!items.empty() && items.back().first == key) continue;
-        const Item item{record.length,std::as_bytes(std::span(record.source)),std::as_bytes(std::span(record.words))};
+        const Item item{record.length,record.source_size,record.bytes()};
         // Another process can have translated the same code.
         const Entry* stored = nullptr;
         std::span<const std::byte> bytes;
         for (auto at = segments_.rbegin(); !stored && at != segments_.rend(); ++at)
             if ((stored = at->find(key))) bytes = at->record(*stored);
-        if (!bytes.empty() && stored->length == item.length &&
-            std::ranges::equal(bytes.first(stored->source_size),item.source) &&
-            std::ranges::equal(bytes.subspan(stored->source_size),item.words)) continue;
+        if (!bytes.empty() && stored->length == item.length && stored->source_size == item.source_size &&
+            std::ranges::equal(bytes,item.bytes)) continue;
         items.emplace_back(key,item);
-        size += charge(record.source.size(),record.words.size());
+        size += entry_size+record.size;
     }
-    if (items.empty()) return;
+    if (!direct && items.empty()) return;
     // Append, or write a file with a single segment. That one prefers this
     // run's translations at capacity, and then the newest ones.
     std::size_t count = items.size();
@@ -638,7 +710,7 @@ void PersistentCache::save() {
                 if (current != items.end() && current->first == key) continue;
                 const auto record = segment->record(entry);
                 if (record.empty()) continue; // never sign a failed chunk during compaction
-                const Item item{entry.length,record.first(entry.source_size),record.subspan(entry.source_size)};
+                const Item item{entry.length,entry.source_size,record};
                 merged.emplace_back(key,item);
                 size += bytes;
                 ++used;
@@ -648,34 +720,44 @@ void PersistentCache::save() {
         items.swap(merged);
     }
     std::vector<ImageRun> runs;
+    if (direct) {
+        const auto& first = direct->begin()->first;
+        runs.push_back({first.identity,first.base,direct->size()});
+    }
     for (const auto& [key,item] : items) {
         if (runs.empty() || key.base != runs.back().base || key.identity != runs.back().identity)
             runs.push_back({key.identity,key.base,0});
         ++runs.back().count;
     }
-    const auto tag_size = disk_size(size,items.size())-size;
-    size -= (items.size()-runs.size())*sizeof(ImageRun);
+    const auto records = direct ? direct->size() : items.size();
+    const auto tag_size = disk_size(size,records)-size;
+    size -= (records-runs.size())*sizeof(ImageRun);
     // Every byte (including the header and tags) is written below.
     auto storage = std::make_unique_for_overwrite<std::byte[]>(size+tag_size);
     const auto data = std::span(storage.get(),size+tag_size);
     const auto prefixes = std::as_bytes(std::span(runs));
-    const auto index = data.subspan(sizeof(Header),prefixes.size()+items.size()*sizeof(DiskEntry));
+    const auto index = data.subspan(sizeof(Header),prefixes.size()+records*sizeof(DiskEntry));
     std::memcpy(index.data(),prefixes.data(),prefixes.size());
     const auto tags = data.subspan(sizeof(Header)+index.size(),tag_size);
     const auto payload = data.subspan(sizeof(Header)+index.size()+tags.size());
     auto* next = index.data()+prefixes.size();
     std::size_t offset = 0;
-    for (const auto& [key,item] : items) {
-        const DiskEntry entry{key.rva,key.ordered,static_cast<std::uint16_t>(item.length),
-                              static_cast<std::uint16_t>(item.source.size()),
-                              static_cast<std::uint16_t>(item.words.size()/sizeof(std::uint32_t))};
+    auto emit = [&](const Key& key,const Item& item) {
+        if (item.bytes.size() > payload.size()-offset) throw std::logic_error("inconsistent cache journal size");
+        const DiskEntry entry{key.rva,key.ordered,item.length,item.source_size,
+                              static_cast<std::uint16_t>((item.bytes.size()-item.source_size)/sizeof(std::uint32_t))};
         std::memcpy(next,&entry,sizeof entry);
         next += sizeof entry;
-        for (const auto part : {item.source,item.words}) {
-            std::ranges::copy(part,payload.begin()+static_cast<std::ptrdiff_t>(offset));
-            offset += part.size();
-        }
+        std::memcpy(payload.data()+offset,item.bytes.data(),item.bytes.size());
+        offset += item.bytes.size();
+    };
+    if (direct) {
+        for (const auto& [key,record] : *direct)
+            emit(key,{record.length,record.source_size,record.bytes()});
+    } else {
+        for (const auto& [key,item] : items) emit(key,item);
     }
+    if (offset != payload.size()) throw std::logic_error("incomplete cache journal");
     auto sign = [&](std::size_t i) {
         const auto start = i*chunk_size;
         const auto tag = chunk_mac(key_,payload.subspan(start,std::min(chunk_size,payload.size()-start)));
@@ -691,7 +773,7 @@ void PersistentCache::save() {
         dispatch_apply_f(tag_count,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),&sign,
                          [](void* context,std::size_t i) { (*static_cast<decltype(sign)*>(context))(i); });
     }
-    Header header{version,static_cast<unsigned>(items.size()),executable_id(),static_cast<std::uint32_t>(data.size()),
+    Header header{version,static_cast<unsigned>(records),executable_id(),static_cast<std::uint32_t>(data.size()),
                   static_cast<std::uint32_t>(runs.size()),{}};
     header.mac = mac({std::as_bytes(std::span(&header,1)).first(offsetof(Header,mac)),index,tags});
     std::memcpy(data.data(),&header,sizeof header);

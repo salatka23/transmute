@@ -957,8 +957,8 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         return true;
     };
 
-    // Condition-variable waits can release and reacquire a lock even for a
-    // zero timeout. Keep those and guest callbacks in the outer dispatcher.
+    // UserSync parks host waiters without delivering guest APCs. As with
+    // EnterCriticalSection, the engine releases the operand lock first.
     static constexpr Entry system[]{
         {"InitializeCriticalSection",synchronize<Op::InitializeSection,false>},
         {"InitializeCriticalSectionEx",synchronize<Op::InitializeSectionEx,false>},
@@ -980,6 +980,9 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         {"WakeAllConditionVariable",synchronize<Op::WakeAll,false>},
         {"WakeByAddressSingle",synchronize<Op::WakeAddressOne,false>},
         {"WakeByAddressAll",synchronize<Op::WakeAddressAll,false>},
+        {"WaitOnAddress",synchronize<Op::WaitAddress,false>},
+        {"SleepConditionVariableSRW",synchronize<Op::SleepLock,false>},
+        {"SleepConditionVariableCS",synchronize<Op::SleepSection,false>},
         {"RtlInitializeCriticalSection",synchronize<Op::InitializeSection,true>},
         {"RtlInitializeCriticalSectionAndSpinCount",synchronize<Op::InitializeSectionSpin,true>},
         {"RtlDeleteCriticalSection",synchronize<Op::DeleteSection,true>},
@@ -1014,10 +1017,6 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         {"GetTickCount",tick_count<false>},{"GetTickCount64",tick_count<true>},
         {"GetSystemTimeAsFileTime",system_file_time},{"GetSystemTimePreciseAsFileTime",system_file_time},
         {"__chkstk",chkstk},
-    };
-    static constexpr Entry waits[]{
-        {"SleepConditionVariableSRW",synchronize<Op::SleepLock,false>},
-        {"SleepConditionVariableCS",synchronize<Op::SleepSection,false>},
     };
     static constexpr Entry crt_names[]{
         {"malloc",heap<Quick::Malloc>},{"free",heap<Quick::Free>},{"calloc",heap<Quick::Calloc>},
@@ -1127,12 +1126,40 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
                 return true;
             }, .chain = Hot::Chain::Leaf};
         }
+        if (name == "GetCommandLineA" || name == "GetCommandLineW") {
+            return {.ordinary = [](Runtime& r, Call&, std::string_view op) -> std::optional<Va> {
+                return op.ends_with('W') ? r.command_w_ : r.command_a_;
+            }, .chain = Hot::Chain::Leaf};
+        }
+        if (name == "GetEnvironmentVariableW" || name == "GetEnvironmentVariableA" ||
+            name == "GetEnvironmentStringsW" || name == "GetEnvironmentStringsA" ||
+            name == "FreeEnvironmentStringsW" || name == "FreeEnvironmentStringsA") {
+            return {.ordinary = [](Runtime& r, Call& c, std::string_view op) {
+                return r.env_.dispatch(op,c);
+            }, .chain = Hot::Chain::Leaf};
+        }
         if (name == "GetModuleHandleA" || name == "GetModuleHandleW") {
             return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
                 if (!c.arg(0)) return r.image_base_;
                 const auto base = r.lookup(op.ends_with('W') ? utf8(c.wide(c.arg(0))) : c.narrow(c.arg(0)));
                 if (!base) return std::nullopt; // resident() can load a module
                 return base;
+            }, .chain = Hot::Chain::Leaf};
+        }
+        if (name == "GetProcAddress") {
+            return {.handler = [](Runtime& r, GuestThread& t) {
+                if (r.vulkan_.frames_waiting()) return false;
+                // Only PE forwarders can cause resolve() to load a DLL and
+                // run its entry point. Keep the module pinned by the loader
+                // lock through the existing name/ordinal and error handling.
+                std::lock_guard lock(r.modules_mutex_);
+                const auto module = r.modules_.find(t.argument(0));
+                if (module == r.modules_.end() || module->second.image) return false;
+                Call call(t);
+                const auto result = r.library_api("GetProcAddress",call,t);
+                if (!result) return false;
+                t.complete(*result);
+                return true;
             }, .chain = Hot::Chain::Leaf};
         }
         if (name == "SetFilePointer" || name == "SetFilePointerEx") {
@@ -1193,8 +1220,7 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
             "WriteConsoleA","WriteConsoleW","SetConsoleMode","SetConsoleTextAttribute",
             "GetConsoleCP","GetConsoleOutputCP","GetACP","GetOEMCP","AreFileApisANSI",
             "GetCurrentProcessorNumber","GetCurrentProcessorNumberEx","GetCurrentThreadStackLimits",
-            "IsThreadAFiber","GetCommandLineA","GetCommandLineW","GetEnvironmentVariableA","GetEnvironmentVariableW",
-            "GetEnvironmentStringsA","GetEnvironmentStringsW","FreeEnvironmentStringsA","FreeEnvironmentStringsW",
+            "IsThreadAFiber",
             "GetModuleFileNameA","GetModuleFileNameW","GetVersionExA","GetVersionExW","RtlCaptureContext",
             "GetCurrentDirectoryA","GetCurrentDirectoryW","GetFullPathNameA","GetFullPathNameW",
             "GetTempPathA","GetTempPathW","GetTempPath2A","GetTempPath2W",
@@ -1202,7 +1228,9 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
             "RemoveDirectoryA","RemoveDirectoryW","DeleteFileA","DeleteFileW","MoveFileExA","MoveFileExW",
             "FindFirstFileA","FindFirstFileExA","FindNextFileA",
             "FileTimeToSystemTime","SystemTimeToFileTime","GetSystemTime","GetLocalTime","CompareFileTime",
-            "GetProcessAffinityMask","GetExitCodeProcess","GetProcessId",
+            "GetProcessAffinityMask","GetExitCodeProcess","GetProcessId","GetProcessWorkingSetSize",
+            "GetProcessWorkingSetSizeEx","IsWow64Process","IsWow64Process2","GetThreadLocale",
+            "HeapQueryInformation","HeapSummary",
             "GetThreadTimes","GetThreadPriority","GetThreadId","GetProcessIdOfThread","GetExitCodeThread",
             "GetStartupInfoW","GetStartupInfoA","GetProcessIoCounters","GetSystemTimeAdjustment",
             "CreateEventW","CreateEventA","CreateEventExW","CreateSemaphoreW","CreateSemaphoreExW",
@@ -1216,13 +1244,17 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
             return {.chain = Hot::Chain::Routed};
     }
     if (library == "kernel32.dll" || library == "kernelbase.dll" || library == "ntdll.dll") {
-        if (name == "WaitOnAddress") {
-            return {.handler = [](Runtime& r, GuestThread& t) {
-                return !unsigned(t.argument(3)) && synchronize<Op::WaitAddress,false>(r,t);
+        if (const auto service = lookup(system)) return {.handler = service, .chain = Hot::Chain::Leaf};
+        if (name == "HeapValidate" || name == "GetProcessHeaps" || name == "RtlValidateHeap" ||
+            name == "RtlGetUserInfoHeap" || name == "RtlSetUserValueHeap") {
+            return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
+                // HeapTurn can invoke a guest critical-section hook.
+                if (r.heap_locks_.load(std::memory_order_acquire)) return std::nullopt;
+                return r.vm_.dispatch(op,c);
             }, .chain = Hot::Chain::Leaf};
         }
-        if (const auto service = lookup(system)) return {.handler = service, .chain = Hot::Chain::Leaf};
         if (library == "ntdll.dll") {
+            if (name == "NtWaitForSingleObject") return {.chain = Hot::Chain::Poll};
             if (name == "NtSetIoCompletion") return {.ordinary = file_call, .chain = Hot::Chain::Leaf};
             if (name == "NtClose" || name == "ZwClose") {
                 return {.ordinary = [](Runtime& r, Call& c, std::string_view) -> std::optional<Va> {
@@ -1231,7 +1263,7 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
                     Call proxy(c.memory,args); // NT close preserves the caller's LastError.
                     if (r.file_api_.dispatch("CloseHandle",proxy).value_or(0)) return 0;
                     return proxy.native_status() ? proxy.native_status() : 0xc0000008u;
-                }, .chain = Hot::Chain::Disk};
+                }, .chain = Hot::Chain::LeafOrRouted};
             }
             if (name == "NtQueryPerformanceCounter" || name == "ZwQueryPerformanceCounter" ||
                 name == "RtlQueryPerformanceCounter" || name == "RtlQueryPerformanceFrequency") {
@@ -1261,11 +1293,12 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
                 }, .chain = Hot::Chain::File};
             }
             if (name == "NtQueryInformationFile" || name == "NtQueryVolumeInformationFile" ||
-                name == "NtQueryDirectoryFile" || name == "NtSetInformationFile")
+                name == "NtQueryDirectoryFile" || name == "NtSetInformationFile" || name == "NtDeviceIoControlFile")
                 return {.ordinary = disk_call, .chain = Hot::Chain::Disk};
             if (name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation" ||
                 name == "RtlNtStatusToDosError" || name == "RtlIsCriticalSectionLocked" ||
-                name == "RtlGetVersion" || name == "RtlCaptureContext" ||
+                name == "RtlGetVersion" || name == "RtlCaptureContext" || name == "RtlGetCurrentPeb" ||
+                name == "RtlGetNtVersionNumbers" ||
                 name == "NtCreateFile" || name == "NtOpenFile" || name == "ZwCreateFile" || name == "ZwOpenFile")
                 return {.chain = Hot::Chain::Routed};
             // NTDLL also exports a subset of the CRT primitives.
@@ -1277,7 +1310,7 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
                 return {.chain = Hot::Chain::Routed};
             }
         }
-        return {.handler = lookup(waits)};
+        return {};
     }
     if (library == "bcryptprimitives.dll" && name == "ProcessPrng") return {.chain = Hot::Chain::Routed};
     if (library == "msvcp140.dll" &&

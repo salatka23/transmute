@@ -54,13 +54,13 @@ void add(Counters& total, const Counters& c) {
 Va Runtime::tls_slot(Va teb, bool fiber, unsigned index) {
     if (fiber) return teb + 0x15000 + 8ull * index;
     if (index < 64) return teb + 0x1480 + 8ull * index;
-    return teb + 0x12000 + 8ull * (index-64);
+    return teb + 0x12000 + 8ull * (index - 64);
 }
 
 Counters Runtime::counters() const {
     // All workers have joined before statistics are read.
     auto result = main_.engine.counters();
-    add(result,worker_counters_);
+    add(result, worker_counters_);
     return result;
 }
 
@@ -73,56 +73,72 @@ std::optional<Va> Runtime::tls_api(std::string_view name, Call& c, GuestThread& 
     const bool fiber = name.starts_with("Fls");
     if (!fiber && !name.starts_with("Tls")) return std::nullopt;
     const auto op = name.substr(3);
-    auto& entries = fiber ? fls_ : tls_;
     auto& live = fiber ? fls_live_ : tls_live_;
-    std::unique_lock lock(tls_mutex_);
-    if (op == "Alloc") {
-        auto it = std::find(entries.begin(),entries.end(),std::nullopt);
-        if (it == entries.end()) { c.error(8); return 0xffffffffu; }
-        *it = fiber ? c.arg(0) : 0;
-        live[it-entries.begin()].store(true,std::memory_order_release);
-        return it-entries.begin();
-    }
-    auto index = static_cast<unsigned>(c.arg(0));
-    if (index >= entries.size() || !entries[index]) { c.error(87); return 0; }
-    const auto addr = tls_slot(t.cpu.gs_base,fiber,index);
+
+    // Lock-free fast path for GetValue/GetValue2/SetValue using the atomic
+    // allocation bitmap maintained by Alloc/Free.
     if (op == "GetValue" || op == "GetValue2") {
+        const auto index = static_cast<unsigned>(c.arg(0));
+        if (index >= live.size() || !live[index].load(std::memory_order_acquire)) {
+            c.error(87);
+            return 0;
+        }
         if (op == "GetValue" && !fiber) c.error(0);
-        return memory_.read<Va>(addr);
+        return memory_.read<Va>(tls_slot(t.cpu.gs_base, fiber, index));
     }
     if (op == "SetValue") {
-        memory_.write(addr,c.arg(1));
+        const auto index = static_cast<unsigned>(c.arg(0));
+        if (index >= live.size() || !live[index].load(std::memory_order_acquire)) {
+            c.error(87);
+            return 0;
+        }
+        memory_.write(tls_slot(t.cpu.gs_base, fiber, index), c.arg(1));
         return 1;
     }
+
+    auto& entries = fiber ? fls_ : tls_;
+    std::unique_lock lock(tls_mutex_);
+    if (op == "Alloc") {
+        auto it = std::find(entries.begin(), entries.end(), std::nullopt);
+        if (it == entries.end()) { c.error(8); return 0xffffffffu; }
+        *it = fiber ? c.arg(0) : 0;
+        const auto index = static_cast<std::size_t>(it - entries.begin());
+        live[index].store(true, std::memory_order_release);
+        return index;
+    }
     if (op == "Free") {
-        auto destructor = *entries[index];
+        const auto index = static_cast<unsigned>(c.arg(0));
+        if (index >= entries.size() || !entries[index]) { c.error(87); return 0; }
+        const auto destructor = *entries[index];
         std::vector<Va> pending;
         for (auto teb : tebs_) {
-            const auto p = tls_slot(teb,fiber,index);
-            auto value = memory_.read<Va>(p);
-            if (value && destructor) pending.push_back(value);
-            memory_.write<Va>(p,0);
+            const auto p = tls_slot(teb, fiber, index);
+            if (destructor) {
+                if (const auto value = memory_.read<Va>(p)) pending.push_back(value);
+            }
+            memory_.write<Va>(p, 0);
         }
-        live[index].store(false,std::memory_order_release);
+        live[index].store(false, std::memory_order_release);
         entries[index].reset();
         lock.unlock();
-        for (auto value : pending) t.call(destructor,std::array<Va,1>{value});
+        for (auto value : pending) t.call(destructor, std::array<Va, 1>{value});
         return 1;
     }
     return std::nullopt;
 }
 
 void Runtime::destroy_fls(GuestThread& t) {
-    for (unsigned index=0; index<fls_.size(); ++index) {
+    for (unsigned index = 0; index < fls_.size(); ++index) {
+        if (!fls_live_[index].load(std::memory_order_acquire)) continue;
         std::unique_lock lock(tls_mutex_);
         const auto fn = fls_[index].value_or(0);
         if (!fn) continue;
-        const auto p = tls_slot(t.cpu.gs_base,true,index);
+        const auto p = tls_slot(t.cpu.gs_base, true, index);
         const auto value = memory_.read<Va>(p);
         if (!value) continue;
-        memory_.write<Va>(p,0);
+        memory_.write<Va>(p, 0);
         lock.unlock();
-        t.call(fn,std::array<Va,1>{value});
+        t.call(fn, std::array<Va, 1>{value});
     }
 }
 
@@ -136,23 +152,23 @@ void Runtime::leave_thread(GuestThread& t, unsigned id, unsigned code) {
     // Apartment-owned factories must be released while their originating
     // guest TEB and stack can still run IUnknown callbacks.
     Call cleanup(t);
-    if (com_ready_.load(std::memory_order_acquire)) com_.thread_exit(t.cpu.gs_base,&cleanup);
-    if (automation_ready_.load(std::memory_order_acquire)) automation_.thread_exit(t.cpu.gs_base,&cleanup);
+    if (com_ready_.load(std::memory_order_acquire)) com_.thread_exit(t.cpu.gs_base, &cleanup);
+    if (automation_ready_.load(std::memory_order_acquire)) automation_.thread_exit(t.cpu.gs_base, &cleanup);
     if (stopping_) return;
     // Windows owned by the thread are destroyed while it can still run
     // their procedures.
     gui_.thread_exit(cleanup);
     if (stopping_) return;
-    stl_sync_.thread_exit(threads_,id);
+    stl_sync_.thread_exit(threads_, id);
     std::lock_guard lock(modules_mutex_);
     if (stopping_) return;
     if (threads_.begin_exit()) {
-        exit_process(t,code,false);
+        exit_process(t, code, false);
         return;
     }
     const auto order = order_;
-    for (auto it=order.rbegin(); it!=order.rend(); ++it)
-        if (auto found=modules_.find(*it); found!=modules_.end()) notify(t,found->second,3);
+    for (auto it = order.rbegin(); it != order.rend(); ++it)
+        if (auto found = modules_.find(*it); found != modules_.end()) notify(t, found->second, 3);
 }
 
 void Runtime::release_thread(unsigned id, Va teb, Va allocation, Va size) {
@@ -160,7 +176,7 @@ void Runtime::release_thread(unsigned id, Va teb, Va allocation, Va size) {
     // leaves its own stack to the converted fiber that still runs on it,
     // which another thread may switch to later.
     bool own_stack = true;
-    try { own_stack = memory_.read<Va>(teb+0x1478) == allocation; }
+    try { own_stack = memory_.read<Va>(teb + 0x1478) == allocation; }
     catch (const MemoryFault&) {}
     stl_sync_.discard(id);
     gui_.thread_released(id);
@@ -179,19 +195,19 @@ void Runtime::release_thread(unsigned id, Va teb, Va allocation, Va size) {
     }
     std::lock_guard modules_lock(modules_mutex_);
     std::lock_guard lock(tls_mutex_);
-    std::erase(tebs_,teb);
-    for (auto& [base,module] : modules_) {
-        if (auto slot=module.tls_storage.extract(teb)) vm_.release(slot.mapped());
+    std::erase(tebs_, teb);
+    for (auto& [base, module] : modules_) {
+        if (auto slot = module.tls_storage.extract(teb)) vm_.release(slot.mapped());
     }
-    memory_.unmap(teb,0x20000);
-    if (own_stack) memory_.unmap(allocation,size);
+    memory_.unmap(teb, 0x20000);
+    if (own_stack) memory_.unmap(allocation, size);
 }
 
 void Runtime::release_worker(Worker& worker) {
-    auto& [t,id,teb,allocation,size]=worker;
-    release_thread(id,teb,allocation,size);
+    auto& [t, id, teb, allocation, size] = worker;
+    release_thread(id, teb, allocation, size);
     std::lock_guard lock(tls_mutex_);
-    add(worker_counters_,t.engine.counters());
+    add(worker_counters_, t.engine.counters());
     ++stats_.workers;
     stats_.worker_services += t.service_count;
     stats_.worker_callbacks += t.callbacks;
@@ -201,51 +217,51 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
     // Creation sites already switched to TSO order. This only covers a
     // future path that starts a guest worker without doing so.
     memory_.order_accesses();
-    auto owner=std::make_unique<Worker>(memory_,options_,id);
-    auto& t=owner->thread;
+    auto owner = std::make_unique<Worker>(memory_, options_, id);
+    auto& t = owner->thread;
     // The cache owns this view through join and process detach, even if
     // this worker becomes the thread which executes DLL_PROCESS_DETACH.
     if (cache_) t.engine.attach(cache_->new_view());
     t.stop = &stopping_;
-    setup_thread(t,id);
+    setup_thread(t, id);
     const auto teb = owner->teb = t.cpu.gs_base;
     owner->allocation = t.stack.bottom;
-    owner->size = t.stack.top-t.stack.bottom;
+    owner->size = t.stack.top - t.stack.bottom;
     unsigned result;
     threads_.attach(t);
     struct Detach {
         ThreadApi& threads;
         GuestThread& thread;
         ~Detach() { threads.detach(thread); }
-    } detach{threads_,t};
+    } detach{threads_, t};
     try {
         // A thread created suspended stops here, before loader notifications.
-        const auto initial = t.entry_context(entry,arguments);
+        const auto initial = t.entry_context(entry, arguments);
         const auto start = threads_.begin(initial);
         {
             std::lock_guard lock(modules_mutex_);
             const auto order = order_;
-            for (auto module : order) setup_tls(teb,modules_.at(module));
+            for (auto module : order) setup_tls(teb, modules_.at(module));
             for (auto module : order)
-                if (auto found=modules_.find(module); found!=modules_.end()) notify(t,found->second,2);
+                if (auto found = modules_.find(module); found != modules_.end()) notify(t, found->second, 2);
         }
         threads_.deliver_apcs(t);
         // Notifications and APCs reuse the stack below the entry frame, so
         // the return token is stored only now. An edited stack keeps its own.
-        if (start.gpr[Rsp]==initial.gpr[Rsp]) memory_.write(start.gpr[Rsp],return_pc);
+        if (start.gpr[Rsp] == initial.gpr[Rsp]) memory_.write(start.gpr[Rsp], return_pc);
         auto rc = t.enter(start);
-        if (!t.exited && !stopping_ && !arguments.empty()) CoreOps::callback_returned(*this,t,arguments[0]);
+        if (!t.exited && !stopping_ && !arguments.empty()) CoreOps::callback_returned(*this, t, arguments[0]);
         result = t.exited ? t.exit_code : static_cast<unsigned>(rc);
-        if (!stopping_) leave_thread(t,id,result);
+        if (!stopping_) leave_thread(t, id, result);
     } catch (const ThreadTerminated& terminated) {
         // No FLS callbacks or DLL_THREAD_DETACH, but the last thread to
         // go still ends the process.
         result = terminated.code;
         t.exited = false;
         if (!stopping_) {
-            stl_sync_.thread_exit(threads_,id);
+            stl_sync_.thread_exit(threads_, id);
             std::lock_guard lock(modules_mutex_);
-            if (!stopping_ && threads_.begin_exit()) exit_process(t,result,true);
+            if (!stopping_ && threads_.begin_exit()) exit_process(t, result, true);
         }
     } catch (...) {
         // A failed worker may have a main thread blocked in a native pipe,
@@ -254,7 +270,7 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
         release_worker(*owner);
         throw;
     }
-    if (exit_owner_.load()==&t) exiting_worker_=std::move(owner);
+    if (exit_owner_.load() == &t) exiting_worker_ = std::move(owner);
     else release_worker(*owner);
     return result;
 }

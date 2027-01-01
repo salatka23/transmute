@@ -575,6 +575,59 @@ void preload() {
     }
 }
 
+// A patched image. The blocks of a page are checked together, but each is
+// restored or translated for itself.
+void changed_blocks() {
+    constexpr unsigned count = 3 * page_size / 128;
+    // Each function jumps back to the next one, so none becomes part of a trace.
+    const auto at = [](unsigned i) { return image + (count - 1 - i) * 128; };
+    // By distance from the end, so that the neighbors of a page differ and one
+    // page has no changed block.
+    const auto changed = [](unsigned i) { return i < page_size / 128 * 2 && i % 3 == 0; };
+    for (bool ordered : {false,true}) {
+        Memory m;
+        if (ordered) m.order_accesses();
+        else if (m.ordered()) continue;
+        m.map(image,3 * page_size,rw);
+        for (unsigned i = 0; i < count; ++i) {
+            constexpr std::uint8_t code[]{0x83,0xc0,0x01,0xe9}, last[]{0x83,0xc0,0x01,0xff,0xe1};
+            if (i + 1 == count) m.write(at(i),last,sizeof last); // ADD EAX,1 / JMP RCX
+            else {                                                // ADD EAX,1 / JMP to the next
+                m.write(at(i),code,sizeof code);
+                m.write(at(i) + 4,static_cast<std::uint32_t>(at(i + 1) - (at(i) + 8)));
+            }
+        }
+        m.protect(image,3 * page_size,rx);
+        const auto run = [&](Engine& jit) {
+            Cpu c;
+            c.rip = at(0);
+            c.gpr[Rcx] = service;
+            for (unsigned i = 0; i < 2 * count && c.rip < service; ++i) jit.step(c,20000,service);
+            if (c.rip != service) fail("a chain did not end");
+            return c.gpr[Rax];
+        };
+        Store store;
+        {
+            Engine cold(m,Mode::Jit);
+            cold.attach(store);
+            if (run(cold) != count) fail("a cold image");
+        }
+        unsigned changes = 0;
+        for (unsigned i = 0; i < count; ++i) if (changed(i)) {
+            write_code(m,at(i) + 2,5);
+            ++changes;
+        }
+        store.reopen();
+        // The first engine's lowered code would do for the ordered blocks.
+        Engine warm(m,Mode::Jit);
+        warm.attach(store);
+        const auto& s = warm.counters();
+        if (run(warm) != count + 4 * changes) fail("a patched image ran old code");
+        if (s.persistent_hits != count - changes || s.translations != changes) fail("blocks next to changed ones");
+        if (run(warm) != count + 4 * changes || s.translations != changes) fail("a patched image the second time");
+    }
+}
+
 // The engines of several threads on one process. Each uses what another has
 // lowered, unless the code has changed since.
 void shared_code() {
@@ -1190,6 +1243,7 @@ int main(int argc, char** argv) {
         short_budget();
         ordered_preload();
         preload();
+        changed_blocks();
         shared_code();
         long_program();
         isolation();

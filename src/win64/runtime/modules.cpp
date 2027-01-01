@@ -481,6 +481,11 @@ bool Runtime::ntdll_crt_export(std::string_view name) {
 
 Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::string_view symbol,
                                                 unsigned ordinal) {
+    // resolve() already has the canonical name. Ordinary kernel32 imports
+    // have neither data exports nor the API sets' advapi forwarding rules.
+    if (dll == "kernel32.dll" && !symbol.empty())
+        return {std::string(dll),std::string(symbol),
+                system_export(dll,symbol) ? ImportBinding::Service : ImportBinding::Missing};
     auto library = key(dll);
     auto name = std::string(symbol);
     // WSOCK32 forwards its Berkeley and WSA entry points to WS2_32. The
@@ -614,7 +619,7 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     if (found == modules_.end() || ordinal > 65535) return 0;
     auto& mod = found->second;
     if (mod.image) {
-        const auto* exp = mod.image->find_export(symbol,ordinal,hint);
+        const auto exp = mod.image->export_target(symbol,ordinal,hint);
         if (!exp) return 0;
         if (exp->forwarder.empty()) return base + exp->rva;
         std::string_view forwarder = exp->forwarder;
@@ -632,7 +637,10 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     }
     // Many modules import the same names, and the classification searches
     // the tables of every service.
-    const auto known = mod.resolved.lower_bound(symbol);
+    // Import libraries normally list names in ascending order. The end
+    // hint then serves both the miss check and insertion.
+    const auto known = !mod.resolved.empty() && mod.resolved.rbegin()->first < symbol
+        ? mod.resolved.end() : mod.resolved.lower_bound(symbol);
     if (known != mod.resolved.end() && known->first == symbol)
         return binding || known->second.available ? known->second.address : 0;
     auto entry = classify_import(mod.name,symbol,ordinal);

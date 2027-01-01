@@ -14,6 +14,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <set>
 #include <utility>
 
@@ -78,6 +79,26 @@ void sort_unordered(std::vector<T>& rows, Compare before) {
 }
 
 } // namespace
+
+// Large EXEs can export thousands of C++ symbols without ever enumerating
+// them. Keep one private copy of their names, independent of the file mapping.
+// The public vector, when needed, is stable across concurrent readers.
+struct PeImage::DenseExports {
+    struct Row { Rva target, offset, length; };
+    std::vector<Row> rows;
+    std::vector<char> names;
+    std::once_flag once;
+    std::vector<PeExport> expanded;
+
+    string_view name(const Row& row) const { return {names.data()+row.offset,row.length}; }
+    const Row* find(string_view symbol, Rva index, std::optional<Ordinal> hint) const {
+        if (symbol.empty()) return index < rows.size() ? &rows[index] : nullptr;
+        if (hint && *hint < rows.size() && name(rows[*hint]) == symbol) return &rows[*hint];
+        const auto it = std::lower_bound(rows.begin(), rows.end(), symbol,
+            [&](const Row& row, string_view n) { return name(row) < n; });
+        return it != rows.end() && name(*it) == symbol ? &*it : nullptr;
+    }
+};
 
 // Translate an RVA to a bounded range of *file* bytes. A zero-filled tail
 // or a gap between sections cannot supply a missing string/table terminator.
@@ -152,7 +173,7 @@ private:
         name_budget_ -= n;
     }
 
-    std::string name(Va rva, string_view what, Va limit = 65536) {
+    string_view name_view(Va rva, string_view what, Va limit = 65536) const {
         const auto& s = section(rva, 1, what);
         const auto offset = rva - s.rva;
         if (offset >= s.raw_size) fail(std::string(what) + " name outside raw data");
@@ -160,13 +181,19 @@ private:
         const auto* start = reinterpret_cast<const char*>(file_.data() + s.raw_offset + offset);
         const auto* end = static_cast<const char*>(std::memchr(start, 0, n));
         if (!end || start == end) fail("empty or unterminated " + std::string(what));
-        account(end - start);
-        return {start, end};
+        return {start, static_cast<std::size_t>(end - start)};
+    }
+
+    std::string name(Va rva, string_view what, Va limit = 65536) {
+        const auto text = name_view(rva, what, limit);
+        account(text.size());
+        return std::string(text);
     }
 
     void headers();
     void relocations();
     void imports(bool delayed);
+    bool dense_exports(Bytes directory, Rva count);
     void exports();
     void tls();
     void exceptions();
@@ -293,8 +320,10 @@ void PeReader::headers() {
             segments.push_back({s.rva, file_.subspan(s.raw_offset, s.raw_size)});
         }
         // Low-alignment images can have several sections on one guest page.
-        for (auto page = s.rva / page_size; page <= (prior_end - 1) / page_size; ++page)
-            pages[page] |= section_rights(s);
+        const auto rights = section_rights(s);
+        const auto first = s.rva / page_size;
+        pages[first] |= rights;
+        std::fill(pages.begin()+first+1, pages.begin()+(prior_end+page_size-1)/page_size, rights);
     }
 
     const auto cli = h_.dir(14); // PE32+ CLR Runtime Header
@@ -356,14 +385,18 @@ void PeReader::relocations() {
         // emit blocks whose size is only a multiple of two.
         if (page % page_size || size < 8 || size % 2 || size > table.size())
             fail("invalid relocation block");
+        // The entire block is bounded above. In particular there is no
+        // dangling byte, even when the next Go block is not DWORD-aligned.
+        const bool bounded = page >= lo && Va{page} + page_size + 7 <= hi;
         for (Va at = 8; at < size; at += 2) {
-            const auto item = number<Ordinal>(table, at);
+            Ordinal item;
+            std::memcpy(&item, table.data()+at, sizeof item);
             const auto type = item >> 12;
             if (type == 0) continue; // ABSOLUTE padding
             const unsigned width = type == 10 ? 8 : type == 3 ? 4 : 0;
             if (!width) fail("unsupported relocation type " + std::to_string(type));
             const Rva target = page + (item & 0xfff);
-            if (target < lo || Va{target} + width > hi) {
+            if (!bounded && (target < lo || Va{target} + width > hi)) {
                 const auto& s = section(target, width, "relocation target");
                 lo = s.rva;
                 hi = lo + extent(s);
@@ -387,6 +420,10 @@ void PeReader::relocations() {
 void PeReader::imports(bool delayed) {
     const auto dir = h_.dir(delayed ? pe::dir_delay_import : pe::dir_import);
     if (!dir.size) return;
+    if (!delayed) {
+        const auto slots = h_.dir(12).size / sizeof(Va);
+        image_.imports_.reserve(std::min<std::size_t>(slots, 4096));
+    }
     const auto stride = delayed ? 32u : 20u;
     auto table = bytes(dir.rva, dir.size, "import table");
     for (; table.size() >= stride; table = table.subspan(stride)) {
@@ -421,6 +458,33 @@ void PeReader::imports(bool delayed) {
     fail("unterminated import directory");
 }
 
+bool PeReader::dense_exports(Bytes directory, Rva count) {
+    const auto dir = h_.dir(pe::dir_export);
+    const auto eat = bytes(number<Rva>(directory, 28), count * 4, "export address table");
+    const auto names = bytes(number<Rva>(directory, 32), count * 4, "export names");
+    const auto ordinals = bytes(number<Rva>(directory, 36), count * 2, "export ordinals");
+    auto dense = std::make_shared<PeImage::DenseExports>();
+    dense->rows.reserve(count);
+    dense->names.reserve(std::min<std::size_t>(dir.size, count * 64));
+    for (Rva i = 0; i < count; ++i) {
+        const auto target = number<Rva>(eat, i * 4);
+        if (!target || (target >= dir.rva && target - dir.rva < dir.size) ||
+            number<Ordinal>(ordinals, 2 * i) != i) return false;
+        section(target, 1, "export");
+        const auto symbol = name_view(number<Rva>(names, i * 4), "export name");
+        const auto length = static_cast<Rva>(symbol.size());
+        if (dense->names.size()+length > name_budget_) fail("too many import/export names");
+        const auto pos = static_cast<Rva>(dense->names.size());
+        dense->names.insert(dense->names.end(),symbol.begin(),symbol.end());
+        const PeImage::DenseExports::Row row{target,pos,length};
+        if (i && dense->name(dense->rows.back()) >= dense->name(row)) return false;
+        dense->rows.push_back(row);
+    }
+    account(dense->names.size());
+    image_.dense_exports_ = std::move(dense);
+    return true;
+}
+
 void PeReader::exports() {
     const auto dir = h_.dir(pe::dir_export);
     if (!dir.size) return;
@@ -430,6 +494,8 @@ void PeReader::exports() {
     const auto count = number<Rva>(d, 20);
     const auto named = number<Rva>(d, 24);
     if (Va{first} + count > 65536 || named > 65536) fail("too many export ordinals or names");
+    image_.ordinal_base_ = first;
+    if (!image_.is_dll_ && count >= 1024 && named == count && dense_exports(d, count)) return;
     auto& out = image_.exports_;
     out.resize(count);
     if (count) {
@@ -459,7 +525,6 @@ void PeReader::exports() {
         }
     }
 
-    image_.ordinal_base_ = first;
     if (named) {
         const auto names = bytes(number<Rva>(d, 32), named * 4, "export names");
         const auto ordinals = bytes(number<Rva>(d, 36), named * 2, "export ordinals");
@@ -632,7 +697,9 @@ void PeReader::exceptions() {
         static_assert(sizeof(sorted.front()) == 12);
         sorted.resize(table.size() / 12);
         std::memcpy(sorted.data(), table.data(), table.size());
-        std::sort(sorted.begin(), sorted.end());
+        // Equal starts will be rejected below regardless of the order of
+        // the remaining fields. Only compare the key the unwinder uses.
+        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a[0] < b[0]; });
         prior_end = 0;
         for (const auto& [start, end, unwind] : sorted) {
             if (start >= end || start < prior_end || (unwind & 1) ||
@@ -695,7 +762,36 @@ PeImage PeImage::load(int descriptor, std::size_t size, std::shared_ptr<const vo
     return image;
 }
 
+const std::vector<PeExport>& PeImage::exports() const noexcept {
+    if (!dense_exports_) return exports_;
+    auto& dense = *dense_exports_;
+    std::call_once(dense.once,[&] {
+        dense.expanded.reserve(dense.rows.size());
+        for (const auto& row : dense.rows) {
+            const auto ordinal = static_cast<Ordinal>(ordinal_base_ + dense.expanded.size());
+            dense.expanded.push_back({std::string(dense.name(row)),ordinal,row.target,{}});
+        }
+    });
+    return dense.expanded;
+}
+
+std::optional<PeImage::ExportTarget> PeImage::export_target(string_view name, Ordinal ordinal,
+                                                            std::optional<Ordinal> hint) const {
+    if (dense_exports_) {
+        if (const auto* row = dense_exports_->find(name, ordinal - ordinal_base_, hint))
+            return ExportTarget{row->target, {}};
+    } else if (const auto* entry = find_export(name, ordinal, hint)) {
+        return ExportTarget{entry->rva, entry->forwarder};
+    }
+    return {};
+}
+
 const PeExport* PeImage::find_export(string_view name, Ordinal ordinal, std::optional<Ordinal> hint) const {
+    if (dense_exports_) {
+        const auto& dense = *dense_exports_;
+        const auto* row = dense.find(name, ordinal - ordinal_base_, hint);
+        return row ? &exports()[row-dense.rows.data()] : nullptr;
+    }
     if (name.empty()) {
         auto index = ordinal - ordinal_base_;
         if (!ordinal_index_.empty()) {
@@ -724,12 +820,26 @@ void PeImage::Contents::copy(Va rva, std::span<std::byte> out, Va delta) const {
     auto target = std::partition_point(relocations.begin(), relocations.end(),
         [&](const auto& r) { return Va{r.rva} + r.width() <= rva; });
     for (; target != relocations.end() && target->rva < end; ++target) {
+        if (target->rva >= rva && Va{target->rva} + target->width() <= end) {
+            auto* slot = out.data() + (target->rva - rva);
+            if (target->wide) {
+                Va value;
+                std::memcpy(&value, slot, sizeof value);
+                value += delta;
+                std::memcpy(slot, &value, sizeof value);
+            } else {
+                Rva value;
+                std::memcpy(&value, slot, sizeof value);
+                value += static_cast<Rva>(delta);
+                std::memcpy(slot, &value, sizeof value);
+            }
+            continue;
+        }
         const auto from = std::max<Va>(target->rva, rva), to = std::min<Va>(Va{target->rva} + target->width(), end);
         Va value{};
         const auto bytes = std::as_writable_bytes(std::span(&value, 1)).first(target->width());
         // An operand can reach over an end of `out`. Add to all of it.
-        if (to - from == target->width()) std::memcpy(bytes.data(), out.data() + (from - rva), bytes.size());
-        else copy(target->rva, bytes, 0);
+        copy(target->rva, bytes, 0);
         value += delta; // the low half is all that a 32-bit target takes
         std::memcpy(out.data() + (from - rva), bytes.data() + (from - target->rva), to - from);
     }
@@ -745,7 +855,17 @@ void PeImage::map(Memory& memory, Va base) const {
         for (auto i = rva / unit; i <= (rva + size - 1) / unit; ++i) backed[i] = true;
     };
     for (const auto& segment : contents_->segments) mark(segment.rva, segment.data.size());
-    if (delta) for (const auto& target : contents_->relocations) mark(target.rva, target.width());
+    if (delta && !contents_->relocations.empty()) {
+        // File-backed units already get all their fixups at fill time.
+        // Only a fixup touching an otherwise zero unit can add work.
+        const auto& relocations = contents_->relocations;
+        for (std::size_t i = 0; i < backed.size(); ++i) {
+            if (backed[i]) continue;
+            const auto target = std::partition_point(relocations.begin(), relocations.end(),
+                [&](const auto& r) { return Va{r.rva} + r.width() <= i * unit; });
+            backed[i] = target != relocations.end() && target->rva < (i+1) * unit;
+        }
+    }
     // Gaps remain reserved and inaccessible even within one native 16 KiB page.
     memory.map_image(base, page_rights_, std::move(backed),
         [contents = contents_, delta](std::size_t rva, std::span<std::byte> out) { contents->copy(rva, out, delta); },
@@ -805,8 +925,21 @@ void PeImage::bind_imports(Memory& memory, Va base, const std::function<Va(const
         for (; changed != pages.end(); ++changed)
             changed->second = memory.protect(changed->first, page_size, Read | Write);
         Memory::Batch batch(memory);
-        for (const auto& [rva, value] : patches)
-            batch.write(base + rva, &value, sizeof value);
+        std::byte* page = nullptr;
+        Va page_base = 0;
+        for (const auto& [rva, value] : patches) {
+            const auto address = base + rva;
+            // Reuse a checked private page only while the VM lock pins it.
+            // Aligned slots cannot cross its end. Keep each store atomic
+            // for guest threads using direct loads during DLL binding.
+            if (page && address - page_base < page_size && !(address & 7)) {
+                __atomic_store_n(reinterpret_cast<Va*>(page + (address-page_base)), value, __ATOMIC_RELEASE);
+            } else {
+                page = batch.write_page(address, &value, sizeof value);
+                if (!batch.held()) page = nullptr;
+                page_base = address & ~(page_size-1);
+            }
+        }
     } catch (...) {
         restore();
         throw;

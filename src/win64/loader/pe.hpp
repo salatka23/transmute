@@ -72,9 +72,14 @@ public:
     Va stack_commit() const noexcept { return stack_commit_; }
 
     const std::vector<PeImport>& imports() const noexcept { return imports_; }
-    const std::vector<PeExport>& exports() const noexcept { return exports_; }
+    const std::vector<PeExport>& exports() const noexcept;
     const PeExport* find_export(std::string_view name, std::uint16_t ordinal = 0,
                                 std::optional<std::uint16_t> hint = {}) const;
+    // Binding and GetProcAddress only need the target. Forwarders borrow
+    // the same lifetime as the entries returned by find_export().
+    struct ExportTarget { std::uint32_t rva; std::string_view forwarder; };
+    std::optional<ExportTarget> export_target(std::string_view name, std::uint16_t ordinal,
+                                              std::optional<std::uint16_t> hint = {}) const;
     const std::optional<PeTls>& tls() const noexcept { return tls_; }
     PeDirectory exception_directory() const noexcept { return exception_directory_; }
     PeDirectory cli_directory() const noexcept { return cli_directory_; }
@@ -126,6 +131,8 @@ private:
     std::vector<std::uint8_t> page_rights_;
     std::vector<PeImport> imports_;
     std::vector<PeExport> exports_;
+    struct DenseExports;
+    std::shared_ptr<DenseExports> dense_exports_;
     std::uint32_t ordinal_base_{};
     std::vector<std::uint32_t> ordinal_index_; // only for sparse or reordered exports
     std::size_t first_named_{};

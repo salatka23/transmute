@@ -116,7 +116,8 @@ class SharedCode {
     // Past this every thread has to lower the rest for itself.
     static constexpr std::size_t max_bytes = 64*1024*1024;
     mutable std::shared_mutex mutex_;
-    std::unordered_map<Va,jit::CachedBlock> blocks_;
+    std::unordered_map<Va,jit::CachedBlockView> blocks_;
+    Chunks memory_; // the guest bytes of each block, then its words
     std::atomic<std::size_t> bytes_{};
 
 public:
@@ -124,14 +125,19 @@ public:
         if (!bytes_.load(std::memory_order_relaxed)) return {};
         std::shared_lock lock(mutex_);
         const auto found = blocks_.find(pc);
-        return found == blocks_.end() ? jit::CachedBlockView{} : jit::CachedBlockView::of(found->second);
+        return found == blocks_.end() ? jit::CachedBlockView{} : found->second;
     }
     void remember(Va pc, unsigned length, std::span<const std::uint8_t> source, std::span<const std::uint32_t> words) {
-        const auto size = sizeof(jit::CachedBlock) + source.size() + words.size_bytes();
+        const auto size = sizeof(jit::CachedBlockView) + source.size() + words.size_bytes();
         if (bytes_.load(std::memory_order_relaxed) + size > max_bytes) return;
-        jit::CachedBlock block{length,{source.begin(),source.end()},{words.begin(),words.end()}};
         std::lock_guard lock(mutex_);
-        if (blocks_.try_emplace(pc,std::move(block)).second) bytes_.fetch_add(size,std::memory_order_relaxed);
+        const auto [found,added] = blocks_.try_emplace(pc);
+        if (!added) return;
+        auto* at = memory_.take<std::uint8_t>(source.size() + words.size_bytes());
+        std::ranges::copy(source,at);
+        std::memcpy(at + source.size(),words.data(),words.size_bytes());
+        found->second = {length,{at,source.size()},std::as_bytes(std::span(at + source.size(),words.size_bytes()))};
+        bytes_.fetch_add(size,std::memory_order_relaxed);
     }
 };
 } // namespace
@@ -164,6 +170,7 @@ class Engine::Translator {
         Va generation{}, last_generation{}, revision{};
         Va last{};
         unsigned length{}, fast_offset{}, call_cost{}, rights{};
+        unsigned short_runs{}; // in a row, see leave_special_loop()
         jit::LoopRead read{};
         bool budget_prefix{}, guest_allocation{}, shared{}, image_tail{};
         bool ordered{}; // emitted for Memory::ordered() direct accesses
@@ -242,6 +249,7 @@ class Engine::Translator {
             return place;
         }
         void prefetch(Va pc) const { if (size_) __builtin_prefetch(&at_[slot(key(pc))],1); }
+        void reserve(std::size_t size) { if (size_ < size) resize(size); }
         void clear() { *this = {}; }
     };
 
@@ -256,6 +264,12 @@ class Engine::Translator {
         std::unique_ptr<JitArena> code;
         std::vector<Va> sites;
         Chunks notes; // exits and x64 bytes of its blocks, until it is recycled
+
+        void recycle() { // after the last of its blocks
+            sites.clear();
+            notes = {};
+            code->reset();
+        }
     };
     std::vector<Slab> slabs;
     unsigned current_slab{};
@@ -317,11 +331,14 @@ class Engine::Translator {
     bool image_ordered{};
     // PCs of blocks with an access that the guarded alias refused.
     std::unordered_set<Va> unguarded;
+    // PCs of special loops that are ordinary linked code from now on.
+    std::unordered_set<Va> short_loops;
     bool guard_proven{};
     jit::CodeCache* persistent{};
     bool eager{}, preload_full{};
     std::size_t restores{}; // that found a block
-    // What translate() returns views of.
+    // What translate() works in and returns views of.
+    std::array<Decoded,64> decoded;
     std::vector<std::uint32_t> lowered;
     std::array<std::uint8_t,64*15> lowered_source;
     Block uncached; // a budget prefix next to a longer block, for one dispatch
@@ -436,7 +453,9 @@ class Engine::Translator {
                 gone = nullptr;
                 direct_revisions.resize(image_slot+1);
                 free_direct.clear();
-                slabs.clear();
+                // The pages of one slab are ready for the ordered code.
+                slabs.erase(slabs.begin()+1,slabs.end());
+                slabs[0].recycle();
                 current_slab = 0;
                 preload_full = false;
             }
@@ -798,9 +817,7 @@ class Engine::Translator {
             if (b && b->slab==current_slab) retire(pc,true);
         }
         apply_patches();
-        old.sites.clear();
-        old.notes={};
-        old.code->reset();
+        old.recycle();
     }
 
     // The disk representation is packed. Read just the metadata with
@@ -916,30 +933,58 @@ class Engine::Translator {
         return *block;
     }
 
-    // Stored image blocks that are still what the guest has in memory.
+    // Stored image blocks on their way into the cache.
     struct Pending {
-        Va pc, generation;
-        unsigned length, rights;
+        Va pc;
+        unsigned length;
         bool from_disk;
+        std::span<const std::uint8_t> source;
         Code code;
+        Va generation{}; // this and the rights are from check_pending()
+        unsigned rights{};
         Block* cached{};
     };
     std::vector<Pending> pending;
     std::vector<JitArena::Publication> batch;
     std::vector<host::GuardFaultSite> redirects;
 
-    bool queue_stored(PageCopy& copy, Va at, const jit::CachedBlockView& hit, Va remaining) {
+    bool queue_stored(Va at, const jit::CachedBlockView& hit, Va remaining) {
         if (!hit.length || hit.length > remaining || at >= direct_limit || hit.words.size() > slab_bytes ||
             hit.source.size() > page_size - at % page_size || find_block(at) ||
             !Code::matches(hit.words,image_ordered ? jit::Guard::Off : guard(at))) return false;
-        const auto base = at & ~(page_size - 1);
-        if (base != copy.base && copy.read(memory,base) &&
-            (copy.page.origin != MappingOrigin::Internal || (copy.rights & Write))) copy.page.generation = 0;
-        if (!copy.page.generation || !copy.holds(at,hit.source)) return false;
-        if (profile) counters.guest_code_bytes += hit.source.size();
-        pending.push_back({at,copy.page.generation,hit.length,copy.rights,hit.from_disk,Code(hit.words)});
+        pending.push_back({at,hit.length,hit.from_disk,hit.source,Code(hit.words)});
         __builtin_prefetch(&link_way(jit::link_index(at),0),1);
         return true;
+    }
+
+    // Keep the pending blocks that are still what the guest has in memory.
+    // Neighbors on one page share its tags and one look at its bytes. As in
+    // PageCopy, a racing writer changes the second tag, and the lock is only
+    // held for the comparison.
+    void check_pending() {
+        auto kept = pending.begin();
+        for (auto first = pending.begin(); first != pending.end();) {
+            const auto base = first->pc & ~(page_size - 1);
+            const auto end = std::find_if(first+1,pending.end(),[&](const Pending& item) { return item.pc - base >= page_size; });
+            const auto page = memory.code_page(base);
+            const auto rights = memory.rights(base);
+            auto same = first;
+            if (page.generation && page.origin == MappingOrigin::Internal && (rights & (Execute|Write|Guard)) == Execute) {
+                const auto window = memory.try_read_window(base,page_size);
+                if (window.bytes.size() == page_size) for (auto item = first; item != end; ++item) {
+                    if (std::memcmp(window.bytes.data() + (item->pc - base),item->source.data(),item->source.size())) continue;
+                    item->generation = page.generation;
+                    item->rights = rights;
+                    if (same != item) *same = *item;
+                    ++same;
+                }
+            }
+            if (page.generation != memory.generation(base)) same = first;
+            kept = kept == first ? same : std::move(first,same,kept);
+            first = end;
+        }
+        pending.erase(kept,pending.end());
+        if (profile) for (const auto& item : pending) counters.guest_code_bytes += item.source.size();
     }
 
     // Returns the block at pc, if it is one of them. They may not run before
@@ -1013,23 +1058,29 @@ class Engine::Translator {
     // records, blocks and links stay in a near cache, and keep earlier pieces
     // linked. Leave four slabs for translation on demand. Speculation may grow
     // the cache, never recycle it.
-    static constexpr std::size_t preload_blocks = 256;
+    static constexpr std::size_t preload_blocks = 256, preload_places = 16384;
     Block* preload(Va pc, Va remaining) {
         const auto start = profile ? Profiler::now() : 0, published = counters.publish_ns;
         const auto ordered = image_ordered;
         auto end = slabs.empty() ? std::size_t{} : slabs[current_slab].code->used();
         Block* first = nullptr;
         const auto flush = [&] {
+            // More will follow a full piece. Do not grow step by step then.
+            if (pending.size() == preload_blocks) places.reserve(preload_places);
+            check_pending();
             if (pending.empty()) return true;
             if (!pending_current()) return false;
             if (slabs.empty()) grow_slab();
             if (auto* block = publish_pending(pc)) first = block;
             return true;
         };
-        PageCopy copy;
         const auto candidate = [&](Va at, jit::CachedBlockView hit) {
             // The engine's own translations come back on demand.
-            if (!hit.from_disk || !queue_stored(copy,at,hit,remaining)) return at != pc;
+            if (!hit.from_disk || !queue_stored(at,hit,remaining)) return at != pc;
+            if (at == pc) { // no scan for a block that has changed
+                check_pending();
+                if (pending.empty()) return false;
+            }
             const auto bytes = pending.back().code.body.size();
             end = (end + 15) & ~std::size_t{15};
             if (end + bytes > slab_bytes) {
@@ -1106,11 +1157,13 @@ class Engine::Translator {
         // Check the blocks of each page together.
         std::sort(found.begin()+1,found.begin()+static_cast<std::ptrdiff_t>(count),
                   [](const Found& a, const Found& b) { return a.pc < b.pc; });
-        PageCopy copy;
         pending.clear();
         Block* first = nullptr;
-        if (queue_stored(copy,pc,found[0].block,remaining)) {
-            for (std::size_t i = 1; i < count; ++i) queue_stored(copy,found[i].pc,found[i].block,remaining);
+        if (queue_stored(pc,found[0].block,remaining)) {
+            for (std::size_t i = 1; i < count; ++i) queue_stored(found[i].pc,found[i].block,remaining);
+            check_pending();
+        }
+        if (!pending.empty() && pending[0].pc == pc) {
             auto end = slabs.empty() ? slab_bytes : slabs[current_slab].code->used();
             const auto fits = [&](const Pending& item) {
                 end = ((end + 15) & ~std::size_t{15}) + item.code.body.size();
@@ -1149,7 +1202,6 @@ class Engine::Translator {
     std::optional<Translation> translate(Va pc, Va remaining, Va service_limit, bool search) {
         // Never speculate across a page boundary. An individual instruction
         // may straddle two pages, so both generations become dependencies.
-        std::array<Decoded, 64> decoded;
         Block block;
         block.ordered = memory.ordered();
         const auto page = memory.code_page(pc);
@@ -1228,8 +1280,9 @@ class Engine::Translator {
         // the responsible instruction. Neither entry embeds a host pointer.
         // Loop fast paths read guest memory with plain host loads.
         std::vector<std::uint32_t> fast;
-        if (!block.ordered) fast = jit::lower_indexed_loop(instructions,block.read);
-        if (fast.empty() && !block.last && !block.ordered)
+        const bool special = !block.ordered && !short_loops.contains(pc);
+        if (special) fast = jit::lower_indexed_loop(instructions,block.read);
+        if (special && fast.empty() && !block.last)
             fast = jit::lower_call_loop(memory,instructions,block.call_cost);
         // A call loop also contains its callees, outside the block's own bytes.
         if (block.call_cost) block.source = {};
@@ -1267,7 +1320,8 @@ class Engine::Translator {
             block.fast_offset = static_cast<unsigned>(words.size()*sizeof(words[0]));
             words.insert(words.end(),fast.begin(),fast.end());
         }
-        if (image && (persistent || block.ordered) && !block.budget_prefix && !block.fast_offset && !block.last &&
+        // Do not store what short_loops led to. Loops can be long in another run.
+        if (image && (block.ordered || (persistent && special)) && !block.budget_prefix && !block.fast_offset && !block.last &&
             at>pc && at-pc<=source.size()) {
             memory.fetch(pc,source.data(),at-pc);
             if (!valid(block,pc)) return std::nullopt;
@@ -1556,6 +1610,21 @@ private:
             throw std::logic_error("invalid JIT progress");
     }
 
+    // Each run of a special loop costs a way out of the native chain and back
+    // into it. That pays off for a long one only. After enough short runs in a
+    // row translate it again as linked code, which has a native branch back to
+    // its start and which other blocks enter directly.
+    static constexpr Va short_run = 256; // instructions
+    static constexpr unsigned short_run_limit = 16;
+    void leave_special_loop(Va pc, Block& loop, Va instructions) {
+        if (instructions >= short_run) loop.short_runs = 0;
+        else if (++loop.short_runs == short_run_limit) {
+            short_loops.insert(pc);
+            retire(pc);
+            apply_patches();
+        }
+    }
+
     bool dispatch(Cpu& cpu, Va remaining, const Block& first, Va service_limit) {
         // No generated code may run with a branch to a retired block. An
         // exception since the last call can have left such a patch.
@@ -1616,15 +1685,22 @@ private:
             }
             if (next->length > instructions_left()) break;
             if (!next->target) {
-                // A register loop has its own calling convention but can
-                // share this grant. Unlike linked entries it is not swept,
-                // so require its own image stamp and access mode to match.
-                if (!next->entry || next->fast_offset || next->budget_prefix || !next->image_rx() ||
+                // A register loop or a special one has its own calling
+                // convention but can share this grant. Unlike linked entries
+                // it is not swept, so require its own image stamp and access
+                // mode to match.
+                if (!next->entry || next->budget_prefix || !next->image_rx() ||
                     next->revision != images.load(std::memory_order_acquire) || next->ordered != memory.ordered())
                     break;
+                // A special loop takes the VM lock to pin what it accesses.
+                if (access.held()) {
+                    access.release();
+                    chain.tlb_tag_hi = next_tlb_tag_hi();
+                }
                 ++counters.cache_hits;
                 const auto used = execute(cpu,instructions_left(),*next);
                 grant(instructions_left()-used,blocks_entered()+1);
+                if (next->fast_offset) leave_special_loop(pc,*next,used);
                 continue;
             }
             const bool stale = next->direct_index > image_slot

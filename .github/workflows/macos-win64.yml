@@ -109,7 +109,15 @@ jobs:
           key: win64-ccache-${{ github.run_id }}
 
       - name: Test
-        run: ctest --test-dir build -j "$(sysctl -n hw.ncpu)" --output-on-failure --timeout 900
+        run: |
+          if ! ctest --test-dir build -j "$(sysctl -n hw.ncpu)" --output-on-failure --timeout 900; then
+            if [ -f build/Testing/Temporary/LastTestsFailed.log ]; then
+              while IFS= read -r line; do
+                echo "::error::Failed test: $line"
+              done < build/Testing/Temporary/LastTestsFailed.log
+            fi
+            exit 1
+          fi
 
       - name: Upload test log
         if: failure()

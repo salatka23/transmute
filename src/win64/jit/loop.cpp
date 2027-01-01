@@ -358,13 +358,14 @@ class Loop : public a64::Code {
     void latch_operands() {
         const auto& last = body.back();
         const bool wide = last.dst.width == 64;
+        // Only a non-unit arithmetic operation needs the original
+        // operands for the carry out of bit 3.
+        if (last.op != Op::Add && last.op != Op::Sub && last.op != Op::Cmp)
+            return mov(21,latch_result);
         // Read a constant in x19..22 before overwriting it.
-        if (partial(last.op)) imm(20,1);
-        else mov(20,latch_r,wide);
+        mov(20,latch_r,wide);
         mov(21,latch_result);
-        if (last.op == Op::Inc) sub_imm(19,21,1,wide);
-        else if (last.op == Op::Dec) add_imm(19,21,1,wide);
-        else if (last.op == Op::Add && latch_l != latch_r) rr(0x4b000000,19,21,20,wide);
+        if (last.op == Op::Add && latch_l != latch_r) rr(0x4b000000,19,21,20,wide);
         else if (last.op == Op::Sub && latch_l != latch_r) add(19,21,20,0,wide);
         else mov(19,latch_l,wide);
     }
@@ -470,20 +471,38 @@ class Loop : public a64::Code {
         mem(0xb9000000,17,0,offsetof(Cpu,mxcsr),4);
         return {unordered,exception};
     }
+    // This is a leaf even on the last iteration. The highest pairs are
+    // needed only by the optional pinned window, call slot or FP state.
+    bool saved_pair(U n) const {
+        return n < 25 || (n == 25 ? calls || floating : indexed || calls || floating);
+    }
     void restore_and_return() {
-        for (U n=19; n<=27; n+=2)
-            emit(0xa9400000 | ((n-17)<<15) | ((n+1)<<10) | (31<<5) | n);
-        emit(0xa8c67bfd);
+        for (U n=21; n<=27; n+=2)
+            if (saved_pair(n)) ldp(n,n+1,31,static_cast<int>(8*(n-19)));
+        ldp_post(19,20,31,80);
         ret();
     }
 
-    void materialize(const Decoded& d, U a, U b, U result) {
-        imm(1,(static_cast<U>(d.op)<<8) | d.dst.width);
-        mov(2,a);
-        mov(3,b);
-        mov(4,result);
-        load(16,23,offsetof(Frame,flags));
-        call(16);
+    void materialize() {
+        const auto op = body.back().op;
+        const bool subtract = op == Op::Sub || op == Op::Cmp || op == Op::Dec;
+        std::optional<U> cf;
+        if (partial(op)) {
+            cf = 9; // incoming RFLAGS
+            if (carry) {
+                const auto p = carry->op;
+                cf = p == Op::And || p == Op::Or || p == Op::Xor || p == Op::Test ? zr : prior_cf;
+            }
+        }
+        emit_status_bits(*this,0,1,21,subtract,partial(op),cf);
+        if (op == Op::Add || op == Op::Sub || op == Op::Cmp) {
+            rr(0x4a000000,17,19,20,false);
+            rr(0x4a000000,17,17,21,false);
+            and_imm(17,17,16);
+            rr(0x2a000000,9,9,17);
+        }
+        static_assert(offsetof(Cpu,rflags) == offsetof(Cpu,rip) + 8);
+        stp(2,9,0,offsetof(Cpu,rip));
     }
 
 public:
@@ -491,10 +510,9 @@ public:
         : body(block.first(block.size()-1)), jump(block.back()), window(read), calls(branch) {}
     std::vector<U> compile() {
         if (!plan()) return {};
-        emit(0xa9ba7bfd); // stp x29,x30,[sp,#-96]!
-        emit(0x910003fd);
-        for (U n=19; n<=27; n+=2)
-            emit(0xa9000000 | ((n-17)<<15) | ((n+1)<<10) | (31<<5) | n);
+        stp_pre(19,20,31,-80);
+        for (U n=21; n<=27; n+=2)
+            if (saved_pair(n)) stp(n,n+1,31,static_cast<int>(8*(n-19)));
         for (U i=0; i<regs.size(); ++i) if (regs[i]) load(regs[i],0,i*8);
         for (U i=0; i<16; ++i) if (vector_inputs & (1u<<i))
             mem(0x3dc00000,16+i,0,offsetof(Cpu,xmm)+16*i,16);
@@ -533,21 +551,12 @@ public:
         imm(2,jump.dst.imm);
         imm(3,jump.next);
         emit(0x9a830040 | (cc<<12) | 2); // csel x2,x2,x3,cc
-        store(2,0,offsetof(Cpu,rip));
+        materialize();
         if (!calls) {
             rr(0x4b000000,total,total,count);
             imm(2,body.size()+1);
             rr(0x1b007c00,total,total,2);
         }
-        mov(22,0); mov(23,1);
-        load(0,22,offsetof(Cpu,rflags));
-        if (carry) {
-            const auto op = carry->op;
-            const bool logical = op == Op::And || op == Op::Or || op == Op::Xor || op == Op::Test;
-            insert(0,logical ? zr : prior_cf,1,0);
-        }
-        materialize(body.back(),19,20,21);
-        store(0,22,offsetof(Cpu,rflags));
         mov(0,total);
         restore_and_return();
         if (floating) {

@@ -103,7 +103,10 @@ std::optional<CallRegion> analyze_calls(const Memory& memory, std::span<const De
     r.condition = branch.cc;
     r.return_pc = {a.return_pc,b.return_pc};
     r.cost = {unsigned(head.size())+a.cost,unsigned(head.size())+b.cost};
-    r.code.assign(head.begin(),head.end()-1);
+    // The branch is replaced by the two arms and the latch. Allocate
+    // once, including the common suffix just once.
+    r.code.reserve(head.size() + a.ops.size() - shared + b.ops.size());
+    r.code.insert(r.code.end(),head.begin(),head.end()-1);
     r.fall = r.code.size();
     r.code.insert(r.code.end(),a.ops.begin(),a.ops.end()-shared);
     r.taken = r.code.size();

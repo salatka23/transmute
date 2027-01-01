@@ -5,9 +5,11 @@
 
 #include <array>
 #include <exception>
+#include <optional>
 #include <span>
 #include <vector>
 
+namespace transmute::win64::a64 { class Code; }
 namespace transmute::win64::jit {
 
 // OR this bit into the scalar load byte count for an unlocked RMW destination.
@@ -69,8 +71,6 @@ struct AccessStubs {
     // x16 = the host address of x1, or zero unless all bytes up to x1 + x16 are
     // plain memory for reads, for writes or for both. Keeps x0 and x1.
     std::array<const void*,3> window{};
-    // Read-only packed arithmetic flags indexed by NZCV and the result byte.
-    std::array<const void*,2> status{};
 };
 inline constexpr unsigned ordered_vector = 0x1000;
 
@@ -114,6 +114,14 @@ struct Frame {
     Va fp_allowed{};
     Va saved[4]{}; // x11..x13 and NZCV while a block runs vector code again
     const AccessStubs* access{};
+    // Load the table and the mask with one LDP, in either order. Index by
+    // NZCV and the result byte. The second pair includes AF for a unit step.
+    struct StatusPair {
+        const void* add{};
+        Va mask{0x8d5};
+        const void* sub{};
+    };
+    std::array<StatusPair,2> status{};
 
     // Only the two operand operations below can retain a lock. All
     // other helpers must go through ordinary() to allow VM reentry.
@@ -137,6 +145,12 @@ struct Frame {
 };
 
 Frame frame(Memory& memory, std::exception_ptr& error, Va budget);
+
+// For block and loop exits with live NZCV. Produces RFLAGS in x9,
+// clobbering x10,x16,x17. Non-unit arithmetic still needs to insert AF.
+// An explicit carry overrides C (x9 means the incoming RFLAGS).
+void emit_status_bits(a64::Code&, unsigned cpu, unsigned frame, unsigned result, bool subtract,
+                      bool unit, std::optional<unsigned> carry);
 
 // The chain marker is metadata and never copied into executable memory.
 // A self-contained loop or standalone entry starts with an ARM64 prologue.

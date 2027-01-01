@@ -889,11 +889,16 @@ void Memory::map_image(Va base, std::span<const std::uint8_t> rights, std::vecto
     for (std::size_t unit = 0; unit < backed.size(); ++unit) {
         const auto offset = unit * image_unit;
         const auto length = std::min(image_unit, size - offset);
-        // A neighbor in the last host page can already have touched it.
-        const bool wait = lazy && backed[unit] && !(length & host_mask);
-        if (wait) {
-            store.pending[unit] = (1u << (length / page_size)) - 1;
+        // A neighbor can already have touched a partial final host page.
+        // Snapshot just that tail now. The preceding complete host pages
+        // in the same 64 KiB unit can still wait for first access.
+        const auto deferred = lazy && backed[unit] ? length & ~host_mask : 0;
+        if (deferred) {
+            store.pending[unit] = (1u << (deferred / page_size)) - 1;
             ++store.waiting;
+            if (deferred < length)
+                fill(offset + deferred, {(store.alias ? store.alias : store.bytes) + offset + deferred,
+                                         length - deferred});
             continue; // flat bytes are already clear until materialize()
         }
         if (backed[unit]) {

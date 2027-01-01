@@ -1,10 +1,12 @@
 #include "win64/runtime/nt_file.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/runtime/vm.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <span>
 
 namespace transmute::win64 {
 namespace {
@@ -273,8 +275,15 @@ Va directory(Files& files, OpenFile& object, Call& c, Va output, Dword size, Dwo
         bytes = end;
     }
     if (!bytes) throw Status{overflow};
-    Record<4096> result;
-    result.resize(bytes);
+    // All filesystem work is complete and the entries are private to the
+    // locked file state. Encode directly only when every destination page
+    // permits plain stores. Guards and ordered mappings still get a single
+    // checked write before the shared cursor advances.
+    Record<4096> scratch;
+    auto* out = direct_span(c.memory,output,bytes,fast_write);
+    if (out) std::memset(out,0,bytes);
+    else scratch.resize(bytes);
+    std::span<std::byte> result(out ? out : scratch.data(),bytes);
     std::size_t offset = 0;
     for (auto i = object.state->next; i < next; ++i) {
         const auto& info = entries[i];
@@ -294,7 +303,7 @@ Va directory(Files& files, OpenFile& object, Call& c, Va output, Dword size, Dwo
         std::memcpy(result.data()+offset+header, info.name.data(), length);
         offset += stride;
     }
-    c.memory.write(output,result.data(),result.size());
+    if (!out) c.memory.write(output,result.data(),result.size());
     object.state->next = next;
     return result.size();
 }

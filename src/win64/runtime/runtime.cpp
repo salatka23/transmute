@@ -26,9 +26,12 @@ namespace {
 
 // Windows quoted command lines double the backslashes that precede a
 // literal quote or the closing delimiter of a quoted argument.
-std::u16string quote(std::u16string_view value) {
-    if (!value.empty() && value.find_first_of(u" \t\"") == value.npos) return std::u16string(value);
-    std::u16string result = u"\"";
+void append_argument(std::u16string& result, std::u16string_view value) {
+    if (!value.empty() && value.find_first_of(u" \t\"") == value.npos) {
+        result += value;
+        return;
+    }
+    result += u'"';
     std::size_t count = 0;
     for (auto ch : value) {
         if (ch == u'\\') { ++count; continue; }
@@ -37,7 +40,7 @@ std::u16string quote(std::u16string_view value) {
         count = 0;
     }
     result.append(2*count,u'\\');
-    return result + u'"';
+    result += u'"';
 }
 
 } // namespace
@@ -45,7 +48,7 @@ std::u16string quote(std::u16string_view value) {
 Runtime::Runtime(Launch options)
     : options_(std::move(options)), files_(options_.prefix),
       primary_(std::make_unique<GuestThread>(memory_,options_.mode,options_.limit)), main_(*primary_) {
-    options_.image = std::filesystem::absolute(options_.image);
+    if (!options_.image.is_absolute()) options_.image = std::filesystem::absolute(options_.image);
     // A Windows installation always has these folders. Programs query the
     // profile and temporary directories before writing configuration.
     if (files_.created_prefix()) create_folders(options_.prefix);
@@ -176,6 +179,15 @@ Runtime::Runtime(Launch options)
 // Nested services and shell entry points use the same initialization.
 Automation& Runtime::automation() {
     std::call_once(automation_once_,[this] {
+        automation_.bind_system(&files_,&registry_,
+            [this](std::u16string_view name) -> std::optional<std::filesystem::path> {
+                if (fold_case(name)==fold_case(image_name_)) return options_.image;
+                return {};
+            });
+        automation_.bind_task_memory([this](std::string_view op,Memory& memory,std::span<const Va> args) -> Va {
+            Call nested(memory,args);
+            return com().dispatch(op,nested,0).value_or(0);
+        });
         automation_.bind([this](std::string_view name) { return register_service("oleaut32.dll",name); });
         automation_ready_.store(true,std::memory_order_release);
     });
@@ -253,25 +265,25 @@ void Runtime::environment() {
     memory_.write<std::uint16_t>(peb+0x120,19045);
     // External tools get a synthetic drive-root name. Programs installed
     // inside the prefix retain their full guest path, independent of cwd.
-    const auto root = std::filesystem::absolute(options_.prefix).lexically_normal();
+    const auto root = options_.prefix.is_absolute() ? options_.prefix.lexically_normal()
+        : std::filesystem::absolute(options_.prefix).lexically_normal();
     const auto relative = options_.image.lexically_normal().lexically_relative(root);
     const bool inside = !relative.empty() && *relative.begin() != ".." && relative != ".";
     image_name_ = inside ? files_.absolute(u"C:\\" + utf16(relative.generic_string()))
                          : u"C:\\" + utf16(options_.image.filename().string());
     library_paths_.initialize(image_name_,options_.image);
-    automation_.bind_system(&files_,&registry_,
-        [this,host=std::filesystem::absolute(options_.image)](std::u16string_view name)
-            -> std::optional<std::filesystem::path> {
-        if (fold_case(name)==fold_case(image_name_)) return host;
-        return {};
-    });
-    automation_.bind_task_memory([this](std::string_view op,Memory& memory,std::span<const Va> args) -> Va {
-        Call nested(memory,args);
-        return com().dispatch(op,nested,0).value_or(0);
-    });
-    std::u16string command = quote(image_name_);
+    std::u16string command;
     if (!options_.command_line.empty()) command = utf16(options_.command_line);
-    else for (const auto& value : options_.arguments) command += u" " + quote(utf16(value));
+    else {
+        auto capacity = image_name_.size()+2;
+        for (const auto& value : options_.arguments) capacity += 3+value.size();
+        command.reserve(std::min<std::size_t>(capacity,32767));
+        append_argument(command,image_name_);
+        for (const auto& value : options_.arguments) {
+            command += u' ';
+            append_argument(command,utf16(value));
+        }
+    }
     if (command.size() >= 32767 || image_name_.size() > 32767)
         throw std::runtime_error("Windows command line too long");
     auto unicode = [&](Va descriptor, Va storage, const std::u16string& text) {
@@ -290,21 +302,30 @@ void Runtime::environment() {
     const auto image_ansi = utf8(image_name_);
     memory_.write(process_strings+0x20000,image_ansi.c_str(),image_ansi.size()+1);
     // The window fields of STARTUPINFO, and its strings in both widths.
-    auto startup = darwin::inherited_startup().value_or(
-        darwin::StartupFields{{0,0,0,0,0,0,0,0x100,0},image_name_,u"WinSta0\\Default"});
+    // Keep the inherited descriptor block in place. A top-level launch
+    // already has both encodings of its default window title above.
+    const auto& inherited = darwin::inherited_startup();
+    darwin::StartupFields defaults;
+    if (!inherited) {
+        defaults.values[7] = 0x100;
+        defaults.desktop = u"WinSta0\\Default";
+    }
+    const auto& startup = inherited ? *inherited : defaults;
     memory_.write(parameters+0x20,startup.standard);
     memory_.write(parameters+0x88,startup.values);
-    std::array<Va,2> narrow{};
-    constexpr std::array<std::array<Va,3>,2> places{{{0xb0,0x40000,0x50000},{0xc0,0x68000,0x6a000}}};
-    for (unsigned i=0; i<2; ++i) {
-        auto& text = i ? startup.desktop : startup.title;
-        if (i) text.resize(std::min<std::size_t>(text.size(),0xfff));
-        unicode(parameters+places[i][0],peb+places[i][1],text);
-        auto ansi_text = utf8(text);
-        ansi_text.resize(std::min<std::size_t>(ansi_text.size(),i ? 0x3fff : 0x17fff));
-        narrow[i] = peb+places[i][2];
-        memory_.write(narrow[i],ansi_text.c_str(),ansi_text.size()+1);
-    }
+    constexpr std::array<Va,2> narrow{peb+0x50000,peb+0x6a000};
+    unicode(parameters+0xb0,peb+0x40000,inherited ? startup.title : image_name_);
+    if (inherited) {
+        auto title = utf8(startup.title);
+        if (title.size() > 0x17fff) title.resize(0x17fff);
+        memory_.write(narrow[0],title.c_str(),title.size()+1);
+    } else memory_.write(narrow[0],image_ansi.c_str(),image_ansi.size()+1);
+    std::u16string truncated;
+    const auto& desktop = startup.desktop.size() <= 0xfff ? startup.desktop
+        : truncated.assign(startup.desktop,0,0xfff);
+    unicode(parameters+0xc0,peb+0x68000,desktop);
+    const auto desktop_ansi = utf8(desktop);
+    memory_.write(narrow[1],desktop_ansi.c_str(),desktop_ansi.size()+1);
     if (const auto size = startup.runtime_data.size()) {
         const auto data = vm_.allocate(size,true);
         if (!data) throw std::runtime_error("startup data allocation failed");
@@ -806,11 +827,12 @@ bool Runtime::chain_service(GuestThread& t, Va pc) {
             (chain != HotService::Chain::File || !process_io)) return false;
     }
     if (chain == HotService::Chain::Poll) {
-        // Only zero-duration, non-alertable polls. Keep the normal routing
-        // for handle ownership, signal consumption, and virtual processor ID.
-        const auto& name = found->name;
-        const unsigned timeout = name.starts_with("Sleep") ? 0 : name == "WaitForMultipleObjects" ? 3 : 1;
-        if (unsigned(t.argument(timeout)) || (name.ends_with("Ex") && t.argument(timeout+1))) return false;
+        // The alertable argument is in a register and cannot change before
+        // dispatch. Match each wrapper's width, including NT's BOOLEAN.
+        // A non-alertable wait may block, but cannot run a guest APC.
+        if (found->name == "NtWaitForSingleObject") {
+            if (t.argument(1) & 0xff) return false;
+        } else if (t.argument(found->name == "SleepEx" ? 1 : 2)) return false;
     }
     const bool routed = chain == HotService::Chain::Routed || chain == HotService::Chain::Poll;
     if ((routed || found->hot.ordinary) && vulkan_.frames_waiting()) return false;
