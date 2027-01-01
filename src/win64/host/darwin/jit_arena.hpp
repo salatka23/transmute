@@ -6,9 +6,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace transmute::win64 {
 
@@ -60,6 +62,16 @@ public:
     // code, or older code that a planner linked to it, before seal().
     void stage(std::span<Publication> blocks, const Planner& plan = {});
     void seal() noexcept;
+    // Leave the writing to the caller, who can give it to another core. The
+    // result writes the blocks and those of the patches that are for them, and
+    // needs no seal(). Until it has run, `code` has to stay and nobody may read
+    // or patch these blocks. `elsewhere` gets the other patches. Any `faults`
+    // can wait for add_faults(), by their offsets in the arena.
+    std::function<void()> stage_apart(std::span<Publication> blocks, const Planner& plan, std::vector<Patch>& elsewhere);
+    void add_faults(std::span<const host::GuardFaultSite> sites);
+    std::uint32_t offset(const void* code) const noexcept {
+        return static_cast<std::uint32_t>(static_cast<const std::byte*>(code) - base_);
+    }
     // Before a thread runs code that another one has published or patched.
     static void adopt() noexcept;
     static void patch_words(std::span<const Patch> patches) noexcept;
@@ -73,12 +85,29 @@ public:
     std::size_t used() const noexcept { return used_.load(std::memory_order_relaxed); }
 
 private:
+    std::size_t place(std::span<Publication> blocks); // where used_ will be
+
     std::byte* base_;
     std::size_t capacity_;
     std::atomic<std::size_t> used_{0};
     std::size_t sealed_{}; // staged code follows, up to used_
     bool guarded_{};       // host::remove_slab() is due
     std::mutex mutex_;
+};
+
+// Independent jobs for the other cores. Those can be busy with something else,
+// so finish() does what none of them has started, and never waits for a thread
+// that has yet to run. A job must not throw.
+class Helpers {
+    struct State;
+    std::shared_ptr<State> state_;
+public:
+    Helpers();
+    ~Helpers() { finish(); }
+    Helpers(const Helpers&) = delete;
+    Helpers& operator=(const Helpers&) = delete;
+    void add(std::function<void()> job);
+    void finish() noexcept;
 };
 
 } // namespace transmute::win64

@@ -37,6 +37,9 @@ public:
 
     using jit::CodeCache::preload;
     using jit::CodeCache::remember;
+    // How many blocks the first preload will probably offer, or zero if the
+    // store cannot tell before the program is loaded.
+    virtual std::size_t expected() const { return 0; }
     virtual void remember(Block&& block) = 0;
     // Offer the stored blocks of these pages, one page after the other, and
     // those of a page just once each. A false result ends it.

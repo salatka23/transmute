@@ -13,6 +13,7 @@
 #include <bit>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <new>
@@ -105,6 +106,7 @@ public:
         spare_ = {chunks_.emplace_back(std::make_unique_for_overwrite<std::byte[]>(size)).get(),size};
         last_ = spare_;
     }
+    std::span<std::byte> spare() const { return spare_; }
     // Take back all pieces. The last chunk serves the next ones.
     void restart() {
         if (chunks_.empty()) return;
@@ -286,6 +288,7 @@ class Engine::Translator {
         std::uint16_t direct_index{}; // into direct_revisions, zero if `target` is not the guard
         GuestPage* page{};            // owns direct_index, if set
         std::span<Exit> exits;        // in the slab
+        const std::byte* lowered{};   // the stored words for `code`, if a helper copies them
         // The x64 bytes of private guest-generated code, see unchanged(). In
         // the slab once the block is published.
         std::span<const std::uint8_t> source;
@@ -382,6 +385,7 @@ class Engine::Translator {
     std::vector<Slab> slabs;
     unsigned current_slab{};
     bool staged{}; // a slab has code to seal() before anything runs
+    std::optional<Helpers> helpers; // who compare and copy stored blocks during preload()
     Places places;
     std::size_t block_count{};
     Chunks block_memory;
@@ -438,8 +442,10 @@ class Engine::Translator {
     // All linkable RX image blocks have been validated for this state.
     Va image_revision{};
     bool image_ordered{};
-    // PCs of blocks with an access that the guarded alias refused.
+    // PCs of blocks with an access that the guarded alias refused, and those
+    // of them that the store still has with this access.
     std::unordered_set<Va> unguarded;
+    std::vector<Va> refused;
     // PCs of special loops that are ordinary linked code from now on.
     std::unordered_set<Va> short_loops;
     bool guard_proven{};
@@ -751,16 +757,17 @@ class Engine::Translator {
         }
     };
 
-    static std::uint32_t word_at(std::span<const std::byte> bytes, std::size_t offset) {
+    static std::uint32_t word_at(const std::byte* bytes, std::size_t offset) {
         std::uint32_t word;
-        std::memcpy(&word,bytes.data()+offset,sizeof word);
+        std::memcpy(&word,bytes+offset,sizeof word);
         return word;
     }
+    static std::uint32_t word_at(std::span<const std::byte> bytes, std::size_t offset) { return word_at(bytes.data(),offset); }
 
     // Queue the branch from an exit to its target, if both blocks may link.
     // They count toward the same totals and order their accesses alike. Until
     // the source is in the arena, `original` has its lowered words.
-    void link_exit(Exit& exit, const Block& target, std::span<const std::byte> original = {}) {
+    void link_exit(Exit& exit, const Block& target, const std::byte* original = nullptr) {
         const auto& source = *exit.source;
         if (exit.linked || !target.target || exit.target >= direct_limit ||
             source.ordered != target.ordered || source.guest_allocation != target.guest_allocation) return;
@@ -773,7 +780,7 @@ class Engine::Translator {
         auto* site = source.code + offset / sizeof(std::uint32_t);
         // A patch of the same site may still be queued. Do not read it back.
         const auto read = [&] {
-            return site == exit.site ? exit.original : original.empty() ? *site : word_at(original,offset);
+            return site == exit.site ? exit.original : original ? word_at(original,offset) : *site;
         };
         auto branch = exit.conditional ? a64::branch_to(read() & 15,distance(site)) : a64::branch_to(distance(site));
         if (!branch && exit.conditional) {
@@ -812,10 +819,11 @@ class Engine::Translator {
     // Queue links to translated successors and predecessors. The caller
     // applies all pending patches once the entire batch is connected.
     void connect_inbound(const Place& place) {
-        for (auto* exit = place.callers; exit; exit = exit->next) link_exit(*exit,*place.block);
+        for (auto* exit = place.callers; exit; exit = exit->next)
+            link_exit(*exit,*place.block,helpers ? exit->source->lowered : nullptr);
     }
 
-    void connect(Block& b, std::span<const std::byte> original) {
+    void connect(Block& b, const std::byte* original) {
         for (auto& exit : b.exits) {
             auto& place = places.add(exit.target);
             insert_exit(place.callers,exit);
@@ -969,10 +977,10 @@ class Engine::Translator {
             }
         }
 
-        void append_faults(std::vector<host::GuardFaultSite>& sites) const {
+        void append_faults(std::vector<host::GuardFaultSite>& sites, std::uint32_t start = 0) const {
             for (std::size_t i = 0; i < faults.size(); i += 4) {
                 const auto w = word_at(faults,i);
-                sites.push_back({w >> 16 << 2,(w & 0xffff) << 2});
+                sites.push_back({start + (w >> 16 << 2),start + ((w & 0xffff) << 2)});
             }
         }
     };
@@ -1004,6 +1012,7 @@ class Engine::Translator {
             std::memcpy(w,code.exits.data()+i*sizeof w,sizeof w);
             const Va target = w[0] | (Va{w[1]} << 32);
             places.prefetch(target);
+            __builtin_prefetch(code.body.data()+(w[2] & ~3u)); // for link_exit()
             ::new(exits+i) Exit{{target,w[2] & ~3u,w[3],(w[2] & 1) != 0,(w[2] & 2) != 0},&block};
         }
         block.exits = {exits,count};
@@ -1039,7 +1048,7 @@ class Engine::Translator {
             if (inserted) {
                 update_fast_link(pc,*block);
                 connect_inbound(place);
-                connect(*block,code.body);
+                connect(*block,code.body.data());
             }
             return patches;
         };
@@ -1068,14 +1077,28 @@ class Engine::Translator {
     };
     std::vector<Pending> pending;
     std::vector<JitArena::Publication> batch;
+    std::vector<JitArena::Patch> distant; // in earlier pieces than the block that they lead to
+    std::atomic<bool> changed{};          // some block has no generation
+    // The fault sites of each piece that helpers copy, in the order of its code.
+    struct Faults {
+        JitArena& code;
+        std::vector<host::GuardFaultSite> sites;
+    };
+    std::deque<Faults> piece_faults;
     std::vector<host::GuardFaultSite> redirects;
 
-    bool queue_stored(Va at, const jit::CachedBlockView& hit, Va remaining) {
-        if (!hit.length || hit.length > remaining || at >= direct_limit || hit.words.size() > slab_bytes ||
-            hit.source.size() > page_size - at % page_size || find_block(at) ||
-            !Code::matches(hit.words,image_ordered ? jit::Guard::Off : guard(at))) return false;
+    bool usable(Va at, const jit::CachedBlockView& hit, Va remaining) {
+        return hit.length && hit.length <= remaining && at < direct_limit && hit.words.size() <= slab_bytes &&
+            hit.source.size() <= page_size - at % page_size &&
+            Code::matches(hit.words,image_ordered ? jit::Guard::Off : guard(at));
+    }
+    // `unseen` if it cannot have a block yet.
+    bool queue_stored(Va at, const jit::CachedBlockView& hit, Va remaining, bool unseen = false) {
+        if ((!unseen && find_block(at)) || !usable(at,hit,remaining)) return false;
         pending.push_back({at,hit.length,hit.from_disk,hit.source,Code(hit.words)});
+        places.prefetch(at);
         __builtin_prefetch(&link_way(jit::link_index(at),0),1);
+        __builtin_prefetch(pending.back().code.exits.data());
         return true;
     }
 
@@ -1084,6 +1107,10 @@ class Engine::Translator {
     // PageCopy, a racing writer changes the second tag, and the lock is only
     // held for the comparison.
     void check_pending() {
+        keep_current(pending);
+        if (profile) for (const auto& item : pending) counters.guest_code_bytes += item.source.size();
+    }
+    void keep_current(std::vector<Pending>& pending) const {
         auto kept = pending.begin();
         for (auto first = pending.begin(); first != pending.end();) {
             const auto base = first->pc & ~(page_size - 1);
@@ -1106,7 +1133,38 @@ class Engine::Translator {
             first = end;
         }
         pending.erase(kept,pending.end());
-        if (profile) for (const auto& item : pending) counters.guest_code_bytes += item.source.size();
+    }
+
+    // The same for blocks that preload() has linked already, on any core. One
+    // that is not current gets no generation, and finish_helpers() retires it.
+    void confirm(std::vector<Pending> piece) noexcept {
+        const auto count = piece.size();
+        keep_current(piece);
+        for (const auto& item : piece) {
+            item.cached->generation = item.generation;
+            item.cached->rights = item.rights;
+        }
+        if (piece.size() != count) changed = true;
+    }
+    void finish_helpers() {
+        if (!helpers) return;
+        helpers->finish();
+        for (const auto& [code,sites] : piece_faults) code.add_faults(sites);
+        piece_faults.clear();
+        // Each of these is on its own, so the time goes into waiting for all
+        // cores to drop the old instruction.
+        for (std::span<const JitArena::Patch> rest = distant; !rest.empty();) {
+            const auto some = rest.first(std::min<std::size_t>(rest.size(),256));
+            rest = rest.subspan(some.size());
+            helpers->add([some] { JitArena::patch_words(some); });
+        }
+        helpers.reset();
+        JitArena::adopt();
+        distant.clear();
+        if (!changed.exchange(false)) return;
+        for (const auto& place : places.all())
+            if (place.block && !place.block->generation) retire(Places::pc(place));
+        apply_patches();
     }
 
     // Returns the block at pc, if it is one of them. They may not run before
@@ -1122,7 +1180,7 @@ class Engine::Translator {
         redirects.reserve(faults);
         for (const auto& item : pending) {
             const auto start = redirects.size();
-            item.code.append_faults(redirects);
+            if (!helpers) item.code.append_faults(redirects);
             batch.push_back({item.code.body,std::span(redirects).subspan(start)});
         }
         const auto plan = [&]() -> std::span<const JitArena::Patch> {
@@ -1133,8 +1191,8 @@ class Engine::Translator {
                 auto& item = pending[i];
                 Block fresh;
                 fresh.length = item.length;
-                fresh.rights = item.rights;
-                fresh.generation = item.generation;
+                fresh.rights = helpers ? Read|Execute : item.rights; // see confirm()
+                fresh.generation = helpers ? 0 : item.generation;
                 fresh.revision = image_revision;
                 fresh.ordered = image_ordered;
                 if (item.guest) {
@@ -1145,6 +1203,7 @@ class Engine::Translator {
                     fresh.source = {source,item.source.size()};
                 }
                 fresh.slab = static_cast<std::uint8_t>(current_slab);
+                if (helpers) fresh.lowered = item.code.body.data();
                 slab.sites.push_back(item.pc);
                 auto& place = places.add(item.pc);
                 auto& b = add_block(place,fresh);
@@ -1156,11 +1215,23 @@ class Engine::Translator {
                 counters.code_bytes += item.code.body.size();
                 ++(item.from_disk ? counters.persistent_hits : counters.cache_hits);
             }
-            for (auto& item : pending) connect(*item.cached,item.code.body);
+            for (auto& item : pending) connect(*item.cached,item.code.body.data());
             return patches;
         };
-        staged = true;
-        slab.code->stage(batch,std::cref(plan));
+        if (helpers) {
+            auto copy = slab.code->stage_apart(batch,std::cref(plan),distant);
+            auto& to = piece_faults.emplace_back(Faults{*slab.code,{}});
+            helpers->add([this,faults,&to,piece = std::exchange(pending,{}),copy = std::move(copy)] {
+                confirm(piece);
+                copy();
+                to.sites.reserve(faults);
+                for (const auto& item : piece) item.code.append_faults(to.sites,to.code.offset(item.cached->code));
+            });
+            pending.reserve(preload_blocks);
+        } else {
+            staged = true;
+            slab.code->stage(batch,std::cref(plan));
+        }
         patches.clear();
         pending.clear();
         if (profile) {
@@ -1195,9 +1266,17 @@ class Engine::Translator {
     };
     Filling fill(Va pc) const { return {pc,slabs.empty() ? std::size_t{} : slabs[current_slab].code->used()}; }
     bool flush(Filling& to) {
-        // More will follow a full piece. Do not grow step by step then.
-        if (pending.size() == preload_blocks) places.reserve(preload_places);
-        if (!pending.empty() && !pending[0].guest) check_pending();
+        if (pending.empty()) return true;
+        const bool guest = pending[0].guest;
+        // More will follow a full piece. Do not grow step by step then. Half
+        // of the work is to fill and compare guest pages and to copy code. The
+        // links do not depend on it, so let other cores do that for an image.
+        if (pending.size() == preload_blocks) {
+            places.reserve(preload_places);
+            if (!guest && !helpers) helpers.emplace();
+        }
+        if (!guest && !helpers) check_pending();
+        else if (!guest && profile) for (const auto& item : pending) counters.guest_code_bytes += item.source.size();
         if (pending.empty()) return true;
         if (!pending_current()) return false;
         if (slabs.empty()) grow_slab();
@@ -1223,13 +1302,35 @@ class Engine::Translator {
         return pending.size() < preload_blocks || flush(to);
     }
 
+    // The program still has to be loaded before it can ask for a preload().
+    // Until then other cores can fault in the memory that this will fill.
+    std::optional<Helpers> early; // run() waits for it
+    void expect(std::size_t blocks) {
+        if (slabs.empty()) grow_slab();
+        auto& notes = slabs[current_slab].notes;
+        // With the targets that have no block there are about 1.6 places for
+        // each one, and a table grows when it is two thirds full.
+        places.reserve(std::bit_ceil(std::max(preload_places,blocks*5/2)));
+        block_memory.reserve(blocks*sizeof(Block));
+        notes.reserve(2*blocks*sizeof(Exit));
+        early.emplace();
+        for (const auto bytes : {std::as_writable_bytes(places.all()), block_memory.spare(), notes.spare(),
+                                 std::as_writable_bytes(std::span(fast_links.get(),link_ways*jit::fast_sets))})
+            early->add([bytes] {
+                for (std::size_t i = 0; i < bytes.size(); i += page_size) {
+                    volatile auto& byte = bytes[i];
+                    byte = byte;
+                }
+            });
+    }
+
     Block* preload(Va pc, Va remaining) {
         const auto start = profile ? Profiler::now() : 0, published = counters.publish_ns;
-        const auto ordered = image_ordered;
+        const auto ordered = image_ordered, empty = !block_count;
         auto filling = fill(pc);
         const auto candidate = [&](Va at, jit::CachedBlockView hit) {
             // The engine's own translations come back on demand.
-            if (!hit.from_disk || !queue_stored(at,hit,remaining)) return at != pc;
+            if (!hit.from_disk || !queue_stored(at,hit,remaining,empty)) return at != pc;
             if (at == pc) { // no scan for a block that has changed
                 check_pending();
                 if (pending.empty()) return false;
@@ -1237,11 +1338,17 @@ class Engine::Translator {
             return admit(filling);
         };
         pending.clear();
-        persistent->preload(pc,ordered,std::cref(candidate));
-        flush(filling);
+        try {
+            persistent->preload(pc,ordered,std::cref(candidate));
+            flush(filling);
+        } catch (...) { // what is linked already has to be complete
+            finish_helpers();
+            throw;
+        }
+        finish_helpers();
         if (profile) count_restore(start,published);
         sweep_images();
-        return ordered == image_ordered ? filling.first : nullptr;
+        return find_block(pc); // unless another thread has changed it since
     }
 
     void count_restore(std::uint64_t start, std::uint64_t published) {
@@ -1569,6 +1676,19 @@ class Engine::Translator {
         return Translation{block,std::as_bytes(std::span(words))};
     }
 
+    // Most blocks with a refused access do not run again. Without this the
+    // store would have them as they were, for the same fault in each run.
+    void store_refused(Va service_limit) {
+        const auto start = profile ? Profiler::now() : 0;
+        for (const auto pc : std::exchange(refused,{})) {
+            if (find_block(pc)) continue;
+            try {
+                translate(pc,decoded.size(),service_limit,false);
+            } catch (const std::runtime_error&) {} // not an error of the code that runs now
+        }
+        if (profile) counters.decode_lower_ns += Profiler::now() - start;
+    }
+
     Va instructions_left() const { return chain.budget >> jit::regs::budget_shift; }
     Va blocks_entered() const { return chain.budget & jit::regs::max_chain_blocks; }
 
@@ -1677,6 +1797,8 @@ public:
     static void leave(std::unique_ptr<Translator> done) {
         if (std::exchange(done->persistent,nullptr)) attached_translators.fetch_sub(1,std::memory_order_relaxed);
         done->page_store = nullptr;
+        done->early.reset();
+        done->refused.clear();
         done->named_pages.clear();
         done->service = nullptr;
         done->service_error = done->failure = nullptr;
@@ -1707,6 +1829,8 @@ public:
     void attach(PageCodeCache& store) {
         attach(static_cast<jit::CodeCache&>(store));
         page_store = &store;
+        const auto blocks = std::min(store.expected(),preload_places/2);
+        if (eager && !block_count && blocks > preload_blocks) expect(blocks);
     }
 
     void bind_services(Service handler) {
@@ -1716,9 +1840,11 @@ public:
 
     bool run(Cpu& cpu, Va remaining, Va service_limit) {
         if (profile) probe = {&counters,plain_flags};
+        early.reset();
         // A caller without a limit runs one block and never links.
         if (service_limit && service_limit != direct_limit) limit_direct_targets(service_limit);
         sweep_images();
+        if (service_limit && !refused.empty()) store_refused(service_limit);
         const auto pc = cpu.rip;
         auto& link=dispatch_link(pc);
         auto* target = link.pc == pc ? link.target : nullptr;
@@ -1838,6 +1964,7 @@ private:
         if (profile) ++exit_reason(cpu);
         if (chain.guard_fault) { // `first` may be gone from here on
             unguarded.insert(chain.guard_fault);
+            if (persistent) refused.push_back(chain.guard_fault);
             if (find_block(chain.guard_fault)) retire(chain.guard_fault);
             apply_patches();
         }

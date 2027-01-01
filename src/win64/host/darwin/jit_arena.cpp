@@ -1,5 +1,6 @@
 #include "win64/host/darwin/jit_arena.hpp"
 
+#include <dispatch/dispatch.h>
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -9,7 +10,10 @@
 #include <array>
 #include <bitset>
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <memory>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -103,6 +107,16 @@ void invalidate(std::span<const JitArena::Patch> patches, std::span<const std::b
     flush();
 }
 
+// No calls to guest code, allocation or throwing operations while writable.
+void write_code(std::span<const JitArena::Publication> blocks, std::span<const JitArena::Patch> patches) noexcept {
+    pthread_jit_write_protect_np(0);
+    for (const auto& block : blocks)
+        std::memcpy(const_cast<void*>(block.entry),block.code.data(),block.code.size());
+    for (const auto& patch : patches)
+        std::atomic_ref(*static_cast<std::uint32_t*>(patch.site)).store(patch.word, std::memory_order_relaxed);
+    pthread_jit_write_protect_np(1);
+}
+
 } // namespace
 
 JitArena::JitArena(std::size_t capacity) : base_(mapping().allocate(capacity)), capacity_(capacity) {}
@@ -138,9 +152,7 @@ void JitArena::publish_batch(std::span<const std::span<const std::uint32_t>> blo
     for (std::size_t i = 0; i < blocks.size(); ++i) entries[i] = batch[i].entry;
 }
 
-void JitArena::stage(std::span<Publication> blocks, const Planner& plan) {
-    if (blocks.empty()) return;
-    std::lock_guard lock(mutex_);
+std::size_t JitArena::place(std::span<Publication> blocks) {
     const auto align = [](std::size_t at) { return (at + 15) & ~std::size_t{15}; };
     auto end = used();
     std::vector<host::GuardFaultSite> sites; // by their offsets in this arena
@@ -153,21 +165,43 @@ void JitArena::stage(std::span<Publication> blocks, const Planner& plan) {
         const auto start = static_cast<std::uint32_t>(offset);
         for (const auto [at, slow] : block.faults) sites.push_back({start + at, start + slow});
     }
-    if (!sites.empty()) {
-        if (!host::add_slab(reinterpret_cast<std::uintptr_t>(base_), capacity_, sites))
-            throw std::runtime_error("JIT fault site registration");
-        guarded_ = true;
-    }
+    add_faults(sites);
+    return end;
+}
+
+void JitArena::add_faults(std::span<const host::GuardFaultSite> sites) {
+    if (sites.empty()) return;
+    if (!host::add_slab(reinterpret_cast<std::uintptr_t>(base_), capacity_, sites))
+        throw std::runtime_error("JIT fault site registration");
+    guarded_ = true;
+}
+
+void JitArena::stage(std::span<Publication> blocks, const Planner& plan) {
+    if (blocks.empty()) return;
+    std::lock_guard lock(mutex_);
+    const auto end = place(blocks);
     const auto patches = plan ? plan() : std::span<const Patch>{};
-    // No calls to guest code, allocation or throwing operations while writable.
-    pthread_jit_write_protect_np(0);
-    for (const auto& block : blocks)
-        std::memcpy(const_cast<void*>(block.entry),block.code.data(),block.code.size());
-    for (const auto& patch : patches)
-        std::atomic_ref(*static_cast<std::uint32_t*>(patch.site)).store(patch.word, std::memory_order_relaxed);
-    pthread_jit_write_protect_np(1);
+    write_code(blocks, patches);
     invalidate(patches, {base_ + sealed_, end - sealed_});
     used_.store(end, std::memory_order_relaxed);
+}
+
+std::function<void()> JitArena::stage_apart(std::span<Publication> blocks, const Planner& plan, std::vector<Patch>& elsewhere) {
+    seal();
+    std::lock_guard lock(mutex_);
+    const auto end = place(blocks);
+    const std::span range{base_ + used(), end - used()};
+    std::vector<Patch> inside;
+    for (const auto& patch : plan()) {
+        const auto* site = static_cast<std::byte*>(patch.site);
+        (site >= range.data() && site < range.data() + range.size() ? inside : elsewhere).push_back(patch);
+    }
+    used_.store(end, std::memory_order_relaxed);
+    sealed_ = end;
+    return [range, copied = std::vector(blocks.begin(), blocks.end()), inside = std::move(inside)] {
+        write_code(copied, inside);
+        sys_icache_invalidate(range.data(), range.size());
+    };
 }
 
 void JitArena::seal() noexcept {
@@ -188,11 +222,49 @@ void JitArena::adopt() noexcept {
 
 void JitArena::patch_words(std::span<const Patch> patches) noexcept {
     if (patches.empty()) return;
-    pthread_jit_write_protect_np(0);
-    for (const auto& patch : patches)
-        std::atomic_ref(*static_cast<std::uint32_t*>(patch.site)).store(patch.word, std::memory_order_relaxed);
-    pthread_jit_write_protect_np(1);
+    write_code({}, patches);
     invalidate(patches);
+}
+
+struct Helpers::State {
+    std::mutex mutex;
+    std::condition_variable idle;
+    std::deque<std::function<void()>> jobs;
+    unsigned running{};
+
+    bool run_one() noexcept {
+        std::unique_lock lock(mutex);
+        if (jobs.empty()) return false;
+        const auto job = std::move(jobs.front());
+        jobs.pop_front();
+        ++running;
+        lock.unlock();
+        job();
+        lock.lock();
+        if (!--running) idle.notify_all();
+        return true;
+    }
+};
+
+Helpers::Helpers() : state_(std::make_shared<State>()) {}
+
+void Helpers::add(std::function<void()> job) {
+    {
+        std::lock_guard lock(state_->mutex);
+        state_->jobs.push_back(std::move(job));
+    }
+    // One that comes late finds no job, and nobody waits for it.
+    dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), new std::shared_ptr<State>(state_),
+                     [](void* context) {
+        const std::unique_ptr<std::shared_ptr<State>> state(static_cast<std::shared_ptr<State>*>(context));
+        (*state)->run_one();
+    });
+}
+
+void Helpers::finish() noexcept {
+    while (state_->run_one()) {}
+    std::unique_lock lock(state_->mutex);
+    state_->idle.wait(lock, [&] { return !state_->running; });
 }
 
 } // namespace transmute::win64

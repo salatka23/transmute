@@ -101,6 +101,7 @@ private:
         mutable Module module{};
         std::optional<Key> key_for(Va pc, bool ordered, std::size_t size) const;
         std::set<Key> preloaded; // one attempt per image and access mode (rva = 0)
+        std::size_t expected() const override { return owner.expected_; }
         void preload(Va pc, bool ordered, const Visitor& visit) override;
         jit::CachedBlockView lookup(Va pc, bool ordered) const override;
         bool remember(Va pc, unsigned length, std::span<const std::uint8_t> source,
@@ -118,6 +119,9 @@ private:
     void lower_pages(std::vector<PageCodeCache::Block>&& blocks);
     void add_page(const PageCodeCache::Block& block);
     jit::CachedBlockView restore(const Key& key, std::size_t* next = nullptr) const;
+    void read_early();
+    // No engine may run any more. What read_early() has left takes a lookup.
+    void finish_background() noexcept;
     // Read the file under the prefix lock unless we already have this snapshot.
     void open(int directory, std::uint64_t device);
     bool read_segments();
@@ -136,6 +140,8 @@ private:
     std::vector<std::unique_ptr<View>> views_;
     std::size_t journal_bytes_{}, journal_records_{};
     dispatch_group_s* background_; // work for the other cores. It uses segments_ and pages_.
+    std::atomic<bool> reading_early_{true};
+    std::size_t expected_{};
     std::atomic<std::size_t> page_count_{}; // of blocks offered to lower_pages()
     Records pages_;                         // what it has made of them
     bool disabled_{};

@@ -280,9 +280,47 @@ PersistentCache::PersistentCache(Files& files,const std::filesystem::path& prefi
     }
     const LockedState state(files_.state_directory());
     open(state.directory.value,state.device);
+    read_early();
+}
+
+// The first block of an image asks for all its records. With only one image in
+// the file those are all there are, so two other cores can verify them while
+// this one still loads the program. Otherwise wait for preload() to name them.
+void PersistentCache::read_early() {
+    constexpr std::size_t most = 16u << 20, lanes = 2;
+    if (segments_.empty() || snapshot_size_ > most) return;
+    const auto& image = segments_.front().runs.front();
+    std::size_t blocks = 0;
+    for (const auto& segment : segments_) {
+        if (segment.runs.size() > 1 || segment.runs[0].base != image.base || segment.runs[0].identity != image.identity) return;
+        blocks += segment.index.size();
+    }
+    expected_ = blocks;
+    struct Lane { const PersistentCache& owner; std::size_t first; };
+    for (std::size_t i = 0; i < lanes; ++i) {
+        dispatch_group_async_f(background_,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),
+                               new Lane{*this,i*Payload::group_size},[](void* context) {
+            const std::unique_ptr<const Lane> lane(static_cast<Lane*>(context));
+            for (const auto& segment : lane->owner.segments_) {
+                const auto& payload = Payload::from(segment.payload);
+                const auto end = chunks(payload.size);
+                for (auto at = lane->first; at < end; at += lanes*Payload::group_size)
+                    for (auto chunk = at; chunk < std::min(at+Payload::group_size,end); ++chunk) {
+                        if (!lane->owner.reading_early_) return;
+                        payload.verify(chunk,true);
+                    }
+            }
+        });
+    }
+}
+
+void PersistentCache::finish_background() noexcept {
+    reading_early_ = false;
+    dispatch_group_wait(background_,DISPATCH_TIME_FOREVER);
 }
 
 void PersistentCache::prepare_process_exit() noexcept {
+    finish_background();
     for (auto& view : views_) view.release();
     new Records(std::move(pages_));
     // The last engine has stopped. Leave large private payloads to _exit
@@ -294,7 +332,7 @@ void PersistentCache::prepare_process_exit() noexcept {
 }
 
 PersistentCache::~PersistentCache() {
-    dispatch_group_wait(background_,DISPATCH_TIME_FOREVER);
+    finish_background();
     dispatch_release(background_);
     clear_segments();
     std::fill_n(static_cast<volatile std::byte*>(key_.data()),key_.size(),std::byte{});
@@ -590,6 +628,8 @@ void PersistentCache::View::preload(Va pc, bool ordered, const Visitor& visit) {
                 current = chunk;
                 verified = payload.verify(chunk,true) ? (chunk+1)*chunk_size : 0;
             }
+            // The visitor starts with the metadata before the code.
+            if (entries.end()-it > 4) __builtin_prefetch(payload.data.get()+it[4].offset+it[4].source_size);
             const auto block = segment->view(*it,verified);
             if (block && !visit(image.base+it->rva,block)) return;
         }
@@ -725,7 +765,7 @@ void PersistentCache::add_page(const PageCodeCache::Block& block) {
 void PersistentCache::save() {
     for (const auto& view : views_)
         if (!view->pages.empty()) lower_pages(std::exchange(view->pages,{}));
-    dispatch_group_wait(background_,DISPATCH_TIME_FOREVER);
+    finish_background();
     if (!journal_records_) return;
     // All engines have stopped. Look at the file again under the prefix
     // lock, to keep what other processes have added since.

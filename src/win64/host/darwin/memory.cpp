@@ -133,6 +133,10 @@ struct GuardSpace {
     std::bitset<span / chunk> claimed;
     std::atomic<bool> enabled{};
     bool margins{}, low_margin{};
+    // Where aliases end. A program runs code that only uses them below 2^36,
+    // see reserve_low(). Its DLLs, heaps and stacks above that would each
+    // claim a chunk for nothing, and get a second mapping of their pages.
+    Va limit = span;
     // Shared by all images, so loading many DLLs cannot multiply read-ahead.
     unsigned prefetch_units = (1u << 20) / Memory::image_unit;
 
@@ -162,6 +166,7 @@ struct GuardSpace {
         if (blank(window, chunk + margin)) {
             claimed[0] = true;
             low_margin = true;
+            limit = chunk;
         }
     }
     ~GuardSpace() {
@@ -677,8 +682,8 @@ struct Memory::Impl {
     // the interior in one operation without faulting in its Page array.
     // Either edge can share a host page with a different allocation.
     void guard_map(Va lo, Va hi) {
-        if (!guard.enabled.load(std::memory_order_relaxed) || lo >= GuardSpace::span) return;
-        hi = std::min(hi, GuardSpace::span);
+        if (!guard.enabled.load(std::memory_order_relaxed) || lo >= guard.limit) return;
+        hi = std::min(hi, guard.limit);
         if (!guard.reserve(lo, hi)) return;
         if (lo & host_mask) {
             const auto first = lo & ~host_mask;
@@ -705,9 +710,9 @@ struct Memory::Impl {
     // At first publication every host page contains a previously missing
     // guest page, so an inaccessible run needs no replacement mapping.
     void guard_refresh(Va lo, Va hi, bool fresh = false) {
-        if (!guard.enabled.load(std::memory_order_relaxed) || lo >= GuardSpace::span) return;
+        if (!guard.enabled.load(std::memory_order_relaxed) || lo >= guard.limit) return;
         lo &= ~host_mask;
-        hi = (std::min(hi, GuardSpace::span) + host_mask) & ~host_mask;
+        hi = (std::min(hi, guard.limit) + host_mask) & ~host_mask;
         auto run = guard_alias(lo);
         for (Va a = lo + host_page; a < hi; a += host_page) {
             const auto next = guard_alias(a);
@@ -721,7 +726,7 @@ struct Memory::Impl {
     }
     void translation_changed(Va address, const Page& page) {
         if (!(page.rights & Write) || !guard.enabled.load(std::memory_order_relaxed) ||
-            address >= GuardSpace::span) return;
+            address >= guard.limit) return;
         const auto lo = address & ~host_mask;
         guard.apply(lo, lo + host_page, guard_alias(lo), false);
     }
@@ -904,8 +909,8 @@ void Memory::map_image(Va base, std::span<const std::uint8_t> rights, std::vecto
     if (lazy && placed && !(store.alias = Impl::alias(store))) lazy = false;
     if (lazy) store.pending.resize(backed.size());
     auto& guard = impl_->guard;
-    const bool guarded = guard.enabled.load(std::memory_order_relaxed) && base < GuardSpace::span &&
-                         guard.reserve(base, std::min(base + size, GuardSpace::span));
+    const bool guarded = guard.enabled.load(std::memory_order_relaxed) && base < guard.limit &&
+                         guard.reserve(base, std::min(base + size, guard.limit));
     // A data miss retires the entire guarded block, even after the slow
     // path has filled the unit. Bring in a bounded prefix of image data
     // together. Leave code to the 4 KiB translation probes and keep large
@@ -1015,8 +1020,8 @@ void Memory::unmap(Va base, std::size_t size) {
         }
     }
     if (last->second.end > end) segments.emplace(end, last->second);
-    if (impl_->guard.enabled.load(std::memory_order_relaxed) && base < GuardSpace::span)
-        impl_->guard.clear(base & ~host_mask, (std::min(end, GuardSpace::span) + host_mask) & ~host_mask);
+    if (impl_->guard.enabled.load(std::memory_order_relaxed) && base < impl_->guard.limit)
+        impl_->guard.clear(base & ~host_mask, (std::min(end, impl_->guard.limit) + host_mask) & ~host_mask);
     bool stale = false, image = false;
     for (auto it = first; it != segments.end() && it->first < end; ++it) {
         auto& store = *it->second.storage;
@@ -1065,7 +1070,7 @@ unsigned Memory::protect(Va base, std::size_t size, unsigned rights) {
     const auto& backing = *first->second.storage;
     const auto previous = backing.rights_at(base);
     auto& guard = impl_->guard;
-    const bool guarded = guard.enabled.load(std::memory_order_relaxed) && base < GuardSpace::span;
+    const bool guarded = guard.enabled.load(std::memory_order_relaxed) && base < guard.limit;
     const auto host = base & ~host_mask;
     const bool single = guarded && end <= host + host_page;
     const auto old = single ? impl_->guard_alias(host) : GuardSpace::Alias{};
@@ -1093,7 +1098,7 @@ unsigned Memory::protect(Va base, std::size_t size, unsigned rights) {
             if (alias.protection != old.protection)
                 guard.apply(host, host + host_page, alias, !old.protection || !alias.protection);
         } else if (uniform && first == last && backing.flat && !backing.view && !backing.fill &&
-                   !((base | size) & host_mask) && end <= GuardSpace::span) {
+                   !((base | size) & host_mask) && end <= guard.limit) {
             const auto visible = [](unsigned r) { return (r & (Read | Guard | WriteWatch)) == Read; };
             const auto alias = impl_->guard_alias(base);
             if (alias.protection) guard.apply(base, end, alias, !visible(previous));
@@ -1141,8 +1146,8 @@ void Memory::discard(Va base, std::size_t size, DiscardMode mode) {
     impl_->publish(store, base, base + size);
     if (mode == DiscardMode::Decommit) {
         auto& guard = impl_->guard;
-        if (guard.enabled.load(std::memory_order_relaxed) && base < GuardSpace::span)
-            guard.clear(base & ~host_mask, (std::min(base + size, GuardSpace::span) + host_mask) & ~host_mask);
+        if (guard.enabled.load(std::memory_order_relaxed) && base < guard.limit)
+            guard.clear(base & ~host_mask, (std::min(base + size, guard.limit) + host_mask) & ~host_mask);
     } else if (middle || stale) impl_->guard_refresh(base, base + size);
     impl_->invalidated(stale, false); // discard accepts only GuestAllocation
 }
@@ -1456,7 +1461,7 @@ bool Memory::guard_window_enabled() const noexcept { return impl_->guard.enabled
 std::byte* Memory::guard_base() const noexcept {
     return guard_window_enabled() ? reinterpret_cast<std::byte*>(GuardSpace::window) : nullptr;
 }
-Va Memory::guard_limit() const noexcept { return guard_window_enabled() ? GuardSpace::span : 0; }
+Va Memory::guard_limit() const noexcept { return guard_window_enabled() ? impl_->guard.limit : 0; }
 bool Memory::guard_contains(Va address, std::size_t size) const noexcept {
     if (!size || address >= GuardSpace::span || size > GuardSpace::span - address) return false;
     std::lock_guard lock(impl_->mutex);
