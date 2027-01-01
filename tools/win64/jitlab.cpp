@@ -1169,7 +1169,7 @@ enum class Entered { Standalone, Linked, Guarded, StaleSelf };
 // allows every access of the corpus. Closed, all of them fault and continue
 // where the host would send them.
 enum class Alias { None, Open, Closed };
-enum class DispatchProbe { Empty, First, Second, Service, Cached, StaleCache, Pinned, Residency };
+enum class DispatchProbe { Empty, First, Second, Service, Resume, Cached, StaleCache, Pinned, Residency };
 
 DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t> all_words,
                             bool force_checked, Entered entered = Entered::Standalone,
@@ -1393,12 +1393,21 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
         return address;
     };
 
-    if (probe == DispatchProbe::Service) {
-        native.chain.direct_limit = kGuestCodeBase;
+    const bool service = probe == DispatchProbe::Service || probe == DispatchProbe::Resume;
+    if (service) {
+        native.chain.direct_limit = continuation_pc ? continuation_pc : kGuestCodeBase;
         native.chain.service_dispatch = reinterpret_cast<jit::ServiceDispatch>(helper(
             [&](transmute::CpuState& s, transmute::GuestMemory&) {
-                service_called = s.x[2] == kGuestCodeBase;
-                s.x[0] = 0; // decline this service and leave the chain
+                service_called = s.x[2] == native.chain.direct_limit;
+                s.x[0] = 0;
+                if (probe == DispatchProbe::Resume && service_called) {
+                    // Resume at the ordinary fallthrough so the x64 interpreter
+                    // sees the same instruction stream across this host call.
+                    native.chain.direct_limit = UINT64_MAX;
+                    const auto next = jit::linked_block(all_words).code.size() + jit::guard_words;
+                    native.chain.returns[0] = {continuation_pc,reinterpret_cast<const void*>(kA64CodeVa + next * 4)};
+                    s.x[0] = 1;
+                }
             }, 1));
     }
 
@@ -1660,9 +1669,11 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
             if (end.x[r] == saved_value(r)) continue;
             throw std::runtime_error("x" + std::to_string(r) + " not preserved");
         }
+        for (unsigned v = 8; v < 16; ++v)
+            if (end.v[v][0]) throw std::runtime_error("d" + std::to_string(v) + " not preserved");
         if (end.fpcr) throw std::runtime_error("FPCR not restored");
         if (probe == DispatchProbe::Residency && !pins_observed) throw std::runtime_error("pin probe bypassed");
-        if (probe == DispatchProbe::Service && !service_called) throw std::runtime_error("service was bypassed");
+        if (service && !service_called) throw std::runtime_error("service was bypassed");
         if (chain.guard_fault != (res.guard_faults ? kGuestCodeBase : 0))
             throw std::runtime_error("a faulted access was not reported");
     } catch (const std::exception& e) {
@@ -3282,6 +3293,64 @@ bool check_emitter_sequences() {
                     ++failures;
                     std::cout << "  FAIL linked pins ordered=" << ordered << " fault=" << fault
                               << " retired=" << r.jit_retired << " " << r.detail << "\n";
+                }
+            }
+            // Exercise both orders of acquiring the banks and borrowing
+            // their registers. Poison volatile GPRs and upper halves during
+            // service reentry, then consume both banks and the flat base.
+            const auto across = [&](const char* hex, unsigned split, DispatchProbe probe = DispatchProbe::Empty,
+                                    bool exact = false, bool guard = false) {
+                CorpusCase tc;
+                tc.bytes = parse_hex_bytes(hex);
+                tc.setup = [exact](Cpu& cpu,Memory&) {
+                    if (exact) cpu.mxcsr |= 0x8000;
+                    for (unsigned g = R10; g <= R15; ++g) cpu.gpr[g] = 0x100 + g;
+                    for (unsigned h = 0; h < jit::regs::xmm_pins; ++h)
+                        for (unsigned i = 0; i < 16; ++i) cpu.xmm[h][i] = static_cast<std::uint8_t>(17 * h + i + 1);
+                };
+                const auto ops = decode_block_bytes(code,kGuestCodeBase,tc.bytes);
+                const auto head = jit::lower(std::span(ops).first(split),true,ordered,false,
+                                             guard ? jit::Guard::On : jit::Guard::Off);
+                const auto tail = jit::lower(std::span(ops).subspan(split),true,ordered);
+                const auto r = run_differential(tc,head,false,Entered::Linked,guard ? Alias::Open : Alias::None,
+                                                32,probe != DispatchProbe::Resume,probe,tail,ops[split].rip);
+                ++tests;
+                if (r.status != ExecStatus::Pass || r.jit_retired != ops.size() || r.blocks_entered != 2) {
+                    ++failures;
+                    std::cout << "  FAIL bank transition " << hex << " ordered=" << ordered
+                              << " retired=" << r.jit_retired << " " << r.detail << "\n";
+                }
+            };
+            across("4901c2 4901c3 4901c4 4901c5 4901c6 4901c7 660ffec1 0fa2 f3480fb8c0 488b1e",7);
+            across("0fa2 488b1e 4901c2 660ffec1 488b0e",2);
+            across("660ffec1 660ffefa 660f3a62d300 488b0e",2); // PCMPISTRM writes XMM0
+            across("660ffec1 c5fc77 488b0e",1); // VZEROALL
+            across("660ffec1 4901c7 ba01000000 48f7f1 488b0e",2); // full 128-bit DIV
+            across("4901c6 4901c7 f20f58c1 488b0e",2,DispatchProbe::Empty,true);
+            across("4901c6 660ffec1 488b0e 4d01f7 660ffed0",2,DispatchProbe::Resume);
+            if (!ordered) across("4989f7 498b07 498b5f08 498b4f10",3,DispatchProbe::Empty,false,true);
+            if (jit::link_options().traces) {
+                for (const char* hex : {"4883f903 7403 488b06","4883f903 7407 0fb6c2 480fbecb 0f94c2"}) {
+                    CorpusCase trace;
+                    trace.bytes = parse_hex_bytes(hex);
+                    const auto ops = decode_block_bytes(code,kGuestCodeBase,trace.bytes);
+                    auto words = jit::lower(ops,true,ordered);
+                    const auto skipped = ops.size() == 3 ? 1u : 2u;
+                    for (const bool skip : {false,true}) {
+                        trace.setup = [skip](Cpu& cpu,Memory&) {
+                            cpu.gpr[Rcx] = skip ? 3 : 5;
+                            if (skip) cpu.gpr[Rsi] = 0; // the untaken load must not fault
+                        };
+                        const auto r = run_differential(trace,words,false,Entered::Linked);
+                        ++tests;
+                        if (r.status != ExecStatus::Pass || r.jit_retired != ops.size() - (skip ? skipped : 0) ||
+                            jit::linked_block(words).exits.size() != 1) {
+                            ++failures;
+                            std::cout << "  FAIL trace join " << hex << " skip=" << skip << " " << r.detail << "\n";
+                        }
+                    }
+                    words.front() &= ~jit::chain_meta_lazy_pins;
+                    if (jit::matches_link_options(words,jit::Guard::Off)) throw std::logic_error("old chain ABI accepted");
                 }
             }
             // Patch both the self edge and the fallthrough to a second

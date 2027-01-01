@@ -254,6 +254,7 @@ const void* emit_pure_call(JitArena& arena) {
     transfer_xmm(c, true, 31, 96);
     for (unsigned i = 0; i < 6; ++i) c.mov(2 + i, 9 + i);
     c.call(16);
+    c.ldp(15, 14, frame, offsetof(Frame, flat_base));
     transfer_xmm(c, false, 31, 96);
     c.ldp(12, 13, 31, 80);
     c.ldp(8, 2, 31, 64);
@@ -275,6 +276,7 @@ const void* emit_cpu_call(JitArena& arena) {
     c.mov(1, cpu);
     for (unsigned i = 0; i < 3; ++i) c.mov(2 + i, 9 + i);
     c.call(16);
+    c.ldp(15, 14, frame, offsetof(Frame, flat_base));
     load_pins(c);
     c.ldp_post(29, 30, 31, 16);
     c.ret();
@@ -325,8 +327,7 @@ const void* emit_fp_sync(JitArena& arena) {
 const void* emit_fp_inexact(JitArena& arena) {
     a64::Code c;
     c.mem(0xb9400000, 9, cpu, offsetof(Cpu, mxcsr), 4);
-    c.imm(10, 0x20);
-    c.rr(0x2a000000, 9, 9, 10);
+    c.emit(0x321b0129); // orr w9, w9, #0x20
     c.mem(0xb9000000, 9, cpu, offsetof(Cpu, mxcsr), 4);
     c.imm(9, 0x10);
     c.store(9, frame, offsetof(Frame, fp_allowed));
@@ -419,13 +420,34 @@ ChainRunner emit_chain_runner(JitArena& arena) {
                   offsetof(ChainContext, leave) == offsetof(ChainContext, hub) + 8 &&
                   offsetof(ChainContext, first_guest) == offsetof(ChainContext, first_entry) + 8);
 
-    c.stp_pre(29, 30, 31, -240);
+    // x21..x24 and v8..v15 still contain the caller's values until
+    // the first block that needs their bank. Keep the stack extent fixed
+    // so entry stubs, service calls and the common epilogue agree on SP.
+    constexpr auto high = offsetof(Frame, enter_high), vectors = offsetof(Frame, enter_vectors);
+    static_assert(vectors == high + 8);
+    const auto enter_high = c.mark();
+    c.stp(21, 22, 31, 32);
+    c.stp(23, 24, 31, 48);
+    for (unsigned g = regs::pinned_count; g < regs::chain_pins; g += 2)
+        c.ldp(regs::chain_pin(g), regs::chain_pin(g + 1), cpu, 8 * g);
+    c.store(a64::Code::zr, frame, high);
+    c.ret();
+    const auto enter_vectors = c.mark();
     transfer_xmm(c, true, 31, 112);
-    c.emit(0x910003fd);           // mov x29, sp
-    for (unsigned r = 19; r < 29; r += 2) c.stp(r, r + 1, 31, 16 + 8 * static_cast<int>(r - 19));
     c.emit(0xd53b4409);           // mrs x9, fpcr
     c.emit(0xd53b442a);           // mrs x10, fpsr
     c.stp(9, 10, 31, 96);
+    sync_fp(c);
+    transfer_xmm(c, false, cpu, offsetof(Cpu, xmm));
+    c.store(a64::Code::zr, frame, vectors);
+    c.ret();
+
+    const auto start = c.mark();
+    c.stp_pre(29, 30, 31, -static_cast<int>(regs::runner_bytes));
+    c.emit(0x910003fd);           // mov x29, sp
+    c.stp(19, 20, 31, 16);
+    c.stp(25, 26, 31, 64);
+    c.stp(27, 28, 31, 80);
     c.mov(cpu, 0);
     c.mov(frame, 1);
     const auto hub_address = c.mark();
@@ -433,13 +455,20 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     const auto leave_address = c.mark();
     c.adr(10, 0);
     c.stp(9, 10, frame, chain(offsetof(ChainContext, hub)));
-    sync_fp(c);
+    const auto load_state = [&] {
+        c.adr(9, 0);
+        c.fix19(c.mark() - 1, enter_high);
+        c.adr(10, 0);
+        c.fix19(c.mark() - 1, enter_vectors);
+        c.stp(9, 10, frame, high);
+        c.ldp(15, 14, frame, offsetof(Frame, flat_base));
+        load_pins(c);
+    };
+    load_state();
     c.load(budget, frame, chain(offsetof(ChainContext, budget)));
     c.load(16, frame, chain(offsetof(ChainContext, first_entry)));
     c.load(10, frame, chain(offsetof(ChainContext, first_guest)));
     c.stp(10, budget, frame, chain(guest_at));
-    load_pins(c, regs::chain_pins);
-    transfer_xmm(c, false, cpu, offsetof(Cpu, xmm));
     c.br(16);
 
     // The host LR is on the stack. Use x30 for the first key so even
@@ -447,8 +476,7 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     const auto hub = c.mark();
     c.fix19(hub_address, hub); // the ADR field counts words like a B.cond
     std::vector<std::size_t> exits;
-    c.load(11, cpu, offsetof(Cpu, rip));
-    c.load(9, cpu, offsetof(Cpu, rflags));
+    c.ldp(11, 9, cpu, offsetof(Cpu, rip));
     const auto trap_flag = c.tbnz(9, 8);
     c.rr(0x4a400000 | (11u << 10), 9, 11, 11); // eor x9, x11, x11, lsr #11
     c.load(10, frame, chain(offsetof(ChainContext, table)));
@@ -461,20 +489,20 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     const auto second_way = c.cbnz(0);
     const auto hit = c.mark();
     c.extract(0, 30, 1, link_guest_bit);
-    c.ldp(14, 15, frame, chain(guest_at));
-    c.rr(0x2a000000, 30, 0, 14);
+    c.ldp(1, 17, frame, chain(guest_at));
+    c.rr(0x2a000000, 30, 0, 1);
     const auto counted = c.cbnz(30);
     c.br(16);
 
     // Close the subtotal of the previous block's kind and start the next one.
     c.fix19(counted, c.mark());
-    const auto image = c.cbz(14);
+    const auto image = c.cbz(1);
     const auto subtotal = [&] {
-        c.lsr(15, 15, regs::budget_shift);
+        c.lsr(17, 17, regs::budget_shift);
         c.lsr(9, budget, regs::budget_shift);
-        c.rr(0x4b000000, 15, 15, 9);
+        c.rr(0x4b000000, 17, 17, 9);
         c.load(9, frame, chain(offsetof(ChainContext, guest_insns)));
-        c.add(9, 9, 15);
+        c.add(9, 9, 17);
         c.store(9, frame, chain(offsetof(ChainContext, guest_insns)));
     };
     subtotal();
@@ -483,18 +511,30 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     c.br(16);
 
     const auto settle = [&] {
-        c.load(9, frame, offsetof(Frame, state.tag));
+        static_assert(offsetof(Frame, state) == offsetof(Frame, settle) + 8);
+        c.ldp(16, 9, frame, offsetof(Frame, settle));
         const auto settled = c.cbz(9);
         c.mov(0, frame);
         c.mov(1, cpu);
-        c.load(16, frame, offsetof(Frame, settle));
         c.call(16);
         c.fix19(settled, c.mark());
     };
-    const auto restore_fp = [&] {
+    const auto store_state = [&] {
+        store_pins(c);
+        c.ldp(16, 17, frame, high);
+        const auto no_high = c.cbnz(16);
+        for (unsigned g = regs::pinned_count; g < regs::chain_pins; g += 2)
+            c.stp(regs::chain_pin(g), regs::chain_pin(g + 1), cpu, 8 * g);
+        c.ldp(21, 22, 31, 32);
+        c.ldp(23, 24, 31, 48);
+        c.fix19(no_high, c.mark());
+        const auto no_vectors = c.cbnz(17);
+        transfer_xmm(c, true, cpu, offsetof(Cpu, xmm));
+        transfer_xmm(c, false, 31, 112);
         c.ldp(9, 10, 31, 96);
         c.emit(0xd51b4409); // msr fpcr, x9
         c.emit(0xd51b442a); // msr fpsr, x10
+        c.fix19(no_vectors, c.mark());
     };
 
     // The second way is one table stride past x10. On a hit promote it
@@ -514,6 +554,7 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     c.stp(14, 15, 10, 0);
     c.mov(30, 14);
     c.mov(16, 15);
+    c.ldp(15, 14, frame, offsetof(Frame, flat_base));
     c.fix26(c.b(), hit);
 
     // The other ways of set i start at table + 2 * stride + 8 * 16 * i, and
@@ -541,6 +582,7 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     c.stp(0, 1, 10, 0);
     c.mov(30, 0);
     c.mov(16, 1);
+    c.ldp(15, 14, frame, offsetof(Frame, flat_base));
     c.fix26(c.b(), hit);
 
     // The table never holds a service. Check only misses so ordinary
@@ -553,31 +595,26 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     exits.push_back(c.cbz(16));
     c.lsr(9, budget, regs::budget_shift);
     exits.push_back(c.cbz(9));
-    store_pins(c, regs::chain_pins);
-    transfer_xmm(c, true, cpu, offsetof(Cpu, xmm));
+    store_state();
     c.store(budget, frame, chain(offsetof(ChainContext, budget)));
     settle();
-    restore_fp();
     c.load(0, frame, chain(offsetof(ChainContext, service_ctx)));
     c.mov(1, cpu);
     c.load(2, cpu, offsetof(Cpu, rip));
     c.load(16, frame, chain(offsetof(ChainContext, service_dispatch)));
     c.call(16);
     const auto declined = c.cbz(0);
-    sync_fp(c);
-    load_pins(c, regs::chain_pins);
-    transfer_xmm(c, false, cpu, offsetof(Cpu, xmm));
+    load_state();
 
     // A service has already popped the guest stack. Consume the matching
     // CALL prediction just like RET, without popping RSP a second time.
     // A tail call or overwritten return address can miss, so use the hub
     // then. Never start another service without a guest instruction.
-    c.load(11, cpu, offsetof(Cpu, rip));
+    c.ldp(11, 10, cpu, offsetof(Cpu, rip));
     c.load(9, frame, chain(offsetof(ChainContext, direct_limit)));
     c.rr(0x6b000000, a64::Code::zr, 11, 9);
     exits.push_back(c.b_cond(2)); // HS
-    c.load(9, cpu, offsetof(Cpu, rflags));
-    const auto service_trap = c.tbnz(9, 8);
+    const auto service_trap = c.tbnz(10, 8);
     c.mem(0x39400000, 9, frame, chain(offsetof(ChainContext, return_top)), 1);
     c.add(16, frame, 9);
     c.ldp(10, 30, 16, static_cast<int>(chain(offsetof(ChainContext, returns))));
@@ -593,21 +630,20 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     c.fix14(trap_flag, c.mark());
     c.fix14(service_trap, c.mark());
     c.fix19(leave_address, c.mark());
-    store_pins(c, regs::chain_pins);
-    transfer_xmm(c, true, cpu, offsetof(Cpu, xmm));
+    store_state();
     c.fix19(declined, c.mark()); // pins are already in Cpu, x2..x8 are dead
-    c.ldp(14, 15, frame, chain(guest_at));
-    const auto in_image = c.cbz(14);
+    c.ldp(1, 17, frame, chain(guest_at));
+    const auto in_image = c.cbz(1);
     subtotal();
     c.fix19(in_image, c.mark());
     c.store(budget, frame, chain(offsetof(ChainContext, budget)));
     settle();
-    restore_fp();
-    for (unsigned r = 19; r < 29; r += 2) c.ldp(r, r + 1, 31, 16 + 8 * static_cast<int>(r - 19));
-    transfer_xmm(c, false, 31, 112);
-    c.ldp_post(29, 30, 31, 240);
+    c.ldp(19, 20, 31, 16);
+    c.ldp(25, 26, 31, 64);
+    c.ldp(27, 28, 31, 80);
+    c.ldp_post(29, 30, 31, regs::runner_bytes);
     c.ret();
-    return std::bit_cast<ChainRunner>(arena.publish(c.words));
+    return std::bit_cast<ChainRunner>(static_cast<const std::uint32_t*>(arena.publish(c.words)) + start);
 }
 
 } // namespace

@@ -12,7 +12,7 @@ namespace transmute::win64::jit::regs {
 //   x2..x8       RAX RCX RDX RBX RSP RBP RSI
 //   x9..x11      scratch. The memory trampolines preserve x2..x15.
 //   x12, x13     R14, R15
-//   x14, x15     spare and flat base
+//   x14, x15     flat table (borrowable) and flat base at every link
 //   x16, x17, x30  scratch that every trampoline may change
 //   x18, x29     never touched
 //   x19          Cpu*
@@ -23,8 +23,10 @@ namespace transmute::win64::jit::regs {
 //
 // The first ten pins also form the ABI of the fixed-register integer and
 // NEON emitters and the Cpu helper trampoline. Linked entries and exits
-// extend it to all sixteen. A block borrowing an extension register must
-// synchronize its Cpu slot before use and reload it on every outgoing edge.
+// extend it to all sixteen on first use. Blocks borrowing high registers
+// without using those guest GPRs preserve the incoming bank on the stack.
+// Frame::enter_high and enter_vectors are null once their bank is live.
+inline constexpr std::uint32_t borrowed_at = 240, runner_bytes = borrowed_at + 48;
 inline constexpr std::uint32_t cpu = 19, frame = 20, budget = 28;
 inline constexpr std::uint32_t pinned_count = 10;
 inline constexpr std::uint32_t caller_saved_pins = 7; // the first ones, x2..x8

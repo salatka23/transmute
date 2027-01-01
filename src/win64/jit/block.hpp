@@ -123,6 +123,11 @@ struct Frame {
     };
     std::array<StatusPair,2> status{};
 
+    // Inside a native chain a non-null entry acquires the corresponding
+    // register bank on first use. While null the pins are live across links.
+    const void* enter_high{};
+    const void* enter_vectors{};
+
     // Only the two operand operations below can retain a lock. All
     // other helpers must go through ordinary() to allow VM reentry.
     void reset_fast_io() noexcept;
@@ -162,7 +167,8 @@ inline constexpr std::uint32_t chain_meta_guard_shift = 3u; // two bits, a Guard
 inline constexpr std::uint32_t chain_meta_traces = 32u;
 // Do not dispatch persistent blocks compiled for the ten-pin ABI.
 inline constexpr std::uint32_t chain_meta_extended_pins = 64u;
-inline constexpr std::uint32_t chain_meta_options = 127u;
+inline constexpr std::uint32_t chain_meta_lazy_pins = 128u;
+inline constexpr std::uint32_t chain_meta_options = 255u;
 inline constexpr std::uint32_t chain_meta_exit_shift = 8u; // eight bits, the number of direct exits
 
 // Linked code with plain accesses may use guest memory without a look at the
@@ -186,7 +192,8 @@ struct LinkOptions {
     bool returns{true};     // RET takes the host address that the matching CALL left
     bool traces{true};      // blocks go on after a forward JMP or Jcc, see continues()
     std::uint32_t meta() const {
-        return chain_meta_extended_pins | (direct ? chain_meta_direct : 0u) | (site_lookup ? chain_meta_site_lookup : 0u) |
+        return chain_meta_extended_pins | chain_meta_lazy_pins |
+               (direct ? chain_meta_direct : 0u) | (site_lookup ? chain_meta_site_lookup : 0u) |
                (returns ? chain_meta_returns : 0u) | (traces ? chain_meta_traces : 0u);
     }
 };
