@@ -120,17 +120,6 @@ ssize_t read_retry(int fd, void* data, std::size_t bytes) {
     return n;
 }
 
-void read_exact(int fd, void* data, std::size_t length) {
-    auto* out = static_cast<std::byte*>(data);
-    while (length) {
-        const auto count = read_retry(fd, out, length);
-        if (count < 0) fail("read child environment");
-        if (!count) throw FileError(13, "truncated child environment");
-        out += count;
-        length -= count;
-    }
-}
-
 bool write_exact(int fd, const void* data, std::size_t length) {
     auto* bytes = static_cast<const std::byte*>(data);
     while (length) {
@@ -325,24 +314,52 @@ std::optional<std::u16string> inherited_environment() {
     struct stat status{};
     if (fstat(input.value, &status) || !S_ISFIFO(status.st_mode))
         throw FileError(6, "missing child environment descriptor");
+    // The launch record is length-prefixed. Buffer small consecutive fields
+    // without waiting for pipe EOF or buffering large handle payloads twice.
+    std::array<std::byte,4096> buffer;
+    std::size_t pos = 0, end = 0;
+    auto take = [&](void* dst, std::size_t length) {
+        auto* out = static_cast<std::byte*>(dst);
+        while (length) {
+            if (pos == end) {
+                const bool direct = length >= buffer.size();
+                const auto n = direct ? read_retry(input.value,out,length)
+                                      : read_retry(input.value,buffer.data(),buffer.size());
+                if (n < 0) fail("read child environment");
+                if (!n) throw FileError(13, "truncated child environment");
+                if (direct) {
+                    out += n;
+                    length -= n;
+                    continue;
+                }
+                pos = 0;
+                end = static_cast<std::size_t>(n);
+            }
+            const auto n = std::min(length,end-pos);
+            std::memcpy(out,buffer.data()+pos,n);
+            pos += n;
+            out += n;
+            length -= n;
+        }
+    };
     LaunchInfo info{};
-    read_exact(input.value, &info, sizeof(info));
+    take(&info, sizeof(info));
     if (info.guest_id <= 2 || info.guest_id >= UINT32_MAX-1 || !info.parent_id || info.parent_id >= info.guest_id ||
         info.units < 2 || info.units > Environment::max_block_units ||
         info.title_units > 32767 || info.desktop_units > 32767 || info.runtime_bytes > 65535 || info.handles > 65536)
         throw FileError(13, "invalid guest launch information");
     std::u16string block(info.units, 0);
-    read_exact(input.value, block.data(), block.size() * sizeof(char16_t));
+    take(block.data(), block.size() * sizeof(char16_t));
     auto& startup = own_startup.emplace(StartupFields{info.startup,std::u16string(info.title_units,0),
                                                       std::u16string(info.desktop_units,0)});
     for (auto* text : {&startup.title,&startup.desktop})
-        read_exact(input.value,text->data(),text->size()*sizeof(char16_t));
+        take(text->data(),text->size()*sizeof(char16_t));
     startup.standard = info.standard;
     startup.runtime_data.resize(info.runtime_bytes);
-    read_exact(input.value,startup.runtime_data.data(),info.runtime_bytes);
+    take(startup.runtime_data.data(),info.runtime_bytes);
     for (auto count = info.handles; count; --count) {
         HandleInfo head{};
-        read_exact(input.value,&head,sizeof head);
+        take(&head,sizeof head);
         if (head.bytes > 1u << 20 || head.descriptors > most_descriptors) throw FileError(13,"invalid inherited handle");
         auto& item = own_handles.emplace_back();
         item.token = head.token;
@@ -350,10 +367,10 @@ std::optional<std::u16string> inherited_environment() {
         item.handle.access = head.access;
         item.handle.flags = head.flags;
         item.handle.data.resize(head.bytes);
-        read_exact(input.value,item.handle.data.data(),head.bytes);
+        take(item.handle.data.data(),head.bytes);
         for (auto left = head.descriptors; left; --left) {
             int fd{};
-            read_exact(input.value,&fd,sizeof fd);
+            take(&fd,sizeof fd);
             if (fd <= link_fd || fcntl(fd,F_SETFD,FD_CLOEXEC) < 0) throw FileError(13,"invalid inherited descriptor");
             item.handle.fds.add(fd);
         }
@@ -776,9 +793,14 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
                                     std::vector<Inherited> handles) {
     check_process_limit();
     const auto& host = runner_path();
-    auto executable = duplicate(image.descriptor());
+    std::vector<Fd> sources;
+    auto above_targets = [&](int fd) -> int {
+        if (fd > link_fd) return fd;
+        return sources.emplace_back(duplicate(fd)).value;
+    };
+    const int executable_fd = above_targets(image.descriptor());
     std::array<char, MAXPATHLEN> path{};
-    if (fcntl(executable.value, F_GETPATH, path.data())) fail("child image path");
+    if (fcntl(executable_fd, F_GETPATH, path.data())) fail("child image path");
 
     // Spawn only this executable. No shell, PATH search, arbitrary dylib
     // environment or unrelated open descriptors are inherited. The time zone
@@ -800,32 +822,28 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     for (auto& setting : settings) env.push_back(setting.data());
     env.push_back(nullptr);
     auto status = private_pipe();
-    auto report = duplicate(status[1].value);
     auto channel = private_pipe();
-    auto input = duplicate(channel[0].value);
-    auto ids = duplicate(identifiers);
     SpawnActions launch;
     if (auto err = posix_spawnattr_setflags(&launch.attributes, POSIX_SPAWN_CLOEXEC_DEFAULT))
         fail("close unrelated descriptors", err);
-    std::size_t extra_fds = 3;
+    std::size_t extra_fds = 8;
     std::size_t passed_bytes = 0;
     for (const auto& item : handles) {
         extra_fds += item.handle.fds.size();
         passed_bytes += sizeof(HandleInfo) + item.handle.data.size() + item.handle.fds.size() * sizeof(int);
     }
-    std::vector<Fd> sources;
     sources.reserve(extra_fds);
     for (int i = 0; i < 3; ++i) {
         const auto& redirect = redirects[i];
         const int from = redirect.pipe ? redirect.pipe->fd_
             : redirect.file ? redirect.file->descriptor() : redirect.standard;
         if (from < 0) launch.redirect(-1, i);
-        else launch.redirect(sources.emplace_back(duplicate(from)).value, i);
+        else launch.redirect(above_targets(from), i);
     }
-    launch.redirect(report.value, status_fd);
-    launch.redirect(executable.value, image_fd);
-    launch.redirect(input.value, environment_fd);
-    launch.redirect(ids.value, identifiers_fd);
+    launch.redirect(above_targets(status[1].value), status_fd);
+    launch.redirect(executable_fd, image_fd);
+    launch.redirect(above_targets(channel[0].value), environment_fd);
+    launch.redirect(above_targets(identifiers), identifiers_fd);
     int ends[2];
     if (socketpair(AF_UNIX,SOCK_STREAM,0,ends)) fail("child link");
     Fd near(ends[0]), far(ends[1]);
@@ -833,8 +851,7 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     for (const int end : ends)
         if (fcntl(end,F_SETFD,FD_CLOEXEC) < 0 || setsockopt(end,SOL_SOCKET,SO_NOSIGPIPE,&quiet,sizeof quiet))
             fail("configure child link");
-    auto link = duplicate(far.value);
-    launch.redirect(link.value,link_fd);
+    launch.redirect(above_targets(far.value),link_fd);
     // Descriptors of inherited handles keep their numbers.
     std::vector<std::uint8_t> passed;
     passed.reserve(passed_bytes);
@@ -1035,14 +1052,14 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     child->started_ = !suspended;
     child->id_ = guest_id;
     child->host_pid_ = static_cast<std::uint32_t>(pid);
-    close(report.release());
+    sources.clear();
     close(status[1].release());
 
     // Pass a snapshot on an anonymous private fd. Guest PATH and other
     // variables must never influence Darwin startup or appear in argv. It is
     // complete before CreateProcess returns: this process may end right then.
     {
-        for (auto* end : {&input,&channel[0]}) close(end->release()); // so that a dead child ends the write
+        close(channel[0].release()); // so that a dead child ends the write
         const LaunchInfo info{guest_id,guest_process_id(),static_cast<std::uint32_t>(environment.size()),suspended,
                               place ? static_cast<int>(place.index) : -1,startup.values,startup.standard,
                               static_cast<std::uint32_t>(startup.title.size()),

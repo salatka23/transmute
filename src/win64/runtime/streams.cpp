@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <climits>
 #include <condition_variable>
 #include <cstring>
@@ -29,6 +30,64 @@ constexpr unsigned read_access = 0x80000000u, write_access = 0x40000000u, append
 constexpr unsigned read_only = 1, directory_attribute = 0x10;
 constexpr unsigned permission_read = 0x100, permission_write = 0x80;
 constexpr std::size_t buffer_size = 16384, max_field = 1u << 20;
+
+inline std::uint64_t swar_has_zero(std::uint64_t w) noexcept {
+    return (w - 0x0101010101010101ull) & ~w & 0x8080808080808080ull;
+}
+
+inline std::uint64_t swar_has_byte(std::uint64_t w, unsigned char b) noexcept {
+    return swar_has_zero(w ^ (0x0101010101010101ull * b));
+}
+
+// Single-pass NUL scan + copy (+ optional LF->CRLF translation) directly into a
+// Stream's private buffer. Returns 0 on NUL, 1 when max_src is exhausted without
+// NUL, or -1 if dst_end would be exceeded (caller leaves s->used untouched).
+inline int copy_cstr_segment(const char* src, std::size_t max_src, char*& dst,
+                             char* dst_end, bool text, std::size_t& out_len) noexcept {
+    std::size_t i = 0;
+    while (i + 8 <= max_src && dst_end - dst >= 8) {
+        std::uint64_t w;
+        std::memcpy(&w, src + i, sizeof(w));
+        const std::uint64_t m = swar_has_zero(w) | (text ? swar_has_byte(w, '\n') : 0);
+        if (!m) {
+            std::memcpy(dst, &w, sizeof(w));
+            dst += 8;
+            i += 8;
+            continue;
+        }
+        const auto k = static_cast<std::size_t>(std::countr_zero(m)) >> 3;
+        if (k) {
+            std::memcpy(dst, src + i, k);
+            dst += k;
+            i += k;
+        }
+        if (!src[i]) {
+            out_len += i;
+            return 0;
+        }
+        if (dst_end - dst < 2) return -1;
+        *dst++ = '\r';
+        *dst++ = '\n';
+        ++i;
+    }
+    for (; i < max_src; ++i) {
+        const char ch = src[i];
+        if (!ch) {
+            out_len += i;
+            return 0;
+        }
+        if (text && ch == '\n') {
+            if (dst_end - dst < 2) return -1;
+            *dst++ = '\r';
+            *dst++ = '\n';
+        } else {
+            if (dst >= dst_end) return -1;
+            *dst++ = ch;
+        }
+    }
+    out_len += i;
+    return 1;
+}
 
 // Keep guest pointers local to the copy. Neither the file backend nor a
 // blocking pipe operation may retain one while the guest can remap pages.
@@ -1100,34 +1159,29 @@ struct Streams::Impl {
         }
         if (!address) return std::nullopt;
         const std::size_t avail = s->capacity - s->used;
-        if (avail <= 2) return std::nullopt;
+        const std::size_t extra = suffix ? (s->text && delimiter == '\n' ? 2u : 1u) : 0u;
+        if (avail <= extra) return std::nullopt;
         const std::size_t page_left = page_size - static_cast<std::size_t>(address % page_size);
-        const std::size_t first_len = std::min(avail - 1,page_left);
+        const std::size_t first_len = std::min(avail - extra,page_left);
         const auto* p = reinterpret_cast<const char*>(direct_span(c.memory,address,first_len,fast_read));
         if (!p) return std::nullopt;
-        const auto* end = static_cast<const char*>(std::memchr(p,0,first_len));
-        if (end) {
-            const auto length = static_cast<std::size_t>(end - p);
-            if (!append_fast(*s,{p,length},suffix,delimiter)) return std::nullopt;
-            return name == "fputs" ? 0 : length + suffix;
+        char* dst = s->storage.get() + s->used;
+        char* const dst_end = s->storage.get() + s->capacity - 1 - extra;
+        std::size_t total_len = 0;
+        int status = copy_cstr_segment(p,first_len,dst,dst_end,s->text,total_len);
+        if (status == 1 && first_len == page_left) {
+            const std::size_t second_len = std::min<std::size_t>(static_cast<std::size_t>(dst_end - dst) + 1,page_size);
+            if (const auto* p2 = reinterpret_cast<const char*>(direct_span(c.memory,address + first_len,second_len,fast_read)))
+                status = copy_cstr_segment(p2,second_len,dst,dst_end,s->text,total_len);
         }
-        // Handle strings crossing into one adjacent readable page without falling back.
-        if (first_len == page_left && first_len + 1 < avail) {
-            const std::size_t second_len = std::min<std::size_t>(avail - 1 - first_len,page_size);
-            const auto* p2 = reinterpret_cast<const char*>(direct_span(c.memory,address + first_len,second_len,fast_read));
-            if (p2) {
-                if (const auto* end2 = static_cast<const char*>(std::memchr(p2,0,second_len))) {
-                    const auto length2 = static_cast<std::size_t>(end2 - p2);
-                    const auto total = first_len + length2;
-                    // Contiguous in flat guest memory when p2 == p + first_len.
-                    if (p2 == p + first_len) {
-                        if (!append_fast(*s,{p,total},suffix,delimiter)) return std::nullopt;
-                        return name == "fputs" ? 0 : total + suffix;
-                    }
-                }
-            }
+        if (status != 0) return std::nullopt;
+        if (suffix) {
+            if (s->text && delimiter == '\n') *dst++ = '\r';
+            *dst++ = delimiter;
         }
-        return std::nullopt;
+        s->used = static_cast<std::size_t>(dst - s->storage.get());
+        s->can_push = false;
+        return name == "fputs" ? 0 : total_len + suffix;
     }
 
     std::optional<Va> buffered_fwrite(Call& c) {
@@ -1139,6 +1193,24 @@ struct Streams::Impl {
         if (!can_fast_write(s)) return std::nullopt;
         const auto* p = reinterpret_cast<const char*>(direct_span(c.memory,ptr,size,fast_read));
         if (!p || !append_fast(*s,{p,static_cast<std::size_t>(size)})) return std::nullopt;
+        return count;
+    }
+
+    std::optional<Va> buffered_fread(Call& c) {
+        const auto ptr = c.arg(0), width = c.arg(1), count = c.arg(2);
+        if (!ptr || !width || !count || count > (UINT64_MAX - ptr) / width) return std::nullopt;
+        const auto size = width * count;
+        auto* s = find(c.arg(3));
+        if (!s || s->active != Stream::Idle || !s->started || s->published ||
+            !s->stream_read || !s->readable || !s->reading ||
+            s->text || s->unicode || s->buffer || s->queued || s->pushed != -1 || s->eof ||
+            !s->storage || (!s->file && size > buffer_size) || s->consumed > s->used || s->used - s->consumed < size)
+            return std::nullopt;
+        auto* dst = direct_span(c.memory,ptr,size,fast_write);
+        if (!dst) return std::nullopt;
+        std::memcpy(dst,s->storage.get() + s->consumed,static_cast<std::size_t>(size));
+        s->consumed += static_cast<std::size_t>(size);
+        s->can_push = true;
         return count;
     }
 
@@ -1154,19 +1226,48 @@ struct Streams::Impl {
         const char* p = s->storage.get() + s->consumed;
         const std::size_t limit = static_cast<std::size_t>(cap - 1);
         const std::size_t avail = std::min(limit,s->used - s->consumed);
-        const auto* nl = static_cast<const char*>(std::memchr(p,'\n',avail));
-        if (!nl && avail < limit) return std::nullopt; // need refill or EOF check
-        const std::size_t raw_len = nl ? static_cast<std::size_t>(nl - p) + 1 : avail;
-        std::size_t out_len = raw_len;
+        std::size_t raw_len = 0, out_len = 0;
         bool crlf = false;
-        if (s->text) {
-            const auto* cr = static_cast<const char*>(std::memchr(p,'\r',raw_len));
-            if (cr) {
-                if (!nl || cr != p + raw_len - 2) return std::nullopt;
-                crlf = true;
-                out_len = raw_len - 1;
+        if (!s->text) {
+            const auto* nl = static_cast<const char*>(std::memchr(p,'\n',avail));
+            if (!nl && avail < limit) return std::nullopt; // need refill or EOF check
+            raw_len = out_len = nl ? static_cast<std::size_t>(nl - p) + 1 : avail;
+        } else {
+            // Single-pass scan for LF, CR, or Ctrl-Z instead of 3 memchr passes.
+            std::size_t pos = 0;
+            bool hit = false;
+            while (pos + 8 <= avail) {
+                std::uint64_t w;
+                std::memcpy(&w,p + pos,sizeof(w));
+                const std::uint64_t m = swar_has_byte(w,'\n') | swar_has_byte(w,'\r') | swar_has_byte(w,0x1a);
+                if (m) {
+                    pos += static_cast<std::size_t>(std::countr_zero(m)) >> 3;
+                    hit = true;
+                    break;
+                }
+                pos += 8;
             }
-            if (std::memchr(p,0x1a,crlf ? raw_len - 2 : raw_len)) return std::nullopt;
+            if (!hit) {
+                for (; pos < avail; ++pos) {
+                    const char ch = p[pos];
+                    if (ch == '\n' || ch == '\r' || ch == 0x1a) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (!hit) {
+                if (avail < limit) return std::nullopt;
+                raw_len = out_len = avail;
+            } else if (p[pos] == '\n') {
+                raw_len = out_len = pos + 1;
+            } else if (p[pos] == '\r' && pos + 1 < avail && p[pos + 1] == '\n') {
+                crlf = true;
+                raw_len = pos + 2;
+                out_len = pos + 1;
+            } else {
+                return std::nullopt;
+            }
         }
         auto* dst = reinterpret_cast<char*>(direct_span(c.memory,out,out_len + 1,fast_write));
         if (!dst) return std::nullopt;
@@ -1931,23 +2032,26 @@ bool Streams::supports(std::string_view name) {
 
 bool Streams::supports_leaf(std::string_view name) {
     static constexpr std::string_view names[]{
-        "fgetc", "getc", "fputc", "putc", "fread", "fwrite", "fgets", "fputs", "ungetc", "fflush",
-        "feof", "ferror", "fprintf", "printf", "puts", "_read", "_write", "_errno",
-        "lstrlenA", "lstrlenW", "wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW",
-        "CharUpperA", "strcpy", "strncat", "__sys_nerr", "__sys_errlist",
-        "strerror", "strerror_s", "_wcserror", "_wcserror_s",
-        "__doserrno", "_get_doserrno", "_set_doserrno",
-        "_access", "_waccess", "_access_s", "_waccess_s", "_mkdir", "_wmkdir", "_rmdir", "_wrmdir",
-        "_chdir", "_wchdir", "_chmod", "_wchmod", "fopen_s", "_wfopen_s", "_fsopen", "_wfsopen",
-        "_sopen", "_wsopen", "_sopen_s", "_wsopen_s", "fgetpos", "fsetpos",
-        "_wfopen", "_wopen", "_wstat64i32", "_wstat64", "_stat64i32", "_fstat64", "_fstat64i32",
-        "_lseeki64", "_fseeki64", "_ftelli64", "_telli64", "_tell", "_filelengthi64", "_commit", "_chsize_s",
-        "_get_osfhandle", "_open_osfhandle", "_setmode", "_isatty", "_dup", "_dup2", "_fdopen", "_wfdopen",
-        "_getcwd", "_wgetcwd", "_wrename", "_wremove", "_unlink", "_wunlink",
-        "clearerr", "transmute.fgetwc", "setvbuf", "vprintf", "vfprintf",
-        "wcsrchr", "_stat64", "_open", "_close", "_lseek",
-        "_fileno", "_filelength", "fopen", "fclose", "fseek", "ftell", "rewind", "rename", "remove"};
-    return std::find(std::begin(names), std::end(names), name) != std::end(names) ||
+        "CharUpperA", "__doserrno", "__sys_errlist", "__sys_nerr",
+        "_access", "_access_s", "_chdir", "_chmod", "_chsize_s", "_close", "_commit",
+        "_dup", "_dup2", "_errno", "_fdopen", "_filelength", "_filelengthi64", "_fileno",
+        "_fseeki64", "_fsopen", "_fstat64", "_fstat64i32", "_ftelli64",
+        "_get_doserrno", "_get_osfhandle", "_getcwd", "_isatty",
+        "_lseek", "_lseeki64", "_mkdir", "_open", "_open_osfhandle", "_read", "_rmdir",
+        "_set_doserrno", "_setmode", "_sopen", "_sopen_s", "_stat64", "_stat64i32",
+        "_tell", "_telli64", "_unlink",
+        "_waccess", "_waccess_s", "_wchdir", "_wchmod", "_wcserror", "_wcserror_s",
+        "_wfdopen", "_wfopen", "_wfopen_s", "_wfsopen", "_wgetcwd", "_wmkdir", "_wopen",
+        "_wremove", "_wrename", "_write", "_wrmdir", "_wsopen", "_wsopen_s",
+        "_wstat64", "_wstat64i32", "_wunlink",
+        "clearerr", "fclose", "feof", "ferror", "fflush", "fgetc", "fgetpos", "fgets",
+        "fopen", "fopen_s", "fprintf", "fputc", "fputs", "fread", "fseek", "fsetpos",
+        "ftell", "fwrite", "getc", "lstrlenA", "lstrlenW", "printf", "putc", "puts",
+        "remove", "rename", "rewind", "setvbuf", "strcpy", "strerror", "strerror_s",
+        "strncat", "transmute.fgetwc", "ungetc", "vfprintf", "vprintf",
+        "wcsrchr", "wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW"};
+    static_assert(std::ranges::is_sorted(names));
+    return std::ranges::binary_search(names, name) ||
            supports_buffer_format(name) || supports_common_stream_format(name) || scan_entry(name);
 }
 
@@ -1960,7 +2064,7 @@ std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
         const bool reading = name == "fgetc" || name == "getc";
         const bool byte = reading || name == "fputc" || name == "putc";
         const bool line_out = name == "fputs" || narrow_print(name);
-        const bool fast_rw = line_out || name == "fwrite" || name == "fgets";
+        const bool fast_rw = line_out || name == "fwrite" || name == "fread" || name == "fgets";
         // Avoid the export and buffer-format scans on common FILE calls.
         const bool query = name == "_fileno" || name == "_isatty" || name == "ferror" || name == "feof";
         if (!byte && !query && !fast_rw && !supports_common_stream_format(name)) {
@@ -1988,6 +2092,8 @@ std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
             if (const auto hit = impl_->buffered_output(c,name)) return hit;
         } else if (name == "fwrite") {
             if (const auto hit = impl_->buffered_fwrite(c)) return hit;
+        } else if (name == "fread") {
+            if (const auto hit = impl_->buffered_fread(c)) return hit;
         } else if (name == "fgets") {
             if (const auto hit = impl_->buffered_fgets(c)) return hit;
         }

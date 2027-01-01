@@ -167,6 +167,11 @@ bool is_dot_transmute_ascii(std::string_view name) noexcept {
 }
 
 bool is_reserved_ascii(const char* s, std::size_t len) noexcept {
+    if (len < 3) return false;
+    switch (s[0] | 32) {
+    case 'c': case 'a': case 'l': case 'p': case 'n': break;
+    default: return false;
+    }
     std::size_t stem_len = len;
     for (std::size_t i = 0; i < len; ++i) {
         if (s[i] == '.') { stem_len = i; break; }
@@ -196,42 +201,32 @@ bool is_reserved_ascii(const char* s, std::size_t len) noexcept {
     return false;
 }
 
-// Fast zero-allocation ASCII resolver for normal absolute C:\... (or \\?\C:\...)
-// paths with no '.', '..', trailing slashes/dots/spaces, reserved names, or
-// non-ASCII characters. Returns false to fall back to the full resolver.
-bool try_fast_ascii_rel(std::u16string_view path, char (&out)[512], std::size_t& out_len,
-                        std::u16string_view& leaf_out) noexcept {
-    const bool verbatim = path.size() >= 7 && path[0] == u'\\' && path[1] == u'\\' &&
-                          path[2] == u'?' && path[3] == u'\\';
-    std::size_t pos = verbatim ? 4 : 0;
-    if (path.size() <= pos + 3) return false;
-    const char16_t drive = path[pos];
-    if ((drive != u'C' && drive != u'c') || path[pos + 1] != u':') return false;
-    const char16_t sep0 = path[pos + 2];
-    if (sep0 != u'\\' && sep0 != u'/') return false;
-    if (verbatim && sep0 != u'\\') return false; // verbatim paths do not normalize '/'
-    pos += 3;
+// Validate a clean relative ASCII path into `out[prefix_len..]`.
+// Rejects leading/trailing separators, empty segments, '.', '..', trailing
+// spaces/dots, reserved device names, wildcards, control chars, and non-ASCII.
+bool append_clean_ascii_rel(std::u16string_view path, bool at_root,
+                            char (&out)[512], std::size_t prefix_len,
+                            std::size_t& out_len, std::u16string_view& leaf_out,
+                            bool verbatim = false) noexcept {
     const std::size_t n = path.size();
-    if (n - pos >= sizeof(out)) return false;
-    std::size_t dst = 0;
-    std::size_t comp_start = 0;
-    std::size_t leaf_src_start = pos;
-    bool first_comp = true;
+    if (!n || prefix_len + n >= sizeof(out)) return false;
+    std::size_t dst = prefix_len;
+    std::size_t comp_start = prefix_len;
+    std::size_t leaf_src_start = 0;
+    bool first_comp = at_root;
     auto finish_comp = [&](std::size_t comp_end) noexcept -> bool {
         const std::size_t clen = comp_end - comp_start;
-        if (!clen) return false;
+        if (!clen || clen > 255) return false;
         const char* comp = out + comp_start;
         if (comp[clen - 1] == ' ' || comp[clen - 1] == '.') return false;
         if (first_comp) {
             if (is_dot_transmute_ascii({comp, clen})) return false;
             first_comp = false;
         }
-        if (clen <= 7 || (clen > 3 && (comp[3] == '.' || (clen > 4 && comp[4] == '.')))) {
-            if (is_reserved_ascii(comp, clen)) return false;
-        }
-        return true;
+        // Device stems may have spaces before an extension, e.g. "NUL .txt".
+        return !is_reserved_ascii(comp, clen);
     };
-    for (std::size_t i = pos; i < n; ++i) {
+    for (std::size_t i = 0; i < n; ++i) {
         const char16_t ch = path[i];
         if (ch == u'\\' || ch == u'/') {
             if (verbatim && ch == u'/') return false;
@@ -251,6 +246,36 @@ bool try_fast_ascii_rel(std::u16string_view path, char (&out)[512], std::size_t&
     out_len = dst;
     leaf_out = path.substr(leaf_src_start);
     return true;
+}
+
+bool ascii_iequals(std::string_view a, std::u16string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        unsigned char x = static_cast<unsigned char>(a[i]);
+        char16_t y = b[i];
+        if (x >= 0x80 || y >= 0x80) return false;
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= u'A' && y <= u'Z') y += 32;
+        if (x != y) return false;
+    }
+    return true;
+}
+
+// Fast zero-allocation ASCII resolver for normal absolute C:\... (or \\?\C:\...)
+// paths with no '.', '..', trailing slashes/dots/spaces, reserved names, or
+// non-ASCII characters. Returns false to fall back to the full resolver.
+bool try_fast_ascii_rel(std::u16string_view path, char (&out)[512], std::size_t& out_len,
+                        std::u16string_view& leaf_out) noexcept {
+    const bool verbatim = path.size() >= 7 && path[0] == u'\\' && path[1] == u'\\' &&
+                          path[2] == u'?' && path[3] == u'\\';
+    std::size_t pos = verbatim ? 4 : 0;
+    if (path.size() <= pos + 3) return false;
+    const char16_t drive = path[pos];
+    if ((drive != u'C' && drive != u'c') || path[pos + 1] != u':') return false;
+    const char16_t sep0 = path[pos + 2];
+    if (sep0 != u'\\' && sep0 != u'/') return false;
+    if (verbatim && sep0 != u'\\') return false; // verbatim paths do not normalize '/'
+    return append_clean_ascii_rel(path.substr(pos + 3), true, out, 0, out_len, leaf_out, verbatim);
 }
 
 bool is_ascii_u16(std::u16string_view s) noexcept {
@@ -799,13 +824,13 @@ struct Files::Impl {
     mutable std::mutex cwd_mutex;
     Path cwd;
     std::u16string cwd_text{u"C:\\"};
+    bool ascii_cwd{true};
 
     mutable std::mutex shares_mutex;
     std::unordered_map<ino_t, std::vector<std::weak_ptr<Share>>> shares_by_ino;
     std::size_t share_ops{};
 
-    void init_drive_props() {
-        const auto st = details(drive.get());
+    void init_drive_props(const struct stat& st) {
         device = st.st_dev;
         drive_ino = st.st_ino;
         case_insensitive = fpathconf(drive.get(), _PC_CASE_SENSITIVE) == 0;
@@ -814,7 +839,8 @@ struct Files::Impl {
         lock_hint = std::make_shared<LockHint>(drive.get(), device);
     }
 
-    explicit Impl(Descriptor root) : drive(std::move(root)) { init_drive_props(); }
+    explicit Impl(Descriptor root) : drive(std::move(root)) { init_drive_props(details(drive.get())); }
+    Impl(Descriptor root, const struct stat& st) : drive(std::move(root)) { init_drive_props(st); }
 
     bool created{};
     explicit Impl(const std::filesystem::path& prefix) : drive(-1) {
@@ -826,11 +852,29 @@ struct Files::Impl {
             drive = Descriptor(::open(prefix.c_str(), safe_open | O_DIRECTORY));
         }
         if (drive.get() < 0) fail("open prefix");
-        init_drive_props();
+        init_drive_props(details(drive.get()));
     }
 
     const std::shared_ptr<LockHint>& ensure_lock_hint() const noexcept {
         return lock_hint;
+    }
+
+    // A clean relative path can use the same component checks after taking
+    // an ASCII snapshot of the already resolved working directory.
+    bool try_fast_ascii_rel_with_cwd(std::u16string_view path, char (&out)[512],
+                                     std::size_t& out_len, std::u16string_view& leaf_out) const {
+        if (try_fast_ascii_rel(path, out, out_len, leaf_out)) return true;
+        if (path.empty() || path.front() == u'\\' || path.front() == u'/' ||
+            (path.size() >= 2 && path[1] == u':')) return false;
+        std::size_t prefix = 0;
+        {
+            std::lock_guard lock(cwd_mutex);
+            if (!ascii_cwd || cwd_text.size() + path.size() >= sizeof(out)) return false;
+            for (std::size_t i = 3; i < cwd_text.size(); ++i)
+                out[prefix++] = cwd_text[i] == u'\\' ? '/' : static_cast<char>(cwd_text[i]);
+            if (prefix) out[prefix++] = '/';
+        }
+        return append_clean_ascii_rel(path, !prefix, out, prefix, out_len, leaf_out);
     }
 
     Path resolve_path(std::u16string_view text, bool pattern = false, bool wildcards = false) const {
@@ -1031,6 +1075,8 @@ void Files::track_shared(const File& file) {
 
 std::unique_ptr<Files> Files::application_directory(const std::filesystem::path& image, int image_fd) {
     Descriptor parent(-1);
+    struct stat parent_st{};
+    bool have_parent_st = false;
     if (image_fd >= 0) {
         // The child's main image came from a prevalidated descriptor. Anchor
         // every directory lookup at the prefix, then verify the leaf is still
@@ -1059,16 +1105,19 @@ std::unique_ptr<Files> Files::application_directory(const std::filesystem::path&
             throw FileError(5, "child image changed during launch");
         parent = std::move(where.dir);
     } else {
-        const auto directory = std::filesystem::absolute(image).parent_path();
+        const auto directory = (image.is_absolute() ? image : std::filesystem::absolute(image)).parent_path();
         parent = Descriptor(::open(directory.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY));
         if (parent.get() < 0) fail("open application directory");
+        parent_st = details(parent.get());
+        have_parent_st = true;
         struct stat st{};
         if (fstatat(parent.get(), image.filename().c_str(), &st, AT_SYMLINK_NOFOLLOW) ||
-            !S_ISREG(st.st_mode) || !safe_node(st, details(parent.get()).st_dev))
+            !S_ISREG(st.st_mode) || !safe_node(st, parent_st.st_dev))
             throw FileError(5, "invalid launch image");
     }
     std::unique_ptr<Files> result(new Files());
-    result->impl_ = std::make_unique<Impl>(std::move(parent));
+    result->impl_ = have_parent_st ? std::make_unique<Impl>(std::move(parent), parent_st)
+                                   : std::make_unique<Impl>(std::move(parent));
     return result;
 }
 
@@ -1104,7 +1153,7 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
         char stack_rel[512];
         std::size_t rel_len = 0;
         std::u16string_view fast_leaf;
-        const bool fast_ascii = try_fast_ascii_rel(path, stack_rel, rel_len, fast_leaf);
+        const bool fast_ascii = impl_->try_fast_ascii_rel_with_cwd(path, stack_rel, rel_len, fast_leaf);
         Path parts;
         std::string heap_rel;
         const char* rel_cstr = stack_rel;
@@ -1161,7 +1210,7 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
         char stack_rel[512];
         std::size_t rel_len = 0;
         std::u16string_view fast_leaf;
-        if (try_fast_ascii_rel(path, stack_rel, rel_len, fast_leaf)) {
+        if (impl_->try_fast_ascii_rel_with_cwd(path, stack_rel, rel_len, fast_leaf)) {
             const std::string_view rel_view{stack_rel, rel_len};
             const auto slash = rel_view.rfind('/');
             Descriptor parent_owned(-1);
@@ -1371,7 +1420,7 @@ FileInfo Files::info(std::u16string_view path) const {
     char stack_rel[512];
     std::size_t rel_len = 0;
     std::u16string_view fast_leaf;
-    if (try_fast_ascii_rel(path, stack_rel, rel_len, fast_leaf)) {
+    if (impl_->try_fast_ascii_rel_with_cwd(path, stack_rel, rel_len, fast_leaf)) {
         Descriptor fd(openat(impl_->drive.get(), stack_rel, O_RDONLY | safe_open | O_NOFOLLOW_ANY));
         if (fd.get() >= 0) {
             const auto st = details(fd.get());
@@ -1411,6 +1460,34 @@ FileSpace Files::space() const {
 }
 
 std::vector<FileInfo> Files::find(std::u16string_view pattern, bool dots) const {
+    // Only a case-insensitive volume can rule out a second match with
+    // different case. Fall back to enumeration on every ambiguous result.
+    char stack_rel[512];
+    std::size_t rel_len = 0;
+    std::u16string_view fast_leaf;
+    if (impl_->case_insensitive && impl_->try_fast_ascii_rel_with_cwd(pattern, stack_rel, rel_len, fast_leaf)) {
+        Descriptor fd(openat(impl_->drive.get(), stack_rel, O_RDONLY | safe_open | O_NOFOLLOW_ANY));
+        if (fd.get() >= 0) {
+            const auto st = details(fd.get());
+            if (safe_node(st, impl_->device)) {
+                std::array<char, PATH_MAX> actual_path{};
+                if (!fcntl(fd.get(), F_GETPATH, actual_path.data())) {
+                    const std::string_view full(actual_path.data());
+                    const auto slash = full.rfind('/');
+                    const auto actual_leaf = slash == std::string_view::npos ? full : full.substr(slash + 1);
+                    if (ascii_iequals(actual_leaf, fast_leaf)) {
+                        std::u16string actual_name(actual_leaf.size(), u'\0');
+                        for (std::size_t i = 0; i < actual_leaf.size(); ++i)
+                            actual_name[i] = static_cast<char16_t>(static_cast<unsigned char>(actual_leaf[i]));
+                        std::vector<FileInfo> out;
+                        out.reserve(1);
+                        out.push_back(metadata(fd.get(), st, std::move(actual_name)));
+                        return out;
+                    }
+                }
+            }
+        }
+    }
     const auto slash = pattern.find_last_of(u"\\/");
     auto parts = impl_->resolve_path(pattern, true);
     auto glob = search_expression(fold_case(parts.back()), pattern.ends_with(u'.') &&
@@ -1870,6 +1947,13 @@ int Files::section_descriptor(const File& file, bool writable, std::uint64_t& le
 int Files::state_directory() const {
     const auto drive = impl_->drive.get();
     // Metadata always has the exact spelling even on case-sensitive APFS.
+    Descriptor opened(openat(drive, ".transmute", safe_open | O_DIRECTORY));
+    if (opened.get() >= 0) {
+        const auto st = details(opened.get());
+        if (!safe_node(st, impl_->device) || !S_ISDIR(st.st_mode))
+            throw FileError(5, "invalid prefix metadata");
+        return opened.release();
+    }
     Leaf location{".transmute"};
     if (!fstatat(drive, location.name.c_str(), &location.status, AT_SYMLINK_NOFOLLOW)) {
         location.exists = safe_node(location.status, impl_->device);
@@ -2082,11 +2166,38 @@ std::u16string Files::Impl::path_of(int fd) const {
 }
 
 std::u16string Files::absolute(std::u16string_view path) const {
+    char stack_rel[512];
+    std::size_t rel_len = 0;
+    std::u16string_view fast_leaf;
+    if (impl_->try_fast_ascii_rel_with_cwd(path, stack_rel, rel_len, fast_leaf)) {
+        std::u16string out(3 + rel_len, u'\0');
+        out[0] = u'C';
+        out[1] = u':';
+        out[2] = u'\\';
+        for (std::size_t i = 0; i < rel_len; ++i)
+            out[3 + i] = stack_rel[i] == '/' ? u'\\' : static_cast<char16_t>(stack_rel[i]);
+        return out;
+    }
     if (null_device(path)) return std::u16string(null_device_path);
     return full_name(impl_->resolve_path(path));
 }
 
 std::u16string Files::full_path(std::u16string_view path) const {
+    char stack_rel[512];
+    std::size_t rel_len = 0;
+    std::u16string_view fast_leaf;
+    // lexical_path preserves a supplied drive's spelling. The resolved
+    // working directory always uses 'C'. Keep verbatim paths on its slow path.
+    if (!path.starts_with(u"\\\\?\\") &&
+        impl_->try_fast_ascii_rel_with_cwd(path, stack_rel, rel_len, fast_leaf)) {
+        std::u16string out(3 + rel_len, u'\0');
+        out[0] = path.size() > 1 && path[1] == u':' ? path[0] : u'C';
+        out[1] = u':';
+        out[2] = u'\\';
+        for (std::size_t i = 0; i < rel_len; ++i)
+            out[3 + i] = stack_rel[i] == '/' ? u'\\' : static_cast<char16_t>(stack_rel[i]);
+        return out;
+    }
     std::u16string cur;
     {
         std::lock_guard lock(impl_->cwd_mutex);
@@ -2105,6 +2216,7 @@ void Files::set_current_directory(std::u16string_view path) {
     auto parts = resolve(path, impl_->cwd);
     impl_->walk(parts);
     impl_->cwd_text = full_name(parts);
+    impl_->ascii_cwd = is_ascii_u16(impl_->cwd_text);
     impl_->cwd = std::move(parts);
 }
 

@@ -1508,7 +1508,14 @@ struct VirtualMemory::Impl {
                 run = process().allocate(memory, SmallHeap::run_size, false, granule, 0, run_growth);
             }
             if (!run) return 0;
-            small.add(run, bytes);
+            try {
+                small.add(run, bytes);
+            } catch (...) {
+                // Allocation of lazy arena or run metadata failed before publication.
+                const auto lock = guard(held);
+                process().release(memory, run);
+                throw;
+            }
         }
     }
     bool release(Held held, Va address) {

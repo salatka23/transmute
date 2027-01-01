@@ -249,20 +249,27 @@ Va Runtime::nested_service(Call& c, std::string_view name, std::span<const Va> a
 void Runtime::environment() {
     shared_data_ = std::make_unique<SharedUserData>(memory_);
     memory_.map(peb,0x70000,Read|Write);
-    memory_.write(peb+0x20,parameters);
+    auto* const peb_base = direct_span(memory_,peb,0x70000,fast_write);
+    auto put_bytes = [&](Va addr, const void* src, std::size_t len) {
+        if (peb_base && addr >= peb && addr - peb <= 0x70000 && len <= 0x70000 - (addr - peb))
+            std::memcpy(peb_base + (addr - peb),src,len);
+        else memory_.write(addr,src,len);
+    };
+    auto put = [&](Va addr, const auto& value) { put_bytes(addr,&value,sizeof(value)); };
+    put(peb+0x20,parameters);
     env_.initialize(parameters,options_.environment);
-    memory_.write(peb+0x30,VirtualMemory::process_heap);
+    put(peb+0x30,VirtualMemory::process_heap);
     // Programs compare the owner of the loader lock with their thread.
-    memory_.write(peb+0x110,loader_section);
-    memory_.write(loader_section,std::array<Va,5>{~Va{},0xffffffff,0,0,0});
-    memory_.write<unsigned>(peb+0xb8,8); // as GetSystemInfo reports
-    memory_.write<unsigned>(peb+0x2c0,1); // SessionId, as ProcessIdToSessionId reports it
-    memory_.write<unsigned>(peb+0x118,10);
-    memory_.write<unsigned>(peb+0x124,2); // OSPlatformId: VER_PLATFORM_WIN32_NT
-    memory_.write<std::int64_t>(peb+0xc0,-30ll*24*3600*10000000); // CriticalSectionTimeout: 30 days
+    put(peb+0x110,loader_section);
+    put(loader_section,std::array<Va,5>{~Va{},0xffffffff,0,0,0});
+    put(peb+0xb8,8u); // as GetSystemInfo reports
+    put(peb+0x2c0,1u); // SessionId, as ProcessIdToSessionId reports it
+    put(peb+0x118,10u);
+    put(peb+0x124,2u); // OSPlatformId: VER_PLATFORM_WIN32_NT
+    put(peb+0xc0,std::int64_t{-30ll*24*3600*10000000}); // CriticalSectionTimeout: 30 days
     // Default heap segment reserve and commit, and decommit thresholds.
-    memory_.write(peb+0xc8,std::array<Va,4>{0x100000,0x2000,0x10000,0x1000});
-    memory_.write<std::uint16_t>(peb+0x120,19045);
+    put(peb+0xc8,std::array<Va,4>{0x100000,0x2000,0x10000,0x1000});
+    put(peb+0x120,std::uint16_t{19045});
     // External tools get a synthetic drive-root name. Programs installed
     // inside the prefix retain their full guest path, independent of cwd.
     const auto root = options_.prefix.is_absolute() ? options_.prefix.lexically_normal()
@@ -287,20 +294,20 @@ void Runtime::environment() {
     if (command.size() >= 32767 || image_name_.size() > 32767)
         throw std::runtime_error("Windows command line too long");
     auto unicode = [&](Va descriptor, Va storage, const std::u16string& text) {
-        memory_.write<std::uint16_t>(descriptor,2*text.size());
-        memory_.write<std::uint16_t>(descriptor+2,2*text.size()+2);
-        memory_.write(descriptor+8,storage);
-        memory_.write(storage,text.c_str(),2*(text.size()+1));
+        put(descriptor,static_cast<std::uint16_t>(2*text.size()));
+        put(descriptor+2,static_cast<std::uint16_t>(2*text.size()+2));
+        put(descriptor+8,storage);
+        put_bytes(storage,text.c_str(),2*(text.size()+1));
     };
     command_w_ = process_strings;
     command_a_ = process_strings+0x10000;
     unicode(parameters+0x70,command_w_,command);
     unicode(parameters+0x60,process_strings+0x30000,image_name_);
     const auto ansi = utf8(command);
-    memory_.write(command_a_,ansi.c_str(),ansi.size()+1);
+    put_bytes(command_a_,ansi.c_str(),ansi.size()+1);
     // _pgmptr's narrow image path; the wide one is the PEB's ImagePathName.
     const auto image_ansi = utf8(image_name_);
-    memory_.write(process_strings+0x20000,image_ansi.c_str(),image_ansi.size()+1);
+    put_bytes(process_strings+0x20000,image_ansi.c_str(),image_ansi.size()+1);
     // The window fields of STARTUPINFO, and its strings in both widths.
     // Keep the inherited descriptor block in place. A top-level launch
     // already has both encodings of its default window title above.
@@ -311,27 +318,27 @@ void Runtime::environment() {
         defaults.desktop = u"WinSta0\\Default";
     }
     const auto& startup = inherited ? *inherited : defaults;
-    memory_.write(parameters+0x20,startup.standard);
-    memory_.write(parameters+0x88,startup.values);
+    put(parameters+0x20,startup.standard);
+    put(parameters+0x88,startup.values);
     constexpr std::array<Va,2> narrow{peb+0x50000,peb+0x6a000};
     unicode(parameters+0xb0,peb+0x40000,inherited ? startup.title : image_name_);
     if (inherited) {
         auto title = utf8(startup.title);
         if (title.size() > 0x17fff) title.resize(0x17fff);
-        memory_.write(narrow[0],title.c_str(),title.size()+1);
-    } else memory_.write(narrow[0],image_ansi.c_str(),image_ansi.size()+1);
+        put_bytes(narrow[0],title.c_str(),title.size()+1);
+    } else put_bytes(narrow[0],image_ansi.c_str(),image_ansi.size()+1);
     std::u16string truncated;
     const auto& desktop = startup.desktop.size() <= 0xfff ? startup.desktop
         : truncated.assign(startup.desktop,0,0xfff);
     unicode(parameters+0xc0,peb+0x68000,desktop);
     const auto desktop_ansi = utf8(desktop);
-    memory_.write(narrow[1],desktop_ansi.c_str(),desktop_ansi.size()+1);
+    put_bytes(narrow[1],desktop_ansi.c_str(),desktop_ansi.size()+1);
     if (const auto size = startup.runtime_data.size()) {
         const auto data = vm_.allocate(size,true);
         if (!data) throw std::runtime_error("startup data allocation failed");
         memory_.write(data,startup.runtime_data.data(),size);
-        memory_.write(parameters+0xe0,std::array<std::uint16_t,2>{std::uint16_t(size),std::uint16_t(size)});
-        memory_.write(parameters+0xe8,data);
+        put(parameters+0xe0,std::array<std::uint16_t,2>{std::uint16_t(size),std::uint16_t(size)});
+        put(parameters+0xe8,data);
     }
     process_.bind_parameters(parameters,narrow);
 }
@@ -366,18 +373,24 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
     t.cpu.gpr[Rsp] = top;
     t.cpu.rflags = 0x202;
     t.cpu.x87.control = 0x27f; // the x64 ABI starts programs with 53-bit precision
-    memory_.write(teb+8,top);
-    memory_.write(teb+0x10,t.stack.guard+page_size);
-    memory_.write(teb+0x1478,allocation);
-    memory_.write(teb+0x30,teb);
-    memory_.write<Va>(teb+0x40,ProcessApi::current_id());
-    memory_.write<Va>(teb+0x48,id);
-    memory_.write(teb+0x7d8,std::array<Va,2>{ProcessApi::current_id(),id}); // RealClientId
-    memory_.write<std::uint16_t>(teb+0x125a,2*261); // StaticUnicodeString over StaticUnicodeBuffer
-    memory_.write(teb+0x1260,teb+0x1268);
-    memory_.write(teb+0x58,teb+0x3000);
-    memory_.write(teb+0x60,peb);
-    memory_.write(teb+0x1780,teb+0x12000);
+    auto* const teb_base = direct_span(memory_,teb,0x20000,fast_write);
+    auto put_teb = [&](Va offset, const auto& value) {
+        if (teb_base) std::memcpy(teb_base + offset,&value,sizeof(value));
+        else memory_.write(teb + offset,value);
+    };
+    const Va pid = ProcessApi::current_id();
+    put_teb(8,top);
+    put_teb(0x10,t.stack.guard+page_size);
+    put_teb(0x1478,allocation);
+    put_teb(0x30,teb);
+    put_teb(0x40,pid);
+    put_teb(0x48,Va{id});
+    put_teb(0x7d8,std::array<Va,2>{pid,Va{id}}); // RealClientId
+    put_teb(0x125a,static_cast<std::uint16_t>(2*261)); // StaticUnicodeString over StaticUnicodeBuffer
+    put_teb(0x1260,teb+0x1268);
+    put_teb(0x58,teb+0x3000);
+    put_teb(0x60,peb);
+    put_teb(0x1780,teb+0x12000);
     {
         std::lock_guard lock(tls_mutex_);
         tebs_.push_back(teb);
@@ -593,33 +606,41 @@ std::uint32_t Runtime::run() try {
 }
 
 bool Runtime::supports(std::string_view name) {
-    constexpr std::string_view known[]{
-        "ExitProcess","GetLastError","SetLastError","GetCurrentProcess","GetCurrentThread",
+    static constexpr std::array<std::string_view,63> known{
+        "AddVectoredExceptionHandler","DebugBreak","ExitProcess","ExitThread",
+        "FlsAlloc","FlsFree","FlsGetValue","FlsSetValue",
+        "FreeLibrary","FreeLibraryAndExitThread",
+        "GetCommandLineA","GetCommandLineW","GetCurrentProcess","GetCurrentProcessId",
         "GetCurrentProcessorNumber","GetCurrentProcessorNumberEx",
-        "GetCurrentThreadStackLimits","SetThreadStackGuarantee","IsThreadAFiber",
-        "GetCurrentThreadId","GetCurrentProcessId","ReadFile","WriteFile",
-        "NtReadFile","NtWriteFile","ReadFileEx","WriteFileEx",
-        "GetCommandLineA","GetCommandLineW","GetModuleHandleA",
-        "GetModuleHandleW","GetModuleHandleExA","GetModuleHandleExW","RtlPcToFileHeader",
-        "ImageNtHeader","RtlImageNtHeader","GetModuleFileNameW","GetModuleFileNameA","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
-        "GetProcAddress","FreeLibrary","FreeLibraryAndExitThread","AddVectoredExceptionHandler","RemoveVectoredExceptionHandler",
-        "RtlAddVectoredExceptionHandler","RtlRemoveVectoredExceptionHandler",
-        "RaiseException","RtlRaiseException","DebugBreak","RtlLookupFunctionEntry","RtlLookupFunctionTable","RtlVirtualUnwind","RtlCaptureContext",
-        "RtlUnwind","RtlUnwindEx","RtlRestoreContext",
-        "SetUnhandledExceptionFilter","UnhandledExceptionFilter","__C_specific_handler","__C_specific_handler_noexcept","TlsAlloc","TlsFree","TlsGetValue",
-        "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
+        "GetCurrentThread","GetCurrentThreadId","GetCurrentThreadStackLimits",
+        "GetLastError","GetModuleFileNameA","GetModuleFileNameW",
+        "GetModuleHandleA","GetModuleHandleExA","GetModuleHandleExW","GetModuleHandleW",
+        "GetProcAddress","ImageNtHeader","IsThreadAFiber",
+        "LoadLibraryA","LoadLibraryExA","LoadLibraryExW","LoadLibraryW",
+        "NtReadFile","NtWriteFile","RaiseException","ReadFile","ReadFileEx",
+        "RemoveVectoredExceptionHandler","RtlAddVectoredExceptionHandler","RtlCaptureContext",
+        "RtlImageNtHeader","RtlLookupFunctionEntry","RtlLookupFunctionTable","RtlPcToFileHeader",
+        "RtlRaiseException","RtlRemoveVectoredExceptionHandler","RtlRestoreContext",
+        "RtlUnwind","RtlUnwindEx","RtlVirtualUnwind",
+        "SetLastError","SetThreadStackGuarantee","SetUnhandledExceptionFilter",
+        "TlsAlloc","TlsFree","TlsGetValue","TlsSetValue",
+        "UnhandledExceptionFilter","WriteFile","WriteFileEx",
+        "__C_specific_handler","__C_specific_handler_noexcept"
     };
-    return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
-        FunctionTables::supports(name) || Com::supports(name) || Clipboard::supports(name) || InitOnce::supports(name) ||
-        SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) ||
+    static_assert(std::ranges::is_sorted(known));
+    // Check O(1) / high-frequency Win32/CRT tables before heavy GUI/COM/Graphics scans.
+    return std::binary_search(known.begin(),known.end(),name) ||
+        FileApi::supports(name) || VirtualMemory::supports(name) || ProcessApi::supports(name) ||
+        ThreadApi::supports(name) || Streams::supports(name) || Environment::supports(name) ||
+        Platform::supports(name) || Registry::supports(name) || Text::supports(name) ||
+        InitOnce::supports(name) || FunctionTables::supports(name) || LibraryPaths::supports(name) ||
+        Toolhelp::supports(name) || psapi_supports(name) || ResourceApi::supports(name) ||
+        VersionApi::supports(name) || SystemServices::supports(name) ||
         name == "MsgWaitForMultipleObjects" || name == "MsgWaitForMultipleObjectsEx" ||
-        Direct2D::supports(name) || GdiPlus::supports(name) || DirectWrite::supports(name) || Uniscribe::supports(name) || Graphics::supports(name) || !Gl::owner(name).empty() ||
-        shell_supports(name) || Environment::supports(name) || Urls::supports(name) ||
-        ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
-        Automation::supports(name) || Text::supports(name) || Platform::supports(name) ||
-        psapi_supports(name) || Toolhelp::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) ||
-        VirtualMemory::supports(name) ||
-        FileApi::supports(name) || Registry::supports(name);
+        Com::supports(name) || Clipboard::supports(name) || Urls::supports(name) ||
+        Automation::supports(name) || Direct2D::supports(name) || GdiPlus::supports(name) ||
+        DirectWrite::supports(name) || Uniscribe::supports(name) || Graphics::supports(name) ||
+        !Gl::owner(name).empty() || shell_supports(name) || Gui::supports(name);
 }
 
 std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThread& t) {
@@ -769,28 +790,31 @@ Runtime::Routes Runtime::find_routes(std::string_view library, std::string_view 
     add(Route::LibraryPaths,LibraryPaths::supports(name));
     add(Route::Streams,Streams::supports(name));
     add(Route::Media,library=="media" || Media::exported(library,name)); // see media/
-    static constexpr std::string_view system_api_names[]{
-        "NtReadFile","NtWriteFile","ReadFileEx","WriteFileEx","TerminateProcess","TerminateJobObject",
-        "ExitProcess","exit","_exit","_Exit","SetLastError","GetLastError","GetCurrentProcess",
-        "GetCurrentThread","GetCurrentProcessId","GetCurrentProcessorNumber","GetCurrentProcessorNumberEx",
-        "GetCurrentThreadId","IsThreadAFiber","GetCurrentThreadStackLimits","SetThreadStackGuarantee",
-        "_resetstkoflw","GetCommandLineW","GetCommandLineA"
+    static constexpr std::array<std::string_view,24> system_api_names{
+        "ExitProcess","GetCommandLineA","GetCommandLineW","GetCurrentProcess","GetCurrentProcessId",
+        "GetCurrentProcessorNumber","GetCurrentProcessorNumberEx","GetCurrentThread","GetCurrentThreadId",
+        "GetCurrentThreadStackLimits","GetLastError","IsThreadAFiber","NtReadFile","NtWriteFile",
+        "ReadFileEx","SetLastError","SetThreadStackGuarantee","TerminateJobObject","TerminateProcess",
+        "WriteFileEx","_Exit","_exit","_resetstkoflw","exit"
     };
-    static constexpr std::string_view library_api_names[]{
-        "LoadLibraryW","LoadLibraryA","LoadLibraryExW","LoadLibraryExA","FreeLibraryAndExitThread",
-        "FreeLibrary","DisableThreadLibraryCalls","RtlPcToFileHeader","GetModuleHandleExW",
-        "GetModuleHandleExA","ImageNtHeader","RtlImageNtHeader","GetModuleFileNameW",
-        "GetModuleFileNameA","GetModuleHandleA","GetModuleHandleW","GetProcAddress"
+    static constexpr std::array<std::string_view,17> library_api_names{
+        "DisableThreadLibraryCalls","FreeLibrary","FreeLibraryAndExitThread","GetModuleFileNameA",
+        "GetModuleFileNameW","GetModuleHandleA","GetModuleHandleExA","GetModuleHandleExW","GetModuleHandleW",
+        "GetProcAddress","ImageNtHeader","LoadLibraryA","LoadLibraryExA","LoadLibraryExW","LoadLibraryW",
+        "RtlImageNtHeader","RtlPcToFileHeader"
     };
-    static constexpr std::string_view exception_api_names[]{
-        "_setjmp","_setjmpex","__intrinsic_setjmp","AddVectoredExceptionHandler",
-        "RtlAddVectoredExceptionHandler","RemoveVectoredExceptionHandler",
-        "RtlRemoveVectoredExceptionHandler","UnhandledExceptionFilter","SetUnhandledExceptionFilter",
-        "RtlCaptureContext","RtlLookupFunctionEntry","RtlLookupFunctionTable","RtlVirtualUnwind"
+    static constexpr std::array<std::string_view,13> exception_api_names{
+        "AddVectoredExceptionHandler","RemoveVectoredExceptionHandler","RtlAddVectoredExceptionHandler",
+        "RtlCaptureContext","RtlLookupFunctionEntry","RtlLookupFunctionTable",
+        "RtlRemoveVectoredExceptionHandler","RtlVirtualUnwind","SetUnhandledExceptionFilter",
+        "UnhandledExceptionFilter","__intrinsic_setjmp","_setjmp","_setjmpex"
     };
-    add(Route::SystemApi,InitOnce::supports(name) || std::ranges::find(system_api_names,name) != std::end(system_api_names));
-    add(Route::LibraryApi,std::ranges::find(library_api_names,name) != std::end(library_api_names));
-    add(Route::ExceptionApi,FunctionTables::supports(name) || std::ranges::find(exception_api_names,name) != std::end(exception_api_names));
+    static_assert(std::ranges::is_sorted(system_api_names));
+    static_assert(std::ranges::is_sorted(library_api_names));
+    static_assert(std::ranges::is_sorted(exception_api_names));
+    add(Route::SystemApi,InitOnce::supports(name) || std::binary_search(system_api_names.begin(),system_api_names.end(),name));
+    add(Route::LibraryApi,std::binary_search(library_api_names.begin(),library_api_names.end(),name));
+    add(Route::ExceptionApi,FunctionTables::supports(name) || std::binary_search(exception_api_names.begin(),exception_api_names.end(),name));
     add(Route::CrtApi,library=="msvcrt.dll" || library=="ucrtbase.dll" || library=="msvcr120.dll" ||
                       library.starts_with("vcruntime140") || library=="msvcp140.dll" || library=="ntdll.dll" ||
                       name=="lstrlenA" || name=="lstrlenW");

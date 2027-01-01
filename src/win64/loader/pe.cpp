@@ -93,7 +93,11 @@ struct PeImage::DenseExports {
     string_view name(const Row& row) const { return {names.data()+row.offset,row.length}; }
     const Row* find(string_view symbol, Rva index, std::optional<Ordinal> hint) const {
         if (symbol.empty()) return index < rows.size() ? &rows[index] : nullptr;
-        if (hint && *hint < rows.size() && name(rows[*hint]) == symbol) return &rows[*hint];
+        if (hint && *hint < rows.size()) {
+            const auto& row = rows[*hint];
+            if (row.length == symbol.size() && !std::memcmp(names.data()+row.offset,symbol.data(),row.length))
+                return &row;
+        }
         const auto it = std::lower_bound(rows.begin(), rows.end(), symbol,
             [&](const Row& row, string_view n) { return name(row) < n; });
         return it != rows.end() && name(*it) == symbol ? &*it : nullptr;
@@ -385,28 +389,47 @@ void PeReader::relocations() {
         // emit blocks whose size is only a multiple of two.
         if (page % page_size || size < 8 || size % 2 || size > table.size())
             fail("invalid relocation block");
+        // Seed (lo, hi) from the mapped section covering this page so even
+        // the first block (and section transitions) enter the fast DIR64 loop.
+        if (page < lo || Va{page} + page_size + 7 > hi) {
+            auto after = std::upper_bound(h_.sections.begin(), h_.sections.end(), page,
+                [](Va address, const auto& s) { return address < s.rva; });
+            if (after != h_.sections.begin()) {
+                const auto& s = *std::prev(after);
+                const Va end = Va{s.rva} + extent(s);
+                if (Va{page} + page_size + 7 <= end) {
+                    lo = s.rva;
+                    hi = static_cast<Rva>(end);
+                }
+            }
+        }
         // The entire block is bounded above. In particular there is no
         // dangling byte, even when the next Go block is not DWORD-aligned.
         const bool bounded = page >= lo && Va{page} + page_size + 7 <= hi;
         Va at = 8;
         const auto entries = (size - 8) / 2;
-        if (bounded && entries <= limit - actions.size()) {
-            // MSVC and Go emit long runs of DIR64s. Grow once for the
-            // block and keep the output cursor local. The section bound
-            // includes the seven possible bytes on the following page.
+        if (bounded && entries && entries <= limit - actions.size()) {
+            // MSVC and Go emit long runs of DIR64s (often terminated by a
+            // type-0 ABSOLUTE padding entry). Grow once for the block and
+            // keep the output cursor local.
             const auto start = actions.size();
             actions.resize(start + entries);
             auto* out = actions.data() + start;
+            const auto* const raw = table.data();
             for (; at < size; at += 2) {
                 Ordinal item;
-                std::memcpy(&item, table.data() + at, sizeof item);
-                if ((item >> 12) != 10) break;
-                const Rva target = page + (item & 0xfff);
-                ordered &= target >= prior_end;
-                prior_end = target + 8;
-                *out++ = {target, true};
+                std::memcpy(&item, raw + at, sizeof item);
+                const auto type = item >> 12;
+                if (type == 10) {
+                    const Rva target = page + (item & 0xfff);
+                    ordered &= target >= prior_end;
+                    prior_end = target + 8;
+                    *out++ = {target, true};
+                } else if (type != 0) {
+                    break;
+                }
             }
-            if (at < size) actions.resize(start + (at - 8) / 2);
+            actions.resize(static_cast<std::size_t>(out - actions.data()));
         }
         for (; at < size; at += 2) {
             Ordinal item;
@@ -446,6 +469,8 @@ void PeReader::imports(bool delayed) {
     }
     const auto stride = delayed ? 32u : 20u;
     auto table = bytes(dir.rva, dir.size, "import table");
+    const pe::PeSection* hint_sec = nullptr;
+    const auto* const file_ptr = file_.data();
     for (; table.size() >= stride; table = table.subspan(stride)) {
         const auto descriptor = table.first(stride);
         if (std::all_of(descriptor.begin(), descriptor.end(), [](auto b) { return b == 0; })) return;
@@ -457,20 +482,48 @@ void PeReader::imports(bool delayed) {
         const auto lookup = number<Rva>(descriptor, delayed ? 16 : 0);
         if (delayed && !lookup) fail("missing delay import name table");
         const Va names = lookup ? lookup : iat;
+        const pe::PeSection* names_sec = nullptr;
+        const pe::PeSection* iat_sec = nullptr;
         for (Va offset = 0; ; offset += 8) {
-            const auto target = number<Va>(bytes(names + offset, 8, "import lookup"));
-            section(iat + offset, 8, "import address");
+            const Va name_rva = names + offset;
+            if (!names_sec || name_rva < names_sec->rva || !contains(names_sec->raw_size, name_rva - names_sec->rva, 8))
+                names_sec = &raw_section(name_rva, 8, "import lookup");
+            Va target;
+            std::memcpy(&target, file_ptr + names_sec->raw_offset + (name_rva - names_sec->rva), sizeof(target));
+            const Va iat_rva = iat + offset;
+            if (!iat_sec || iat_rva < iat_sec->rva || !contains(extent(*iat_sec), iat_rva - iat_sec->rva, 8))
+                iat_sec = &section(iat_rva, 8, "import address");
             if (!target) break;
             if (image_.imports_.size() >= (1u << 18)) fail("too many imports");
             account(dll.size());
-            PeImport item{dll, {}, 0, static_cast<Rva>(iat + offset), delayed, handle};
+            PeImport item{dll, {}, 0, static_cast<Rva>(iat_rva), delayed, handle};
             if (target & ordinal_flag) {
                 if (target & ~(ordinal_flag | 0xffff)) fail("invalid import ordinal");
                 item.ordinal = static_cast<Ordinal>(target);
             } else {
                 if (target > 0x7fffffffu) fail("invalid import name RVA");
-                item.hint = number<Ordinal>(bytes(target, 2, "import hint"));
-                item.symbol = name(target + 2, "import symbol");
+                if (!hint_sec || target < hint_sec->rva || !contains(hint_sec->raw_size, target - hint_sec->rva, 3)) {
+                    hint_sec = &raw_section(target, 2, "import hint");
+                    if (target - hint_sec->rva + 2 >= hint_sec->raw_size) {
+                        // Hint and symbol may straddle sections in malformed/crafted PEs; fall back.
+                        item.hint = number<Ordinal>(bytes(target, 2, "import hint"));
+                        item.symbol = name(target + 2, "import symbol");
+                        image_.imports_.push_back(std::move(item));
+                        continue;
+                    }
+                }
+                const auto off = target - hint_sec->rva;
+                const auto* p = file_ptr + hint_sec->raw_offset + off;
+                Ordinal hint;
+                std::memcpy(&hint, p, sizeof(hint));
+                item.hint = hint;
+                const auto* start = reinterpret_cast<const char*>(p + 2);
+                const auto avail = std::min<Va>(hint_sec->raw_size - (off + 2), 65536);
+                const auto* end = static_cast<const char*>(std::memchr(start, 0, avail));
+                if (!end || end == start) fail("empty or unterminated import symbol");
+                const auto len = static_cast<std::size_t>(end - start);
+                account(len);
+                item.symbol.assign(start, len);
             }
             image_.imports_.push_back(std::move(item));
         }
@@ -500,13 +553,23 @@ bool PeReader::dense_exports(Bytes directory, Rva count) {
     }
     const bool packed = !dense->names.empty();
     if (!packed) dense->names.reserve(std::min<std::size_t>(dir.size, count * 64));
+    const auto* const eat_ptr = eat.data();
+    const auto* const names_ptr = names.data();
+    const auto* const ord_ptr = ordinals.data();
+    Rva exp_lo = 0, exp_hi = 0;
     Rva used = 0;
     for (Rva i = 0; i < count; ++i) {
-        const auto target = number<Rva>(eat, i * 4);
-        if (!target || (target >= dir.rva && target - dir.rva < dir.size) ||
-            number<Ordinal>(ordinals, 2 * i) != i) return false;
-        section(target, 1, "export");
-        const auto rva = number<Rva>(names, i * 4);
+        Rva target, rva;
+        Ordinal ord;
+        std::memcpy(&target, eat_ptr + i * 4, 4);
+        std::memcpy(&ord, ord_ptr + i * 2, 2);
+        if (!target || (target >= dir.rva && target - dir.rva < dir.size) || ord != i) return false;
+        if (target < exp_lo || target >= exp_hi) {
+            const auto& s = section(target, 1, "export");
+            exp_lo = s.rva;
+            exp_hi = s.rva + extent(s);
+        }
+        std::memcpy(&rva, names_ptr + i * 4, 4);
         const auto pos = used;
         if (packed) {
             if (rva != first + pos || pos >= dense->names.size()) return false;
@@ -541,7 +604,9 @@ void PeReader::exports() {
     const auto named = number<Rva>(d, 24);
     if (Va{first} + count > 65536 || named > 65536) fail("too many export ordinals or names");
     image_.ordinal_base_ = first;
-    if (!image_.is_dll_ && count >= 1024 && named == count && dense_exports(d, count)) return;
+    // Dense DLLs can use the same compact lookup as executables. Forwarders,
+    // aliases and ordinal gaps still use the ordinary export table.
+    if (count >= 256 && named == count && dense_exports(d, count)) return;
     auto& out = image_.exports_;
     out.resize(count);
     if (count) {
@@ -694,8 +759,12 @@ void PeReader::exceptions() {
         unwind_hi = s.rva + s.raw_size;
     };
     bool unsorted = false;
-    for (std::size_t i = 0; i < table.size(); i += 12) {
-        const auto [start, end, unwind] = number<std::array<Rva, 3>>(table, i);
+    const auto* const table_ptr = table.data();
+    const auto table_size = table.size();
+    for (std::size_t i = 0; i < table_size; i += 12) {
+        std::array<Rva, 3> row;
+        std::memcpy(&row, table_ptr + i, 12);
+        const auto [start, end, unwind] = row;
         // Normal, disjoint functions with direct unwind data in the
         // already checked sections need no linker-specific handling.
         if (start >= prior_end && start < end && start >= code_lo && end <= code_hi &&
@@ -745,21 +814,25 @@ void PeReader::exceptions() {
             fail("relocation in unordered exception table");
         auto& sorted = contents.sorted_exceptions;
         static_assert(sizeof(sorted.front()) == 12);
-        sorted.resize(table.size() / 12);
+        sorted.resize(table_size / 12);
         // Go interleaves an ordered group of high RVAs with the ordinary
-        // functions. Split at the final function while making the private
-        // copy. Check the result before relying on this linker convention.
-        const auto split = number<Rva>(table, table.size() - 12);
+        // functions. Check each group while splitting the private copy.
+        const auto split = number<Rva>(table, table_size - 12);
         auto low = sorted.begin(), high = sorted.end();
-        for (std::size_t i = 0; i < table.size(); i += 12) {
-            const auto row = number<std::array<Rva, 3>>(table, i);
-            if (row[0] <= split) *low++ = row;
-            else *--high = row;
+        bool ordered = true;
+        for (std::size_t i = 0; i < table_size; i += 12) {
+            std::array<Rva, 3> row;
+            std::memcpy(&row, table_ptr + i, sizeof row);
+            if (row[0] <= split) {
+                if (low != sorted.begin() && (low - 1)->front() > row[0]) ordered = false;
+                *low++ = row;
+            } else {
+                if (high != sorted.end() && high->front() > row[0]) ordered = false;
+                *--high = row;
+            }
         }
-        std::reverse(high, sorted.end());
-        const auto before = [](const auto& a, const auto& b) { return a[0] < b[0]; };
-        if (!std::is_sorted(sorted.begin(), sorted.end(), before))
-            std::sort(sorted.begin(), sorted.end(), before);
+        if (ordered) std::reverse(high, sorted.end());
+        else std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a[0] < b[0]; });
         prior_end = 0;
         for (const auto& [start, end, unwind] : sorted) {
             if (start >= end || start < prior_end || (unwind & 1))
@@ -768,7 +841,7 @@ void PeReader::exceptions() {
             check_unwind(unwind, 4);
             prior_end = end;
         }
-        contents.segments.push_back({dir.rva, {reinterpret_cast<const std::uint8_t*>(sorted.data()), table.size()}});
+        contents.segments.push_back({dir.rva, {reinterpret_cast<const std::uint8_t*>(sorted.data()), table_size}});
     }
     image_.exception_directory_ = {dir.rva, dir.size};
 }
@@ -971,6 +1044,8 @@ void PeImage::bind_imports(Memory& memory, Va base, const std::function<Va(const
         if (rva + 8 == end) fail("duplicate import address");
         if (rva < end) fail("overlapping import addresses");
         end = rva + 8;
+        // The sorted, disjoint slots usually occupy one IAT page.
+        if (!pages.empty() && base + end - 1 - pages.back().first < page_size) continue;
         const Va last = (base + end - 1) & ~(page_size - 1);
         for (Va page = (base + rva) & ~(page_size - 1); page <= last; page += page_size)
             if (pages.empty() || pages.back().first != page) pages.emplace_back(page, None);
@@ -978,8 +1053,20 @@ void PeImage::bind_imports(Memory& memory, Va base, const std::function<Va(const
 
     auto changed = pages.begin();
     auto restore = [&] {
-        for (auto it = pages.begin(); it != changed; ++it)
-            memory.protect(it->first, page_size, it->second);
+        // Skip pages already RW and coalesce contiguous pages with identical
+        // prior rights into a single memory.protect() call.
+        for (auto it = pages.begin(); it != changed;) {
+            if (it->second == (Read | Write)) { ++it; continue; }
+            const Va start = it->first;
+            const unsigned rights = it->second;
+            Va len = page_size;
+            ++it;
+            while (it != changed && it->first == start + len && it->second == rights) {
+                len += page_size;
+                ++it;
+            }
+            memory.protect(start, len, rights);
+        }
     };
     try {
         for (; changed != pages.end(); ++changed)

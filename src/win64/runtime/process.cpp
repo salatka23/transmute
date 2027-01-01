@@ -381,10 +381,15 @@ Va stream_information(std::string_view name, Call& call, unsigned type, bool rea
     catch (const FileError&) { return 0xc0000008u; }
 }
 
+inline void write_dword(Memory& m, Va addr, Dword value) {
+    if (auto* dst = direct_span(m, addr, sizeof(Dword), fast_write)) std::memcpy(dst, &value, sizeof(Dword));
+    else m.write(addr, value);
+}
+
 Va write_standard(Call& call, unsigned stream) {
     auto* file = stream == 1 ? stdout : stderr;
     const auto size = Dword(call.arg(2));
-    if (call.arg(3)) call.memory.write(call.arg(3),0u);
+    if (call.arg(3)) write_dword(call.memory,call.arg(3),0u);
     check_buffer(call.memory,call.arg(1),size,Read);
     std::array<char,16384> data;
     Dword written = 0;
@@ -397,17 +402,18 @@ Va write_standard(Call& call, unsigned stream) {
         written += Dword(n);
         if (n != part) break;
     }
-    if (call.arg(3)) call.memory.write(call.arg(3),written);
+    if (call.arg(3)) write_dword(call.memory,call.arg(3),written);
     if (written != size || std::fflush(file)) throw FileError(232,"standard output pipe closed");
     return 1;
 }
 
-Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe, Cancellation& stop) {
+template<std::size_t ChunkSize>
+Va transfer_chunked(std::string_view name, Call& call, const Pipe::Ptr& pipe, Cancellation& stop) {
     auto& m = call.memory;
     auto arg = [&](unsigned i) { return call.arg(i); };
     const auto buffer = arg(1);
     const auto bytes = static_cast<Dword>(arg(2));
-    std::array<std::byte, 65536> chunk;
+    std::array<std::byte, ChunkSize> chunk;
     if (name == "PeekNamedPipe") {
         const auto size = std::min<std::size_t>(bytes, chunk.size());
         check_buffer(m, buffer, size);
@@ -416,14 +422,14 @@ Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe, Cancellati
             if (auto* dst = direct_span(m, buffer, copied, fast_write)) std::memcpy(dst, chunk.data(), copied);
             else m.write(buffer, chunk.data(), copied);
         }
-        if (arg(3)) m.write(arg(3), Dword(copied));
-        if (arg(4)) m.write(arg(4), Dword(total));
-        if (arg(5)) m.write(arg(5), 0u-Dword(copied)); // no messages in a byte pipe
+        if (arg(3)) write_dword(m, arg(3), Dword(copied));
+        if (arg(4)) write_dword(m, arg(4), Dword(total));
+        if (arg(5)) write_dword(m, arg(5), 0u-Dword(copied)); // no messages in a byte pipe
         return 1;
     }
     if (arg(4)) throw FileError(50, "overlapped anonymous pipes unsupported");
     if (!arg(3)) throw FileError(87, "missing pipe byte count");
-    m.write(arg(3), 0u);
+    write_dword(m, arg(3), 0u);
     const bool reading = name == "ReadFile";
     if (reading != pipe->readable()) throw FileError(5, "wrong pipe direction");
     check_buffer(m, buffer, bytes, reading ? Write : Read);
@@ -433,7 +439,7 @@ Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe, Cancellati
             if (auto* dst = direct_span(m, buffer, n, fast_write)) std::memcpy(dst, chunk.data(), n);
             else m.write(buffer, chunk.data(), n);
         }
-        m.write(arg(3), Dword(n));
+        write_dword(m, arg(3), Dword(n));
     } else {
         for (Dword done = 0; done < bytes;) {
             const auto part = std::min<std::size_t>(bytes - done, chunk.size());
@@ -444,11 +450,20 @@ Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe, Cancellati
             try { sent = pipe->write(chunk.data(),part,stop); }
             catch (const FileError& e) { throw FileError(e.code == 109 ? 232 : e.code,"the reader has gone"); }
             done += Dword(sent);
-            m.write(arg(3), done);
+            write_dword(m, arg(3), done);
             if (sent != part) break;
         }
     }
     return 1;
+}
+
+[[gnu::noinline]] Va transfer_large(std::string_view name, Call& call, const Pipe::Ptr& pipe, Cancellation& stop) {
+    return transfer_chunked<65536>(name, call, pipe, stop);
+}
+
+Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe, Cancellation& stop) {
+    if (static_cast<Dword>(call.arg(2)) > 4096) return transfer_large(name, call, pipe, stop);
+    return transfer_chunked<4096>(name, call, pipe, stop);
 }
 
 } // namespace
@@ -493,8 +508,8 @@ struct ProcessApi::Impl {
     CompletionPorts* ports;
     std::shared_ptr<Jobs> jobs = std::make_shared<Jobs>(ports);
     bool ended_by_job{}; // TerminateJobObject on a job of this process
-    ObjectNames own_names;
-    ObjectNames* names{&own_names}; // the process's, once bound
+    std::unique_ptr<ObjectNames> own_names;
+    ObjectNames* names{}; // the process's, once bound
     std::shared_ptr<DebugState> debug = std::make_shared<DebugState>();
     // Guest handle state must never close or modify the runner's file descriptors.
     std::array<std::optional<Dword>,3> standard{inherit,inherit,inherit};
@@ -508,8 +523,18 @@ struct ProcessApi::Impl {
 
     Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env, bool wait_children,
          CompletionPorts* ports)
-        : files(files), prefix(std::filesystem::absolute(prefix)), mode(mode), limit(limit),
-          environment(env), wait_children(wait_children), named(ports,files), ports(ports) {}
+        : files(files), prefix(std::move(prefix)), mode(mode), limit(limit),
+          environment(env), wait_children(wait_children), named(ports,files), ports(ports) {
+        if (!this->prefix.is_absolute()) this->prefix = std::filesystem::absolute(this->prefix);
+    }
+
+    ObjectNames& ensure_names() {
+        if (!names) {
+            own_names = std::make_unique<ObjectNames>();
+            names = own_names.get();
+        }
+        return *names;
+    }
 
     Va add(Object object, Va exact) {
         return handles.insert(std::move(object), exact);
@@ -822,7 +847,7 @@ struct ProcessApi::Impl {
 
     std::shared_ptr<Job> new_job(const std::u16string& path) {
         auto job = jobs->create(path);
-        if (!path.empty()) names->insert(path,ObjectType::Job,job);
+        if (!path.empty()) ensure_names().insert(path,ObjectType::Job,job);
         return job;
     }
 
@@ -831,7 +856,7 @@ struct ProcessApi::Impl {
         auto& m = call.memory;
         auto find_name = [&](Va address) {
             const auto text = name.ends_with('W') ? call.wide(address) : utf16(call.narrow(address));
-            auto found = names->find_win32(text);
+            auto found = ensure_names().find_win32(text);
             if (found.status) throw FileError(ObjectNames::win32_error(found.status),"job name");
             if (found.type != ObjectType::None && found.type != ObjectType::Job) throw FileError(6,"not a job");
             return found;
@@ -1110,10 +1135,16 @@ struct ProcessApi::Impl {
             const auto left = (page_size-address%page_size)/sizeof(T);
             const auto chunk = result.empty() ? 128u : block.size();
             const auto n = std::min({chunk,32768-result.size(),std::max<std::size_t>(left,1)});
-            m.read(address,block.data(),sizeof(T)*n);
-            const auto end = std::char_traits<T>::find(block.data(),n,T{});
-            result.append(block.data(),end ? end-block.data() : n);
-            if (end) return result;
+            if (const auto* src = address % alignof(T) ? nullptr : reinterpret_cast<const T*>(direct_span(m,address,sizeof(T)*n,fast_read))) {
+                const auto* end = std::char_traits<T>::find(src,n,T{});
+                result.append(src,end ? static_cast<std::size_t>(end-src) : n);
+                if (end) return result;
+            } else {
+                m.read(address,block.data(),sizeof(T)*n);
+                const auto end = std::char_traits<T>::find(block.data(),n,T{});
+                result.append(block.data(),end ? end-block.data() : n);
+                if (end) return result;
+            }
             address += sizeof(T)*n;
         }
         throw std::runtime_error("unterminated guest string");
@@ -1989,14 +2020,25 @@ std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
         if ((token < 0x100 || token > 0x102) && (token < first_handle || token >= handle_limit) &&
             !NamedPipes::owns(token) && !Mailslots::owns(token)) return std::nullopt;
     }
-    // A drive-qualified path cannot be a local pipe, mailslot or console
-    // device. Avoid three locks and three full reads (two with case folding)
-    // before FileApi resolves it. Leave all device prefixes to their owners.
-    if (name == "CreateFileW" && !impl_->stop.stop_requested()) {
+    // Only a separator or "co" can introduce a local pipe, mailslot or
+    // console device. Keep the checked drive probe for non-flat memory.
+    if ((name == "CreateFileW" || name == "CreateFileA") && !impl_->stop.stop_requested()) {
         const auto path = call.arg(0);
+        const auto disk_path = [&]<class T>() {
+            if (!path) return false;
+            T prefix[2];
+            if (const auto* p = direct_span(call.memory,path,sizeof prefix,fast_read)) {
+                std::memcpy(prefix,p,sizeof prefix);
+                return prefix[0] && prefix[0] != '\\' && prefix[0] != '/' &&
+                       static_cast<unsigned>(prefix[0]) < 128 &&
+                       ((prefix[0] | 32) != 'c' || (prefix[1] | 32) != 'o');
+            }
+            return sizeof(T) == 2 && (call.memory.read<char16_t>(path) | 32) == u'c' &&
+                   call.memory.read<char16_t>(path+2) == u':';
+        };
         try {
-            if (path && (call.memory.read<char16_t>(path) | 32) == u'c' &&
-                call.memory.read<char16_t>(path+2) == u':') return std::nullopt;
+            if (name.back() == 'W' ? disk_path.operator()<char16_t>() : disk_path.operator()<char>())
+                return std::nullopt;
         } catch (const MemoryFault&) {
             call.error(998);
             return UINT64_MAX;

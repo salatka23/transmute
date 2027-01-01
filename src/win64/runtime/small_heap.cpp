@@ -169,27 +169,66 @@ unsigned own_arena() {
 } // namespace
 
 struct SmallHeap::Impl {
+    // Reserve the sparse table on first use. Both the table and the
+    // separately initialized arenas live until all heap users have stopped.
+    using Cell = std::atomic<Run*>;
+
     Memory& memory;
     const FlatView flat_view;
     Va first, span;
-    std::array<Arena, arena_count> arenas;
-    // One entry per 64 KiB of the range, zero-filled on demand by the host.
-    std::atomic<Run*>* table{};
-    std::size_t table_bytes;
+    Arena primary_arena;
+    std::array<std::atomic<Arena*>, arena_count - 1> extra_arenas{};
+    std::atomic<Cell*> table{};
+    const std::size_t table_bytes;
+    std::mutex init_mutex;
 
     Impl(Memory& memory, Va first, Va last)
         : memory(memory), flat_view(memory.flat()), first(first), span(last - first),
-          table_bytes((last - first) / run_size * sizeof(*table)) {
-        void* p = mmap(nullptr, table_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p == MAP_FAILED) throw std::bad_alloc();
-        table = static_cast<std::atomic<Run*>*>(p);
+          table_bytes(span / run_size * sizeof(Cell)) {}
+    ~Impl() {
+        for (auto& a : extra_arenas) delete a.load(std::memory_order_relaxed);
+        if (auto* p = table.load(std::memory_order_relaxed)) munmap(p, table_bytes);
     }
-    ~Impl() { munmap(table, table_bytes); }
 
-    std::atomic<Run*>& cell(Va address) const { return table[(address - first) >> run_shift]; }
+    Arena* try_arena(unsigned idx) noexcept {
+        if (idx == 0) return &primary_arena;
+        return extra_arenas[idx - 1].load(std::memory_order_acquire);
+    }
+
+    Arena& ensure_arena(unsigned idx) {
+        if (idx == 0) return primary_arena;
+        auto& slot = extra_arenas[idx - 1];
+        if (auto* a = slot.load(std::memory_order_acquire)) return *a;
+        std::lock_guard lock(init_mutex);
+        if (auto* a = slot.load(std::memory_order_relaxed)) return *a;
+        auto* a = new Arena();
+        slot.store(a, std::memory_order_release);
+        return *a;
+    }
+
+    Cell& ensure_cell(Va address) {
+        auto* p = table.load(std::memory_order_acquire);
+        if (!p) [[unlikely]] {
+            std::lock_guard lock(init_mutex);
+            p = table.load(std::memory_order_relaxed);
+            if (!p) {
+                void* mapping = mmap(nullptr, table_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                if (mapping == MAP_FAILED) throw std::bad_alloc();
+                p = static_cast<Cell*>(mapping);
+                table.store(p, std::memory_order_release);
+            }
+        }
+        return p[(address - first) >> run_shift];
+    }
+
+    Cell& cell(Va address) const {
+        return table.load(std::memory_order_relaxed)[(address - first) >> run_shift];
+    }
     Run* run_at(Va address) const {
         const Va delta = address - first;
-        return delta >= span ? nullptr : table[delta >> run_shift].load(std::memory_order_acquire);
+        if (delta >= span) return nullptr;
+        const auto* p = table.load(std::memory_order_acquire);
+        return p ? p[delta >> run_shift].load(std::memory_order_acquire) : nullptr;
     }
 
     // Calls visit(run, slot index) for an allocated block, under the lock of
@@ -234,7 +273,9 @@ SmallHeap::SmallHeap(Memory& memory, Va first, Va last) : impl_(std::make_unique
 SmallHeap::~SmallHeap() = default;
 
 Va SmallHeap::allocate(Va bytes, bool zero, Va preserved) {
-    auto& arena = impl_->arenas[own_arena()];
+    auto* arena_ptr = impl_->try_arena(own_arena());
+    if (!arena_ptr) [[unlikely]] return 0;
+    auto& arena = *arena_ptr;
     const unsigned cls = class_of(bytes);
     Va address;
     {
@@ -260,7 +301,10 @@ Va SmallHeap::allocate(Va bytes, bool zero, Va preserved) {
 }
 
 void SmallHeap::add(Va base, Va bytes) {
-    auto& arena = impl_->arenas[own_arena()];
+    // Ensure the backing table and arena before taking arena.mutex
+    // so mmap/alloc failures leave arena state untouched and locks never nest.
+    auto& slot = impl_->ensure_cell(base);
+    auto& arena = impl_->ensure_arena(own_arena());
     const unsigned cls = class_of(bytes);
     const auto& info = classes[cls];
     std::lock_guard lock(arena.mutex);
@@ -284,7 +328,7 @@ void SmallHeap::add(Va base, Va bytes) {
     }
     run->base = base;
     arena.link_front(run);
-    impl_->cell(base).store(run, std::memory_order_release);
+    slot.store(run, std::memory_order_release);
 }
 
 bool SmallHeap::owns(Va address) const { return impl_->run_at(address) != nullptr; }

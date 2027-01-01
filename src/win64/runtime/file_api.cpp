@@ -214,7 +214,10 @@ struct Request {
         return buffer.storage.empty() ? std::u16string(text) : std::move(buffer.storage);
     }
     template<class T> void output(unsigned index, const T& value) const {
-        if (arg(index)) call.memory.write(arg(index), value);
+        if (const auto addr = arg(index)) {
+            if (auto* dst = direct_span(call.memory, addr, sizeof(T), fast_write)) std::memcpy(dst, &value, sizeof(T));
+            else call.memory.write(addr, value);
+        }
     }
     Va string(const std::u16string& text, Dword capacity, Va result, Va part = 0) const {
         const auto narrow = wide ? std::string{} : utf8(text);
@@ -406,10 +409,12 @@ Va convert_time(std::string_view op, Request r) {
     return 1;
 }
 
-Dword transfer_data(File& file,Memory& memory,bool write,Va buffer,Dword bytes,bool positioned,Va offset) {
+template<std::size_t Chunk>
+[[gnu::noinline]] Dword transfer_chunks(File& file,Memory& memory,bool write,Va buffer,Dword bytes,
+                                            bool positioned,Va offset) {
     // Complete ordinary disk I/O synchronously in bounded chunks. Host
     // pointers never reach the guest and no untrusted count sizes an allocation.
-    std::array<std::byte, 65536> chunk;
+    std::array<std::byte, Chunk> chunk;
     // A conflict in a later chunk must fail the entire transfer without
     // modifying the guest buffer, cursor or earlier bytes on disk.
     if (bytes > chunk.size()) file.check_io(write, positioned, offset, bytes);
@@ -433,6 +438,13 @@ Dword transfer_data(File& file,Memory& memory,bool write,Va buffer,Dword bytes,b
         if (processed < n) break;
     }
     return done;
+}
+
+Dword transfer_data(File& file,Memory& memory,bool write,Va buffer,Dword bytes,bool positioned,Va offset) {
+    if (!bytes) return 0;
+    // Ordinary small reads and writes need no 64 KiB stack probe.
+    if (bytes <= 4096) return transfer_chunks<4096>(file,memory,write,buffer,bytes,positioned,offset);
+    return transfer_chunks<65536>(file,memory,write,buffer,bytes,positioned,offset);
 }
 
 // What completes a request: the event in its OVERLAPPED, looked up first so
@@ -674,14 +686,17 @@ struct FileApi::Impl {
     std::mutex mutex;
     std::array<OpenFile,3> streams;
     CompletionPorts ports;
-    DirectoryChanges changes{files,ports};
+    std::mutex aux_mutex;
+    std::unique_ptr<DirectoryChanges> changes;
+    std::atomic<DirectoryChanges*> changes_ptr{nullptr};
     Events events; // set once, before any program runs
+    Apcs apcs;
     std::atomic<bool> stopping{};
     Variables variables;
     FileHandleTable handles;
     std::map<std::u16string, std::weak_ptr<FileSection>> named;
-    ObjectNames own_names;
-    ObjectNames* names{&own_names}; // the process's, once bound
+    std::unique_ptr<ObjectNames> own_names;
+    ObjectNames* names{}; // the process's, once bound; own_names lazily in standalone tests
     std::map<Va, std::shared_ptr<MemoryView>> views;
     std::map<Va, Va> image_views; // and their sizes
     std::function<void(Va,Va)> images;
@@ -692,6 +707,27 @@ struct FileApi::Impl {
     std::atomic<bool> ansi{true}; // both virtual code pages use UTF-8
 
     explicit Impl(Files& files) : files(files) {}
+
+    ObjectNames& ensure_names() {
+        if (!names) {
+            own_names = std::make_unique<ObjectNames>();
+            names = own_names.get();
+        }
+        return *names;
+    }
+
+    DirectoryChanges& ensure_changes() {
+        if (auto* p = changes_ptr.load(std::memory_order_acquire)) return *p;
+        std::lock_guard lock(aux_mutex);
+        if (!changes) {
+            auto watcher = std::make_unique<DirectoryChanges>(files, ports);
+            watcher->bind(events, apcs);
+            if (stopping.load(std::memory_order_acquire)) watcher->request_stop();
+            changes = std::move(watcher);
+            changes_ptr.store(changes.get(), std::memory_order_release);
+        }
+        return *changes;
+    }
 
     Va add(Handle object, Va exact = 0) {
         return handles.insert(std::move(object), exact);
@@ -784,7 +820,7 @@ struct FileApi::Impl {
         FileSection::Ptr object;
         auto path = request.path;
         if (!path.empty() && !request.native) {
-            auto found = names->find_win32(path);
+            auto found = ensure_names().find_win32(path);
             if (found.status) throw FileError(ObjectNames::win32_error(found.status),"mapping name");
             if (found.type != ObjectType::None && found.type != ObjectType::Section) throw FileError(6,"not a mapping");
             path = std::move(found.path);
@@ -810,7 +846,7 @@ struct FileApi::Impl {
             if (request.create && !object->attributes()) object->attributes((kind ? kind : commit) | caching);
             if (!path.empty()) {
                 named[path] = object;
-                names->insert(path,ObjectType::Section,object);
+                ensure_names().insert(path,ObjectType::Section,object);
             }
         }
         const auto available = section_rights(object->protection());
@@ -1193,7 +1229,7 @@ struct FileApi::Impl {
         auto& entry = handle(token);
         if (flags(entry) & 2) return false;
         if (auto* object = std::get_if<OpenFile>(&entry)) {
-            changes.close(token);
+            if (auto* ch = changes_ptr.load(std::memory_order_acquire)) ch->close(token);
             if (object->state.use_count() == 1) object->file->cancel_locks();
         }
         handles.erase(token);
@@ -1672,9 +1708,11 @@ void FileApi::close_file(Va token, const File& expected, bool borrowed) {
 }
 
 CompletionPorts& FileApi::completion_ports() { return impl_->ports; }
-void FileApi::bind_events(Events events, Apcs apcs) { 
+void FileApi::bind_events(Events events, Apcs apcs) {
+    std::lock_guard lock(impl_->aux_mutex);
     impl_->events = events;
-    impl_->changes.bind(std::move(events),std::move(apcs));
+    impl_->apcs = apcs;
+    if (impl_->changes) impl_->changes->bind(std::move(events),std::move(apcs));
 }
 void FileApi::bind_images(std::function<void(Va,Va)> changed) { impl_->images = std::move(changed); }
 void FileApi::bind_environment(Variables variables) { impl_->variables = std::move(variables); }
@@ -1683,11 +1721,19 @@ bool FileApi::owns_wait(Va handle) {
 }
 WaitSource FileApi::wait_source(Va handle, std::function<void()> wake) {
     if (CompletionPorts::owns(handle)) return impl_->ports.wait_source(handle,std::move(wake));
-    return impl_->changes.wait_source(handle,std::move(wake));
+    if (auto* ch = impl_->changes_ptr.load(std::memory_order_acquire))
+        return ch->wait_source(handle,std::move(wake));
+    return {{},6};
 }
 void FileApi::request_stop() {
     impl_->stopping = true;
-    impl_->changes.request_stop();
+    // Pair with first use so shutdown cannot miss a newly created watcher.
+    DirectoryChanges* changes;
+    {
+        std::lock_guard lock(impl_->aux_mutex);
+        changes = impl_->changes.get();
+    }
+    if (changes) changes->request_stop();
     impl_->ports.request_stop();
     std::lock_guard lock(impl_->mutex);
     impl_->handles.cancel_all_locks();
@@ -1841,7 +1887,7 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
         if (op == "LockFile" || op == "UnlockFile" || op == "LockFileEx" || op == "UnlockFileEx")
             return impl_->lock_file(op, Request{call, false});
         if (op.find("ChangeNotification")!=op.npos)
-            return impl_->changes.change_notification(op,call);
+            return impl_->ensure_changes().change_notification(op,call);
         if (op=="CopyFile" || op=="CopyFileEx") {
             // Reentrant progress callbacks may use the same file table.
             copy_file(impl_->files,*this,call,op=="CopyFileEx",name.ends_with('W'),impl_->stopping);
@@ -1886,7 +1932,7 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
         }
         if (op=="ReadDirectoryChangesW") {
             auto& object=impl_->get<OpenFile>(call.arg(0));
-            auto wait=impl_->changes.read(object.file,object.state->completion,object.access,call);
+            auto wait=impl_->ensure_changes().read(object.file,object.state->completion,object.access,call);
             lock.unlock();
             if (wait) wait();
             return 1;
@@ -1894,14 +1940,17 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
         if (op=="CancelIo" || op=="CancelIoEx") {
             impl_->get<OpenFile>(call.arg(0));
             const bool extended=op=="CancelIoEx";
-            impl_->changes.cancel(call.arg(0),extended ? call.arg(1) : 0,extended);
+            // CancelIoEx must report ERROR_NOT_FOUND even before the first watch.
+            impl_->ensure_changes().cancel(call.arg(0),extended ? call.arg(1) : 0,extended);
             return 1;
         }
         if (op=="GetOverlappedResult" && call.arg(3)) {
-            if (auto wait=impl_->changes.pending(call.arg(0),call.arg(1))) {
-                lock.unlock();
-                wait();
-                lock.lock();
+            if (auto* ch = impl_->changes_ptr.load(std::memory_order_acquire)) {
+                if (auto wait=ch->pending(call.arg(0),call.arg(1))) {
+                    lock.unlock();
+                    wait();
+                    lock.lock();
+                }
             }
         }
         return impl_->invoke(op, Request{call, name.ends_with('W')});

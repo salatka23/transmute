@@ -55,38 +55,45 @@ std::string key(std::string_view name) {
     return result;
 }
 
+bool istarts_with_ascii(std::string_view value, std::string_view lower_prefix) noexcept {
+    if (value.size() < lower_prefix.size()) return false;
+    for (std::size_t i = 0; i < lower_prefix.size(); ++i) {
+        char ch = value[i];
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+        if (ch != lower_prefix[i]) return false;
+    }
+    return true;
+}
+
 // KernelBase, or kernel32 in the place of a core API set.
-bool core_host(std::string_view dll, std::string_view library) {
-    constexpr std::string_view prefix = "api-ms-win-core-";
+bool core_host(std::string_view dll, std::string_view library) noexcept {
     return library == "kernelbase.dll" ||
-        (library == "kernel32.dll" && dll.size() >= prefix.size() && lower(dll.substr(0,prefix.size())) == prefix);
+        (library == "kernel32.dll" && istarts_with_ascii(dll, "api-ms-win-core-"));
 }
 
 bool system_library(std::string_view name) {
-    constexpr std::string_view native[]{
-        "kernel32.dll", "kernelbase.dll", "ntdll.dll", "msvcrt.dll", "ucrtbase.dll",
-        "msvcr120.dll", "msvcp140.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll",
-        "advapi32.dll", "user32.dll", "gdi32.dll", "shell32.dll", "oleaut32.dll",
-        "ole32.dll", "comctl32.dll", "comdlg32.dll", "version.dll", "shlwapi.dll",
-        "winmm.dll", "bcrypt.dll", "bcryptprimitives.dll", "ws2_32.dll", "dbghelp.dll", "crypt32.dll",
-        "wintrust.dll", "sensapi.dll", "wininet.dll", "winhttp.dll", "imm32.dll", "msimg32.dll",
-        "uxtheme.dll", "dwmapi.dll", "dwrite.dll", "d2d1.dll", "gdiplus.dll", "d3d11.dll", "dxgi.dll", "d3d9.dll", "d3d8.dll", "ddraw.dll", "ddrawex.dll", "psapi.dll",
-        "iphlpapi.dll", "userenv.dll", "secur32.dll", "avicap32.dll",
-        "glu32.dll", "opengl32.dll", "shfolder.dll", "vcomp120.dll", "mscoree.dll",
-        // Present on every supported Windows release. Imports bind to
-        // services or to traps that report the exact name at first use.
-        "normaliz.dll", "pdh.dll", "wldap32.dll", "netapi32.dll", "rpcrt4.dll", "powrprof.dll", "mlang.dll",
-        "propsys.dll", "cabinet.dll", "msi.dll", "setupapi.dll", "cfgmgr32.dll", "newdev.dll", "mswsock.dll",
-        "ncrypt.dll", "dnsapi.dll", "icu.dll", "winspool.drv", "oleacc.dll", "wtsapi32.dll", "credui.dll",
-        "mpr.dll", "winscard.dll", "hid.dll", "urlmon.dll", "uiautomationcore.dll", "oledlg.dll",
-        "msvcp140_1.dll", "usp10.dll", "sspicli.dll", "wsock32.dll", "combase.dll",
-        "riched20.dll", "msftedit.dll", "riched32.dll", "shcore.dll",
-        // Qt 6 Core and Gui import these directly. --d3d vkd3d replaces d3d12.
-        "authz.dll", "imagehlp.dll", "d3d12.dll",
-        // The Vulkan loader, thunked to the host's MoltenVK.
-        "vulkan-1.dll"
+    static constexpr std::string_view native[]{
+        "advapi32.dll", "authz.dll", "avicap32.dll", "bcrypt.dll", "bcryptprimitives.dll",
+        "cabinet.dll", "cfgmgr32.dll", "combase.dll", "comctl32.dll", "comdlg32.dll",
+        "credui.dll", "crypt32.dll", "d2d1.dll", "d3d11.dll", "d3d12.dll", "d3d8.dll",
+        "d3d9.dll", "dbghelp.dll", "ddraw.dll", "ddrawex.dll", "dnsapi.dll", "dwmapi.dll",
+        "dwrite.dll", "dxgi.dll", "gdi32.dll", "gdiplus.dll", "glu32.dll", "hid.dll",
+        "icu.dll", "imagehlp.dll", "imm32.dll", "iphlpapi.dll", "kernel32.dll",
+        "kernelbase.dll", "mlang.dll", "mpr.dll", "mscoree.dll", "msftedit.dll", "msi.dll",
+        "msimg32.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcr120.dll",
+        "msvcrt.dll", "mswsock.dll", "ncrypt.dll", "netapi32.dll", "newdev.dll",
+        "normaliz.dll", "ntdll.dll", "ole32.dll", "oleacc.dll", "oleaut32.dll", "oledlg.dll",
+        "opengl32.dll", "pdh.dll", "powrprof.dll", "propsys.dll", "psapi.dll", "riched20.dll",
+        "riched32.dll", "rpcrt4.dll", "secur32.dll", "sensapi.dll", "setupapi.dll",
+        "shcore.dll", "shell32.dll", "shfolder.dll", "shlwapi.dll", "sspicli.dll",
+        "ucrtbase.dll", "uiautomationcore.dll", "urlmon.dll", "user32.dll", "userenv.dll",
+        "usp10.dll", "uxtheme.dll", "vcomp120.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+        "version.dll", "vulkan-1.dll", "winhttp.dll", "wininet.dll", "winmm.dll",
+        "winscard.dll", "winspool.drv", "wintrust.dll", "wldap32.dll", "ws2_32.dll",
+        "wsock32.dll", "wtsapi32.dll"
     };
-    return std::find(std::begin(native),std::end(native),name) != std::end(native) ||
+    static_assert(std::ranges::is_sorted(native));
+    return std::binary_search(std::begin(native),std::end(native),name) ||
         Devices::system_library(name) || Media::system_library(name);
 }
 
@@ -434,9 +441,27 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
                 library = {dll,0,key(dll)};
                 if (!core_host(dll,library.core)) library.core.clear();
             }
-            const bool advapi = kernelbase_advapi(library.core,symbol);
+            const bool core = !library.core.empty() && !symbol.empty();
+            const bool in_core = core && system_export(library.core,symbol);
+            const bool advapi = core && !in_core && system_export("advapi32.dll",symbol);
             auto& target = advapi ? advapi_base : library.base;
             if (!target) target = load(t,advapi ? std::string_view("advapi32.dll") : dll,false,false,0,&current);
+            // Core API sets and their advapi forwards are named services.
+            // Reuse the classification above only while there are no aliases
+            // and the host really is the built-in DLL we just classified.
+            if (core && target) {
+                auto& mod = modules_.at(target);
+                if (!mod.image && mod.symbols.empty() &&
+                    mod.name == (advapi ? std::string_view("advapi32.dll") : std::string_view(library.core))) {
+                    auto hint = !mod.resolved.empty() && mod.resolved.rbegin()->first < symbol
+                        ? mod.resolved.end() : mod.resolved.lower_bound(symbol);
+                    if (hint != mod.resolved.end() && hint->first == symbol) return hint->second.address;
+                    const bool available = in_core || advapi;
+                    const auto address = register_service(mod.name,symbol,!available);
+                    mod.resolved.emplace_hint(hint,symbol,Module::Resolved{address,available});
+                    return address;
+                }
+            }
             const auto result = resolve(t,target,symbol,ordinal,true,0,entry.hint);
             if (!result) {
                 const auto item = symbol.empty() ? "#" + std::to_string(ordinal) : std::string(symbol);
@@ -478,14 +503,17 @@ bool Runtime::ntdll_crt_export(std::string_view name) {
         "towlower","towupper","vsprintf","wcscat","wcschr","wcscmp","wcscpy","wcscspn","wcslen","wcsncat",
         "wcsncmp","wcsncpy","wcspbrk","wcsrchr","wcsspn","wcsstr","wcstol","wcstombs","wcstoul"
     };
-    return std::ranges::find(names,name) != std::end(names);
+    static_assert(std::ranges::is_sorted(names));
+    return std::binary_search(std::begin(names),std::end(names),name);
 }
 
 Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::string_view symbol,
                                                 unsigned ordinal) {
-    // resolve() already has the canonical name. Ordinary kernel32 imports
-    // have neither data exports nor the API sets' advapi forwarding rules.
-    if (dll == "kernel32.dll" && !symbol.empty())
+    // Common canonical hosts with no data exports or name forwarding.
+    if (!symbol.empty() && (dll == "kernel32.dll" || dll == "advapi32.dll" || dll == "user32.dll" ||
+        dll == "gdi32.dll" || dll == "ws2_32.dll" || dll == "bcrypt.dll" || dll == "ole32.dll" ||
+        dll == "vcruntime140.dll" || dll == "vcruntime140_1.dll" ||
+        (dll == "ucrtbase.dll" && !symbol.starts_with("_o_"))))
         return {std::string(dll),std::string(symbol),
                 system_export(dll,symbol) ? ImportBinding::Service : ImportBinding::Missing};
     auto library = key(dll);
@@ -697,14 +725,20 @@ void Runtime::add_service(Va address, std::string_view library, std::string_view
     if (address >= service_base+second_address) return;
     auto& stub = stubs_[(address-service_base)/page_size];
     if (stub == Stub::None) {
-        std::array<std::uint8_t,page_size> code;
-        code.fill(0xcc);
-        for (std::size_t at = 0; at < code.size(); at += 16) {
-            constexpr std::array<std::uint8_t,6> start{0x0f,0x1f,0x44,0,0,0xe9}; // nop, jmp
-            constexpr std::int32_t distance = second_address-10;
-            std::ranges::copy(start,code.begin()+at);
-            std::memcpy(code.data()+at+start.size(),&distance,sizeof distance);
-        }
+        static constexpr auto code = []() consteval {
+            std::array<std::uint8_t,page_size> page{};
+            for (auto& b : page) b = 0xcc;
+            constexpr std::uint32_t dist = static_cast<std::uint32_t>(second_address - 10);
+            for (std::size_t at = 0; at < page.size(); at += 16) {
+                page[at+0] = 0x0f; page[at+1] = 0x1f; page[at+2] = 0x44;
+                page[at+3] = 0x00; page[at+4] = 0x00; page[at+5] = 0xe9;
+                page[at+6] = static_cast<std::uint8_t>(dist);
+                page[at+7] = static_cast<std::uint8_t>(dist >> 8);
+                page[at+8] = static_cast<std::uint8_t>(dist >> 16);
+                page[at+9] = static_cast<std::uint8_t>(dist >> 24);
+            }
+            return page;
+        }();
         const auto page = address & ~(page_size-1);
         memory_.map(page,page_size,Read | Write);
         memory_.write(page,code);
@@ -742,24 +776,37 @@ void Runtime::adopt_service(Va address, std::string_view library, std::string_vi
 
 namespace {
 // Doubly linked LIST_ENTRY operations on guest memory.
+void write_va(Memory& m, Va addr, Va value) {
+    if (auto* p = direct_span(m,addr,sizeof(Va),fast_write)) std::memcpy(p,&value,sizeof(Va));
+    else m.write(addr,value);
+}
+Va read_va(Memory& m, Va addr) {
+    if (const auto* p = direct_span(m,addr,sizeof(Va),fast_read)) {
+        Va v;
+        std::memcpy(&v,p,sizeof(Va));
+        return v;
+    }
+    return m.read<Va>(addr);
+}
 void list_init(Memory& m, Va head) {
-    m.write(head,head);
-    m.write(head+8,head);
+    const std::array<Va,2> links{head,head};
+    if (auto* p = direct_span(m,head,sizeof(links),fast_write)) std::memcpy(p,links.data(),sizeof(links));
+    else m.write(head,links);
 }
 void list_append(Memory& m, Va head, Va link) {
-    const auto last = m.read<Va>(head+8);
-    m.write(link,head);
-    m.write(link+8,last);
-    m.write(last,link);
-    m.write(head+8,link);
+    const auto last = read_va(m,head+8);
+    const std::array<Va,2> links{head,last};
+    if (auto* p = direct_span(m,link,sizeof(links),fast_write)) std::memcpy(p,links.data(),sizeof(links));
+    else m.write(link,links);
+    write_va(m,last,link);
+    write_va(m,head+8,link);
 }
 void list_remove(Memory& m, Va link) {
-    const auto next = m.read<Va>(link), prior = m.read<Va>(link+8);
+    const auto next = read_va(m,link), prior = read_va(m,link+8);
     if (!next || !prior) return;
-    m.write(prior,next);
-    m.write(next+8,prior);
-    m.write(link,link);
-    m.write(link+8,link);
+    write_va(m,prior,next);
+    write_va(m,next+8,prior);
+    list_init(m,link);
 }
 } // namespace
 
@@ -767,39 +814,52 @@ void list_remove(Memory& m, Va link) {
 // x64 LDR_DATA_TABLE_ENTRY records. Programs and crash reporters walk them
 // directly; the records are rebuilt here and never read back.
 void Runtime::ldr_link(Module& m) {
-    if (!memory_.read<Va>(peb+0x18)) {
+    if (!read_va(memory_,peb+0x18)) {
         memory_.write<std::uint32_t>(loader_data,0x58);
         memory_.write<std::uint8_t>(loader_data+4,1);
         for (Va head : {loader_data+0x10,loader_data+0x20,loader_data+0x30}) list_init(memory_,head);
-        memory_.write(peb+0x18,loader_data);
+        write_va(memory_,peb+0x18,loader_data);
     }
-    const auto& path = m.path.empty() ? utf16(m.name) : m.path;
+    const auto fallback = m.path.empty() ? utf16(m.name) : std::u16string{};
+    const std::u16string_view path = m.path.empty() ? fallback : m.path;
     const auto base_name = path.substr(path.find_last_of(u"\\/")+1);
     constexpr Va record = 0x140;
     const auto bytes = record + (path.size() + base_name.size() + 2) * 2;
     const auto entry = vm_.allocate(bytes,true);
+    if (!entry) throw LoadError(8,"loader entry allocation failed");
     m.ldr_entry = entry;
-    for (Va link : {entry,entry+0x10,entry+0x20,entry+0x70,entry+0xa0}) list_init(memory_,link);
+    // The allocator already zeroed the record, including both terminators.
+    // Keep ordered and non-flat memory on the checked write path.
+    auto* raw = direct_span(memory_,entry,bytes,fast_write);
+    auto put = [&](std::size_t off, const auto& val) {
+        if (raw) std::memcpy(raw + off,&val,sizeof(val));
+        else memory_.write(entry + off,val);
+    };
+    for (Va off : {Va{0},Va{0x10},Va{0x20},Va{0x70},Va{0xa0}}) {
+        const std::array<Va,2> self{entry + off,entry + off};
+        put(off,self);
+    }
+    const auto size = m.image ? m.image->size() : 0x10000u;
+    put(0x30,m.base);
+    put(0x38,m.image && m.image->entry_rva() ? m.base + m.image->entry_rva() : Va{});
+    put(0x40,static_cast<std::uint32_t>(size));
+    auto put_str = [&](std::size_t at, std::size_t buf_off, std::u16string_view text) {
+        if (raw) std::memcpy(raw + buf_off,text.data(),text.size()*2);
+        else memory_.write(entry+buf_off,text.data(),text.size()*2);
+        put(at,static_cast<std::uint16_t>(text.size()*2));
+        put(at+2,static_cast<std::uint16_t>(text.size()*2+2));
+        put(at+8,entry + buf_off);
+    };
+    put_str(0x48,record,path);
+    put_str(0x58,record + (path.size()+1)*2,base_name);
+    const bool dll = !m.image || m.image->is_dll();
+    put(0x68,dll ? 0x4u : 0u); // LDRP_IMAGE_DLL
+    put(0x6c,std::uint16_t{0xffff});
+    put(0x6e,static_cast<std::uint16_t>(m.tls_index < static_tls_.size() ? 0xffff : 0));
+    put(0xf8,m.image ? m.image->preferred_base() : m.base);
+    put(0x114,std::uint32_t{1});
     list_append(memory_,loader_data+0x10,entry);
     list_append(memory_,loader_data+0x20,entry+0x10);
-    const auto size = m.image ? m.image->size() : 0x10000u;
-    memory_.write(entry+0x30,m.base);
-    memory_.write(entry+0x38,m.image && m.image->entry_rva() ? m.base + m.image->entry_rva() : Va{});
-    memory_.write<std::uint32_t>(entry+0x40,static_cast<std::uint32_t>(size));
-    auto string = [&](Va at, Va buffer, const std::u16string& text) {
-        memory_.write(buffer,text.data(),text.size()*2);
-        memory_.write<std::uint16_t>(at,static_cast<std::uint16_t>(text.size()*2));
-        memory_.write<std::uint16_t>(at+2,static_cast<std::uint16_t>(text.size()*2+2));
-        memory_.write(at+8,buffer);
-    };
-    string(entry+0x48,entry+record,path);
-    string(entry+0x58,entry+record+(path.size()+1)*2,base_name);
-    const bool dll = !m.image || m.image->is_dll();
-    memory_.write<std::uint32_t>(entry+0x68,dll ? 0x4u : 0u); // LDRP_IMAGE_DLL
-    memory_.write<std::uint16_t>(entry+0x6c,0xffff);
-    memory_.write<std::uint16_t>(entry+0x6e,m.tls_index < static_tls_.size() ? 0xffff : 0);
-    memory_.write(entry+0xf8,m.image ? m.image->preferred_base() : m.base);
-    memory_.write<std::uint32_t>(entry+0x114,1);
 }
 
 void Runtime::ldr_initialized(Module& m) {
@@ -1019,8 +1079,12 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
         return name.back() == 'W' ? copy(result) : copy(utf8(result));
     }
     if (name == "GetModuleHandleA" || name == "GetModuleHandleW") {
-        auto base = c.arg(0) ? lookup(path()) : image_base_;
-        if (!base && c.arg(0)) base = resident(t,path());
+        Va base = image_base_;
+        if (c.arg(0)) {
+            const auto requested = path();
+            base = lookup(requested);
+            if (!base) base = resident(t,requested);
+        }
         if (!base) c.error(126);
         return base;
     }
@@ -1057,18 +1121,20 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
 
 namespace transmute::win64 {
 namespace {
-constexpr std::string_view loader_names[]{
-    "LdrLoadDll","LdrUnloadDll","LdrGetDllHandle","LdrGetProcedureAddress","LdrFindEntryForAddress",
-    "LdrLockLoaderLock","LdrUnlockLoaderLock","LdrRegisterDllNotification","LdrUnregisterDllNotification",
-    "RtlAcquirePebLock","RtlReleasePebLock","RtlDllShutdownInProgress","NtTerminateProcess","ZwTerminateProcess",
-    "NtOpenProcessToken","NtOpenProcessTokenEx","ZwOpenProcessToken","ZwOpenProcessTokenEx",
-    "NtAdjustPrivilegesToken","ZwAdjustPrivilegesToken","NtQueryInformationToken","ZwQueryInformationToken",
+constexpr std::array<std::string_view,22> loader_names{
+    "LdrFindEntryForAddress","LdrGetDllHandle","LdrGetProcedureAddress","LdrLoadDll",
+    "LdrLockLoaderLock","LdrRegisterDllNotification","LdrUnloadDll","LdrUnlockLoaderLock",
+    "LdrUnregisterDllNotification","NtAdjustPrivilegesToken","NtOpenProcessToken",
+    "NtOpenProcessTokenEx","NtQueryInformationToken","NtTerminateProcess","RtlAcquirePebLock",
+    "RtlDllShutdownInProgress","RtlReleasePebLock","ZwAdjustPrivilegesToken","ZwOpenProcessToken",
+    "ZwOpenProcessTokenEx","ZwQueryInformationToken","ZwTerminateProcess"
 };
+static_assert(std::ranges::is_sorted(loader_names));
 } // namespace
 
 bool Runtime::loader_export(std::string_view library, std::string_view name) {
     if (name == "GetProcessVersion") return library == "kernel32.dll" || library == "kernelbase.dll";
-    return library == "ntdll.dll" && std::ranges::find(loader_names,name) != std::end(loader_names);
+    return library == "ntdll.dll" && std::binary_search(loader_names.begin(),loader_names.end(),name);
 }
 
 // The native loader interface over the same module table as LoadLibrary.
@@ -1102,7 +1168,7 @@ std::optional<Va> Runtime::loader_api(std::string_view name, Call& c, GuestThrea
         }
         return Va{version[1]} << 16 | version[0];
     }
-    if (std::ranges::find(loader_names,name) == std::end(loader_names)) return std::nullopt;
+    if (!std::binary_search(loader_names.begin(),loader_names.end(),name)) return std::nullopt;
     auto counted = [&](Va string) {
         // UNICODE_STRING: byte length, capacity, buffer.
         const auto bytes = m.read<std::uint16_t>(string);

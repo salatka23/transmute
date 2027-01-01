@@ -552,6 +552,125 @@ template<bool Maybe8 = true>
     }
 }
 
+// Legacy map-1 SSE/SSE2 fast decoder for prefix in {0, 0x66, 0xf2, 0xf3}.
+// Keeps Decoder's slow path out of hot floating-point / vector code without
+// mutating `d` unless the opcode is committed.
+[[gnu::noinline]] bool fast_decode_sse1(Decoded& d, Word rip, const Byte* start, const Byte* cur,
+                                        Byte b2, Byte prefix, Byte rex) {
+    bool to_rm = false, immediate = false, reg_gpr = false, rm_gpr = false;
+    unsigned reg_bits = 128, rm_bits = 128;
+    const unsigned integer = (rex & 8) ? 64u : 32u;
+    if (prefix == 0) {
+        switch (b2) {
+        case 0x10: case 0x11: case 0x28: case 0x29:
+        case 0x14: case 0x15:
+        case 0x51: case 0x54: case 0x55: case 0x56: case 0x57:
+        case 0x58: case 0x59: case 0x5c: case 0x5d: case 0x5e: case 0x5f:
+            to_rm = (b2 == 0x11 || b2 == 0x29);
+            break;
+        case 0x2e: case 0x2f:
+            reg_bits = rm_bits = 32;
+            break;
+        default:
+            return false;
+        }
+    } else if (prefix == 0x66) {
+        switch (b2) {
+        case 0x10: case 0x11: case 0x28: case 0x29:
+        case 0x14: case 0x15:
+        case 0x51: case 0x54: case 0x55: case 0x56: case 0x57:
+        case 0x58: case 0x59: case 0x5c: case 0x5d: case 0x5e: case 0x5f:
+        case 0x6f: case 0x7f:
+            to_rm = (b2 == 0x11 || b2 == 0x29 || b2 == 0x7f);
+            break;
+        case 0x2e: case 0x2f:
+            reg_bits = rm_bits = 64;
+            break;
+        case 0x6e: case 0x7e:
+            rm_gpr = true;
+            rm_bits = integer;
+            to_rm = (b2 == 0x7e);
+            break;
+        case 0x70:
+            immediate = true;
+            break;
+        case 0xd6:
+            rm_bits = 64;
+            to_rm = true;
+            break;
+        case 0xd7: {
+            const Byte mod = *cur;
+            if (mod < 0xc0) return false;
+            reg_gpr = true;
+            reg_bits = 32;
+            break;
+        }
+        default:
+            if (!map1_packed_int[b2]) return false;
+            break;
+        }
+    } else {
+        // 0xf2 (double scalar) or 0xf3 (single scalar + movdqu/movq)
+        const bool single = (prefix == 0xf3);
+        const unsigned fpbits = single ? 32u : 64u;
+        switch (b2) {
+        case 0x10: case 0x11:
+            reg_bits = rm_bits = fpbits;
+            to_rm = (b2 == 0x11);
+            break;
+        case 0x51: case 0x58: case 0x59: case 0x5c: case 0x5d: case 0x5e: case 0x5f: case 0xc2:
+            reg_bits = rm_bits = fpbits;
+            immediate = (b2 == 0xc2);
+            break;
+        case 0x2a:
+            rm_gpr = true;
+            rm_bits = integer;
+            break;
+        case 0x2c: case 0x2d:
+            reg_gpr = true;
+            reg_bits = integer;
+            rm_bits = fpbits;
+            break;
+        case 0x5a:
+            reg_bits = 96u - fpbits;
+            rm_bits = fpbits;
+            break;
+        case 0x70:
+            immediate = true;
+            break;
+        case 0x6f: case 0x7f:
+            if (!single) return false;
+            to_rm = (b2 == 0x7f);
+            break;
+        case 0x7e:
+            if (!single) return false;
+            rm_bits = 64;
+            break;
+        default:
+            return false;
+        }
+    }
+    const Byte mod = *cur++;
+    d.op = Op::Simd;
+    if (prefix >= 0xf2) d.rep = prefix;
+    d.variant = static_cast<std::uint16_t>((unsigned(prefix) << 8) | b2);
+    d.rex_w = (rex & 8) != 0;
+    Operand& reg_op = to_rm ? d.src : d.dst;
+    Operand& rm_op = to_rm ? d.dst : d.src;
+    reg_op.kind = reg_gpr ? Kind::Reg : Kind::Xmm;
+    reg_op.width = static_cast<std::uint16_t>(reg_bits);
+    reg_op.reg = static_cast<Byte>(((mod >> 3) & 7) | ((rex & 4) << 1));
+    cur = fast_rm<false>(rm_op, cur, mod, rm_bits, rex);
+    if (!rm_gpr && rm_op.kind == Kind::Reg) rm_op.kind = Kind::Xmm;
+    if (immediate) {
+        d.aux.kind = Kind::Imm;
+        d.aux.width = 8;
+        d.aux.imm = *cur++;
+    }
+    d.next = rip + static_cast<Word>(cur - start);
+    return true;
+}
+
 inline bool fast_decode_0f(Decoded& d, Word rip, const Byte* start, const Byte* cur,
                            Byte rex, unsigned w) {
     const Byte b2 = *cur++;
@@ -635,6 +754,295 @@ inline bool fast_decode_0f(Decoded& d, Word rip, const Byte* start, const Byte* 
         d.next = rip + static_cast<Word>(cur - start);
         return true;
     }
+    default:
+        return fast_decode_sse1(d, rip, start, cur, b2, 0, rex);
+    }
+}
+
+// Fast path for high-frequency legacy prefixes (66, F2, F3, 65/GS, F0/LOCK,
+// 2E alignment NOPs) when no REX preceded the prefix (`rex == 0`, `cur == start + 1`).
+[[gnu::noinline]] bool fast_decode_prefixed(Decoded& d, Word rip, const Byte* start, const Byte* cur, Byte b) {
+    switch (b) {
+    case 0x66: {
+        Byte b1 = *cur++;
+        if (b1 == 0x90) {
+            d.op = Op::Nop;
+            d.next = rip + 2;
+            return true;
+        }
+        // Multi-prefix alignment NOPs (e.g. `66 2e 0f 1f ...`, `66 66 2e 0f 1f ...`).
+        if (b1 == 0x66 || b1 == 0x2e || b1 == 0x3e || b1 == 0x26 || b1 == 0x36) {
+            const Byte* p = cur;
+            while (p < start + 7 && (*p == 0x66 || *p == 0x2e || *p == 0x3e || *p == 0x26 || *p == 0x36)) ++p;
+            if (p < start + 7 && (*p & 0xf0) == 0x40) ++p;
+            if (p <= start + 7 && p[0] == 0x0f && p[1] == 0x1f) {
+                // Leave room for ModRM, SIB and a full displacement in the
+                // 15 bytes known to be executable on this page.
+                const Byte* end = skip_rm(p + 3, p[2]);
+                d.op = Op::Nop;
+                d.next = rip + static_cast<Word>(end - start);
+                return true;
+            }
+            return false;
+        }
+        Byte rex2 = 0;
+        if ((b1 & 0xf0) == 0x40) {
+            rex2 = b1;
+            b1 = *cur++;
+        }
+        if (b1 == 0x0f) {
+            const Byte b2 = *cur++;
+            if (b2 == 0x1f || b2 == 0x18 || b2 == 0x1e) {
+                const Byte mod = *cur++;
+                cur = skip_rm(cur, mod);
+                d.op = Op::Nop;
+                d.next = rip + static_cast<Word>(cur - start);
+                return true;
+            }
+            return fast_decode_sse1(d, rip, start, cur, b2, 0x66, rex2);
+        }
+        const auto e2 = primary_table[b1];
+        const unsigned w2 = (rex2 & 8) ? 64u : 16u;
+        if (e2.kind() == PrimaryKind::BinaryRM) {
+            const Byte mod = *cur++;
+            if ((e2.meta & F_LEA) && mod >= 0xc0) {
+                d.op = Op::Ud2;
+                d.next = rip + static_cast<Word>(cur - start);
+                return true;
+            }
+            d.op = static_cast<Op>(e2.op);
+            const bool to_reg = (e2.meta & F_TO_REG) != 0;
+            Operand& reg_op = to_reg ? d.dst : d.src;
+            Operand& rm_op = to_reg ? d.src : d.dst;
+            const unsigned reg_idx = ((mod >> 3) & 7) | ((rex2 & 4) << 1);
+            if (!(e2.meta & F_BYTE)) {
+                const unsigned rm_bits = (e2.meta & F_MOVSXD) ? std::min(w2, 32u) : w2;
+                fast_set_reg<false>(reg_op, reg_idx, w2, rex2);
+                cur = fast_rm<false>(rm_op, cur, mod, rm_bits, rex2);
+            } else {
+                fast_set_reg<true>(reg_op, reg_idx, 8, rex2);
+                cur = fast_rm<true>(rm_op, cur, mod, 8, rex2);
+            }
+            d.next = rip + static_cast<Word>(cur - start);
+            return true;
+        }
+        if (b1 == 0x81 || b1 == 0x83) {
+            const Byte mod = *cur++;
+            d.op = alu[(mod >> 3) & 7];
+            cur = fast_rm<false>(d.dst, cur, mod, w2, rex2);
+            if (b1 == 0x83) {
+                cur = fast_imm_alu(d.src, cur, w2, true);
+            } else if (w2 == 16) {
+                d.src.kind = Kind::Imm;
+                d.src.width = 16;
+                d.src.imm = load_u16(cur);
+                cur += 2;
+            } else {
+                cur = fast_imm_alu(d.src, cur, 64, false);
+            }
+            d.next = rip + static_cast<Word>(cur - start);
+            return true;
+        }
+        if (b1 == 0xc7) {
+            const Byte mod = *cur++;
+            if (mod == 0xf8) return false;
+            if ((mod >> 3) & 7) {
+                cur = skip_rm(cur, mod);
+                d.op = Op::Ud2;
+            } else {
+                d.op = Op::Mov;
+                cur = fast_rm<false>(d.dst, cur, mod, w2, rex2);
+                if (w2 == 16) {
+                    d.src.kind = Kind::Imm;
+                    d.src.width = 16;
+                    d.src.imm = load_u16(cur);
+                    cur += 2;
+                } else {
+                    cur = fast_imm_alu(d.src, cur, 64, false);
+                }
+            }
+            d.next = rip + static_cast<Word>(cur - start);
+            return true;
+        }
+        if (b1 >= 0xb8 && b1 <= 0xbf) {
+            d.op = Op::Mov;
+            fast_set_reg<false>(d.dst, (b1 & 7) | ((rex2 & 1) << 3), w2, rex2);
+            d.src.kind = Kind::Imm;
+            d.src.width = static_cast<std::uint16_t>(w2);
+            if (w2 == 16) {
+                d.src.imm = load_u16(cur);
+                cur += 2;
+            } else {
+                d.src.imm = load_u64(cur);
+                cur += 8;
+            }
+            d.next = rip + static_cast<Word>(cur - start);
+            return true;
+        }
+        return false;
+    }
+    case 0xf3: {
+        Byte b1 = *cur++;
+        if (b1 == 0x90) {
+            d.rep = 0xf3;
+            d.op = Op::Nop;
+            d.next = rip + 2;
+            return true;
+        }
+        if (b1 == 0xc3) {
+            d.rep = 0xf3;
+            d.op = Op::Ret;
+            d.next = rip + 2;
+            return true;
+        }
+        Byte rex2 = 0;
+        if ((b1 & 0xf0) == 0x40) {
+            rex2 = b1;
+            b1 = *cur++;
+        }
+        if (b1 == 0x0f) {
+            const Byte b2 = *cur++;
+            if (b2 == 0x1e || b2 == 0x1f || b2 == 0x18) {
+                const Byte mod = *cur++;
+                cur = skip_rm(cur, mod);
+                d.rep = 0xf3;
+                d.op = Op::Nop;
+                d.next = rip + static_cast<Word>(cur - start);
+                return true;
+            }
+            if (b2 == 0xb8 || b2 == 0xbc || b2 == 0xbd) {
+                const Byte mod = *cur++;
+                const unsigned w2 = 32u + ((rex2 & 8u) << 2);
+                d.rep = 0xf3;
+                d.op = b2 == 0xb8 ? Op::Popcnt : b2 == 0xbc ? Op::Tzcnt : Op::Lzcnt;
+                fast_set_reg<false>(d.dst, ((mod >> 3) & 7) | ((rex2 & 4) << 1), w2, rex2);
+                cur = fast_rm<false>(d.src, cur, mod, w2, rex2);
+                d.next = rip + static_cast<Word>(cur - start);
+                return true;
+            }
+            return fast_decode_sse1(d, rip, start, cur, b2, 0xf3, rex2);
+        }
+        if (b1 == 0xa4 || b1 == 0xa5 || b1 == 0xaa || b1 == 0xab) {
+            const unsigned bw = (b1 & 1) ? (32u + ((rex2 & 8u) << 2)) : 8u;
+            d.rep = 0xf3;
+            d.op = (b1 < 0xaa) ? Op::Movs : Op::Stos;
+            d.dst.kind = Kind::Mem;
+            d.dst.width = static_cast<std::uint16_t>(bw);
+            d.dst.mem.base = Rdi;
+            d.dst.mem.segment = SegmentRegister::Es;
+            d.src.kind = Kind::Mem;
+            d.src.width = static_cast<std::uint16_t>(bw);
+            d.src.mem.base = Rsi;
+            d.next = rip + static_cast<Word>(cur - start);
+            return true;
+        }
+        return false;
+    }
+    case 0xf2: {
+        Byte b1 = *cur++;
+        Byte rex2 = 0;
+        if ((b1 & 0xf0) == 0x40) {
+            rex2 = b1;
+            b1 = *cur++;
+        }
+        if (b1 == 0x0f) {
+            const Byte b2 = *cur++;
+            return fast_decode_sse1(d, rip, start, cur, b2, 0xf2, rex2);
+        }
+        return false;
+    }
+    case 0x65: {
+        Byte b1 = *cur++;
+        Byte rex2 = 0;
+        if ((b1 & 0xf0) == 0x40) {
+            rex2 = b1;
+            b1 = *cur++;
+        }
+        const auto e2 = primary_table[b1];
+        if (e2.kind() == PrimaryKind::BinaryRM && !(e2.meta & F_LEA)) {
+            const Byte mod = *cur++;
+            d.op = static_cast<Op>(e2.op);
+            const bool to_reg = (e2.meta & F_TO_REG) != 0;
+            Operand& reg_op = to_reg ? d.dst : d.src;
+            Operand& rm_op = to_reg ? d.src : d.dst;
+            const unsigned reg_idx = ((mod >> 3) & 7) | ((rex2 & 4) << 1);
+            if (!(e2.meta & F_BYTE)) {
+                const unsigned w2 = 32u + ((rex2 & 8u) << 2);
+                const unsigned rm_bits = (e2.meta & F_MOVSXD) ? 32u : w2;
+                fast_set_reg<false>(reg_op, reg_idx, w2, rex2);
+                cur = fast_rm<false>(rm_op, cur, mod, rm_bits, rex2);
+            } else {
+                fast_set_reg<true>(reg_op, reg_idx, 8, rex2);
+                cur = fast_rm<true>(rm_op, cur, mod, 8, rex2);
+            }
+            if (rm_op.kind == Kind::Mem) rm_op.mem.segment = SegmentRegister::Gs;
+            d.next = rip + static_cast<Word>(cur - start);
+            return true;
+        }
+        return false;
+    }
+    case 0xf0: {
+        Byte b1 = *cur++;
+        Byte rex2 = 0;
+        if ((b1 & 0xf0) == 0x40) {
+            rex2 = b1;
+            b1 = *cur++;
+        }
+        const unsigned w2 = 32u + ((rex2 & 8u) << 2);
+        if (b1 == 0x0f) {
+            const Byte b2 = *cur++;
+            if (b2 == 0xb0 || b2 == 0xb1 || b2 == 0xc0 || b2 == 0xc1) {
+                const Byte mod = *cur++;
+                if (mod >= 0xc0) return false;
+                const unsigned bw = (b2 & 1) ? w2 : 8u;
+                d.lock = true;
+                d.op = (b2 < 0xc0) ? Op::Cmpxchg : Op::Xadd;
+                fast_set_reg(d.src, ((mod >> 3) & 7) | ((rex2 & 4) << 1), bw, rex2);
+                cur = fast_rm(d.dst, cur, mod, bw, rex2);
+                d.next = rip + static_cast<Word>(cur - start);
+                return true;
+            }
+            return false;
+        }
+        if ((b1 < 0x38 && (b1 & 7) <= 1) || b1 == 0x86 || b1 == 0x87) {
+            const Byte mod = *cur++;
+            if (mod >= 0xc0) return false;
+            const unsigned bw = (b1 & 1) ? w2 : 8u;
+            d.lock = true;
+            d.op = (b1 >= 0x86) ? Op::Xchg : alu[b1 >> 3];
+            fast_set_reg(d.src, ((mod >> 3) & 7) | ((rex2 & 4) << 1), bw, rex2);
+            cur = fast_rm(d.dst, cur, mod, bw, rex2);
+            d.next = rip + static_cast<Word>(cur - start);
+            return true;
+        }
+        if (b1 == 0x80 || b1 == 0x81 || b1 == 0x83) {
+            const Byte mod = *cur++;
+            const Byte grp = (mod >> 3) & 7;
+            if (mod >= 0xc0 || grp == 7) return false;
+            d.lock = true;
+            d.op = alu[grp];
+            if (b1 == 0x80) {
+                cur = fast_rm<true>(d.dst, cur, mod, 8, rex2);
+                d.src.kind = Kind::Imm;
+                d.src.width = 8;
+                d.src.imm = *cur++;
+            } else {
+                cur = fast_rm<false>(d.dst, cur, mod, w2, rex2);
+                cur = fast_imm_alu(d.src, cur, w2, b1 == 0x83);
+            }
+            d.next = rip + static_cast<Word>(cur - start);
+            return true;
+        }
+        return false;
+    }
+    case 0x2e:
+        if (cur[0] == 0x0f && cur[1] == 0x1f) {
+            cur = skip_rm(cur + 3, cur[2]);
+            d.op = Op::Nop;
+            d.next = rip + static_cast<Word>(cur - start);
+            return true;
+        }
+        return false;
     default:
         return false;
     }
@@ -1826,6 +2234,9 @@ private:
         result.next = rip + static_cast<Word>(cur - direct);
         return;
     }
+    case PrimaryKind::Slow:
+        if (!rex && fast_decode_prefixed(result, rip, direct, cur, b)) return;
+        break;
     default:
         break;
     }

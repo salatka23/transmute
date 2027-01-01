@@ -333,37 +333,63 @@ Va fast_compare(Memory& m, FlatView view, Va a, Va b, Va limit, bool insensitive
             step = buf_a.size();
         }
         if (!insensitive) {
-            std::size_t z = count;
-            if constexpr (width == 1) {
-                if (const auto* nul = static_cast<const std::byte*>(std::memchr(lhs, 0, count)))
-                    z = static_cast<std::size_t>(nul - lhs);
-            } else {
-                z = find_zero_u16(lhs, static_cast<std::size_t>(count));
-            }
-            const std::size_t check = z < count ? z + 1 : static_cast<std::size_t>(count);
-            if (std::memcmp(lhs, rhs, check * width) == 0) {
-                if (z < count) return 0;
-                a += count * width;
-                b += count * width;
-                limit -= count;
-                continue;
-            }
             constexpr std::size_t per_word = sizeof(std::uint64_t) / width;
+            constexpr std::uint64_t ones = width == 1 ? 0x0101010101010101ull : 0x0001000100010001ull;
+            constexpr std::uint64_t highs = width == 1 ? 0x8080808080808080ull : 0x8000800080008000ull;
+            constexpr unsigned lane_mask = width == 1 ? ~7u : ~15u;
+            constexpr unsigned unit_mask = width == 1 ? 0xffu : 0xffffu;
             std::size_t i = 0;
-            while (i + per_word <= check) {
+            while (i + per_word <= count) {
                 std::uint64_t wx, wy;
                 std::memcpy(&wx, lhs + i * width, sizeof(wx));
                 std::memcpy(&wy, rhs + i * width, sizeof(wy));
-                if (wx != wy) break;
+                const std::uint64_t neq = wx ^ wy;
+                const std::uint64_t zero = (wx - ones) & ~wx & highs;
+                if (neq | zero) {
+                    const unsigned shift = static_cast<unsigned>(std::countr_zero(neq | zero)) & lane_mask;
+                    const unsigned x = static_cast<unsigned>((wx >> shift) & unit_mask);
+                    const unsigned y = static_cast<unsigned>((wy >> shift) & unit_mask);
+                    if (x != y) return diff(x, y);
+                    return 0;
+                }
                 i += per_word;
             }
-            for (; i < check; ++i) {
+            for (; i < count; ++i) {
                 const unsigned x = load_unit<Unit>(lhs, i), y = load_unit<Unit>(rhs, i);
                 if (x != y) return diff(x, y);
+                if (!x) return 0;
             }
-            return 0;
+            a += count * width;
+            b += count * width;
+            limit -= count;
+            continue;
         }
-        for (std::size_t i = 0; i < count; ++i) {
+        constexpr std::size_t per_word = sizeof(std::uint64_t) / width;
+        constexpr std::uint64_t ones = width == 1 ? 0x0101010101010101ull : 0x0001000100010001ull;
+        constexpr std::uint64_t highs = width == 1 ? 0x8080808080808080ull : 0x8000800080008000ull;
+        std::size_t i = 0;
+        while (i + per_word <= count) {
+            std::uint64_t wx, wy;
+            std::memcpy(&wx, lhs + i * width, sizeof(wx));
+            std::memcpy(&wy, rhs + i * width, sizeof(wy));
+            if (wx == wy) {
+                if (((wx - ones) & ~wx & highs) != 0) return 0;
+                i += per_word;
+                continue;
+            }
+            for (std::size_t k = 0; k < per_word; ++k) {
+                unsigned x = load_unit<Unit>(lhs, i + k), y = load_unit<Unit>(rhs, i + k);
+                if (x == y) {
+                    if (!x) return 0;
+                    continue;
+                }
+                x = fold(x);
+                y = fold(y);
+                if (x != y) return diff(x, y);
+            }
+            i += per_word;
+        }
+        for (; i < count; ++i) {
             unsigned x = load_unit<Unit>(lhs, i), y = load_unit<Unit>(rhs, i);
             if (x == y) {
                 if (!x) return 0;

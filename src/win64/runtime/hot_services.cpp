@@ -36,6 +36,14 @@ FlatView direct(GuestThread& t) {
     return t.memory.ordered() ? FlatView{} : t.memory.flat();
 }
 
+// Single-page fast check: caller guarantees `start` and `start + bytes - 1`
+// lie within the same 4 KiB page (and `bytes > 0`).
+inline std::byte* accessible_page(FlatView view, Va start, std::uint8_t permission) noexcept {
+    if (!view.base || start >= flat_span) return nullptr;
+    return (__atomic_load_n(&view.table[start >> 12],__ATOMIC_RELAXED) & permission) == permission
+        ? view.base + start : nullptr;
+}
+
 std::byte* accessible(FlatView view, Va start, Va bytes, std::uint8_t permission) {
     if (!view.base || !bytes || start >= flat_span || bytes > flat_span - start) return nullptr;
     const auto last = (start + bytes - 1) / page_size;
@@ -45,7 +53,11 @@ std::byte* accessible(FlatView view, Va start, Va bytes, std::uint8_t permission
 }
 
 template<class T> T fast_read_val(GuestThread& t, Va address) {
-    if (const auto* p = accessible(direct(t),address,sizeof(T),fast_read)) {
+    const auto view = direct(t);
+    const std::byte* p = (address & (page_size - 1)) <= page_size - sizeof(T)
+        ? accessible_page(view,address,fast_read)
+        : accessible(view,address,sizeof(T),fast_read);
+    if (p) [[likely]] {
         T value;
         std::memcpy(&value,p,sizeof(T));
         return value;
@@ -54,7 +66,11 @@ template<class T> T fast_read_val(GuestThread& t, Va address) {
 }
 
 template<class T> void fast_write_val(GuestThread& t, Va address, const T& value) {
-    if (auto* p = accessible(direct(t),address,sizeof(T),fast_write)) {
+    const auto view = direct(t);
+    std::byte* p = (address & (page_size - 1)) <= page_size - sizeof(T)
+        ? accessible_page(view,address,fast_write)
+        : accessible(view,address,sizeof(T),fast_write);
+    if (p) [[likely]] {
         std::memcpy(p,&value,sizeof(T));
         return;
     }
@@ -115,24 +131,45 @@ template<class Unit, bool Bounded> bool length(Runtime&, GuestThread& t) {
     return true;
 }
 
+template<class Unit, bool Counted, bool SignExtend>
+[[gnu::noinline]] bool compare_slow(GuestThread& t, Va a, Va b, Va left) {
+    std::array<std::byte,block_bytes> first, second;
+    for (Va step = 32; left; step = block_bytes) {
+        auto bytes = readable(b,readable(a,page_size));
+        if (left < bytes / sizeof(Unit)) bytes = left * sizeof(Unit);
+        bytes = std::min(bytes,step);
+        t.memory.read(a,first.data(),bytes);
+        t.memory.read(b,second.data(),bytes);
+        const auto count = bytes / sizeof(Unit);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto x = unit<Unit>(first.data(),i), y = unit<Unit>(second.data(),i);
+            if (x != y) {
+                if constexpr (SignExtend) t.complete(x < y ? ~Va{} : Va{1});
+                else if (Counted && sizeof(Unit) == 2) t.complete(unsigned(x) - unsigned(y));
+                else t.complete(x < y ? 0xffffffffu : 1u);
+                return true;
+            }
+            if (!x) { t.complete(0); return true; }
+        }
+        a += bytes;
+        b += bytes;
+        left -= count;
+    }
+    t.complete(0);
+    return true;
+}
+
 template<class Unit, bool Counted, bool SignExtend = false> bool compare(Runtime&, GuestThread& t) {
     Va a = t.argument(0), b = t.argument(1);
     if ((a | b) % sizeof(Unit)) return false;
     Va left = Counted ? t.argument(2) : ~Va{};
     const auto view = direct(t);
-    std::array<std::byte,block_bytes> first, second;
-    for (Va step = 32; left; step = block_bytes) {
+    while (left) {
         auto bytes = readable(b,readable(a,page_size));
         if (left < bytes / sizeof(Unit)) bytes = left * sizeof(Unit);
-        const auto* lhs = accessible(view,a,bytes,fast_read);
-        const auto* rhs = accessible(view,b,bytes,fast_read);
-        if (!lhs || !rhs) {
-            bytes = std::min(bytes,step);
-            t.memory.read(a,first.data(),bytes);
-            t.memory.read(b,second.data(),bytes);
-            lhs = first.data();
-            rhs = second.data();
-        }
+        const auto* lhs = accessible_page(view,a,fast_read);
+        const auto* rhs = lhs ? accessible_page(view,b,fast_read) : nullptr;
+        if (!rhs) [[unlikely]] return compare_slow<Unit,Counted,SignExtend>(t,a,b,left);
         const auto count = bytes / sizeof(Unit);
         std::size_t i = 0;
         if constexpr (sizeof(Unit) == 1) {
@@ -142,7 +179,21 @@ template<class Unit, bool Counted, bool SignExtend = false> bool compare(Runtime
                 std::memcpy(&w2,rhs + i,8);
                 const std::uint64_t diff = w1 ^ w2;
                 const std::uint64_t zero = (w1 - 0x0101010101010101ULL) & ~w1 & 0x8080808080808080ULL;
-                if (diff | zero) break;
+                const std::uint64_t hit = diff | zero;
+                if (hit) {
+                    // Lowest set bit of (diff | zero) identifies the exact first
+                    // differing or NUL byte in little-endian lane order.
+                    const unsigned shift = static_cast<unsigned>(std::countr_zero(hit)) & ~7u;
+                    const unsigned x = static_cast<unsigned>((w1 >> shift) & 0xffu);
+                    const unsigned y = static_cast<unsigned>((w2 >> shift) & 0xffu);
+                    if (x != y) {
+                        if constexpr (SignExtend) t.complete(x < y ? ~Va{} : Va{1});
+                        else t.complete(x < y ? 0xffffffffu : 1u);
+                    } else {
+                        t.complete(0);
+                    }
+                    return true;
+                }
                 i += 8;
             }
         }
@@ -174,20 +225,32 @@ template<bool Counted> bool compare_icase(Runtime&, GuestThread& t) {
     if (Counted && (left >> 31)) return false; // ordinary path reports EINVAL/_NLSCMPERROR
     const auto view = direct(t);
     std::array<std::byte,block_bytes> first, second;
-    auto fold = [](unsigned x) -> unsigned { return x >= 'A' && x <= 'Z' ? x + 32 : x; };
+    auto fold = [](unsigned x) -> unsigned { return (x - 'A' <= 'Z' - 'A') ? x + 32 : x; };
     for (Va step = 32; left; step = block_bytes) {
         auto bytes = readable(b,readable(a,page_size));
         if (left < bytes) bytes = left;
-        const auto* lhs = accessible(view,a,bytes,fast_read);
-        const auto* rhs = accessible(view,b,bytes,fast_read);
-        if (!lhs || !rhs) {
+        const auto* lhs = accessible_page(view,a,fast_read);
+        const auto* rhs = lhs ? accessible_page(view,b,fast_read) : nullptr;
+        if (!rhs) {
             bytes = std::min(bytes,step);
             t.memory.read(a,first.data(),bytes);
             t.memory.read(b,second.data(),bytes);
             lhs = first.data();
             rhs = second.data();
         }
-        for (std::size_t i = 0; i < bytes; ++i) {
+        std::size_t i = 0;
+        while (i + 8 <= bytes) {
+            std::uint64_t w1, w2;
+            std::memcpy(&w1,lhs + i,8);
+            std::memcpy(&w2,rhs + i,8);
+            if (w1 != w2) break;
+            if (((w1 - 0x0101010101010101ULL) & ~w1 & 0x8080808080808080ULL) != 0) {
+                t.complete(0);
+                return true;
+            }
+            i += 8;
+        }
+        for (; i < bytes; ++i) {
             const unsigned x = fold(std::to_integer<unsigned char>(lhs[i]));
             const unsigned y = fold(std::to_integer<unsigned char>(rhs[i]));
             if (x != y) { t.complete(x - y); return true; }
@@ -848,7 +911,20 @@ template<bool WithContext> bool search_array(Runtime&, GuestThread& t) {
     return true;
 }
 
+template<bool Zero> bool rtl_fill(Runtime&, GuestThread& t) {
+    const auto to = t.argument(0), bytes = t.argument(1);
+    const int value = Zero ? 0 : static_cast<unsigned char>(t.argument(2));
+    if (!bytes) { t.complete(to); return true; }
+    if (auto* dst = accessible(direct(t),to,bytes,fast_write)) {
+        std::memset(dst,value,bytes);
+        t.complete(to);
+        return true;
+    }
+    return false;
+}
 bool return_zero(Runtime&, GuestThread& t) { t.complete(0); return true; }
+bool return_eight(Runtime&, GuestThread& t) { t.complete(8); return true; }
+bool yield_zero(Runtime&, GuestThread& t) { std::this_thread::yield(); t.complete(0); return true; }
 bool chkstk(Runtime&, GuestThread& t) { t.complete(t.cpu.gpr[Rax]); return true; }
 bool current_process(Runtime&, GuestThread& t) { t.complete(~Va{0}); return true; }
 bool current_thread(Runtime&, GuestThread& t) { t.complete(~Va{1}); return true; }
@@ -860,6 +936,9 @@ Va counter_value() {
     using namespace std::chrono;
     return Va(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
 }
+
+bool perf_freq_value(Runtime&, GuestThread& t) { t.complete(counter_frequency); return true; }
+bool perf_counter_value(Runtime&, GuestThread& t) { t.complete(counter_value()); return true; }
 
 bool perf_frequency(Runtime&, GuestThread& t) {
     const auto dst = t.argument(0);
@@ -1058,62 +1137,78 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
     // UserSync parks host waiters without delivering guest APCs. As with
     // EnterCriticalSection, the engine releases the operand lock first.
     static constexpr Entry system[]{
-        {"InitializeCriticalSection",synchronize<Op::InitializeSection,false>},
-        {"InitializeCriticalSectionEx",synchronize<Op::InitializeSectionEx,false>},
-        {"InitializeCriticalSectionAndSpinCount",synchronize<Op::InitializeSectionSpin,false>},
-        {"DeleteCriticalSection",synchronize<Op::DeleteSection,false>},
-        {"SetCriticalSectionSpinCount",synchronize<Op::SetSpin,false>},
-        {"InitializeConditionVariable",synchronize<Op::InitializeCondition,false>},
-        {"EnterCriticalSection",synchronize<Op::EnterSection,false>},
-        {"LeaveCriticalSection",synchronize<Op::LeaveSection,false>},
-        {"TryEnterCriticalSection",synchronize<Op::TryEnterSection,false>},
-        {"InitializeSRWLock",synchronize<Op::InitializeLock,false>},
         {"AcquireSRWLockExclusive",synchronize<Op::AcquireExclusive,false>},
         {"AcquireSRWLockShared",synchronize<Op::AcquireShared,false>},
+        {"DeleteCriticalSection",synchronize<Op::DeleteSection,false>},
+        {"EnterCriticalSection",synchronize<Op::EnterSection,false>},
+        {"FlsGetValue",slot<true,false>},
+        {"FlsSetValue",slot<true,true>},
+        {"GetCurrentProcess",current_process},
+        {"GetCurrentProcessId",current_process_id},
+        {"GetCurrentThread",current_thread},
+        {"GetCurrentThreadId",thread_id},
+        {"GetLastError",last_error},
+        {"GetProcessHeap",process_heap},
+        {"GetSystemTimeAsFileTime",system_file_time},
+        {"GetSystemTimePreciseAsFileTime",system_file_time},
+        {"GetTickCount",tick_count<false>},
+        {"GetTickCount64",tick_count<true>},
+        {"HeapAlloc",heap<Quick::HeapAlloc>},
+        {"HeapFree",heap<Quick::HeapFree>},
+        {"HeapReAlloc",heap_realloc},
+        {"HeapSize",heap_size},
+        {"InitializeConditionVariable",synchronize<Op::InitializeCondition,false>},
+        {"InitializeCriticalSection",synchronize<Op::InitializeSection,false>},
+        {"InitializeCriticalSectionAndSpinCount",synchronize<Op::InitializeSectionSpin,false>},
+        {"InitializeCriticalSectionEx",synchronize<Op::InitializeSectionEx,false>},
+        {"InitializeSRWLock",synchronize<Op::InitializeLock,false>},
+        {"IsDebuggerPresent",return_zero},
+        {"LeaveCriticalSection",synchronize<Op::LeaveSection,false>},
+        {"QueryPerformanceCounter",counter},
+        {"QueryPerformanceFrequency",perf_frequency},
         {"ReleaseSRWLockExclusive",synchronize<Op::ReleaseExclusive,false>},
         {"ReleaseSRWLockShared",synchronize<Op::ReleaseShared,false>},
-        {"TryAcquireSRWLockExclusive",synchronize<Op::TryAcquireExclusive,false>},
-        {"TryAcquireSRWLockShared",synchronize<Op::TryAcquireShared,false>},
-        {"WakeConditionVariable",synchronize<Op::WakeOne,false>},
-        {"WakeAllConditionVariable",synchronize<Op::WakeAll,false>},
-        {"WakeByAddressSingle",synchronize<Op::WakeAddressOne,false>},
-        {"WakeByAddressAll",synchronize<Op::WakeAddressAll,false>},
-        {"WaitOnAddress",synchronize<Op::WaitAddress,false>},
-        {"SleepConditionVariableSRW",synchronize<Op::SleepLock,false>},
-        {"SleepConditionVariableCS",synchronize<Op::SleepSection,false>},
-        {"RtlInitializeCriticalSection",synchronize<Op::InitializeSection,true>},
-        {"RtlInitializeCriticalSectionAndSpinCount",synchronize<Op::InitializeSectionSpin,true>},
-        {"RtlDeleteCriticalSection",synchronize<Op::DeleteSection,true>},
-        {"RtlSetCriticalSectionSpinCount",synchronize<Op::SetSpin,true>},
-        {"RtlTryEnterCriticalSection",synchronize<Op::TryEnterSection,true>},
-        {"RtlInitializeSRWLock",synchronize<Op::InitializeLock,true>},
-        {"RtlTryAcquireSRWLockExclusive",synchronize<Op::TryAcquireExclusive,true>},
-        {"RtlTryAcquireSRWLockShared",synchronize<Op::TryAcquireShared,true>},
-        {"RtlInitializeConditionVariable",synchronize<Op::InitializeCondition,true>},
-        {"RtlWakeConditionVariable",synchronize<Op::WakeOne,true>},
-        {"RtlWakeAllConditionVariable",synchronize<Op::WakeAll,true>},
-        {"RtlWakeAddressSingle",synchronize<Op::WakeAddressOne,true>},
-        {"RtlWakeAddressAll",synchronize<Op::WakeAddressAll,true>},
-        {"RtlEnterCriticalSection",synchronize<Op::EnterSection,true>},
-        {"RtlLeaveCriticalSection",synchronize<Op::LeaveSection,true>},
         {"RtlAcquireSRWLockExclusive",synchronize<Op::AcquireExclusive,true>},
         {"RtlAcquireSRWLockShared",synchronize<Op::AcquireShared,true>},
+        {"RtlAllocateHeap",heap<Quick::HeapAlloc>},
+        {"RtlDeleteCriticalSection",synchronize<Op::DeleteSection,true>},
+        {"RtlEnterCriticalSection",synchronize<Op::EnterSection,true>},
+        {"RtlFreeHeap",heap<Quick::HeapFree>},
+        {"RtlGetLastWin32Error",last_error},
+        {"RtlInitializeConditionVariable",synchronize<Op::InitializeCondition,true>},
+        {"RtlInitializeCriticalSection",synchronize<Op::InitializeSection,true>},
+        {"RtlInitializeCriticalSectionAndSpinCount",synchronize<Op::InitializeSectionSpin,true>},
+        {"RtlInitializeSRWLock",synchronize<Op::InitializeLock,true>},
+        {"RtlLeaveCriticalSection",synchronize<Op::LeaveSection,true>},
+        {"RtlReAllocateHeap",heap_realloc},
         {"RtlReleaseSRWLockExclusive",synchronize<Op::ReleaseExclusive,true>},
         {"RtlReleaseSRWLockShared",synchronize<Op::ReleaseShared,true>},
-        {"HeapAlloc",heap<Quick::HeapAlloc>},{"RtlAllocateHeap",heap<Quick::HeapAlloc>},
-        {"HeapFree",heap<Quick::HeapFree>},{"RtlFreeHeap",heap<Quick::HeapFree>},
-        {"HeapReAlloc",heap_realloc},{"RtlReAllocateHeap",heap_realloc},
-        {"HeapSize",heap_size},{"RtlSizeHeap",heap_size},
-        {"GetProcessHeap",process_heap},
-        {"TlsGetValue",slot<false,false>},{"TlsGetValue2",tls_get2},{"TlsSetValue",slot<false,true>},
-        {"FlsGetValue",slot<true,false>},{"FlsSetValue",slot<true,true>},
-        {"GetLastError",last_error},{"RtlGetLastWin32Error",last_error},{"SetLastError",set_last_error},
-        {"RtlSetLastWin32Error",set_last_error},{"RtlRestoreLastWin32Error",set_last_error},
-        {"GetCurrentThreadId",thread_id},{"GetCurrentProcessId",current_process_id},
-        {"GetCurrentProcess",current_process},{"GetCurrentThread",current_thread},
-        {"QueryPerformanceCounter",counter},{"QueryPerformanceFrequency",perf_frequency},
-        {"GetTickCount",tick_count<false>},{"GetTickCount64",tick_count<true>},
-        {"GetSystemTimeAsFileTime",system_file_time},{"GetSystemTimePreciseAsFileTime",system_file_time},
+        {"RtlRestoreLastWin32Error",set_last_error},
+        {"RtlSetCriticalSectionSpinCount",synchronize<Op::SetSpin,true>},
+        {"RtlSetLastWin32Error",set_last_error},
+        {"RtlSizeHeap",heap_size},
+        {"RtlTryAcquireSRWLockExclusive",synchronize<Op::TryAcquireExclusive,true>},
+        {"RtlTryAcquireSRWLockShared",synchronize<Op::TryAcquireShared,true>},
+        {"RtlTryEnterCriticalSection",synchronize<Op::TryEnterSection,true>},
+        {"RtlWakeAddressAll",synchronize<Op::WakeAddressAll,true>},
+        {"RtlWakeAddressSingle",synchronize<Op::WakeAddressOne,true>},
+        {"RtlWakeAllConditionVariable",synchronize<Op::WakeAll,true>},
+        {"RtlWakeConditionVariable",synchronize<Op::WakeOne,true>},
+        {"SetCriticalSectionSpinCount",synchronize<Op::SetSpin,false>},
+        {"SetLastError",set_last_error},
+        {"SleepConditionVariableCS",synchronize<Op::SleepSection,false>},
+        {"SleepConditionVariableSRW",synchronize<Op::SleepLock,false>},
+        {"TlsGetValue",slot<false,false>},
+        {"TlsGetValue2",tls_get2},
+        {"TlsSetValue",slot<false,true>},
+        {"TryAcquireSRWLockExclusive",synchronize<Op::TryAcquireExclusive,false>},
+        {"TryAcquireSRWLockShared",synchronize<Op::TryAcquireShared,false>},
+        {"TryEnterCriticalSection",synchronize<Op::TryEnterSection,false>},
+        {"WaitOnAddress",synchronize<Op::WaitAddress,false>},
+        {"WakeAllConditionVariable",synchronize<Op::WakeAll,false>},
+        {"WakeByAddressAll",synchronize<Op::WakeAddressAll,false>},
+        {"WakeByAddressSingle",synchronize<Op::WakeAddressOne,false>},
+        {"WakeConditionVariable",synchronize<Op::WakeOne,false>},
         {"__chkstk",chkstk},
     };
     static constexpr Entry crt_names[]{
@@ -1154,6 +1249,15 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         const auto it = std::ranges::find(entries,name,&Entry::name);
         return it == entries.end() ? nullptr : it->service;
     };
+    static_assert(std::ranges::is_sorted(system,{},&Entry::name));
+    const auto system_handler = [&]() -> Hot::Handler {
+        const auto it = std::lower_bound(std::begin(system),std::end(system),name,
+            [](const Entry& e, std::string_view key) { return e.name < key; });
+        return it != std::end(system) && it->name == name ? it->service : nullptr;
+    };
+    const auto has_name = [&](std::span<const std::string_view> sorted) -> bool {
+        return std::binary_search(sorted.begin(),sorted.end(),name);
+    };
     const auto primitive = [](Hot::Handler service) -> Hot {
         // Large ordered transfers and non-flat strcpy still have a bounded
         // implementation in crt_api/Streams. Never route a failed comparison
@@ -1161,6 +1265,17 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         const bool fallback = service == copy || service == fill || service == compare_bytes || service == copy_string;
         return {.handler = service, .chain = fallback ? Hot::Chain::LeafOrRouted : Hot::Chain::Leaf};
     };
+    const bool is_crt = library == "ucrtbase.dll" || library == "msvcrt.dll" || library == "msvcr120.dll";
+    const bool crt_library = is_crt || library.starts_with("vcruntime140");
+    if (crt_library) {
+        // Only the legacy CRT exposes _ptr and _cnt at offsets 0 and 8.
+        if (library == "msvcrt.dll" && name == "_filbuf")
+            return {.ordinary = [](Runtime& r, Call& c, std::string_view op) {
+                return r.streams_.dispatch(op,c,c.teb());
+            }, .chain = Hot::Chain::Leaf};
+        if (const auto service = lookup(crt_names)) return primitive(service);
+        if (const auto service = lookup(callbacks)) return {.handler = service};
+    }
     static constexpr Hot::Ordinary disk_call = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
         if (!Hot::disk_handle(c.arg(0))) return std::nullopt;
         return r.file_api_.dispatch(op,c);
@@ -1178,6 +1293,12 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
     static constexpr Hot::Ordinary registry_call = [](Runtime& r, Call& c, std::string_view op) {
         return r.registry_.dispatch(op,c,c.teb());
     };
+    static constexpr Hot::Ordinary platform_call = [](Runtime& r, Call& c, std::string_view op) {
+        return r.platform_.dispatch(op,c,c.teb());
+    };
+    static constexpr Hot::Ordinary process_call = [](Runtime& r, Call& c, std::string_view op) {
+        return r.process_.dispatch(op,c);
+    };
     if (library == "user32.dll" &&
         (name == "PeekMessageW" || name == "PeekMessageA" || name == "GetMessageW" ||
          name == "GetMessageA" || name == "DispatchMessageW" || name == "DispatchMessageA")) {
@@ -1186,6 +1307,16 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         }};
     }
     if (library == "kernel32.dll" || library == "kernelbase.dll") {
+        // Check the hottest pure leaf primitives first (O(log N), zero overlap
+        // with the specialized handlers below).
+        if (const auto service = system_handler()) return {.handler = service, .chain = Hot::Chain::Leaf};
+        if (name == "EncodePointer" || name == "DecodePointer" || name == "IsProcessorFeaturePresent")
+            return {.ordinary = platform_call, .chain = Hot::Chain::Leaf};
+        if (name == "GetStdHandle" || name == "GetExitCodeProcess" || name == "GetProcessId" ||
+            name == "GetStartupInfoW" || name == "GetStartupInfoA")
+            return {.ordinary = process_call, .chain = Hot::Chain::Leaf};
+        if (name == "PeekNamedPipe" || name == "GetNamedPipeInfo")
+            return {.ordinary = process_call, .chain = Hot::Chain::LeafOrRouted};
         if (name == "SwitchToThread") {
             return {.handler = [](Runtime&, GuestThread& t) {
                 std::this_thread::yield();
@@ -1331,39 +1462,42 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         // In particular GetFileInformationByHandleEx on a named pipe can
         // invoke another guest export. Keep the full route for those calls.
         static constexpr std::string_view disk[]{
-            "GetFileInformationByHandle","GetFileInformationByHandleEx",
-            "GetFileSize","GetFileSizeEx","GetFileTime","SetFileTime","SetEndOfFile","FlushFileBuffers",
-            "GetFinalPathNameByHandleA","GetFinalPathNameByHandleW","SetFileInformationByHandle",
-            "LockFile","LockFileEx","UnlockFile","UnlockFileEx","CancelIo","CancelIoEx","ReOpenFile"
+            "CancelIo","CancelIoEx","FlushFileBuffers","GetFileInformationByHandle",
+            "GetFileInformationByHandleEx","GetFileSize","GetFileSizeEx","GetFileTime",
+            "GetFinalPathNameByHandleA","GetFinalPathNameByHandleW","LockFile","LockFileEx",
+            "ReOpenFile","SetEndOfFile","SetFileInformationByHandle","SetFileTime",
+            "UnlockFile","UnlockFileEx"
         };
-        if (std::ranges::find(disk,name) != std::end(disk))
-            return {.ordinary = disk_call, .chain = Hot::Chain::Disk};
+        static_assert(std::ranges::is_sorted(disk));
+        if (has_name(disk)) return {.ordinary = disk_call, .chain = Hot::Chain::Disk};
         static constexpr std::string_view direct_files[]{
-            "GetFileAttributesW","GetFileAttributesA","GetFileAttributesExW","GetFileAttributesExA",
-            "SetFileAttributesW","SetFileAttributesA",
-            "FindFirstFileW","FindFirstFileA","FindFirstFileExW","FindFirstFileExA",
-            "FindNextFileW","FindNextFileA","FindClose","PostQueuedCompletionStatus",
-            "GetCurrentDirectoryW","GetCurrentDirectoryA","SetCurrentDirectoryW","SetCurrentDirectoryA",
-            "GetFullPathNameW","GetFullPathNameA","GetTempPathW","GetTempPathA",
-            "GetTempPath2W","GetTempPath2A","GetTempFileNameW","GetTempFileNameA",
-            "CreateDirectoryW","CreateDirectoryA","RemoveDirectoryW","RemoveDirectoryA",
-            "DeleteFileW","DeleteFileA","MoveFileW","MoveFileA","MoveFileExW","MoveFileExA",
-            "CopyFileW","CopyFileA","ReplaceFileW","ReplaceFileA",
-            "GetVolumePathNameW","GetVolumePathNameA","GetVolumeInformationW","GetVolumeInformationA",
-            "GetVolumeInformationByHandleW","GetDriveTypeW","GetDriveTypeA",
-            "GetDiskFreeSpaceW","GetDiskFreeSpaceA","GetDiskFreeSpaceExW","GetDiskFreeSpaceExA",
-            "GetLogicalDrives","GetLogicalDriveStringsW","GetLogicalDriveStringsA",
-            "GetCompressedFileSizeW","GetCompressedFileSizeA",
-            "CreateFileMappingW","CreateFileMappingA","OpenFileMappingW","OpenFileMappingA",
-            "MapViewOfFile","MapViewOfFileEx","UnmapViewOfFile","FlushViewOfFile",
-            "GetSystemTime","GetLocalTime","FileTimeToSystemTime","SystemTimeToFileTime",
-            "FileTimeToDosDateTime","DosDateTimeToFileTime","FileTimeToLocalFileTime","LocalFileTimeToFileTime",
-            "CompareFileTime","GetTimeZoneInformation","GetDynamicTimeZoneInformation",
-            "GetTimeZoneInformationForYear","SystemTimeToTzSpecificLocalTime","TzSpecificLocalTimeToSystemTime",
-            "AreFileApisANSI","SetFileApisToANSI","SetFileApisToOEM"
+            "AreFileApisANSI","CompareFileTime","CopyFileA","CopyFileW",
+            "CreateDirectoryA","CreateDirectoryW","CreateFileMappingA","CreateFileMappingW",
+            "DeleteFileA","DeleteFileW","DosDateTimeToFileTime","FileTimeToDosDateTime",
+            "FileTimeToLocalFileTime","FileTimeToSystemTime","FindClose",
+            "FindFirstFileA","FindFirstFileExA","FindFirstFileExW","FindFirstFileW",
+            "FindNextFileA","FindNextFileW","FlushViewOfFile",
+            "GetCompressedFileSizeA","GetCompressedFileSizeW",
+            "GetCurrentDirectoryA","GetCurrentDirectoryW",
+            "GetDiskFreeSpaceA","GetDiskFreeSpaceExA","GetDiskFreeSpaceExW","GetDiskFreeSpaceW",
+            "GetDriveTypeA","GetDriveTypeW","GetDynamicTimeZoneInformation",
+            "GetFileAttributesA","GetFileAttributesExA","GetFileAttributesExW","GetFileAttributesW",
+            "GetFullPathNameA","GetFullPathNameW","GetLocalTime",
+            "GetLogicalDriveStringsA","GetLogicalDriveStringsW","GetLogicalDrives",
+            "GetSystemTime","GetTempFileNameA","GetTempFileNameW",
+            "GetTempPath2A","GetTempPath2W","GetTempPathA","GetTempPathW",
+            "GetTimeZoneInformation","GetTimeZoneInformationForYear",
+            "GetVolumeInformationA","GetVolumeInformationByHandleW","GetVolumeInformationW",
+            "GetVolumePathNameA","GetVolumePathNameW","LocalFileTimeToFileTime",
+            "MapViewOfFile","MapViewOfFileEx","MoveFileA","MoveFileExA","MoveFileExW","MoveFileW",
+            "OpenFileMappingA","OpenFileMappingW","PostQueuedCompletionStatus",
+            "RemoveDirectoryA","RemoveDirectoryW","ReplaceFileA","ReplaceFileW",
+            "SetCurrentDirectoryA","SetCurrentDirectoryW","SetFileApisToANSI","SetFileApisToOEM",
+            "SetFileAttributesA","SetFileAttributesW","SystemTimeToFileTime",
+            "SystemTimeToTzSpecificLocalTime","TzSpecificLocalTimeToSystemTime","UnmapViewOfFile"
         };
-        if (std::ranges::find(direct_files,name) != std::end(direct_files))
-            return {.ordinary = file_call, .chain = Hot::Chain::Leaf};
+        static_assert(std::ranges::is_sorted(direct_files));
+        if (has_name(direct_files)) return {.ordinary = file_call, .chain = Hot::Chain::Leaf};
         if (name == "CreateFileW" || name == "CreateFileA") {
             return {.ordinary = [](Runtime& r, Call& c, std::string_view op) {
                 if (const auto result = r.process_.dispatch(op,c)) return result;
@@ -1382,105 +1516,106 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         // Preserve the usual routing for console redirection, path aliases,
         // VM accounting and errors. None of these services runs guest code.
         static constexpr std::string_view queries[]{
-            "GetStdHandle","SetStdHandle","GetConsoleMode","GetConsoleScreenBufferInfo",
-            "WriteConsoleA","WriteConsoleW","SetConsoleMode","SetConsoleTextAttribute",
-            "GetConsoleCP","GetConsoleOutputCP","SetConsoleCP","SetConsoleOutputCP",
-            "GetNumberOfConsoleInputEvents","GetConsoleWindow","GetConsoleProcessList",
-            "GetACP","GetOEMCP",
-            "GetCurrentProcessorNumber","GetCurrentProcessorNumberEx","GetCurrentThreadStackLimits",
-            "IsThreadAFiber","TlsAlloc","TlsFree","FlsAlloc",
-            "GetModuleFileNameA","GetModuleFileNameW","GetModuleHandleExA","GetModuleHandleExW",
-            "RtlPcToFileHeader",
-            "GetVersion","GetVersionExA","GetVersionExW","VerifyVersionInfoA","VerifyVersionInfoW","VerSetConditionMask",
-            "RtlCaptureContext",
-            "GetProcessAffinityMask","GetExitCodeProcess","GetProcessId","OpenProcess",
-            "GetProcessWorkingSetSize","GetProcessWorkingSetSizeEx","GetProcessVersion","GetProcessHandleCount",
-            "IsWow64Process","IsWow64Process2","GetThreadLocale",
-            "CreatePipe","PeekNamedPipe","GetNamedPipeInfo",
-            "GetNamedPipeHandleStateW","GetNamedPipeHandleStateA","SetNamedPipeHandleState",
-            "DuplicateHandle","GetOverlappedResult",
-            "CreateJobObjectW","CreateJobObjectA","OpenJobObjectW","OpenJobObjectA",
-            "SetInformationJobObject","QueryInformationJobObject","AssignProcessToJobObject","IsProcessInJob",
-            "GetThreadTimes","GetThreadPriority","SetThreadPriority","GetThreadId","GetProcessIdOfThread",
-            "GetExitCodeThread","OpenThread","SuspendThread","ResumeThread","GetThreadContext","SetThreadContext",
-            "SetThreadAffinityMask","GetThreadGroupAffinity","SetThreadGroupAffinity",
-            "GetThreadIdealProcessorEx","SetThreadIdealProcessor","SetThreadIdealProcessorEx",
-            "GetThreadDescription","SetThreadDescription",
-            "GetStartupInfoW","GetStartupInfoA","GetProcessIoCounters","GetSystemTimeAdjustment","GetSystemTimes",
-            "QueryUnbiasedInterruptTime","QueryInterruptTime","ProcessIdToSessionId",
-            "GetCurrentProcessToken","GetCurrentThreadToken","GetCurrentThreadEffectiveToken",
-            "CreateEventW","CreateEventA","CreateEventExW","CreateEventExA","OpenEventW","OpenEventA",
-            "CreateMutexW","CreateMutexA","CreateMutexExW","CreateMutexExA","OpenMutexW","OpenMutexA",
-            "CreateSemaphoreW","CreateSemaphoreA","CreateSemaphoreExW","CreateSemaphoreExA","OpenSemaphoreW","OpenSemaphoreA",
-            "CreateWaitableTimerW","CreateWaitableTimerA","CreateWaitableTimerExW","CreateWaitableTimerExA",
-            "OpenWaitableTimerW","OpenWaitableTimerA","SetWaitableTimer","SetWaitableTimerEx","CancelWaitableTimer",
-            "InitOnceBeginInitialize","InitOnceComplete",
-            "EncodePointer","DecodePointer","IsDebuggerPresent","IsProcessorFeaturePresent",
-            "GetSystemInfo","GetNativeSystemInfo","GetActiveProcessorCount",
-            "GetActiveProcessorGroupCount","GetMaximumProcessorCount","GetMaximumProcessorGroupCount",
-            "GetLogicalProcessorInformation","GetLogicalProcessorInformationEx",
-            "GlobalMemoryStatus","GlobalMemoryStatusEx",
-            "GetLocaleInfoW","GetLocaleInfoA","GetLocaleInfoEx",
-            "LCMapStringW","LCMapStringA","LCMapStringEx",
-            "CompareStringW","CompareStringA","CompareStringEx","CompareStringOrdinal",
-            "GetStringTypeW","GetStringTypeA","GetStringTypeExW","GetStringTypeExA",
-            "GetCPInfo","GetCPInfoExW","GetCPInfoExA","IsValidCodePage","IsValidLocale","IsValidLocaleName",
-            "GetUserDefaultLCID","GetSystemDefaultLCID","GetUserDefaultLocaleName","GetSystemDefaultLocaleName",
-            "GetUserDefaultUILanguage","GetSystemDefaultUILanguage","GetUserDefaultLangID","GetSystemDefaultLangID",
-            "LocaleNameToLCID","LCIDToLocaleName",
-            "FormatMessageW","FormatMessageA","OutputDebugStringW","OutputDebugStringA",
-            "GetErrorMode","SetErrorMode","GetThreadErrorMode","SetThreadErrorMode",
-            "GetSystemDirectoryW","GetSystemDirectoryA","GetWindowsDirectoryW","GetWindowsDirectoryA",
-            "GetSystemWindowsDirectoryW","GetSystemWindowsDirectoryA","GetSystemWow64DirectoryW","GetSystemWow64DirectoryA",
-            "SearchPathW","SearchPathA","GetLongPathNameW","GetLongPathNameA","GetShortPathNameW","GetShortPathNameA",
-            "GetComputerNameW","GetComputerNameA","GetComputerNameExW","GetComputerNameExA",
-            "FindResourceW","FindResourceA","FindResourceExW","FindResourceExA",
-            "LoadResource","LockResource","SizeofResource",
-            "lstrlenA","lstrlenW"
+            "AssignProcessToJobObject","CancelWaitableTimer","CompareStringA","CompareStringEx",
+            "CompareStringOrdinal","CompareStringW","CreateEventA","CreateEventExA","CreateEventExW",
+            "CreateEventW","CreateJobObjectA","CreateJobObjectW","CreateMutexA","CreateMutexExA",
+            "CreateMutexExW","CreateMutexW","CreatePipe","CreateSemaphoreA","CreateSemaphoreExA",
+            "CreateSemaphoreExW","CreateSemaphoreW","CreateWaitableTimerA","CreateWaitableTimerExA",
+            "CreateWaitableTimerExW","CreateWaitableTimerW","DuplicateHandle",
+            "FindResourceA","FindResourceExA","FindResourceExW","FindResourceW","FlsAlloc",
+            "FormatMessageA","FormatMessageW","GetACP","GetActiveProcessorCount",
+            "GetActiveProcessorGroupCount","GetCPInfo","GetCPInfoExA","GetCPInfoExW",
+            "GetComputerNameA","GetComputerNameExA","GetComputerNameExW","GetComputerNameW",
+            "GetConsoleCP","GetConsoleMode","GetConsoleOutputCP","GetConsoleProcessList",
+            "GetConsoleScreenBufferInfo","GetConsoleWindow","GetCurrentProcessToken",
+            "GetCurrentProcessorNumber","GetCurrentProcessorNumberEx","GetCurrentThreadEffectiveToken",
+            "GetCurrentThreadStackLimits","GetCurrentThreadToken","GetErrorMode","GetExitCodeThread",
+            "GetLocaleInfoA","GetLocaleInfoEx","GetLocaleInfoW","GetLogicalProcessorInformation",
+            "GetLogicalProcessorInformationEx","GetLongPathNameA","GetLongPathNameW",
+            "GetMaximumProcessorCount","GetMaximumProcessorGroupCount","GetModuleFileNameA",
+            "GetModuleFileNameW","GetModuleHandleExA","GetModuleHandleExW",
+            "GetNamedPipeHandleStateA","GetNamedPipeHandleStateW","GetNativeSystemInfo",
+            "GetNumberOfConsoleInputEvents","GetOEMCP","GetOverlappedResult","GetProcessAffinityMask",
+            "GetProcessHandleCount","GetProcessIdOfThread","GetProcessIoCounters","GetProcessVersion",
+            "GetProcessWorkingSetSize","GetProcessWorkingSetSizeEx","GetShortPathNameA",
+            "GetShortPathNameW","GetStringTypeA","GetStringTypeExA","GetStringTypeExW",
+            "GetStringTypeW","GetSystemDefaultLCID","GetSystemDefaultLangID",
+            "GetSystemDefaultLocaleName","GetSystemDefaultUILanguage","GetSystemDirectoryA",
+            "GetSystemDirectoryW","GetSystemInfo","GetSystemTimeAdjustment","GetSystemTimes",
+            "GetSystemWindowsDirectoryA","GetSystemWindowsDirectoryW","GetSystemWow64DirectoryA",
+            "GetSystemWow64DirectoryW","GetThreadContext","GetThreadDescription","GetThreadErrorMode",
+            "GetThreadGroupAffinity","GetThreadId","GetThreadIdealProcessorEx","GetThreadLocale",
+            "GetThreadPriority","GetThreadTimes","GetUserDefaultLCID","GetUserDefaultLangID",
+            "GetUserDefaultLocaleName","GetUserDefaultUILanguage","GetVersion","GetVersionExA",
+            "GetVersionExW","GetWindowsDirectoryA","GetWindowsDirectoryW","GlobalMemoryStatus",
+            "GlobalMemoryStatusEx","InitOnceBeginInitialize","InitOnceComplete","IsProcessInJob",
+            "IsThreadAFiber","IsValidCodePage","IsValidLocale","IsValidLocaleName","IsWow64Process",
+            "IsWow64Process2","LCIDToLocaleName","LCMapStringA","LCMapStringEx","LCMapStringW",
+            "LoadResource","LocaleNameToLCID","LockResource","OpenEventA","OpenEventW",
+            "OpenJobObjectA","OpenJobObjectW","OpenMutexA","OpenMutexW","OpenProcess",
+            "OpenSemaphoreA","OpenSemaphoreW","OpenThread","OpenWaitableTimerA","OpenWaitableTimerW",
+            "OutputDebugStringA","OutputDebugStringW","ProcessIdToSessionId",
+            "QueryInformationJobObject","QueryInterruptTime","QueryUnbiasedInterruptTime",
+            "ResumeThread","RtlCaptureContext","RtlPcToFileHeader","SearchPathA","SearchPathW",
+            "SetConsoleCP","SetConsoleMode","SetConsoleOutputCP","SetConsoleTextAttribute",
+            "SetErrorMode","SetInformationJobObject","SetNamedPipeHandleState","SetStdHandle",
+            "SetThreadAffinityMask","SetThreadContext","SetThreadDescription","SetThreadErrorMode",
+            "SetThreadGroupAffinity","SetThreadIdealProcessor","SetThreadIdealProcessorEx",
+            "SetThreadPriority","SetWaitableTimer","SetWaitableTimerEx","SizeofResource",
+            "SuspendThread","TlsAlloc","TlsFree","VerSetConditionMask","VerifyVersionInfoA",
+            "VerifyVersionInfoW","WriteConsoleA","WriteConsoleW","lstrlenA","lstrlenW"
         };
-        if (std::ranges::find(queries,name) != std::end(queries) || Text::supports(name))
+        static_assert(std::ranges::is_sorted(queries));
+        if (has_name(queries) || Text::supports(name))
             return {.chain = Hot::Chain::Routed};
     }
     if (library == "advapi32.dll") {
         if (Registry::supports(name)) return {.ordinary = registry_call, .chain = Hot::Chain::Leaf};
         static constexpr std::string_view advapi[]{
-            "SystemFunction036","CryptAcquireContextW","CryptAcquireContextA","CryptGenRandom","CryptReleaseContext",
-            "GetUserNameW","GetUserNameA","OpenProcessToken","GetTokenInformation",
-            "AllocateAndInitializeSid","FreeSid","CheckTokenMembership","EqualSid","GetLengthSid","CopySid","IsValidSid"
+            "AllocateAndInitializeSid","CheckTokenMembership","CopySid","CryptAcquireContextA",
+            "CryptAcquireContextW","CryptGenRandom","CryptReleaseContext","EqualSid","FreeSid",
+            "GetLengthSid","GetTokenInformation","GetUserNameA","GetUserNameW","IsValidSid",
+            "OpenProcessToken","SystemFunction036"
         };
-        if (std::ranges::find(advapi,name) != std::end(advapi)) return {.chain = Hot::Chain::Routed};
+        static_assert(std::ranges::is_sorted(advapi));
+        if (has_name(advapi)) return {.chain = Hot::Chain::Routed};
         return {};
     }
     if (library == "bcrypt.dll") {
         static constexpr std::string_view bcrypt[]{
-            "BCryptGenRandom","BCryptOpenAlgorithmProvider","BCryptCloseAlgorithmProvider","BCryptGetProperty",
-            "BCryptCreateHash","BCryptHashData","BCryptFinishHash","BCryptDestroyHash"
+            "BCryptCloseAlgorithmProvider","BCryptCreateHash","BCryptDestroyHash","BCryptFinishHash",
+            "BCryptGenRandom","BCryptGetProperty","BCryptHashData","BCryptOpenAlgorithmProvider"
         };
-        if (std::ranges::find(bcrypt,name) != std::end(bcrypt)) return {.chain = Hot::Chain::Routed};
+        static_assert(std::ranges::is_sorted(bcrypt));
+        if (has_name(bcrypt)) return {.chain = Hot::Chain::Routed};
         return {};
     }
     if (library == "version.dll") {
         static constexpr std::string_view ver[]{
-            "GetFileVersionInfoSizeW","GetFileVersionInfoSizeA","GetFileVersionInfoW","GetFileVersionInfoA",
-            "VerQueryValueW","VerQueryValueA"
+            "GetFileVersionInfoA","GetFileVersionInfoSizeA","GetFileVersionInfoSizeW",
+            "GetFileVersionInfoW","VerQueryValueA","VerQueryValueW"
         };
-        if (std::ranges::find(ver,name) != std::end(ver)) return {.chain = Hot::Chain::Routed};
+        static_assert(std::ranges::is_sorted(ver));
+        if (has_name(ver)) return {.chain = Hot::Chain::Routed};
         return {};
     }
     if (library == "shlwapi.dll") {
         static constexpr std::string_view shlwapi[]{
-            "PathFileExistsW","PathFileExistsA","PathIsRelativeW","PathIsRelativeA",
-            "PathRemoveFileSpecW","PathRemoveFileSpecA","PathFindFileNameW","PathFindFileNameA",
-            "PathFindExtensionW","PathFindExtensionA","PathCombineW","PathCombineA",
-            "PathCanonicalizeW","PathCanonicalizeA","PathAppendW","PathAppendA",
-            "PathAddBackslashW","PathAddBackslashA","PathStripPathW","PathStripPathA",
-            "StrCmpIW","StrCmpIA","StrCmpNIW","StrCmpNIA"
+            "PathAddBackslashA","PathAddBackslashW","PathAppendA","PathAppendW",
+            "PathCanonicalizeA","PathCanonicalizeW","PathCombineA","PathCombineW",
+            "PathFileExistsA","PathFileExistsW","PathFindExtensionA","PathFindExtensionW",
+            "PathFindFileNameA","PathFindFileNameW","PathIsRelativeA","PathIsRelativeW",
+            "PathRemoveFileSpecA","PathRemoveFileSpecW","PathStripPathA","PathStripPathW",
+            "StrCmpIA","StrCmpIW","StrCmpNIA","StrCmpNIW"
         };
-        if (std::ranges::find(shlwapi,name) != std::end(shlwapi)) return {.chain = Hot::Chain::Routed};
+        static_assert(std::ranges::is_sorted(shlwapi));
+        if (has_name(shlwapi)) return {.chain = Hot::Chain::Routed};
         return {};
     }
     if (library == "kernel32.dll" || library == "kernelbase.dll" || library == "ntdll.dll") {
-        if (const auto service = lookup(system)) return {.handler = service, .chain = Hot::Chain::Leaf};
+        if (library == "ntdll.dll") {
+            if (const auto service = system_handler()) return {.handler = service, .chain = Hot::Chain::Leaf};
+        }
         if (name == "HeapValidate" || name == "GetProcessHeaps" || name == "RtlValidateHeap" ||
             name == "RtlGetUserInfoHeap" || name == "RtlSetUserValueHeap") {
             return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
@@ -1490,6 +1625,9 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
             }, .chain = Hot::Chain::Leaf};
         }
         if (library == "ntdll.dll") {
+            if (name == "RtlMoveMemory") return primitive(copy);
+            if (name == "RtlZeroMemory") return {.handler = rtl_fill<true>, .chain = Hot::Chain::LeafOrRouted};
+            if (name == "RtlFillMemory") return {.handler = rtl_fill<false>, .chain = Hot::Chain::LeafOrRouted};
             if (name == "NtWaitForSingleObject") return {.chain = Hot::Chain::Poll};
             if (name == "NtSetIoCompletion") return {.ordinary = file_call, .chain = Hot::Chain::Leaf};
             if (name == "NtClose" || name == "ZwClose") {
@@ -1532,54 +1670,59 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
                 name == "NtQueryDirectoryFile" || name == "NtSetInformationFile" || name == "NtDeviceIoControlFile")
                 return {.ordinary = disk_call, .chain = Hot::Chain::Disk};
             static constexpr std::string_view nt_routed[]{
-                "NtQueryInformationProcess","ZwQueryInformationProcess","NtQuerySystemInformation","ZwQuerySystemInformation",
-                "NtQueryInformationThread","ZwQueryInformationThread","NtSetInformationThread","ZwSetInformationThread",
-                "NtAllocateVirtualMemory","ZwAllocateVirtualMemory","NtFreeVirtualMemory","ZwFreeVirtualMemory",
-                "NtProtectVirtualMemory","ZwProtectVirtualMemory","NtQueryVirtualMemory","ZwQueryVirtualMemory",
-                "NtQuerySystemTime","ZwQuerySystemTime","NtYieldExecution","ZwYieldExecution",
-                "NtCreateEvent","ZwCreateEvent","NtOpenEvent","ZwOpenEvent","NtSetEvent","ZwSetEvent",
-                "NtResetEvent","ZwResetEvent","NtClearEvent","ZwClearEvent","NtQueryEvent","ZwQueryEvent",
-                "NtCreateMutant","ZwCreateMutant","NtOpenMutant","ZwOpenMutant","NtReleaseMutant","ZwReleaseMutant",
-                "NtQueryMutant","ZwQueryMutant",
-                "NtCreateSemaphore","ZwCreateSemaphore","NtOpenSemaphore","ZwOpenSemaphore",
-                "NtReleaseSemaphore","ZwReleaseSemaphore","NtQuerySemaphore","ZwQuerySemaphore",
-                "NtCreateTimer","ZwCreateTimer","NtOpenTimer","ZwOpenTimer","NtSetTimer","ZwSetTimer",
-                "NtCancelTimer","ZwCancelTimer","NtQueryTimer","ZwQueryTimer",
-                "NtQueryTimerResolution","ZwQueryTimerResolution","NtSetTimerResolution","ZwSetTimerResolution",
-                "NtCreateSection","ZwCreateSection","NtOpenSection","ZwOpenSection",
-                "NtMapViewOfSection","ZwMapViewOfSection","NtUnmapViewOfSection","ZwUnmapViewOfSection",
-                "NtQuerySection","ZwQuerySection","NtQueryObject","ZwQueryObject",
-                "NtDuplicateObject","ZwDuplicateObject","NtCompareObjects","ZwCompareObjects",
-                "NtCreateFile","ZwCreateFile","NtOpenFile","ZwOpenFile",
-                "NtQueryAttributesFile","ZwQueryAttributesFile","NtQueryFullAttributesFile","ZwQueryFullAttributesFile",
-                "NtQueryInformationByName","ZwQueryInformationByName","NtDeleteFile","ZwDeleteFile",
-                "NtFlushBuffersFile","ZwFlushBuffersFile","NtFlushBuffersFileEx","ZwFlushBuffersFileEx",
-                "NtLockFile","ZwLockFile","NtUnlockFile","ZwUnlockFile",
-                "NtCancelIoFile","ZwCancelIoFile","NtCancelIoFileEx","ZwCancelIoFileEx",
-                "NtOpenProcess","ZwOpenProcess","NtOpenThread","ZwOpenThread",
-                "NtOpenProcessToken","ZwOpenProcessToken","NtOpenProcessTokenEx","ZwOpenProcessTokenEx",
-                "NtQueryInformationToken","ZwQueryInformationToken",
-                "NtCreateIoCompletion","ZwCreateIoCompletion","NtOpenIoCompletion","ZwOpenIoCompletion",
-                "NtQueryIoCompletion","ZwQueryIoCompletion","NtRemoveIoCompletion","ZwRemoveIoCompletion",
-                "NtWaitForKeyedEvent","ZwWaitForKeyedEvent","NtReleaseKeyedEvent","ZwReleaseKeyedEvent",
-                "RtlNtStatusToDosError","RtlNtStatusToDosErrorNoTeb","RtlIsCriticalSectionLocked",
-                "RtlGetVersion","RtlCaptureContext","RtlGetCurrentPeb","RtlGetNtVersionNumbers",
-                "RtlEncodePointer","RtlDecodePointer","RtlGetCurrentProcessorNumber","RtlQueryUnbiasedInterruptTime",
-                "RtlInitUnicodeString","RtlInitAnsiString","RtlEqualUnicodeString","RtlCompareUnicodeString",
-                "RtlUnicodeToMultiByteN","RtlMultiByteToUnicodeN","RtlUnicodeToMultiByteSize","RtlMultiByteToUnicodeSize",
-                "RtlDosPathNameToNtPathName_U","RtlDosPathNameToNtPathName_U_WithStatus",
-                "RtlGetFullPathName_U","RtlDetermineDosPathNameType_U","RtlCreateHeap","RtlDestroyHeap",
-                "RtlGenRandom","RtlMoveMemory","RtlCopyMemory","RtlFillMemory","RtlZeroMemory",
-                "LdrGetDllHandle","LdrGetDllHandleEx","LdrFindEntryForAddress",
-                "LdrLockLoaderLock","LdrUnlockLoaderLock","RtlAcquirePebLock","RtlReleasePebLock","RtlDllShutdownInProgress"
+                "LdrFindEntryForAddress","LdrGetDllHandle","LdrGetDllHandleEx","LdrLockLoaderLock",
+                "LdrUnlockLoaderLock","NtAllocateVirtualMemory","NtCancelIoFile","NtCancelIoFileEx",
+                "NtCancelTimer","NtClearEvent","NtCompareObjects","NtCreateEvent","NtCreateFile",
+                "NtCreateIoCompletion","NtCreateMutant","NtCreateSection","NtCreateSemaphore",
+                "NtCreateTimer","NtDeleteFile","NtDuplicateObject","NtFlushBuffersFile",
+                "NtFlushBuffersFileEx","NtFreeVirtualMemory","NtLockFile","NtMapViewOfSection",
+                "NtOpenEvent","NtOpenFile","NtOpenIoCompletion","NtOpenMutant","NtOpenProcess",
+                "NtOpenProcessToken","NtOpenProcessTokenEx","NtOpenSection","NtOpenSemaphore",
+                "NtOpenThread","NtOpenTimer","NtProtectVirtualMemory","NtQueryAttributesFile",
+                "NtQueryEvent","NtQueryFullAttributesFile","NtQueryInformationByName",
+                "NtQueryInformationProcess","NtQueryInformationThread","NtQueryInformationToken",
+                "NtQueryIoCompletion","NtQueryMutant","NtQueryObject","NtQuerySection",
+                "NtQuerySemaphore","NtQuerySystemInformation","NtQuerySystemTime","NtQueryTimer",
+                "NtQueryTimerResolution","NtQueryVirtualMemory","NtReleaseKeyedEvent",
+                "NtReleaseMutant","NtReleaseSemaphore","NtRemoveIoCompletion","NtResetEvent",
+                "NtSetEvent","NtSetInformationThread","NtSetTimer","NtSetTimerResolution",
+                "NtUnlockFile","NtUnmapViewOfSection","NtWaitForKeyedEvent","NtYieldExecution",
+                "RtlAcquirePebLock","RtlCaptureContext","RtlCompareUnicodeString","RtlCopyMemory",
+                "RtlCreateHeap",
+                "RtlDecodePointer","RtlDestroyHeap","RtlDetermineDosPathNameType_U",
+                "RtlDllShutdownInProgress","RtlDosPathNameToNtPathName_U",
+                "RtlDosPathNameToNtPathName_U_WithStatus","RtlEncodePointer","RtlEqualUnicodeString",
+                "RtlGenRandom","RtlGetCurrentPeb","RtlGetCurrentProcessorNumber",
+                "RtlGetFullPathName_U","RtlGetNtVersionNumbers","RtlGetVersion",
+                "RtlInitAnsiString","RtlInitUnicodeString","RtlIsCriticalSectionLocked",
+                "RtlMultiByteToUnicodeN","RtlMultiByteToUnicodeSize","RtlNtStatusToDosError",
+                "RtlNtStatusToDosErrorNoTeb","RtlQueryUnbiasedInterruptTime","RtlReleasePebLock",
+                "RtlUnicodeToMultiByteN","RtlUnicodeToMultiByteSize","ZwAllocateVirtualMemory",
+                "ZwCancelIoFile","ZwCancelIoFileEx","ZwCancelTimer","ZwClearEvent","ZwCompareObjects",
+                "ZwCreateEvent","ZwCreateFile","ZwCreateIoCompletion","ZwCreateMutant",
+                "ZwCreateSection","ZwCreateSemaphore","ZwCreateTimer","ZwDeleteFile",
+                "ZwDuplicateObject","ZwFlushBuffersFile","ZwFlushBuffersFileEx","ZwFreeVirtualMemory",
+                "ZwLockFile","ZwMapViewOfSection","ZwOpenEvent","ZwOpenFile","ZwOpenIoCompletion",
+                "ZwOpenMutant","ZwOpenProcess","ZwOpenProcessToken","ZwOpenProcessTokenEx",
+                "ZwOpenSection","ZwOpenSemaphore","ZwOpenThread","ZwOpenTimer",
+                "ZwProtectVirtualMemory","ZwQueryAttributesFile","ZwQueryEvent",
+                "ZwQueryFullAttributesFile","ZwQueryInformationByName","ZwQueryInformationProcess",
+                "ZwQueryInformationThread","ZwQueryInformationToken","ZwQueryIoCompletion",
+                "ZwQueryMutant","ZwQueryObject","ZwQuerySection","ZwQuerySemaphore",
+                "ZwQuerySystemInformation","ZwQuerySystemTime","ZwQueryTimer","ZwQueryTimerResolution",
+                "ZwQueryVirtualMemory","ZwReleaseKeyedEvent","ZwReleaseMutant","ZwReleaseSemaphore",
+                "ZwRemoveIoCompletion","ZwResetEvent","ZwSetEvent","ZwSetInformationThread",
+                "ZwSetTimer","ZwSetTimerResolution","ZwUnlockFile","ZwUnmapViewOfSection",
+                "ZwWaitForKeyedEvent","ZwYieldExecution"
             };
-            if (std::ranges::find(nt_routed,name) != std::end(nt_routed))
-                return {.chain = Hot::Chain::Routed};
+            static_assert(std::ranges::is_sorted(nt_routed));
+            if (has_name(nt_routed)) return {.chain = Hot::Chain::Routed};
             // NTDLL also exports a subset of the CRT primitives.
             static constexpr std::string_view strings[]{
-                "memcpy","memmove","memset","memcmp","strlen","wcslen","strcmp","wcscmp","wcsstr"
+                "memcmp","memcpy","memmove","memset","strcmp","strlen","wcscmp","wcslen","wcsstr"
             };
-            if (std::ranges::find(strings,name) != std::end(strings)) {
+            static_assert(std::ranges::is_sorted(strings));
+            if (has_name(strings)) {
                 if (const auto service = lookup(crt_names)) return primitive(service);
                 return {.chain = Hot::Chain::Routed};
             }
@@ -1587,19 +1730,15 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         return {};
     }
     if (library == "bcryptprimitives.dll" && name == "ProcessPrng") return {.chain = Hot::Chain::Routed};
-    if (library == "msvcp140.dll" &&
-        (name == "_Thrd_id" || name == "_Thrd_hardware_concurrency" ||
-         name == "_Query_perf_frequency" || name == "_Query_perf_counter"))
-        return {.chain = Hot::Chain::Routed};
-    const bool is_crt = library == "ucrtbase.dll" || library == "msvcrt.dll" || library == "msvcr120.dll";
-    if (!is_crt && !library.starts_with("vcruntime140")) return {};
-    // Only the legacy CRT exposes _ptr and _cnt at offsets 0 and 8.
-    if (library == "msvcrt.dll" && name == "_filbuf")
-        return {.ordinary = [](Runtime& r, Call& c, std::string_view op) {
-            return r.streams_.dispatch(op,c,c.teb());
-        }, .chain = Hot::Chain::Leaf};
-    if (const auto service = lookup(crt_names)) return primitive(service);
-    if (const auto service = lookup(callbacks)) return {.handler = service};
+    if (library == "msvcp140.dll") {
+        if (name == "_Thrd_id") return {.handler = thread_id, .chain = Hot::Chain::Leaf};
+        if (name == "_Thrd_hardware_concurrency") return {.handler = return_eight, .chain = Hot::Chain::Leaf};
+        if (name == "_Thrd_yield") return {.handler = yield_zero, .chain = Hot::Chain::Leaf};
+        if (name == "_Query_perf_frequency") return {.handler = perf_freq_value, .chain = Hot::Chain::Leaf};
+        if (name == "_Query_perf_counter") return {.handler = perf_counter_value, .chain = Hot::Chain::Leaf};
+        return {};
+    }
+    if (!crt_library) return {};
     // Capturing the caller's context is a leaf. Restoring it (longjmp) is not.
     if (name == "_setjmp" || name == "_setjmpex" || name == "__intrinsic_setjmp" || name == "__intrinsic_setjmpex")
         return {.chain = Hot::Chain::Routed};
@@ -1641,49 +1780,44 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
             }, .chain = Hot::Chain::Leaf};
         }
         static constexpr std::string_view extra[]{
-            "mbrtowc","wcrtomb","mbrlen","btowc","wctob","mbsinit","__strncnt","_ultoa","_ultow","setbuf",
-            "_fullpath","_wfullpath",
-            "__p___argc","__p___argv","__p___wargv","__p__fmode","__p__commode","__p___mb_cur_max",
-            "__p__environ","__p__wenviron",
-            "__pctype_func","__pwctype_func","___mb_cur_max_func","___lc_codepage_func",
-            "___lc_locale_name_func","___lc_collate_cp_func",
-            "_get_current_locale","_create_locale","_wcreate_locale","_free_locale",
-            "setlocale","_wsetlocale","localeconv","_configthreadlocale",
-            "_stricmp_l","_strnicmp_l","_wcsicmp_l","_wcsnicmp_l","_atoi_l","_wcstod_l",
-            "_wcstol_l","_wcstoul_l","_strtol_l","_strtoul_l","_strtod_l","strtoimax","strtoumax",
-            "wcstoimax","wcstoumax","_stricoll","_wcsicoll","strxfrm","wcsxfrm","strtok","wcstok",
-            "abs","labs","llabs","_abs64","div","ldiv","_byteswap_ulong","_byteswap_ushort",
-            "_byteswap_uint64","rand","srand","clock","_getpid","getenv","_wgetenv","_lock","_unlock",
-            "getenv_s","_wgetenv_s","_dupenv_s","_wdupenv_s","_putenv","_wputenv","_putenv_s","_wputenv_s",
-            "_get_narrow_winmain_command_line","_get_wide_winmain_command_line",
-            "_get_initial_narrow_environment","_get_initial_wide_environment",
-            "_initialize_narrow_environment","_initialize_wide_environment",
-            "_configure_narrow_argv","_configure_wide_argv",
-            "_aligned_malloc","_aligned_free","_aligned_realloc","_aligned_msize",
-            "_recalloc","_expand","_get_heap_handle","_heapmin",
-            "_getdrive","_chdrive","_getdcwd","_wgetdcwd","_umask","_eof","_flushall",
-            "_set_fmode","_get_fmode","_set_new_mode","_query_new_mode",
-            "_splitpath","_wsplitpath","_makepath","_wmakepath",
-            "_findfirst64","_findnext64","_wfindfirst64","_wfindnext64",
-            "_findfirst64i32","_findnext64i32","_wfindfirst64i32","_wfindnext64i32","_findclose",
-            "_chsize","_creat","_wcreat","_locking","_pipe","freopen","_wfreopen",
-            "tmpfile","tmpnam","_wtmpnam","_tempnam","_wtempnam","_mktemp","_wmktemp",
-            "_get_stream_buffer_pointers","_getmaxstdio","_setmaxstdio","_wsopen_dispatch","_sopen_dispatch",
-            "_controlfp","_control87","_clearfp","_statusfp","_fpreset",
-            "_fdclass","_dclass","_ldclass","_fdsign","_dsign","_ldsign",
-            "_isnan","_finite","_fpclass","_copysign","_chgsign","_scalb","_nextafter","_dpcomp",
-            "is_wctype","iswctype","_iswctype_l","_ismbblead","_ismbbtrail",
-            "mbtowc","wctomb","mbstowcs","wcstombs","mbsrtowcs","wcsrtombs",
-            "strdup","_strdup","_wcsdup","_strlwr","_strupr","_wcslwr","_wcsupr","_strrev","_wcsrev","_swab",
-            "_itoa","_itow","_ltoa","_ltow","_i64toa","_i64tow","_ui64toa","_ui64tow",
-            "atof","atoi","atol","atoll","_atoi64","strtof","strtold","wcstof","wcstold",
-            "strspn","strcspn","strpbrk","strstr","wcsspn","wcscspn","wcspbrk","wcsstr",
-            "strcat","wcscat","strncpy","wcsncpy","wcsncat","wcscpy",
-            "_Getdays","_Getmonths","_Gettnames","_Strftime","_W_Getdays","_W_Getmonths","_W_Gettnames","_Wcsftime",
-            "fgetwc","getwc","getwchar","fgetws","fputwc","putwc","fputws","ungetwc","_putws","fwprintf"
+            "_Getdays","_Getmonths","_Gettnames","_Strftime","_W_Getdays","_W_Getmonths","_W_Gettnames",
+            "_Wcsftime","___lc_codepage_func","___lc_collate_cp_func","___lc_locale_name_func",
+            "___mb_cur_max_func","__p___argc","__p___argv","__p___mb_cur_max","__p___wargv",
+            "__p__commode","__p__environ","__p__fmode","__p__wenviron","__pctype_func","__pwctype_func",
+            "__strncnt","_abs64","_aligned_free","_aligned_malloc","_aligned_msize","_aligned_realloc",
+            "_atoi64","_atoi_l","_byteswap_uint64","_byteswap_ulong","_byteswap_ushort","_chdrive",
+            "_chgsign","_chsize","_clearfp","_configthreadlocale","_configure_narrow_argv",
+            "_configure_wide_argv","_control87","_controlfp","_copysign","_creat","_create_locale",
+            "_dclass","_dpcomp","_dsign","_dupenv_s","_eof","_expand","_fdclass","_fdsign","_findclose",
+            "_findfirst64","_findfirst64i32","_findnext64","_findnext64i32","_finite","_flushall",
+            "_fpclass","_fpreset","_free_locale","_fullpath","_get_current_locale","_get_fmode",
+            "_get_heap_handle","_get_initial_narrow_environment","_get_initial_wide_environment",
+            "_get_narrow_winmain_command_line","_get_stream_buffer_pointers",
+            "_get_wide_winmain_command_line","_getdcwd","_getdrive","_getmaxstdio","_getpid",
+            "_heapmin","_i64toa","_i64tow","_initialize_narrow_environment",
+            "_initialize_wide_environment",
+            "_ismbblead","_ismbbtrail","_isnan","_iswctype_l","_itoa","_itow","_ldclass","_ldsign",
+            "_lock","_locking","_ltoa","_ltow","_makepath","_mktemp","_nextafter","_pipe","_putenv",
+            "_putenv_s","_putws","_query_new_mode","_recalloc","_scalb","_set_fmode","_set_new_mode",
+            "_setmaxstdio","_sopen_dispatch","_splitpath","_statusfp","_strdup","_stricmp_l",
+            "_stricoll","_strlwr","_strnicmp_l","_strrev","_strtod_l","_strtol_l","_strtoul_l",
+            "_strupr","_swab","_tempnam","_ui64toa","_ui64tow","_ultoa","_ultow","_umask","_unlock",
+            "_wcreat","_wcreate_locale","_wcsdup","_wcsicmp_l","_wcsicoll","_wcslwr","_wcsnicmp_l",
+            "_wcsrev","_wcstod_l","_wcstol_l","_wcstoul_l","_wcsupr","_wdupenv_s","_wfindfirst64",
+            "_wfindfirst64i32","_wfindnext64","_wfindnext64i32","_wfreopen","_wfullpath","_wgetdcwd",
+            "_wgetenv","_wgetenv_s","_wmakepath","_wmktemp","_wputenv","_wputenv_s","_wsetlocale",
+            "_wsopen_dispatch","_wsplitpath","_wtempnam","_wtmpnam","abs","atof","atoi","atol","atoll",
+            "btowc","clock","div","fgetwc","fgetws","fputwc","fputws","freopen","fwprintf","getenv",
+            "getenv_s","getwc","getwchar","is_wctype","iswctype","labs","ldiv","llabs","localeconv",
+            "mbrlen","mbrtowc","mbsinit","mbsrtowcs","mbstowcs","mbtowc","putwc","rand","setbuf",
+            "setlocale","srand","strcat","strcspn","strdup","strncpy","strpbrk","strspn","strstr",
+            "strtof","strtoimax","strtok","strtold","strtoumax","strxfrm","tmpfile","tmpnam",
+            "ungetwc","wcrtomb","wcscat","wcscpy","wcscspn","wcsncat","wcsncpy","wcspbrk","wcsrtombs",
+            "wcsspn","wcsstr","wcstof","wcstoimax","wcstok","wcstold","wcstombs","wcstoumax",
+            "wcsxfrm","wctob","wctomb"
         };
-        if (std::ranges::find(extra,name) != std::end(extra) ||
-            crt::Locale::supports(name) || crt::Time::supports(name))
+        static_assert(std::ranges::is_sorted(extra));
+        if (has_name(extra) || crt::Locale::supports(name) || crt::Time::supports(name))
             return {.chain = Hot::Chain::Routed};
     }
     if (const auto scalar = crt::bind_scalar(name)) return {.scalar = scalar, .chain = Hot::Chain::Leaf};
