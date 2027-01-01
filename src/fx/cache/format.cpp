@@ -436,6 +436,8 @@ bool decode_record(const std::uint8_t* data, std::size_t avail, bool verify_chec
             return false;
     for (std::uint32_t i = 0; i < h->n_maps; ++i)
         if (out.maps[i].begin > h->n_map_regs || out.maps[i].count > h->n_map_regs - out.maps[i].begin) return false;
+    for (std::uint32_t i = 0; i < h->n_map_regs; ++i)
+        if (const auto at = out.map_regs[i].host; at >= 16 && at != kFaultMapContext && !is_fault_map_slot(at)) return false;
     for (std::uint32_t i = 0; i < h->n_ranges; ++i)
         if (out.ranges[i].end_rva < out.ranges[i].begin_rva) return false;
     return true;

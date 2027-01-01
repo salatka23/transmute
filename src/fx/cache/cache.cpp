@@ -280,7 +280,7 @@ struct JournalFile {
 // share counters. There is no thread registration or teardown to synchronize.
 struct alignas(64) ReaderStripe {
     std::atomic<std::int64_t> readers[2]{};
-    std::atomic<std::uint64_t> lookups{}, hits{};
+    std::atomic<std::uint64_t> misses{}, hits{};
 };
 
 struct Global {
@@ -420,6 +420,7 @@ void publish_locked(Global& g) {
 CacheModule* find_module(const ModuleTable* table, std::uint64_t address) {
     if (!table || table->modules.empty()) return nullptr;
     const auto& v = table->modules;
+    if (v.size() == 1) return address - v.front()->base < v.front()->size ? v.front() : nullptr;
     auto it = std::upper_bound(v.begin(), v.end(), address,
                                [](std::uint64_t a, const CacheModule* m) { return a < m->base; });
     if (it == v.begin()) return nullptr;
@@ -787,7 +788,6 @@ bool try_record(Global& g, const CacheModule& m, const std::uint8_t* data, std::
         const auto base = t_copy_lookup ? m.base + static_cast<std::uint64_t>(t_copy_delta) : m.base;
         cachefmt::rebuild_region(v, base, out.rebuilt);
     }
-    reader_stripe(g).hits.fetch_add(1, std::memory_order_relaxed);
     if (used) *used = v;
     return true;
 }
@@ -1254,7 +1254,7 @@ void testing_reset(bool flush) {
         g.listing_valid = false;
     }
     for (auto& stripe : g.stripes) {
-        stripe.lookups.store(0);
+        stripe.misses.store(0);
         stripe.hits.store(0);
     }
     for (auto* counter : {&g.modules_loaded, &g.modules_with_cache, &g.files_rejected,
@@ -1416,10 +1416,13 @@ void cache_module_unloaded(const GuestModule& module) {
 static bool lookup_region(std::uint64_t guest_pc, LookupOutput out) {
     if (!g_enabled.load(std::memory_order_relaxed)) return false;
     Global& g = G();
-    reader_stripe(g).lookups.fetch_add(1, std::memory_order_relaxed);
-    return with_module(g, guest_pc, [&](const CacheModule& m, const ModuleFiles& f) {
+    const bool hit = with_module(g, guest_pc, [&](const CacheModule& m, const ModuleFiles& f) {
         return lookup_files(g, m, f, guest_pc, out);
     });
+    // Count each completed lookup once, even when it tries multiple records.
+    auto& stripe = reader_stripe(g);
+    (hit ? stripe.hits : stripe.misses).fetch_add(1, std::memory_order_relaxed);
+    return hit;
 }
 
 bool cache_lookup(std::uint64_t guest_pc, TranslatedRegion& region) {
@@ -1443,16 +1446,12 @@ void cache_store(const TranslatedRegion& region) {
 }
 
 bool cache_lookup_copy(std::uint64_t source_pc, std::int64_t delta, TranslatedRegion& region) {
-    if (!g_enabled.load(std::memory_order_relaxed) || delta == 0) return false;
-    Global& g = G();
-    reader_stripe(g).lookups.fetch_add(1, std::memory_order_relaxed);
+    if (delta == 0) return false;
     struct Scope {
         Scope(std::int64_t d) { t_copy_lookup = true; t_copy_delta = d; }
         ~Scope() { t_copy_lookup = false; t_copy_delta = 0; }
     } scope(delta);
-    return with_module(g, source_pc, [&](const CacheModule& m, const ModuleFiles& f) {
-        return lookup_files(g, m, f, source_pc, {region, nullptr});
-    });
+    return lookup_region(source_pc, {region, nullptr});
 }
 
 void cache_store_copy(const TranslatedRegion& region, std::int64_t delta) {
@@ -1715,8 +1714,9 @@ CacheStats cache_stats() noexcept {
     s.modules_with_cache = g.modules_with_cache.load();
     s.files_rejected = g.files_rejected.load();
     for (auto& stripe : g.stripes) {
-        s.hits += stripe.hits.load();
-        s.lookups += stripe.lookups.load();
+        const auto hits = stripe.hits.load();
+        s.hits += hits;
+        s.lookups += hits + stripe.misses.load();
     }
     s.records_rejected = g.records_rejected.load();
     s.guest_mismatches = g.guest_mismatches.load();

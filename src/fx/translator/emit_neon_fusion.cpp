@@ -9,8 +9,8 @@
 // gives the complemented mask. Each instruction may write its own register,
 // but one that is not the ADDV destination must be dead after the span
 // (EmitContext::vec_dead_after): only the ADDV result (a scalar: its other
-// bits zero) and Wt are live there. The compare itself is not part of the
-// span: its NaN and FPSR behaviour is the fp family's, unchanged.
+// bits zero) and Wt are live there. A preceding CMHI.4S can supply the
+// complemented mask directly. FP comparisons stay outside the span.
 //
 // The short form needs Vs == {0,1,2,3} (and Vm == {1,1,1,1} for AND). The
 // register values are never inferred from register numbers or addresses:
@@ -91,6 +91,14 @@ bool match_mask_idiom(std::span<const std::uint32_t> words, MaskIdiom& m) {
     m.extract = words.size() >= 4 && (words[3] & 0xfffffc00u) == 0x1e260000u && ((words[3] >> 5) & 31u) == m.rd;
     m.wt = m.extract ? (words[3] & 31u) : 0u;
     return true;
+}
+
+// Request weight/count facts at the comparison when it starts the fusion.
+// The mask must not also supply the weights or counts after CMHI writes it.
+bool match_movemask(std::span<const std::uint32_t> words, MaskIdiom& m, bool& hi) {
+    hi = (words[0] & 0xffe0fc00u) == 0x6ea03400u;   // CMHI.4S
+    if (!match_mask_idiom(words.subspan(hi ? 1 : 0), m)) return false;
+    return !hi || (m.rn == (words[0] & 31u) && (m.ushr || m.rm != m.rn) && (m.weighted || m.shifts != m.rn));
 }
 
 // FCMxx / FACxx / CMxx (register and zero forms) with 32- or 64-bit lanes,
@@ -391,12 +399,13 @@ unsigned mask_fact_want(std::span<const std::uint32_t> words, FamilyFactWant* ou
         return 2;
     }
     MaskIdiom m;
-    if (!match_mask_idiom(words, m)) return 0;
+    bool hi;
+    if (!match_movemask(words, m, hi)) return 0;
     unsigned n = 0;
     if (!m.weighted) out[n++] = {FamilyFactWant::K::value, static_cast<std::uint8_t>(m.shifts), kLaneIndex};
     if (!m.ushr) {
         out[n++] = {FamilyFactWant::K::value, static_cast<std::uint8_t>(m.rm), m.weighted ? kWeights : kOnes32};
-        out[n++] = {FamilyFactWant::K::lane_masks, static_cast<std::uint8_t>(m.rn), {}};
+        if (!hi) out[n++] = {FamilyFactWant::K::lane_masks, static_cast<std::uint8_t>(m.rn), {}};
     }
     return n;
 }
@@ -456,15 +465,20 @@ namespace {
 
 unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
     MaskIdiom m;
-    if (!neon_on(neon_no_mask_fusion) || !match_mask_idiom(words, m)) return 0;
-    const unsigned consumed = m.extract && !m.weighted ? 4u : 3u;
+    bool hi;
+    if (!neon_on(neon_no_mask_fusion) || !match_movemask(words, m, hi)) return 0;
+    const unsigned consumed = (m.extract && !m.weighted ? 4u : 3u) + hi;
+    if (hi) {
+        if (m.rn != m.rd && !ctx.vec_dead_after(consumed, m.rn)) return 0;
+        m.inv = !m.inv;   // compare m >= n, then exchange AND and BIC
+    }
     for (const unsigned t : {m.t0, m.t1})
         if (t != m.rd && !ctx.vec_dead_after(consumed, t)) return 0;   // an observable intermediate
     using K = EmitContext::VecFact::K;
     const auto counts_fact = m.weighted ? EmitContext::VecFact{K::exact, {}} : ctx.vec_fact(m.shifts, kLaneIndex);
     const auto mask_fact = m.ushr ? EmitContext::VecFact{K::exact, {}} : ctx.vec_fact(m.rm, m.weighted ? kWeights : kOnes32);
     // AND 1 keeps bit 0; MOVMSKPS reads bit 31. Equal for lane masks.
-    const bool sign_is_bit0 = m.ushr || ctx.vec_lane_masks(m.rn);
+    const bool sign_is_bit0 = hi || m.ushr || ctx.vec_lane_masks(m.rn);
     if (m.weighted && !sign_is_bit0) return 0;
     // Two adjacent mismatch flags can be checked together: both must be zero.
     const bool exact = counts_fact.k == K::exact && mask_fact.k == K::exact;
@@ -486,10 +500,13 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
         }
     }
     if (!exact && !features().avx2) return 0;   // the general path uses vpsllvd/vpsrlvd
+    if (hi && (inline_counts || inline_mask)) return 0;   // keep the compare separate under scratch pressure
 
     const bool defer = !exact && ctx.can_defer_cold();
     if (m.weighted && !exact && (!flag || !defer)) return 0;
     const bool flags_live = ctx.host_flags_live();
+    const bool invert_bits = m.inv && !flags_live;
+    if (exact && invert_bits) ctx.clobber_host_flags();
     // A preceding compare often still feeds a later B.cond: a guard with RCX
     // (JRCXZ) keeps the host flags; when host flags are dead, a direct flag
     // compare avoids RCX/JRCXZ and macro-fuses with jne.
@@ -507,7 +524,16 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
     // Rule 5: every operand and temp before the first label. The shift and
     // mask sources stay in memory when they are there: only the general
     // path (or an inline comparison) reads them.
-    const Xmm n = in_reg(ctx, source(ctx, m.rn));
+    Xmm n;
+    if (hi) {
+        const Xmm rhs = ctx.read_vec(bits(words[0], 20, 16));
+        const Src lhs = source(ctx, bits(words[0], 9, 5));
+        n = v.temp();
+        v.op(kMaxU[2], n, rhs, lhs, true);
+        v.op(kCmpEq[2], n, n, rhs, true);
+    } else {
+        n = in_reg(ctx, source(ctx, m.rn));
+    }
     // A source only the general path reads stays in its slot when that is
     // current (no load on the short path); else it is already in a register.
     const auto lazy = [&](unsigned index) {
@@ -521,9 +547,16 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
     if (!exact) {
         if (!m.weighted) counts = inline_counts ? source(ctx, m.shifts) : lazy(m.shifts);
         if (!m.ushr) mask = inline_mask ? source(ctx, m.rm) : lazy(m.rm);
+        else if (hi) {
+            // Even on a counts mismatch, USHR #31 of a full mask is
+            // exactly BIC {1,1,1,1}, complemented_mask.
+            m.ushr = false;
+            mask.is_mem = true;
+            mask.mem = v.k(splat32(1));
+        }
     }
     const bool need_inline_cmp = inline_counts || inline_mask;
-    const Xmm t0 = ((!exact && (!defer || need_inline_cmp)) || !sign_is_bit0 || m.inv) ? ctx.temp_vec() : Xmm{};
+    const Xmm t0 = ((!exact && (!defer || need_inline_cmp)) || !sign_is_bit0 || (m.inv && !invert_bits)) ? ctx.temp_vec() : Xmm{};
     const Xmm t1 = (!exact && (!defer || inline_mask)) ? ctx.temp_vec() : Xmm{};
     const Xmm t2 = (!exact && !defer) ? ctx.temp_vec() : Xmm{};
     const Gp guard = !exact && (counter != Gp::none || need_inline_cmp)
@@ -548,11 +581,15 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
             v.pslld(t0, x, 31);
             x = t0;
         }
-        if (m.inv) {
-            v.not_(t0, x);
+        if (m.inv && !invert_bits) {
+            if (hi) {
+                v.ones(t0);
+                v.pxor(t0, x, t0);
+            } else v.not_(t0, x);
             x = t0;
         }
         emit_vmovmskps(a, v.avx, out, x);
+        if (invert_bits) a.xor_(32, out, 15);
     };
 
     if (!exact) {
@@ -1363,6 +1400,58 @@ unsigned emit_insert_zero(EmitContext& ctx, std::span<const std::uint32_t> words
     return 2;
 }
 
+// CMHI(a,b) = ~CMHS(b,a). If only the next select needs the mask,
+// exchange its arms (or AND and BIC) instead of materializing the NOT.
+unsigned emit_unsigned_select(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    if (words.size() < 2 || (words[0] & 0xbf20f400u) != 0x2e203400u || !neon_on(neon_no_mask_fusion)) return 0;
+    const auto cmp = words[0], use = words[1];
+    const unsigned size = bits(cmp, 23, 22), mask = cmp & 31u;
+    const unsigned d = use & 31u, n = bits(use, 9, 5), m = bits(use, 20, 16);
+    if (size == 3 || bit(cmp, 30) != bit(use, 30)) return 0;
+    unsigned yes = n, no = m;
+    const auto kind = use & 0xbfe0fc00u;
+    const bool bic = kind == 0x0e601c00u;
+    const bool logical = kind == 0x0e201c00u || bic;
+    if (logical) {
+        if (!bic && n == mask) yes = m;
+        else if (m != mask) return 0;
+        if (yes == mask) return 0;
+        // Don't split a longer reduction when its own guards are needed.
+        MaskIdiom reduction;
+        if (match_mask_idiom(words.subspan(1), reduction)) return 0;
+    } else {
+        if (kind == 0x2ea01c00u && m == mask) no = d;   // BIT
+        else if (kind == 0x2ee01c00u && m == mask) { yes = d; no = n; }   // BIF
+        else if (kind != 0x2e601c00u || d != mask) return 0;   // BSL
+        if (yes == mask || no == mask) return 0;
+    }
+    if (d != mask && !ctx.vec_dead_after(2, mask)) return 0;
+    const unsigned a = bits(cmp, 9, 5), b = bits(cmp, 20, 16);
+    const bool hi = !bit(cmp, 11), q = bit(cmp, 30);
+    V v(ctx);
+    if (!logical && ((yes == a && no == b) || (yes == b && no == a))) {
+        // Ties select identical bits for integer comparisons.
+        const auto src = bin_operands(ctx, source(ctx, a), source(ctx, b), true);
+        const Xmm out = ctx.write_vec(d);
+        v.op(yes == a ? kMaxU[size] : kMinU[size], out, src.first, src.second, true);
+        v.finish(out, q);
+    } else {
+        const Xmm lhs = ctx.read_vec(hi ? b : a);
+        const Src rhs = source(ctx, hi ? a : b);
+        const Xmm pred = v.temp();
+        v.op(kMaxU[size], pred, lhs, rhs, true);
+        v.op(kCmpEq[size], pred, pred, lhs, true);
+        const Xmm x = ctx.read_vec(yes);
+        const Xmm y = logical ? Xmm{} : ctx.read_vec(no);
+        const Xmm out = ctx.write_vec(d);
+        if (logical) v.op(bic != hi ? op::pandn : op::pand, out, pred, x, bic == hi);
+        else v.blendv_lane(size, out, hi ? x : y, hi ? y : x, pred);
+        v.finish(out, q);
+    }
+    if (!q) ctx.note_vec_zero_above(d, 64);
+    return 2;
+}
+
 // MOV Vd.16B, Vs.16B is ORR with identical sources. A destructive update
 // of the copy can instead read Vs directly with a three-operand instruction.
 unsigned emit_copy_update(EmitContext& ctx, std::span<const std::uint32_t> words) {
@@ -1443,6 +1532,7 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
     if (const auto n = emit_insert_zero(ctx, words)) return n;
     if (const auto n = emit_copy_update(ctx, words)) return n;
     if (const auto n = emit_movemask(ctx, words)) return n;
+    if (const auto n = emit_unsigned_select(ctx, words)) return n;
     if (const auto n = emit_mask_count(ctx, words)) return n;
     if (const auto n = emit_addv_extract(ctx, words)) return n;
     if (const auto n = emit_shrn_movemask(ctx, words)) return n;

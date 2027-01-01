@@ -235,13 +235,57 @@ unsigned emit_sys(EmitContext& ctx, std::uint32_t w) {
     return 0;
 }
 
+void emit_timer_lazy_init(x64::Assembler& a, Gp scale, bool synchronized, x64::Label cold, x64::Label ready,
+                          x64::Label done) {
+    a.bind(cold);
+    // Preserve every volatile register under FX_GENERATED_ABI (rcx, r8..r11,
+    // xmm0..xmm5) around the one-time calibration call. rax and rdx are already
+    // owned/saved by FixedGprs in emit_counter. Pick a callee-saved frame
+    // pointer distinct from scale so restoring it never clobbers scale.
+    const Gp frame = (scale == Gp::rbp) ? Gp::rbx : Gp::rbp;
+    a.push(frame);
+    a.mov(64, frame, Gp::rsp);
+    a.and_(64, Gp::rsp, -16);
+    // [rsp+0..31]  : 32-byte Win64/ms_abi shadow space
+    // [rsp+32..71] : rcx, r8, r9, r10, r11
+    // [rsp+80..175]: xmm0..xmm5 (16-byte aligned)
+    a.sub(64, Gp::rsp, 176);
+    static constexpr Gp kVolGprs[] = {Gp::rcx, Gp::r8, Gp::r9, Gp::r10, Gp::r11};
+    for (unsigned i = 0; i < 5; ++i) a.mov(64, x64::ptr(Gp::rsp, 32 + static_cast<std::int32_t>(i * 8)), kVolGprs[i]);
+    for (unsigned i = 0; i < 6; ++i) a.movups(x64::ptr(Gp::rsp, 80 + static_cast<std::int32_t>(i * 16)), x64::xmm(i));
+
+    a.mov(64, Gp::rax, x64::ptr(kCtx, helper_disp(helper_system_timer_data)));
+    a.call(x64::ptr(Gp::rax, 8));   // rax = TimerData::ensure()
+    a.test(64, Gp::rax, Gp::rax);
+    const x64::Label fallback = a.new_label();
+    a.jcc(Cond::z, fallback);
+
+    for (unsigned i = 0; i < 6; ++i) a.movups(x64::xmm(i), x64::ptr(Gp::rsp, 80 + static_cast<std::int32_t>(i * 16)));
+    for (unsigned i = 0; i < 5; ++i) a.mov(64, kVolGprs[i], x64::ptr(Gp::rsp, 32 + static_cast<std::int32_t>(i * 8)));
+    a.mov(64, scale, Gp::rax);
+    a.mov(64, Gp::rsp, frame);
+    a.pop(frame);
+    a.jmp(ready);
+
+    // Extremely rare fallback: invariant_tsc is advertised, yet measured TSC < 24 MHz.
+    a.bind(fallback);
+    if (synchronized) a.lfence();
+    a.mov(64, Gp::rcx, kCtx);
+    a.call(x64::ptr(kCtx, helper_disp(helper_system_counter)));
+    for (unsigned i = 0; i < 6; ++i) a.movups(x64::xmm(i), x64::ptr(Gp::rsp, 80 + static_cast<std::int32_t>(i * 16)));
+    for (unsigned i = 0; i < 5; ++i) a.mov(64, kVolGprs[i], x64::ptr(Gp::rsp, 32 + static_cast<std::int32_t>(i * 8)));
+    a.mov(64, Gp::rsp, frame);
+    a.pop(frame);
+    a.jmp(done);
+}
+
 void emit_counter(EmitContext& ctx, unsigned rt, bool synchronized) {
     auto& a = ctx.as();
     if (rt == 31) {
         if (synchronized) a.lfence();
         return;
     }
-    if (!host().invariant_tsc || timer_multiplier() == 0) {
+    if (!host().invariant_tsc) {
         if (synchronized) a.lfence();
         const Gp r = ctx.call_helper(helper_system_counter, {}, HelperEffects::pure);
         ctx.store_gpr(rt, r);
@@ -253,13 +297,28 @@ void emit_counter(EmitContext& ctx, unsigned rt, bool synchronized) {
     const Gp result = keep_rax ? Gp::rax : fx.temp();
     ctx.clobber_host_flags();
     fx.save({});
+    const x64::Label cold = a.new_label(), ready = a.new_label(), done = a.new_label();
+    a.mov(64, scale, x64::ptr(kCtx, helper_disp(helper_system_timer_data)));
+    a.mov(64, scale, x64::ptr(scale, 0));
+    a.test(64, scale, scale);
+    a.jcc(Cond::z, cold);
+    a.bind(ready);
     if (synchronized) a.lfence();   // CNT{P,V}CTSS includes the effect of a preceding ISB
     a.rdtsc();
     a.shl(64, Gp::rdx, 32);
     a.or_(64, Gp::rax, Gp::rdx);
-    a.mov(64, scale, x64::ptr(kCtx, helper_disp(helper_system_timer_data)));
-    a.unary(4, 64, x64::ptr(scale, 0));          // mul qword [scale]: rdx:rax = tsc * mult
+    a.unary(4, 64, scale);          // mul scale: rdx:rax = tsc * mult
     a.shrd(64, Gp::rax, Gp::rdx, 32);
+    if (ctx.can_defer_cold()) {
+        a.bind(done);
+        ctx.defer_cold([&a, scale, synchronized, cold, ready, done]() {
+            emit_timer_lazy_init(a, scale, synchronized, cold, ready, done);
+        });
+    } else {
+        a.jmp(done);
+        emit_timer_lazy_init(a, scale, synchronized, cold, ready, done);
+        a.bind(done);
+    }
     if (!keep_rax) a.mov(64, result, Gp::rax);
     fx.restore();
     ctx.store_gpr(rt, result);
@@ -742,7 +801,7 @@ const FamilyEmitter& system_family() {
     // Code-generation knobs are part of the name, so translator_family_fingerprint()
     // (and the persistent cache key) changes with them.
     static const std::string name = [] {
-        std::string n = "system";
+        std::string n = "system+lazytimer";
         if (system_detail::legacy_ordering()) n += "+oldorder";
         if (!system_detail::extended_fusion()) n += "+oldfusion";
         return n;

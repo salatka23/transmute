@@ -5,7 +5,10 @@
 
 #include "transmute/fx/context.hpp"
 
+#include <bit>
 #include <cstdint>
+#include <cstring>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -145,7 +148,7 @@ struct FaultSite {
 // (between entry loads and exit flushes).
 struct PinnedRegister {
     std::uint8_t guest;     // 0..31 (31 = SP) or vector 0..31
-    std::uint8_t host;      // x64 register number; kFaultMapContext in a fault map
+    std::uint8_t host;      // x64 register number; kFaultMapContext, fault_map_slot(s) in a fault map
     bool vector;
 };
 
@@ -157,6 +160,16 @@ struct FaultMap {
     std::uint32_t count;
 };
 inline constexpr std::uint8_t kFaultMapContext = 0xff;
+// (additive) host == fault_map_slot(s): the value is what guest register s's
+// context slot holds at the fault (same file: GPR or vector), e.g. Vd after
+// MOV Vd, Vs with Vs only in the context. This names the slot, not register
+// s: a newer value of s in a host register has an entry of its own. So every
+// named slot is read before any register is stored (recover_fault_registers).
+inline constexpr std::uint8_t kFaultMapSlot = 0x40;
+constexpr std::uint8_t fault_map_slot(unsigned source) {
+    return static_cast<std::uint8_t>(kFaultMapSlot | (source & 31u));
+}
+constexpr bool is_fault_map_slot(std::uint8_t host) { return (host & 0xe0u) == kFaultMapSlot; }
 
 struct TranslationStats {
     std::uint32_t guest_instructions{};
@@ -198,28 +211,59 @@ struct TranslatedRegion {
     std::uint32_t tier_counter_slot{};
 };
 
+// (additive) The fault map entries of `site` (empty: none).
+inline std::span<const PinnedRegister> fault_map_entries(const FaultSite& site, const std::vector<FaultMap>& maps,
+                                                         const std::vector<PinnedRegister>& map_regs) {
+    if (site.map == 0 || site.map > maps.size()) return {};
+    const FaultMap& m = maps[site.map - 1u];
+    if (m.begin > map_regs.size() || m.count > map_regs.size() - m.begin) return {};
+    return {map_regs.data() + m.begin, m.count};
+}
+
 // (additive) Guest register state at fault site `site` of `region`: calls
 // fn(guest, host, vector) for every guest register whose value is in a host
 // register there (region pins, then the site's fault map, which overrides
-// them). Registers not reported are in GuestContext.
+// them). Registers not reported are in GuestContext: in their own slot, or
+// in the slot their fault_map_slot entry names.
 template <class Fn>
 void for_each_fault_register(const std::vector<PinnedRegister>& pins, const FaultSite& site,
                              const std::vector<FaultMap>& maps, const std::vector<PinnedRegister>& map_regs, Fn&& fn) {
     std::uint32_t over_g = 0, over_v = 0;
-    const PinnedRegister* begin = nullptr;
-    const PinnedRegister* end = nullptr;
-    if (site.map != 0 && site.map <= maps.size()) {
-        const FaultMap& m = maps[site.map - 1u];
-        if (m.begin <= map_regs.size() && m.count <= map_regs.size() - m.begin) {
-            begin = map_regs.data() + m.begin;
-            end = begin + m.count;
-        }
-    }
-    for (auto* p = begin; p != end; ++p) (p->vector ? over_v : over_g) |= 1u << (p->guest & 31);
+    const auto entries = fault_map_entries(site, maps, map_regs);
+    for (const auto& p : entries) (p.vector ? over_v : over_g) |= 1u << (p.guest & 31);
     for (const auto& p : pins)
         if (!(((p.vector ? over_v : over_g) >> (p.guest & 31)) & 1u)) fn(p.guest, p.host, p.vector);
-    for (auto* p = begin; p != end; ++p)
-        if (p->host != kFaultMapContext) fn(p->guest, p->host, p->vector);
+    for (const auto& p : entries)
+        if (p.host != kFaultMapContext && !is_fault_map_slot(p.host)) fn(p.guest, p.host, p.vector);
+}
+
+// (additive) Rebuilds the guest registers in `ctx` at a fault in `site`, from
+// the pins, its fault map and the slots. gpr(host) returns a host GPR's
+// value, xmm(host) a pointer to a host XMM's 16 bytes, both at the fault.
+template <class Gpr, class Xmm>
+void recover_fault_registers(GuestContext& ctx, const std::vector<PinnedRegister>& pins, const FaultSite& site,
+                             const std::vector<FaultMap>& maps, const std::vector<PinnedRegister>& map_regs,
+                             Gpr&& gpr, Xmm&& xmm) {
+    // Registers that swap slots, or name the slot of a register with a newer
+    // value, need the slots as the fault left them: copy those first.
+    std::uint64_t copies[64][2];
+    std::uint64_t copied = 0;
+    for (const auto& p : fault_map_entries(site, maps, map_regs)) {
+        if (!is_fault_map_slot(p.host)) continue;
+        const unsigned at = (p.vector ? 32u : 0u) + (p.guest & 31u), source = p.host & 31u;
+        if (p.vector) std::memcpy(copies[at], ctx.v[source], 16);
+        else copies[at][0] = ctx.x[source];
+        copied |= std::uint64_t{1} << at;
+    }
+    for_each_fault_register(pins, site, maps, map_regs, [&](unsigned guest, unsigned host, bool vector) {
+        if (vector) std::memcpy(ctx.v[guest & 31u], xmm(host), 16);
+        else ctx.x[guest & 31u] = gpr(host);
+    });
+    for (; copied; copied &= copied - 1) {
+        const auto at = static_cast<unsigned>(std::countr_zero(copied));
+        if (at >= 32) std::memcpy(ctx.v[at - 32], copies[at], 16);
+        else ctx.x[at] = copies[at][0];
+    }
 }
 
 struct TranslateOptions {

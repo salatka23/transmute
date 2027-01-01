@@ -10,6 +10,7 @@
 // byte in between lies on one of those two pages (spans are at most 64 bytes).
 #include "fx/translator/emit_neon_internal.hpp"
 
+#include <algorithm>
 #include <vector>
 
 namespace transmute::fx::neon {

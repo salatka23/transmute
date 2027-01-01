@@ -7,7 +7,9 @@
 #include "fx/runtime/runtime.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <execution>
 #include <filesystem>
 #include <stdexcept>
 #include <intrin.h>
@@ -70,14 +72,13 @@ std::uint64_t resolve_guest_export(Module& module, const char* name, std::uint32
                                    const SearchContext& search, unsigned depth);
 bool finish_transaction(LoadTransaction& tx);
 
-std::string host_module_name(HMODULE h) {
+const std::string& host_module_name(HMODULE h) {
     auto& s = state();
     if (const auto it = s.host_names.find(h); it != s.host_names.end()) return it->second;
     wchar_t buffer[MAX_PATH * 2];
     const DWORD n = GetModuleFileNameW(h, buffer, static_cast<DWORD>(std::size(buffer)));
     std::string name = n ? narrow(file_name_of(std::wstring_view(buffer, n))) : std::string{};
-    s.host_names.emplace(h, name);
-    return name;
+    return s.host_names.emplace(h, std::move(name)).first->second;
 }
 
 std::string host_export_name(HMODULE h, std::uint32_t ordinal) {
@@ -117,10 +118,62 @@ HMODULE try_system_vulkan(std::wstring_view key, DWORD flags) {
     return LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 
+// The static import table often names several DLLs for which probing the
+// entire PATH only finds host binaries. Search independent names together
+// before any host loads or guest initializers. The caller holds the guest
+// loader lock, SxS is already initialized, and workers only read that state.
+// Keep mapping, reference counts, cycles and binding in descriptor order.
+struct ImportSearch {
+    std::uint64_t descriptor;
+    std::wstring name;
+    std::wstring path;
+};
+
+std::vector<ImportSearch> search_static_imports(const Module& m, const SearchContext& search) {
+    auto& s = state();
+    const auto dir = m.image.headers.dir(dir_import);
+    std::vector<ImportSearch> probes;
+    if (!m.static_load || !s.exe || s.exe->tx != m.tx || !s.sxs_loaded ||
+        dir.size < 3 * sizeof(IMAGE_IMPORT_DESCRIPTOR) || host_loader_lock_held()) return probes;
+    const auto end = std::min<std::uint64_t>(m.image.headers.size_of_image, std::uint64_t{dir.rva} + dir.size);
+    for (std::uint64_t at = dir.rva; at + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= end;
+         at += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+        IMAGE_IMPORT_DESCRIPTOR desc;
+        std::memcpy(&desc, m.image.base + at, sizeof(desc));
+        if (!desc.Name && !desc.FirstThunk) break;
+        const char* dll = c_string_in(m, desc.Name);
+        if (!dll || !desc.FirstThunk) continue;
+        auto name = normalize_dll_name(widen(dll));
+        if (has_path_separator(name) || is_api_set_name(name)) continue;
+        const auto key = lower(name);
+        if (key == L"vulkan-1.dll" || is_known_dll(key) || s.host_by_name.contains(key) || find_loaded(name))
+            continue;
+        // Bound speculative work even for a malformed unterminated table.
+        if (probes.size() == 64) break;
+        probes.push_back({at, std::move(name), {}});
+    }
+    if (probes.size() < 2) return {};
+    // Thread-pool workers don't inherit a caller's impersonation token.
+    HANDLE token;
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
+        CloseHandle(token);
+        return {};
+    }
+    if (GetLastError() != ERROR_NO_TOKEN) return {};
+    std::for_each(std::execution::par, probes.begin(), probes.end(), [&](ImportSearch& p) {
+        try {
+            p.path = find_guest_file(p.name, search);
+        } catch (const std::bad_alloc&) {
+            p.name.clear();   // retry serially instead of terminating inside a parallel algorithm
+        }
+    });
+    return probes;
+}
+
 // Resolves an imported DLL name to a guest module (loading it within `tx`)
 // or a host module.
 Dependency resolve_dependency(std::string_view dll, const SearchContext& search,
-                              LoadTransaction& tx, const Module* importer) {
+                              LoadTransaction& tx, const Module* importer, ImportSearch* probe = nullptr) {
     auto& s = state();
     const std::wstring normalized = normalize_dll_name(widen(dll));
     const std::wstring key = lower(normalized);
@@ -142,7 +195,8 @@ Dependency resolve_dependency(std::string_view dll, const SearchContext& search,
     const bool host_only = !has_path_separator(normalized) &&
                            (is_api_set_name(normalized) || is_known_dll(key));
     if (!dep.host && !host_only) {
-        const std::wstring path = find_guest_file(normalized, search);
+        const auto path = probe && probe->name == normalized ? std::move(probe->path)
+                                                            : find_guest_file(normalized, search);
         if (!path.empty()) {
             if (Module* g = find_loaded(path)) {
                 dep.guest = g;
@@ -163,8 +217,7 @@ Dependency resolve_dependency(std::string_view dll, const SearchContext& search,
     }
     if (!dep.host) dep.host = load_host_dll(normalized, search);
     if (dep.host) {
-        dep.host_name = narrow(normalized);
-        s.host_names.emplace(dep.host, dep.host_name);
+        if (!s.host_names.contains(dep.host)) s.host_names.emplace(dep.host, narrow(normalized));
         s.host_by_name.emplace(key, dep);
         ++s.stats.host_dlls;
     }
@@ -183,8 +236,9 @@ std::uint64_t bind_host(const Dependency& dep, std::string_view dll, const char*
         if (replacement) ++state().stats.replaced_imports;
         return replacement;
     }
-    const std::string function = name ? std::string(name) : host_export_name(dep.host, ordinal);
-    return bind_host_function(dll, function, reinterpret_cast<const void*>(p));
+    const auto* address = reinterpret_cast<const void*>(p);
+    if (name) return bind_host_function(dll, name, address);
+    return bind_host_function(dll, host_export_name(dep.host, ordinal), address);
 }
 
 std::uint64_t resolve_forwarder(std::string_view forwarder, Module& owner, LoadTransaction& tx,
@@ -245,6 +299,8 @@ void resolve_imports(Module& m, const SearchContext& search, LoadTransaction& tx
     if (dir.rva == 0 || dir.size == 0) return;
     const std::uint32_t image_size = m.image.headers.size_of_image;
     std::uint8_t* base = m.image.base;
+    auto probes = search_static_imports(m, search);
+    auto next = probes.begin();
     for (std::uint64_t at = dir.rva; at + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= image_size;
          at += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
         IMAGE_IMPORT_DESCRIPTOR desc;
@@ -253,7 +309,8 @@ void resolve_imports(Module& m, const SearchContext& search, LoadTransaction& tx
         const char* dll_name = c_string_in(m, desc.Name);
         if (!dll_name || desc.FirstThunk == 0) continue;
         const std::string_view dll(dll_name);
-        Dependency dep = resolve_dependency(dll, search, tx, &m);
+        auto* probe = next != probes.end() && next->descriptor == at ? &*next++ : nullptr;
+        Dependency dep = resolve_dependency(dll, search, tx, &m, probe);
         if (dep.guest) add_edge(m, dep.guest, tx);
         const bool missing_dll = !dep.guest && !dep.host;
         if (missing_dll) {
@@ -287,8 +344,7 @@ void resolve_imports(Module& m, const SearchContext& search, LoadTransaction& tx
             }
             std::uint64_t target = 0;
             if (dep.guest) {
-                std::string function = name ? std::string(name) : std::string{};
-                if (!name) function = std::string(exports_of(*dep.guest).name_of_ordinal(ordinal));
+                const auto function = name ? std::string_view(name) : exports_of(*dep.guest).name_of_ordinal(ordinal);
                 if (!function.empty()) target = abi_guest_import_replacement(dll, function);
                 if (target) {
                     ++s.stats.replaced_imports;
@@ -523,7 +579,7 @@ bool LoaderMutex::lock_bounded(unsigned milliseconds) {
 }
 
 bool host_loader_lock_held() noexcept {
-    static const auto is_locked = reinterpret_cast<IsLockedFn>(
+    static const auto is_locked = std::bit_cast<IsLockedFn>(
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlIsCriticalSectionLockedByThread"));
     if (!is_locked) return false;
     // PEB->LoaderLock (x64 offset 0x110).
@@ -908,8 +964,9 @@ std::uint64_t guest_get_proc_address(std::uint64_t module, const char* name) {
         if (!replacement) SetLastError(error);
         return replacement;
     }
-    const std::string function = by_ordinal ? host_export_name(h, ordinal) : std::string(name);
-    return bind_host_function(host_module_name(h), function, reinterpret_cast<const void*>(p));
+    const auto* address = reinterpret_cast<const void*>(p);
+    if (!by_ordinal) return bind_host_function(host_module_name(h), name, address);
+    return bind_host_function(host_module_name(h), host_export_name(h, ordinal), address);
 }
 
 bool guest_pin_library(std::uint64_t module) {

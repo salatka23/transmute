@@ -418,6 +418,38 @@ FX_TEST(core_tier2_branch_forwarding_width_and_flags) {
     }
 }
 
+FX_TEST(core_tier2_compare_switch_zero_arm) {
+    using namespace a64;
+    register_families();
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    for (bool wide : {false, true}) {
+        for (bool nz : {false, true}) {
+            for (unsigned imm : {0u, 1u, 2u}) {
+                for (unsigned variant = 0; variant < 4; ++variant) {
+                    // The zero arm observes the original compare. Test a
+                    // width change and an intervening input write as well.
+                    const auto overwrite = add_imm(true, false, false, 8, 8, 1);
+                    const std::vector<std::uint32_t> prog{
+                        add_imm(wide, true, true, 31, 8, imm),
+                        variant == 2 ? overwrite : nop(),
+                        bcond(12, 4),   // GT
+                        cbz(variant == 1 ? !wide : wide, nz, 2, 8),
+                        nz || variant == 3 ? nop() : add_imm(true, true, true, 31, 9, 3),
+                        csel(true, false, 2, 0, 0, 1, 3),
+                        csel(true, false, 5, 2, 0, 4, 6),
+                    };
+                    for (auto v : {0ull, 1ull, 2ull, 1ull << 32, (1ull << 63), ~0ull}) {
+                        auto ctx = r.context(4710 + variant);
+                        ctx.x[8] = v;
+                        FX_REQUIRE(r.run(prog, ctx, "CMP + B.GT + zero branch"));
+                    }
+                }
+            }
+        }
+    }
+}
+
 FX_TEST(core_tier2_branch_operand_remains_dirty_until_tested) {
     DiffRunner r;
     r.machine.options.optimize = 1;

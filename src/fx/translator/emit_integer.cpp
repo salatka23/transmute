@@ -3,10 +3,12 @@
 
 #include "fx/common/cpu_features.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 namespace transmute::fx::core {
 
@@ -1899,6 +1901,42 @@ void RegionEmitter::finish_compare() {
     delayed_cmp_ = nullptr;
 }
 
+// True when `index` feeds an adjacent CBZ/CBNZ (matching `bits`) or sign-bit
+// TBZ/TBNZ (`bit == bits - 1`) on `rd`, either directly or across a single plain
+// non-writeback STR/STP (which forwards host EFLAGS without clobbering them).
+bool next_branch_match(const Plan& plan, std::int32_t index, std::uint64_t pc, unsigned rd, unsigned bits,
+                       bool& is_sign_tbz) {
+    is_sign_tbz = false;
+    const auto n_inst = static_cast<std::int32_t>(plan.insts.size());
+    const auto check = [&](std::int32_t idx) -> bool {
+        if (idx >= n_inst) return false;
+        const auto& p = plan.insts[static_cast<std::size_t>(idx)];
+        if (p.leader || p.pc != pc + 4ull * static_cast<unsigned>(idx - index)) return false;
+        if (p.inst.kind == Kind::compare_branch && p.inst.rd == rd && (p.inst.sf ? 64u : 32u) == bits) {
+            is_sign_tbz = false;
+            return true;
+        }
+        if (p.inst.kind == Kind::test_branch && p.inst.rd == rd && p.inst.amount + 1u == bits) {
+            is_sign_tbz = true;
+            return true;
+        }
+        return false;
+    };
+    if (check(index + 1)) return true;
+    if (index + 2 < n_inst) {
+        const auto& p1 = plan.insts[static_cast<std::size_t>(index) + 1];
+        const auto& s1 = p1.inst;
+        const bool plain_str =
+            !p1.leader && p1.pc == pc + 4 && p1.flow == Flow::normal &&
+            ((s1.kind == Kind::load_store && s1.mem == MemOp::store &&
+              (s1.mode == AddrMode::offset || s1.mode == AddrMode::reg) && s1.rd < 31) ||
+             (s1.kind == Kind::load_store_pair && s1.mem == MemOp::store &&
+              s1.mode == AddrMode::offset && s1.rd < 31 && s1.ra < 31));
+        if (plain_str && check(index + 2)) return true;
+    }
+    return false;
+}
+
 void RegionEmitter::e_add_sub_imm(const Inst& d) {
     const unsigned bits = d.sf ? 64 : 32;
     const bool sub = d.op != 0;
@@ -1913,38 +1951,23 @@ void RegionEmitter::e_add_sub_imm(const Inst& d) {
             load(bits, dst(d.rd, true), n);
             return;
         }
-        // Non-flag ADD/SUB #imm feeding CBZ/CBNZ directly or across a plain
-        // non-writeback store (e.g. CPython Py_DECREF: sub; str; cbnz): emit
-        // x86 ADD/SUB when in-place (or loading from memory) so host ZF drives
-        // the branch and eliminates TEST without adding a mov.
-        if (isel_on(isel_no_fold) && !keep_flags() && !flags_saved_ && bool_reader_ < 0 && d.rd < 31 &&
-            cur_->flow == Flow::normal) {
-            const auto n_inst = static_cast<std::int32_t>(plan_.insts.size());
-            const auto is_matching_cbz = [&](std::int32_t idx) {
-                if (idx >= n_inst) return false;
-                const auto& p = plan_.insts[static_cast<std::size_t>(idx)];
-                return !p.leader && p.pc == cur_->pc + 4ull * static_cast<unsigned>(idx - index_) &&
-                       p.inst.kind == Kind::compare_branch && p.inst.rd == d.rd &&
-                       (p.inst.sf ? 64u : 32u) == bits;
-            };
-            bool feed_cbz = is_matching_cbz(index_ + 1);
-            if (!feed_cbz && index_ + 2 < n_inst) {
-                const auto& p1 = plan_.insts[static_cast<std::size_t>(index_) + 1];
-                const auto& s1 = p1.inst;
-                const bool plain_str =
-                    !p1.leader && p1.pc == cur_->pc + 4 && p1.flow == Flow::normal &&
-                    ((s1.kind == Kind::load_store && s1.mem == MemOp::store &&
-                      (s1.mode == AddrMode::offset || s1.mode == AddrMode::reg) && s1.rd < 31) ||
-                     (s1.kind == Kind::load_store_pair && s1.mem == MemOp::store &&
-                      s1.mode == AddrMode::offset && s1.rd < 31 && s1.ra < 31));
-                if (plain_str && is_matching_cbz(index_ + 2)) feed_cbz = true;
-            }
-            if (feed_cbz) {
+        // Non-flag ADD/SUB #imm feeding CBZ/CBNZ or sign-bit TBZ/TBNZ directly
+        // or across a plain non-writeback store (e.g. CPython Py_DECREF and
+        // `sub w, w, #1; tbnz w, #31`): emit x86 ADD/SUB when in-place (or
+        // loading from memory) so host ZF/SF drives the branch and eliminates
+        // TEST. Even when host flags are live, the branch would materialize
+        // them before TEST anyway; flushing before ADD/SUB preserves exact
+        // fault flags across any intervening store while still dropping TEST.
+        if (isel_on(isel_no_fold) && !flags_saved_ && bool_reader_ < 0 && d.rd < 31 && cur_->flow == Flow::normal &&
+            (!keep_flags() || !flags_read_after())) {
+            bool is_sign_tbz = false;
+            if (next_branch_match(plan_, index_, cur_->pc, d.rd, bits, is_sign_tbz)) {
                 Gp t = d.rn < 31 && d.rd != d.rn ? handoff_dead_src(d.rd, d.rn) : Gp::none;
                 const bool handed = t != Gp::none;
                 const bool in_place_or_mem =
                     handed || d.rd == d.rn || (!n.is_reg() && cached_gpr(n.g) == Gp::none);
                 if (in_place_or_mem) {
+                    if (keep_flags()) materialize(true);
                     if (!handed) t = dst(d.rd, true);
                     const Gp nr = handed ? t : (n.is_reg() ? n.r : (n.is_mem() ? cached_gpr(n.g) : Gp::none));
                     if (nr != t) load(bits, t, n);
@@ -1952,6 +1975,7 @@ void RegionEmitter::e_add_sub_imm(const Inst& d) {
                     else a_.add(bits, t, imm);
                     if (is_host(flags_)) flags_ = FlagsState::ctx;
                     zf_inst_ = index_;
+                    if (is_sign_tbz) logic_flags_inst_ = index_;
                     zf_guest_ = static_cast<std::uint8_t>(d.rd);
                     zf_bits_ = static_cast<std::uint8_t>(bits);
                     return;
@@ -1993,6 +2017,10 @@ void RegionEmitter::e_add_sub_imm(const Inst& d) {
         else a_.add(bits, t, imm);
         if (d.rd != 31 && !flags_saved_) {
             zf_inst_ = index_;
+            bool is_sign_tbz = false;
+            if (bool_reader_ < 0 && next_branch_match(plan_, index_, cur_->pc, d.rd, bits, is_sign_tbz) &&
+                is_sign_tbz)
+                logic_flags_inst_ = index_;
             zf_guest_ = static_cast<std::uint8_t>(d.rd);
             zf_bits_ = static_cast<std::uint8_t>(bits);
         }
@@ -2174,19 +2202,28 @@ unsigned RegionEmitter::e_move_wide(const PlanInst& pi) {
         const auto& pb = plan_.insts[static_cast<std::size_t>(next_idx)];
         const auto& c = pb.inst;
         if (!pb.leader && pb.pc == pi.pc + 4ull * consumed && pb.flow == Flow::normal) {
-            // MOVZ/MOVN[+MOVK] Xt, #imm; CMP Xn, Xt (Xt dead after) -> cmp Xn, imm32.
-            if (c.kind == Kind::add_sub_shift && c.op == 1 && c.s && c.rd == 31 && c.amount == 0 && c.rm == d.rd &&
-                c.rn != d.rd && c.rn < 31 && bool_reader_ < 0 && !flags_saved_) {
+            // MOVZ/MOVN[+MOVK] Xt, #imm; CMP/CMN Xn, Xt (Xt dead after) -> cmp Xn, imm32/-imm32.
+            if (c.kind == Kind::add_sub_shift && c.s && c.rd == 31 && c.amount == 0 &&
+                ((c.op == 1 && c.rm == d.rd && c.rn != d.rd && c.rn < 31) ||
+                 (c.op == 0 && ((c.rm == d.rd && c.rn != d.rd && c.rn < 31) ||
+                                (c.rn == d.rd && c.rm != d.rd && c.rm < 31)))) &&
+                bool_reader_ < 0 && !flags_saved_) {
                 const unsigned cbits = c.sf ? 64 : 32;
                 const auto kval = value & ones(cbits);
                 if (fits_imm32(kval, cbits) && gpr_dead_after(next_idx, d.rd)) {
                     const auto i32 = static_cast<std::int32_t>(static_cast<std::uint32_t>(kval));
-                    const auto nv = val(c.rn);
-                    const Gp h = nv.is_mem() ? cached_gpr(nv.g) : nv.r;
-                    if (h == Gp::none) a_.cmp(cbits, gmem(nv.g), i32);
-                    else a_.cmp(cbits, h, i32);
-                    set_flags(FlagsProducer::sub);
-                    return consumed + 1;
+                    const bool ok = c.op == 1 || (i32 != 0 && i32 != INT32_MIN && isel_on(isel_no_srcreg));
+                    if (ok) {
+                        const auto k = c.op == 1 ? i32 : -i32;
+                        const unsigned base_g = c.rm == d.rd ? c.rn : c.rm;
+                        const auto nv = val(base_g);
+                        const Gp h = nv.is_mem() ? cached_gpr(nv.g) : nv.r;
+                        if (h == Gp::none) a_.cmp(cbits, gmem(nv.g), k);
+                        else if (k == 0) a_.test(cbits, h, h);
+                        else a_.cmp(cbits, h, k);
+                        set_flags(FlagsProducer::sub);
+                        return consumed + 1;
+                    }
                 }
             }
             // MOVZ/MOVN[+MOVK] Xt, #imm; ADD/SUB Xd, Xn, Xt (or ADD Xd, Xt, Xm) -> lea.
@@ -2334,6 +2371,81 @@ unsigned RegionEmitter::e_move_wide(const PlanInst& pi) {
                 if (ins != 0) alu_imm(Alu::or_, cbits, dd, ins);
                 else if (skip_clear && cbits == 32 && !rd_z32) a_.mov(32, dd, dd);
                 return consumed + 1;
+            }
+            // MOVZ/MOVN[+MOVK] Xt, #imm; CSEL/CSINC/CSINV/CSNEG Xd, Xn, Xm, cond (Xt dead after):
+            // materialize compile-time constant f(imm) straight into Xd, then one cmov from the
+            // other operand (2 insns instead of 3-4, flag-free, zero spill of Xt).
+            if (c.kind == Kind::csel && c.cond < 14 && c.rd < 31 && c.rn != c.rm &&
+                !flags_saved_ && bool_reader_ < 0 && !delayed_cmp_ && !branch_compare_ &&
+                !(is_fcmp(flags_) && fcmp_cond(c.cond).k != FcmpCond::K::single) &&
+                (c.rd == d.rd || gpr_dead_after(next_idx, d.rd))) {
+                const unsigned cbits = c.sf ? 64 : 32;
+                const auto k = value & ones(cbits);
+                const bool is_rm = c.rm == d.rd && c.rd != c.rn;
+                const bool is_rn = c.rn == d.rd && c.op == 0 && c.rd != c.rm;
+                if (is_rm || is_rn) {
+                    const std::uint64_t imm_val =
+                        is_rn ? k
+                              : (c.op == 0 ? k : c.op == 1 ? (k + 1ULL) : c.op == 2 ? ~k : (0ULL - k)) & ones(cbits);
+                    const unsigned other = is_rm ? c.rn : c.rm;
+                    const auto cond = is_rm ? condition(c.cond) : x64::invert(condition(c.cond));
+                    const auto ov = val(other);
+                    const auto dd = dst(c.rd);
+                    if (ov.is_zero() && imm_val == 0) {
+                        a_.mov_imm(dd, 0);
+                    } else {
+                        mov_literal(dd, imm_val);
+                        if (ov.is_zero()) {
+                            const auto zr = alloc();
+                            a_.mov_imm(zr, 0);
+                            a_.cmov(cond, cbits, dd, zr);
+                        } else if (ov.is_reg()) {
+                            a_.cmov(cond, cbits, dd, ov.r);
+                        } else if (const auto h = cached_gpr(ov.g); h != Gp::none) {
+                            a_.cmov(cond, cbits, dd, h);
+                        } else {
+                            a_.cmov(cond, cbits, dd, gmem(ov.g));
+                        }
+                    }
+                    if (c.rd != d.rd && !pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+                    return consumed + 1;
+                }
+            }
+            // MOVZ/MOVN[+MOVK] Xt, #imm; STP ..., [SP, #disp8] within a single 16-byte SP slot
+            // (one_page guarantees the second store cannot fault after the first, keeping
+            // fault_pc_ at MOVZ/MOVN 100% architectural).
+            if (c.kind == Kind::load_store_pair && c.mem == MemOp::store && c.mode == AddrMode::offset &&
+                c.rn == 31 && (c.rd == d.rd || c.ra == d.rd)) {
+                const unsigned psz = 1u << c.size;
+                const unsigned sbits = psz * 8;
+                const bool one_page = (c.imm & 15) + 2 * static_cast<std::int64_t>(psz) <= 16;
+                const auto disp1 = static_cast<std::int32_t>(c.imm);
+                const auto disp2 = disp1 + static_cast<std::int32_t>(psz);
+                const bool d1_ok = disp1 >= -128 && disp1 <= 127 && disp1 != 1;
+                const bool d2_ok = disp2 >= -128 && disp2 <= 127 && disp2 != 1;
+                const auto sval = value & ones(sbits);
+                const auto i32 = static_cast<std::int32_t>(static_cast<std::uint32_t>(sval));
+                const bool h1 = c.rd == d.rd, h2 = c.ra == d.rd;
+                const bool imm1_ok = !h1 ? (c.rd != 31 || d1_ok) : d1_ok;
+                const bool imm2_ok = !h2 ? (c.ra != 31 || d2_ok) : d2_ok;
+                if (one_page && imm1_ok && imm2_ok && fits_imm32(sval, sbits) && (sbits < 32 || i32 != 1) &&
+                    gpr_dead_after(next_idx, d.rd)) {
+                    const Gp sp = in_reg(val(31, true));
+                    const Gp r1 = (!h1 && c.rd < 31) ? in_reg(val(c.rd)) : Gp::none;
+                    const Gp r2 = (!h2 && c.ra < 31) ? in_reg(val(c.ra)) : Gp::none;
+                    folded_access_ = true;
+                    mark_may_fault();
+                    if (h1) a_.mov(sbits, ptr(sp, disp1), i32);
+                    else if (r1 == Gp::none) a_.mov(sbits, ptr(sp, disp1), 0);
+                    else a_.mov(sbits, ptr(sp, disp1), r1);
+                    if (h2) a_.mov(sbits, ptr(sp, disp2), i32);
+                    else if (r2 == Gp::none) a_.mov(sbits, ptr(sp, disp2), 0);
+                    else a_.mov(sbits, ptr(sp, disp2), r2);
+                    fault_close();
+                    folded_access_ = false;
+                    if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+                    return consumed + 1;
+                }
             }
             // MOVZ/MOVN[+MOVK] Xt, #imm; STR Xt, [base, #disp8] (Xt dead after) -> mov [m], imm.
             // Relocation hygiene: disp8(m) and (sbits < 32 || i32 != 1) avoid module-window byte patterns.
@@ -2600,6 +2712,17 @@ void RegionEmitter::e_bitfield(const Inst& d) {
             a_.rorx(bits, dd, dd, static_cast<std::uint8_t>(bits - pos));
             return;
         }
+        // BFI replacing the top bits at pos in 1..3 (pos + len == bits):
+        // mask low `pos` bits of dd and add `nr << pos` via LEA (2 insns instead of 4, 0 temps).
+        if (s < r && pos >= 1 && pos <= 3 && pos + len == bits && !nv.is_zero()) {
+            const bool skip_mask = isel_on(isel_no_zext) &&
+                (already_narrow(d.rd, pos) || field_already_clear(plan_, index_, d.rd, ones(len) << pos));
+            if (!skip_mask) prepare_clobber();
+            const auto nr = d.rn == d.rd ? copy_of(nv) : in_reg(nv);
+            if (!skip_mask) a_.and_(bits, dd, static_cast<std::int32_t>((1u << pos) - 1u));
+            a_.lea(bits, dd, ptr(dd, nr, 1u << pos));
+            return;
+        }
         prepare_clobber();
         Gp t = Gp::none;
         if (!nv.is_zero()) {
@@ -2666,26 +2789,56 @@ void RegionEmitter::e_bitfield(const Inst& d) {
         load(64, dd, nv);
         n = dd;
     }
+    // Check whether the non-flag-preserving bitfield path produces host ZF
+    // (and possibly SF / full logic flags) for an adjacent branch.
+    const auto compute_bf_flags = [&](bool& sets_zf, bool& full_logic) {
+        sets_zf = false;
+        full_logic = false;
+        const bool bmi2 = cpu_features().bmi2 && isel_on(isel_no_srcreg);
+        if (s >= r) {
+            const unsigned len = s - r + 1;
+            if (r == 0 && (len >= bits || len == 8 || len == 16 || len == 32)) return;
+            if (r + len == bits) { sets_zf = true; return; }
+            if (sign && bits == 64 && r > 0 && r + len == 32) { sets_zf = true; return; }
+            if (bmi2 && (len == 8 || len == 16 || len == 32)) return;
+            if (!sign && len <= 31) { sets_zf = true; full_logic = true; return; }
+            sets_zf = true;   // shl + shr/sar with right = bits - len > 0
+        } else {
+            const unsigned pos = bits - r, len = s + 1;
+            if (!sign && s < 32 && already_narrow(d.rn, s + 1)) {
+                sets_zf = !(dd != n && pos <= 3 && isel_on(isel_no_srcreg));
+                return;
+            }
+            if (pos + len >= bits) {
+                sets_zf = !(dd != n && pos <= 3 && isel_on(isel_no_srcreg));
+                return;
+            }
+            if (len == 8 || len == 16 || len == 32) { sets_zf = true; return; }   // shift_imm(dd, dd, pos): in-place shl
+            if (!sign && pos + len <= 31 && dd != n && bmi2) { sets_zf = true; full_logic = true; return; }
+            sets_zf = true;   // shl + shr/sar with right = bits - len - pos > 0
+        }
+    };
+    bool is_sign_tbz = false;
+    const bool feeds_br = d.rd < 31 && isel_on(isel_no_fold) && !flags_saved_ && bool_reader_ < 0 &&
+                          cur_->flow == Flow::normal &&
+                          next_branch_match(plan_, index_, cur_->pc, d.rd, bits, is_sign_tbz);
+    bool will_set_zf = false, full_logic = false;
+    compute_bf_flags(will_set_zf, full_logic);
+    // If live host flags would force flag-free BMI2 shrx/sarx/shlx only for an
+    // immediately following CBZ/CBNZ/TBZ(sign) to materialize them before TEST,
+    // materialize now so the shift/and itself drives the branch without TEST.
+    if (keep_flags() && !flags_read_after() && feeds_br && will_set_zf) materialize(true);
     const bool had_keep = keep_flags();
     if (s >= r) field_extract(bits, dd, n, r, s - r + 1, sign);
     else if (!sign && s < 32 && already_narrow(d.rn, s + 1))
         shift_imm(Shift::shl, bits, dd, n, bits - r);
     else field_insert_zero(bits, dd, n, bits - r, s + 1, sign);
-    if (d.rd != 31 && !had_keep && !flags_saved_) {
-        bool sets_zf = false;
-        if (s >= r) {
-            const unsigned len = s - r + 1;
-            if (r > 0 && (r + len == bits || (sign && bits == 64 && r + len == 32))) sets_zf = true;
-        } else {
-            const unsigned pos = bits - r, len = s + 1;
-            if (pos > 0 && pos + len >= bits && !(dd != n && pos <= 3 && isel_on(isel_no_srcreg))) sets_zf = true;
-        }
-        if (sets_zf) {
-            if (is_host(flags_)) flags_ = FlagsState::ctx;   // dead host flags were clobbered by the shift
-            zf_inst_ = index_;
-            zf_guest_ = static_cast<std::uint8_t>(d.rd);
-            zf_bits_ = static_cast<std::uint8_t>(bits);
-        }
+    if (d.rd != 31 && !had_keep && !flags_saved_ && will_set_zf) {
+        if (is_host(flags_)) flags_ = FlagsState::ctx;   // dead host flags were clobbered by the shift/and
+        zf_inst_ = index_;
+        if (full_logic || (feeds_br && is_sign_tbz)) logic_flags_inst_ = index_;
+        zf_guest_ = static_cast<std::uint8_t>(d.rd);
+        zf_bits_ = static_cast<std::uint8_t>(bits);
     }
 }
 
@@ -2860,6 +3013,45 @@ void RegionEmitter::e_add_sub_shift(const Inst& d) {
             a_.lea(bits, dd, ptr(dd, 1));
             return;
         }
+        if (!sub && d.shift == 0 && d.amount == 0 && d.rd < 31 && d.rn < 31 && d.rm < 31 &&
+            isel_on(isel_no_fold) && !flags_saved_ && bool_reader_ < 0 && cur_->flow == Flow::normal &&
+            (!keep_flags() || !flags_read_after())) {
+            bool is_sign_tbz = false;
+            if (next_branch_match(plan_, index_, cur_->pc, d.rd, bits, is_sign_tbz)) {
+                const auto mv = val(d.rm);
+                Gp dd = Gp::none;
+                const Val* other = nullptr;
+                if (d.rd == d.rn) {
+                    if (keep_flags()) materialize(true);
+                    dd = dst(d.rd);
+                    other = &mv;
+                } else if (d.rd == d.rm) {
+                    if (keep_flags()) materialize(true);
+                    dd = dst(d.rd);
+                    other = &n;
+                } else if ((dd = handoff_dead_src(d.rd, d.rn)) != Gp::none) {
+                    if (keep_flags()) materialize(true);
+                    other = &mv;
+                } else if (d.rn != d.rm && (dd = handoff_dead_src(d.rd, d.rm)) != Gp::none) {
+                    if (keep_flags()) materialize(true);
+                    other = &n;
+                }
+                if (dd != Gp::none) {
+                    if (d.rd == d.rn || d.rd == d.rm) {
+                        const auto& self_v = d.rd == d.rn ? n : mv;
+                        const Gp sr = self_v.is_reg() ? self_v.r : (self_v.is_mem() ? cached_gpr(self_v.g) : Gp::none);
+                        if (sr != dd) load(bits, dd, self_v);
+                    }
+                    alu(Alu::add, bits, dd, resolve(*other));
+                    if (is_host(flags_)) flags_ = FlagsState::ctx;
+                    zf_inst_ = index_;
+                    if (is_sign_tbz) logic_flags_inst_ = index_;
+                    zf_guest_ = static_cast<std::uint8_t>(d.rd);
+                    zf_bits_ = static_cast<std::uint8_t>(bits);
+                    return;
+                }
+            }
+        }
         if (!sub && d.shift == 0 && d.amount <= 3) {
             add_value(bits, dst(d.rd), n, val(d.rm), d.amount);
             return;
@@ -2937,10 +3129,16 @@ void RegionEmitter::e_add_sub_shift(const Inst& d) {
         const bool m_is_temp = d.amount != 0 && !mv.is_zero();
         const auto m = shifted(d.rm, d.shift, d.amount, bits);
         if (sub) {
+            bool is_sign_tbz = false;
+            const bool feeds_br = !m.is_zero() && d.rd < 31 && isel_on(isel_no_fold) && !flags_saved_ &&
+                                  bool_reader_ < 0 && cur_->flow == Flow::normal &&
+                                  next_branch_match(plan_, index_, cur_->pc, d.rd, bits, is_sign_tbz);
+            if (keep_flags() && !flags_read_after() && feeds_br) materialize(true);
             const bool sets_zf = !m.is_zero() && !keep_flags();
             sub_value(bits, dd, n, m, m_is_temp);
             if (sets_zf && d.rd < 31 && !flags_saved_ && bool_reader_ < 0) {
                 zf_inst_ = index_;
+                if (feeds_br && is_sign_tbz) logic_flags_inst_ = index_;
                 zf_guest_ = static_cast<std::uint8_t>(d.rd);
                 zf_bits_ = static_cast<std::uint8_t>(bits);
             }
@@ -3029,6 +3227,9 @@ void RegionEmitter::e_add_sub_shift(const Inst& d) {
     }
     if (d.rd != 31 && !flags_saved_) {
         zf_inst_ = index_;
+        bool is_sign_tbz = false;
+        if (bool_reader_ < 0 && next_branch_match(plan_, index_, cur_->pc, d.rd, bits, is_sign_tbz) && is_sign_tbz)
+            logic_flags_inst_ = index_;
         zf_guest_ = static_cast<std::uint8_t>(d.rd);
         zf_bits_ = static_cast<std::uint8_t>(bits);
     }
@@ -3131,10 +3332,16 @@ void RegionEmitter::e_add_sub_ext(const Inst& d) {
             }
         }
         if (sub) {
+            bool is_sign_tbz = false;
+            const bool feeds_br = !m.is_zero() && d.rd < 31 && isel_on(isel_no_fold) && !flags_saved_ &&
+                                  bool_reader_ < 0 && cur_->flow == Flow::normal &&
+                                  next_branch_match(plan_, index_, cur_->pc, d.rd, bits, is_sign_tbz);
+            if (keep_flags() && !flags_read_after() && feeds_br) materialize(true);
             const bool sets_zf = !m.is_zero() && !keep_flags();
             sub_value(bits, dd, n, m, m_is_temp);
             if (sets_zf && d.rd < 31 && !flags_saved_ && bool_reader_ < 0) {
                 zf_inst_ = index_;
+                if (feeds_br && is_sign_tbz) logic_flags_inst_ = index_;
                 zf_guest_ = static_cast<std::uint8_t>(d.rd);
                 zf_bits_ = static_cast<std::uint8_t>(bits);
             }
@@ -3163,6 +3370,9 @@ void RegionEmitter::e_add_sub_ext(const Inst& d) {
     }
     if (d.rd != 31 && !flags_saved_) {
         zf_inst_ = index_;
+        bool is_sign_tbz = false;
+        if (bool_reader_ < 0 && next_branch_match(plan_, index_, cur_->pc, d.rd, bits, is_sign_tbz) && is_sign_tbz)
+            logic_flags_inst_ = index_;
         zf_guest_ = static_cast<std::uint8_t>(d.rd);
         zf_bits_ = static_cast<std::uint8_t>(bits);
     }
@@ -3866,6 +4076,15 @@ unsigned RegionEmitter::e_csel(const Inst& d) {
             flags_ = FlagsState::ctx;
             return 1;
         }
+    }
+    if (!live_out_ && bool_reader_ < 0 && !flags_saved_ && isel_on(isel_no_srcreg) && d.op == 2 &&
+        n.is_zero() && m.is_zero() &&
+        ((flags_ == FlagsState::host_sub && d.cond == 3) || (flags_ == FlagsState::host_add && d.cond == 2))) {
+        const auto dd = dst(d.rd);
+        a_.cmc();
+        a_.sbb(bits, dd, dd);   // CSETM (inverted CF): -(~CF)
+        flags_ = FlagsState::ctx;
+        return 1;
     }
     if (d.op == 2 && n.is_zero() && m.is_zero() && !pair) {   // CSETM
         const auto dd = dst(d.rd);
@@ -4718,10 +4937,21 @@ void RegionEmitter::e_dp3(const Inst& d) {
             }
         }
     }
-    if (keep_flags() && cpu.bmi2 && !(widen && sign)) {
+    if (keep_flags() && cpu.bmi2) {
+        // Low 64 bits of unsigned mulx(sext64(Wn), sext64(Wm)) equal signed
+        // int64(int32(Wn)) * int64(int32(Wm)) identically, without clobbering
+        // host flags (avoids 4-5 insn flag saves on Cycles SMADDL/SMSUBL).
         take(Gp::rdx);
         if (widen) {
-            load(32, Gp::rdx, nv);
+            if (known_n) {
+                load(64, Gp::rdx, nv);
+            } else if (sign) {
+                const Gp nr = nv.is_reg() ? nv.r : cached_gpr(nv.g);
+                if (nr != Gp::none) a_.movsx(64, Gp::rdx, nr, 32);
+                else a_.movsx(64, Gp::rdx, gmem(nv.g), 32);
+            } else {
+                load(32, Gp::rdx, nv);
+            }
         } else {
             load(mbits, Gp::rdx, nv);
         }

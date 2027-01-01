@@ -58,16 +58,14 @@ bool is_current_process(std::uint64_t handle) {
 }
 
 std::uint64_t main_guest_module_base() {
-    for (const auto* module : guest_modules())
-        if (module && !module->is_dll) return module->base;
-    return 0;
+    const auto* module = guest_module_by_handle(0);
+    return module ? module->base : 0;
 }
 
 const GuestModule* guest_module_by_handle(std::uint64_t handle) {
     if (handle == 0) {
-        for (const auto* module : guest_modules())
-            if (module && !module->is_dll) return module;
-        return nullptr;
+        handle = guest_get_module_handle_ex(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, nullptr);
+        if (!handle) return nullptr;
     }
     const auto* module = find_guest_module(handle);
     return (module && module->base == handle) ? module : nullptr;
@@ -198,7 +196,7 @@ R o_FreeLibraryAndExitThread(GuestContext& ctx, const OverrideBinding&) {
     exit_guest_thread(static_cast<std::uint32_t>(ctx.x[1]));
 }
 R o_DisableThreadLibraryCalls(GuestContext& ctx, const OverrideBinding& b) {
-    if (guest_module_by_handle(ctx.x[0]) && ctx.x[0] != 0) {
+    if (ctx.x[0] != 0 && guest_module_by_handle(ctx.x[0])) {
         ctx.x[0] = guest_disable_thread_library_calls(ctx.x[0]) ? TRUE : FALSE;
         return kReturn;
     }
@@ -722,38 +720,36 @@ R o_ResolveDelayLoadedAPI(GuestContext& ctx, const OverrideBinding&) {
     return kReturn;
 }
 
-// Path of guest module `handle` (0 = the guest EXE); false for host modules.
-bool guest_module_path(std::uint64_t handle, std::wstring& path) {
-    if (handle != 0 && !guest_module_by_handle(handle)) return false;
-    path = guest_module_file_name(handle);
-    if (!path.empty()) return true;
+// Published module metadata survives unload. Copy straight from the path
+// into the caller's buffer, without taking the loader lock a second time.
+const std::wstring* guest_module_path(std::uint64_t handle) {
     if (handle == 0) {
-        path = guest_image_path();
-        return !path.empty();
+        const auto& path = guest_image_path();
+        if (!path.empty()) return &path;
     }
-    path = guest_module_by_handle(handle)->path;
-    return true;
+    const auto* module = guest_module_by_handle(handle);
+    return module ? &module->path : nullptr;
 }
 
 R o_GetModuleFileNameW(GuestContext& ctx, const OverrideBinding& b) {
-    std::wstring path;
-    if (guest_module_path(ctx.x[0], path)) ctx.x[0] = copy_module_name(path, ctx.x[1], ctx.x[2]);
+    if (const auto* path = guest_module_path(ctx.x[0])) ctx.x[0] = copy_module_name(*path, ctx.x[1], ctx.x[2]);
     else ctx.x[0] = call_native4(b, ctx) & 0xffffffffULL;
     return kReturn;
 }
 R o_GetModuleFileNameA(GuestContext& ctx, const OverrideBinding& b) {
-    std::wstring path;
-    if (guest_module_path(ctx.x[0], path)) ctx.x[0] = copy_module_name(wide_to_ansi(path), ctx.x[1], ctx.x[2]);
+    if (const auto* path = guest_module_path(ctx.x[0])) ctx.x[0] = copy_module_name(wide_to_ansi(*path), ctx.x[1], ctx.x[2]);
     else ctx.x[0] = call_native4(b, ctx) & 0xffffffffULL;
     return kReturn;
 }
 // (K32)GetModuleFileNameEx{A,W}(process, module, buffer, size)
 R module_file_name_ex(GuestContext& ctx, const OverrideBinding& b, bool wide) {
-    std::wstring path;
-    if (is_current_process(ctx.x[0]) ? guest_module_path(ctx.x[1], path)
-                                     : ctx.x[1] == 0 && guest_child(ctx.x[0], &path)) {
-        ctx.x[0] = wide ? copy_module_name(path, ctx.x[2], ctx.x[3])
-                        : copy_module_name(wide_to_ansi(path), ctx.x[2], ctx.x[3]);
+    std::wstring child;
+    const std::wstring* path = nullptr;
+    if (is_current_process(ctx.x[0])) path = guest_module_path(ctx.x[1]);
+    else if (!ctx.x[1] && guest_child(ctx.x[0], &child)) path = &child;
+    if (path) {
+        ctx.x[0] = wide ? copy_module_name(*path, ctx.x[2], ctx.x[3])
+                        : copy_module_name(wide_to_ansi(*path), ctx.x[2], ctx.x[3]);
         return kReturn;
     }
     ctx.x[0] = call_native4(b, ctx) & 0xffffffffULL;
@@ -790,7 +786,10 @@ bool device_image_path(std::wstring& path, bool local) {
 R o_ProcessImageName(GuestContext& ctx, const OverrideBinding& b) {
     std::wstring path;
     const bool local = is_current_process(ctx.x[0]);
-    if (!(local ? guest_module_path(0, path) : guest_child(ctx.x[0], &path))) {
+    if (local) {
+        if (const auto* image = guest_module_path(0)) path = *image;
+    }
+    if (local ? path.empty() : !guest_child(ctx.x[0], &path)) {
         ctx.x[0] = call_native4(b, ctx) & 0xffffffffULL;
         return kReturn;
     }

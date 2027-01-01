@@ -1011,13 +1011,26 @@ unsigned emit_three_same(EmitContext& ctx, std::uint32_t w) {
             if (!upper_zero) v.finish(d, q);
             return 1;
         }
-        if (opc == 0x07 && size < 3) {   // CMGE / CMHS: max(n, m) == n
+        if (size < 3 && (opc == 0x07 || (opc == 0x06 && u))) {
+            // CMGE / CMHS: max(n, m) == n. CMHI: !(min_u(n, m) == n).
+            // Only n is used twice. Keep m foldable and generate the
+            // complement in registers, reusing the max/min temp if needed.
+            const bool hi = opc == 0x06;
             const Xmm n = ctx.read_vec(rn);
             const Src m = rm == rn ? Src{n, {}, false, rm} : source(ctx, rm);
             const Xmm d = ctx.write_vec(rd);
+            if (hi && rn == rm) {
+                v.zero(d);
+                return 1;
+            }
             const Xmm t = d == n ? v.temp() : d;
-            v.op(u ? kMaxU[size] : kMaxS[size], t, n, m, true);
+            v.op(hi ? kMinU[size] : u ? kMaxU[size] : kMaxS[size], t, n, m, true);
             v.op(kCmpEq[size], d, t, n, true);
+            if (hi) {
+                const Xmm ones = t == d ? v.temp() : t;
+                v.ones(ones);
+                v.pxor(d, d, ones);
+            }
             v.finish(d, q);
             return 1;
         }

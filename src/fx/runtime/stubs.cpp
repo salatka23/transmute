@@ -248,16 +248,19 @@ void generate_stubs() {
         a.test(64, Gp::r9, Gp::r9);
         if (live) a.jcc(Cond::e, no_table);
         else a.jcc_short(Cond::e, slow);
-        a.mov(32, Gp::rax, Gp::rcx);
+        // Copy the whole register (eligible for move elimination). The
+        // 32-bit shift below still discards the upper half before hashing.
+        a.mov(64, Gp::rax, Gp::rcx);
         a.shr(32, Gp::rax, kFastLookupBits);
         a.xor_(32, Gp::rax, Gp::rcx);
         a.and_(32, Gp::rax, kFastLookupMask4);
-        a.cmp(64, Gp::rcx, ptr(Gp::r9, Gp::rax, 4));
+        a.lea(64, Gp::r8, ptr(Gp::r9, Gp::rax, 4));
+        a.cmp(64, Gp::rcx, ptr(Gp::r8));
         a.jcc_short(Cond::ne, slow);
         if (!live) load_globals(a);
-        a.jmp(ptr(Gp::r9, Gp::rax, 4, 8));
+        a.jmp(ptr(Gp::r8, 8));
     };
-    a.align(16);
+    a.align(64);
     const auto indirect_offset = a.size();
     const auto indirect = a.bound_label();
     const auto refill_flushed = a.new_label();
@@ -265,7 +268,7 @@ void generate_stubs() {
     a.bind(refill_flushed);
     refill(false);
 
-    a.align(16);
+    a.align(64);
     const auto indirect_live = a.bound_label();
     const auto indirect_live_offset = a.size();
     const auto refill_live = a.new_label();

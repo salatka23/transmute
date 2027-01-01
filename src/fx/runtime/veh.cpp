@@ -83,13 +83,12 @@ bool handle_translated_fault(const host::FaultRecord& fault, host::CpuContext& c
     ThreadState* ts = current_thread_state();
     if (!ts || reinterpret_cast<std::uint64_t>(ts->ctx) + kContextBias != host::gpr(c, 15)) return false;
     GuestContext& ctx = *ts->ctx;
-    // Pins, then the site's fault map (dirty write-back cache registers;
-    // entries override pins of the same guest register).
+    // Pins, then the site's fault map (dirty write-back cache registers and
+    // slot aliases; entries override pins of the same guest register).
     const std::vector<FaultMap> maps{{0, static_cast<std::uint32_t>(info.map.size())}};
-    for_each_fault_register(info.pins, info.site, maps, info.map, [&](unsigned guest, unsigned reg, bool vector) {
-        if (vector) std::memcpy(ctx.v[guest & 31], host::xmm(c, reg), 16);
-        else ctx.x[guest & 31] = host::gpr(c, static_cast<std::uint8_t>(reg));
-    });
+    recover_fault_registers(ctx, info.pins, info.site, maps, info.map,
+                            [&](unsigned reg) { return host::gpr(c, static_cast<std::uint8_t>(reg)); },
+                            [&](unsigned reg) { return host::xmm(c, reg); });
     switch (info.site.flags) {
     case FlagsLocation::context: nzcv_normalize(ctx); break;   // a region exit's raw form (context.hpp)
     case FlagsLocation::host_register: ctx.nzcv = host::gpr(c, info.site.flags_register) & 0xf0000000u; break;

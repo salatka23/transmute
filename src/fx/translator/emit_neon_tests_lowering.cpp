@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace transmute::fx;
@@ -92,7 +93,7 @@ FX_TEST(neon_lowering_register_shift_all_counts) {
             for (const auto& f : forms) {
                 std::uint64_t state = f.base + u;
                 for (unsigned c0 = 0; c0 < 256; c0 += f.lanes) {
-                    for (const auto [rd, rn, rm] : {std::tuple{0u, 1u, 2u}, std::tuple{1u, 1u, 2u}, std::tuple{2u, 1u, 2u}}) {
+                    for (const auto& [rd, rn, rm] : {std::tuple{0u, 1u, 2u}, std::tuple{1u, 1u, 2u}, std::tuple{2u, 1u, 2u}}) {
                         auto ctx = special_context(rnd(state), f.size);
                         auto* bytes = reinterpret_cast<std::uint8_t*>(ctx.v[rm]);
                         for (unsigned l = 0; l < 16u >> f.size; ++l)
@@ -123,7 +124,7 @@ FX_TEST(neon_lowering_register_shift_h_lanes) {
                     const unsigned lanes = base == 0x0e600400u ? 4 : 8;
                     std::uint64_t state = base + opc * 2 + u;
                     for (unsigned c0 = 0; c0 < 256; c0 += lanes) {
-                        for (const auto [rd, rn, rm] : {std::tuple{0u, 1u, 2u}, std::tuple{1u, 1u, 2u}, std::tuple{2u, 1u, 2u},
+                        for (const auto& [rd, rn, rm] : {std::tuple{0u, 1u, 2u}, std::tuple{1u, 1u, 2u}, std::tuple{2u, 1u, 2u},
                                                         std::tuple{3u, 2u, 2u}}) {
                             auto ctx = special_context(rnd(state), 1);
                             auto* bytes = reinterpret_cast<std::uint8_t*>(ctx.v[rm]);
@@ -188,7 +189,7 @@ FX_TEST(neon_lowering_long_multiply_by_element_h) {
                 if (u && (opc & 1)) continue;   // SQDMULL forms are signed only
                 for (unsigned q = 0; q < 2; ++q)
                     for (unsigned index = 0; index < 8; ++index)
-                        for (const auto [rd, rn, rm] : {std::tuple{0u, 1u, 2u}, std::tuple{1u, 1u, 2u}, std::tuple{2u, 1u, 2u},
+                        for (const auto& [rd, rn, rm] : {std::tuple{0u, 1u, 2u}, std::tuple{1u, 1u, 2u}, std::tuple{2u, 1u, 2u},
                                                         std::tuple{3u, 2u, 2u}}) {
                             const std::uint32_t w = 0x0f400000u | (q << 30) | (u << 29) | (((index >> 1) & 1u) << 21) |
                                                     ((index & 1u) << 20) | (rm << 16) | (opc << 12) | ((index >> 2) << 11) |
@@ -217,7 +218,7 @@ FX_TEST(neon_lowering_unsigned_widen_high) {
         std::uint64_t state = 0x71d3;
         for (const unsigned opc : {0x0u, 0x1u, 0x2u, 0x3u, 0x5u, 0x7u, 0x8u, 0xau, 0xcu})
             for (unsigned size = 0; size < 3; ++size)
-                for (const auto [rd, rn, rm] : {std::tuple{0u, 1u, 2u}, std::tuple{1u, 1u, 2u}, std::tuple{2u, 1u, 2u},
+                for (const auto& [rd, rn, rm] : {std::tuple{0u, 1u, 2u}, std::tuple{1u, 1u, 2u}, std::tuple{2u, 1u, 2u},
                                                 std::tuple{3u, 4u, 4u}})
                     for (unsigned s = 0; s < 6; ++s) {
                         const std::uint32_t w = 0x6e200000u | (size << 22) | (rm << 16) | (opc << 12) | (rn << 5) | rd;
@@ -226,7 +227,7 @@ FX_TEST(neon_lowering_unsigned_widen_high) {
                     }
         for (unsigned size = 0; size < 3; ++size)
             for (unsigned shift = 0; shift < (8u << size); ++shift)
-                for (const auto [rd, rn] : {std::pair{0u, 1u}, std::pair{1u, 1u}}) {
+                for (const auto& [rd, rn] : {std::pair{0u, 1u}, std::pair{1u, 1u}}) {
                     const std::uint32_t immhb = (8u << size) | shift;
                     const std::uint32_t w = 0x6f00a400u | (immhb << 16) | (rn << 5) | rd;
                     if (!run_word(w, special_context(rnd(state), size), "ushll2")) return;
@@ -244,7 +245,7 @@ FX_TEST(neon_lowering_pmull8) {
         std::uint64_t state = 0x9e11;
         for (const std::uint32_t base : {0x0e20e000u, 0x4e20e000u})
             for (unsigned s = 0; s < 64; ++s)
-                for (const auto [rd, rn, rm] : {std::tuple{0u, 1u, 2u}, std::tuple{1u, 1u, 2u}, std::tuple{2u, 1u, 2u},
+                for (const auto& [rd, rn, rm] : {std::tuple{0u, 1u, 2u}, std::tuple{1u, 1u, 2u}, std::tuple{2u, 1u, 2u},
                                                 std::tuple{3u, 4u, 4u}}) {
                     auto ctx = special_context(rnd(state), 0);
                     if (s < 16) {   // every byte value against every single bit and 0xff
@@ -327,7 +328,7 @@ FX_TEST(neon_lowering_srshr_h_matches_oracle) {
     for_both_lowerings([&] {
         std::uint64_t state = 0x5f5;
         for (unsigned n = 1; n <= 16; ++n)
-            for (const auto [rd, rn] : {std::pair{0u, 1u}, std::pair{1u, 1u}})
+            for (const auto& [rd, rn] : {std::pair{0u, 1u}, std::pair{1u, 1u}})
                 for (unsigned s = 0; s < 4; ++s) {
                     auto ctx = special_context(rnd(state), 1);
                     if (s == 0) {

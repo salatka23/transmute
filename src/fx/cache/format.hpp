@@ -133,6 +133,10 @@ struct DiskFault {
     std::uint16_t map;   // FaultSite::map (format 3; was padding)
 };
 struct DiskFaultMap { std::uint32_t begin, count; };   // into the record's map registers (DiskPin)
+// host: as PinnedRegister::host, stored as is. In map registers that is a
+// host register (0..15), kFaultMapContext or fault_map_slot(s). The slots
+// came with no layout change and need no format version of their own: the
+// translator's sources are part of the key, so no older reader sees them.
 struct DiskPin { std::uint8_t guest, host, vector, pad; };
 struct DiskRange { std::uint32_t begin_rva, end_rva; };
 static_assert(sizeof(DiskFixup) == 16 && sizeof(DiskFault) == 16 && sizeof(DiskPin) == 4);

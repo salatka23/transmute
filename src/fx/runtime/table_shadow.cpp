@@ -49,7 +49,14 @@ struct ShadowEntry {
     // Owner-thread only. All of a context's shadows live until teardown,
     // so alternating between two tables needs no global registry lookup.
     ShadowEntry* previous{};
-    std::vector<std::uint8_t> updates;   // per-slot target replacement count (allocated on demand)
+    // Only mutable tables need a reverse index. A dispatch table can have
+    // thousands of slots sharing a handler: walking its host list on each
+    // replacement would be quadratic while holding the global fill lock.
+    struct SlotState {
+        std::uint32_t node{kNone};
+        std::uint8_t updates{};
+    };
+    std::vector<SlotState> slots;
     std::uint32_t reg_head{kNone};       // doubly-linked list of filled slots in this shadow
 };
 
@@ -133,7 +140,7 @@ void unlink_reg_node(std::uint32_t node, bool unlink_host, bool unlink_shadow) n
     --g_live_regs;
 }
 
-void link_slot_reg(const void* host, std::uint64_t* slot, ShadowEntry* shadow) {
+std::uint32_t link_slot_reg(const void* host, std::uint64_t* slot, ShadowEntry* shadow) {
     // Wide dispatch tables often repeat the same handler hundreds of
     // times. try_emplace avoids allocating a throwaway node for each hit.
     // Finish any allocating work before changing either intrusive list.
@@ -161,20 +168,14 @@ void link_slot_reg(const void* host, std::uint64_t* slot, ShadowEntry* shadow) {
     if (shadow->reg_head != kNone) g_reg_nodes[shadow->reg_head].shadow_prev = node;
     shadow->reg_head = node;
     ++g_live_regs;
+    return node;
 }
 
-void remove_slot_registration(std::uint64_t* slot, std::uint64_t old_host_addr) noexcept {
-    if (!old_host_addr || old_host_addr == address(g_stubs.table_shadow_miss) ||
-        old_host_addr == address(g_stubs.table_shadow_lookup))
-        return;
-    const auto* old_host = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(old_host_addr));
-    const auto it = g_host_heads.find(old_host);
-    if (it == g_host_heads.end()) return;
-    for (std::uint32_t node = it->second; node != kNone; node = g_reg_nodes[node].host_next) {
-        if (g_reg_nodes[node].slot == slot) {
-            unlink_reg_node(node, true, true);
-            return;
-        }
+void index_slots(ShadowEntry& entry) {
+    entry.slots.resize(kSlots);
+    for (auto node = entry.reg_head; node != kNone; node = g_reg_nodes[node].shadow_next) {
+        const auto index = static_cast<std::size_t>(g_reg_nodes[node].slot - entry.pcs) / 2;
+        entry.slots[index].node = node;
     }
 }
 
@@ -195,24 +196,30 @@ void fill_slot(const void* host, void* arg) {
     auto& slot = f.pcs[2 * f.index + 1];
     const auto old_pc = word(pc).load(std::memory_order_relaxed);
     if (old_pc == kDisabledPc) return;
+    const auto old_host = word(slot).load(std::memory_order_relaxed);
+    const bool replacing = old_host != address(g_stubs.table_shadow_miss) && old_host != address(host);
+    if (entry.slots.empty() && (replacing || (old_pc && old_pc != f.target))) index_slots(entry);
     if (old_pc != 0 && old_pc != f.target) {
-        if (entry.updates.empty()) entry.updates.assign(kSlots, 0);
-        if (entry.updates[f.index] >= kMaxSlotUpdates) {
-            const auto old_host = word(slot).load(std::memory_order_relaxed);
-            remove_slot_registration(&slot, old_host);
+        auto& state = entry.slots[f.index];
+        if (state.updates >= kMaxSlotUpdates) {
+            if (state.node != kNone) unlink_reg_node(state.node, true, true);
+            state.node = kNone;
             word(slot).store(address(g_stubs.table_shadow_miss), std::memory_order_release);
             g_slot_count.store(g_live_regs, std::memory_order_relaxed);
             word(pc).store(kDisabledPc, std::memory_order_release);
             return;
         }
-        ++entry.updates[f.index];
+        ++state.updates;
     }
-    const auto old_host = word(slot).load(std::memory_order_relaxed);
     if (old_host != address(host)) {
         // Register first so allocation failure cannot leave a published
         // host address that a later invalidation would fail to scrub.
-        link_slot_reg(host, &slot, &entry);
-        remove_slot_registration(&slot, old_host);
+        const auto node = link_slot_reg(host, &slot, &entry);
+        if (!entry.slots.empty()) {
+            auto& previous = entry.slots[f.index].node;
+            if (previous != kNone) unlink_reg_node(previous, true, true);
+            previous = node;
+        }
         word(slot).store(address(host), std::memory_order_release);
         g_slot_count.store(g_live_regs, std::memory_order_relaxed);
     }
@@ -328,8 +335,13 @@ void table_shadow_scrub(const void* host) noexcept {
     g_host_heads.erase(it);
     const auto miss_addr = address(g_stubs.table_shadow_miss);
     while (node != kNone) {
-        const std::uint32_t next = g_reg_nodes[node].host_next;
-        auto slot = word(*g_reg_nodes[node].slot);
+        const auto& reg = g_reg_nodes[node];
+        const std::uint32_t next = reg.host_next;
+        auto slot = word(*reg.slot);
+        if (!reg.shadow->slots.empty()) {
+            const auto index = static_cast<std::size_t>(reg.slot - reg.shadow->pcs) / 2;
+            reg.shadow->slots[index].node = kNone;
+        }
         if (slot.load(std::memory_order_relaxed) == address(host))
             slot.store(miss_addr, std::memory_order_release);
         unlink_reg_node(node, false, true);

@@ -231,6 +231,7 @@ FX_TEST(cache_install_record_pins_mapping_across_unload) {
     const auto expected = make_region(b.base(), 0x1000, 40, 9);
     fmt::InstallRecord hit;
     TranslatedRegion fallback;
+    const auto before = cache_stats();
     FX_REQUIRE(cache_lookup_for_install(expected.entries.back().guest_pc, hit, fallback));
     FX_REQUIRE(hit.view.header && hit.owner);
     FX_CHECK(fallback.code.empty() && fallback.entries.empty());
@@ -241,6 +242,10 @@ FX_TEST(cache_install_record_pins_mapping_across_unload) {
     FX_CHECK(regions_equal(got, expected));
     FX_CHECK(!cache_lookup_for_install(expected.guest_start, hit, fallback));
     FX_CHECK(!hit.view.header && !hit.owner);
+    FX_CHECK(!cache_lookup_copy(expected.guest_start, 0x10000, fallback));
+    const auto after = cache_stats();
+    FX_CHECK_EQ(after.lookups - before.lookups, 3u);
+    FX_CHECK_EQ(after.hits - before.hits, 1u);
 }
 
 FX_TEST(cache_parallel_warm_preload_keeps_first_use_order_and_mapping) {

@@ -49,10 +49,11 @@ unsigned RegionEmitter::inline_cache_entries(const PlanInst& pi) const {
     // One or two cached targets nearly always miss in a switch over many
     // handlers: straight to the lookup (e_shadow_branch if its index is live).
     if (pi.wide_switch >= 0) return 0;
+    // The only BR copied into a callee segment is ADRP/LDR/BR through
+    // one import slot. Keep one probe and let a rebind use the lookup.
+    // An explicit site width above still takes precedence.
+    if (pi.segment && pi.inst.kind == Kind::branch_reg) return 1;
     if (!dispatch_.adaptive_ic && (!plan_.optimize || limit < 2)) return limit;
-    // An inlined import veneer usually has one target. For a register-
-    // indexed pointer table, favour the L1 directly in adaptive mode.
-    if (pi.segment && pi.inst.kind == Kind::branch_reg) return dispatch_.adaptive_ic ? 1 : limit;
     unsigned reg = pi.inst.rn;
     bool slot_load = false;
     for (auto i = index_; i > 0 && i > index_ - 8; --i) {
@@ -74,19 +75,21 @@ unsigned RegionEmitter::inline_cache_entries(const PlanInst& pi) const {
     return limit;
 }
 
-// With the return cache the only scratch written by an import veneer after
-// its BR operand is read is RAX (and RDX for an unpinned LR). For BLR also
-// exclude the call's scratch and the new LR. A convention register is always
-// available after exit_pins, even if it was evicted or lent in this region.
+// With the return cache a plain BR only needs RAX for NZCV. A BLR and
+// inlined import veneer also use RAX for a return-cache fill and may use
+// RDX for LR. A convention register is always available after exit_pins,
+// even if it was evicted or lent in this region.
 // Other pins / cache entries must survive those restores.
-static Gp probe_target(const Plan& plan, const Inst& d, std::uint64_t lent, std::int8_t cached) {
+static Gp probe_target(const Plan& plan, const PlanInst& pi, std::uint64_t lent, std::int8_t cached) {
+    const auto& d = pi.inst;
     if (d.rn == 31 || (d.kind == Kind::branch_link_reg && d.rn == 30)) return Gp::rcx;
     const auto& conv = translator_register_convention();
     if ((conv.guest_mask >> d.rn) & 1u) return x64::gp(static_cast<unsigned>(conv.host[d.rn]));
     const auto h = (plan.pinned & ~static_cast<std::uint32_t>(lent) & (1u << d.rn)) ? plan.pin_host[d.rn] : cached;
     if (h < 0) return Gp::rcx;
     const auto r = x64::gp(static_cast<unsigned>(h));
-    if (r == Gp::rax || r == Gp::rdx || (d.kind == Kind::branch_link_reg && r == Gp::r8)) return Gp::rcx;
+    if (r == Gp::rax || (r == Gp::rdx && (d.kind == Kind::branch_link_reg ||
+                                          (pi.segment && !(conv.guest_mask & (1u << 30)))))) return Gp::rcx;
     for (auto m = plan.evicted | (plan.globals & static_cast<std::uint32_t>(lent)); m; m &= m - 1)
         if (conv.host[std::countr_zero(m)] == h) return Gp::rcx;
     return r;
@@ -103,7 +106,7 @@ static Gp probe_target(const Plan& plan, const Inst& d, std::uint64_t lent, std:
 // the lookup. The miss and the lookup are cold with Plan::cold_layout.
 // Clobbers rax, rdx, r9 and EFLAGS.
 void RegionEmitter::emit_inline_cache(unsigned entries) {
-    const auto target = use_return_cache() ? probe_target(plan_, cur_->inst, lent_, gc_.host[cur_->inst.rn]) : Gp::rcx;
+    const auto target = use_return_cache() ? probe_target(plan_, *cur_, lent_, gc_.host[cur_->inst.rn]) : Gp::rcx;
     if (!entries) {
         if (target != Gp::rcx) a_.mov(64, Gp::rcx, target);
         return emit_indirect_jump();
@@ -293,6 +296,32 @@ void RegionEmitter::e_compare_branch(const PlanInst& pi) {
         cond_branch(d.op == 0 ? Cond::e : Cond::ne, pi.taken, target, pi.fall, pi.pc + 4);
         return;
     }
+    // CMP r,#1 ; B.GT ... ; CBZ r,... (integer switch trees). Unsigned
+    // borrow from subtracting one means exactly zero, even for a negative
+    // signed input. The CBZ does not modify NZCV, so both edges can keep
+    // the original compare. Only trust EFLAGS while guest flags are live.
+    if (flags_ == FlagsState::host_sub && pi.flags_live_in && !flags_saved_ && bool_reader_ < 0 &&
+        !pi.leader && index_ > 0 && plan_.insts[index_ - 1].inst.kind == Kind::branch_cond) {
+        for (auto i = index_ - 1; i > 0 && i >= index_ - 16 && !plan_.insts[i].leader; --i) {
+            const auto& p = plan_.insts[i - 1];
+            if (p.flow != Flow::normal || p.conservative_writes || (p.writes & (1u << d.rd))) break;
+            if (!p.writes_flags) continue;
+            const auto& cmp = p.inst;
+            if (cmp.kind == Kind::add_sub_imm && cmp.op && cmp.s && cmp.rd == 31 &&
+                cmp.rn == d.rd && cmp.sf == d.sf && (cmp.imm == 0 || cmp.imm == 1)) {
+                // When only the zero arm observes NZCV, its exact value
+                // is known too (0 - 1 or 0 - 0). A merge can store that
+                // constant instead of unpacking the arithmetic flags.
+                const auto other = d.op ? pi.taken : pi.fall;
+                if (other >= 0 && !plan_.insts[other].flags_live_in)
+                    flags_ = cmp.imm ? FlagsState::host_sub_borrow : FlagsState::host_sub_zero;
+                const auto zero = cmp.imm ? Cond::b : Cond::e;
+                cond_branch(d.op ? x64::invert(zero) : zero, pi.taken, target, pi.fall, pi.pc + 4);
+                return;
+            }
+            break;
+        }
+    }
     prepare_clobber();
     Gp r = v.is_reg() ? v.r : cached_gpr(v.g);
     if (r == Gp::none && may_cache() && pi.fall == index_ + 1 && (free_gpr_ & ~gc_.mask & ~1u) != 0 &&
@@ -403,12 +432,12 @@ void RegionEmitter::e_call(const PlanInst& pi) {
     // The target first (before x30 changes: BLR x30), while the register
     // cache may still hold it in rax/rdx/r8.
     if (indirect && (!use_return_cache() || pi.shadow_base >= 0 ||
-                     probe_target(plan_, d, lent_, gc_.host[d.rn]) == Gp::rcx))
+                     probe_target(plan_, pi, lent_, gc_.host[d.rn]) == Gp::rcx))
         take_value(Gp::rcx, val(d.rn));
     else if (hw_rsb) take(Gp::rcx);
     take(Gp::rax);
     take(Gp::rdx);
-    take(Gp::r8);
+    if (!use_return_cache()) take(Gp::r8);   // a fixed return slot needs no RSB index
     if (plan_.rsb_push == Plan::RsbPush::call) take(Gp::r9);   // the stub's scratch
     // A BL keeps host-form flags through the (flag-free) RSB push: its direct
     // exit stores them, past which a link to a flags-dead entry jumps
@@ -540,7 +569,7 @@ void RegionEmitter::e_call(const PlanInst& pi) {
                 }
             };
             load_after_exit(Gp::rdx, static_cast<unsigned>(pi.shadow_index));
-            load_after_exit(Gp::r9, static_cast<unsigned>(pi.shadow_base));
+            if (pi.shadow_sub_stride) load_after_exit(Gp::r9, static_cast<unsigned>(pi.shadow_base));
             emit_shadow_dispatch(pi);
         } else {
             emit_inline_cache(inline_cache_entries(pi));
@@ -606,7 +635,15 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
         else if (src != Gp::none) a_.movzx(32, idx, src, 8);
         else a_.movzx(32, idx, gmem(index.g), 8);
     } else if (!t.by_target) {
-        load(index_bits, idx, val(t.index_reg));
+        // The SIB index consumes all 64 bits, even after a 32-bit bound
+        // check. Reuse an existing host only when its upper half is known
+        // clear or the check itself is full width.
+        const auto index = val(t.index_reg);
+        const auto src = index.is_reg() ? index.r : cached_gpr(index.g);
+        if (src != Gp::none && (t.guard_index64 ||
+            (isel_on(isel_no_zext) && (ext_facts(plan_, index_, t.index_reg) & ext_zero32))))
+            entry_at = src;
+        else load(index_bits, idx, index);
     }
     const auto state = t.carry ? save_switch_state() : 0;
     if (!t.carry) {
@@ -690,7 +727,7 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
     // Only the bounds check is redundant. A changed guest table can still
     // send us to any target, so always compare the full PC below.
     if (!byte_index && (!t.proven_bounded || t.guard_index64)) {
-        a_.cmp(index_bits, idx, static_cast<std::int32_t>(t.count));
+        a_.cmp(index_bits, entry_at, static_cast<std::int32_t>(t.count));
         a_.jcc(Cond::ae, generic);
     }
     if (ht.absolute) {
@@ -792,31 +829,14 @@ void RegionEmitter::patch_host_tables() {
     }
 }
 
-// BR to xT = [xB + xI * 8] on a table the plan could not read (a heap
-// dispatch table): the runtime's shadow of the table maps the index to the
-// host entry of the target it holds (GuestContext::table_shadow,
-// fx/runtime/runtime.hpp). rcx = target, rdx = index, r9 = base:
-//   cmp rdx, kTableShadowSlots; jae lookup
-//   cmp r9, [table_shadow_base]; jne other
-//   mov rax, [table_shadow]
-//   cmp rcx, [rax + rdx*8]; jne miss
-//   jmp [rax + rdx*8 + host]           ; the slot holds this target
-// miss: jmp [rax + rdx*8 + miss]       ; empty: the runtime fills it; else the lookup
-// other: another table. Every kTableShadowRetry of those, it becomes this
-// thread's table (the miss stub switches the shadow); else the inline lookup.
-//
-// A wide switch (PlanInst::wide_switch) has a table address the plan knows,
-// which the guest has often overwritten by the BR, so its key is a constant,
-// and only the slow path looks at it:
-//   mov rax, [table_shadow]; cmp rcx, [rax + rdx*16]; jne slow
-//   jmp [rax + rdx*16 + host]          ; the slot holds this target
-// slow: as `miss` for its own table, as `other` for another one.
+// BR through a heap table or wide switch. A slot in any shadow can
+// satisfy the dispatch if its full PC matches. If the entry was scrubbed,
+// its host pointer is the miss stub. Only a mismatch needs the table key.
 void RegionEmitter::e_shadow_branch(const PlanInst& pi) {
-    // As e_indirect: a target the register cache holds is used in place (take_value).
-    take_value(Gp::rcx, val(pi.inst.rn));                                            // target
-    take_value(Gp::rdx, val(static_cast<unsigned>(pi.shadow_index)));                // index (or handle)
-    if (pi.shadow_base >= 0) take_value(Gp::r9, val(static_cast<unsigned>(pi.shadow_base)));   // table (or entry ptr)
-    materialize_state(flags_, false, true);   // a region exit: the raw form; clobbers rax only
+    take_value(Gp::rcx, val(pi.inst.rn));
+    take_value(Gp::rdx, val(static_cast<unsigned>(pi.shadow_index)));
+    if (pi.shadow_sub_stride) take_value(Gp::r9, val(static_cast<unsigned>(pi.shadow_base)));
+    materialize_state(flags_, false, true);
     flags_ = FlagsState::ctx;
     exit_pins(current_dirty());
     emit_shadow_dispatch(pi);
@@ -832,63 +852,39 @@ void RegionEmitter::emit_shadow_dispatch(const PlanInst& pi) {
         a_.sub(64, Gp::r9, Gp::rax);
     }
     static_assert((kTableShadowSlots & (kTableShadowSlots - 1)) == 0, "kTableShadowSlots must be power of 2");
-    // Interleaved 16-byte {pc, host} shadow (single cache line per dispatch).
-    // rdx keeps the masked slot index untouched for table_shadow_miss.
+    // Interleaved 16-byte {pc, host}. Keep RCX = target, RDX = slot and
+    // RAX = shadow for the miss stub, even on a hit in a scrubbed slot.
+    const auto slow = a_.new_label();
     a_.and_(32, Gp::rdx, static_cast<std::int32_t>(kTableShadowSlots - 1));
-    if (pi.shadow_base < 0) {
-        // A wide switch. The key is not checked on a hit: in any shadow, a slot
-        // whose pc is the target holds that target's host entry, or the miss
-        // stub once the entry died (table_shadow.cpp), whichever table filled it.
-        const auto slow = a_.new_label();
-        a_.mov(64, Gp::rax, ctx_mem(offsetof(GuestContext, table_shadow)));
-        a_.lea(64, Gp::r9, ptr(Gp::rax, Gp::rdx, 8));
-        a_.cmp(64, Gp::rcx, ptr(Gp::r9, Gp::rdx, 8));
-        a_.jcc(Cond::ne, slow);
-        a_.jmp(ptr(Gp::r9, Gp::rdx, 8, 8));
-        const auto emit_wide_slow = [this, slow, key = plan_.wide_switches[static_cast<std::size_t>(pi.wide_switch)].table]() {
-            const auto own = a_.new_label(), miss = a_.new_label(), lookup = a_.new_label();
-            a_.bind(slow);
-            fixup_imm64(Gp::rax, key);
-            a_.cmp(64, Gp::rax, ctx_mem(offsetof(GuestContext, table_shadow_base)));
-            a_.jcc_short(Cond::e, own);
-            // Another table's shadow: as `other` below.
-            a_.alu(x64::Alu::sub, 32, ctx_mem(offsetof(GuestContext, table_shadow_retry)), 1);
-            a_.jcc_short(Cond::ne, lookup);
-            a_.mov(64, ctx_mem(offsetof(GuestContext, table_shadow_base)), Gp::rax);
-            a_.jmp_short(miss);
-            a_.bind(own);
-            a_.cmp(64, ptr(Gp::r9, Gp::rdx, 8), 1);   // kDisabledPc: colliding/disabled slot
-            a_.jcc_short(Cond::e, lookup);
-            a_.bind(miss);
-            a_.mov(64, Gp::rax, ctx_mem(offsetof(GuestContext, table_shadow)));
-            a_.jmp(ptr(Gp::rax, -8));                 // table_shadow_miss (rcx = target, rdx = slot)
-            a_.bind(lookup);
-            emit_indirect_jump();
-        };
-        if (plan_.cold_layout && !cold_) defer_cold(emit_wide_slow);
-        else emit_wide_slow();
-        return;
-    }
-    const auto other = a_.new_label(), miss = a_.new_label();
-    a_.cmp(64, Gp::r9, ctx_mem(offsetof(GuestContext, table_shadow_base)));
-    a_.jcc(Cond::ne, other);
     a_.mov(64, Gp::rax, ctx_mem(offsetof(GuestContext, table_shadow)));
-    a_.lea(64, Gp::r9, ptr(Gp::rax, Gp::rdx, 8));
-    a_.cmp(64, Gp::rcx, ptr(Gp::r9, Gp::rdx, 8));
-    a_.jcc(Cond::ne, miss);
-    a_.jmp(ptr(Gp::r9, Gp::rdx, 8, 8));
-    const auto emit_slow = [this, other, miss]() {
-        const auto lookup = a_.new_label();
-        a_.bind(miss);
-        a_.cmp(64, ptr(Gp::r9, Gp::rdx, 8), 1);   // kDisabledPc: colliding/disabled slot -> own inline lookup
-        a_.jcc_short(Cond::e, lookup);
-        a_.jmp(ptr(Gp::rax, -8));                 // table_shadow_miss (rcx = target, rdx = slot)
-        a_.bind(other);
+    a_.lea(64, Gp::r8, ptr(Gp::rax, Gp::rdx, 8));
+    a_.cmp(64, Gp::rcx, ptr(Gp::r8, Gp::rdx, 8));
+    a_.jcc(Cond::ne, slow);
+    a_.jmp(ptr(Gp::r8, Gp::rdx, 8, 8));
+    const auto emit_slow = [this, slow, &pi]() {
+        const auto own = a_.new_label(), miss = a_.new_label(), lookup = a_.new_label();
+        a_.bind(slow);
+        if (pi.shadow_base < 0) {
+            fixup_imm64(Gp::r9, plan_.wide_switches[static_cast<std::size_t>(pi.wide_switch)].table);
+        } else if (!pi.shadow_sub_stride) {
+            // After exit_pins the key is in its convention host or context.
+            const auto g = static_cast<unsigned>(pi.shadow_base);
+            const auto& conv = translator_register_convention();
+            if ((conv.guest_mask >> g) & 1u) a_.mov(64, Gp::r9, x64::gp(static_cast<unsigned>(conv.host[g])));
+            else a_.mov(64, Gp::r9, gmem(g));
+        }
+        a_.cmp(64, Gp::r9, ctx_mem(offsetof(GuestContext, table_shadow_base)));
+        a_.jcc_short(Cond::e, own);
+        // Another table: periodically switch shadows, otherwise use the lookup.
         a_.alu(x64::Alu::sub, 32, ctx_mem(offsetof(GuestContext, table_shadow_retry)), 1);
         a_.jcc_short(Cond::ne, lookup);
         a_.mov(64, ctx_mem(offsetof(GuestContext, table_shadow_base)), Gp::r9);
-        a_.mov(64, Gp::rax, ctx_mem(offsetof(GuestContext, table_shadow)));
-        a_.jmp(ptr(Gp::rax, -8));                 // the miss stub
+        a_.jmp_short(miss);
+        a_.bind(own);
+        a_.cmp(64, ptr(Gp::r8, Gp::rdx, 8), 1);   // kDisabledPc: colliding/disabled slot
+        a_.jcc_short(Cond::e, lookup);
+        a_.bind(miss);
+        a_.jmp(ptr(Gp::rax, -8));
         a_.bind(lookup);
         emit_indirect_jump();
     };
@@ -960,7 +956,7 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
         if (!restored) target = v.r;
     }
     if (d.kind == Kind::branch_reg && use_return_cache())
-        target = probe_target(plan_, d, lent_, gc_.host[d.rn]);
+        target = probe_target(plan_, pi, lent_, gc_.host[d.rn]);
     if (d.kind == Kind::ret && d.rn == 30 && plan_.cold_layout && gc_.host[30] < 0 &&
         ((plan_.evicted | (plan_.globals & static_cast<std::uint32_t>(lent_))) & (1u << 30))) {
         // exit_pins reloads LR directly into its convention register.

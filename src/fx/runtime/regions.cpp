@@ -3344,14 +3344,10 @@ namespace {
 // translated code reaches them with the convention registers live: they are
 // entered through an adapter that stores them (one per host address; map
 // lock held). Stubs in the stub area handle the convention themselves.
+// An already adapted entry maps to itself, including live-state leaves.
 auto& g_adapters = *new std::unordered_map<const void*, const void*>();
-auto& g_adapter_code = *new std::unordered_set<const void*>();
 
-const void* host_entry_adapter(const void* host) {
-    const auto address = reinterpret_cast<std::uint64_t>(host);
-    const auto stubs = reinterpret_cast<std::uint64_t>(arena_base());
-    if (address - stubs < kStubAreaSize || g_adapter_code.count(host)) return host;
-    if (const auto it = g_adapters.find(host); it != g_adapters.end()) return it->second;
+std::vector<std::uint8_t> adapter_prefix() {
     x64::Assembler a(96);
     // Reset host rsp and hardware RSB before entering host callbacks / ABI
     // thunks so Win64 SEH unwind info (rsp == ctx->host_rsp) stays exact.
@@ -3359,21 +3355,29 @@ const void* host_entry_adapter(const void* host) {
     a.mov(32, x64::ptr(x64::Gp::r15, ctx_disp(offsetof(GuestContext, hw_rsb_free))),
           static_cast<std::int32_t>(kHwRsbEntries));
     store_globals(a);
-    // Both the adapter and the thunk (or trampoline for an external
-    // entry) live in this arena. Resolve the jump before publication.
+    a.db(0xe9);
+    a.finalize();
+    return std::move(a.bytes());
+}
+
+const void* host_entry_adapter(const void* host) {
+    const auto address = reinterpret_cast<std::uint64_t>(host);
+    const auto stubs = reinterpret_cast<std::uint64_t>(arena_base());
+    if (address - stubs < kStubAreaSize) return host;
+    if (const auto it = g_adapters.find(host); it != g_adapters.end()) return it->second;
+    // The register convention is fixed for the process. Every adapter
+    // differs only in the final rel32, even when binding hundreds of imports.
+    static const auto& prefix = *new std::vector<std::uint8_t>(adapter_prefix());
     static_assert(kArenaReserve <= INT32_MAX);
     assert(in_arena(address));
-    a.db(0xe9);
-    const auto displacement = a.size();
-    a.dd(0);
-    a.finalize();
-    auto* code = static_cast<std::uint8_t*>(arena_allocate(a.size(), 16));
-    std::memcpy(code, a.data(), a.size());
+    const auto size = prefix.size() + sizeof(std::int32_t);
+    auto* code = static_cast<std::uint8_t*>(arena_allocate(size, 16));
+    std::memcpy(code, prefix.data(), prefix.size());
     const auto rel = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(host) -
-                                              reinterpret_cast<std::intptr_t>(code + a.size()));
-    std::memcpy(code + displacement, &rel, sizeof(rel));
+                                                reinterpret_cast<std::intptr_t>(code + size));
+    std::memcpy(code + prefix.size(), &rel, sizeof(rel));
     g_adapters.emplace(host, code);
-    g_adapter_code.insert(code);
+    g_adapters.emplace(code, code);
     return code;
 }
 } // namespace
@@ -3779,7 +3783,7 @@ void install_leaf_code(std::uint64_t guest_pc, x64::Assembler& a) {
     host::vm::flush_instruction_cache(code, a.size());
     {
         rt::ExclusiveLock lock(rt::g.map);
-        rt::g_adapter_code.insert(code);   // live-state code: no adapter
+        rt::g_adapters.emplace(code, code);   // live-state code: no adapter
     }
     rt::install_host_entry(guest_pc, code);
 }

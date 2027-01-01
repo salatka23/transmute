@@ -2413,6 +2413,33 @@ FX_TEST(table_shadow_parallel_switches_scrub_both_tables) {
     FX_CHECK_EQ(errors.load(), 0u);
 }
 
+FX_TEST(table_shadow_retarget_shared_handler_after_scrub_and_node_reuse) {
+    init();
+    LinkedPair pair;
+    const void* first = rt::translate_and_install(pair.pa);
+    const void* second = rt::translate_and_install(pair.pb);
+    FX_REQUIRE(first && second && first != second);
+    GuestContext ctx{};
+    rt::table_shadow_init_context(ctx);
+    ctx.table_shadow_base = 0x700012340ull;
+    constexpr std::size_t count = 4096;
+    const auto miss = reinterpret_cast<std::uintptr_t>(rt::g_stubs.table_shadow_miss);
+    for (std::size_t i = 0; i < count; ++i) rt::table_shadow_miss(ctx, i, pair.pa);
+    // Replace from the tail of the shared handler's registration list.
+    for (std::size_t i = 0; i < count; i += 2) rt::table_shadow_miss(ctx, i, pair.pb);
+    rt::table_shadow_scrub(first);
+    for (std::size_t i = 0; i < count; ++i)
+        FX_CHECK_EQ(ctx.table_shadow[2 * i + 1], i % 2 ? miss : reinterpret_cast<std::uintptr_t>(second));
+    // Reverse the order so a scrubbed node is likely reused for another slot.
+    for (std::size_t i = count; i-- > 0;) rt::table_shadow_miss(ctx, i, pair.pa);
+    rt::table_shadow_scrub(second);
+    for (std::size_t i = 0; i < count; ++i)
+        FX_CHECK_EQ(ctx.table_shadow[2 * i + 1], reinterpret_cast<std::uintptr_t>(first));
+    rt::table_shadow_scrub(first);
+    for (std::size_t i = 0; i < count; ++i) FX_CHECK_EQ(ctx.table_shadow[2 * i + 1], miss);
+    rt::table_shadow_destroy_context(ctx);
+}
+
 FX_TEST(table_shadow_wide_switch_1024_entries_fill_scrub_and_destroy) {
     init();
     constexpr std::size_t kHandlers = 64;

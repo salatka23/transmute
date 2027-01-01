@@ -365,9 +365,8 @@ private:
     // Slot aliases: MOV from a register that is only in its context slot.
     // vslot_alias_[a] = s: V`a`'s value is slot s's content (a's own slot is
     // older). They need no register at all, and a copy back (s's value
-    // returning to s) costs nothing. Before a fault they move to spare XMMs
-    // or their own slots. Helpers, exits and writes to slot s materialize
-    // any remaining copies.
+    // returning to s) costs nothing. Fault maps name the slot of each
+    // (fault_map_slot). Helpers, exits and writes to slot s materialize them.
     std::int8_t vslot_alias_[32];
     unsigned slot_alias_count_{};
     void slot_alias_materialize(unsigned guest);

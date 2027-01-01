@@ -40,19 +40,18 @@ std::vector<std::basic_string<Char>> parse_command_line(const Char* p) {
     std::vector<std::basic_string<Char>> args;
     if (p == nullptr) return args;
     // Program name: quotes toggle and are dropped, no escapes.
-    std::basic_string<Char> current;
+    auto& program = args.emplace_back();
     bool in_quotes = false;
     while (*p != 0 && (in_quotes || (*p != ' ' && *p != '\t'))) {
         if (*p == '"') in_quotes = !in_quotes;
-        else current.push_back(*p);
+        else program.push_back(*p);
         ++p;
     }
-    args.push_back(current);
     in_quotes = false;
     for (;;) {
         while (*p == ' ' || *p == '\t') ++p;
         if (*p == 0) break;
-        current.clear();
+        auto& current = args.emplace_back();
         for (;;) {
             bool copy = true;
             unsigned backslashes = 0;
@@ -64,12 +63,11 @@ std::vector<std::basic_string<Char>> parse_command_line(const Char* p) {
                 }
                 backslashes /= 2;
             }
-            current.append(backslashes, static_cast<Char>('\\'));
+            if (backslashes) current.append(backslashes, static_cast<Char>('\\'));
             if (*p == 0 || (!in_quotes && (*p == ' ' || *p == '\t'))) break;
             if (copy) current.push_back(*p);
             ++p;
         }
-        args.push_back(current);
     }
     return args;
 }

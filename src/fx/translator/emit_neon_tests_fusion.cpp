@@ -316,6 +316,7 @@ bool check_facts(const GuestContext& start, std::span<const std::uint32_t> words
         }
         as.add(64, x64::Gp::rsp, 40);
         as.ret();
+        for (auto& fn : ctx.cold) fn();
         as.finalize();
         GuestContext actual = start;
         testing::Snippet(as.bytes()).run(actual);
@@ -352,6 +353,94 @@ constexpr std::uint32_t orr_16b(unsigned d, unsigned n, unsigned m) { return 0x4
 constexpr std::uint32_t bic_16b(unsigned d, unsigned n, unsigned m) { return 0x4e601c00u | (m << 16) | (n << 5) | d; }
 
 } // namespace
+
+FX_TEST(neon_unsigned_compare_no_pool_and_aliases) {
+    KnobGuard guard;
+    for (unsigned size : {0u, 1u, 2u})
+        for (unsigned q : {0u, 1u})
+            for (unsigned base : {0x2e203400u, 0x2e203c00u}) {
+                const auto cmp = base | (q << 30) | (size << 22) | (2u << 16) | (1u << 5);
+                for (int level : levels()) {
+                    // The inline form appends a jump and data for every pool reference.
+                    FX_CHECK(emit_bytes(emit_neon, cmp, level, false) == emit_bytes(emit_neon, cmp, level, true));
+                }
+                auto c = special_context(217 + size, size);
+                c.v[1][0] = 0xff807f0000000000ull;
+                c.v[2][0] = 0x7f80ff0000000000ull;
+                c.v[1][1] = 0x80000000ffffffffull;
+                c.v[2][1] = 0x7fffffffffffffffull;
+                for (unsigned d : {0u, 1u, 2u}) {
+                    FX_REQUIRE(check(emit_neon, c, cmp | d, "unsigned compare alias") == Outcome::ok);
+                    FX_REQUIRE(check(emit_neon, c, (cmp ^ (3u << 16)) | d, "unsigned compare self") == Outcome::ok);
+                }
+            }
+}
+
+FX_TEST(neon_fusion_unsigned_select) {
+    KnobGuard guard;
+    neon::neon_set_knobs_for_testing(0);
+    for (unsigned size : {0u, 1u, 2u})
+        for (unsigned width : {0u, 1u << 30})
+            for (unsigned base : {0x2e223420u, 0x2e223c20u}) {
+                const auto cmp = base | width | (size << 22);   // V0 = V1 >[=] V2
+                auto c = special_context(999 + size, size);
+                c.v[1][0] = 0x80000000ffffffffull;
+                c.v[2][0] = 0x7fffffffffffffffull;
+                for (auto use : {0x2e641c60u, 0x2e621c20u, 0x2e611c40u,   // BSL, MAX, MIN
+                                 0x0e231c00u, 0x0e201c60u, 0x0e601c60u,   // AND both orders, BIC
+                                 0x2ea01c64u, 0x2ee01c64u, 0x0e201c63u, 0x0e601c63u}) {   // BIT, BIF, in-place AND/BIC
+                    const std::uint32_t pair[]{cmp, use | width};
+                    const bool overwrite = (use & 31u) == 0;
+                    if (overwrite) FX_REQUIRE(check_sequence(emit_neon, c, pair, "unsigned mask alias"));
+                    else FX_CHECK_EQ(consumed(pair), 1u);   // live V0
+                    FX_REQUIRE(check_facts(c, pair, {.dead = overwrite ? 0u : 1u, .keeps_flags = true}, "unsigned select"));
+                }
+            }
+    for (auto use : {0x2e641c60u, 0x6e641c00u, 0x6e601c60u, 0x6ea01c60u, 0x4e201c00u, 0x4e631c00u})
+        FX_CHECK_EQ(consumed(std::array{0x6ea23420u, use}), 1u);   // different Q, mask reused as data
+    FX_CHECK_EQ(consumed(std::array{0x6ee23420u, 0x6e641c60u}), 1u);   // .2D
+    neon::neon_set_knobs_for_testing(neon::neon_no_mask_fusion);
+    FX_CHECK_EQ(consumed(std::array{0x6ea23420u, 0x6e641c60u}), 1u);
+}
+
+FX_TEST(neon_fusion_cmhi_movemask) {
+    KnobGuard guard;
+    neon::neon_set_knobs_for_testing(0);
+    const std::uint32_t cmp = 0x6ea43462u;   // CMHI V2.4S, V3.4S, V4.4S
+    for (unsigned mask = 0; mask < 16; ++mask) {
+        auto c = special_context(170 + mask, 2);
+        for (unsigned i = 0; i < 4; ++i) {
+            set_lane(c, 0, i, 1);
+            set_lane(c, 1, i, i);
+            set_lane(c, 3, i, (mask >> i) & 1u ? 0x80000000u : 7u);
+            set_lane(c, 4, i, 7u);
+        }
+        for (auto op : {and_16b(2, 2, 0), bic_16b(2, 0, 2), 0x6f210442u}) {
+            const std::uint32_t words[]{cmp, op, ushl_4s(2, 2, 1), addv_4s(2, 2), fmov_ws(8, 2)};
+            for (bool live : {false, true})
+                FX_REQUIRE(check_facts(c, words, {.values = true, .flags_live = live, .keeps_flags = live}, "CMHI movemask"));
+            // Mismatched shift counts and non-unit weights must still use
+            // the right polarity in both the AND/BIC and USHR cold paths.
+            auto miss = c;
+            miss.vspill[0][0] = 0x10001;
+            set_lane(miss, 0, 2, 7);
+            set_lane(miss, 1, 0, 3);
+            FX_REQUIRE(check_facts(miss, words, {.flags_live = false, .guarded = true}, "CMHI guard miss", true));
+        }
+        const std::uint32_t weighted[]{cmp, and_16b(2, 2, 0), addv_4s(2, 2), fmov_ws(8, 2)};
+        for (unsigned i = 0; i < 4; ++i) set_lane(c, 0, i, 1u << i);
+        FX_REQUIRE(check_facts(c, weighted, {.values = true, .keeps_flags = true}, "CMHI weighted"));
+        set_lane(c, 0, 0, 0x1234);
+        c.vspill[0][0] = 0x10000;
+        FX_REQUIRE(check_facts(c, weighted, {.flags_live = false, .guarded = true}, "CMHI weighted miss", true));
+    }
+    // The mask cannot serve as its own weight or shift counts. If a
+    // different register receives the sum, a live mask is still observable.
+    for (const auto& words : {std::array{cmp, and_16b(2, 2, 2), ushl_4s(2, 2, 1), addv_4s(2, 2)},
+                              std::array{cmp, and_16b(5, 2, 0), ushl_4s(2, 5, 2), addv_4s(2, 2)},
+                              std::array{cmp, and_16b(5, 2, 0), ushl_4s(5, 5, 1), addv_4s(5, 5)}})
+        FX_CHECK_EQ(consumed_with(words, {.guarded = true}), 1u);
+}
 
 // Exercise the check and its consumer together for every mismatch mask.
 FX_TEST(neon_fusion_movemask_single_flag_all_lanes) {

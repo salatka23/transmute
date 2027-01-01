@@ -7,6 +7,8 @@
 // returns, links, unlinked exits and lookups while evicting convention
 // registers, plus the exact guest state at a fault in a region that evicted
 // them.
+#include "fx/host/fault.hpp"
+#include "fx/host/vm.hpp"
 #include "fx/testing/harness.hpp"
 #include "fx/testing/test.hpp"
 #include "fx/translator/core_decode.hpp"
@@ -16,8 +18,6 @@
 #include "fx/translator/region_emitter.hpp"
 #include "fx/translator/region_plan.hpp"
 #include "fx/translator/translator.hpp"
-
-#include <windows.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -323,12 +323,11 @@ struct {
     const void* resume{};
 } g_cf;
 
-LONG CALLBACK convention_fault_handler(EXCEPTION_POINTERS* info) {
-    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !g_cf.region) return EXCEPTION_CONTINUE_SEARCH;
-    const auto rip = static_cast<std::uintptr_t>(info->ContextRecord->Rip);
-    if (rip < g_cf.host || rip >= g_cf.host + g_cf.region->code.size()) return EXCEPTION_CONTINUE_SEARCH;
+host::FaultAction convention_fault_handler(host::FaultRecord& record, host::CpuContext& c) {
+    if (record.code != host::kFaultAccessViolation || !g_cf.region) return host::FaultAction::pass;
+    const auto rip = static_cast<std::uintptr_t>(host::rip(c));
+    if (rip < g_cf.host || rip >= g_cf.host + g_cf.region->code.size()) return host::FaultAction::pass;
     const auto off = static_cast<std::uint32_t>(rip - g_cf.host);
-    const DWORD64* regs = &info->ContextRecord->Rax;
     for (const auto& f : g_cf.region->faults) {
         if (off < f.host_begin || off >= f.host_end) continue;
         g_cf.hit = true;
@@ -336,18 +335,20 @@ LONG CALLBACK convention_fault_handler(EXCEPTION_POINTERS* info) {
         for_each_fault_register(g_cf.region->pins, f, g_cf.region->fault_maps, g_cf.region->fault_map_regs,
                                 [&](unsigned guest, unsigned host, bool vector) {
                                     if (vector) return;
-                                    g_cf.values[guest & 31] = regs[host & 15];
+                                    g_cf.values[guest & 31] = host::gpr(c, host);
                                     g_cf.in_host |= 1u << (guest & 31);
                                 });
     }
-    info->ContextRecord->Rip = reinterpret_cast<DWORD64>(g_cf.resume);
-    return EXCEPTION_CONTINUE_EXECUTION;
+    host::rip(c) = reinterpret_cast<std::uint64_t>(g_cf.resume);
+    return host::FaultAction::resume;
 }
 } // namespace
 
 static void check_convention_fault(DiffRunner& r, const std::vector<std::uint32_t>& w, std::size_t fault_at) {
     using namespace a64;
-    auto* guard = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS));
+    static const bool installed = host::install_fault_handler(convention_fault_handler);
+    FX_REQUIRE(installed);
+    auto* guard = static_cast<std::uint8_t*>(host::vm::allocate(nullptr, 4096, host::vm::kNoAccess));
     FX_REQUIRE(guard);
     auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(r.program_base()));
     std::memcpy(program, w.data(), w.size() * 4);
@@ -364,12 +365,10 @@ static void check_convention_fault(DiffRunner& r, const std::vector<std::uint32_
     g_cf.region = &r.machine.regions.back();
     g_cf.host = reinterpret_cast<std::uintptr_t>(host) - g_cf.region->entries[0].offset;
     g_cf.resume = ctx.stub_dispatch_exit;   // exit_reason 0: stores nothing (see TestMachine)
-    auto* handler = AddVectoredExceptionHandler(1, convention_fault_handler);
     ctx.pc = r.program_base();
     ctx.exit_reason = 0;
     r.machine.enter(ctx, host);
-    RemoveVectoredExceptionHandler(handler);
-    VirtualFree(guard, 0, MEM_RELEASE);
+    host::vm::release(guard);
     FX_REQUIRE(g_cf.hit);
     FX_CHECK_EQ(g_cf.guest_pc, r.program_base() + 4 * fault_at);
     auto expect = initial;
@@ -385,6 +384,49 @@ static void check_convention_fault(DiffRunner& r, const std::vector<std::uint32_
                                                static_cast<unsigned long long>(value), static_cast<unsigned long long>(expect.x[g]));
         FX_CHECK_EQ(value, expect.x[g]);
     }
+}
+
+// A fault map's slot entries name the slots as the fault left them: every
+// one is read before any register is stored, whatever the order of the map.
+FX_TEST(convention_recover_slot_copies) {
+    GuestContext initial{};
+    std::uint64_t gpr[16]{}, xmm[16][2]{};
+    for (unsigned i = 0; i < 32; ++i) {
+        initial.x[i] = 0x1000 + i;
+        initial.v[i][0] = 0x2000 + i;
+        initial.v[i][1] = 0x3000 + i;
+    }
+    for (unsigned h = 0; h < 16; ++h) gpr[h] = xmm[h][0] = xmm[h][1] = 0x4000 + h;
+    const std::vector<PinnedRegister> pins{{19, 6, false}, {20, 7, false}, {8, 9, true}};
+    std::vector<PinnedRegister> map{
+        {1, fault_map_slot(2), false}, {2, fault_map_slot(1), false},     // swapped slots
+        {3, fault_map_slot(4), false}, {4, 10, false},                    // the source's newer value is in r10
+        {5, fault_map_slot(3), false},                                    // chained: slot 3, not X3's value
+        {6, fault_map_slot(19), false},                                   // a pin's slot, not the pin
+        {20, fault_map_slot(31), false},                                  // overrides a pin
+        {19, kFaultMapContext, false},
+        {1, fault_map_slot(2), true}, {2, fault_map_slot(1), true},       // the same numbers, other file
+        {31, fault_map_slot(8), true}, {7, 11, true},
+    };
+    auto expect = initial;
+    for (const auto [d, s] : {std::pair{1, 2}, {2, 1}, {3, 4}, {5, 3}, {6, 19}, {20, 31}}) expect.x[d] = initial.x[s];
+    expect.x[4] = gpr[10];
+    for (const auto [d, s] : {std::pair{1, 2}, {2, 1}, {31, 8}}) std::memcpy(expect.v[d], initial.v[s], 16);
+    std::memcpy(expect.v[7], xmm[11], 16);
+    std::memcpy(expect.v[8], xmm[9], 16);
+    FaultSite site{};
+    site.map = 1;
+    for (unsigned k = 0; k < map.size(); ++k) {
+        auto ctx = initial;
+        recover_fault_registers(ctx, pins, site, {{0, static_cast<std::uint32_t>(map.size())}}, map,
+                                [&](unsigned h) { return gpr[h]; }, [&](unsigned h) { return xmm[h]; });
+        FX_CHECK(testing::compare_contexts(expect, ctx, "map rotated by " + std::to_string(k)));
+        map.push_back(map.front());
+        map.erase(map.begin());
+    }
+    // A caller that only knows host registers is never given a slot as one.
+    for_each_fault_register(pins, site, {{0, static_cast<std::uint32_t>(map.size())}}, map,
+                            [&](unsigned, unsigned h, bool) { FX_CHECK(h < 16); });
 }
 
 // A region that evicts convention registers and writes x19 / x29 in a loop.

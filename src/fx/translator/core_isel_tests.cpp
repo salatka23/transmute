@@ -4179,3 +4179,272 @@ FX_TEST(core_wave12_smaddl_lea_fold_bfi_rbit_and_decode) {
     FX_CHECK(core::decode(0xf9800000u, 0x1000, di) && di.kind == core::Kind::nop &&
              di.mem == core::MemOp::prefetch);                                            // PRFM
 }
+
+FX_TEST(core_isel_wave13_round3) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved_opt = r.machine.options.optimize;
+    const auto kill = [](unsigned reg) { return movw(true, 2, 0, 0, reg); };
+    const auto kill_flags = add_shift(true, true, true, 0, 31, 0, 31, 31);   // cmp xzr, xzr
+
+    // 1. Differential suite covering every Wave 13 Round 3 scalar & load/store ISel cut:
+    //    - ADD/SUB #imm & reg feeding sign-bit TBZ/TBNZ (#31/#63), directly and across plain STR,
+    //      with both dead flags and live exit-only flags (plus negative with live in-region reader)
+    //    - ADDS/SUBS followed by TST (verifying logic_flags_inst_ is NOT set on non-TBZ consumers)
+    //    - LDR + ADD/SUB_EXT (MSVC stack-cookie `LDR X17, [X17]; SUB X17, SP, X17`, 32/64 ADD/SUB)
+    //    - LDR + CSEL (`cmovcc reg, [mem]`, 32/64, live host flags & ctx flags, other==XZR & in-place)
+    //    - Consecutive disp32 STR/STP WZR/XZR coalescing (same base & different base, mixed widths)
+    //    - MOVZ/MOVN + CSEL/CSINC/CSINV/CSNEG, CMN, and one_page SP-relative STP
+    //    - BFI top-bits pos in 1..3 (and + lea), bitfield ZF/SF forwarding to CBZ/TBZ
+    //    - SMADDL/SMSUBL with live host flags (BMI2 MULX preserving flags across negative 32-bit inputs)
+    //    - CSETM inverted CF polarity (`cmc; sbb`)
+    const std::vector<std::uint32_t> prog = {
+        // 1a. SUB #imm + sign-bit TBNZ #31 / TBZ #63 (dead flags & across plain STR):
+        add_imm(false, true, false, 19, 19, 1),              // sub w19, w19, #1
+        tbz(true, 31, 2, 19),                                // tbnz w19, #31, +2
+        add_imm(true, false, false, 0, 0, 3),
+        add_imm(true, true, false, 20, 20, 1),               // sub x20, x20, #1
+        ldst_uimm(3, 0, 0, 16, 20),                          // str x20, [x16]
+        tbz(false, 63, 2, 20),                               // tbz x20, #63, +2
+        add_imm(true, false, false, 0, 0, 5),
+        // 1b. Live in-region flag reader MUST survive ADD/SUB + TBNZ (negative test for early materialize):
+        add_shift(true, true, true, 0, 2, 0, 1, 31),         // cmp x1, x2 (live!)
+        add_imm(false, true, false, 21, 21, 1),              // sub w21, w21, #1
+        tbz(true, 31, 2, 21),                                // tbnz w21, #31, +2
+        add_imm(true, false, false, 0, 0, 7),
+        csel(true, false, 2, 11, 0, 1, 22),                  // lt (observes cmp x1, x2!)
+        // 1c. ADDS followed by TST Xd, Xd (CF/OF from ADDS must NOT leak as logic_flags_inst_!):
+        add_imm(false, false, true, 23, 23, 1),              // adds w23, w23, #1 (sets CF/OF on overflow!)
+        logic_shift(false, 3, 0, false, 23, 0, 23, 31),      // tst w23, w23 (clears CF/OF!)
+        csel(true, false, 2, 2, 0, 1, 24),                   // hs (C must be 0!)
+        csel(true, false, 2, 6, 0, 1, 25),                   // vs (V must be 0!)
+        // 1d. ADD reg + CBZ/TBNZ #31:
+        add_shift(false, false, false, 0, 5, 0, 23, 23),     // add w23, w23, w5
+        tbz(true, 31, 2, 23),                                // tbnz w23, #31, +2
+        add_imm(true, false, false, 0, 0, 11),
+        // 1e. LDR + ADD/SUB_EXT (MSVC stack cookie + SP add + 32-bit uxtw):
+        ldst_uimm(3, 1, 1, 16, 17),                          // ldr x17, [x16, #8]
+        add_ext(true, true, false, 17, 3, 0, 31, 17),        // sub x17, sp, x17
+        ldst_uimm(3, 1, 1, 16, 8),                           // ldr x8, [x16, #8]
+        add_ext(true, false, false, 8, 3, 0, 31, 9),         // add x9, sp, x8
+        kill(8),
+        ldst_uimm(2, 1, 4, 16, 8),                           // ldr w8, [x16, #16]
+        add_ext(false, true, false, 8, 2, 0, 5, 5),          // sub w5, w5, w8, uxtw (in-place!)
+        kill(8),
+        // 1f. LDR + CSEL (live host flags & ctx flags, 32/64, in-place & distinct, other==XZR):
+        add_shift(true, true, true, 0, 2, 0, 1, 31),         // cmp x1, x2
+        ldst_uimm(3, 1, 3, 16, 8),                           // ldr x8, [x16, #24]
+        csel(true, false, 8, 0, 0, 19, 19),                  // csel x19, x19, x8, eq (in-place pinned!)
+        kill(8),
+        ldst_uimm(2, 1, 4, 16, 8),                           // ldr w8, [x16, #16]
+        csel(false, false, 31, 11, 0, 8, 10),                // csel w10, w8, wzr, lt (other == WZR!)
+        kill(8),
+        // 1g. Consecutive disp32 STR/STP WZR/XZR coalescing (mixed widths):
+        ldst_uimm(3, 0, 0x20, 16, 31),                       // str xzr, [x16, #0x100]
+        ldst_uimm(0, 0, 0x108, 16, 31),                      // strb wzr, [x16, #0x108]
+        ldst_uimm(1, 0, 0x85, 16, 31),                       // strh wzr, [x16, #0x10a]
+        ldst_uimm(2, 0, 0x43, 16, 31),                       // str wzr, [x16, #0x10c]
+        ldst_pair(2, 2, false, 0x22, 31, 16, 31),            // stp xzr, xzr, [x16, #0x110]
+        // 1h. MOVZ/MOVN + CSEL/CSINC/CSINV/CSNEG & CMN:
+        add_shift(true, true, true, 0, 2, 0, 1, 31),         // cmp x1, x2
+        movw(false, 2, 0, 42, 8),
+        csel(false, false, 8, 1, 0, 10, 11),                 // csel w11, w10, #42, ne
+        movw(false, 2, 0, 99, 8),
+        csel(false, false, 8, 12, 1, 10, 12),                // csinc w12, w10, #99, gt (-> 100)
+        movw(true, 2, 0, 7, 8),
+        csel(true, true, 8, 10, 0, 19, 13),                  // csinv x13, x19, #7, ge (-> ~7)
+        movw(true, 2, 0, 13, 8),
+        csel(true, true, 8, 13, 1, 19, 14),                  // csneg x14, x19, #13, le (-> -13)
+        movw(true, 2, 0, 55, 8),
+        csel(true, false, 19, 0, 0, 8, 15),                  // csel x15, #55, x19, eq (rn == imm!)
+        kill(8),
+        movw(false, 2, 0, 5, 8),
+        add_shift(false, false, true, 0, 8, 0, 5, 31),       // cmn w5, #5
+        csel(false, false, 2, 0, 0, 1, 26),                  // eq
+        kill(8),
+        // 1i. MOVZ/MOVN + one_page SP-relative STP:
+        add_imm(true, true, false, 31, 31, 32),              // sub sp, sp, #32
+        movw(true, 2, 0, 0x1234, 8),
+        ldst_pair(2, 2, false, 0, 8, 31, 19),                // stp x19, x8, [sp, #0]
+        movw(true, 0, 0, 0, 8),                              // mov x8, #-1
+        ldst_pair(2, 2, false, 2, 8, 31, 8),                 // stp x8, x8, [sp, #16]
+        kill(8),
+        ldst_pair(2, 2, true, 0, 28, 31, 27),                // ldp x27, x28, [sp, #0]
+        ldst_pair(2, 2, true, 2, 3, 31, 2),                  // ldp x2, x3, [sp, #16]
+        add_imm(true, false, false, 31, 31, 32),             // add sp, sp, #32
+        // 1j. BFI top-bits pos in 1..3 (32 & 64, distinct & self):
+        bitfield(false, 1, 30, 29, 5, 27),                   // bfi w27, w5, #2, #30 (pos=2, len=30)
+        bitfield(true, 1, 61, 60, 19, 28),                   // bfi x28, x19, #3, #61 (pos=3, len=61)
+        bitfield(false, 1, 31, 30, 27, 27),                  // bfi w27, w27, #1, #31 (rn==rd!)
+        // 1k. Bitfield UBFX/SBFX/UBFIZ + CBZ/CBNZ/TBNZ #31:
+        bitfield(false, 2, 4, 15, 27, 8),                    // ubfx w8, w27, #4, #12
+        cbz(false, false, 2, 8),                             // cbz w8, +2
+        add_imm(true, false, false, 0, 0, 13),
+        bitfield(false, 0, 4, 15, 27, 8),                    // sbfx w8, w27, #4, #12
+        tbz(true, 31, 2, 8),                                 // tbnz w8, #31, +2
+        add_imm(true, false, false, 0, 0, 17),
+        // 1l. SMADDL/SMSUBL with live host flags (BMI2 MULX preserving flags):
+        add_shift(true, true, true, 0, 2, 0, 1, 31),         // cmp x1, x2 (live!)
+        dp3(true, 1, false, 6, 19, 4, 29),                   // smaddl x29, w4, w6, x19
+        dp3(true, 1, true, 6, 20, 4, 7),                     // smsubl x7, w4, w6, x20
+        csel(true, false, 2, 11, 0, 1, 8),                   // lt (observes cmp x1, x2!)
+        // 1m. CSETM inverted CF polarity (HS after SUBS, LO after ADDS):
+        add_shift(true, true, true, 0, 2, 0, 1, 31),         // cmp x1, x2
+        csel(true, true, 31, 3, 0, 31, 4),                   // csetm x4, hs (cond=LO -> inverted CF!)
+        add_shift(false, false, true, 0, 5, 0, 23, 31),      // cmn w23, w5
+        csel(false, true, 31, 2, 0, 31, 6),                  // csetm w6, lo (cond=HS -> inverted CF!)
+        kill_flags,
+        nop(),
+    };
+
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        auto* mem = reinterpret_cast<std::uint8_t*>(r.data_base());
+        std::memset(mem + 0x100, 0xaa, 0x40);
+        for (unsigned i = 0; i < 8; ++i) {
+            const std::uint64_t q1 = 0x1122334455667788ULL ^ (std::uint64_t{i} * 0x0101010101010101ULL);
+            const std::uint32_t w1 = 0x80000000u ^ (i * 0x1234567u);
+            const std::uint64_t q2 = 0xfedcba9876543210ULL + i;
+            std::memcpy(mem + 8, &q1, 8);
+            std::memcpy(mem + 16, &w1, 4);
+            std::memcpy(mem + 24, &q2, 8);
+            auto ctx = r.context(0x1a000 + static_cast<unsigned>(opt) * 16 + i);
+            ctx.x[1] = i < 4 ? i : 10u - i;
+            ctx.x[2] = 3;
+            ctx.x[4] = (i & 1) ? 0x80000000ULL : ((i & 2) ? 0xffffffffULL : 0x12345ULL);   // signed 32-bit edge values!
+            ctx.x[5] = (i & 1) ? 0xfffffffbULL : i;                                         // tests cmn w5, #5 == 0 too!
+            ctx.x[6] = (i & 2) ? 0xfffffff0ULL : 0xf0ULL;
+            ctx.x[16] = r.data_base();
+            ctx.x[19] = i == 0 ? 0ULL : (i == 1 ? 0x80000000ULL : 1ULL);
+            ctx.x[20] = i == 0 ? 0ULL : (i == 1 ? 0x8000000000000000ULL : 1ULL);
+            ctx.x[21] = i == 0 ? 0ULL : 2ULL;
+            ctx.x[23] = (i & 1) ? 0x7fffffffULL : 0xffffffffULL;                           // triggers ADDS overflow/carry!
+            FX_CHECK(r.run(prog, ctx, "wave13 round3 opt=" + std::to_string(opt) + " i=" + std::to_string(i)));
+        }
+    }
+    r.machine.options.optimize = saved_opt;
+
+    // 2. Exact VEH fault reconstruction for every new faulting Round 3 cut:
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        // 2a. LDR + SUB_EXT SP (MSVC stack cookie) fault (ldr at word 1, folded=false => fault_word=0):
+        check_fold_fault(
+            {add_shift(true, true, true, 0, 2, 0, 1, 31),
+             ldst_uimm(3, 1, 0, 9, 17), add_ext(true, true, false, 17, 3, 0, 31, 17),
+             csel(true, false, 2, 11, 0, 1, 20)},
+            0, "wave13 ldr+sub_ext sp fault", false, 0, 0, 0, 0);
+        // 2b. LDR + CSEL fault BOTH when cond is TRUE (x1==x1) and FALSE (x1!=x1) (ldr at word 3 => fault_word=2):
+        check_fold_fault(
+            {add_imm(true, false, false, 20, 20, 1), add_imm(true, false, false, 20, 20, 1),
+             add_shift(true, true, true, 0, 1, 0, 1, 31),    // cmp x1, x1 (EQ = true)
+             ldst_uimm(3, 1, 0, 9, 8), csel(true, false, 8, 0, 0, 20, 20), kill(8)},
+            2, "wave13 ldr+csel cond-true fault", false, 0, 0, 0, 0);
+        check_fold_fault(
+            {add_imm(true, false, false, 20, 20, 1), add_imm(true, false, false, 20, 20, 1),
+             add_shift(true, true, true, 0, 1, 0, 1, 31),    // cmp x1, x1 (NE = false -> selects load!)
+             ldst_uimm(3, 1, 0, 9, 8), csel(true, false, 8, 1, 0, 20, 20), kill(8)},
+            2, "wave13 ldr+csel cond-false fault", false, 0, 0, 0, 0);
+        // 2c. Consecutive disp32 STR XZR coalescing: 1st store faults at page+0 (word 0),
+        //     and when 1st store succeeds at page+4088 and 2nd faults at page+4096, 1st store
+        //     committed zeros and guest_pc is exact word 1!
+        check_fold_fault(
+            {ldst_uimm(3, 0, 0x20, 9, 31), ldst_uimm(3, 0, 0x21, 9, 31), nop()},
+            0, "wave13 consec str xzr 1st-store fault", true, 0, 0, 0, 0x100);
+        {
+            auto* page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            FX_REQUIRE(page != nullptr);
+            std::memset(page, 0x5a, 8192);
+            DWORD old = 0;
+            FX_REQUIRE(VirtualProtect(page + 4096, 4096, PAGE_NOACCESS, &old));
+            const std::vector<std::uint32_t> zprog = {
+                ldst_uimm(3, 0, 0x20, 9, 31),                // 0: str xzr, [x9, #0x100] -> page+4088 (succeeds)
+                ldst_uimm(3, 0, 0x21, 9, 31),                // 1: str xzr, [x9, #0x108] -> page+4096 (faults!)
+                nop(),
+            };
+            auto* program = reinterpret_cast<std::uint32_t*>(r.program_base());
+            for (std::size_t i = 0; i < zprog.size(); ++i) program[i] = zprog[i];
+            program[zprog.size()] = a64::brk(0xdead);
+            const BufferCode code(r.code_base(), r.program_base() + (zprog.size() + 1) * 4);
+            auto ctx = r.context(55900 + static_cast<unsigned>(opt));
+            ctx.x[9] = reinterpret_cast<std::uint64_t>(page) + (4096 - 0x108);
+            r.machine.reset();
+            r.machine.prepare(ctx);
+            const auto* host = r.machine.entry_for(r.program_base(), code);
+            FX_REQUIRE(host != nullptr);
+            g_ff = {};
+            g_ff.region = &r.machine.regions.back();
+            g_ff.host = reinterpret_cast<std::uintptr_t>(host) - r.machine.regions.back().entries[0].offset;
+            g_ff.resume = ctx.stub_dispatch_exit;
+            auto* handler = AddVectoredExceptionHandler(1, fold_fault_handler);
+            ctx.pc = r.program_base();
+            r.machine.enter(ctx, host);
+            RemoveVectoredExceptionHandler(handler);
+            FX_REQUIRE(g_ff.hit);
+            FX_CHECK_EQ(g_ff.guest_pc, r.program_base() + 4);
+            FX_CHECK_EQ(g_ff.address, reinterpret_cast<std::uintptr_t>(page + 4096));
+            std::uint64_t written = 1;
+            std::memcpy(&written, page + 4088, 8);
+            FX_CHECK_EQ(written, 0ULL);                      // 1st store committed before 2nd faulted!
+            FX_REQUIRE(VirtualProtect(page + 4096, 4096, PAGE_READWRITE, &old));
+            ctx.pc = g_ff.guest_pc;
+            r.machine.reset();
+            const auto res = r.machine.run(ctx, code, kReturnToHostPc);
+            FX_CHECK(res.ok && res.reason == ExitReason::brk && res.arg == 0xdead);
+            std::uint64_t written2 = 1;
+            std::memcpy(&written2, page + 4096, 8);
+            FX_CHECK_EQ(written2, 0ULL);                     // 2nd store committed on resume!
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
+    r.machine.options.optimize = saved_opt;
+
+    // 2d. Regression checks verifying key Round 3 codegen cuts shrink hot bytes:
+    if (core::isel_on(core::isel_no_fold)) {
+        // Consecutive disp32 STR XZR shares one zero_reg (shorter than NOP-separated stores):
+        const auto coalesced = translate_words(
+            {ldst_uimm(3, 0, 0x20, 19, 31), ldst_uimm(3, 0, 0x21, 19, 31), ldst_uimm(3, 0, 0x22, 19, 31)}, true);
+        const auto separated = translate_words(
+            {ldst_uimm(3, 0, 0x20, 19, 31), nop(), ldst_uimm(3, 0, 0x21, 19, 31), nop(),
+             ldst_uimm(3, 0, 0x22, 19, 31)},
+            true);
+        FX_CHECK(coalesced.stats.hot_bytes < separated.stats.hot_bytes);
+    }
+
+    // 3. Targeted core::decode verification for all fast-pathed SlowCls instructions.
+    core::Inst di{};
+    // ADR & ADRP (positive & negative offsets)
+    FX_CHECK(core::decode(0x10000081u, 0x1000, di) && di.kind == core::Kind::adr && di.rd == 1 && di.imm == 0x1010);
+    FX_CHECK(core::decode(0x90000022u, 0x1234, di) && di.kind == core::Kind::adr && di.rd == 2 && di.imm == 0x5000);
+    // RET (x30 & custom reg), BR, BLR
+    FX_CHECK(core::decode(0xd65f03c0u, 0x1000, di) && di.kind == core::Kind::ret && di.rn == 30);
+    FX_CHECK(core::decode(0xd65f0120u, 0x1000, di) && di.kind == core::Kind::ret && di.rn == 9);
+    FX_CHECK(core::decode(0xd61f0200u, 0x1000, di) && di.kind == core::Kind::branch_reg && di.rn == 16);
+    FX_CHECK(core::decode(0xd63f0100u, 0x1000, di) && di.kind == core::Kind::branch_link_reg && di.rn == 8);
+    // LDUR/STUR/pre/post & invalid PRFUM pre/post
+    FX_CHECK(core::decode(0xf85f83e0u, 0x1000, di) && di.kind == core::Kind::load_store &&
+             di.mode == core::AddrMode::offset && di.imm == -8 && di.rd == 0 && di.rn == 31);
+    FX_CHECK(core::decode(0xf84087e1u, 0x1000, di) && di.kind == core::Kind::load_store &&
+             di.mode == core::AddrMode::post && di.imm == 8 && di.rd == 1);
+    FX_CHECK(core::decode(0xf81f0ffeu, 0x1000, di) && di.kind == core::Kind::load_store &&
+             di.mode == core::AddrMode::pre && di.imm == -16 && di.mem == core::MemOp::store);
+    FX_CHECK(!core::decode(0xf8800400u, 0x1000, di));   // invalid PRFUM post-index
+    // TBZ/TBNZ (bit 0, bit 31, bit 32, bit 63)
+    FX_CHECK(core::decode(tbz(false, 0, 4, 5), 0x1000, di) && di.kind == core::Kind::test_branch &&
+             !di.sf && di.op == 0 && di.amount == 0 && di.rd == 5 && di.imm == 0x1010);
+    FX_CHECK(core::decode(tbz(true, 31, -2, 7), 0x1000, di) && di.kind == core::Kind::test_branch &&
+             !di.sf && di.op == 1 && di.amount == 31 && di.rd == 7 && di.imm == 0x0ff8);
+    FX_CHECK(core::decode(tbz(true, 63, 3, 9), 0x1000, di) && di.kind == core::Kind::test_branch &&
+             di.sf && di.op == 1 && di.amount == 63 && di.rd == 9 && di.imm == 0x100c);
+    // Bitfield valid & invalid 32-bit immr/imms >= 32
+    FX_CHECK(core::decode(bitfield(false, 1, 30, 29, 5, 6), 0x1000, di) && di.kind == core::Kind::bitfield &&
+             !di.sf && di.op == 1 && di.amount == 30 && di.imms == 29 && di.rn == 5 && di.rd == 6);
+    FX_CHECK(!core::decode(bitfield(false, 2, 32, 0, 5, 6), 0x1000, di));
+    // CSEL/CSINC/CSINV/CSNEG valid & invalid bit 11
+    FX_CHECK(core::decode(csel(true, true, 8, 12, 1, 9, 10), 0x1000, di) && di.kind == core::Kind::csel &&
+             di.sf && di.op == 3 && di.cond == 12 && di.rm == 8 && di.rn == 9 && di.rd == 10);
+    FX_CHECK(!core::decode(csel(true, false, 8, 0, 0, 9, 10) | 0x800u, 0x1000, di));
+    // ADD/SUB ext valid & invalid imm3 > 4
+    FX_CHECK(core::decode(add_ext(true, true, false, 17, 3, 0, 31, 17), 0x1000, di) &&
+             di.kind == core::Kind::add_sub_ext && di.sf && di.op == 1 && !di.s && di.shift == 3 && di.amount == 0);
+    FX_CHECK(!core::decode(add_ext(true, false, false, 8, 2, 5, 9, 10), 0x1000, di));
+}

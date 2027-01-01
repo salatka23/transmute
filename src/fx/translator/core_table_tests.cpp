@@ -718,6 +718,52 @@ FX_TEST(table_dispatch_heap_table_changed) {
     for (unsigned trial = 0; trial < 16; ++trial) run_one(trial, base + 4 * copy, "heap table copy");
 }
 
+FX_TEST(table_dispatch_heap_shadow_cross_table_hit) {
+    if (!shadows_enabled()) return;
+    using namespace a64;
+    DiffRunner r;
+    const auto base = r.program_base();
+    const auto handler = base + 8;
+    const auto slot = 7u;
+    const auto key = r.data_base();
+    std::memcpy(reinterpret_cast<void*>(key + slot * 8), &handler, 8);
+    for (unsigned g : {18u, 19u}) {   // context and convention register
+        const std::uint32_t prog[]{ldst_reg(3, 1, 1, 2, true, g, 8), br(8), brk(17)};
+        std::memcpy(reinterpret_cast<void*>(base), prog, sizeof prog);
+        const BufferCode code(r.code_base(), base + sizeof prog);
+        r.machine.reset();
+        const auto* host = r.machine.entry_for(base, code);
+        const auto* target = r.machine.entry_for(handler, code);
+        FX_REQUIRE(host && target);
+        for (bool hit : {true, false}) {
+            auto ctx = r.context(4715);
+            r.machine.prepare(ctx);
+            ctx.pc = base;
+            ctx.x[g] = key;
+            ctx.x[1] = (1ull << 32) + slot;
+            std::vector<std::uint64_t> shadow(2 + 2 * kTableShadowSlots);
+            shadow[1] = ctx.table_shadow[-1];
+            shadow[2 + 2 * slot] = hit ? handler : handler + (1ull << 32);
+            shadow[3 + 2 * slot] = reinterpret_cast<std::uint64_t>(target);
+            ctx.table_shadow = shadow.data() + 2;
+            ctx.table_shadow_base = 0x1234;
+            ctx.table_shadow_retry = 1;
+            r.machine.enter(ctx, host);
+            if (hit) {
+                FX_CHECK(static_cast<ExitReason>(ctx.exit_reason) == ExitReason::brk);
+                FX_CHECK_EQ(ctx.exit_arg, 17u);
+                FX_CHECK_EQ(ctx.table_shadow_base, 0x1234u);
+                FX_CHECK_EQ(ctx.table_shadow_retry, 1u);
+            } else {
+                FX_CHECK(static_cast<ExitReason>(ctx.exit_reason) == ExitReason::table_shadow);
+                FX_CHECK_EQ(ctx.pc, handler);
+                FX_CHECK_EQ(ctx.exit_arg, slot);
+                FX_CHECK_EQ(ctx.table_shadow_base, key);
+            }
+        }
+    }
+}
+
 // Random LLVM-form loops, as table_dispatch_differential.
 FX_TEST(table_dispatch_llvm_differential) {
     auto& r = runner();
@@ -2250,6 +2296,35 @@ FX_TEST(table_dispatch_window_long_cases) {
             FX_CHECK(program_regions(r, s) > 1u);
         }
     }
+}
+
+// One imported binding uses one slot unless the site explicitly requests more.
+FX_TEST(core_inline_import_cache_width) {
+    using namespace a64;
+    DiffRunner r;
+    const auto base = r.program_base();
+    const std::uint32_t prog[]{
+        bl(2), brk(7), adr(true, 1, 16), ldst_uimm(3, 1, 4, 16, 16), br(16),
+    };
+    std::memcpy(reinterpret_cast<void*>(base), prog, sizeof prog);
+    const BufferCode code(r.code_base(), base + sizeof prog);
+    TranslateOptions options;
+    options.optimize = 1;
+    core::Plan plan;
+    core::build_plan(base, code, options, core::default_plan_overrides(), plan);
+    if (!plan.inlined_calls || plan.inline_cache_entries < 2) return;
+    const auto slots = [&](const char* knobs) {
+        const core::ScopedDispatchPolicyForTesting policy(knobs);
+        const auto region = translate_region(base, code, options);
+        unsigned count = 0;
+        for (const auto& e : region.exits)
+            if (e.ic_offset) ++count;
+        return count;
+    };
+    FX_CHECK_EQ(slots(""), 1u);
+    char override_site[40];
+    std::snprintf(override_site, sizeof override_site, "ic2@%llx", static_cast<unsigned long long>(base + 16));
+    FX_CHECK_EQ(slots(override_site), 2u);
 }
 
 // A two-load vtable call can have several targets. Mutate the slot between

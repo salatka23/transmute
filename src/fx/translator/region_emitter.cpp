@@ -1475,12 +1475,11 @@ bool RegionEmitter::follows_locked_access() const {
 void RegionEmitter::mark_may_fault() {
     if (remat_.use >= 0) throw RetryTranslation{pc_, false, RetryTranslation::Resource::writeback};
     if (delayed_cmp_ || branch_compare_) throw RetryTranslation{pc_, false};
-    if (slot_alias_count_ != 0)   // tier 2: materialized before instructions that may fault
-        throw RetryTranslation{pc_, false, RetryTranslation::Resource::aliases};
     fault_close();
     // Write-back: the fault handler rebuilds guest state from the pins, the
-    // site's fault map (dirty cached registers: host register -> guest) and
-    // the context. Without fault maps every dirty register is stored first.
+    // site's fault map (dirty cached registers: host register -> guest; slot
+    // aliases: the slot with their value) and the context. Without fault maps
+    // every dirty register and slot alias is stored first.
     fault_map_ = 0;
     if (fault_flush_) {
         if (fault_maps_) fault_map_ = dirty_map();
@@ -1492,17 +1491,18 @@ void RegionEmitter::mark_may_fault() {
 }
 
 std::uint16_t RegionEmitter::dirty_map() {
-    if (slot_alias_count_ != 0)   // tier 2: fault maps cannot name another slot
-        throw RetryTranslation{pc_, false, RetryTranslation::Resource::aliases};
     // Tier 2: lent pins are in the context, not in their host (overrides the region pin map).
     // Dead-at-entry unloaded pins that have not been written yet (not in dirty_in) are also
     // exact in the context, so the fault handler must keep their context slot untouched.
+    // Written as of the instruction the fault reports: in fold_family_access
+    // that is the ADD before cur_, whose result has not reached its pin.
     const auto lent = lent_ & (static_cast<std::uint64_t>(plan_.pinned) | (static_cast<std::uint64_t>(plan_.vpinned) << 32));
+    const auto* at = cur_ && cur_->pc == fault_pc_ + 4 ? cur_ - 1 : cur_;
     const std::uint64_t cur_dirty_in =
-        cur_ ? (static_cast<std::uint64_t>(cur_->dirty_in) | (static_cast<std::uint64_t>(cur_->vdirty_in) << 32)) : 0ull;
+        at ? (static_cast<std::uint64_t>(at->dirty_in) | (static_cast<std::uint64_t>(at->vdirty_in) << 32)) : 0ull;
     const std::uint64_t ctx_override = lent | (pin_unloaded_any_ & ~cur_dirty_in);
-    if (!(gc_.dirty | vc_.dirty | valias_dirty_ | galias_dirty_) && ctx_override == 0) return 0;
-    const bool simple = (valias_dirty_ | galias_dirty_) == 0;
+    if (!(gc_.dirty | vc_.dirty | valias_dirty_ | galias_dirty_) && slot_alias_count_ == 0 && ctx_override == 0) return 0;
+    const bool simple = (valias_dirty_ | galias_dirty_) == 0 && slot_alias_count_ == 0;
     if (simple && last_dm_valid_ && last_dm_ctx_ == ctx_override && last_dm_gc_dirty_ == gc_.dirty &&
         last_dm_vc_dirty_ == vc_.dirty && last_dm_gc_gen_ == gc_.gen && last_dm_vc_gen_ == vc_.gen)
         return last_dm_result_;
@@ -1530,6 +1530,9 @@ std::uint16_t RegionEmitter::dirty_map() {
         const auto g = static_cast<unsigned>(std::countr_zero(m));
         regs[n++] = {static_cast<std::uint8_t>(g), static_cast<std::uint8_t>(galias_host_[g]), false};
     }
+    for (unsigned g = 0; g < 32 && slot_alias_count_ != 0; ++g)   // tier 2: copies of a context slot
+        if (vslot_alias_[g] >= 0)
+            regs[n++] = {static_cast<std::uint8_t>(g), fault_map_slot(static_cast<unsigned>(vslot_alias_[g])), true};
     auto& maps = out_.fault_maps;
     auto& all = out_.fault_map_regs;
     std::uint16_t result = 0;
@@ -2959,9 +2962,11 @@ void RegionEmitter::emit_instruction(std::int32_t index) {
     }
     if (pi.flow != Flow::normal) alias_forget_knowledge();
     if (slot_alias_count_ != 0 && (pi.may_fault || pi.conservative_writes || pi.flow != Flow::normal)) {
-        // A fault map cannot point at another guest's context slot. Promote
-        // such copies to ordinary dirty XMM entries while there is space.
+        // Before an access, promote such copies to ordinary dirty XMM entries
+        // while there is space: their readers then find them in a register.
         // They are cache entries, not operands reserved by this instruction.
+        // An ADD that folds into the access after it does not fault itself
+        // and keeps them: the fault map names their slots (dirty_map).
         if (fault_reuse_ && pi.flow == Flow::normal && !pi.conservative_writes && may_cache()) {
             for (unsigned v = 0; v < 32 && slot_alias_count_ && (free_xmm_ & ~vc_.mask); ++v) {
                 if (vslot_alias_[v] < 0) continue;
@@ -5222,7 +5227,8 @@ void RegionEmitter::alias_drop_guest(unsigned guest) {
 // Copies slot s (V`guest`'s value) into V`guest`'s own slot. Slot aliases of
 // V`guest`'s slot go first (it is overwritten). The temp is a free host
 // without a cache entry, else the copy goes through the host stack (push /
-// pop of memory operands: no register, no EFLAGS).
+// pop of memory operands: no register, no EFLAGS). An open fault site names
+// slot s for it: a caller that goes on to overwrite slot s reopens the site.
 void RegionEmitter::slot_alias_materialize(unsigned guest) {
     const auto source = vslot_alias_[guest];
     if (source < 0) return;

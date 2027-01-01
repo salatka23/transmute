@@ -1383,11 +1383,19 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         scan.clear();
         body_stack.assign(1, target);
         bool has_ret = false;
+        // Most small callees fit in the first 64 words. Avoid searching
+        // the whole decoded prefix for every fallthrough instruction.
+        std::uint64_t seen = 0;
         const auto inside = [&](std::uint64_t a) { return a >= lo && a < hi && (a & 3) == 0; };
         while (!body_stack.empty()) {
             const auto pc = body_stack.back();
             body_stack.pop_back();
-            if (std::any_of(scan.begin(), scan.end(), [&](const PlanInst& p) { return p.pc == pc; })) continue;
+            const auto offset = (pc - target) >> 2;
+            if (offset < 64) {
+                const auto bit = 1ull << offset;
+                if (seen & bit) continue;
+                seen |= bit;
+            } else if (std::any_of(scan.begin(), scan.end(), [&](const PlanInst& p) { return p.pc == pc; })) continue;
             std::uint32_t word = 0;
             if (scan.size() >= kScan || !code.read(pc, word)) continue;   // not followed: not good
             PlanInst& pi = scan.emplace_back();
@@ -1481,9 +1489,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         }
         const auto first = static_cast<std::uint32_t>(bodies.size());
         std::uint32_t prefix = 0;
-        bool bounded = false;   // lo and hi below are the callee's
+        bool try_partial = false;   // only after validating the callee bounds
         const auto reject = [&] {
-            if (bounded && !overrides.no_fast_paths) {
+            if (try_partial && !overrides.no_fast_paths) {
                 bodies.resize(first);
                 bool partial = false;
                 if (fast_paths(target, lo, hi, partial)) {
@@ -1515,7 +1523,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 hi = e;
             }
         }
-        bounded = true;
+        try_partial = true;
         body_stack.clear();
         body_stack.push_back(target);
         bool has_return_or_stub = false;
@@ -1539,6 +1547,13 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             prev_body_pc = pc;
             PlanInst& pi = bodies.emplace_back();
             describe_inst(pi, pc, word);
+            // A mandatory call ends every call-free path. Do not decode
+            // the same prefix again in fast_paths. A pending branch arm,
+            // however, might still reach a RET without making this call.
+            if (pi.flow == Flow::call && straight && body_stack.empty()) {
+                try_partial = false;
+                return reject();
+            }
             const bool is_ret = pi.inst.kind == Kind::ret && pi.inst.rn == 30;
             if (pi.conservative_writes || (((pi.reads | pi.writes) >> 30) & 1u) != 0u) {
                 if (!is_ret || (pi.writes >> 30) & 1u) return reject();   // the body uses x30 itself

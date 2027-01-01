@@ -108,6 +108,9 @@ constexpr Inst make_template(unsigned top11) {
     const bool sf = (w >> 31) != 0;
     if ((op0 & 0b1110u) == 0b1000u) {   // data processing immediate
         if ((w & 0x1f000000u) == 0x10000000u) {
+            d.kind = Kind::adr;
+            d.sf = true;
+            d.op = static_cast<std::uint8_t>(sf);   // 1 = ADRP, 0 = ADR (cleared in decode_slow)
             d.imm = pack_slow(SlowCls::adr);
             return d;
         }
@@ -137,7 +140,12 @@ constexpr Inst make_template(unsigned top11) {
         case 0x13000000u: {
             const auto opc = bits(w, 30, 29);
             const bool n = bits(w, 22, 22) != 0;
-            if (opc != 3 && n == sf) d.imm = pack_slow(SlowCls::bitfield);
+            if (opc != 3 && n == sf) {
+                d.kind = Kind::bitfield;
+                d.sf = sf;
+                d.op = static_cast<std::uint8_t>(opc);
+                d.imm = pack_slow(SlowCls::bitfield);
+            }
             return d;
         }
         case 0x13800000u: {
@@ -164,6 +172,10 @@ constexpr Inst make_template(unsigned top11) {
             return d;
         }
         if ((w & 0x7e000000u) == 0x36000000u) {
+            d.kind = Kind::test_branch;
+            d.sf = sf;
+            d.op = static_cast<std::uint8_t>(bits(w, 24, 24));
+            d.amount = static_cast<std::uint8_t>((bits(w, 31, 31) << 5) | (bits(w, 23, 21) << 2));
             d.imm = pack_slow(SlowCls::test_branch);
             return d;
         }
@@ -226,7 +238,14 @@ constexpr Inst make_template(unsigned top11) {
             return d;
         }
         if ((w & 0x3f200000u) == 0x38000000u) {
-            if (!(opc == 3 && size >= 2)) d.imm = pack_slow(SlowCls::load_store_imm9);
+            if (!(opc == 3 && size >= 2)) {
+                const auto info = kLsClass[(size << 2) | opc];
+                d.kind = info.mem == MemOp::prefetch ? Kind::nop : Kind::load_store;
+                d.size = static_cast<std::uint8_t>(size);
+                d.mem = info.mem;
+                d.sf = info.sf;
+                d.imm = pack_slow(SlowCls::load_store_imm9);
+            }
             return d;
         }
         if ((w & 0x3f200000u) == 0x38200000u) {
@@ -260,10 +279,23 @@ constexpr Inst make_template(unsigned top11) {
                 pack_meta(31, 31, 31, 0, 0, 63, static_cast<std::uint8_t>(fl_ok | (sf ? 0u : fl_fail6))));
             return d;
         }
-        if ((w & 0x1fe00000u) == 0x0b200000u) { d.imm = pack_slow(SlowCls::add_sub_ext); return d; }
+        if ((w & 0x1fe00000u) == 0x0b200000u) {
+            d.kind = Kind::add_sub_ext;
+            d.sf = sf;
+            d.op = static_cast<std::uint8_t>(bits(w, 30, 30));
+            d.s = bits(w, 29, 29) != 0;
+            d.imm = pack_slow(SlowCls::add_sub_ext);
+            return d;
+        }
         if ((w & 0x1fe00000u) == 0x1a000000u) { d.imm = pack_slow(SlowCls::adc); return d; }
         if ((w & 0x3fe00000u) == 0x3a400000u) { d.imm = pack_slow(SlowCls::ccmp); return d; }
-        if ((w & 0x3fe00000u) == 0x1a800000u) { d.imm = pack_slow(SlowCls::csel); return d; }
+        if ((w & 0x3fe00000u) == 0x1a800000u) {
+            d.kind = Kind::csel;
+            d.sf = sf;
+            d.op = static_cast<std::uint8_t>(bits(w, 30, 30) << 1);
+            d.imm = pack_slow(SlowCls::csel);
+            return d;
+        }
         if ((w & 0x7fe00000u) == 0x1ac00000u) { d.imm = pack_slow(SlowCls::dp2); return d; }
         if ((w & 0x7fe00000u) == 0x5ac00000u) { d.imm = pack_slow(SlowCls::dp1); return d; }
         if ((w & 0x1f000000u) == 0x1b000000u) {
@@ -330,27 +362,136 @@ constexpr std::uint16_t kCondMask[14] = {
     0xf5fau,   // 13: LE (N != V || Z)
 };
 
-bool decode_slow(SlowCls cls, std::uint32_t w, std::uint64_t pc, Inst& out) {
+bool decode_slow(SlowCls cls, const Inst& tpl, std::uint32_t w, std::uint64_t pc, Inst& out) {
+    switch (cls) {
+    case SlowCls::none:
+        out = Inst{};
+        out.word = w;
+        return false;
+    case SlowCls::adr: {
+        out = tpl;
+        out.word = w;
+        const bool is_adrp = out.op != 0;
+        out.op = 0;
+        out.rd = static_cast<std::uint8_t>(w & 31u);
+        out.rn = static_cast<std::uint8_t>((w >> 5) & 31u);
+        const auto imm = sext(((w >> 3) & 0x1ffffcu) | ((w >> 29) & 3u), 21);
+        out.imm = is_adrp ? static_cast<std::int64_t>((pc & ~0xfffULL) + (static_cast<std::uint64_t>(imm) << 12))
+                          : static_cast<std::int64_t>(pc + static_cast<std::uint64_t>(imm));
+        return true;
+    }
+    case SlowCls::branch_reg: {
+        out = Inst{};
+        out.word = w;
+        if (w == 0xd65f03c0u) [[likely]] {
+            out.kind = Kind::ret;
+            out.rn = 30;
+            return true;
+        }
+        const auto plain = w & 0xfffffc1fu;
+        if (plain == 0xd61f0000u || (w & 0xfffff81fu) == 0xd61f081fu || (w & 0xfffff800u) == 0xd71f0800u) {
+            out.kind = Kind::branch_reg;
+            out.rn = static_cast<std::uint8_t>((w >> 5) & 31u);
+            return true;
+        }
+        if (plain == 0xd63f0000u || (w & 0xfffff81fu) == 0xd63f081fu || (w & 0xfffff800u) == 0xd73f0800u) {
+            out.kind = Kind::branch_link_reg;
+            out.rn = static_cast<std::uint8_t>((w >> 5) & 31u);
+            return true;
+        }
+        if (plain == 0xd65f0000u) {
+            out.kind = Kind::ret;
+            out.rn = static_cast<std::uint8_t>((w >> 5) & 31u);
+            return true;
+        }
+        if ((w & 0xfffffbffu) == 0xd65f0bffu) {
+            out.kind = Kind::ret;
+            out.rn = 30;
+            return true;
+        }
+        return false;
+    }
+    case SlowCls::load_store_imm9: {
+        const auto type = (w >> 10) & 3u;
+        if (tpl.mem == MemOp::prefetch && type != 0) [[unlikely]] {
+            out = Inst{};
+            out.word = w;
+            return false;
+        }
+        static constexpr AddrMode kModes[4] = {AddrMode::offset, AddrMode::post, AddrMode::offset, AddrMode::pre};
+        out = tpl;
+        out.word = w;
+        out.rd = static_cast<std::uint8_t>(w & 31u);
+        out.rn = static_cast<std::uint8_t>((w >> 5) & 31u);
+        out.mode = kModes[type];
+        out.imm = sext((w >> 12) & 0x1ffu, 9);
+        return true;
+    }
+    case SlowCls::test_branch:
+        out = tpl;
+        out.word = w;
+        out.rd = static_cast<std::uint8_t>(w & 31u);
+        out.amount = static_cast<std::uint8_t>(tpl.amount | ((w >> 19) & 3u));
+        out.imm = static_cast<std::int64_t>(pc + (static_cast<std::uint64_t>(sext((w >> 5) & 0x3fffu, 14)) << 2));
+        return true;
+    case SlowCls::bitfield: {
+        const auto immr = (w >> 16) & 63u, imms = (w >> 10) & 63u;
+        if (!tpl.sf && ((immr | imms) >= 32u)) [[unlikely]] {
+            out = Inst{};
+            out.word = w;
+            return false;
+        }
+        out = tpl;
+        out.word = w;
+        out.rd = static_cast<std::uint8_t>(w & 31u);
+        out.rn = static_cast<std::uint8_t>((w >> 5) & 31u);
+        out.amount = static_cast<std::uint8_t>(immr);
+        out.imms = static_cast<std::uint8_t>(imms);
+        out.imm = 0;
+        return true;
+    }
+    case SlowCls::csel:
+        if ((w & 0x800u) != 0) [[unlikely]] {
+            out = Inst{};
+            out.word = w;
+            return false;
+        }
+        out = tpl;
+        out.word = w;
+        out.rd = static_cast<std::uint8_t>(w & 31u);
+        out.rn = static_cast<std::uint8_t>((w >> 5) & 31u);
+        out.rm = static_cast<std::uint8_t>((w >> 16) & 31u);
+        out.op = static_cast<std::uint8_t>(tpl.op | ((w >> 10) & 1u));
+        out.cond = static_cast<std::uint8_t>((w >> 12) & 15u);
+        out.imm = 0;
+        return true;
+    case SlowCls::add_sub_ext: {
+        const auto imm3 = (w >> 10) & 7u;
+        if (imm3 > 4u) [[unlikely]] {
+            out = Inst{};
+            out.word = w;
+            return false;
+        }
+        out = tpl;
+        out.word = w;
+        out.rd = static_cast<std::uint8_t>(w & 31u);
+        out.rn = static_cast<std::uint8_t>((w >> 5) & 31u);
+        out.rm = static_cast<std::uint8_t>((w >> 16) & 31u);
+        out.shift = static_cast<std::uint8_t>((w >> 13) & 7u);
+        out.amount = static_cast<std::uint8_t>(imm3);
+        out.imm = 0;
+        return true;
+    }
+    default: break;
+    }
     out = Inst{};
     out.word = w;
     switch (cls) {
-    case SlowCls::none:
-        return false;
     case SlowCls::udf:
         if ((w & 0xffff0000u) != 0) return false;
         out.kind = Kind::udf;
         out.imm = w & 0xffffu;
         return true;
-    case SlowCls::adr: {
-        out.kind = Kind::adr;
-        out.sf = true;
-        out.rd = static_cast<std::uint8_t>(w & 31u);
-        out.rn = static_cast<std::uint8_t>(bits(w, 9, 5));
-        const auto imm = sext((bits(w, 23, 5) << 2) | bits(w, 30, 29), 21);
-        if (w & 0x80000000u) out.imm = static_cast<std::int64_t>((pc & ~0xfffULL) + static_cast<std::uint64_t>(imm) * 4096);
-        else out.imm = static_cast<std::int64_t>(pc + static_cast<std::uint64_t>(imm));
-        return true;
-    }
     case SlowCls::logic_imm: {
         const bool sf = (w >> 31) != 0;
         std::uint64_t mask;
@@ -362,19 +503,6 @@ bool decode_slow(SlowCls cls, std::uint32_t w, std::uint64_t pc, Inst& out) {
         out.op = static_cast<std::uint8_t>(bits(w, 30, 29));
         out.s = out.op == 3;
         out.imm = static_cast<std::int64_t>(mask);
-        return true;
-    }
-    case SlowCls::bitfield: {
-        const bool sf = (w >> 31) != 0;
-        const auto immr = bits(w, 21, 16), imms = bits(w, 15, 10);
-        if (!sf && ((immr | imms) >= 32u)) return false;
-        out.kind = Kind::bitfield;
-        out.sf = sf;
-        out.rd = static_cast<std::uint8_t>(w & 31u);
-        out.rn = static_cast<std::uint8_t>(bits(w, 9, 5));
-        out.op = static_cast<std::uint8_t>(bits(w, 30, 29));
-        out.amount = static_cast<std::uint8_t>(immr);
-        out.imms = static_cast<std::uint8_t>(imms);
         return true;
     }
     case SlowCls::extr: {
@@ -389,14 +517,6 @@ bool decode_slow(SlowCls cls, std::uint32_t w, std::uint64_t pc, Inst& out) {
         out.amount = static_cast<std::uint8_t>(imms);
         return true;
     }
-    case SlowCls::test_branch:
-        out.kind = Kind::test_branch;
-        out.op = static_cast<std::uint8_t>(bits(w, 24, 24));
-        out.rd = static_cast<std::uint8_t>(w & 31u);
-        out.amount = static_cast<std::uint8_t>((bits(w, 31, 31) << 5) | bits(w, 23, 19));
-        out.sf = out.amount >= 32;
-        out.imm = static_cast<std::int64_t>(pc + static_cast<std::uint64_t>(sext(bits(w, 18, 5), 14) * 4));
-        return true;
     case SlowCls::exception: {
         const auto opc = bits(w, 23, 21), op2 = bits(w, 4, 2), ll = bits(w, 1, 0);
         if (op2 != 0) return false;
@@ -407,44 +527,6 @@ bool decode_slow(SlowCls cls, std::uint32_t w, std::uint64_t pc, Inst& out) {
         else return false;
         out.kind = k;
         out.imm = bits(w, 20, 5);
-        return true;
-    }
-    case SlowCls::branch_reg: {
-        const auto plain = w & 0xfffffc1fu;
-        if (plain == 0xd61f0000u || (w & 0xfffff81fu) == 0xd61f081fu || (w & 0xfffff800u) == 0xd71f0800u) {
-            out.kind = Kind::branch_reg;
-            out.rn = static_cast<std::uint8_t>(bits(w, 9, 5));
-            return true;
-        }
-        if (plain == 0xd63f0000u || (w & 0xfffff81fu) == 0xd63f081fu || (w & 0xfffff800u) == 0xd73f0800u) {
-            out.kind = Kind::branch_link_reg;
-            out.rn = static_cast<std::uint8_t>(bits(w, 9, 5));
-            return true;
-        }
-        if (plain == 0xd65f0000u) {
-            out.kind = Kind::ret;
-            out.rn = static_cast<std::uint8_t>(bits(w, 9, 5));
-            return true;
-        }
-        if ((w & 0xfffffbffu) == 0xd65f0bffu) {
-            out.kind = Kind::ret;
-            out.rn = 30;
-            return true;
-        }
-        return false;
-    }
-    case SlowCls::load_store_imm9: {
-        const auto size = bits(w, 31, 30), opc = bits(w, 23, 22), type = bits(w, 11, 10);
-        if (opc == 2 && size == 3 && type != 0) return false;
-        const auto info = kLsClass[(size << 2) | opc];
-        out.kind = info.mem == MemOp::prefetch ? Kind::nop : Kind::load_store;
-        out.rd = static_cast<std::uint8_t>(w & 31u);
-        out.rn = static_cast<std::uint8_t>(bits(w, 9, 5));
-        out.size = static_cast<std::uint8_t>(size);
-        out.mem = info.mem;
-        out.sf = info.sf;
-        out.mode = type == 1 ? AddrMode::post : type == 3 ? AddrMode::pre : AddrMode::offset;
-        out.imm = sext(bits(w, 20, 12), 9);
         return true;
     }
     case SlowCls::load_store_reg_pac: {
@@ -494,20 +576,6 @@ bool decode_slow(SlowCls cls, std::uint32_t w, std::uint64_t pc, Inst& out) {
         out.amount = static_cast<std::uint8_t>(bits(w, 12, 12) ? size : 0u);
         return true;
     }
-    case SlowCls::add_sub_ext: {
-        const auto imm3 = bits(w, 12, 10);
-        if (imm3 > 4u) return false;
-        out.kind = Kind::add_sub_ext;
-        out.sf = (w >> 31) != 0;
-        out.rd = static_cast<std::uint8_t>(w & 31u);
-        out.rn = static_cast<std::uint8_t>(bits(w, 9, 5));
-        out.rm = static_cast<std::uint8_t>(bits(w, 20, 16));
-        out.op = static_cast<std::uint8_t>(bits(w, 30, 30));
-        out.s = bits(w, 29, 29) != 0;
-        out.shift = static_cast<std::uint8_t>(bits(w, 15, 13));
-        out.amount = static_cast<std::uint8_t>(imm3);
-        return true;
-    }
     case SlowCls::adc:
         if ((w & 0xfc00u) != 0) return false;
         out.kind = Kind::adc;
@@ -531,16 +599,6 @@ bool decode_slow(SlowCls cls, std::uint32_t w, std::uint64_t pc, Inst& out) {
         out.cond = static_cast<std::uint8_t>(bits(w, 15, 12));
         out.imms = static_cast<std::uint8_t>(w & 15u);
         out.s = true;
-        return true;
-    case SlowCls::csel:
-        if ((w & 0x800u) != 0) return false;
-        out.kind = Kind::csel;
-        out.sf = (w >> 31) != 0;
-        out.rd = static_cast<std::uint8_t>(w & 31u);
-        out.rn = static_cast<std::uint8_t>(bits(w, 9, 5));
-        out.rm = static_cast<std::uint8_t>(bits(w, 20, 16));
-        out.op = static_cast<std::uint8_t>((bits(w, 30, 30) << 1) | bits(w, 10, 10));
-        out.cond = static_cast<std::uint8_t>(bits(w, 15, 12));
         return true;
     case SlowCls::dp2: {
         std::uint8_t op;
@@ -614,8 +672,9 @@ bool decode_slow(SlowCls cls, std::uint32_t w, std::uint64_t pc, Inst& out) {
         out.op = op;
         return true;
     }
+    default:
+        return false;
     }
-    return false;
 }
 
 } // namespace
@@ -649,7 +708,7 @@ bool decode(std::uint32_t w, std::uint64_t pc, Inst& out) {
             out.word = w;
             return false;
         }
-        return decode_slow(static_cast<SlowCls>(fl >> 2), w, pc, out);
+        return decode_slow(static_cast<SlowCls>(fl >> 2), tpl, w, pc, out);
     }
     if ((fl & fl_fail6) && (w & 0x8000u)) [[unlikely]] {
         out = Inst{};

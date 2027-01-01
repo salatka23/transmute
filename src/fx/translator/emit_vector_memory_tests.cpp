@@ -1,9 +1,9 @@
 // Differential tests: SIMD&FP loads and stores against host memory, every
 // addressing and writeback form, SP base, structures and lanes (owner: neon).
+#include "fx/host/fault.hpp"
+#include "fx/host/vm.hpp"
 #include "fx/translator/emit_neon_internal.hpp"
 #include "fx/translator/emit_neon_test_util.hpp"
-
-#include <windows.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -216,20 +216,27 @@ struct StructFault {
     std::vector<std::uint8_t> open;   // contents of the other page at the fault
 } g_struct_fault;
 
-LONG CALLBACK struct_fault_handler(EXCEPTION_POINTERS* info) {
+host::FaultAction struct_fault_handler(host::FaultRecord& record, host::CpuContext&) {
     auto& f = g_struct_fault;
-    const auto& record = *info->ExceptionRecord;
-    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !f.pages) return EXCEPTION_CONTINUE_SEARCH;
+    if (record.code != host::kFaultAccessViolation || !f.pages) return host::FaultAction::pass;
     auto* page = f.pages + 4096 * f.closed;
-    if (record.ExceptionInformation[1] - reinterpret_cast<ULONG_PTR>(page) >= 4096) return EXCEPTION_CONTINUE_SEARCH;
+    if (record.parameters[1] - reinterpret_cast<std::uintptr_t>(page) >= 4096) return host::FaultAction::pass;
     ++f.hits;
     f.registers_kept = std::memcmp(f.live->x, f.start.x, sizeof f.start.x) == 0 &&
                        std::memcmp(f.live->v, f.start.v, sizeof f.start.v) == 0;
     const auto* other = f.pages + 4096 * (1 - f.closed);
     std::memcpy(f.open.data(), other, 4096);
-    DWORD old = 0;
-    return VirtualProtect(page, 4096, PAGE_READWRITE, &old) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    return host::vm::protect(page, 4096, host::vm::kReadWrite) ? host::FaultAction::resume : host::FaultAction::pass;
 }
+
+struct FaultPages {
+    std::uint8_t* pages = static_cast<std::uint8_t*>(host::vm::allocate(nullptr, 8192, host::vm::kReadWrite));
+    ~FaultPages() {
+        g_struct_fault.pages = nullptr;
+        if (pages) host::vm::release(pages);
+        neon_set_feature_level(-1);
+    }
+};
 
 // Expose one deferred destination to the emitter. The standard test contexts
 // conservatively report every vector as pinned, even when they stage writes.
@@ -283,17 +290,8 @@ FX_TEST(vector_load_deferred_endpoints_and_faults) {
     // V30 and V1 are the endpoints (structures wrap through V31 and V0).
     // Protect either page in turn, then resume and check the whole state,
     // including the post-index update and all unaffected lanes.
-    struct Allocation {
-        std::uint8_t* pages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        void* handler = AddVectoredExceptionHandler(1, struct_fault_handler);
-        ~Allocation() {
-            g_struct_fault.pages = nullptr;
-            if (handler) RemoveVectoredExceptionHandler(handler);
-            if (pages) VirtualFree(pages, 0, MEM_RELEASE);
-            neon_set_feature_level(-1);
-        }
-    } mem;
-    FX_REQUIRE(mem.pages && mem.handler);
+    FaultPages mem;
+    FX_REQUIRE(mem.pages && host::install_fault_handler(struct_fault_handler));
     for (unsigned i = 0; i < 8192; ++i) mem.pages[i] = static_cast<std::uint8_t>(i * 43 + 17);
     struct Load { std::uint32_t word; unsigned bytes; };
     const Load loads[] = {
@@ -313,8 +311,7 @@ FX_TEST(vector_load_deferred_endpoints_and_faults) {
                         auto expected = start, actual = start;
                         FX_REQUIRE(testing::oracle_step(expected, word));
                         g_struct_fault = {mem.pages, closed, &actual, start, 0, false, std::vector<std::uint8_t>(4096)};
-                        DWORD old;
-                        FX_REQUIRE(VirtualProtect(mem.pages + closed * 4096, 4096, PAGE_NOACCESS, &old));
+                        FX_REQUIRE(host::vm::protect(mem.pages + closed * 4096, 4096, host::vm::kNoAccess));
                         FX_REQUIRE(run(actual, family, std::span(&word, 1)));
                         g_struct_fault.pages = nullptr;
                         FX_REQUIRE(g_struct_fault.hits == 1 && g_struct_fault.registers_kept);
@@ -393,11 +390,10 @@ FX_TEST(vector_ld3_st3_4s_shuffle_count) {
 // guest register changes before the fault, the stores before it were done in
 // address order, and the resumed access completes like the reference.
 FX_TEST(vector_ld3_st3_4s_faulting_chunks) {
-    auto* pages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    FX_REQUIRE(pages);
+    FaultPages mem;
+    auto* pages = mem.pages;
+    FX_REQUIRE(pages && host::install_fault_handler(struct_fault_handler));
     const auto fill = [&] { for (unsigned k = 0; k < 8192; ++k) pages[k] = static_cast<std::uint8_t>(k * 37 + (k >> 8) + 11); };
-    struct RestoreLevel { ~RestoreLevel() { neon_set_feature_level(-1); } } restore;
-    auto* handler = AddVectoredExceptionHandler(1, struct_fault_handler);
     unsigned failures = 0;
     for (const int level : levels()) {
         neon_set_feature_level(level);
@@ -415,8 +411,7 @@ FX_TEST(vector_ld3_st3_4s_faulting_chunks) {
                     fill();
                     auto actual = start;
                     g_struct_fault = {pages, closed, &actual, start, 0, false, std::vector<std::uint8_t>(4096)};
-                    DWORD old = 0;
-                    FX_REQUIRE(VirtualProtect(pages + 4096 * closed, 4096, PAGE_NOACCESS, &old));
+                    FX_REQUIRE(host::vm::protect(pages + 4096 * closed, 4096, host::vm::kNoAccess));
                     const bool ran = run(actual, emit_vector_memory, std::span<const std::uint32_t>(&word, 1));
                     g_struct_fault.pages = nullptr;
                     auto open = initial;   // the other page at the fault: whole chunks stored before it
@@ -434,8 +429,6 @@ FX_TEST(vector_ld3_st3_4s_faulting_chunks) {
                     testing::report_failure(__FILE__, __LINE__, text);
                 }
     }
-    RemoveVectoredExceptionHandler(handler);
-    VirtualFree(pages, 0, MEM_RELEASE);
 }
 
 FX_TEST(vector_ld_st_single_and_replicate) {

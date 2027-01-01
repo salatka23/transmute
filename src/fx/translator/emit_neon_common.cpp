@@ -83,7 +83,7 @@ const char* neon_knob_suffix() {
         n += (b & neon_old_ushl8) ? "+oldushl8" : "+ushl8mul";
         n += (b & neon_no_elem_derived) ? "+noelemderived" : "+elemderived";
         n += (b & neon_no_widen_derived) ? "+nowidenderived" : "+widenderived";
-        n += "+ws2+shrn+vload3+perm3+inszero";
+        n += "+ws2+shrn+vload3+perm3+inszero+cmhi";
         return n;
     }();
     return suffix.c_str();
@@ -455,7 +455,7 @@ void V::cmp_gt_u(unsigned size, Xmm d, Xmm x, Xmm y) {
 
 void V::cmp_ge_u(unsigned size, Xmm d, Xmm x, Xmm y) {
     if (size < 3) {
-        const Xmm s = scratch();
+        const Xmm s = d == x ? scratch() : d;
         op(kMaxU[size], s, x, y, true);
         op(kCmpEq[size], d, s, x, true);
         return;

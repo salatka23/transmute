@@ -77,7 +77,10 @@ FX_TEST(reclaim_frees_dead_chunks_and_reuses_them) {
     RuntimeStats s0{};
     std::thread producer([&] {
         for (unsigned i = 0; i < kFunctions; ++i) FX_CHECK_EQ(run(code.at(4 * i)), i + 1);
-        first = entry_chunk(code.at(0));
+        // Pick a full chunk allocated freshly by producer rather than the
+        // pre-existing stream chunk, whose addresses from earlier tests may
+        // still sit in conservative-scan slots on the caller's stack.
+        first = entry_chunk(code.at(4 * 8));
         FX_REQUIRE(first < rt::kArenaChunks);
         FX_CHECK(rt::arena_chunk(first).state == rt::ChunkState::code);
         s0 = runtime_stats();

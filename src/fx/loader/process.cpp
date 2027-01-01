@@ -300,11 +300,11 @@ int launch_guest_process(const LaunchOptions& options) {
     const std::wstring path = full_path(options.image_path);
     PeHeaders headers;
     std::string error;
-    if (!file_exists(path)) {
-        std::fwprintf(stderr, L"transmute-fx: cannot find %ls\n", path.c_str());
-        return kExitNotFound;
-    }
     if (!read_image_headers(path, headers, error)) {
+        if (!file_exists(path)) {
+            std::fwprintf(stderr, L"transmute-fx: cannot find %ls\n", path.c_str());
+            return kExitNotFound;
+        }
         std::fwprintf(stderr, L"transmute-fx: %ls: %hs\n", path.c_str(), error.c_str());
         return kExitBadImage;
     }
@@ -356,6 +356,7 @@ int launch_guest_process(const LaunchOptions& options) {
     loader::initialize_drive_directory();
     loader::set_guest_processor_environment();
     runtime_initialize(options.runtime);
+    const double thread_start_ms = config.verbose ? process_age_ms() : 0;
     GuestContext& ctx = ensure_thread_context();
     loader_thread_attach(ctx);   // idempotent; registers the main thread for static TLS
 
@@ -379,8 +380,9 @@ int launch_guest_process(const LaunchOptions& options) {
                      static_cast<unsigned long long>(stats.missing_imports), stats.map_seconds * 1e3,
                      stats.bind_seconds * 1e3, stats.protect_seconds * 1e3, stats.init_seconds * 1e3,
                      process_age_ms());
-        std::fprintf(stderr, "transmute-fx loader: launch at %.1f ms, runtime init at %.1f ms, load_exe at %.1f ms\n",
-                     launch_ms, runtime_start_ms, load_start_ms);
+        std::fprintf(stderr, "transmute-fx loader: launch at %.1f ms, runtime init at %.1f ms, load_exe at %.1f ms, "
+                     "main thread setup %.2f ms\n",
+                     launch_ms, runtime_start_ms, load_start_ms, load_start_ms - thread_start_ms);
     }
 
     std::uint64_t entry = 0;
