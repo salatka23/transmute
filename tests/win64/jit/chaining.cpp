@@ -74,6 +74,40 @@ void bounds() {
     }
 }
 
+// Plain DEC/JNZ uses a standalone loop with no fast_offset. Ordered
+// accesses use the linked self edge with a local hop counter instead.
+void image_loops() {
+    Memory m;
+    m.map(code,page_size,rw);
+    put(m,code,{0xeb,0x3e});               // jmp code+64
+    put(m,code+64,{0xff,0xc9,0x75,0xfc}); // dec ecx / jnz code+64
+    m.protect(code,page_size,rx);
+    const auto previous = profiler.enabled;
+    profiler.enabled = true;
+    Engine jit(m,Mode::Jit);
+    profiler.enabled = previous;
+    const auto& s = jit.counters();
+    Cpu c;
+    if (!m.ordered() && extent(m,6,1) == 6) {
+        c.rip = code+64;
+        c.gpr[Rcx] = 1;
+        jit.step(c,2,boundary);
+        c.rip = code;
+        c.gpr[Rcx] = 2;
+        jit.step(c,5,boundary);
+        check(c.rip == code+68 && !c.gpr[Rcx] && s.exit_loop == 1 && !s.exit_stale_rev &&
+              s.jit_instructions == 7,"standalone loop reported as stale or lost its grant");
+    }
+    m.order_accesses();
+    if (!m.ordered() || extent(m,100000,2) != 100000) return;
+    c.rip = code+64;
+    c.gpr[Rcx] = 50000;
+    const auto before = s.jit_instructions;
+    jit.step(c,100000,boundary);
+    check(c.rip == code+68 && !c.gpr[Rcx] && s.jit_instructions == before+100000 &&
+          !s.exit_stale_rev,"image self loop stopped at the mutable-code hop limit");
+}
+
 // Fill each record with unreachable NOPs so a small image crosses an
 // arena boundary. The first and last JMPs target each other.
 void multi_slab() {
@@ -88,6 +122,7 @@ void multi_slab() {
     m.protect(code,page_size,rx);
     struct Image final : jit::CodeCache {
         Memory& memory;
+        std::vector<jit::CachedBlock> storage;
         explicit Image(Memory& m) : memory(m) {}
         const jit::CachedBlock* lookup(Va) const override { return nullptr; }
         bool remember(Va,unsigned,std::span<const std::uint8_t>,std::span<const std::uint32_t>) override {
@@ -103,7 +138,8 @@ void multi_slab() {
                 words.insert(words.begin()+end,16384,0xd503201fu);
                 std::vector<std::uint8_t> bytes(5);
                 memory.fetch(at,bytes.data(),bytes.size());
-                if (!visit(at,{1,std::move(bytes),std::move(words),true})) break;
+                storage.push_back({1,std::move(bytes),std::move(words),true});
+                if (!visit(at,jit::CachedBlockView::of(storage.back()))) break;
             }
         }
     } image(m);
@@ -119,6 +155,15 @@ void multi_slab() {
     check(s.persistent_hits==records && s.code_bytes>8*1024*1024 && s.arena_publishes==2 &&
           !s.slab_recycles && !s.translations && !s.exit_untranslated &&
           s.jit_blocks==n && s.native_links+1==n && c.rip==(n%2 ? last : code),"multi-slab preload");
+    // Force the broad revision to advance while the image remains current.
+    // In checked mode both cross-slab branches enter through guards.
+    m.map(data,page_size,rw|Execute,MappingOrigin::GuestAllocation);
+    (void)m.code_page(data);
+    m.write<std::uint8_t>(data,0x90);
+    c=start();
+    jit.step(c,8,boundary);
+    check(!s.exit_stale_rev && s.jit_blocks==2*n && s.native_links+2==s.jit_blocks &&
+          c.rip==(n%2 ? last : code),"unrelated guest write invalidated prelinked image");
 }
 
 // Two indirect destinations share a set. Enter each through a third PC
@@ -335,6 +380,7 @@ void atomic_and_trace() {
 int main() try {
     const auto begin=std::chrono::steady_clock::now();
     bounds();
+    image_loops();
     multi_slab();
     associative_links();
     services();

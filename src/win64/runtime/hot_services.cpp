@@ -4,6 +4,7 @@
 #include "win64/runtime/crt_math.hpp"
 #include "win64/runtime/crt_numbers.hpp"
 #include "win64/runtime/crt_strings.hpp"
+#include "win64/runtime/nt_io.hpp"
 #include "win64/runtime/text.hpp"
 
 #include <algorithm>
@@ -445,27 +446,42 @@ template<bool WithContext> bool sort_array(Runtime&, GuestThread& t) {
                     }
                     if (t.exited) return true;
                     auto a = lo, b = mid, out = lo;
-                    int streak = 0;
+                    Index streak = 0, previous = 0, repeats = 0;
+                    bool side = false;
                     while (a < mid && b < hi) {
-                        const bool right = step == 1 || less(order[b],order[a]);
+                        // The failed boundary test already ordered this pair.
+                        const bool right = (a + 1 == mid && b == mid) || less(order[b],order[a]);
                         if (t.exited) return true;
                         next[out++] = right ? order[b++] : order[a++];
-                        // Once one side wins repeatedly, an endpoint test
-                        // can consume a whole sorted block with one callback.
-                        streak = right ? std::min(streak,0) - 1 : std::max(streak,0) + 1;
-                        if ((streak != 8 && streak != -8) || a == mid || b == hi) continue;
-                        auto& at = right ? b : a;
-                        const auto end = right ? hi : mid;
-                        for (Index span = 8; span <= end - at; span *= 2) {
+                        if (side != right) {
+                            repeats = streak == previous ? repeats + 1 : 0;
+                            previous = std::exchange(streak,0);
+                            side = right;
+                        }
+                        ++streak;
+                        // Grouped keys often alternate in equally long runs.
+                        // Use repeated lengths only to choose a probe:
+                        // the endpoint comparison must prove every copy.
+                        const bool alternating = repeats >= 2 && streak >= 2 && streak == previous;
+                        if (!alternating && streak != 8) continue;
+                        bool probe_right = right;
+                        for (Index span = streak; a < mid && b < hi;) {
+                            if (alternating) probe_right = !probe_right;
+                            auto& at = probe_right ? b : a;
+                            if (span > (probe_right ? hi : mid) - at) break;
                             const auto last = order[at + span - 1];
-                            const bool take = right ? less(last,order[a]) : !less(order[b],last);
+                            const bool take = probe_right ? less(last,order[a]) : !less(order[b],last);
                             if (t.exited) return true;
                             if (!take) break;
                             std::copy_n(order + at,span,next + out);
                             at += span;
                             out += span;
+                            if (!alternating) {
+                                streak += span;
+                                span *= 2;
+                            }
                         }
-                        streak = 0;
+                        if (alternating) repeats = previous = streak = 0;
                     }
                     if (a < mid) std::copy(order + a,order + mid,next + out);
                     else std::copy(order + b,order + hi,next + out);
@@ -625,10 +641,17 @@ bool current_process(Runtime&, GuestThread& t) { t.complete(~Va{0}); return true
 bool current_thread(Runtime&, GuestThread& t) { t.complete(~Va{1}); return true; }
 bool current_process_id(Runtime&, GuestThread& t) { t.complete(ProcessApi::current_id()); return true; }
 
+constexpr Va counter_frequency = 1'000'000'000;
+
+Va counter_value() {
+    using namespace std::chrono;
+    return Va(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
 bool perf_frequency(Runtime&, GuestThread& t) {
     const auto dst = t.argument(0);
     if (!dst) return false;
-    fast_write_val<Va>(t,dst,1'000'000'000ull);
+    fast_write_val(t,dst,counter_frequency);
     t.complete(1);
     return true;
 }
@@ -714,10 +737,9 @@ bool HotServices::thread_id(Runtime&, GuestThread& t) {
     return true;
 }
 bool HotServices::counter(Runtime&, GuestThread& t) {
-    using namespace std::chrono;
     const auto dst = t.argument(0);
     if (!dst) return false;
-    fast_write_val<Va>(t,dst,Va(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count()));
+    fast_write_val(t,dst,counter_value());
     t.complete(1);
     return true;
 }
@@ -807,8 +829,8 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         return true;
     };
 
-    // Explicit waits can park and reacquire a lock even for a zero timeout.
-    // Keep them and guest callbacks in the outer dispatcher.
+    // Condition-variable waits can release and reacquire a lock even for a
+    // zero timeout. Keep those and guest callbacks in the outer dispatcher.
     static constexpr Entry system[]{
         {"InitializeCriticalSection",synchronize<Op::InitializeSection,false>},
         {"InitializeCriticalSectionEx",synchronize<Op::InitializeSectionEx,false>},
@@ -857,6 +879,7 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         {"TlsGetValue",slot<false,false>},{"TlsGetValue2",tls_get2},{"TlsSetValue",slot<false,true>},
         {"FlsGetValue",slot<true,false>},{"FlsSetValue",slot<true,true>},
         {"GetLastError",last_error},{"RtlGetLastWin32Error",last_error},{"SetLastError",set_last_error},
+        {"RtlSetLastWin32Error",set_last_error},{"RtlRestoreLastWin32Error",set_last_error},
         {"GetCurrentThreadId",thread_id},{"GetCurrentProcessId",current_process_id},
         {"GetCurrentProcess",current_process},{"GetCurrentThread",current_thread},
         {"QueryPerformanceCounter",counter},{"QueryPerformanceFrequency",perf_frequency},
@@ -907,6 +930,17 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         const auto it = std::ranges::find(entries,name,&Entry::name);
         return it == entries.end() ? nullptr : it->service;
     };
+    const auto primitive = [](Hot::Handler service) -> Hot {
+        // Large ordered transfers and non-flat strcpy still have a bounded
+        // implementation in crt_api/Streams. Never route a failed comparison
+        // that could invoke a guest invalid-parameter handler.
+        const bool fallback = service == copy || service == fill || service == compare_bytes || service == copy_string;
+        return {.handler = service, .chain = fallback ? Hot::Chain::LeafOrRouted : Hot::Chain::Leaf};
+    };
+    static constexpr Hot::Ordinary disk_call = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
+        if (!Hot::disk_handle(c.arg(0))) return std::nullopt;
+        return r.file_api_.dispatch(op,c);
+    };
     if (library == "user32.dll" &&
         (name == "PeekMessageW" || name == "PeekMessageA" || name == "GetMessageW" ||
          name == "GetMessageA" || name == "DispatchMessageW" || name == "DispatchMessageA")) {
@@ -915,6 +949,35 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         }};
     }
     if (library == "kernel32.dll" || library == "kernelbase.dll") {
+        if (name == "Sleep" || name == "SleepEx" || name == "WaitForSingleObject" ||
+            name == "WaitForSingleObjectEx" || name == "WaitForMultipleObjects")
+            return {.chain = Hot::Chain::Poll};
+        if (name == "GetQueuedCompletionStatus" || name == "GetQueuedCompletionStatusEx") {
+            return {.handler = [](Runtime& r, GuestThread& t) {
+                // Go polls IOCP frequently. Only inspect a readable stack
+                // page: a speculative read must not consume a page guard.
+                const auto stack = t.cpu.gpr[Rsp] + 40;
+                if (r.vulkan_.frames_waiting() || stack % page_size > page_size - 16 ||
+                    (t.memory.rights(stack) & (Read | Guard)) != Read) return false;
+                const auto& op = r.service_index_.find(t.cpu.rip)->name;
+                if (unsigned(t.argument(4)) || (op.ends_with("Ex") && unsigned(t.argument(5)))) return false;
+                // Do not reread the stack and possibly enter an alertable wait.
+                const std::array<Va,6> args{t.argument(0),t.argument(1),t.argument(2),t.argument(3),0,0};
+                Call poll(Call(t),args);
+                const auto result = r.file_api_.dispatch(op,poll);
+                if (!result) return false;
+                t.complete(*result);
+                return true;
+            }, .chain = Hot::Chain::Leaf};
+        }
+        if (name == "GetModuleHandleA" || name == "GetModuleHandleW") {
+            return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
+                if (!c.arg(0)) return r.image_base_;
+                const auto base = r.lookup(op.ends_with('W') ? utf8(c.wide(c.arg(0))) : c.narrow(c.arg(0)));
+                if (!base) return std::nullopt; // resident() can load a module
+                return base;
+            }, .chain = Hot::Chain::Leaf};
+        }
         if (name == "SetFilePointer" || name == "SetFilePointerEx") {
             return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
                 if (const auto index = r.process_.standard_stream(c.arg(0))) return r.file_api_.stream(op,c,*index);
@@ -936,15 +999,40 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
                 return 0;
             }, .chain = Hot::Chain::File};
         }
-        // Handle ownership, console redirection and code page errors still
-        // use their normal routes. None of these queries enters guest code.
+        // Only disk handles may bypass the process, pipe and socket tables.
+        // In particular GetFileInformationByHandleEx on a named pipe can
+        // invoke another guest export. Keep the full route for those calls.
+        static constexpr std::string_view disk[]{
+            "CloseHandle","GetFileInformationByHandle","GetFileInformationByHandleEx",
+            "GetFileSize","GetFileSizeEx","GetFileTime","SetFileTime","SetEndOfFile","FlushFileBuffers",
+            "GetFinalPathNameByHandleA","GetFinalPathNameByHandleW","SetFileInformationByHandle",
+            "GetHandleInformation","SetHandleInformation"
+        };
+        if (std::ranges::find(disk,name) != std::end(disk))
+            return {.ordinary = disk_call, .chain = Hot::Chain::Disk};
+        // Preserve the usual routing for console redirection, path aliases,
+        // VM accounting and errors. None of these services runs guest code.
         static constexpr std::string_view queries[]{
             "GetStdHandle","GetFileType","GetConsoleMode","GetConsoleScreenBufferInfo",
+            "WriteConsoleA","WriteConsoleW","SetConsoleMode","SetConsoleTextAttribute",
             "GetConsoleCP","GetConsoleOutputCP","GetACP","GetOEMCP","AreFileApisANSI",
             "GetCurrentProcessorNumber","GetCurrentProcessorNumberEx","GetCurrentThreadStackLimits",
-            "IsThreadAFiber","GetCommandLineA","GetCommandLineW","GetEnvironmentVariableW",
+            "IsThreadAFiber","GetCommandLineA","GetCommandLineW","GetEnvironmentVariableA","GetEnvironmentVariableW",
+            "GetEnvironmentStringsA","GetEnvironmentStringsW","FreeEnvironmentStringsA","FreeEnvironmentStringsW",
+            "GetModuleFileNameA","GetModuleFileNameW","GetVersionExA","GetVersionExW","RtlCaptureContext",
+            "GetCurrentDirectoryA","GetCurrentDirectoryW","GetFullPathNameA","GetFullPathNameW",
+            "GetTempPathA","GetTempPathW","GetTempPath2A","GetTempPath2W",
+            "GetFileAttributesA","GetFileAttributesW","GetFileAttributesExA","GetFileAttributesExW",
+            "CreateFileA","CreateFileW","CreateDirectoryA","CreateDirectoryW",
+            "RemoveDirectoryA","RemoveDirectoryW","DeleteFileA","DeleteFileW","MoveFileExA","MoveFileExW",
+            "FindFirstFileA","FindFirstFileW","FindFirstFileExA","FindFirstFileExW",
+            "FindNextFileA","FindNextFileW","FindClose",
+            "FileTimeToSystemTime","SystemTimeToFileTime","GetSystemTime","GetLocalTime","CompareFileTime",
+            "GetProcessAffinityMask","GetProcessTimes","GetExitCodeProcess","GetProcessId",
+            "SwitchToThread","SetEvent","ResetEvent","ReleaseSemaphore","ReleaseMutex",
+            "SetWaitableTimer","CancelWaitableTimer","PostQueuedCompletionStatus",
             "EncodePointer","DecodePointer","IsDebuggerPresent","IsProcessorFeaturePresent",
-            "GetSystemInfo","GetNativeSystemInfo","GetActiveProcessorCount","VirtualQuery",
+            "GetSystemInfo","GetNativeSystemInfo","GetActiveProcessorCount","VirtualQuery","VirtualAlloc","VirtualFree",
             "lstrlenA","lstrlenW"
         };
         if (std::ranges::find(queries,name) != std::end(queries) || Text::supports(name))
@@ -953,25 +1041,64 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
     if (library == "kernel32.dll" || library == "kernelbase.dll" || library == "ntdll.dll") {
         if (const auto service = lookup(system)) return {.handler = service, .chain = Hot::Chain::Leaf};
         if (library == "ntdll.dll") {
+            if (name == "NtQueryPerformanceCounter" || name == "ZwQueryPerformanceCounter" ||
+                name == "RtlQueryPerformanceCounter" || name == "RtlQueryPerformanceFrequency") {
+                return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
+                    // The slow wrappers call the Win32 exports, including any
+                    // installed hooks. NT reports faults without touching LastError.
+                    if (active_callout || r.stubs_open_.load(std::memory_order_acquire)) return std::nullopt;
+                    const auto dst = c.arg(0);
+                    if (op.starts_with("Rtl")) {
+                        c.memory.write(dst,op.ends_with("Frequency") ? counter_frequency : counter_value());
+                        return 1;
+                    }
+                    const auto frequency = c.arg(1);
+                    if (!dst) return 0xc0000005u;
+                    if ((dst | frequency) & 7) return 0x80000002u;
+                    try {
+                        c.memory.write(dst,counter_value());
+                        if (frequency) c.memory.write(frequency,counter_frequency);
+                    } catch (const MemoryFault&) { return 0xc0000005u; }
+                    return 0;
+                }, .chain = Hot::Chain::Leaf};
+            }
+            if (name == "NtReadFile" || name == "NtWriteFile") {
+                return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
+                    if (c.arg(2)) return std::nullopt; // APC
+                    return native_io(op,c,r.process_,r.file_api_,r.threads_);
+                }, .chain = Hot::Chain::File};
+            }
+            if (name == "NtQueryInformationFile" || name == "NtQueryVolumeInformationFile" ||
+                name == "NtQueryDirectoryFile" || name == "NtSetInformationFile")
+                return {.ordinary = disk_call, .chain = Hot::Chain::Disk};
+            if (name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation" ||
+                name == "RtlNtStatusToDosError" || name == "RtlIsCriticalSectionLocked" ||
+                name == "RtlGetVersion" || name == "RtlCaptureContext" ||
+                name == "NtCreateFile" || name == "NtOpenFile" || name == "ZwCreateFile" || name == "ZwOpenFile")
+                return {.chain = Hot::Chain::Routed};
             // NTDLL also exports a subset of the CRT primitives.
             static constexpr std::string_view strings[]{
                 "memcpy","memmove","memset","memcmp","strlen","wcslen","strcmp","wcscmp","wcsstr"
             };
             if (std::ranges::find(strings,name) != std::end(strings)) {
-                if (const auto service = lookup(crt_names)) return {.handler = service, .chain = Hot::Chain::Leaf};
+                if (const auto service = lookup(crt_names)) return primitive(service);
                 return {.chain = Hot::Chain::Routed};
             }
         }
         return {.handler = lookup(waits)};
     }
+    if (library == "bcryptprimitives.dll" && name == "ProcessPrng") return {.chain = Hot::Chain::Routed};
     if (library == "msvcp140.dll" &&
         (name == "_Thrd_id" || name == "_Thrd_hardware_concurrency" ||
          name == "_Query_perf_frequency" || name == "_Query_perf_counter"))
         return {.chain = Hot::Chain::Routed};
     const bool is_crt = library == "ucrtbase.dll" || library == "msvcrt.dll" || library == "msvcr120.dll";
     if (!is_crt && !library.starts_with("vcruntime140")) return {};
-    if (const auto service = lookup(crt_names)) return {.handler = service, .chain = Hot::Chain::Leaf};
+    if (const auto service = lookup(crt_names)) return primitive(service);
     if (const auto service = lookup(callbacks)) return {.handler = service};
+    // Capturing the caller's context is a leaf. Restoring it (longjmp) is not.
+    if (name == "_setjmp" || name == "_setjmpex" || name == "__intrinsic_setjmp" || name == "__intrinsic_setjmpex")
+        return {.chain = Hot::Chain::Routed};
     if (crt::string_export(name)) {
         return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
             // Invalid comparisons can invoke the guest invalid-parameter handler.
@@ -1010,7 +1137,9 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
             }, .chain = Hot::Chain::Leaf};
         }
         static constexpr std::string_view extra[]{
-            "mbrtowc","wcrtomb","mbrlen","btowc","wctob","mbsinit","__strncnt",
+            "mbrtowc","wcrtomb","mbrlen","btowc","wctob","mbsinit","__strncnt","_ultoa","_ultow","setbuf",
+            "_fullpath","_wfullpath",
+            "__p___argc","__p___argv","__p___wargv","__p__fmode","__p__commode","__p___mb_cur_max",
             "__pctype_func","__pwctype_func","___mb_cur_max_func","___lc_codepage_func",
             "_stricmp_l","_strnicmp_l","_wcsicmp_l","_wcsnicmp_l","_atoi_l","_wcstod_l",
             "_wcstol_l","_wcstoul_l","_strtol_l","_strtoul_l","_strtod_l","strtoimax","strtoumax",

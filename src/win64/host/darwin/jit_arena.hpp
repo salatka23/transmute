@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -41,6 +42,16 @@ public:
         void* site;
         std::uint32_t word;
     };
+    struct Publication {
+        std::span<const std::byte> code;
+        std::span<const host::GuardFaultSite> faults;
+        const void* entry{};
+    };
+    // Resolve links once the destinations and fault sites are known, before
+    // opening the write window. The planner reads originals from code, never
+    // from the as-yet unwritten entries. Patches may include older callers.
+    using Planner = std::function<std::span<const Patch>()>;
+    void publish_batch(std::span<Publication> blocks, const Planner& plan = {});
     static void patch_words(std::span<const Patch> patches) noexcept;
     static void patch_word(void* site, std::uint32_t word) noexcept {
         const Patch patch{site, word};

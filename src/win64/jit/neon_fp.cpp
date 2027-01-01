@@ -713,6 +713,7 @@ FpShape fp_shape(const Decoded& d) {
     s.wide = tag & binary64;
     s.wide_result = tag & change_precision ? !s.wide : s.wide;
     s.fused = tag & fused;
+    s.accumulates = s.fused && !(tag & (scalar | order_132 | order_213 | alternating)) && !(d.variant & 2);
     s.compares = tag & compare;
     s.reads_first = !(tag & (square_root | to_integer | from_integer | change_precision |
                              round_integral | packed_integer));

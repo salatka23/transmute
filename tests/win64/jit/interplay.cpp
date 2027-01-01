@@ -384,28 +384,39 @@ struct Totals {
 // Keeps the blocks of an engine for the next one, under the rules of the
 // cache on disk.
 class Store final : public jit::CodeCache {
-    std::map<std::pair<Va,bool>,jit::CachedBlock> blocks_;
+    // As on disk, an odd source length puts the first ARM instruction
+    // at an unaligned address. Exercise both lookup and batched restore.
+    struct Record {
+        unsigned length;
+        std::size_t source_size;
+        std::vector<std::uint8_t> bytes;
+
+        jit::CachedBlockView view() const {
+            const auto payload = std::span(bytes);
+            return {length,payload.first(source_size),std::as_bytes(payload.subspan(source_size)),true};
+        }
+    };
+    std::map<std::pair<Va,bool>,Record> blocks_;
     bool pending_[2]{};
 
 public:
     void reopen() { pending_[0] = pending_[1] = true; }
     void preload(Va pc, bool ordered, const Visitor& visit) override {
         if (!pending_[ordered]) return;
-        const auto* first = lookup(pc,ordered);
+        const auto first = lookup(pc,ordered);
         if (!first) return;
-        if (!visit(pc,jit::CachedBlock(*first))) return;
+        if (!visit(pc,first)) return;
         pending_[ordered] = false;
         for (const auto& [key,record] : blocks_)
-            if (key.second == ordered && key.first != pc && !visit(key.first,jit::CachedBlock(record))) break;
+            if (key.second == ordered && key.first != pc && !visit(key.first,record.view())) break;
     }
-    const jit::CachedBlock* lookup(Va pc) const override { return lookup(pc,false); }
     bool remember(Va pc, unsigned length, std::span<const std::uint8_t> source,
                   std::span<const std::uint32_t> words) override {
         return remember(pc,length,source,words,false);
     }
-    const jit::CachedBlock* lookup(Va pc, bool ordered) const override {
+    jit::CachedBlockView lookup(Va pc, bool ordered) const override {
         const auto found = blocks_.find({pc,ordered});
-        return found == blocks_.end() ? nullptr : &found->second;
+        return found == blocks_.end() ? jit::CachedBlockView{} : found->second.view();
     }
     bool remember(Va pc, unsigned length, std::span<const std::uint8_t> source,
                   std::span<const std::uint32_t> words, bool ordered) override {
@@ -413,11 +424,55 @@ public:
             source.size() > page_size - pc % page_size ||
             (jit::has_chain_meta(words) && jit::linked_block(words).exits.size() > 8))
             fail("a block that the cache on disk refuses");
-        blocks_.insert_or_assign({pc,ordered},jit::CachedBlock{length,{source.begin(),source.end()},
-                                                              {words.begin(),words.end()},true});
+        Record record{length,source.size(),std::vector<std::uint8_t>(source.size()+words.size_bytes())};
+        std::memcpy(record.bytes.data(),source.data(),source.size());
+        std::memcpy(record.bytes.data()+source.size(),words.data(),words.size_bytes());
+        blocks_.insert_or_assign({pc,ordered},std::move(record));
         return true;
     }
 };
+
+// Both access modes can have the same PCs on disk. A worker starting up
+// must not strand the ordered translations behind the plain cache entries.
+void ordered_preload() {
+    Memory m;
+    if (m.ordered()) return;
+    m.map(image,page_size,rw);
+    constexpr std::uint8_t code[]{0xeb,0,0xff,0xe1}; // JMP +0 / JMP RCX
+    m.write(image,code,sizeof code);
+    m.protect(image,page_size,rx);
+    Store store;
+    const auto alias = m.flat().base && m.guard_window_enabled() && m.guard_contains(0,(Va{1} << jit::guard_bits) + page_size)
+        ? jit::Guard::On : jit::Guard::Off;
+    for (bool ordered : {false,true}) {
+        for (unsigned offset : {0,2}) {
+            const auto pc = image+offset;
+            const auto d = decode(m,pc);
+            const auto words = jit::lower({&d,1},true,ordered,false,ordered ? jit::Guard::Off : alias);
+            store.remember(pc,1,{code+offset,2},words,ordered);
+        }
+    }
+    store.reopen();
+    const auto previous = profiler.enabled;
+    profiler.enabled = true;
+    Engine jit(m,Mode::Jit);
+    profiler.enabled = previous;
+    jit.attach(store);
+    for (unsigned pass = 1; pass <= 2; ++pass) {
+        if (pass == 2) {
+            m.order_accesses();
+            if (!m.ordered()) return;
+        }
+        Cpu c;
+        c.rip = image;
+        c.gpr[Rcx] = service;
+        jit.step(c,2,service);
+        if (c.rip == image+2) jit.step(c,1,service);
+        const auto& s = jit.counters();
+        if (c.rip != service || s.persistent_hits != 2*pass || s.arena_publishes != pass ||
+            s.translations || s.exit_stale_rev) fail("ordered image was not restored as a batch");
+    }
+}
 
 // Two direct exits (JMP and JE), then an indirect jump. The last PC
 // collided with the first in the old 13-bit table.
@@ -874,6 +929,7 @@ int main(int argc, char** argv) {
         split_load_in_group();
         trace();
         short_budget();
+        ordered_preload();
         preload();
         for (; seed < first + seeds * stride; seed += stride) {
             if (seed % 6 == 5) threaded(seed,12,totals);

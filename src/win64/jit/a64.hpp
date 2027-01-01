@@ -24,17 +24,16 @@ inline std::optional<std::uint32_t> logical_immediate(std::uint64_t value, bool 
         size = half;
     }
     const auto mask = size == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << size) - 1;
-    const auto element = value & mask;
-    const unsigned ones = static_cast<unsigned>(std::popcount(element));
-    const auto run = (std::uint64_t{1} << ones) - 1;
-    for (unsigned rotate = 0; rotate < size; ++rotate) {
-        const auto turned = rotate ? ((run >> rotate) | (run << (size - rotate))) & mask : run;
-        if (turned != element) continue;
-        const unsigned n = size == 64 ? 1 : 0;
-        const unsigned s = ((~(2 * size - 1)) & 0x3f) | (ones - 1);
-        return (n << 22) | (rotate << 16) | (s << 10);
-    }
-    return {};
+    // The start of the run fixes the rotation, even when it wraps
+    // around bit zero. The top element is a copy of the bottom one.
+    const unsigned rotate = value & 1 ? static_cast<unsigned>(std::countl_one(value))
+                                      : size - static_cast<unsigned>(std::countr_zero(value));
+    const auto run = std::rotl(value,static_cast<int>(rotate)) & mask;
+    if (run & (run + 1)) return {};
+    const unsigned ones = static_cast<unsigned>(std::countr_one(run));
+    const unsigned n = size == 64 ? 1 : 0;
+    const unsigned s = ((~(2 * size - 1)) & 0x3f) | (ones - 1);
+    return (n << 22) | (rotate << 16) | (s << 10);
 }
 
 // Small A64 assembler for the generated AAPCS64 blocks. All offsets are
@@ -66,6 +65,8 @@ public:
     }
 
     void imm(U rd, std::uint64_t value) {
+        if (value <= 0xffff) return emit(0xd2800000u | (static_cast<U>(value) << 5) | rd);
+        if (~value <= 0xffff) return emit(0x92800000u | (static_cast<U>(~value) << 5) | rd);
         // MOVZ or MOVN with a MOVK for each other halfword that differs from
         // the background, unless one ORR has the whole value.
         U zeros = 0, ones = 0;

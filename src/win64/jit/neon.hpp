@@ -17,7 +17,8 @@ void emit_neon_fp(a64::Code& code, const Decoded& d, unsigned cpu, unsigned fram
 // up by ArenaStubs::fp_sync. A result is only valid if FPSR has no bits but
 // those in Frame::fp_allowed afterwards. The registers are not guest state:
 // first is VEX.vvvv or the old destination, second is ModRM.r/m, third the
-// old destination of an FMA. They may be equal. rd must differ from all.
+// old destination of an FMA. They may be equal. rd must differ from all
+// unless accumulates permits reusing third (including its aliases).
 struct FpOperands {
     unsigned rd{}, first{}, second{}, third{}, half{};
 };
@@ -28,6 +29,7 @@ struct FpShape {
     bool scalar{}, wide{};       // element of the source
     bool wide_result{};          // element of the result
     bool reads_first{}, fused{}; // sources besides second
+    bool accumulates{};          // FMLA/FMLS can update third in place
     bool compares{};             // sets NZCV and has no result
     bool to_gpr{}, from_gpr{}, gpr64{};
     bool half_source{};          // each half of the result needs only 64 bits of the source

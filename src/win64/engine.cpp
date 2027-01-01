@@ -87,18 +87,24 @@ class Engine::Translator {
         Va last{};
         unsigned length{}, fast_offset{}, call_cost{}, rights{};
         jit::LoopRead read{};
-        bool budget_prefix{}, guest_allocation{}, shared{};
+        bool budget_prefix{}, guest_allocation{}, shared{}, image_tail{};
         bool ordered{}; // emitted for Memory::ordered() direct accesses
         std::uint8_t slab{};
         std::uint16_t direct_index{}; // into direct_revisions, zero if `target` is not the guard
         std::vector<Exit> exits;
         // The x64 bytes of private guest-generated code, see unchanged().
         std::vector<std::uint8_t> source;
+
+        // A straddling instruction can depend on a non-image tail page.
+        bool image_rx() const {
+            return !guest_allocation && (!last || image_tail) && (rights & (Execute|Write|Guard)) == Execute;
+        }
     };
 
     Memory& memory;
     Counters& counters;
     const std::atomic<Va>& revision{memory.code_revision()};
+    const std::atomic<Va>& images{*memory.image_revision()};
     // Each translator starts empty. Short-lived workers use a small
     // slice of the process mapping, while hot threads keep more code.
     // Grow on demand up to 96 MiB. Untouched pages remain uncommitted.
@@ -126,10 +132,12 @@ class Engine::Translator {
     // survives a change of the revision, but it does not get past the guard
     // until C++ has validated the target again. Slot zero is never valid, and
     // a slot is reused only after nothing branches to it.
-    std::vector<Va> direct_revisions{0};
+    // Checked memory and explicit hop limits give even RX images a guard.
+    // They share one slot, since sweep_images validates them as a group.
+    static constexpr std::uint16_t image_slot = 1;
+    std::vector<Va> direct_revisions{0,0};
     std::vector<std::uint16_t> free_direct;
     std::vector<JitArena::Patch> patches;
-    std::vector<std::uint32_t> indexed_words;
     // Direct branches skip the dispatcher's test, so none leads to or past
     // the lowest service token.
     Va direct_limit{};
@@ -143,14 +151,14 @@ class Engine::Translator {
     Service service;
     std::exception_ptr service_error;
     bool yield_service{};
-    // Blocks without a guard have been validated for this state of the image.
+    // All linkable RX image blocks have been validated for this state.
     Va image_revision{};
     bool image_ordered{};
     // PCs of blocks with an access that the guarded alias refused.
     std::unordered_set<Va> unguarded;
     bool guard_proven{};
     jit::CodeCache* persistent{};
-    bool eager{};
+    bool eager{}, preload_full{};
     const bool profile{profiler.enabled};
     const jit::FlagFn plain_flags{frame.flags};
 
@@ -183,7 +191,7 @@ class Engine::Translator {
         auto& first = fast_links[i];
         if (first.key != key) fast_links[i + jit::fast_sets] = first;
         first = {key,b.target};
-        if (b.direct_index) direct_revisions[b.direct_index] = b.revision;
+        if (b.direct_index > image_slot) direct_revisions[b.direct_index] = b.revision;
     }
 
     void clear_fast_link(Va pc, const Block& b) {
@@ -199,21 +207,43 @@ class Engine::Translator {
     // change while they run. This thread cannot write to such a page, and
     // C++ sees what a service call did to it, see sweep_images().
     bool needs_guard(const Block& b) const {
-        constexpr unsigned writable = Write|Guard;
-        return b.guest_allocation || chain_hops_set || !frame.flat_base || (b.rights & writable) ||
-            (b.last && (memory.rights(b.last) & writable));
+        return chain_hops_set || !frame.flat_base || !b.image_rx();
+    }
+
+    bool image_only() const {
+        return direct_revisions.size() == image_slot + 1 + free_direct.size();
     }
 
     // Image code or the mode of its accesses changed. Separate the stale
     // blocks from the others. run() retires each when it is next reached.
     void sweep_images() {
-        const auto now = memory.image_revision()->load(std::memory_order_acquire);
+        const auto now = images.load(std::memory_order_acquire);
         const bool ordered = memory.ordered();
         if (now == image_revision && ordered == image_ordered) return;
         image_revision = now;
-        image_ordered = ordered;
+        direct_revisions[image_slot] = now;
+        if (image_ordered != ordered) {
+            image_ordered = ordered;
+            // The one-way switch to ordered accesses makes the entire
+            // plain cache unusable. Leaving its PCs in the map would hide
+            // the ordered image from preload and consume its slab budget.
+            if (!cache.empty()) {
+                counters.invalidations += cache.size();
+                links.fill({});
+                fast_links.fill({});
+                chain.returns.fill({});
+                inbound.clear();
+                cache.clear();
+                direct_revisions.resize(image_slot+1);
+                free_direct.clear();
+                slabs.clear();
+                current_slab = 0;
+                preload_full = false;
+            }
+            return;
+        }
         for (auto& [pc,b] : cache) {
-            if (!b.target || b.direct_index || current(b,pc)) continue;
+            if (!b.target || b.direct_index > image_slot || current(b,pc)) continue;
             b.target = nullptr;
             if (const auto found = inbound.find(pc); found != inbound.end())
                 for (const auto [source,i] : found->second)
@@ -235,14 +265,21 @@ class Engine::Translator {
     }
 
     void drop_direct_index(Block& b) {
-        if (!b.direct_index) return;
+        if (b.direct_index <= image_slot) return;
         direct_revisions[b.direct_index] = 0;
         free_direct.push_back(std::exchange(b.direct_index,0));
     }
 
+    static std::uint32_t word_at(std::span<const std::byte> bytes, std::size_t offset) {
+        std::uint32_t word;
+        std::memcpy(&word,bytes.data()+offset,sizeof word);
+        return word;
+    }
+
     // Queue the branch from an exit to its target, if both blocks may link.
     // They count toward the same totals and order their accesses alike.
-    void link_exit(const Block& source, Exit& exit, const Block& target) {
+    void link_exit(const Block& source, Exit& exit, const Block& target,
+                   std::span<const std::byte> original = {}) {
         if (exit.patched || !target.target || exit.target >= direct_limit ||
             source.ordered != target.ordered || source.guest_allocation != target.guest_allocation) return;
         // The blocks may be in different slabs of the one process mapping.
@@ -250,14 +287,17 @@ class Engine::Translator {
             return (std::bit_cast<std::intptr_t>(target.target) - std::bit_cast<std::intptr_t>(site)) /
                 static_cast<std::intptr_t>(sizeof(std::uint32_t));
         };
-        auto* site = source.code + exit.offset / sizeof(std::uint32_t);
-        auto branch = exit.conditional ? a64::branch_to(*site & 15,distance(site)) : a64::branch_to(distance(site));
+        auto offset = exit.offset;
+        auto* site = source.code + offset / sizeof(std::uint32_t);
+        const auto read = [&] { return original.empty() ? *site : word_at(original,offset); };
+        auto branch = exit.conditional ? a64::branch_to(read() & 15,distance(site)) : a64::branch_to(distance(site));
         if (!branch && exit.conditional) {
-            site = source.code + exit.fallback_offset / sizeof(std::uint32_t);
+            offset = exit.fallback_offset;
+            site = source.code + offset / sizeof(std::uint32_t);
             branch = a64::branch_to(distance(site));
         }
         if (!branch) return;
-        exit.original = *site;
+        exit.original = read();
         exit.patched = site;
         patches.push_back({site,exit.call ? a64::with_link(*branch) : *branch});
     }
@@ -273,14 +313,17 @@ class Engine::Translator {
 
     // Queue links to translated successors and predecessors. The caller
     // applies all pending patches once the entire batch is connected.
-    void connect(Va pc, Block& b) {
+    void connect_inbound(Va pc, Block& b) {
+        if (const auto found = inbound.find(pc); found != inbound.end())
+            for (const auto [source,i] : found->second) link_exit(*source,source->exits[i],b);
+    }
+
+    void connect(Block& b, std::span<const std::byte> original = {}) {
         for (unsigned i = 0; i < b.exits.size(); ++i) {
             inbound[b.exits[i].target].push_back({&b,i});
             if (const auto target = cache.find(b.exits[i].target); target != cache.end())
-                link_exit(b,b.exits[i],target->second);
+                link_exit(b,b.exits[i],target->second,original);
         }
-        if (const auto found = inbound.find(pc); found != inbound.end())
-            for (const auto [source,i] : found->second) link_exit(*source,source->exits[i],b);
     }
 
     // The only way out of the cache. Restores every branch into the block, so
@@ -364,7 +407,7 @@ class Engine::Translator {
         // plain loads and stores are never reused after it.
         if (b.ordered != memory.ordered()) return false;
         if (b.shared) return valid(b,pc);
-        const auto now=revision.load(std::memory_order_acquire);
+        const auto now=(b.image_rx() ? images : revision).load(std::memory_order_acquire);
         if (b.revision==now) return true;
         if (!valid(b,pc) && !unchanged(b,pc)) return false;
         b.revision=now;
@@ -402,44 +445,85 @@ class Engine::Translator {
         old.code->reset();
     }
 
-    // Both publication paths have to use the same guard, metadata and
-    // entry convention. Only the engine's own copy may name a revision slot.
-    bool prepare_link(Block& block, const jit::LinkedBlock& linked) {
-        const bool guarded = needs_guard(block);
-        if (!block.budget_prefix) {
-            if (guarded) block.direct_index = take_direct_index();
-            block.exits.reserve(linked.exits.size());
-            for (const auto& exit : linked.exits) block.exits.push_back({exit});
+    // The disk representation is packed. Read just the metadata with
+    // unaligned-safe loads and keep the code as a view until the arena copy.
+    // Use this same layout for freshly lowered and restored code.
+    struct Code {
+        std::span<const std::byte> body, exits, faults;
+        bool linked{};
+
+        static bool matches(std::span<const std::byte> words, jit::Guard guard) {
+            if (words.size() < 8) return words.size() == 4;
+            std::uint32_t header[2];
+            std::memcpy(header,words.data(),sizeof header);
+            return jit::matches_link_options(header,guard);
         }
-        return guarded;
-    }
 
-    static void set_entry(Block& block, const void* entry, bool guarded) {
+        explicit Code(std::span<const std::byte> words) : body(words) {
+            if (words.size() < 8) return;
+            const auto meta = word_at(words,0);
+            linked = (meta & 0xffff0000u) == jit::chain_meta_magic;
+            if (!linked) return;
+            const auto count = (meta >> jit::chain_meta_exit_shift) & 255;
+            exits = words.last(count*16);
+            body = words.subspan(4,words.size()-4-exits.size());
+            if (((meta >> jit::chain_meta_guard_shift) & 3) == static_cast<unsigned>(jit::Guard::On)) {
+                const auto n = word_at(body,body.size()-4);
+                faults = body.last((n+1)*4).first(n*4);
+                body = body.first(body.size()-4-faults.size());
+            }
+        }
+
+        void append_faults(std::vector<host::GuardFaultSite>& sites) const {
+            for (std::size_t i = 0; i < faults.size(); i += 4) {
+                const auto w = word_at(faults,i);
+                sites.push_back({w >> 16 << 2,(w & 0xffff) << 2});
+            }
+        }
+    };
+
+    // Destinations are assigned but not yet writable. The only modified
+    // copies of the guard index and direct exits live in the arena.
+    void prepare_entry(Block& block, const Code& code, const void* entry) {
+        if (!code.linked) {
+            block.entry = std::bit_cast<jit::Entry>(entry);
+            return;
+        }
         block.code = static_cast<std::uint32_t*>(const_cast<void*>(entry));
-        if (block.direct_index) block.target = block.code;
-        else if (!guarded && !block.budget_prefix) block.target = block.code + jit::guard_words;
+        if (block.budget_prefix) return;
+        if (!needs_guard(block)) {
+            block.target = block.code + jit::guard_words;
+        } else if ((block.direct_index = block.image_rx() ? image_slot : take_direct_index())) {
+            block.target = block.code;
+            const auto word = word_at(code.body,4*jit::guard_index_word);
+            patches.push_back({block.code+jit::guard_index_word,word | (std::uint32_t{block.direct_index} << 5)});
+        }
+        block.exits.reserve(code.exits.size()/16);
+        for (std::size_t at = 0; at < code.exits.size(); at += 16) {
+            std::uint32_t w[4];
+            std::memcpy(w,code.exits.data()+at,sizeof w);
+            block.exits.push_back({{w[0] | (Va{w[1]} << 32),w[2] & ~3u,w[3],
+                                    (w[2] & 1) != 0,(w[2] & 2) != 0}});
+        }
     }
 
-    Block publish(Block block,std::span<const std::uint32_t> words) {
+    Block publish(Block block,std::span<const std::byte> words) {
         const auto start = profile ? Profiler::now() : 0;
-        if (slabs.empty() || slabs[current_slab].code->used()+16+words.size_bytes()>slab_bytes)
+        const Code code(words);
+        if (slabs.empty() || slabs[current_slab].code->used()+16+code.body.size()>slab_bytes)
             next_slab();
         block.slab=static_cast<std::uint8_t>(current_slab);
         auto& arena = *slabs[current_slab].code;
-        if (jit::has_chain_meta(words)) {
-            const auto linked = jit::linked_block(words);
-            words = linked.code;
-            const bool guarded = prepare_link(block,linked);
-            if (block.direct_index) {
-                indexed_words.assign(words.begin(),words.end());
-                indexed_words[jit::guard_index_word] |= std::uint32_t{block.direct_index} << 5;
-                words = indexed_words;
-            }
-            set_entry(block,arena.publish(words,linked.faults),guarded);
-        } else {
-            block.entry = std::bit_cast<jit::Entry>(arena.publish(words));
-        }
-        counters.code_bytes += words.size_bytes();
+        std::vector<host::GuardFaultSite> faults;
+        code.append_faults(faults);
+        JitArena::Publication item{code.body,faults};
+        const auto plan = [&]() -> std::span<const JitArena::Patch> {
+            prepare_entry(block,code,item.entry);
+            return patches;
+        };
+        arena.publish_batch({&item,1},std::cref(plan));
+        patches.clear();
+        counters.code_bytes += code.body.size();
         if (profile) {
             ++counters.arena_publishes;
             counters.publish_ns += Profiler::now() - start;
@@ -448,67 +532,65 @@ class Engine::Translator {
     }
 
     struct Pending {
-        Va pc;
-        Block block;
-        std::vector<std::uint32_t> storage;
-        jit::LinkedBlock linked;
-        bool guarded{};
+        Va pc, generation;
+        unsigned length, rights;
+        Code code;
+        Block* cached{};
     };
 
     void publish_batch(std::vector<Pending>& pending, Va pc, Block*& first) {
         auto& slab = slabs[current_slab];
-        // Avoid rehashing both tables to the exact size on every slab or
-        // shrinking them when reusing capacity after an invalidation.
         const auto reserve = [](auto& table, std::size_t extra) {
             const auto need = table.size() + extra;
             if (need > table.bucket_count()) table.reserve(std::max(need,2*table.size()));
         };
-        std::size_t exits = 0;
-        for (const auto& item : pending) exits += item.linked.exits.size();
+        std::size_t exits = 0, faults = 0;
+        for (const auto& item : pending) {
+            exits += item.code.exits.size()/16;
+            faults += item.code.faults.size()/4;
+        }
         reserve(cache,pending.size());
         reserve(inbound,exits);
-        patches.reserve(exits);
+        patches.reserve(exits + (chain_hops_set || !frame.flat_base ? pending.size() : 0));
         const auto sites = slab.sites.size()+pending.size();
         if (sites > slab.sites.capacity()) slab.sites.reserve(std::max(sites,2*slab.sites.size()));
-        std::vector<std::span<const std::uint32_t>> words;
-        std::vector<std::span<const host::GuardFaultSite>> faults;
-        std::vector<const void*> entries(pending.size());
-        words.reserve(pending.size());
-        faults.reserve(pending.size());
-        for (auto& item : pending) {
-            auto& b = item.block;
-            b.slab = static_cast<std::uint8_t>(current_slab);
-            if (item.linked.code.empty()) {
-                words.push_back(item.storage);
-            } else {
-                item.guarded = prepare_link(b,item.linked);
-                if (b.direct_index) {
-                    const auto offset = static_cast<std::size_t>(item.linked.code.data()-item.storage.data());
-                    item.storage[offset+jit::guard_index_word] |= std::uint32_t{b.direct_index} << 5;
-                }
-                words.push_back(item.linked.code);
-            }
-            faults.push_back(item.linked.faults);
+        std::vector<JitArena::Publication> batch;
+        std::vector<host::GuardFaultSite> redirects;
+        batch.reserve(pending.size());
+        redirects.reserve(faults);
+        for (const auto& item : pending) {
+            const auto start = redirects.size();
+            item.code.append_faults(redirects);
+            batch.push_back({item.code.body,std::span(redirects).subspan(start)});
         }
-        slab.code->publish_batch(words,entries,faults);
-        for (std::size_t i = 0; i < pending.size(); ++i) {
-            auto& item = pending[i];
-            auto& b = item.block;
-            counters.code_bytes += words[i].size_bytes();
-            if (!current(b,item.pc)) {
-                drop_direct_index(b);
-                continue;
+        const auto plan = [&]() -> std::span<const JitArena::Patch> {
+            // Install all targets first. Only older batches can have inbound
+            // links yet. Each new edge then needs just one target lookup,
+            // regardless of PC order (including a conditional self edge).
+            const bool older = !inbound.empty();
+            for (std::size_t i = 0; i < pending.size(); ++i) {
+                auto& item = pending[i];
+                auto& b = cache.try_emplace(item.pc).first->second;
+                item.cached = &b;
+                b.length = item.length;
+                b.rights = item.rights;
+                b.generation = item.generation;
+                b.revision = image_revision;
+                b.ordered = image_ordered;
+                b.slab = static_cast<std::uint8_t>(current_slab);
+                prepare_entry(b,item.code,batch[i].entry);
+                slab.sites.push_back(item.pc);
+                if (item.pc == pc) first = &b;
+                update_fast_link(item.pc,b);
+                if (older) connect_inbound(item.pc,b);
+                counters.code_bytes += item.code.body.size();
+                ++counters.persistent_hits;
             }
-            if (item.linked.code.empty()) b.entry = std::bit_cast<jit::Entry>(entries[i]);
-            else set_entry(b,entries[i],item.guarded);
-            slab.sites.push_back(item.pc);
-            auto& cached = cache.try_emplace(item.pc,std::move(b)).first->second;
-            if (item.pc == pc) first = &cached;
-            update_fast_link(item.pc,cached);
-            connect(item.pc,cached);
-            ++counters.persistent_hits;
-        }
-        apply_patches();
+            for (auto& item : pending) connect(*item.cached,item.code.body);
+            return patches;
+        };
+        slab.code->publish_batch(batch,std::cref(plan));
+        patches.clear();
     }
 
     // A view offers its image once. Publish one slab at a time and keep
@@ -516,15 +598,14 @@ class Engine::Translator {
     // Speculation may grow the cache, never recycle it.
     Block* preload(Va pc, Va remaining) {
         const auto start = profile ? Profiler::now() : 0;
-        const auto ordered = memory.ordered();
+        const auto ordered = image_ordered;
         std::vector<Pending> pending;
         auto end = slabs.empty() ? std::size_t{} : slabs[current_slab].code->used();
         Block* first = nullptr;
         Va publish_ns = 0;
         const auto flush = [&] {
             if (pending.empty()) return true;
-            if (image_revision != memory.image_revision()->load(std::memory_order_acquire) ||
-                ordered != memory.ordered()) {
+            if (image_revision != images.load(std::memory_order_acquire) || ordered != memory.ordered()) {
                 pending.clear();
                 return false;
             }
@@ -538,75 +619,63 @@ class Engine::Translator {
             }
             return true;
         };
-        // The disk index is ordered by RVA. Reuse the tag and permissions
-        // for adjacent blocks, but still check every byte under the VM lock.
-        Va page_base = UINT64_MAX, page_revision = 0;
+        // One bounded VM transaction per page. Never carry the lock across
+        // cache callbacks, I/O, publication, or another Memory operation.
+        // code_page marks the dependency before the copy. A racing writer
+        // invalidates the batch stamp at flush or in sweep_images below.
+        Va page_base = UINT64_MAX;
+        std::array<std::byte,page_size> snapshot;
         CodePage page;
         unsigned rights = 0;
-        const auto candidate = [&](Va at, jit::CachedBlock&& hit) {
-            // A refused first entry leaves the image for a later hit.
-            // Refusing a sibling only skips that particular translation.
+        const auto candidate = [&](Va at, jit::CachedBlockView hit) {
             const bool sibling = at != pc;
             if (!hit.from_disk || !hit.length || hit.length > remaining || at >= direct_limit ||
                 hit.source.empty() || hit.source.size() > page_size - at % page_size ||
-                hit.words.empty() || cache.contains(at) ||
-                !jit::matches_link_options(hit.words,ordered ? jit::Guard::Off : guard(at))) return sibling;
+                (!cache.empty() && cache.contains(at)) ||
+                !Code::matches(hit.words,ordered ? jit::Guard::Off : guard(at))) return sibling;
             const auto base = at & ~(page_size - 1);
-            const auto now = revision.load(std::memory_order_acquire);
-            if (base != page_base || now != page_revision) {
+            if (base != page_base) {
                 page_base = base;
-                page_revision = 0; // current() must confirm the tag after the rights probe
-                page = memory.code_page(at);
-                rights = memory.rights(at);
+                page = memory.code_page(base);
+                rights = memory.rights(base);
+                if (page.origin != MappingOrigin::Internal || (rights & (Execute|Write|Guard)) != Execute)
+                    page.generation = 0;
+                if (page.generation) {
+                    const auto window = memory.try_read_window(base,page_size);
+                    if (window.bytes.size() != page_size) page.generation = 0;
+                    else std::memcpy(snapshot.data(),window.bytes.data(),page_size);
+                }
+                // A page that was not executable at the first probe was
+                // not yet tracked. Bracket the rights and byte probes.
+                if (page.generation && page.generation != memory.generation(base)) page.generation = 0;
             }
-            if (!page.generation || page.origin != MappingOrigin::Internal ||
-                (rights & (Execute|Write|Guard)) != Execute) return sibling;
-            {
-                // A speculation must not fault or consume a one-shot guard,
-                // even if protection changes between the two probes.
-                const auto window = memory.try_read_window(at,hit.source.size());
-                if (window.bytes.empty() ||
-                    std::memcmp(window.bytes.data(),hit.source.data(),hit.source.size())) return sibling;
-            }
-            Block block;
-            block.length = hit.length;
-            block.ordered = ordered;
-            block.generation = page.generation;
-            block.revision = page_revision;
-            block.rights = rights;
-            if (!current(block,at)) return sibling;
-            page_revision = block.revision;
-            // A standalone loop can share the publication window, but
-            // callers must still enter it through execute().
-            jit::LinkedBlock linked;
-            if (jit::has_chain_meta(hit.words)) linked = jit::linked_block(hit.words);
-            const auto bytes = linked.code.empty() ? hit.words.size()*sizeof(hit.words[0]) : linked.code.size_bytes();
+            if (!page.generation || std::memcmp(snapshot.data()+(at-base),hit.source.data(),hit.source.size()))
+                return sibling;
+            const Code code(hit.words);
+            const auto bytes = code.body.size();
             if (bytes > slab_bytes) return sibling;
             end = (end + 15) & ~std::size_t{15};
             if (end + bytes > slab_bytes) {
                 if (!flush()) return false;
                 if (slabs.size() >= preload_slabs || !grow_slab()) {
-                    eager = false;
+                    preload_full = true;
                     return false;
                 }
                 end = 0;
             }
             end += bytes;
             if (profile) counters.guest_code_bytes += hit.source.size();
-            pending.push_back({at,std::move(block),std::move(hit.words),std::move(linked)});
+            pending.push_back({at,page.generation,hit.length,rights,code});
             return true;
         };
-        // Keep the visitor on the stack, including on cold cache misses.
         persistent->preload(pc,ordered,std::cref(candidate));
         flush();
         if (profile) {
             counters.decode_lower_ns += Profiler::now() - start - publish_ns;
             counters.publish_ns += publish_ns;
         }
-        // A writer could have invalidated an early member while we linked
-        // later ones. Disconnect it before entering any unguarded target.
         sweep_images();
-        return first;
+        return ordered == image_ordered ? first : nullptr;
     }
 
     // Jcc in the middle of a trace. The persistent cache has room for eight
@@ -638,20 +707,20 @@ class Engine::Translator {
         const auto known = cache.find(pc);
         block.budget_prefix = known != cache.end() && !known->second.budget_prefix;
         if (cacheable) {
-            const auto* hit=persistent->lookup(pc,block.ordered);
+            const auto hit=persistent->lookup(pc,block.ordered);
             // Never fetch beyond the current executable page or skip a
             // prefix-only budget. A changed instruction forces translation.
-            if (hit && hit->length<=remaining && hit->source.size()<=source.size() &&
-                hit->source.size()<=limit-pc && jit::matches_link_options(hit->words,alias)) {
-                memory.fetch(pc,source.data(),hit->source.size());
-                if (std::equal(hit->source.begin(),hit->source.end(),source.begin()) && valid(block,pc)) {
-                    block.length=hit->length;
+            if (hit && hit.length<=remaining && hit.source.size()<=source.size() &&
+                hit.source.size()<=limit-pc && Code::matches(hit.words,alias)) {
+                memory.fetch(pc,source.data(),hit.source.size());
+                if (std::equal(hit.source.begin(),hit.source.end(),source.begin()) && valid(block,pc)) {
+                    block.length=hit.length;
                     // A long cold launch can recycle its JIT arena and
                     // republish a block saved earlier in this same run.
-                    if (hit->from_disk) ++counters.persistent_hits;
+                    if (hit.from_disk) ++counters.persistent_hits;
                     else ++counters.cache_hits;
-                    if (profile) counters.guest_code_bytes += hit->source.size();
-                    return publish(std::move(block),hit->words);
+                    if (profile) counters.guest_code_bytes += hit.source.size();
+                    return publish(std::move(block),hit.words);
                 }
             }
         }
@@ -678,6 +747,8 @@ class Engine::Translator {
                 if (at > limit) {
                     block.last = limit;
                     block.shared |= tail.origin == MappingOrigin::MappedView;
+                    block.image_tail = tail.origin == MappingOrigin::Internal &&
+                        (memory.rights(limit) & (Execute|Write|Guard)) == Execute;
                 }
                 if (jit::ends_block(d,private_rx)) break;
             }
@@ -743,7 +814,7 @@ class Engine::Translator {
         ++counters.translations;
         if (block.guest_allocation) ++counters.guest_jit_blocks;
         if (profile) counters.guest_code_bytes += at-pc;
-        return publish(std::move(block),words);
+        return publish(std::move(block),std::as_bytes(std::span(words)));
     }
 
     Va instructions_left() const { return chain.budget >> jit::regs::budget_shift; }
@@ -753,23 +824,30 @@ class Engine::Translator {
     // left, see dispatch().
     std::uint64_t& exit_reason(const Cpu& cpu) {
         const auto pc = cpu.rip;
-        if (frame.failed || (cpu.rflags & 0x100)) return counters.exit_trap_or_fault;
+        if (frame.failed || chain.guard_fault || (cpu.rflags & 0x100)) return counters.exit_trap_or_fault;
         if (chain.hop_limit == 1) return counters.exit_hops;
-        if (pc >= direct_limit) return counters.exit_service;
+        if (yield_service || pc >= direct_limit) return counters.exit_service;
         if (!instructions_left()) return counters.exit_budget;
         const auto found = cache.find(pc);
         if (found == cache.end()) return counters.exit_untranslated;
         const auto& target = found->second;
         if (target.shared) return target.last ? counters.exit_straddling : counters.exit_guest_code;
-        if (target.fast_offset) return counters.exit_loop;
+        // lower_loop can produce just an AAPCS64 entry. Only indexed and
+        // call loops also have a fast_offset. None has a native chain target.
+        if (target.entry) return counters.exit_loop;
         if (target.budget_prefix || target.length > instructions_left()) return counters.exit_budget;
+        if (!target.target && target.code && !target.image_rx() && !target.direct_index)
+            return counters.exit_unlinked; // exhausted the guard indices
         if (target.direct_index && blocks_entered() >= chain.hop_limit) return counters.exit_hops;
-        if (!target.target || (target.direct_index && target.revision != revision.load(std::memory_order_acquire)))
+        if (!target.target || (target.direct_index &&
+            direct_revisions[target.direct_index] != chain.rev->load(std::memory_order_acquire)))
             return counters.exit_stale_rev;
         const auto i = jit::link_index(pc);
         const auto key = link_key(pc,target);
+        // A self loop can exhaust the hop allowance even when its entry
+        // skips the guard. A matching key alone says nothing about revisions.
         if (fast_links[i].key == key || fast_links[i + jit::fast_sets].key == key)
-            return counters.exit_stale_rev;
+            return blocks_entered() >= chain.hop_limit ? counters.exit_hops : counters.exit_unlinked;
         return fast_links[i].key != jit::empty_link ? counters.exit_slot_conflict : counters.exit_unlinked;
     }
 
@@ -814,7 +892,7 @@ public:
             if (const auto found = cache.find(pc); found != cache.end()) {
                 target = &found->second;
                 link = {pc,target};
-            } else if (eager && slabs.size() <= preload_slabs && pc < service_limit && remaining > 1) {
+            } else if (eager && !preload_full && slabs.size() <= preload_slabs && pc < service_limit && remaining > 1) {
                 target = preload(pc,remaining);
                 if (target) {
                     link = {pc,target};
@@ -868,7 +946,10 @@ public:
             auto& cached = it->second;
             link = {pc,&cached};
             update_fast_link(pc,cached);
-            if (inserted && !cached.budget_prefix) connect(pc,cached);
+            if (inserted && !cached.budget_prefix) {
+                connect_inbound(pc,cached);
+                connect(cached);
+            }
             apply_patches();
             // A shorter budget prefix can leave a longer translation in
             // place. In that case try_emplace did not move the prefix.
@@ -891,7 +972,7 @@ private:
         }
         try {
             if (self.service(*cpu,pc) &&
-                self.image_revision == self.memory.image_revision()->load(std::memory_order_acquire) &&
+                self.image_revision == self.images.load(std::memory_order_acquire) &&
                 self.image_ordered == self.memory.ordered()) return 1;
         } catch (...) {
             self.service_error = std::current_exception();
@@ -904,6 +985,20 @@ private:
 
     void run_native_chain(Cpu& cpu, const Block& first) {
         const auto& stubs=jit::chain_stubs();
+        if (chain_hops_set || !frame.flat_base) {
+            // All native guards in a chain read the same counter. Only a
+            // mixed chain needs the broad one. Sample it before checking
+            // that the image sweep still covers every image target.
+            if (image_only()) {
+                chain.rev = &images;
+                direct_revisions[image_slot] = image_ordered == memory.ordered() ? image_revision : 0;
+            } else {
+                chain.rev = &revision;
+                const auto stamp = revision.load(std::memory_order_acquire);
+                direct_revisions[image_slot] = image_revision == images.load(std::memory_order_acquire) &&
+                    image_ordered == memory.ordered() ? stamp : 0;
+            }
+        }
         chain.direct_revisions = direct_revisions.data();
         chain.guest_insns = 0;
         // C++ has just validated this block, so it needs no guard.
@@ -969,6 +1064,11 @@ private:
             chain.budget = (instructions << jit::regs::budget_shift) | blocks;
         };
         chain.hop_limit = single ? 1 : flat ? chain_flat_hops : 32;
+        // A local image loop also consults hop_limit. With no mutable
+        // targets in the arena the instruction grant already bounds it,
+        // just like an ordinary patched image back edge.
+        if (!single && flat && !chain_hops_set && image_only())
+            chain.hop_limit = jit::regs::max_chain_blocks;
         chain.tlb_tag_hi = next_tlb_tag_hi();
 
         if (first.code) {
@@ -995,10 +1095,22 @@ private:
                 next = &found->second;
                 link = {pc, next};
             }
-            if (!next->target || next->length > instructions_left()) break;
-            const bool stale = next->direct_index
+            if (next->length > instructions_left()) break;
+            if (!next->target) {
+                // A register loop has its own calling convention but can
+                // share this grant. Unlike linked entries it is not swept,
+                // so require its own image stamp and access mode to match.
+                if (!next->entry || next->fast_offset || next->budget_prefix || !next->image_rx() ||
+                    next->revision != images.load(std::memory_order_acquire) || next->ordered != memory.ordered())
+                    break;
+                ++counters.cache_hits;
+                const auto used = execute(cpu,instructions_left(),*next);
+                grant(instructions_left()-used,blocks_entered()+1);
+                continue;
+            }
+            const bool stale = next->direct_index > image_slot
                 ? next->revision != revision.load(std::memory_order_acquire)
-                : image_revision != memory.image_revision()->load(std::memory_order_acquire) ||
+                : image_revision != images.load(std::memory_order_acquire) ||
                       image_ordered != memory.ordered();
             if (stale) break;
             update_fast_link(pc, *next);

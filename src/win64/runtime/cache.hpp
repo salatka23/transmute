@@ -66,27 +66,25 @@ private:
         const Entry* find(const Key& key) const;
         // Empty when the entry does not fit the segment.
         std::span<const std::byte> record(const Entry& entry) const;
-        jit::CachedBlock copy(const Entry& entry) const;
+        jit::CachedBlockView view(const Entry& entry) const;
     };
     using Records = std::map<Key,jit::CachedBlock>;
     struct View final : jit::CodeCache {
         explicit View(PersistentCache& owner) : owner(owner) {}
         PersistentCache& owner;
         Records journal;
-        mutable Records restored;
         std::set<Key> preloaded; // one attempt per image and access mode (rva = 0)
         void preload(Va pc, bool ordered, const Visitor& visit) override;
-        const jit::CachedBlock* lookup(Va pc, bool ordered) const override;
+        jit::CachedBlockView lookup(Va pc, bool ordered) const override;
         bool remember(Va pc, unsigned length, std::span<const std::uint8_t> source,
                       std::span<const std::uint32_t> words, bool ordered) override;
-        const jit::CachedBlock* lookup(Va pc) const override { return lookup(pc,false); }
         bool remember(Va pc, unsigned length, std::span<const std::uint8_t> source,
                       std::span<const std::uint32_t> words) override {
             return remember(pc,length,source,words,false);
         }
     };
     std::optional<Key> key(Va pc, bool ordered, std::size_t size) const;
-    std::optional<jit::CachedBlock> restore(const Key& key);
+    jit::CachedBlockView restore(const Key& key) const;
     // Read the file under the prefix lock unless we already have this snapshot.
     void open(int directory);
     bool read_segments();

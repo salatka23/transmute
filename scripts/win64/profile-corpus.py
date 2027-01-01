@@ -8,6 +8,7 @@ phase breakdown, JIT code density, helper calls, and native chain exit reasons.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import shutil
@@ -194,6 +195,29 @@ def copy_into_prefix(prefix: Path, src: Path, guest_rel: str) -> str:
     return "C:\\" + guest_rel.replace("/", "\\")
 
 
+def stderr_lines(data: bytes | None) -> list[str]:
+    return (data or b"").decode("utf-8", errors="replace").splitlines()[-5:]
+
+
+def verify_go_build(runner: Path, prefix: Path, env: dict[str, str]) -> tuple[str, list[str]]:
+    """Run the built PE outside the timed build and check the pinned fixture's digest."""
+    output = prefix / "Work" / "out.exe"
+    if not output.is_file():
+        return "missing output", ["go build did not produce out.exe"]
+    try:
+        proc = subprocess.run(
+            [str(runner), "--engine", "jit", "--prefix", str(prefix), "--cwd", "C:\\Work", str(output)],
+            stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=60,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return "run timeout", stderr_lines(exc.stderr)
+    if proc.returncode:
+        return f"run exit({proc.returncode})", stderr_lines(proc.stderr)
+    if proc.stdout.strip() != b"6f94b8ad8d6f2743":
+        return "wrong output", [f"unexpected Go fixture output {proc.stdout[:80]!r}"]
+    return "ok", []
+
+
 def run_case(
     runner: Path,
     name: str,
@@ -208,12 +232,14 @@ def run_case(
     cwd: str | None = None,
 ) -> dict:
     prof_path = out_dir / f"{name}.json"
+    prof_path.unlink(missing_ok=True)
     cmd = [
         str(runner),
         "--engine",
         "jit",
         "--prefix",
         str(prefix),
+        "--stats",
         f"--profile={prof_path}",
     ]
     if cwd:
@@ -228,6 +254,7 @@ def run_case(
     if host_env:
         env.update(host_env)
 
+    stats = {}
     t0 = time.perf_counter()
     stdin_handle = open(stdin_file, "rb") if stdin_file else subprocess.DEVNULL
     try:
@@ -241,14 +268,30 @@ def run_case(
         )
         wall_ms = (time.perf_counter() - t0) * 1000.0
         status = "ok" if proc.returncode == 0 else f"exit({proc.returncode})"
-        stderr_tail = proc.stderr.decode("utf-8", errors="replace").splitlines()[-5:]
-    except subprocess.TimeoutExpired:
+        stderr_tail = stderr_lines(proc.stderr)
+        # --stats also reports callbacks. Returning from a guest comparator
+        # ends a native chain and contributes to exit_service.
+        for i in reversed(range(len(stderr_tail))):
+            if not stderr_tail[i].startswith('{"host":"arm64",'):
+                continue
+            try:
+                report = json.loads(stderr_tail[i])
+            except json.JSONDecodeError:
+                continue
+            if "callbacks" in report and "services" in report:
+                stats = {key: report[key] for key in ("callbacks", "services")}
+                stderr_tail.pop(i)
+                break
+    except subprocess.TimeoutExpired as exc:
         wall_ms = (time.perf_counter() - t0) * 1000.0
         status = f"timeout({timeout_s}s)"
-        stderr_tail = []
+        stderr_tail = stderr_lines(exc.stderr)
     finally:
         if stdin_handle is not subprocess.DEVNULL:
             stdin_handle.close()
+
+    if name == "go-build" and status == "ok":
+        status, stderr_tail = verify_go_build(runner, prefix, env)
 
     profile = None
     if prof_path.is_file():
@@ -263,6 +306,7 @@ def run_case(
         "status": status,
         "wall_ms": round(wall_ms, 2),
         "stderr_tail": stderr_tail,
+        "stats": stats,
         "profile": profile,
     }
 
@@ -294,17 +338,23 @@ def render_markdown(rows: list[dict]) -> str:
             f"{n_trans:,} | {dec_ms:.1f} | {ratio} | {load_init_ms:.1f} | {run_ms:.1f} |"
         )
 
+    for r in rows:
+        if r["status"] != "ok" and r.get("stderr_tail"):
+            tail = " ".join(" ".join(r["stderr_tail"]).split())[-320:]
+            lines.append(f"\n- {r['name']} err <code>{html.escape(tail)}</code>")
+
     lines += [
         "",
         "### Corpus Helper Calls & Native Chain Exits",
         "",
-        "| Program | `vector_io` | `commit_fp` | `flag_helper` | `slow_mem` | Native Links | Workers | Top Chain Exits |",
-        "|---|--:|--:|--:|--:|--:|--:|---|",
+        "| Program | `vector_io` | `commit_fp` | `flag_helper` | `slow_mem` | Native Links | Workers | Services | Callbacks | Top Chain Exits |",
+        "|---|--:|--:|--:|--:|--:|--:|--:|--:|---|",
     ]
     for r in rows:
         p = r.get("profile") or {}
         helpers = p.get("helpers") or {}
         exits = p.get("hub_exits") or {}
+        stats = r.get("stats") or {}
         totals = p.get("totals") or {}
         top_exits = ", ".join(
             f"{k.removeprefix('exit_')}={v}"
@@ -315,7 +365,7 @@ def render_markdown(rows: list[dict]) -> str:
             f"| {r['name']} | {helpers.get('vector_io_calls', 0):,} | "
             f"{helpers.get('commit_fp_calls', 0):,} | {helpers.get('flag_helper_calls', 0):,} | "
             f"{helpers.get('slow_mem_calls', 0):,} | {totals.get('native_links', 0):,} | "
-            f"{totals.get('workers', 0)} | {top_exits} |"
+            f"{totals.get('workers', 0)} | {stats.get('services', '-')} | {stats.get('callbacks', '-')} | {top_exits} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -534,6 +584,7 @@ def main() -> int:
             go_exe,
             lambda p: [
                 "build",
+                "-buildvcs=false",
                 "-o",
                 "C:\\Work\\out.exe",
                 copy_into_prefix(p, fx["go_dir"], "Work/gomod") + "\\main.go",
@@ -543,6 +594,7 @@ def main() -> int:
                 "GOROOT": "C:\\Apps\\go-build",
                 "GOCACHE": "C:\\Work\\gocache",
                 "GOPATH": "C:\\Work\\gopath",
+                "CGO_ENABLED": "0",
                 "GOMAXPROCS": "1",
                 "GOTOOLCHAIN": "local",
                 "GOPROXY": "off",

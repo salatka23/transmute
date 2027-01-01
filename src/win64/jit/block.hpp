@@ -178,7 +178,8 @@ const LinkOptions& link_options() noexcept;
 // published code. The owner may patch a branch to the target's entry over
 // `offset`: a B, a BL if `call`, or a B.cond if `conditional`. If the B.cond
 // cannot reach, the word at `fallback_offset`, where it leads, takes a B.
-// Unpatched, the exit stores the guest PC and enters the dispatcher.
+// Unpatched, the exit stores the guest PC and dispatches or ends the
+// chain directly if there can be neither a link nor a service.
 struct DirectExit {
     Va target{};
     std::uint32_t offset{};

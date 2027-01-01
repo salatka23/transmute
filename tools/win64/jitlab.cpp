@@ -6,6 +6,7 @@
 #include "transmute/jit.hpp"
 #include "win64/cpu.hpp"
 #include "win64/host/darwin/jit_arena.hpp"
+#include "win64/jit/a64.hpp"
 #include "win64/jit/block.hpp"
 #include "win64/jit/chain.hpp"
 #include "win64/jit/loop.hpp"
@@ -18,6 +19,7 @@
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1159,18 +1161,20 @@ std::string describe_fault(const std::exception_ptr& error) {
 }
 
 // Linked words run under the native dispatcher. Their exits back to the start of
-// the block are patched, once with and once without the guard. All others miss
-// in an empty table and leave.
+// the block are patched, once with and once without the guard. Other exits
+// miss in an empty table unless the test installs a link or a service.
 enum class Entered { Standalone, Linked, Guarded, StaleSelf };
 
 // The alias at jit::guard_window for code lowered with jit::Guard::On. Open, it
 // allows every access of the corpus. Closed, all of them fault and continue
 // where the host would send them.
 enum class Alias { None, Open, Closed };
+enum class DispatchProbe { Empty, First, Second, Service };
 
 DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t> all_words,
                             bool force_checked, Entered entered = Entered::Standalone,
-                            Alias alias = Alias::None, Va hop_limit = 1024, bool patch = true) {
+                            Alias alias = Alias::None, Va hop_limit = 1024, bool patch = true,
+                            DispatchProbe probe = DispatchProbe::Empty) {
     DiffResult res{};
     const bool linked = entered != Entered::Standalone;
     std::vector<std::uint32_t> words(all_words.begin(), all_words.end());
@@ -1311,9 +1315,22 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
     }
 
     static std::vector<jit::FastLink> no_links(jit::fast_table_size);
+    std::vector<jit::FastLink> test_links;
+    bool service_called = false;
     if (linked) {
-        engine.map_external_memory(kA64LinksVa, reinterpret_cast<std::uint8_t*>(no_links.data()),
-                                   no_links.size() * sizeof(jit::FastLink), false);
+        if (probe == DispatchProbe::First || probe == DispatchProbe::Second) {
+            test_links.resize(jit::fast_table_size);
+            const auto i = jit::link_index(kGuestCodeBase);
+            const auto* entry = reinterpret_cast<const void*>(kA64CodeVa);
+            test_links[i] = {kGuestCodeBase,entry};
+            if (probe == DispatchProbe::Second) {
+                test_links[i + jit::fast_sets] = test_links[i];
+                test_links[i].key = kGuestCodeBase + 1;
+            }
+        }
+        auto& table = test_links.empty() ? no_links : test_links;
+        engine.map_external_memory(kA64LinksVa, reinterpret_cast<std::uint8_t*>(table.data()),
+                                   table.size() * sizeof(jit::FastLink), !test_links.empty());
         auto& chain = native.chain;
         chain.table = reinterpret_cast<const jit::FastLink*>(kA64LinksVa);
         chain.rev = reinterpret_cast<const std::atomic<Va>*>(kA64FrameVa + offsetof(PageAlignedFrame, revision));
@@ -1362,6 +1379,15 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
         helper_calls.emplace(address, call);
         return address;
     };
+
+    if (probe == DispatchProbe::Service) {
+        native.chain.direct_limit = kGuestCodeBase;
+        native.chain.service_dispatch = reinterpret_cast<jit::ServiceDispatch>(helper(
+            [&](transmute::CpuState& s, transmute::GuestMemory&) {
+                service_called = s.x[2] == kGuestCodeBase;
+                s.x[0] = 0; // decline this service and leave the chain
+            }, 1));
+    }
 
     // Generated code should have done this access itself.
     const auto count_plain = [&](Va at, unsigned bytes, std::uint8_t rights) {
@@ -1573,6 +1599,7 @@ DiffResult run_differential(const CorpusCase& tc, std::span<const std::uint32_t>
             throw std::runtime_error("x" + std::to_string(r) + " not preserved");
         }
         if (end.fpcr) throw std::runtime_error("FPCR not restored");
+        if (probe == DispatchProbe::Service && !service_called) throw std::runtime_error("service was bypassed");
         if (chain.guard_fault != (res.guard_faults ? kGuestCodeBase : 0))
             throw std::runtime_error("a faulted access was not reported");
     } catch (const std::exception& e) {
@@ -1726,10 +1753,15 @@ void print_disassembly(std::span<const std::uint32_t> words, const std::string& 
         ("jitlab_disasm_" + std::to_string(std::random_device{}()) + ".o");
     write_minimal_aarch64_elf(tmp_path, code);
 
+#ifdef _WIN32
     // Wrap whole command in outer quotes for Windows cmd.exe / _popen quoting rules.
     const std::string cmd = "\"\"" + objdump_path +
                             "\" -d --no-show-raw-insn \"" + tmp_path.string() + "\"\"";
     FILE* pipe = _popen(cmd.c_str(), "r");
+#else
+    const std::string cmd = "\"" + objdump_path + "\" -d --no-show-raw-insn \"" + tmp_path.string() + "\"";
+    FILE* pipe = popen(cmd.c_str(), "r");
+#endif
     if (!pipe) {
         for (std::size_t i = 0; i < code.size(); ++i) {
             std::cout << "  " << std::setw(4) << std::setfill(' ') << (i * 4) << ": 0x"
@@ -1749,7 +1781,11 @@ void print_disassembly(std::span<const std::uint32_t> words, const std::string& 
             std::cout << "  " << sv;
         }
     }
+#ifdef _WIN32
     _pclose(pipe);
+#else
+    pclose(pipe);
+#endif
     std::error_code ec;
     std::filesystem::remove(tmp_path, ec);
 }
@@ -2102,6 +2138,7 @@ void print_usage() {
         << "  --guard                      Lower plain linked code for the guarded alias, and run it with\n"
         << "                               the alias open and with every access to it faulting\n"
         << "  --no-exec                    Skip ReferenceEngine differential execution\n"
+        << "  --bench-lower <rounds>       Time lower_into on predecoded blocks, with --linked/--guard as selected\n"
         << "  --stress-fit <n>             Lower 64-instruction blocks of every supported instruction form and n\n"
         << "                               random ones in all modes. Fails if one does not fit\n"
         << "  --stress-diff <n>            Run n random blocks against the interpreter, with operands that cross\n"
@@ -2109,6 +2146,39 @@ void print_usage() {
         << "  --seed <n>                   Seed of the stress modes (default: 1)\n"
         << "  --verbose                    Print decoded x64 ops and failure diagnostics\n"
         << "  --help                       Show this help message\n";
+}
+
+// Time the same lowering entry point as the engine, excluding decoding,
+// publication and execution. Keep the output buffer across translations.
+void bench_lower(const std::vector<CorpusCase>& cases, const Options& opt, unsigned rounds) {
+    Memory code;
+    code.map(kGuestCodeBase, 0x4000, Read | Write | Execute);
+    std::vector<std::vector<Decoded>> corpus;
+    for (const auto& tc : cases) corpus.push_back(decode_block_bytes(code, kGuestCodeBase, tc.bytes));
+    std::vector<std::uint32_t> out;
+    for (bool ordered : {false, true}) {
+        if (opt.mode == (ordered ? "plain" : "ordered")) continue;
+        const auto guard = opt.guard && !ordered ? jit::Guard::On : jit::Guard::Off;
+        const auto pass = [&] {
+            std::uint64_t words = 0;
+            for (const auto& block : corpus) {
+                jit::lower_into(block, out, opt.show_linked, ordered, false, guard);
+                words += out.size();
+            }
+            return words;
+        };
+        const auto expected = pass();
+        std::uint64_t words = 0;
+        const auto start = std::chrono::steady_clock::now();
+        for (unsigned i = 0; i < rounds; ++i) words += pass();
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+        if (words != expected * rounds) throw std::logic_error("inconsistent lowering size");
+        const auto blocks = corpus.size() * rounds;
+        std::cout << "[bench-lower] " << (ordered ? "ordered" : "plain")
+                  << (opt.show_linked ? " linked" : " standalone") << (guard == jit::Guard::On ? " guard" : "")
+                  << " blocks=" << blocks << " words=" << words << " seconds=" << elapsed.count()
+                  << " blocks/s=" << static_cast<std::uint64_t>(blocks / elapsed.count()) << "\n";
+    }
 }
 
 ModeReport analyze_mode(const CorpusCase& tc, std::span<const Decoded> decoded,
@@ -2641,6 +2711,24 @@ bool check_emitter_sequences() {
     Memory code;
     code.map(kGuestCodeBase, 0x4000, Read | Write | Execute);
     unsigned tests = 0, failures = 0;
+    // Generate every rotation and element width independently of the
+    // encoder. Include runs that wrap bit zero and the 32-bit aliases.
+    for (unsigned size = 2; size <= 64; size *= 2) {
+        for (unsigned ones = 1; ones < size; ++ones) {
+            std::uint64_t mask = (Va{1} << ones) - 1;
+            for (unsigned i = size; i < 64; i *= 2) mask |= mask << i;
+            for (unsigned r = 0; r < size; ++r) {
+                const unsigned expected = ((size == 64 ? 1u : 0u) << 22) | (r << 16) |
+                    ((((-2u * size) & 63) | (ones - 1)) << 10);
+                if (a64::logical_immediate(mask) != expected ||
+                    (size <= 32 && a64::logical_immediate(static_cast<unsigned>(mask),false) != expected))
+                    throw std::logic_error("A64 logical immediate encoding");
+                mask = std::rotr(mask,1);
+            }
+        }
+    }
+    for (Va invalid : {0ULL,~0ULL,5ULL,0x8000000000000005ULL,0x8081808180818081ULL})
+        if (a64::logical_immediate(invalid)) throw std::logic_error("invalid A64 logical immediate");
     const auto check = [&](const char* hex, std::function<void(Cpu&, Memory&)> setup = {},
                            int fault_at = -1, bool direct_fp = false) {
         CorpusCase tc;
@@ -2670,6 +2758,18 @@ bool check_emitter_sequences() {
     check("480fbe06480fbf4e02486356040fbe4608"); // signed loads to X and W
     check("488b06488b4e084883c610488b5610488d7610488b5e08"); // ADD and LEA move the base
     check("8b0648ffc68b4e0348ffce8b56084883ee088b5e14"); // INC, DEC and SUB rebase the window
+    check("488b04ce48ffc1488b14ce4883c61048ffc9488b1cce4883ee084c8b04ce"); // advance both base and scaled index
+    check("488b04ce31c9488b14ce"); // 32-bit index write invalidates the window
+    check("488b04ce4883c101488b14ce", [](Cpu& cpu, Memory& m) {
+        cpu.gpr[Rsi] = kGuestSrcPtr + page_size - 32;
+        m.protect(kGuestSrcPtr + page_size, page_size, None);
+    }, 2); // second access faults with the advanced RCX
+    check("488b044948ffc1488b1449", [](Cpu& cpu, Memory&) {
+        cpu.gpr[Rcx] = kGuestSrcPtr / 3 + 1;
+    }); // same register supplies base and index
+    check("4c8bd64c8bd94b8b04da49ffc34b8b14da"); // both address registers unpinned
+    check("ffe0", [](Cpu& cpu, Memory&) { cpu.gpr[Rax] = 0xffff800000001234ULL; });
+    check("ffd0", [](Cpu& cpu, Memory&) { cpu.gpr[Rax] = 0x800000000000ULL; }, 0);
     check("ffe0", {}, 0); // indirect JMP through a pin, noncanonical
     check("ffd4"); // CALL RSP must branch to the pre-push value
     check("ffd3"); // CALL through an unmodified pin
@@ -2702,6 +2802,14 @@ bool check_emitter_sequences() {
     check("c4e37540c27f", {}, -1, true); // masked VDPPS across both halves
     check("660f3a41d333", {}, -1, true); // DPPD
     check("c4e27596c2", {}, -1, true); // VFMADDSUB132PS
+    check("c4e27db8c0", {}, -1, true); // all three FMA operands alias
+    check("c5fc28d8c4e275b8c2", {}, -1, true); // ymm3 needs the old addend
+    check("c5fc28c3c4e275b8c2", [](Cpu& cpu, Memory&) { cpu.mxcsr |= 0x8000; }); // exact replay
+    // Two rounded scalars share their upper lanes. A later VBLENDVPS
+    // spills both halves, reusing the same temporary to assemble them.
+    check("c463fd0acbb0c4611560c7c4e37d0aeb08c4e31d4ac2ab", [](Cpu& cpu, Memory& mem) {
+        random_state(13582760052274410812ULL, cpu, mem);
+    });
     check("c4e2f597c2", {}, -1, true); // VFMSUBADD132PD
     check("f20fd0c1f20f7cc1", {}, -1, true); // ADDSUBPS, HADDPS
     check("0f2ec10f44c20f9ac14801d0", {}, -1, true); // UCOMISS / CMOV / SETP
@@ -2734,7 +2842,8 @@ bool check_emitter_sequences() {
     });
     // Test the retire and hop counts independently of the interpreter.
     // A differential comparison alone also accepts a prematurely stopped loop.
-    const auto loop = [&](const char* name, const char* hex, bool ordered, bool fault = false) {
+    const auto loop = [&](const char* name, const char* hex, bool ordered, bool fault = false,
+                          unsigned exit_after = 0) {
         CorpusCase tc;
         tc.bytes = parse_hex_bytes(hex);
         tc.may_fault = fault;
@@ -2753,7 +2862,8 @@ bool check_emitter_sequences() {
             };
             const auto r = run_differential(tc, words, checked, entered, Alias::None, hops, patch);
             ++tests;
-            if (r.status != ExecStatus::Pass || r.jit_retired != expected * length ||
+            const auto refund = exit_after && expected == iterations ? length - exit_after : 0;
+            if (r.status != ExecStatus::Pass || r.jit_retired != expected * length - refund ||
                 r.blocks_entered != expected + (fault ? 1 : 0)) {
                 ++failures;
                 std::cout << "  FAIL " << name << " budget=" << budget << " hops=" << hops
@@ -2785,7 +2895,10 @@ bool check_emitter_sequences() {
             const auto guarded = jit::lower(decoded, true, false, false, jit::Guard::On);
             for (const auto alias : {Alias::Closed,Alias::Open}) {
                 const auto r = run_differential(tc, guarded, false, Entered::Linked, alias, 5);
-                const Va expected = alias == Alias::Closed ? 1 : 5;
+                const bool uses_memory = std::ranges::any_of(decoded, [](const Decoded& d) {
+                    return d.dst.kind == Kind::Mem || (d.src.kind == Kind::Mem && d.op != Op::Lea);
+                });
+                const Va expected = alias == Alias::Closed && uses_memory ? 1 : 5;
                 ++tests;
                 if (r.status != ExecStatus::Pass || r.jit_retired != expected * length || r.blocks_entered != expected) {
                     ++failures;
@@ -2796,8 +2909,29 @@ bool check_emitter_sequences() {
         }
     };
     if (jit::link_options().direct) {
+        // An unpatched self edge must still find either way of the link
+        // table and a service must still run when both ways are empty.
+        for (const char* hex : {"ebfe", "ffe3"}) {
+            CorpusCase tc;
+            tc.bytes = parse_hex_bytes(hex);
+            tc.budget = 16;
+            tc.setup = [](Cpu& cpu, Memory&) { cpu.gpr[Rbx] = kGuestCodeBase; };
+            const auto words = jit::lower(decode_block_bytes(code, kGuestCodeBase, tc.bytes), true, true);
+            for (auto probe : {DispatchProbe::First, DispatchProbe::Second, DispatchProbe::Service}) {
+                const auto r = run_differential(tc, words, false, Entered::Linked, Alias::None, 3, false, probe);
+                ++tests;
+                if (r.status != ExecStatus::Pass || r.jit_retired != (probe == DispatchProbe::Service ? 1u : 3u)) {
+                    ++failures;
+                    std::cout << "  FAIL dispatch " << hex << " probe=" << static_cast<int>(probe)
+                              << " retired=" << r.jit_retired << " " << r.detail << "\n";
+                }
+            }
+        }
         loop("int_branchy_loop", "4801d04883c2054883e90175f3", true);
         for (const bool ordered : {false,true}) {
+            // CMP rcx,1 / JE exit / ADD rax,rdx / SUB rcx,1 / back edge
+            loop("trace_jmp", "4883f90174094801d04883e901ebf1", ordered, false, 2);
+            loop("trace_jcc", "4883f90174094801d04883e90175f1", ordered, false, 2);
             loop("byte_scan", "0fb6064883c60183f8ff75f4", ordered);
             loop("byte_scan_fault", "0fb6064883c60183f8ff75f4", ordered, true);
             loop("sse2_search", "f30f6f06660f74c1660fd7c04883c6104883e90175ea", ordered);
@@ -2929,7 +3063,7 @@ int stress_diff(Random& rng, unsigned count) {
 
 int main(int argc, char** argv) {
     Options opt{};
-    std::optional<unsigned> fit, diff;
+    std::optional<unsigned> fit, diff, bench;
     Random rng{1};
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -2959,6 +3093,9 @@ int main(int argc, char** argv) {
             opt.objdump_path = argv[++i];
         } else if (arg == "--seed" && i + 1 < argc) {
             rng.state = std::strtoull(argv[++i], nullptr, 0);
+        } else if (arg == "--bench-lower" && i + 1 < argc) {
+            bench = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 0));
+            if (!*bench) return 2;
         } else if (arg == "--stress-fit" && i + 1 < argc) {
             fit = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 0));
         } else if (arg == "--stress-diff" && i + 1 < argc) {
@@ -3000,6 +3137,11 @@ int main(int argc, char** argv) {
         if (cases.empty()) {
             std::cerr << "No corpus blocks matched filter '" << opt.filter << "'.\n";
             return 1;
+        }
+
+        if (bench) {
+            bench_lower(cases, opt, *bench);
+            return 0;
         }
 
         std::vector<BlockReport> reports;

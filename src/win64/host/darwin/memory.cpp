@@ -1146,7 +1146,10 @@ void Memory::read_for_update(Va address, void* dst, std::size_t size) const {
 
 void Memory::fetch(Va address, void* dst, std::size_t size) const {
     if (auto* p = impl_->fast(address, size, fast_exec)) {
-        std::memcpy(dst, p, size);
+        // Inline the decoder's full instruction window. Never round up:
+        // byte 16 may belong to a different guest page.
+        if (size == 15) std::memcpy(dst, p, 15);
+        else std::memcpy(dst, p, size);
         return;
     }
     std::lock_guard lock(impl_->mutex);

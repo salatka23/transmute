@@ -90,9 +90,9 @@ void JitArena::reset() {
 }
 
 const void* JitArena::publish(std::span<const std::uint32_t> words, std::span<const host::GuardFaultSite> faults) {
-    const void* entry{};
-    publish_batch({&words, 1}, {&entry, 1}, {&faults, 1});
-    return entry;
+    Publication block{std::as_bytes(words),faults};
+    publish_batch({&block,1});
+    return block.entry;
 }
 
 void JitArena::publish_batch(std::span<const std::span<const std::uint32_t>> blocks,
@@ -100,39 +100,56 @@ void JitArena::publish_batch(std::span<const std::span<const std::uint32_t>> blo
                              std::span<const std::span<const host::GuardFaultSite>> faults) {
     if (blocks.size() != entries.size() || (!faults.empty() && faults.size() != blocks.size()))
         throw std::logic_error("JIT batch without its entries");
+    std::vector<Publication> batch(blocks.size());
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        batch[i].code = std::as_bytes(blocks[i]);
+        if (!faults.empty()) batch[i].faults = faults[i];
+    }
+    publish_batch(batch);
+    for (std::size_t i = 0; i < blocks.size(); ++i) entries[i] = batch[i].entry;
+}
+
+void JitArena::publish_batch(std::span<Publication> blocks, const Planner& plan) {
     if (blocks.empty()) return;
     std::lock_guard lock(mutex_);
     const auto align = [](std::size_t at) { return (at + 15) & ~std::size_t{15}; };
     const auto first = align(used());
     auto end = first;
-    for (std::size_t i = 0; i < blocks.size(); ++i) {
-        const auto offset = align(end);
-        const auto words = blocks[i];
-        if (words.empty() || offset > capacity_ || words.size() > (capacity_ - offset) / sizeof(words[0]))
-            throw std::runtime_error("empty or oversized JIT publication");
-        entries[i] = base_ + offset;
-        end = offset + words.size_bytes();
-    }
     std::vector<host::GuardFaultSite> sites; // by their offsets in this arena
-    for (std::size_t i = 0; i < faults.size(); ++i) {
-        const auto start = static_cast<std::uint32_t>(static_cast<const std::byte*>(entries[i]) - base_);
-        for (const auto [at, slow] : faults[i]) sites.push_back({start + at, start + slow});
+    for (auto& block : blocks) {
+        const auto offset = align(end);
+        if (block.code.empty() || block.code.size() % 4 || offset > capacity_ || block.code.size() > capacity_ - offset)
+            throw std::runtime_error("empty or oversized JIT publication");
+        block.entry = base_ + offset;
+        end = offset + block.code.size();
+        const auto start = static_cast<std::uint32_t>(offset);
+        for (const auto [at, slow] : block.faults) sites.push_back({start + at, start + slow});
     }
     if (!sites.empty()) {
         if (!host::add_slab(reinterpret_cast<std::uintptr_t>(base_), capacity_, sites))
             throw std::runtime_error("JIT fault site registration");
         guarded_ = true;
     }
+    const auto patches = plan ? plan() : std::span<const Patch>{};
+    const auto inside = [&](const Patch& patch) {
+        const auto* site = static_cast<const std::byte*>(patch.site);
+        return site >= base_ + first && site < base_ + end;
+    };
+    bool external = false;
     // No calls to guest code, allocation or throwing operations while writable.
     pthread_jit_write_protect_np(0);
-    auto offset = first;
-    for (const auto words : blocks) {
-        offset = align(offset);
-        std::memcpy(base_ + offset, words.data(), words.size_bytes());
-        offset += words.size_bytes();
+    for (const auto& block : blocks)
+        std::memcpy(const_cast<void*>(block.entry),block.code.data(),block.code.size());
+    for (const auto& patch : patches) {
+        std::atomic_ref(*static_cast<std::uint32_t*>(patch.site)).store(patch.word, std::memory_order_relaxed);
+        external |= !inside(patch);
     }
     pthread_jit_write_protect_np(1);
     sys_icache_invalidate(base_ + first, end - first);
+    // A previous slab can be hundreds of MiB away. Never invalidate the gap.
+    if (external)
+        for (const auto& patch : patches)
+            if (!inside(patch)) sys_icache_invalidate(patch.site,sizeof(patch.word));
     used_.store(end, std::memory_order_relaxed);
 }
 

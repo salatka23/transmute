@@ -153,7 +153,7 @@ private:
     struct HotService {
         // Routed leaves keep the normal dispatch order (including aliases
         // and error handling). Only explicitly audited exports can opt in.
-        enum class Chain { Never, Leaf, Disk, File, Routed };
+        enum class Chain { Never, Leaf, Disk, File, Routed, Poll, LeafOrRouted };
         // FileApi's disk range is disjoint from sockets and pipes.
         static bool disk_handle(Va handle) { return handle >= 0x10000 && handle < 0x20000; }
         using Handler = bool (*)(Runtime&, GuestThread&);

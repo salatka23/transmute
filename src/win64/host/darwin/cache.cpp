@@ -424,32 +424,17 @@ std::span<const std::byte> PersistentCache::Segment::record(const Entry& entry) 
     return {source.data.get()+entry.offset,size};
 }
 
-namespace {
-// A visitor can take either vector. Reuse the capacity of whatever it left
-// behind (in particular the guest source, used only for the comparison).
-void copy_into(jit::CachedBlock& block, const auto& entry, std::span<const std::byte> bytes) {
-    block.length = entry.length;
-    block.from_disk = true;
-    const auto* start = reinterpret_cast<const std::uint8_t*>(bytes.data());
-    block.source.assign(start,start+entry.source_size);
-    block.words.resize(entry.word_count);
-    std::memcpy(block.words.data(),bytes.data()+entry.source_size,bytes.size()-entry.source_size);
-}
+jit::CachedBlockView PersistentCache::Segment::view(const Entry& entry) const {
+    // record verifies every intersecting chunk once, even for split words.
+    const auto bytes = record(entry);
+    if (bytes.empty()) return {};
+    return {entry.length,{reinterpret_cast<const std::uint8_t*>(bytes.data()),entry.source_size},
+            bytes.subspan(entry.source_size),true};
 }
 
-jit::CachedBlock PersistentCache::Segment::copy(const Entry& entry) const {
-    jit::CachedBlock block{};
-    if (const auto bytes = record(entry); !bytes.empty()) copy_into(block,entry,bytes);
-    return block;
-}
-
-std::optional<jit::CachedBlock> PersistentCache::restore(const Key& key) {
+jit::CachedBlockView PersistentCache::restore(const Key& key) const {
     for (auto segment = segments_.rbegin(); segment != segments_.rend(); ++segment)
-        if (const auto* entry = segment->find(key)) {
-            auto block = segment->copy(*entry);
-            if (!block.from_disk) return {};
-            return block;
-        }
+        if (const auto* entry = segment->find(key)) return segment->view(*entry);
     return {};
 }
 
@@ -459,9 +444,8 @@ void PersistentCache::View::preload(Va pc, bool ordered, const Visitor& visit) {
     if (!key) return;
     const Key image{key->identity,key->base,0,ordered};
     if (preloaded.contains(image) || journal.contains(*key)) return;
-    auto hit = owner.restore(*key);
-    if (!hit) return;
-    if (!visit(pc,std::move(*hit))) return;
+    const auto hit = owner.restore(*key);
+    if (!hit || !visit(pc,hit)) return;
     preloaded.insert(image);
     const Key first{key->identity,key->base,0,false}, last{key->identity,key->base,UINT32_MAX,true};
     // Scan the sorted ranges newest first. Advancing one cursor per newer
@@ -495,21 +479,17 @@ void PersistentCache::View::preload(Va pc, bool ordered, const Visitor& visit) {
                 prefetched = std::min(stop,chunk+16);
                 if (prefetched-chunk > 1) payload.prefetch(chunk,prefetched-chunk);
             }
-            const auto bytes = segment->record(*it);
-            if (bytes.empty()) continue;
-            copy_into(*hit,*it,bytes);
-            if (!visit(it->base+it->rva,std::move(*hit))) return;
+            const auto block = segment->view(*it);
+            if (block && !visit(it->base+it->rva,block)) return;
         }
     }
 }
 
-const jit::CachedBlock* PersistentCache::View::lookup(Va pc, bool ordered) const {
+jit::CachedBlockView PersistentCache::View::lookup(Va pc, bool ordered) const {
     const auto key = owner.key(pc,ordered,1);
-    if (!key) return nullptr;
-    if (auto local=journal.find(*key); local!=journal.end()) return &local->second;
-    if (auto found=restored.find(*key); found!=restored.end()) return &found->second;
-    auto block = owner.restore(*key);
-    return block ? &restored.emplace(*key,std::move(*block)).first->second : nullptr;
+    if (!key) return {};
+    if (auto local=journal.find(*key); local!=journal.end()) return jit::CachedBlockView::of(local->second);
+    return owner.restore(*key);
 }
 
 bool PersistentCache::View::remember(Va pc, unsigned length, std::span<const std::uint8_t> source,

@@ -4,6 +4,7 @@
 #include "win64/runtime/handle_transfer.hpp"
 #include "win64/host/darwin/process.hpp"
 #include "win64/runtime/console.hpp"
+#include "win64/runtime/deadline.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/environment.hpp"
 #include "win64/runtime/mailslots.hpp"
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <condition_variable>
@@ -78,7 +80,7 @@ constexpr std::string_view names[]{
     "AssignProcessToJobObject","IsProcessInJob","TerminateJobObject","TerminateProcess",
     "DuplicateHandle", "CreateProcessW", "CreateProcessA", "CreatePipe", "PeekNamedPipe", "GetHandleInformation",
     "SetHandleInformation", "GetExitCodeProcess", "GetExitCodeThread", "GetProcessId", "GetThreadId", "GetProcessIdOfThread",
-    "GetStartupInfoW", "GetStartupInfoA", "WaitForSingleObject", "WaitForSingleObjectEx",
+    "GetStartupInfoW", "GetStartupInfoA", "GetProcessTimes", "WaitForSingleObject", "WaitForSingleObjectEx",
     "CloseHandle", "ReadFile", "WriteFile", "GetFileType",
     "GetNamedPipeInfo", "SetNamedPipeHandleState", "GetNamedPipeHandleStateW", "GetNamedPipeHandleStateA",
     "NtQueryInformationFile", "NtQueryVolumeInformationFile",
@@ -317,7 +319,19 @@ struct ProcessApi::Impl {
     Cancellation stop;
     std::mutex mutex;
     std::map<Va, Object> handles;
-    struct ChildEntry { std::weak_ptr<darwin::Child> process; std::u16string path; };
+    struct ChildTimes {
+        const Va created = time::file_time();
+        std::atomic<Va> exited{};
+        void finish() {
+            Va pending{};
+            exited.compare_exchange_strong(pending,time::file_time(),std::memory_order_relaxed);
+        }
+    };
+    struct ChildEntry {
+        std::weak_ptr<darwin::Child> process;
+        std::u16string path;
+        std::shared_ptr<ChildTimes> times;
+    };
     std::map<Dword, ChildEntry> children;
     std::map<Dword, std::weak_ptr<darwin::Child>> foreign; // processes that others have launched
     Inheritance pass_on;
@@ -363,6 +377,17 @@ struct ProcessApi::Impl {
         auto child = darwin::Child::attach(arena,place,id);
         known = child;
         return child;
+    }
+
+    // Both Win32 and NT return four FILETIMEs. CPU usage and the lifetime
+    // of processes launched by other runners aren't shared across runners.
+    std::array<Va,4> child_times(const ChildPtr& child) const {
+        const auto it = children.find(child->id());
+        if (child->foreign() || it == children.end()) return {};
+        auto& times = *it->second.times;
+        // The reaper wakes waiters before running the exit observers.
+        if (!times.exited.load(std::memory_order_relaxed) && child->exit_code()) times.finish();
+        return {times.created,times.exited.load(std::memory_order_relaxed),0,0};
     }
 
     std::u16string image_path(const ChildPtr& child) const {
@@ -1185,16 +1210,20 @@ struct ProcessApi::Impl {
             ~Running() { if (failed) jobs.finished(id); }
         } running{*jobs,id};
         jobs->started(id);
+        auto times = std::make_shared<ChildTimes>();
         auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),
                                           std::move(fields),id,channel,
                                           suspended || debugged,arena,place,std::move(passed));
         reservation.arena = nullptr;
         running.failed = false;
-        child->on_exit([weak = std::weak_ptr(jobs),id](Dword) { if (const auto all = weak.lock()) all->finished(id); });
+        child->on_exit([weak = std::weak_ptr(jobs),id,times](Dword) {
+            times->finish();
+            if (const auto all = weak.lock()) all->finished(id);
+        });
         if (!(children.size() & 31)) std::erase_if(children,[](const auto& entry) { return entry.second.process.expired(); });
         Va process{}, thread{};
         try {
-            children.emplace(id,ChildEntry{child,image_path});
+            children.emplace(id,ChildEntry{child,image_path,std::move(times)});
             if (wait_children) supervised.push_back(child);
             process = add({{}, child, process_flags});
             thread = add({{}, child, thread_flags, true});
@@ -1227,6 +1256,19 @@ struct ProcessApi::Impl {
         if (name == "CreatePipe") return create_pipe(call);
         if (name == "CreateProcessW" || name == "CreateProcessA") return launch(call, name.ends_with('W'), std::move(passed));
         const auto handle = call.arg(0);
+        if (name == "GetProcessTimes") {
+            if (handle == UINT64_MAX) return std::nullopt;
+            const auto& item = get(handle);
+            if (item.thread || item.pipe || item.job || item.console || item.stream >= 0)
+                throw FileError(6,"not a process handle");
+            if (!(item.access & 0x1400)) throw FileError(5,"missing process query access");
+            if (!item.child) return std::nullopt; // real handle to this process
+            const auto times = child_times(item.child);
+            const std::array outputs{call.arg(1),call.arg(2),call.arg(3),call.arg(4)};
+            for (auto address : outputs) call.memory.check_write(address,sizeof(Va));
+            for (unsigned i = 0; i < times.size(); ++i) call.memory.write(outputs[i],times[i]);
+            return 1;
+        }
         if (name=="ResumeThread") { // of a child that has not started; others in child_control.cpp
             if (handle<first_handle || handle>=handle_limit) return std::nullopt;
             const auto& item=get(handle);
@@ -1528,7 +1570,11 @@ std::optional<Va> ProcessApi::query_process(Call& call) {
         put(32, Va{child->id()});
         put(40, Va{child->foreign() ? impl_->arena->status(child->place()).value_or(darwin::Shared::Status{}).parent : current_id()});
         break;
-    case 4: data.resize(32); break; // ProcessTimes: not sampled across runners
+    case 4: { // ProcessTimes
+        std::lock_guard lock(impl_->mutex);
+        put(0,impl_->child_times(child));
+        break;
+    }
     case 7: { // ProcessDebugPort
         std::lock_guard lock(impl_->debug->mutex);
         put(0, impl_->debug->debuggees.contains(child->id()) ? ~Va{} : Va{});

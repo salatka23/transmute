@@ -38,7 +38,7 @@ bool lockable(Op op) {
 class Decoder {
 public:
     Decoder(const Memory& memory, Word rip, Decoded& result) : memory_(memory), d_(result) {
-        d_.next = d_.rip = rip;
+        d_.rip = rip;
         // Fetch checks Execute (a read window only checks Read). Stay on
         // this page until the instruction actually needs the next one.
         fetched_ = std::min<Word>(sizeof(bytes_), page_size - rip % page_size);
@@ -63,6 +63,7 @@ public:
                     d_.lock = false;
                     set(Op::Ud2); // architecturally invalid LOCK raises #UD before operand access
                 }
+                d_.next = d_.rip + offset_;
                 return;
             }
             // Only a REX immediately preceding the opcode takes effect.
@@ -77,13 +78,13 @@ private:
     bool short_{};
     SegmentRegister segment_{SegmentRegister::Ds};
     Byte rex_{};
-    Word fetched_;
+    unsigned offset_{}, fetched_;
     Byte bytes_[15];
 
     [[noreturn]] void fail(const char* reason = "unsupported opcode") const {
         std::ostringstream s;
         s << "x64 " << reason << " at 0x" << std::hex << d_.rip << " [";
-        for (Word i = 0; i < d_.next - d_.rip; ++i) {
+        for (unsigned i = 0; i < offset_; ++i) {
             if (i) s << ' ';
             if (bytes_[i] < 16) s << '0';
             s << unsigned(bytes_[i]);
@@ -91,34 +92,35 @@ private:
         throw std::runtime_error(s.str() + "]");
     }
 
-    Byte byte() {
-        const auto n = d_.next - d_.rip;
-        if (n == fetched_) [[unlikely]] {
-            if (n == sizeof(bytes_))
-                throw CpuFault(0xc0000005,d_.rip,"x64 #GP instruction exceeds 15 bytes");
-            memory_.fetch(d_.next, bytes_ + n, sizeof(bytes_) - n);
+    [[gnu::cold]] void refill(unsigned required) {
+        // A split operand can also be overlong. Fetch its in-limit bytes
+        // first so a fault on the next page still precedes #GP.
+        if (fetched_ < sizeof(bytes_)) {
+            memory_.fetch(d_.rip + fetched_, bytes_ + fetched_, sizeof(bytes_) - fetched_);
             fetched_ = sizeof(bytes_);
         }
-        ++d_.next;
-        return bytes_[n];
+        if (required > sizeof(bytes_))
+            throw CpuFault(0xc0000005,d_.rip,"x64 #GP instruction exceeds 15 bytes");
+    }
+
+    Byte byte() {
+        if (offset_ == fetched_) [[unlikely]] refill(offset_ + 1);
+        return bytes_[offset_++];
     }
 
     Word raw(unsigned bits, bool extend = false) {
         static_assert(std::endian::native == std::endian::little);
         Word result = 0;
-        const auto n = d_.next - d_.rip;
-        if (n + bits / 8 <= fetched_) {
-            switch (bits) {
-            case 8: result = bytes_[n]; break;
-            case 16: std::memcpy(&result, bytes_ + n, 2); break;
-            case 32: std::memcpy(&result, bytes_ + n, 4); break;
-            case 64: std::memcpy(&result, bytes_ + n, 8); break;
-            }
-            d_.next += bits / 8;
-        } else {
-            // Preserve fault order for a split or overlong operand.
-            for (unsigned i = 0; i < bits; i += 8) result |= Word{byte()} << i;
+        const auto n = offset_;
+        const auto end = n + bits / 8;
+        if (end > fetched_) [[unlikely]] refill(end);
+        switch (bits) {
+        case 8: result = bytes_[n]; break;
+        case 16: std::memcpy(&result, bytes_ + n, 2); break;
+        case 32: std::memcpy(&result, bytes_ + n, 4); break;
+        case 64: std::memcpy(&result, bytes_ + n, 8); break;
         }
+        offset_ = end;
         if (!extend) return result;
         const Word sign = Word{1} << (bits - 1);
         return (result ^ sign) - sign;
@@ -134,37 +136,43 @@ private:
     unsigned even_byte(Byte b) const { return (b & 1) ? size() : 8; }
     unsigned stack_width() const { return short_ && !(rex_ & 8) ? 16 : 64; }
 
-    Operand reg(unsigned index, unsigned bits) const {
-        Operand o;
+    // These helpers populate a fresh Operand, including when writing
+    // directly to the default-initialized Decoded result.
+    void init_reg(Operand& o, unsigned index, unsigned bits) const {
         o.kind = Kind::Reg;
         o.width = bits;
         o.high = !rex_ && bits == 8 && index >= 4 && index < 8;
         o.reg = index - (o.high ? 4 : 0);
+    }
+
+    Operand reg(unsigned index, unsigned bits) const {
+        Operand o;
+        init_reg(o, index, bits);
         return o;
     }
 
     Operand opcode_reg(Byte b, unsigned bits) const { return reg((b & 7) | ((rex_ & 1) << 3), bits); }
 
-    Operand mem(unsigned width) const {
-        Operand o;
+    void init_mem(Operand& o, unsigned width) const {
         o.kind = Kind::Mem;
         o.width = width;
         o.mem.segment = segment_;
         o.mem.addr32 = d_.addr32;
+    }
+
+    Operand mem(unsigned width) const {
+        Operand o;
+        init_mem(o, width);
         return o;
     }
 
     // Decode addresses symbolically. RIP-relative displacements use d.next
     // after any trailing immediate, and POP [rsp+...] uses the updated RSP.
-    ModRM modrm(unsigned bits, unsigned reg_bits = 0, bool vsib = false) {
-        const Byte b = byte(), mode = b >> 6, rm = b & 7, group = (b >> 3) & 7;
-        ModRM m{group, reg(group | ((rex_ & 4) << 1), reg_bits ? reg_bits : bits), {}};
-        if (mode == 3) {
-            m.rm = opcode_reg(b, bits);
-            return m;
-        }
-        m.rm = mem(bits);
-        auto& a = m.rm.mem;
+    void rm_operand(Operand& out, Byte b, unsigned bits, bool vsib = false) {
+        const Byte mode = b >> 6, rm = b & 7;
+        if (mode == 3) return init_reg(out, rm | ((rex_ & 1) << 3), bits);
+        init_mem(out, bits);
+        auto& a = out.mem;
         if (rm == 4) {
             const Byte sib = byte();
             a.scale = 1u << (sib >> 6);
@@ -178,6 +186,12 @@ private:
         }
         if (mode == 1 || mode == 2 || a.base == no_reg)
             a.disp = std::bit_cast<std::int64_t>(raw(mode == 1 ? 8 : 32, true));
+    }
+
+    ModRM modrm(unsigned bits, unsigned reg_bits = 0, bool vsib = false) {
+        const Byte b = byte(), group = (b >> 3) & 7;
+        ModRM m{group, reg(group | ((rex_ & 4) << 1), reg_bits ? reg_bits : bits), {}};
+        rm_operand(m.rm, b, bits, vsib);
         return m;
     }
 
@@ -189,27 +203,43 @@ private:
     }
 
     void binary(Op op, unsigned bits, bool to_reg = false) {
-        const auto m = modrm(bits);
-        if (to_reg) set(op, m.reg, m.rm);
-        else set(op, m.rm, m.reg);
+        // The output operands already have their default values. Decode
+        // straight into them when the opcode fixes the operand order.
+        const Byte b = byte();
+        d_.op = op;
+        init_reg(to_reg ? d_.dst : d_.src, ((b >> 3) & 7) | ((rex_ & 4) << 1), bits);
+        rm_operand(to_reg ? d_.src : d_.dst, b, bits);
     }
 
     void relative(Op op, unsigned bits, Byte cc = 0) {
         const auto offset = raw(bits, true);
-        set(op, literal(d_.next + offset, 64));
+        d_.op = op;
+        d_.dst = literal(d_.rip + offset_ + offset, 64);
         d_.cc = cc;
     }
 
+    // Keep frequent integer instructions out of the larger opcode switch
+    // and its stack frame, including for the usual single REX prefix.
     void primary(Byte b) {
-        const auto w = size(), bw = even_byte(b);
+        if ((b & 0xfc) == 0x88) return binary(Op::Mov, even_byte(b), b & 2);
         if (b < 0x40 && (b & 7) <= 5) {
             const auto op = alu[b >> 3];
+            const auto bw = even_byte(b);
             if (b & 4) set(op, reg(Rax, bw), imm(bw));
             else binary(op, bw, b & 2);
             return;
         }
-        if (b >= 0x50 && b <= 0x5f) return set(b & 8 ? Op::Pop : Op::Push, opcode_reg(b, stack_width()));
         if (b >= 0x70 && b <= 0x7f) return relative(Op::Jcc, 8, b & 15);
+        if (b >= 0x50 && b <= 0x5f) {
+            d_.op = b & 8 ? Op::Pop : Op::Push;
+            init_reg(d_.dst, (b & 7) | ((rex_ & 1) << 3), stack_width());
+            return;
+        }
+        other_primary(b);
+    }
+
+    void other_primary(Byte b) {
+        const auto w = size(), bw = even_byte(b);
         if (b >= 0x90 && b <= 0x97) {
             const auto other = opcode_reg(b, w);
             if (other.reg == Rax) return set(Op::Nop);
@@ -237,12 +267,14 @@ private:
             return set(Op::Imul, m.reg, m.rm, imm(w, b == 0x6b ? 8 : 0));
         }
         case 0x80: case 0x81: case 0x83: {
-            const auto m = modrm(bw);
-            return set(alu[m.group], m.rm, imm(bw, b == 0x83 ? 8 : 0));
+            const Byte mod = byte();
+            d_.op = alu[(mod >> 3) & 7];
+            rm_operand(d_.dst, mod, bw);
+            d_.src = imm(bw, b == 0x83 ? 8 : 0);
+            return;
         }
         case 0x84: case 0x85: return binary(Op::Test, bw);
         case 0x86: case 0x87: return binary(Op::Xchg, bw);
-        case 0x88: case 0x89: case 0x8a: case 0x8b: return binary(Op::Mov, bw, b & 2);
         case 0x8c: case 0x8e: {
             // REX.B can select a high GPR. The three-bit segment index
             // is not extended. Even with REX.W the memory operand is m16.
@@ -254,9 +286,9 @@ private:
             return set(Op::Mov,m.rm,literal(selector,m.rm.width));
         }
         case 0x8d: {
-            const auto m = modrm(w);
-            if (m.rm.kind != Kind::Mem) return set(Op::Ud2);
-            return set(Op::Lea, m.reg, m.rm);
+            binary(Op::Lea, w, true);
+            if (d_.src.kind != Kind::Mem) set(Op::Ud2);
+            return;
         }
         case 0x8f: {
             const auto m = modrm(stack_width());
@@ -294,9 +326,9 @@ private:
         case 0xc3: return set(Op::Ret);
         case 0xc4: case 0xc5: return vex(b);
         case 0xc6: case 0xc7: {
-            const auto offset = d_.next - d_.rip;
+            const auto modrm_offset = offset_;
             const auto m = modrm(bw);
-            if (bytes_[offset] == 0xf8) fail("unsupported RTM instruction"); // XABORT, XBEGIN
+            if (bytes_[modrm_offset] == 0xf8) fail("unsupported RTM instruction"); // XABORT, XBEGIN
             if (m.group) return set(Op::Ud2);
             return set(Op::Mov, m.rm, imm(bw));
         }
@@ -419,9 +451,9 @@ private:
 
     void floating_stack(Byte opcode) {
         using enum x87::Action;
-        const auto offset = d_.next - d_.rip;
+        const auto modrm_offset = offset_;
         const auto m = modrm(16);
-        const auto second = bytes_[offset];
+        const auto second = bytes_[modrm_offset];
         constexpr std::array math{Add,Multiply,Compare,ComparePop,Subtract,ReverseSubtract,Divide,ReverseDivide};
         // Intel SDM Vol. 3 §23.18.9 defines the legacy register aliases.
         // Keep the original FOP even when an alias shares a primitive.
@@ -940,7 +972,7 @@ private:
             return set(Op::Ud2);
         }
         case 0x01: {
-            const auto offset = d_.next - d_.rip;
+            const auto modrm_offset = offset_;
             const auto m = modrm(16);
             // Decode all addressing bytes before checking privilege.
             // SGDT/SIDT/SMSW are blocked by UMIP, LGDT/LIDT/LMSW/INVLPG
@@ -948,7 +980,7 @@ private:
             if (m.group == 4 || m.group == 6 ||
                 (m.rm.kind == Kind::Mem && (m.group <= 3 || m.group == 7)))
                 return set(Op::Privileged);
-            switch (bytes_[offset]) {
+            switch (bytes_[modrm_offset]) {
             case 0xd0: return x87_op(x87::Action::ReadXcr);
             case 0xd1: return x87_op(x87::Action::WriteXcr);
             case 0xf8: return set(Op::Privileged); // SWAPGS
@@ -1061,7 +1093,10 @@ private:
 } // namespace
 
 Decoded decode(const Memory& memory, std::uint64_t rip) {
-    Decoded result;
+    // Let Clang copy the defaults (including no_reg and the SIMD fields)
+    // with paired vector loads/stores instead of many small scalar stores.
+    static constexpr Decoded initial{};
+    Decoded result = initial;
     Decoder(memory, rip, result).run();
     return result;
 }

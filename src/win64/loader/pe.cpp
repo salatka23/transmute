@@ -126,9 +126,14 @@ private:
         fail(std::string(what) + " outside mapped section");
     }
 
-    Bytes bytes(Va rva, Va size, string_view what) const {
+    const pe::PeSection& raw_section(Va rva, Va size, string_view what) const {
         const auto& s = section(rva, size, what);
         if (!contains(s.raw_size, rva - s.rva, size)) fail(std::string(what) + " outside raw data");
+        return s;
+    }
+
+    Bytes bytes(Va rva, Va size, string_view what) const {
+        const auto& s = raw_section(rva, size, what);
         return file_.subspan(s.raw_offset + (rva - s.rva), size);
     }
 
@@ -522,11 +527,13 @@ void PeReader::exceptions() {
     }
     const auto table = bytes(dir.rva, dir.size, "exception directory");
     Rva prior_start = 0, prior_end = 0;
+    // Most tables alternate between the same two sections for thousands
+    // of rows. Cache the executable extent and the raw (not zero-filled)
+    // unwind extent separately. headers() bounded both by SizeOfImage.
+    Rva code_lo = 0, code_hi = 0, unwind_lo = 0, unwind_hi = 0;
     bool unsorted = false;
     for (std::size_t i = 0; i < table.size(); i += 12) {
-        const auto start = number<Rva>(table, i);
-        const auto end = number<Rva>(table, i + 4);
-        const auto unwind = number<Rva>(table, i + 8);
+        const auto [start, end, unwind] = number<std::array<Rva, 3>>(table, i);
         // GNU ld keeps the slots of garbage-collected functions as empty
         // [0,0) entries at the front of the sorted table. They never match
         // a PC, so the lookup's binary search passes over them.
@@ -541,9 +548,14 @@ void PeReader::exceptions() {
         // lld lists a function again when identical functions were folded
         // (blender.exe). Either entry describes the same code.
         if (i && start == prior_start && end == prior_end) continue;
-        if (start >= end || (start >= prior_start && start < prior_end) ||
-            !(section_rights(section(start, end - start, "exception function")) & Execute))
+        if (start >= end || (start >= prior_start && start < prior_end))
             fail("invalid exception function range");
+        if (start < code_lo || end > code_hi) {
+            const auto& s = section(start, end - start, "exception function");
+            if (!(section_rights(s) & Execute)) fail("invalid exception function range");
+            code_lo = s.rva;
+            code_hi = s.rva + extent(s);
+        }
         if (start < prior_start) {
             unsorted = true;
             break; // validate the entire private sorted table below
@@ -551,7 +563,13 @@ void PeReader::exceptions() {
         // Bit zero indicates an indirect RUNTIME_FUNCTION, not UNWIND_INFO.
         // Windows does not validate unwind data at load time. A few linker
         // outputs contain unaligned entries; they only matter if unwound.
-        bytes(unwind & ~1u, unwind & 1 ? 12 : 4, "unwind info");
+        const auto info = unwind & ~1u;
+        const auto size = unwind & 1 ? 12u : 4u;
+        if (info < unwind_lo || Va{info} + size > unwind_hi) {
+            const auto& s = raw_section(info, size, "unwind info");
+            unwind_lo = s.rva;
+            unwind_hi = s.rva + s.raw_size;
+        }
         prior_start = start;
         prior_end = end;
     }

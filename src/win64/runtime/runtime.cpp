@@ -800,12 +800,23 @@ bool Runtime::chain_service(GuestThread& t, Va pc) {
         if (!HotService::disk_handle(handle) &&
             (chain != HotService::Chain::File || handle < 0x100 || handle > 0x102)) return false;
     }
-    const bool routed = chain == HotService::Chain::Routed;
+    if (chain == HotService::Chain::Poll) {
+        // Only zero-duration, non-alertable polls. Keep the normal routing
+        // for handle ownership, signal consumption, and virtual processor ID.
+        const auto& name = found->name;
+        const unsigned timeout = name.starts_with("Sleep") ? 0 : name == "WaitForMultipleObjects" ? 3 : 1;
+        if (unsigned(t.argument(timeout)) || (name.ends_with("Ex") && t.argument(timeout+1))) return false;
+    }
+    const bool routed = chain == HotService::Chain::Routed || chain == HotService::Chain::Poll;
     if ((routed || found->hot.ordinary) && vulkan_.frames_waiting()) return false;
     if (t.abandoned_bridge()) return false;
     ++t.service_count;
     if (routed) dispatch(t,found);
     else if (!dispatch_hot(t,*found)) {
+        if (chain == HotService::Chain::LeafOrRouted && !vulkan_.frames_waiting()) {
+            dispatch(t,found);
+            return !interrupted();
+        }
         --t.service_count; // no effect, let the outer loop count the slot
         return false;
     }
@@ -1159,7 +1170,15 @@ void Runtime::dispatch(GuestThread& t, const RegisteredService* found) {
     if (!result && routes.has(Route::Text)) result = Text::dispatch(name,call);
     if (!result && routes.has(Route::Toolhelp))
         result = toolhelp_api(name,call);
-    if (!result && routes.has(Route::Platform)) result = platform_.dispatch(name,call,t.cpu.gs_base);
+    if (!result && routes.has(Route::Platform)) {
+        // Platform samples this runner only. ProcessApi validates real
+        // handles and declines only a handle to this process.
+        if (name == "GetProcessTimes" && call.arg(0) != ~Va{}) {
+            result = process_.dispatch(name,call);
+            if (!result) t.cpu.gpr[Rcx] = ~Va{};
+        }
+        if (!result) result = platform_.dispatch(name,call,t.cpu.gs_base);
+    }
     if (!result && routes.has(Route::Process)) result = process_.dispatch(name,call);
     if (!result && routes.has(Route::Threads)) {
         result = threads_.dispatch(name,call);
