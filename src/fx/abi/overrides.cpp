@@ -1703,6 +1703,21 @@ FX_SEH_OVERRIDE(longjmp)
 FX_SEH_OVERRIDE(_resetstkoflw)   // guest stack, not the host UCRT's
 #undef FX_SEH_OVERRIDE
 
+// _setjmpex / __intrinsic_setjmpex(jmp_buf, frame): save the ARM64 _JUMP_BUFFER
+// (192 bytes) instead of forwarding to the x64 host implementation (256 bytes).
+R o_setjmpex(GuestContext& ctx, const OverrideBinding&) {
+    auto* buffer = reinterpret_cast<std::uint64_t*>(ctx.x[0]);
+    buffer[0] = ctx.x[1];   // Frame
+    buffer[1] = 0;
+    for (unsigned i = 0; i < 12; ++i) buffer[2 + i] = ctx.x[19 + i];   // x19..x28, fp, lr
+    buffer[14] = ctx.x[31];
+    buffer[15] = static_cast<std::uint64_t>(static_cast<std::uint32_t>(ctx.fpsr)) << 32 |
+                 static_cast<std::uint32_t>(ctx.fpcr);
+    for (unsigned i = 0; i < 8; ++i) std::memcpy(&buffer[16 + i], &ctx.v[8 + i], 8);   // d8..d15
+    ctx.x[0] = 0;
+    return kReturn;
+}
+
 // RtlRaiseException(EXCEPTION_RECORD*): same dispatch as RaiseException.
 R o_RtlRaiseException(GuestContext& ctx, const OverrideBinding&) {
     const auto* record = reinterpret_cast<const EXCEPTION_RECORD*>(ctx.x[0]);
@@ -1848,6 +1863,7 @@ constexpr OverrideEntry kOverrides[] = {
     {"VirtualProtectEx", o_VirtualProtectEx},
     {"VirtualQuery", o_VirtualQuery},
     {"VirtualQueryEx", o_VirtualQueryEx},
+    {"__intrinsic_setjmpex", o_setjmpex},
     {"_execl", o_spawn},
     {"_execle", o_spawn},
     {"_execlp", o_spawn},
@@ -1857,6 +1873,7 @@ constexpr OverrideEntry kOverrides[] = {
     {"_execvp", o_spawn},
     {"_execvpe", o_spawn},
     {"_resetstkoflw", o__resetstkoflw},
+    {"_setjmpex", o_setjmpex},
     {"_spawnl", o_spawn},
     {"_spawnle", o_spawn},
     {"_spawnlp", o_spawn},

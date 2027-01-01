@@ -41,7 +41,7 @@ void RegionEmitter::emit_indirect_jump() {
 
 unsigned RegionEmitter::inline_cache_entries(const PlanInst& pi) const {
     // Keep noinlinecache and ic1 as hard upper bounds. Select a layout
-    // once per translation, never rewrite a published key/target pair.
+    // once per translation; the runtime may quiesce and reset full sites.
     const unsigned limit = plan_.inline_cache_entries;
     if (!limit) return 0;
     for (const auto& [pc, entries] : dispatch_.sites)

@@ -260,7 +260,10 @@ struct Plan {
     // part of such a function is the whole function, with the switch as a
     // JumpTable, so pins live across handlers. Every handler, the dispatch
     // and the function's start are entries: the region then takes over the
-    // first-tier regions the handlers were reached through.
+    // first-tier regions the handlers were reached through. Without .pdata
+    // the synthetic window (TranslateOptions::window_forward) stands in for
+    // the function, and only the region's own start is an entry beside the
+    // handlers and the dispatch.
     // In a first-tier plan the switch stays a WideSwitch and the flag only
     // says that tier 2 will do this: the region is counted (tier 0) even if
     // it has no loops, else its handlers would be final and never taken over.
@@ -372,7 +375,7 @@ struct PlanOverrides {
     // Independent of no_shadows, which is about tables in the heap.
     bool no_wide_switch{};
     // TRANSMUTE_FX_CORE=nowholeswitch: a switch too wide for a JumpTable never
-    // makes its whole .pdata function one tier-2 region (Plan::whole_switch).
+    // makes its whole function or window one tier-2 region (Plan::whole_switch).
     bool no_whole_switch{};
     // TRANSMUTE_FX_CORE=nomergemoves: a merge point outside loops only keeps
     // values that every edge holds in the same register (no Plan::merge_moves).

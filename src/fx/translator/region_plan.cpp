@@ -1859,7 +1859,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                     }
                     if (matched && m.count != 0) {
                         const auto first = static_cast<std::uint32_t>(found_pcs.size());
-                        unsigned inside = 0;
+                        unsigned inside = 0, bounded = 0;
                         bool ok = true;
                         const bool image_unbounded = !function_bounded && code.image_code(pc);
                         for (unsigned k = 0; k < m.count && ok; ++k) {
@@ -1871,6 +1871,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                             const bool in_image_near =
                                 image_unbounded && code.image_code(t) && (t >= pc ? t - pc : pc - t) < (256u << 10);
                             if (in_bounds || in_image_near) ++inside;
+                            if (in_bounds) ++bounded;
                         }
                         if (!ok || inside * 2 < m.count) {   // not a table of this function
                             if (trace_tables)
@@ -1899,12 +1900,15 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                         // by_target: the dense host table spans the aligned case pcs.
                         const bool too_far = m.by_target && (uniq_cases.empty() || case_span >= kMaxTargetSpan);
                         const bool shadowed = m.index_live && !overrides.no_wide_switch;
+                        // No .pdata, and every case inside the synthetic window: that
+                        // already limits the walk, and stands in for the function.
+                        const bool in_window = !function_bounded && bound_end != ~0ULL && bounded == m.count;
                         // An interpreter function: one tier-2 region for all of it
                         // (Plan::whole_switch). The index form has no span limit and,
                         // as it compares the target too, fits any table whose index
                         // is still there, scaled or not.
                         const bool indexed = m.index_live && !m.byte_index;
-                        if (many && inside == m.count && (indexed || !too_far) && tier2 && function_bounded &&
+                        if (many && inside == m.count && (indexed || !too_far) && tier2 && (function_bounded || in_window) &&
                             !overrides.no_whole_switch && !overrides.table_exits && !overrides.old_cap &&
                             full_insts >= 1024 && (bound_end - bound_begin) / 4 <= kMaxWholeSwitch) {
                             plan.whole_switch = true;
@@ -1919,7 +1923,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                                 switch_table_begin = m.table;
                                 switch_table_end = m.table + (std::uint64_t{m.count} << m.size);
                                 // The start last: calls enter there, whichever handler got hot first.
-                                stack.push_back(bound_begin | kCheckEntry);
+                                // (A window's first address starts nothing.)
+                                if (function_bounded) stack.push_back(bound_begin | kCheckEntry);
+                                else insn_limit = function_limit();
                                 for (auto k = uniq_cases.size(); k-- > 0;) stack.push_back(uniq_cases[k] | kCheckEntry);
                                 break;
                             }
@@ -1950,9 +1956,14 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                         // as linkable direct exits so cold arms do not bloat L1i or dilute
                         // loop register-pin weights.
                         const bool deep_switch = pc > guest_pc && (pc - guest_pc) > 256;
-                        if (plan.insts.size() >= 64 || deep_switch || max_case_gap > 256 || wide)
-                            break;
-                        insn_limit = std::max<std::size_t>(insn_limit, std::min(kTableRegionMax, kTableRegionScale * max_insts));
+                        const bool compact = plan.insts.size() < 64 && !deep_switch && max_case_gap <= 256 && !wide;
+                        // A case left out becomes a region of its own, with its own
+                        // copy of the code after the switch: in gofmt (no .pdata) such
+                        // functions were translated up to 3 times over. With the cases
+                        // in the window, follow them like any other branch target.
+                        if (!compact && !(in_window && whole_function)) break;
+                        if (compact)
+                            insn_limit = std::max<std::size_t>(insn_limit, std::min(kTableRegionMax, kTableRegionScale * max_insts));
                         // Pushed in reverse: the depth-first walk then lays out low cases first.
                         for (unsigned k = m.count; k-- > 0;) {
                             const auto t = found_pcs[first + k];
@@ -2241,7 +2252,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         auto dispatch = find_index(ft.br_pc);
         while (!plan.insts[dispatch].leader && dispatch > 0 && plan.insts[dispatch - 1].fall == dispatch) --dispatch;
         add_entry(dispatch);
-        add_entry(find_index(bound_begin));
+        if (function_bounded) add_entry(find_index(bound_begin));
         for (std::uint32_t k = 0; k < ft.count; ++k) add_entry(find_index(found_pcs[ft.first + k]));
     }
     const auto switch_slots_end = static_cast<std::int32_t>(plan.entries.size());

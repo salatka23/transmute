@@ -2094,6 +2094,127 @@ FX_TEST(table_dispatch_whole_function_limits) {
     check(WideShape{true, 300, 300, 16, 0, true}, false, "too far for the target form", [](auto&, auto&, auto&, auto&) {});
 }
 
+// ---- switches in code without .pdata (TranslateOptions::window_forward) -----------
+
+namespace {
+
+// Translations that start inside the program.
+unsigned program_regions(const DiffRunner& r, const WideProgram& s) {
+    unsigned n = 0;
+    for (const auto& region : r.machine.regions)
+        n += region.guest_start >= r.program_base() && region.guest_start < r.program_base() + 4 * s.words.size();
+    return n;
+}
+
+} // namespace
+
+// An interpreter: the window stands in for the function if it holds every
+// handler. With one of them outside, the switch stays behind the shadow.
+FX_TEST(table_dispatch_window_whole_switch) {
+    auto& r = runner();
+    const WideKnobs knobs;
+    const auto base = r.program_base();
+    const auto s = make_wide_switch(base, WideShape{false, 256, 100, 12}, 600);
+    const auto code = place(r, s);
+    core::Plan plan;
+    const auto whole = [&](std::size_t start, std::size_t forward_words) {
+        TranslateOptions options;
+        options.optimize = 1;
+        options.window_forward = static_cast<std::uint32_t>(4 * forward_words);
+        options.window_backward = 2048;
+        core::build_plan(base + 4 * start, code, options, knobs.overrides, plan);
+        FX_CHECK_EQ(plan.tables.size(), plan.whole_switch ? 1u : 0u);
+        FX_CHECK_EQ(plan.table_targets.size(), plan.whole_switch ? 256u : 0u);
+        for (const auto target : plan.table_targets) FX_CHECK(target >= 0 && plan.insts[target].entry);
+        // No data: the table is between the code and the BRK it jumps to.
+        for (const auto& pi : plan.insts) FX_CHECK(pi.pc < base + 4 * s.table || pi.pc == base + 4 * s.words.size());
+        return plan.whole_switch;
+    };
+    FX_CHECK(whole(0, 2048));
+    FX_CHECK_EQ(plan.insts.front().pc, base);
+    FX_CHECK(whole(s.handler_at[20], 2048));
+    FX_CHECK_EQ(plan.insts.front().pc, base + 4);        // the dispatch; nothing jumps to the start
+    FX_CHECK(whole(0, s.handler_at[99] + 1));
+    FX_CHECK(!whole(0, s.handler_at[99]));               // the last handler is past the window
+    FX_CHECK_EQ(plan.wide_switches.size(), 1u);
+    FX_CHECK(!whole(s.handler_at[60], 2048));            // the dispatch is before it
+    FX_CHECK(plan.wide_switches.empty());
+
+    const WholeOptions options(r, false);
+    r.machine.options.window_backward = 2048;
+    auto start = r.context(0xc316);
+    start.pc = base;
+    for (const std::size_t forward : {std::size_t{2048}, s.handler_at[99] + 1}) {
+        r.machine.reset();
+        r.machine.options.window_forward = static_cast<std::uint32_t>(4 * forward);
+        const auto res = rerun(r, s, code, start, "interpreter in a window of " + std::to_string(forward));
+        FX_CHECK_EQ(res.shadow_misses, 0u);
+        FX_CHECK_EQ(res.lookups, 0u);
+        if (forward == 2048) FX_CHECK_EQ(program_regions(r, s), 1u);
+    }
+    // First tier: counted, then replaced by the whole window. The program's
+    // start is no entry of that, so its own translation still dispatches once.
+    const WholeOptions lazy(r, true);
+    r.machine.options.window_forward = 8192;
+    r.machine.options.window_backward = 2048;
+    const auto res = rerun(r, s, code, start, "interpreter in a window, tier-up");
+    FX_CHECK(res.tier_ups >= 1u);
+    FX_CHECK(rerun(r, s, code, start, "interpreter in a window, after tier-up").shadow_misses <= 1u);
+}
+
+// An ordinary switch with long cases. They are part of the region, in both
+// tiers, if the window holds them all; else each is an exit, and a region of
+// its own that repeats the code after the switch.
+FX_TEST(table_dispatch_window_long_cases) {
+    if (!cases_in_region()) return;
+    auto& r = runner();
+    const WideKnobs knobs;
+    const auto base = r.program_base();
+    for (const WideShape& shape : {WideShape{false, 256, 6, 80}, WideShape{true, 300, 6, 80}}) {
+        const auto label = std::string(shape.absolute ? "go" : "cpython") + " switch with long cases";
+        const auto s = make_wide_switch(base, shape, 200);
+        const auto code = place(r, s);
+        core::Plan plan;
+        const auto inside = [&](bool lazy, unsigned budget, std::size_t forward_words) {
+            TranslateOptions options;
+            options.optimize = lazy ? -1 : 1;
+            options.lazy = lazy;
+            options.lazy_max_instructions = budget;
+            options.window_forward = static_cast<std::uint32_t>(4 * forward_words);
+            options.window_backward = 2048;
+            core::build_plan(base, code, options, knobs.overrides, plan);
+            FX_CHECK(!plan.whole_switch);
+            FX_CHECK_EQ(plan.tables.size(), 1u);
+            unsigned n = 0;
+            for (const auto target : plan.table_targets) n += target >= 0;
+            return n;
+        };
+        for (const bool lazy : {false, true}) {
+            FX_CHECK_EQ(inside(lazy, 4096, 2048), shape.entries);
+            FX_CHECK(!plan.truncated);
+            FX_CHECK_EQ(inside(lazy, 4096, s.handler_at[5] + 1), shape.entries);
+            FX_CHECK_EQ(inside(lazy, 4096, s.handler_at[5]), 0u);
+        }
+        FX_CHECK_EQ(inside(true, 128, 2048), 0u);   // a small first-tier budget (JIT code) is not spent on cases
+
+        auto start = r.context(0x6062);
+        start.pc = base;
+        for (const bool lazy : {false, true}) {
+            const WholeOptions options(r, lazy);
+            r.machine.options.lazy_max_instructions = 4096;
+            r.machine.options.window_forward = 8192;
+            r.machine.options.window_backward = 2048;
+            const auto res = rerun(r, s, code, start, label);
+            FX_CHECK_EQ(res.lookups, 0u);
+            if (!lazy) FX_CHECK_EQ(program_regions(r, s), 1u);
+            r.machine.reset();
+            r.machine.options.window_forward = static_cast<std::uint32_t>(4 * s.handler_at[5]);
+            rerun(r, s, code, start, label + " outside the window");
+            FX_CHECK(program_regions(r, s) > 1u);
+        }
+    }
+}
+
 // A two-load vtable call can have several targets. Mutate the slot between
 // invocations without retranslating or resetting the cache. With the lookup
 // disabled, an extra dispatch exposes both missing hits and incorrect fills.

@@ -3058,8 +3058,94 @@ static bool inline_cache_sibling_holds(const Region& r, std::uint32_t index, std
     return false;
 }
 
+// emit_inline_cache ends a site with a three-byte NOP and a jmp rel32 to its
+// miss stub, only in the cold layout. Both rel32 fields are naturally aligned.
+static bool ends_inline_cache(const Region& r, const ExitInfo& e) {
+    constexpr std::uint8_t jump[] = {0x0f, 0x1f, 0x00, 0xe9};
+    const auto after_je = e.rel32_offset + 4;
+    return after_je + 8 <= r.size && !std::memcmp(r.code + after_je, jump, sizeof jump);
+}
+
+// The inline cache sites whose entries are all filled, by the field of their
+// last entry (map lock). A site keeps the first targets it sees. Those of a
+// program that is still starting up are often not the ones its later loops
+// call, which then take the hashed lookup on every call. So full sites are
+// emptied from time to time and refill with what they call then: 50 ms after
+// the first one filled up, and after twice as long each time.
+static auto& g_full_inline_caches = *new std::vector<std::uint64_t>();
+static std::uint64_t g_inline_cache_reset_at = 0;
+static std::uint64_t g_inline_cache_reset_delay = 0;
+
+// True if no thread but the caller can be in translated code, nor the caller
+// itself in an outer guest call. After the caller's own writes, a thread that
+// enters later sees them (the fence pairs with GuestActiveScope's exchange).
+static bool no_other_active_guest() {
+    const ThreadState* self = current_thread_state();
+    bool alone = !self || self->guest_active_depth <= 1;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for_each_thread_state([&](ThreadState& ts) {
+        if (&ts != self && ts.guest_inactive_seq.load(std::memory_order_acquire) == UINT64_MAX) alone = false;
+    });
+    return alone;
+}
+
+// Map lock held exclusively. A thread stopped between an entry's compare and
+// its je must never reach the entry's next target. So the entries are
+// unlinked and emptied first, which is right for such a thread (the lookup),
+// and can be refilled only if there is none. Else each one gets its own target
+// back: the only one such a thread can have matched.
+static bool reset_full_inline_caches() {
+    if (!no_other_active_guest()) return false;
+    struct Emptied { Region* region; std::uint32_t index; std::int32_t linked, tail; };
+    std::vector<Emptied> emptied;
+    for (const auto field : g_full_inline_caches) {
+        Region* r = region_at(field);
+        std::uint32_t index;
+        if (!r || r->dead) continue;
+        const ExitInfo* last = find_exit(*r, static_cast<std::uint32_t>(field - reinterpret_cast<std::uint64_t>(r->code)), index);
+        if (!last || !last->ic_offset || !last->skip_original) continue;
+        for (;; --index) {
+            auto& e = r->exits[index];
+            auto* je = reinterpret_cast<volatile std::int32_t*>(r->code + e.rel32_offset);
+            emptied.push_back({r, index, *je, std::exchange(e.skip_original, 0)});
+            *je = e.original;
+            *reinterpret_cast<volatile std::uint64_t*>(r->code + e.ic_offset) = kInlineCacheEmpty;
+            if (!index) break;
+            const auto& previous = r->exits[index - 1];
+            if (previous.ic_offset + kInlineCacheStride != e.ic_offset || ends_inline_cache(*r, previous)) break;
+        }
+    }
+    const bool alone = no_other_active_guest();
+    for (const auto& x : emptied) {
+        auto& e = x.region->exits[x.index];
+        if (alone) {
+            if (e.linked) forget_link(e.target_pc, x.region, x.index);
+            else forget_pending(e.target_pc, x.region, x.index);
+            e.linked = false;
+            e.target_pc = 0;
+            if (x.tail) *reinterpret_cast<volatile std::int32_t*>(x.region->code + e.rel32_offset + 8) = x.tail;
+        } else {
+            *reinterpret_cast<volatile std::uint64_t*>(x.region->code + e.ic_offset) = e.target_pc;
+            *reinterpret_cast<volatile std::int32_t*>(x.region->code + e.rel32_offset) = x.linked;
+            e.skip_original = x.tail;
+        }
+    }
+    if (alone) g_full_inline_caches.clear();
+    return alone;
+}
+
+bool reset_full_inline_caches_for_tests() {
+    ExclusiveLock lock(g.map);
+    return reset_full_inline_caches();
+}
+
 void link_exit(std::uint64_t field, std::uint64_t target_pc, const void* host) {
     ExclusiveLock lock(g.map);
+    if (!g_full_inline_caches.empty() && ticks_now() >= g_inline_cache_reset_at) {
+        reset_full_inline_caches();
+        g_inline_cache_reset_delay *= 2;
+        g_inline_cache_reset_at = ticks_now() + g_inline_cache_reset_delay;
+    }
     Region* r = region_at(field);
     if (!r || r->dead) return;
     std::uint32_t index;
@@ -3078,21 +3164,27 @@ void link_exit(std::uint64_t field, std::uint64_t target_pc, const void* host) {
         forget_pending(target_pc, r, index);   // an unlinked exit of a live region is pending
     }
     patch_link(*r, index, *entry);
-    // Once the final entry of a cold inline cache site is permanently filled,
-    // no entry at this site can ever become empty again: patch the trailing
-    // `jmp ic_miss` directly to `s.lookup` (which e->original targets) so
-    // polymorphic misses skip the redundant empty-slot check forever.
+    // Once the final entry of a cold inline cache site is filled, no entry at
+    // this site is empty: patch the trailing `jmp ic_miss` directly to
+    // `s.lookup` (which e->original targets) so polymorphic misses skip the
+    // redundant empty-slot check until reset_full_inline_caches restores it.
     if (fill) {
         const bool has_next_slot =
             index + 1 < r->exits.size() && inline_cache_siblings(r->exits[index + 1].ic_offset, e->ic_offset);
-        // emit_inline_cache emits a three-byte NOP and jmp rel32 only in
-        // the cold layout. Both rel32 fields are naturally aligned.
-        constexpr std::uint8_t jump[] = {0x0f, 0x1f, 0x00, 0xe9};
         const auto after_je = e->rel32_offset + 4;
-        if (!has_next_slot && after_je + 8 <= r->size && !std::memcmp(r->code + after_je, jump, sizeof jump)) {
+        if (!has_next_slot && ends_inline_cache(*r, *e)) {
             const auto lookup = static_cast<std::int64_t>(after_je) + e->original;
-            if (lookup >= 0 && lookup < r->size)
+            if (lookup >= 0 && lookup < r->size) {
+                // The entry has no flag store, so skip_original is free for
+                // the jmp's initial rel32 (0, a stub right after it: no reset).
+                std::memcpy(&e->skip_original, r->code + after_je + 4, 4);
                 x64::Assembler::patch_rel32(r->code + after_je + 4, r->code + lookup);
+                if (g_full_inline_caches.empty() && !g_inline_cache_reset_delay) {
+                    g_inline_cache_reset_delay = host::tick_frequency() / 20;
+                    g_inline_cache_reset_at = ticks_now() + g_inline_cache_reset_delay;
+                }
+                g_full_inline_caches.push_back(field);
+            }
         }
     }
 }

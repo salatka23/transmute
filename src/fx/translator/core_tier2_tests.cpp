@@ -701,6 +701,67 @@ FX_TEST(core_adjacent_pdata_branch_keeps_whole_function) {
     FX_CHECK_EQ(plan.insts.size(), 16u);
 }
 
+// A loop of several blocks in code without .pdata: one region, whatever block
+// of it is entered first, that ends at the function's own end. Blocks outside
+// the window are exits.
+FX_TEST(core_window_multi_block_loop_is_one_region) {
+    register_families();
+    DiffRunner r;
+    using namespace a64;
+    const std::vector<std::uint32_t> prog = {
+        movw(true, 2, 0, 40, 12),                 //  0 x12 = 40
+        cbz(true, false, 5, 5),                   //  1 loop: cbz x5, 6
+        add_imm(true, false, false, 2, 2, 3),     //  2
+        tbz(true, 1, 3, 2),                       //  3 tbnz x2, #1, 6
+        logic_shift(true, 2, 0, false, 2, 5, 4, 4),   //  4 eor x4, x4, x2, lsl #5
+        b(3),                                     //  5 b 8
+        add_imm(true, true, true, 31, 2, 77),     //  6 cmp x2, #77
+        csel(true, false, 4, 8, 0, 2, 4),         //  7 csel x4, x2, x4, hi
+        add_imm(true, false, false, 5, 5, 1),     //  8
+        logic_shift(true, 0, 0, false, 12, 0, 5, 5),  //  9 and x5, x5, x12
+        add_imm(true, true, true, 12, 12, 1),     // 10 subs x12, x12, #1
+        bcond(1, -10),                            // 11 b.ne 1
+        b(3),                                     // 12 b 15 (the end)
+        0,                                        // 13 udf: between functions
+        add_imm(true, false, false, 7, 7, 1),     // 14 another function
+    };
+    const auto base = r.program_base();
+    auto* words = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(base));
+    std::memcpy(words, prog.data(), prog.size() * 4);
+    words[prog.size()] = brk(1);
+    const BufferCode code(base, base + 4 * (prog.size() + 1));
+    TranslateOptions options;
+    options.optimize = 1;
+    core::Plan plan;
+    const auto build = [&](std::size_t start, std::size_t forward, std::size_t backward) {
+        options.window_forward = static_cast<std::uint32_t>(4 * forward);
+        options.window_backward = static_cast<std::uint32_t>(4 * backward);
+        core::build_plan(base + 4 * start, code, options, core::default_plan_overrides(), plan);
+        std::vector<unsigned> at;
+        for (const auto& pi : plan.insts) at.push_back(static_cast<unsigned>((pi.pc - base) / 4));
+        return at;
+    };
+    const std::vector<unsigned> loop = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15};
+    auto all = loop;
+    all.insert(all.begin(), 0u);
+    FX_CHECK(build(0, 2048, 512) == all);
+    for (std::size_t start = 1; start <= 11; ++start) {
+        FX_CHECK(build(start, 2048, 512) == loop);
+        FX_CHECK(plan.has_back_edges);
+    }
+    FX_CHECK((build(8, 2048, 7) == loop));
+    FX_CHECK((build(8, 2048, 6) == std::vector<unsigned>{8, 9, 10, 11, 12, 15}));   // the header is before the window
+    FX_CHECK((build(0, 11, 512) == std::vector<unsigned>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));   // the latch is after it
+
+    r.machine.options.window_forward = 8192;
+    r.machine.options.window_backward = 2048;
+    for (const int optimize : {0, 1}) {
+        r.machine.options.optimize = static_cast<std::int8_t>(optimize);
+        FX_CHECK(r.run(prog, r.context(0xf600 + optimize), "loop in a window"));
+        FX_CHECK_EQ(r.machine.regions.size(), 1u);
+    }
+}
+
 // Tier-up from a loop: a counted first-tier region exits with tier_up_loop
 // after 16 x threshold iterations, its start is retranslated optimized and the
 // loop resumes at its header (a region of its own from there); results match.

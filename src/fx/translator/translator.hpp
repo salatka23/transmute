@@ -98,9 +98,11 @@ struct RegionEntry {
 // the `je` whose rel32 is at rel32_offset (initially the inline lookup, which
 // is always exact). A miss while the entry is empty exits with
 // ExitReason::link (exit_arg = the rel32 field, ctx->pc = the target): the
-// runtime then writes the target into the slot, once, and from there on the
+// runtime then writes the target into the slot, and from there on the
 // entry is an ordinary exit to that target (target_pc is 0 until then),
-// linked and unlinked like the others. Other targets take the lookup.
+// linked and unlinked like the others. The runtime may also reset full sites
+// at a quiescent point so cold startup targets can be replaced by hot ones.
+// Other targets take the lookup.
 // A site has up to two entries in a single 16-byte aligned pair. Consecutive
 // slots can belong to different sites. Only siblings share a fill decision.
 inline constexpr std::uint64_t kInlineCacheEmpty = 1;

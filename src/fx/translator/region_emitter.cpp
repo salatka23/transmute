@@ -2696,6 +2696,7 @@ void RegionEmitter::start_block(std::int32_t index) {
         a_.align(plan_.loop_alignment);
     }
     a_.bind(label_of(index));
+    no_fall_at_ = ~std::size_t{0};   // reachable here again, even when this block emits no bytes
     vzero_block_start(index);   // fp/neon: the facts every predecessor agrees on (p3)
     alias_guard();       // tier 2: resolved by every predecessor
     alias_forget_knowledge();

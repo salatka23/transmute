@@ -9,10 +9,17 @@
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
+#include <thread>
 
 using namespace rtt;
 namespace rt = transmute::fx::rt;
 using x64::Alu;
+
+namespace transmute::fx::rt {
+// Empties every full inline cache site (regions.cpp). False, and nothing
+// changed, while another thread may be in translated code.
+bool reset_full_inline_caches_for_tests();
+} // namespace transmute::fx::rt
 
 namespace {
 
@@ -301,6 +308,208 @@ FX_TEST(adjacent_inline_caches_link_independently) {
     FX_CHECK(rel32_target(a, fields[1] + 8) == lookup);
     fill(2, p.pb, b); // adjacent site, same target
     FX_CHECK(rel32_target(a, fields[2]) == b);
+}
+
+// The cold layout of emit_inline_cache: BR x0 with two entries. Target i sets
+// x0 = i + 1 and returns.
+struct InlineCacheSite {
+    static constexpr unsigned kTargets = 4;
+    GuestCode code{{}};
+    std::uint64_t pc = code.at(0);
+    std::uint32_t fields[2]{}, slots{};
+    std::uint64_t target(unsigned i) const { return code.at(16 * (i + 1)); }
+    InlineCacheSite() {
+        set_region_factory(pc, [this](std::uint64_t) {
+            RegionBuilder b(pc);
+            b.entry(pc);
+            auto& a = b.as();
+            const auto lookup = a.new_label(), miss = a.new_label(), second = a.new_label(), keys = a.new_label();
+            const auto key = [&](unsigned i) { return x64::rip(keys, static_cast<std::int32_t>(kInlineCacheStride * i)); };
+            const auto pc_mem = ptr(Gp::r15, ctx_disp(offsetof(GuestContext, pc)));
+            const auto link = [&](Label je) {
+                a.lea(64, Gp::rax, x64::rip(je, 2));
+                a.jmp(ptr(Gp::r15, ctx_disp(offsetof(GuestContext, stub_link))));
+            };
+            Label je[2];
+            a.mov(64, Gp::rcx, ptr(Gp::r15, x_disp(0)));
+            for (unsigned i = 0; i < 2; ++i) {
+                a.cmp(64, Gp::rcx, key(i));
+                a.align_rel32_after(2);
+                je[i] = a.bound_label();
+                fields[i] = static_cast<std::uint32_t>(a.jcc(x64::Cond::e, lookup));
+            }
+            a.nop(3);
+            a.jmp(miss);
+            a.nop();
+            a.bind(miss);
+            a.cmp(64, key(1), static_cast<std::int32_t>(kInlineCacheEmpty));
+            a.jcc(x64::Cond::ne, lookup);
+            a.mov(64, pc_mem, Gp::rcx);
+            a.cmp(64, key(0), static_cast<std::int32_t>(kInlineCacheEmpty));
+            a.jcc(x64::Cond::ne, second);
+            link(je[0]);
+            a.bind(second);
+            link(je[1]);
+            a.bind(lookup);
+            a.mov(64, pc_mem, Gp::rcx);
+            a.jmp(ptr(Gp::r15, ctx_disp(offsetof(GuestContext, stub_indirect))));
+            a.align(16);
+            a.bind(keys);
+            slots = static_cast<std::uint32_t>(a.size());
+            for (unsigned i = 0; i < 2; ++i) a.dq(kInlineCacheEmpty);
+            auto t = b.finish();
+            for (unsigned i = 0; i < 2; ++i) t.exits.push_back({fields[i], 0, 0, slots + i * kInlineCacheStride});
+            return t;
+        });
+        for (unsigned i = 0; i < kTargets; ++i)
+            set_region_factory(target(i), [i](std::uint64_t at) {
+                RegionBuilder b(at);
+                b.entry(at);
+                b.as().mov(64, ptr(Gp::r15, x_disp(0)), static_cast<std::int32_t>(i + 1));
+                b.return_via_x30();
+                return b.finish();
+            });
+    }
+    ~InlineCacheSite() {
+        set_region_factory(pc, nullptr);
+        for (unsigned i = 0; i < kTargets; ++i) set_region_factory(target(i), nullptr);
+    }
+    bool call(unsigned i) const {
+        const std::uint64_t args[] = {target(i)};
+        return call_guest(pc, args) == i + 1;
+    }
+    std::uint64_t key(const void* host, unsigned i) const {
+        std::uint64_t value;
+        std::memcpy(&value, static_cast<const std::uint8_t*>(host) + slots + i * kInlineCacheStride, 8);
+        return value;
+    }
+};
+
+// A full site keeps the first targets it saw. After a reset it refills with
+// the ones it is called with then.
+FX_TEST(full_inline_caches_refill_with_later_targets) {
+    init();
+    InlineCacheSite s;
+    FX_CHECK(s.call(3));   // entries of all targets exist before the site's
+    for (unsigned i = 0; i < 3; ++i) FX_REQUIRE(rt::translate_and_install(s.target(i)));
+    invalidate_guest_code(s.pc, 4);
+    FX_CHECK(s.call(0));
+    FX_CHECK(s.call(1));
+    const auto* site = rt::find_entry(s.pc);
+    FX_REQUIRE(site);
+    const auto* lookup = rel32_target(site, s.fields[1] + 8);
+    const auto first_keys = [&] { return s.key(site, 0) == s.target(0) && s.key(site, 1) == s.target(1); };
+    FX_CHECK(first_keys());
+    auto before = runtime_stats();
+    for (unsigned i = 0; i < 4; ++i) FX_CHECK(s.call(i));
+    FX_CHECK_EQ(delta(before, runtime_stats()).exits[kLink], 0u);   // full: the others take the lookup
+    FX_CHECK(first_keys());
+
+    std::size_t linked0 = 0, linked = 0;
+    const auto pending0 = rt::exit_refs_for_tests(&linked0);
+    FX_REQUIRE(rt::reset_full_inline_caches_for_tests());
+    FX_CHECK_EQ(rt::exit_refs_for_tests(&linked), pending0);
+    FX_CHECK(linked + 2 <= linked0);
+    for (unsigned i = 0; i < 2; ++i) {
+        FX_CHECK_EQ(s.key(site, i), kInlineCacheEmpty);
+        FX_CHECK(rel32_target(site, s.fields[i]) == lookup);
+    }
+    FX_CHECK(rel32_target(site, s.fields[1] + 8) != lookup);
+
+    before = runtime_stats();
+    for (unsigned i : {2u, 3u, 2u, 3u, 0u, 1u}) FX_CHECK(s.call(i));
+    FX_CHECK_EQ(delta(before, runtime_stats()).exits[kLink], 2u);
+    FX_CHECK_EQ(s.key(site, 0), s.target(2));
+    FX_CHECK_EQ(s.key(site, 1), s.target(3));
+    FX_CHECK(rel32_target(site, s.fields[0]) == rt::find_entry(s.target(2)));
+    FX_CHECK(rel32_target(site, s.fields[1]) == rt::find_entry(s.target(3)));
+    FX_CHECK(rel32_target(site, s.fields[1] + 8) == lookup);
+
+    // An entry waiting for its invalidated target is emptied too, and that
+    // target's next translation must not link it again.
+    invalidate_guest_code(s.target(2), 4);
+    FX_CHECK(rel32_target(site, s.fields[0]) == lookup);
+    FX_REQUIRE(rt::reset_full_inline_caches_for_tests());
+    FX_CHECK_EQ(s.key(site, 0), kInlineCacheEmpty);
+    FX_REQUIRE(rt::translate_and_install(s.target(2)));
+    FX_CHECK(rel32_target(site, s.fields[0]) == lookup);
+    for (unsigned i : {1u, 2u, 3u, 0u}) FX_CHECK(s.call(i));
+    FX_CHECK_EQ(s.key(site, 0), s.target(1));
+    FX_CHECK_EQ(s.key(site, 1), s.target(2));
+
+    // A full site of a dead region is left alone.
+    invalidate_guest_code(s.pc, 4);
+    FX_CHECK(rt::reset_full_inline_caches_for_tests());
+    FX_CHECK_EQ(s.key(site, 0), s.target(1));
+    for (unsigned i = 0; i < 4; ++i) FX_CHECK(s.call(i));
+}
+
+// While another thread is in translated code it may have compared with a key
+// and not jumped yet: nothing is emptied.
+FX_TEST(inline_cache_reset_needs_every_other_thread_outside_guest_code) {
+    init();
+    InlineCacheSite s;
+    GuestCode spin_code({});
+    const auto spin = spin_code.at(0);
+    alignas(8) volatile std::uint32_t state[2]{};   // {release, entered}
+    set_region_factory(spin, [&](std::uint64_t pc) {
+        RegionBuilder b(pc);
+        b.entry(pc);
+        auto& a = b.as();
+        a.mov_imm64(Gp::rdx, reinterpret_cast<std::uintptr_t>(&state[0]));
+        a.mov(32, ptr(Gp::rdx, 4), 1);
+        const auto loop = a.bound_label();
+        a.cmp(32, ptr(Gp::rdx), 0);
+        a.jcc(x64::Cond::e, loop);
+        b.return_via_x30();
+        return b.finish();
+    });
+    FX_CHECK(s.call(0) && s.call(1));
+    const auto* site = rt::find_entry(s.pc);
+    FX_REQUIRE(site && s.key(site, 1) == s.target(1));
+    std::thread thread([&] { call_guest(spin, {}); });
+    for (int i = 0; i < 5000 && !state[1]; ++i) Sleep(1);
+    FX_CHECK_EQ(state[1], 1u);
+    FX_CHECK(!rt::reset_full_inline_caches_for_tests());
+    for (unsigned i = 0; i < 2; ++i) {
+        FX_CHECK_EQ(s.key(site, i), s.target(i));
+        FX_CHECK(rel32_target(site, s.fields[i]) == rt::find_entry(s.target(i)));
+    }
+    state[0] = 1;
+    thread.join();
+    FX_CHECK(rt::reset_full_inline_caches_for_tests());
+    FX_CHECK_EQ(s.key(site, 0), kInlineCacheEmpty);
+    set_region_factory(spin, nullptr);
+}
+
+// Threads call through one site with changing targets while it is reset:
+// every call must reach its own target.
+FX_TEST(inline_cache_resets_race_with_calls) {
+    init();
+    InlineCacheSite s;
+    for (unsigned i = 0; i < 4; ++i) FX_CHECK(s.call(i));
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> wrong{0}, calls{0};
+    const auto body = [&] {
+        std::uint32_t random = GetCurrentThreadId() * 2654435761u | 1u;
+        std::uint64_t bad = 0, n = 0;
+        for (; !stop.load(std::memory_order_relaxed); ++n) {
+            random = random * 1664525u + 1013904223u;
+            if (!s.call(random >> 30)) ++bad;
+            if ((random >> 20 & 63u) == 0) SwitchToThread();
+        }
+        wrong += bad;
+        calls += n;
+    };
+    std::thread threads[3];
+    for (auto& t : threads) t = std::thread(body);
+    unsigned done = 0, refused = 0;
+    for (const auto end = GetTickCount64() + 400; GetTickCount64() < end;) ++(rt::reset_full_inline_caches_for_tests() ? done : refused);
+    stop = true;
+    for (auto& t : threads) t.join();
+    FX_CHECK_EQ(wrong.load(), 0u);
+    FX_CHECK(calls.load() > 1000);
+    std::printf("  %llu calls, %u resets, %u refused\n", static_cast<unsigned long long>(calls.load()), done, refused);
 }
 
 FX_TEST(existing_targets_link_at_install) {
