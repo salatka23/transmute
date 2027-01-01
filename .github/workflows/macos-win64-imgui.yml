@@ -62,6 +62,21 @@ jobs:
         run: |
           python3 -B scripts/imgui/run.py --root artifacts/imgui --win64 build/transmute-win64 \
             --toolchain artifacts/imgui/native --guest-toolchain artifacts/imgui/llvm-mingw-20261215-ucrt-x86_64
+      - name: Summarize compatibility by backend
+        if: always() && hashFiles('artifacts/imgui/reports/win64/summary.json') != ''
+        run: |
+          python3 -I - >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import html, json
+          from pathlib import Path
+
+          rows = json.loads(Path("artifacts/imgui/reports/win64/summary.json").read_text())
+          print("## Dear ImGui on Apple Silicon\n")
+          print("| Test | Result | Observation |")
+          print("|---|---|---|")
+          for row in rows:
+              detail = html.escape(" ".join(row["detail"].split())).replace("|", "&#124;")
+              print(f"| {row['name']} | {row['status']} | {detail} |")
+          PY
       - name: Upload diagnostics and readbacks
         if: always()
         uses: actions/upload-artifact@v4
