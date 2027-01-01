@@ -1446,7 +1446,7 @@ struct Registry::Impl {
         w->teb = teb;
         w->filter = filter;
         w->subtree = subtree;
-        bool need_watcher = false;
+        std::shared_ptr<Files::StateWatch> first;
         {
             std::lock_guard lock(watch_mutex);
             if (stopping) throw FileError(995,"registry stopping");
@@ -1457,12 +1457,11 @@ struct Registry::Impl {
                 w->filter = it->second.filter;
                 w->subtree = it->second.subtree;
             }
-            need_watcher = !watcher;
+            first = watcher;
         }
         // Arm before taking the snapshot. A concurrent prefix writer either
         // contributes to the baseline or wakes the monitor after the commit.
-        std::shared_ptr<Files::StateWatch> first;
-        if (need_watcher) first = std::make_shared<Files::StateWatch>(files);
+        if (!first) first = std::make_shared<Files::StateWatch>(files);
         {
             StripedRWLock::WriteGuard store_lock(store_rwlock);
             keep_defaults();
@@ -1490,7 +1489,7 @@ struct Registry::Impl {
             options_count.fetch_add(1, std::memory_order_release);
         pending.splice(pending.end(),registration);
         pending_count.fetch_add(1, std::memory_order_release);
-        if (first && !watcher) watcher = std::move(first);
+        if (!watcher) watcher = std::move(first);
         changed.notify_all();
         if (!async) {
             changed.wait(lock,[&] { return w->done; });

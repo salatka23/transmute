@@ -294,9 +294,11 @@ struct ThreadPool::Impl {
                     armed.pop_back();
                 }
                 const auto id = obj->id;
-                if (obj->kind == Kind::Registered) return {std::move(obj), {obj->context, !signaled}, 2};
-                if (obj->kind == Kind::QueueTimer) return {std::move(obj), {obj->context, 1}, 2};
-                return {std::move(obj), {next_instance++, obj->context, id, signaled ? 0u : timeout}, waiting ? 4u : 3u};
+                const auto ctx = obj->context;
+                const auto kind = obj->kind;
+                if (kind == Kind::Registered) return {std::move(obj), {ctx, !signaled}, 2};
+                if (kind == Kind::QueueTimer) return {std::move(obj), {ctx, 1}, 2};
+                return {std::move(obj), {next_instance++, ctx, id, signaled ? 0u : timeout}, waiting ? 4u : 3u};
             }
         }
         if (pending.empty()) return {};
@@ -311,10 +313,10 @@ struct ThreadPool::Impl {
             pending.erase(next);
         }
         if (--obj->pending) pending.push_back(obj);
-        if (obj->kind == Kind::Item) return {std::move(obj), {obj->context}, 1};
         const auto kind = obj->kind;
         const auto ctx = obj->context;
         const auto id = obj->id;
+        if (kind == Kind::Item) return {std::move(obj), {ctx}, 1};
         return {std::move(obj), {next_instance++, ctx, id}, kind == Kind::Simple ? 2u : 3u};
     }
 

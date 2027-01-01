@@ -1390,7 +1390,7 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
             "GetCurrentProcessorNumber","GetCurrentProcessorNumberEx","GetCurrentThreadStackLimits",
             "IsThreadAFiber","TlsAlloc","TlsFree","FlsAlloc",
             "GetModuleFileNameA","GetModuleFileNameW","GetModuleHandleExA","GetModuleHandleExW",
-            "RtlPcToFileHeader","RtlLookupFunctionEntry",
+            "RtlPcToFileHeader",
             "GetVersion","GetVersionExA","GetVersionExW","VerifyVersionInfoA","VerifyVersionInfoW","VerSetConditionMask",
             "RtlCaptureContext",
             "GetProcessAffinityMask","GetExitCodeProcess","GetProcessId","OpenProcess",

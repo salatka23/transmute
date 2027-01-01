@@ -2861,7 +2861,9 @@ private:
                 mem(end[h].low_bytes == 4 ? 0xbd400000 : 0xfd400000,end[h].low,cpu,half_at(h),end[h].low_bytes);
         // emit_neon_fp restores FCMP's NZCV from the exact result. fp_sync
         // and the fault tests do not alter it.
-        if ((g.save_windows & 4) || g.save_nzcv) ldp(13,9,frame,offsetof(Frame,saved) + 16);
+        if (extended) {
+            if (g.save_nzcv) load(9,frame,offsetof(Frame,saved) + 24);
+        } else if ((g.save_windows & 4) || g.save_nzcv) ldp(13,9,frame,offsetof(Frame,saved) + 16);
         if (g.save_nzcv) write_nzcv(9);
         if (extended) {
             if (g.save_windows & 1) load(11,frame,offsetof(Frame,saved));

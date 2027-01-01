@@ -1476,8 +1476,8 @@ bool Locale::supports(std::string_view name) {
         case 19: return name == "EnumSystemLocalesEx" || name == "EnumDateFormatsExEx";
         case 20: return name == "EnumSystemCodePagesA" || name == "EnumSystemCodePagesW" ||
                         name == "EnumCalendarInfoExEx";
-        case 24: return name == "EnumSystemLanguageGroupsA" || name == "EnumSystemLanguageGroupsW";
-        case 25: return name == "EnumLanguageGroupLocalesA" || name == "EnumLanguageGroupLocalesW";
+        case 25: return name == "EnumSystemLanguageGroupsA" || name == "EnumSystemLanguageGroupsW" ||
+                        name == "EnumLanguageGroupLocalesA" || name == "EnumLanguageGroupLocalesW";
         default: return false;
         }
     case 'F':
@@ -1501,8 +1501,8 @@ bool Locale::supports(std::string_view name) {
         case 22: return name == "GetSystemDefaultLangID";
         case 24: return name == "GetUserDefaultUILanguage" || name == "GetUserDefaultLocaleName";
         case 26: return name == "GetSystemDefaultUILanguage" || name == "GetSystemDefaultLocaleName";
-        case 29: return name == "GetUserPreferredUILanguages";
-        case 31: return name == "GetSystemPreferredUILanguages" || name == "GetThreadPreferredUILanguages";
+        case 27: return name == "GetUserPreferredUILanguages";
+        case 29: return name == "GetSystemPreferredUILanguages" || name == "GetThreadPreferredUILanguages";
         default: return false;
         }
     case 'I':
