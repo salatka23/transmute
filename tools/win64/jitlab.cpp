@@ -2774,6 +2774,30 @@ bool check_emitter_sequences() {
     check("8b0648ffc68b4e0348ffce8b56084883ee088b5e14"); // INC, DEC and SUB rebase the window
     check("488b04ce48ffc1488b14ce4883c61048ffc9488b1cce4883ee084c8b04ce"); // advance both base and scaled index
     check("488b04ce31c9488b14ce"); // 32-bit index write invalidates the window
+    check("488b04ce488b54ce08488904cf488954cf08"); // indexed qword pairs
+    check("8b040e8b54310489040f89543904"); // swapped base/index, dword pairs
+    check("4863048e4863548e04"); // sign-extending dword pair
+    check("488b04ce488b54ce08", [](Cpu& cpu, Memory& m) {
+        cpu.gpr[Rsi] = kGuestSrcPtr + page_size - 8 - 8 * cpu.gpr[Rcx];
+        m.protect(kGuestSrcPtr + page_size, page_size, None);
+    }, 1); // a paired load must retire only the first element
+    check("480fba263f480fba6e083f0f924610660fba760f0e0fba7e0407"); // BT/BTS/BTR/BTC, same window
+    check("480fab0e480fb30e480fbb0e", [](Cpu& cpu, Memory&) {
+        cpu.gpr[Rcx] = -65ULL; // signed bit index, two qwords before RSI
+        cpu.gpr[Rsi] += 19;
+    });
+    check("4883c001480fba2e3f", [](Cpu&, Memory& m) {
+        m.protect(kGuestSrcPtr, page_size, Read);
+    }, 1); // a refused BTS preserves all flags
+    check("480fc14e01480fb15601"); // unaligned XADD then failed CMPXCHG
+    check("488b4601480fb15601"); // successful CMPXCHG
+    check("480fb15601", [](Cpu&, Memory& m) {
+        m.protect(kGuestSrcPtr, page_size, Read);
+    }, 0); // even an unsuccessful comparison needs write permission
+    check("480fc10e", [](Cpu& cpu, Memory& m) {
+        cpu.gpr[Rsi] = kGuestSrcPtr + page_size - 3;
+        m.protect(kGuestSrcPtr + page_size, page_size, Read);
+    }, 0);
     check("488b04ce4883c101488b14ce", [](Cpu& cpu, Memory& m) {
         cpu.gpr[Rsi] = kGuestSrcPtr + page_size - 32;
         m.protect(kGuestSrcPtr + page_size, page_size, None);
@@ -2811,6 +2835,13 @@ bool check_emitter_sequences() {
     check("660f3817c07506"); // PTEST of the same operand, then JNZ
     check("c4e27d0ec17506"); // VTESTPS, then JNZ
     check("f20f12c1f30f12d3f30f16e5"); // MOVDDUP, MOVSLDUP, MOVSHDUP
+    check("0f12060f1646080f13070f1747080f12c10f16c2"); // MOVLPS/HPS and both register shuffles
+    check("660f124601660f164609660f1307660f174708");
+    check("c5f01206c5f0164608c5f012c2c5f016c2"); // VEX merge operand differs from destination
+    check("0f12060f164608", [](Cpu& cpu, Memory& m) {
+        cpu.gpr[Rsi] = kGuestSrcPtr + page_size - 8;
+        m.protect(kGuestSrcPtr + page_size, page_size, None);
+    }, 1);
     check("c4e37d46c101c4e37d060680"); // aliased lane swap, then a memory permute with zeroing
     check("f30f53c1f30f52d3c5fc53e1"); // RCPSS, RSQRTSS and VRCPPS
     check("c4e37540c27f", {}, -1, true); // masked VDPPS across both halves
@@ -2893,6 +2924,12 @@ bool check_emitter_sequences() {
     },-1,true);
     check("f20f58c1488d7608f20f59d3488b0e",{},-1,true); // independent LEA, dependent load
     check("f20f58c14889d0f20f59d3",[](Cpu& cpu, Memory&) { cpu.mxcsr |= 0x8000; }); // replay MOV
+    check("f20f5ec1",[](Cpu& cpu, Memory&) {
+        cpu.mxcsr &= ~0x400u; // bit 10 cannot be mistaken for an inexact result
+        const double a = 1.0, b = 2.0;
+        std::memcpy(cpu.xmm[0],&a,sizeof(a));
+        std::memcpy(cpu.xmm[1],&b,sizeof(b));
+    });
     for (const bool first : {false,true}) {
         check("f20f5ec189d0f20f5ed3",[first](Cpu& cpu, Memory&) {
             cpu.mxcsr &= ~0x200u; // unmask divide-by-zero
@@ -2921,6 +2958,45 @@ bool check_emitter_sequences() {
                 r.blocks_entered == 1) continue;
             ++failures;
             std::cout << "  FAIL forward skip=" << skip << " retired=" << r.jit_retired << " " << r.detail << "\n";
+        }
+    }
+    // Both arms join with live flags. An inaccessible skipped load cannot fault,
+    // and a load at the join must also work if the other arm opened a window.
+    for (const bool skip : {false,true}) for (const bool ordered : {false,true}) {
+        CorpusCase tc;
+        tc.bytes = parse_hex_bytes("4883f9037407488b064883c0010f94c2488b5e08");
+        tc.setup = [skip](Cpu& cpu, Memory& m) {
+            cpu.gpr[Rcx] = skip ? 3 : 1;
+            cpu.gpr[Rsi] = kGuestSrcPtr + page_size - 8;
+            if (skip) m.protect(kGuestSrcPtr, page_size, None);
+        };
+        const auto decoded = decode_block_bytes(code,kGuestCodeBase,tc.bytes);
+        const auto words = jit::lower(decoded,true,ordered);
+        for (const bool checked : {false,true}) {
+            const auto r = run_differential(tc,words,checked,Entered::Linked);
+            ++tests;
+            if (r.status == ExecStatus::Pass && r.jit_retired == decoded.size() - (skip ? 2 : 0) &&
+                r.blocks_entered == 1) continue;
+            ++failures;
+            std::cout << "  FAIL forward load skip=" << skip << " retired=" << r.jit_retired << " " << r.detail << "\n";
+        }
+    }
+    // Two forward branches with the same join, and a vector join where
+    // skipping PCMPEQB leaves arbitrary bytes for PMOVMSKB.
+    for (const bool simd : {false,true}) for (const unsigned n : {1u,2u,3u}) {
+        CorpusCase tc;
+        tc.bytes = parse_hex_bytes(simd ? "c5fd6f064883f9037404c5fd74c1c5fdd7c0" :
+                                          "4883f903740c4883f90274064801d04889d30f94c2");
+        tc.setup = [n](Cpu& cpu, Memory&) { cpu.gpr[Rcx] = n; };
+        const auto decoded = decode_block_bytes(code,kGuestCodeBase,tc.bytes);
+        const auto skipped = simd ? unsigned(n == 3) : (n - 1) * 2;
+        for (const bool ordered : {false,true}) {
+            const auto words = jit::lower(decoded,true,ordered);
+            const auto r = run_differential(tc,words,false,Entered::Linked);
+            ++tests;
+            if (r.status == ExecStatus::Pass && r.jit_retired == decoded.size() - skipped && r.blocks_entered == 1) continue;
+            ++failures;
+            std::cout << "  FAIL join simd=" << simd << " n=" << n << " " << r.detail << "\n";
         }
     }
     // Test the retire and hop counts independently of the interpreter.
@@ -3050,6 +3126,9 @@ bool check_emitter_sequences() {
             loop("packed_sum", "660ffec14883e90175f6", ordered); // PADDD xmm0,xmm1
             loop("scalar_sum", "f20f58c14883e90175f6", ordered); // ADDSD xmm0,xmm1
             loop("wide_sum", "c5fdfec14883e90175f6", ordered); // VPADDD ymm0,ymm0,ymm1
+            loop("two_wide_sums", "c5fdfec1c5edfed34883e90175f2", ordered);
+            loop("four_sums", "660ffec4660ffecd660ffed6660ffedf4883e90175ea", ordered);
+            loop("rotate_four", "660f6fe0660f6fc1660f6fca660f6fd3660f6fdc4883e90175e6", ordered);
             loop("wide_fma", "c4e275b8c24883e90175f5", ordered);
             loop("sum_fault", "0fb606660ffec14883c6014883e90175ef", ordered, true);
             // CMP rcx,1 / JE exit / ADD rax,rdx / SUB rcx,1 / back edge

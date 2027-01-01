@@ -18,6 +18,7 @@
 #include <exception>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -643,6 +644,66 @@ void shared_code() {
     profiler.enabled = previous;
 }
 
+// More code than the old 16 MiB for what threads share. A thread that runs a
+// little of it gets a few blocks at a time, and one that runs all of it comes
+// back ever less often. A thread after that does not come back at all.
+void long_program() {
+    constexpr unsigned count = 12000, stride = 64, adds = 8, brief = 64;
+    if (!jit::link_options().direct) return;
+    // Each block jumps back to the next one, so none becomes part of a trace.
+    const auto at = [](unsigned i) { return Va{0x1000000} + (count - 1 - i) * stride; };
+    Memory m;
+    constexpr auto size = (Va{count} * stride + page_size - 1) / page_size * page_size;
+    m.map(at(count - 1),size,rw);
+    m.map(data,page_size,rw);
+    m.write(data,1u);
+    m.write(data + 8,data);
+    std::array<std::uint8_t,6 * adds + 5> block;
+    for (unsigned i = 0; i < adds; ++i) {
+        constexpr std::uint8_t code[]{0x48,0x8b,0x5b,0x08,0x03,0x03}; // MOV RBX,[RBX+8] / ADD EAX,[RBX]
+        std::ranges::copy(code,&block[6*i]);
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const bool last = i + 1 == count;
+        const auto distance = static_cast<std::uint32_t>(last ? 0 : at(i + 1) - (at(i) + block.size()));
+        block[6*adds] = last ? 0xff : 0xe9; // JMP to the next, or JMP RCX
+        std::memcpy(&block[6*adds + 1],&distance,sizeof distance);
+        if (last) block[6*adds + 1] = 0xe1;
+        m.write(at(i),block.data(),block.size());
+    }
+    m.protect(at(count - 1),size,rx);
+    m.order_accesses();
+    const auto previous = profiler.enabled;
+    profiler.enabled = true;
+    const auto make = [&] { return std::make_unique<Engine>(m,Mode::Jit); };
+    const auto first = make(), second = make();
+    auto third = make();
+    profiler.enabled = previous;
+    const auto run = [&](Engine& jit, unsigned from) {
+        Cpu c;
+        c.rip = at(from);
+        c.gpr[Rcx] = service;
+        c.gpr[Rbx] = data;
+        while (c.rip < service) jit.step(c,1000000,service);
+        if (c.gpr[Rax] != Va{count - from} * adds) fail("result of a long program");
+    };
+    run(*first,0);
+    const auto& s = first->counters();
+    if (s.translations != count || s.code_bytes < 16u * 1024 * 1024) fail("a long program is too short");
+    run(*second,count - brief);
+    const auto& w = second->counters();
+    if (w.translations || w.arena_publishes != brief / 8 || w.code_bytes * count > 2 * brief * s.code_bytes)
+        fail("a short thread got more than it runs");
+    run(*third,0);
+    if (third->counters().translations || third->counters().arena_publishes > count / 25)
+        fail("a long thread went back too often");
+    third.reset();
+    third = make();
+    run(*third,0);
+    const auto& next = third->counters();
+    if (next.translations || next.code_bytes || next.jit_blocks != count) fail("a thread did not take over the code of another");
+}
+
 // Image code enters functions that the program has generated, and the program
 // keeps writing to their pages. Only a function whose own bytes change is
 // translated again, and a write does not send the others back to C++ one by one.
@@ -922,15 +983,19 @@ void single(std::uint64_t seed, unsigned calls, Totals& totals) {
     Memory m, oracle;
     load(m,program,1);
     load(oracle,program,1);
-    // Now and then a second engine starts with the code of the first.
+    // Now and then a second engine starts with the code of the first, from a
+    // store or, next to another engine, just as the first one has left it.
     Store store;
     const Settings settings{seed,calls,(seed & 1) != 0,true};
-    const bool stored = seed % 3 == 0;
+    const bool stored = seed % 3 == 0, handed_over = seed % 3 == 1;
+    std::optional<Engine> other;
+    if (handed_over) other.emplace(m,Mode::Jit);
     Lockstep(m,oracle,program,settings,0,stored ? &store : nullptr).run(totals);
     if (stored) {
         store.reopen();
         Lockstep(m,oracle,program,settings,1000,&store).run(totals);
     }
+    if (handed_over) Lockstep(m,oracle,program,settings,1000).run(totals);
 }
 
 // The first thread starts alone, in plain mode, and creates the others.
@@ -956,6 +1021,13 @@ void threaded(std::uint64_t seed, unsigned calls, Totals& totals) {
     catch (...) { errors[0] = std::current_exception(); }
     for (unsigned t = 1; t < count; ++t) threads[t].join();
     for (const auto& error : errors) if (error) std::rethrow_exception(error);
+    // One more, on another host thread than the one whose code it gets.
+    std::thread([&] {
+        try {
+            Lockstep(m,*oracles[1],program,{seed + 1,calls,false,false},1).run(totals);
+        } catch (...) { errors[1] = std::current_exception(); }
+    }).join();
+    if (errors[1]) std::rethrow_exception(errors[1]);
 }
 
 // The load at RSI crosses a page, so the whole group of SSE instructions runs
@@ -1119,6 +1191,7 @@ int main(int argc, char** argv) {
         ordered_preload();
         preload();
         shared_code();
+        long_program();
         isolation();
         unreadable_code();
         for (; seed < first + seeds * stride; seed += stride) {

@@ -33,6 +33,7 @@ public:
     unsigned virtual_processor(unsigned current);
     struct ThreadInfo { unsigned id; int priority; };
     std::vector<ThreadInfo> live_threads() const;
+    bool has_live_thread(unsigned id) const;
     ~ThreadApi();
     ThreadApi(const ThreadApi&) = delete;
     ThreadApi& operator=(const ThreadApi&) = delete;

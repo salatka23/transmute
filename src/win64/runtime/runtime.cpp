@@ -111,7 +111,7 @@ Runtime::Runtime(Launch options)
     process_.inherit_audio(options_.instant_audio);
     process_.inherit_controllers(options_.controllers);
     process_.inherit_d3d(options_.d3d_routes);
-    process_.bind_inheritance([this](const std::vector<Va>* only, bool any) { return inheritance(only,any); });
+    process_.bind_inheritance(ChildInheritance{*this});
     for (auto& [token,handle] : darwin::inherited_handles()) {
         // A handle that this process cannot use fails when it is used.
         try { import_handle(handle,handle.access,handle.flags,token); }
@@ -798,10 +798,12 @@ bool Runtime::chain_service(GuestThread& t, Va pc) {
     const auto chain = found->hot.chain;
     if (chain == HotService::Chain::Disk || chain == HotService::Chain::File) {
         const auto handle = t.argument(0);
-        // Only the three fixed ProcessApi stream tokens can join disk I/O.
-        // Leave sockets, named pipes and duplicated handles to dispatch().
+        // ProcessApi also owns anonymous pipes and duplicated standard
+        // streams. Keep sockets, named pipes and other handle tables out.
+        const bool process_io = (handle >= 0x100 && handle <= 0x102) ||
+                                (handle >= 0x40000 && handle < NamedPipes::first);
         if (!HotService::disk_handle(handle) &&
-            (chain != HotService::Chain::File || handle < 0x100 || handle > 0x102)) return false;
+            (chain != HotService::Chain::File || !process_io)) return false;
     }
     if (chain == HotService::Chain::Poll) {
         // Only zero-duration, non-alertable polls. Keep the normal routing

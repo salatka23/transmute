@@ -51,7 +51,17 @@ public:
     // opening the write window. The planner reads originals from code, never
     // from the as-yet unwritten entries. Patches may include older callers.
     using Planner = std::function<std::span<const Patch>()>;
-    void publish_batch(std::span<Publication> blocks, const Planner& plan = {});
+    void publish_batch(std::span<Publication> blocks, const Planner& plan = {}) {
+        stage(blocks, plan);
+        seal();
+    }
+    // The same in steps, so that a large image goes through the host's cache
+    // in pieces but costs one I-cache maintenance. Nothing may run the staged
+    // code, or older code that a planner linked to it, before seal().
+    void stage(std::span<Publication> blocks, const Planner& plan = {});
+    void seal() noexcept;
+    // Before a thread runs code that another one has published or patched.
+    static void adopt() noexcept;
     static void patch_words(std::span<const Patch> patches) noexcept;
     static void patch_word(void* site, std::uint32_t word) noexcept {
         const Patch patch{site, word};
@@ -66,7 +76,8 @@ private:
     std::byte* base_;
     std::size_t capacity_;
     std::atomic<std::size_t> used_{0};
-    bool guarded_{}; // host::remove_slab() is due
+    std::size_t sealed_{}; // staged code follows, up to used_
+    bool guarded_{};       // host::remove_slab() is due
     std::mutex mutex_;
 };
 

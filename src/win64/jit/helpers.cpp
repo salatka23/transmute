@@ -395,6 +395,17 @@ const AccessStubs& access_stubs() {
         for (unsigned kind = 0; kind < s.scalar.size(); ++kind) s.scalar[kind] = emit_scalar_access(arena,kind);
         s.vector = emit_vector_access(arena,true);
         s.try_vector = emit_vector_access(arena,false);
+        for (unsigned borrow = 0; borrow < 2; ++borrow) {
+            std::array<std::uint32_t,2048> table{};
+            for (unsigned i = 0; i < 4096; ++i) {
+                const unsigned nzcv = i >> 8;
+                const unsigned status = ((nzcv >> 1) & 1) ^ borrow;
+                const unsigned flags = status | ((nzcv & 12) << 4) | ((nzcv & 1) << 11) |
+                    ((std::popcount(i & 255) & 1) ? 0u : 4u);
+                table[i / 2] |= flags << (16 * (i & 1));
+            }
+            s.status[borrow] = arena.publish(table);
+        }
         for (unsigned bits = 1; bits <= 3; ++bits) s.window[bits - 1] = emit_window(arena,bits);
         return s;
     }();

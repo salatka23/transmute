@@ -520,67 +520,93 @@ template<bool WithContext> bool sort_array(Runtime&, GuestThread& t) {
             if (t.exited) return true;
             if (pair < n) order[pair] = pair;
             for (Index step = 2; step < n; step *= 2) {
-                for (Index lo = 0; lo < n; lo += 2 * step) {
-                    const auto mid = std::min(n,lo + step), hi = std::min(n,mid + step);
-                    // Skip the merge for adjacent runs already in order.
-                    if (mid == hi || !less(order[mid],order[mid - 1])) {
-                        if (t.exited) return true;
-                        std::copy(order + lo,order + hi,next + lo);
-                        continue;
+                // One callback run per pass, including the boundary and
+                // galloping probes. The continuation touches only private
+                // indices. No guest array access until all passes complete.
+                enum class Test { Boundary, Head, Span };
+                Test test = Test::Boundary;
+                Index lo = 0, mid = step, hi = std::min(n,2*step);
+                Index a = lo, b = mid, out = lo;
+                Index streak = 0, previous = 0, repeats = 0, span = 0;
+                bool side = false, alternating = false, right = false;
+                const auto item = [&](Index i) { return base + order[i]*width; };
+                const auto take_one = [&](bool from_right) {
+                    next[out++] = from_right ? order[b++] : order[a++];
+                    if (side != from_right) {
+                        repeats = streak == previous ? repeats + 1 : 0;
+                        previous = std::exchange(streak,0);
+                        side = from_right;
                     }
-                    if (t.exited) return true;
-                    auto a = lo, b = mid, out = lo;
-                    Index streak = 0, previous = 0, repeats = 0;
-                    bool side = false, alternating = false;
-                    const auto take_one = [&](bool right) {
-                        next[out++] = right ? order[b++] : order[a++];
-                        if (side != right) {
-                            repeats = streak == previous ? repeats + 1 : 0;
-                            previous = std::exchange(streak,0);
-                            side = right;
+                    ++streak;
+                    alternating = repeats >= 2 && streak >= 2 && streak == previous;
+                    if (alternating || streak == 8) {
+                        span = streak;
+                        right = side;
+                    }
+                };
+                ComparisonRun::run(compare,item(mid),item(mid-1),[&](std::int32_t result, Va& lhs, Va& rhs) {
+                    if (test == Test::Boundary) {
+                        if (result >= 0) {
+                            std::copy(order+lo,order+hi,next+lo);
+                            a = mid;
+                            b = hi;
                         }
-                        ++streak;
-                        alternating = repeats >= 2 && streak >= 2 && streak == previous;
-                    };
-                    const auto known = [&] { return a + 1 == mid && b == mid; };
-                    const auto item = [&](Index i) { return base + order[i]*width; };
+                    } else if (test == Test::Head) {
+                        take_one(result < 0);
+                    } else if ((result < 0) == right) {
+                        // Only the endpoint comparison proves that the
+                        // entire span can be copied, including equal keys.
+                        auto& at = right ? b : a;
+                        std::copy_n(order+at,span,next+out);
+                        at += span;
+                        out += span;
+                        if (!alternating) {
+                            streak += span;
+                            span *= 2;
+                        }
+                    } else span = 0;
+
                     while (a < mid && b < hi) {
-                        // The failed boundary test already ordered this pair.
-                        if (known()) take_one(true);
-                        else ComparisonRun::run(compare,item(b),item(a),[&](std::int32_t result, Va& lhs, Va& rhs) {
-                            take_one(result < 0);
-                            if (a == mid || b == hi || known() || alternating || streak == 8) return false;
-                            lhs = item(b);
-                            rhs = item(a);
-                            return true;
-                        });
-                        if (t.exited) return true;
-                        // Grouped keys often alternate in equally long runs.
-                        // Use repeated lengths only to choose a probe:
-                        // the endpoint comparison must prove every copy.
-                        if (!alternating && streak != 8) continue;
-                        bool probe_right = side;
-                        for (Index span = streak; a < mid && b < hi;) {
-                            if (alternating) probe_right = !probe_right;
-                            auto& at = probe_right ? b : a;
-                            if (span > (probe_right ? hi : mid) - at) break;
-                            const auto last = order[at + span - 1];
-                            const bool take = probe_right ? less(last,order[a]) : !less(order[b],last);
-                            if (t.exited) return true;
-                            if (!take) break;
-                            std::copy_n(order + at,span,next + out);
-                            at += span;
-                            out += span;
-                            if (!alternating) {
-                                streak += span;
-                                span *= 2;
+                        if (span) {
+                            if (alternating) right = !right;
+                            if (span <= (right ? hi-b : mid-a)) {
+                                test = Test::Span;
+                                lhs = item(right ? b+span-1 : b);
+                                rhs = item(right ? a : a+span-1);
+                                return true;
                             }
+                            span = 0;
                         }
-                        if (alternating) repeats = previous = streak = 0;
+                        if (alternating) {
+                            repeats = previous = streak = 0;
+                            alternating = false;
+                        }
+                        // A failed boundary test already ordered this pair.
+                        if (a+1 == mid && b == mid) { take_one(true); continue; }
+                        test = Test::Head;
+                        lhs = item(b);
+                        rhs = item(a);
+                        return true;
                     }
-                    if (a < mid) std::copy(order + a,order + mid,next + out);
-                    else std::copy(order + b,order + hi,next + out);
-                }
+                    if (a < mid) std::copy(order+a,order+mid,next+out);
+                    if (b < hi) std::copy(order+b,order+hi,next+out);
+                    lo = hi;
+                    if (n-lo <= step) {
+                        std::copy(order+lo,order+n,next+lo);
+                        return false;
+                    }
+                    mid = lo + step;
+                    hi = std::min(n,mid+step);
+                    a = out = lo;
+                    b = mid;
+                    streak = previous = repeats = span = 0;
+                    side = alternating = false;
+                    test = Test::Boundary;
+                    lhs = item(mid);
+                    rhs = item(mid-1);
+                    return true;
+                });
+                if (t.exited) return true;
                 std::swap(order,next);
             }
             // Even inconsistent comparisons produce a permutation. Apply
@@ -1062,36 +1088,40 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         if (name == "WaitForMultipleObjectsEx") {
             return {.handler = [](Runtime& r, GuestThread& t) {
                 const auto stack = t.cpu.gpr[Rsp] + 40;
-                if (unsigned(t.argument(3)) || r.vulkan_.frames_waiting() ||
+                if (r.vulkan_.frames_waiting() ||
                     stack % page_size > page_size - sizeof(Va) ||
                     (t.memory.rights(stack) & (Read | Guard)) != Read || t.argument(4)) return false;
                 // Snapshot bAlertable. A second stack read could turn this
-                // poll into an APC callback while the engine is active.
-                const std::array<Va,5> args{t.argument(0),t.argument(1),t.argument(2),0,0};
-                Call poll(Call(t),args);
-                const auto result = r.threads_.dispatch("WaitForMultipleObjectsEx",poll);
+                // wait into an APC callback while the engine is active.
+                const std::array<Va,5> args{t.argument(0),t.argument(1),t.argument(2),t.argument(3),0};
+                Call wait(Call(t),args);
+                const auto result = r.threads_.dispatch("WaitForMultipleObjectsEx",wait);
                 if (!result) return false;
                 t.cpu.tsc_aux = r.threads_.virtual_processor(t.cpu.tsc_aux);
                 if (!t.exited) t.complete(*result);
                 return true;
             }, .chain = Hot::Chain::Leaf};
         }
-        if (name == "Sleep" || name == "SleepEx" || name == "WaitForSingleObject" ||
-            name == "WaitForSingleObjectEx" || name == "WaitForMultipleObjects")
+        if (name == "SleepEx" || name == "WaitForSingleObjectEx")
             return {.chain = Hot::Chain::Poll};
-        if (name == "GetQueuedCompletionStatus" || name == "GetQueuedCompletionStatusEx") {
+        // These waits cannot deliver APCs. The engine drops its operand
+        // lock before a service and chain_service polls attention on return.
+        if (name == "Sleep" || name == "WaitForSingleObject" || name == "WaitForMultipleObjects")
+            return {.chain = Hot::Chain::Routed};
+        if (name == "GetQueuedCompletionStatus") return {.ordinary = file_call, .chain = Hot::Chain::Leaf};
+        if (name == "GetQueuedCompletionStatusEx") {
             return {.handler = [](Runtime& r, GuestThread& t) {
                 // Go polls IOCP frequently. Only inspect a readable stack
                 // page: a speculative read must not consume a page guard.
                 const auto stack = t.cpu.gpr[Rsp] + 40;
                 if (r.vulkan_.frames_waiting() || stack % page_size > page_size - 16 ||
                     (t.memory.rights(stack) & (Read | Guard)) != Read) return false;
-                const auto& op = r.service_index_.find(t.cpu.rip)->name;
-                if (unsigned(t.argument(4)) || (op.ends_with("Ex") && unsigned(t.argument(5)))) return false;
+                const auto timeout = t.argument(4);
+                if (unsigned(t.argument(5))) return false;
                 // Do not reread the stack and possibly enter an alertable wait.
-                const std::array<Va,6> args{t.argument(0),t.argument(1),t.argument(2),t.argument(3),0,0};
-                Call poll(Call(t),args);
-                const auto result = r.file_api_.dispatch(op,poll);
+                const std::array<Va,6> args{t.argument(0),t.argument(1),t.argument(2),t.argument(3),timeout,0};
+                Call wait(Call(t),args);
+                const auto result = r.file_api_.dispatch("GetQueuedCompletionStatusEx",wait);
                 if (!result) return false;
                 t.complete(*result);
                 return true;
@@ -1131,10 +1161,9 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         // In particular GetFileInformationByHandleEx on a named pipe can
         // invoke another guest export. Keep the full route for those calls.
         static constexpr std::string_view disk[]{
-            "CloseHandle","GetFileInformationByHandle","GetFileInformationByHandleEx",
+            "GetFileInformationByHandle","GetFileInformationByHandleEx",
             "GetFileSize","GetFileSizeEx","GetFileTime","SetFileTime","SetEndOfFile","FlushFileBuffers",
-            "GetFinalPathNameByHandleA","GetFinalPathNameByHandleW","SetFileInformationByHandle",
-            "GetHandleInformation","SetHandleInformation"
+            "GetFinalPathNameByHandleA","GetFinalPathNameByHandleW","SetFileInformationByHandle"
         };
         if (std::ranges::find(disk,name) != std::end(disk))
             return {.ordinary = disk_call, .chain = Hot::Chain::Disk};
@@ -1148,7 +1177,8 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
                 return r.file_api_.dispatch(op,c);
             }, .chain = Hot::Chain::Leaf};
         }
-        if (name == "GetFileType" || name == "CreateIoCompletionPort" || name == "SetFileCompletionNotificationModes")
+        if (name == "GetFileType" || name == "CreateIoCompletionPort" || name == "SetFileCompletionNotificationModes" ||
+            name == "CloseHandle" || name == "GetHandleInformation" || name == "SetHandleInformation")
             return {.ordinary = disk_call, .chain = Hot::Chain::LeafOrRouted};
         if (name == "GetProcessTimes") {
             return {.ordinary = [](Runtime& r, Call& c, std::string_view op) -> std::optional<Va> {
@@ -1173,7 +1203,11 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
             "FindFirstFileA","FindFirstFileExA","FindNextFileA",
             "FileTimeToSystemTime","SystemTimeToFileTime","GetSystemTime","GetLocalTime","CompareFileTime",
             "GetProcessAffinityMask","GetExitCodeProcess","GetProcessId",
-            "SetWaitableTimer","CancelWaitableTimer",
+            "GetThreadTimes","GetThreadPriority","GetThreadId","GetProcessIdOfThread","GetExitCodeThread",
+            "GetStartupInfoW","GetStartupInfoA","GetProcessIoCounters","GetSystemTimeAdjustment",
+            "CreateEventW","CreateEventA","CreateEventExW","CreateSemaphoreW","CreateSemaphoreExW",
+            "CreateWaitableTimerW","CreateWaitableTimerExW","SetWaitableTimer","SetWaitableTimerEx","CancelWaitableTimer",
+            "GetTimeZoneInformation","GetDynamicTimeZoneInformation","VirtualProtect","FlushInstructionCache",
             "EncodePointer","DecodePointer","IsDebuggerPresent","IsProcessorFeaturePresent",
             "GetSystemInfo","GetNativeSystemInfo","GetActiveProcessorCount","VirtualQuery","VirtualAlloc","VirtualFree",
             "lstrlenA","lstrlenW"
@@ -1252,6 +1286,11 @@ Runtime::HotService HotServices::find(std::string_view library, std::string_view
         return {.chain = Hot::Chain::Routed};
     const bool is_crt = library == "ucrtbase.dll" || library == "msvcrt.dll" || library == "msvcr120.dll";
     if (!is_crt && !library.starts_with("vcruntime140")) return {};
+    // Only the legacy CRT exposes _ptr and _cnt at offsets 0 and 8.
+    if (library == "msvcrt.dll" && name == "_filbuf")
+        return {.ordinary = [](Runtime& r, Call& c, std::string_view op) {
+            return r.streams_.dispatch(op,c,c.teb());
+        }, .chain = Hot::Chain::Leaf};
     if (const auto service = lookup(crt_names)) return primitive(service);
     if (const auto service = lookup(callbacks)) return {.handler = service};
     // Capturing the caller's context is a leaf. Restoring it (longjmp) is not.

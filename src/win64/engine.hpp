@@ -121,8 +121,9 @@ public:
 private:
     class Translator;
     Memory& memory_;
-    std::unique_ptr<Translator> jit_;
-    Counters counters_;
+    std::unique_ptr<Translator> jit_; // may have served an earlier thread of this Memory
+    Counters interpreter_;
+    Counters& counters_; // of jit_, if any
 };
 
 } // namespace transmute::win64

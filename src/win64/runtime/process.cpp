@@ -11,6 +11,7 @@
 #include "win64/runtime/named_pipes.hpp"
 #include "win64/runtime/jobs.hpp"
 #include "win64/runtime/object_names.hpp"
+#include "win64/runtime/runtime.hpp"
 #include "win64/runtime/vm.hpp"
 
 #include <algorithm>
@@ -962,20 +963,24 @@ struct ProcessApi::Impl {
 
     // Command lines can be tens of thousands of characters long. Stop at
     // the current page until we know the next one is actually needed.
-    static std::u16string launch_text(Memory& m, Va address, bool wide) {
-        if (!wide) return utf16(Call(m,{}).narrow(address));
-        std::u16string result;
-        std::array<char16_t,256> block;
+    template<class T> static std::basic_string<T> launch_string(Memory& m, Va address) {
+        std::basic_string<T> result;
+        std::array<T,page_size/sizeof(T)> block;
         while (result.size() < 32768) {
-            const auto left = (page_size-address%page_size)/2;
-            const auto n = std::min({block.size(),32768-result.size(),std::max<std::size_t>(left,1)});
-            m.read(address,block.data(),2*n);
-            const auto end = std::char_traits<char16_t>::find(block.data(),n,0);
+            const auto left = (page_size-address%page_size)/sizeof(T);
+            const auto chunk = result.empty() ? 128u : block.size();
+            const auto n = std::min({chunk,32768-result.size(),std::max<std::size_t>(left,1)});
+            m.read(address,block.data(),sizeof(T)*n);
+            const auto end = std::char_traits<T>::find(block.data(),n,T{});
             result.append(block.data(),end ? end-block.data() : n);
             if (end) return result;
-            address += 2*n;
+            address += sizeof(T)*n;
         }
         throw std::runtime_error("unterminated guest string");
+    }
+
+    static std::u16string launch_text(Memory& m, Va address, bool wide) {
+        return wide ? launch_string<char16_t>(m,address) : utf16(launch_string<char>(m,address));
     }
 
     // The part of a STARTUPINFO that its reader in the child can use.
@@ -1197,11 +1202,15 @@ struct ProcessApi::Impl {
         auto block = environment_block ? Environment::read_block(m, environment_block, creation & 0x400u)
                             : environment ? environment->snapshot() : std::u16string(2, 0);
         std::vector<std::string> arguments;
-        arguments.reserve(20 + 2*d3d_routes.size());
+        arguments.reserve(24 + 2*d3d_routes.size());
         arguments.emplace_back("--prefix");
         arguments.push_back(prefix.string());
         arguments.emplace_back("--engine");
         arguments.emplace_back(mode == Mode::Jit ? "jit" : "interp");
+        // This is a runner option, independent of CREATE_UNICODE_ENVIRONMENT
+        // and handle inheritance. All descendants share the parent's prefix.
+        const auto* policy = pass_on.target<Runtime::ChildInheritance>();
+        if (mode == Mode::Jit && policy && policy->cache()) arguments.emplace_back("--cache");
         arguments.emplace_back("--limit");
         arguments.push_back(std::to_string(limit));
         arguments.emplace_back("--command-line");
@@ -1827,6 +1836,15 @@ bool ProcessApi::supports(std::string_view name) {
 }
 
 std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
+    // Thread events and mutexes are commonly probed here before ThreadApi.
+    // Their tokens need neither the process lock nor the pipe dispatchers.
+    if (name == "WaitForSingleObject" || name == "WaitForSingleObjectEx" || name == "CloseHandle" ||
+        name == "GetHandleInformation" || name == "SetHandleInformation" || name == "GetThreadId" ||
+        name == "GetExitCodeThread" || name == "GetProcessIdOfThread") {
+        const auto token = call.arg(0);
+        if ((token < 0x100 || token > 0x102) && (token < first_handle || token >= handle_limit) &&
+            !NamedPipes::owns(token) && !Mailslots::owns(token)) return std::nullopt;
+    }
     // A drive-qualified path cannot be a local pipe, mailslot or console
     // device. Avoid three locks and three full reads (two with case folding)
     // before FileApi resolves it. Leave all device prefixes to their owners.

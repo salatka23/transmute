@@ -115,6 +115,7 @@ void JitArena::reset() {
     std::lock_guard lock(mutex_);
     if (std::exchange(guarded_, false)) host::remove_slab(reinterpret_cast<std::uintptr_t>(base_));
     used_.store(0,std::memory_order_relaxed);
+    sealed_ = 0;
 }
 
 const void* JitArena::publish(std::span<const std::uint32_t> words, std::span<const host::GuardFaultSite> faults) {
@@ -137,12 +138,11 @@ void JitArena::publish_batch(std::span<const std::span<const std::uint32_t>> blo
     for (std::size_t i = 0; i < blocks.size(); ++i) entries[i] = batch[i].entry;
 }
 
-void JitArena::publish_batch(std::span<Publication> blocks, const Planner& plan) {
+void JitArena::stage(std::span<Publication> blocks, const Planner& plan) {
     if (blocks.empty()) return;
     std::lock_guard lock(mutex_);
     const auto align = [](std::size_t at) { return (at + 15) & ~std::size_t{15}; };
-    const auto first = align(used());
-    auto end = first;
+    auto end = used();
     std::vector<host::GuardFaultSite> sites; // by their offsets in this arena
     for (auto& block : blocks) {
         const auto offset = align(end);
@@ -166,9 +166,24 @@ void JitArena::publish_batch(std::span<Publication> blocks, const Planner& plan)
     for (const auto& patch : patches)
         std::atomic_ref(*static_cast<std::uint32_t*>(patch.site)).store(patch.word, std::memory_order_relaxed);
     pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(base_ + first, end - first);
-    invalidate(patches, {base_ + first, end - first});
+    invalidate(patches, {base_ + sealed_, end - sealed_});
     used_.store(end, std::memory_order_relaxed);
+}
+
+void JitArena::seal() noexcept {
+    std::lock_guard lock(mutex_);
+    const auto end = used();
+    if (end == sealed_) return;
+    sys_icache_invalidate(base_ + sealed_, end - sealed_);
+    sealed_ = end;
+}
+
+void JitArena::adopt() noexcept {
+#if defined(__aarch64__)
+    // The other thread's I-cache maintenance has reached this core, but not
+    // what it may have fetched before that.
+    __asm__ volatile("isb");
+#endif
 }
 
 void JitArena::patch_words(std::span<const Patch> patches) noexcept {

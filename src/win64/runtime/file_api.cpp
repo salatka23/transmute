@@ -100,9 +100,14 @@ struct Request {
     bool wide;
     Va arg(unsigned index) const { return call.arg(index); }
     Dword dword(unsigned index) const { return static_cast<Dword>(arg(index)); }
-    template<class T> std::basic_string<T> path_text(Va address) const {
-        std::basic_string<T> result;
-        std::array<T, 128> chunk;
+    // Keep ordinary paths in a caller-owned snapshot. No guest pointer
+    // survives a host file operation, even with multiple guest threads.
+    struct PathBuffer {
+        std::array<char16_t,260> local;
+        std::u16string storage;
+    };
+    template<class T, std::size_t N>
+    std::basic_string_view<T> path_text(Va address, std::array<T,N>& chunk, std::basic_string<T>& result) const {
         while (result.size() < 32768) {
             // Stay on the current page until a terminator is ruled out.
             // A split UTF-16 unit needs one checked two-byte read.
@@ -110,16 +115,26 @@ struct Request {
             const auto count = std::min({chunk.size(), 32768-result.size(), std::max<std::size_t>(1,left)});
             call.memory.read(address,chunk.data(),count*sizeof(T));
             const auto end = std::char_traits<T>::find(chunk.data(),count,T{});
+            if (end && result.empty()) return {chunk.data(),static_cast<std::size_t>(end-chunk.data())};
             result.append(chunk.data(),end ? end-chunk.data() : count);
             if (end) return result;
             address += count*sizeof(T);
         }
         throw std::runtime_error("unterminated guest string");
     }
-    std::u16string path(unsigned index) const {
+    std::u16string_view path(unsigned index, PathBuffer& buffer) const {
         const auto address = arg(index);
         if (!address) throw FileError(3, "missing file name");
-        return wide ? path_text<char16_t>(address) : utf16(path_text<char>(address));
+        if (wide) return path_text(address,buffer.local,buffer.storage);
+        std::array<char,260> local;
+        std::string storage;
+        buffer.storage = utf16(path_text(address,local,storage));
+        return buffer.storage;
+    }
+    std::u16string path(unsigned index) const {
+        PathBuffer buffer;
+        const auto text = path(index,buffer);
+        return buffer.storage.empty() ? std::u16string(text) : std::move(buffer.storage);
     }
     template<class T> void output(unsigned index, const T& value) const {
         if (arg(index)) call.memory.write(arg(index), value);
@@ -1260,7 +1275,8 @@ struct FileApi::Impl {
             op == "LocalFileTimeToFileTime" || op == "CompareFileTime") return convert_time(op, r);
         if (op == "CreateFile") {
             const auto flags = inherit_flag(r,3);
-            const auto name = r.path(0);
+            Request::PathBuffer buffer;
+            const auto name = r.path(0,buffer);
             const auto disposition = r.dword(4), access = r.dword(1);
             if (disposition == 5 && !(access & 0x50000000)) throw FileError(87, "truncation needs GENERIC_WRITE");
             auto path = files.absolute(name);
@@ -1519,9 +1535,10 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
         // table, which may be busy with an unrelated synchronous transfer.
         if (op == "GetFileAttributes" || op == "GetFileAttributesEx") {
             const Request r{call,name.ends_with('W')};
-            if (op == "GetFileAttributes") return impl_->files.info(r.path(0)).attributes;
+            Request::PathBuffer buffer;
+            if (op == "GetFileAttributes") return impl_->files.info(r.path(0,buffer)).attributes;
             if (r.dword(1) != 0) throw FileError(87, "invalid attribute info level");
-            write_info(call.memory,r.arg(2),impl_->files.info(r.path(0)),Layout::attributes);
+            write_info(call.memory,r.arg(2),impl_->files.info(r.path(0,buffer)),Layout::attributes);
             return 1;
         }
         if (CompletionPorts::service(op) || (op == "CloseHandle" && CompletionPorts::owns(call.arg(0))))

@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cstdio>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string_view>
@@ -231,7 +232,7 @@ void json_bytes(std::ostream& out, std::string_view s) {
 // The --profile report: one line of JSON for the file given, or for stderr.
 // It is written on destruction, after the Runtime's own teardown was timed.
 class Profile {
-    std::ofstream file_;
+    std::unique_ptr<std::FILE,decltype(&std::fclose)> file_{nullptr,std::fclose};
     std::uint64_t start_{Profiler::now()};
     std::optional<std::uint32_t> code_;
     Counters counters_;
@@ -240,7 +241,7 @@ class Profile {
 public:
     explicit Profile(const std::string& path) {
         if (!path.empty()) {
-            file_.open(path);
+            file_.reset(std::fopen(path.c_str(),"w"));
             if (!file_) throw std::runtime_error("cannot write the profile " + path);
         }
         profiler.enabled = true;
@@ -257,8 +258,7 @@ public:
         const auto wall = Profiler::now() - start_;
         const auto& p = profiler;
         const auto& c = counters_;
-        std::ostringstream buffer;
-        std::ostream& out = file_.is_open() ? static_cast<std::ostream&>(file_) : static_cast<std::ostream&>(buffer);
+        std::ostringstream out;
         out << "{\"host\":\"arm64\",\"exit_code\":" << (code_ ? std::to_string(*code_) : "null")
             << ",\"wall_ns\":" << wall;
         using Field = std::pair<std::string_view, std::uint64_t>;
@@ -303,10 +303,8 @@ public:
             json_bytes(out,value);
         }
         out << "}}\n";
-        if (!file_.is_open()) {
-            const auto text = std::move(buffer).str();
-            std::fwrite(text.data(), 1, text.size(), stderr);
-        }
+        const auto text = std::move(out).str();
+        std::fwrite(text.data(), 1, text.size(), file_ ? file_.get() : stderr);
     }
     Profile(const Profile&) = delete;
     Profile& operator=(const Profile&) = delete;

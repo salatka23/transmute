@@ -52,23 +52,29 @@ private:
         bool ordered;
         auto operator<=>(const Key&) const = default;
     };
-    // An index entry as it is in the file. The source bytes of the record
-    // and then its words start at the offset, after the index.
+    // Keep the shared image prefix once per run, as on disk. Only the
+    // payload offset needs to be added to each 12-byte disk entry.
     struct Entry {
-        Identity identity;
-        Va base;
         std::uint32_t rva;
         std::uint16_t ordered, length, source_size, word_count;
         std::uint32_t offset;
-        Key key() const { return {identity,base,rva,ordered!=0}; }
+        std::size_t size() const { return source_size + word_count*sizeof(std::uint32_t); }
     };
     struct Segment {
-        std::vector<Entry> index; // sorted by key
+        struct Run {
+            Identity identity;
+            Va base;
+            std::uint32_t first, count;
+        };
+        std::vector<Run> runs;
+        std::unique_ptr<Entry[]> storage;
+        std::span<const Entry> index; // sorted by (rva, ordered) within a run
         std::span<const std::byte> payload;
+        std::span<const Entry> image(const Key& key) const;
         const Entry* find(const Key& key) const;
         // Empty when the entry does not fit the segment.
         std::span<const std::byte> record(const Entry& entry) const;
-        jit::CachedBlockView view(const Entry& entry) const;
+        jit::CachedBlockView view(const Entry& entry, std::size_t verified_end = 0) const;
     };
     using Records = std::map<Key,jit::CachedBlock>;
     struct View final : jit::CodeCache {

@@ -294,12 +294,15 @@ private:
         std::size_t window{}; // one-based index of a deferred CBZ
         void add(std::size_t branch) { at.at(count++) = branch; }
     };
+    // Consecutive integer instructions can share the same vector state.
+    struct SavedHalves {
+        Halves values;
+        U dirty;
+    };
     // What a fault has to write back, and where it happened.
     struct Snapshot {
-        // Different instructions never share a fault exit. Compare these
-        // before looking at the (much larger) vector register file.
         Flags flags;
-        Halves halves;
+        const SavedHalves* halves{};
         Va rip{};
         std::size_t retired{};
         bool fp_replay{}, transfer_frame{};
@@ -313,7 +316,10 @@ private:
     // even be the same register. Only full-width, unsegmented addresses.
     struct Base {
         U reg, index, scale;
-        constexpr Base(U r = no_reg, U i = no_reg, U s = 1) : reg(r), index(i), scale(i == no_reg ? 1 : s) {}
+        constexpr Base(U r = no_reg, U i = no_reg, U s = 1) : reg(r), index(i), scale(i == no_reg ? 1 : s) {
+            // [a+b] and [b+a] share both the check and the host pointer.
+            if (i != no_reg && s == 1 && i < r) std::swap(reg,index);
+        }
         bool operator==(const Base&) const = default;
         U factor(U g) const { return (reg == g) + (index == g ? scale : 0); }
     };
@@ -349,7 +355,7 @@ private:
     struct Group {
         std::size_t first{}, last{};
         const Decoded* delayed{};
-        Halves start{};
+        const SavedHalves* start{};
         Flags flags;
         U locks{};                    // vector registers with values that Cpu does not have at the start
         U opened{}, untested{};       // host registers of the windows opened since the start
@@ -372,7 +378,7 @@ private:
     U cpu{}, frame{};
     bool borrowed() const { return cpu != regs::cpu; }
     Guard guard_mode{};
-    std::size_t retired{};
+    std::size_t retired{}, straight_end{};
     Va current_rip{};
     std::size_t loop_head{}, loop_probe{};
 
@@ -414,15 +420,17 @@ private:
     bool plain_accesses{}; // generated code with internal branches cannot open windows
 
     Halves halves{};
+    U dirty_halves{};
+    const SavedHalves* saved_halves{};
     bool has_vectors{};
     std::array<std::uint8_t,32> references{};
     std::array<unsigned,32> vector_used{};
     unsigned vector_clock{};
     U vector_locks{}, loop_locks{}; // until the end of the instruction or loop
-    // At most one YMM or two XMM accumulators. Keep space for other inputs,
-    // temporaries and the old values needed by FP replay.
+    // Keep space for other inputs, temporaries and FP replay when selecting
+    // the halves that can stay live over the back edge.
     struct Accumulator { U half, home; };
-    std::array<Accumulator,2> accumulators{};
+    std::array<Accumulator,4> accumulators{};
     unsigned carried{};
     std::optional<Group> group;
     std::vector<std::size_t> group_faults;
@@ -440,6 +448,7 @@ private:
         vectors = nullptr;
         exits.clear();
         retired = 0;
+        straight_end = block.size();
         current_rip = 0;
         loop_head = loop_probe = 0;
         cold_code.clear();
@@ -470,6 +479,8 @@ private:
             references = {};
             has_vectors = false;
         }
+        dirty_halves = 0;
+        saved_halves = nullptr;
         vector_clock = 0;
         vector_locks = loop_locks = 0;
         carried = 0;
@@ -544,8 +555,14 @@ private:
         with_frame([&] { IntegerCode::trampoline(stub); });
     }
 
+    const SavedHalves* save_halves() {
+        if (!dirty_halves) return nullptr;
+        if (!saved_halves)
+            saved_halves = new (cold_pool.allocate(sizeof(SavedHalves),alignof(SavedHalves))) SavedHalves{halves,dirty_halves};
+        return saved_halves;
+    }
     std::size_t snapshot() {
-        Snapshot s{flags,halves,current_rip,retired};
+        Snapshot s{flags,save_halves(),current_rip,retired};
         if (snapshots.empty() || !(snapshots.back() == s)) snapshots.push_back(s);
         return snapshots.size() - 1;
     }
@@ -771,6 +788,10 @@ private:
         }
         if (!defines_status(first.op) && !(steps(first.op) && flags.settled)) return false;
         if (flags.count == 2 && !steps(top().op)) return false;
+        if (flags.count == 1 && logical(first.op) && live == Nzcv::None) {
+            test_result(first.lhs,first.bits);
+            live = Nzcv::Logic;
+        }
         if (flags.count == 1 && live == nzcv_for(first.op)) settle_live(first);
         else for (unsigned i = 0; i < flags.count; ++i) settle_inline(flags.held[i]);
         if (!flags.settled) store(zr,frame,tag_at);
@@ -790,36 +811,28 @@ private:
         }
         load(9,cpu,flags_at);
         read_nzcv(10);
-        if (logical(h.op)) {
-            imm(0,0x811);
-            rr(0x0a200000,9,9,0);
-        } else {
-            if (!step) {
-                if (h.op == Op::Add) emit(0xb35d7549); // BFXIL x9,x10,#29,#1
-                else {
-                    cset(0,3); // borrow
-                    insert(9,0,1,0);
-                }
-            }
-            cset(0,6);
-            insert(9,0,1,11);
-            if (right.immediate && !(right.value & 15)) insert(9,zr,1,4);
-            else {
-                U left = h.lhs;
-                if (!compare) arithmetic(h.op != Op::Add && h.op != Op::Inc,left = 16,value,right,false,false);
-                rr(0x4a000000,0,left,value,false);
-                if (!right.immediate) rr(0x4a000000,0,0,right.reg,false);
-                else if (right.value & 16) rr(0x2a200000,0,zr,0,false);
-                extract(0,0,1,4);
-                insert(9,0,1,4);
-            }
+        // A byte of result and four bits of NZCV determine PF, SF, ZF,
+        // OF and CF together. The upper and lower halves of the table
+        // use opposite conventions for C (carry and no-borrow).
+        load(16,frame,offsetof(Frame,access));
+        const bool subtract = !logical(h.op) && h.op != Op::Add && !step;
+        load(16,16,offsetof(AccessStubs,status) + 8 * subtract);
+        insert(10,value,8,20);
+        lsr(10,10,20);
+        emit(0x786a7a0a); // LDRH w10,[x16,x10,LSL #1]
+        imm(0,step ? 0x8d4 : 0x8d5);
+        rr(0x0a200000,9,9,0);
+        if (step) and_imm(10,10,~Va{1});
+        rr(0x2a000000,9,9,10);
+        if (!logical(h.op) && (!right.immediate || (right.value & 15))) {
+            U left = h.lhs;
+            if (!compare) arithmetic(h.op != Op::Add && h.op != Op::Inc,left = 16,value,right,false,false);
+            rr(0x4a000000,0,left,value,false);
+            if (!right.immediate) rr(0x4a000000,0,0,right.reg,false);
+            else if (right.value & 16) rr(0x2a200000,0,zr,0,false);
+            and_imm(0,0,16);
+            rr(0x2a000000,9,9,0);
         }
-        lsr(10,10,30);
-        insert(9,10,2,6);
-        rr(0x4a400000 | (4 << 10),0,value,value,false);
-        rr(0x4a400000 | (2 << 10),0,0,0,false);
-        rr(0x4a600000 | (1 << 10),0,0,0,false);
-        insert(9,0,1,2);
         store(9,cpu,flags_at);
     }
     void settle_inline(const Held& h) {
@@ -1260,6 +1273,8 @@ private:
         case Op::Shl: case Op::Shr: case Op::Sar: case Op::Push: case Op::Leave:
         case Op::Setcc: case Op::Cmov: case Op::Jcc: case Op::Jmp: case Op::Call: case Op::Ret:
         case Op::Bswap: case Op::Movbe: return true;
+        case Op::Bt: case Op::Bts: case Op::Btr: case Op::Btc:
+            return d.dst.kind == Kind::Mem && d.src.kind == Kind::Imm;
         case Op::Pop: return d.dst.kind == Kind::Reg;
         case Op::Imul: return d.dst.kind != Kind::None;
         case Op::Rol: case Op::Ror: return d.dst.width >= 32;
@@ -1288,16 +1303,19 @@ private:
         case Op::Inc: case Op::Dec:
             if (writes && wide) return d.op == Op::Inc ? 1 : -1;
             break;
+        case Op::Mov:
+            if (writes && wide && d.src.kind == Kind::Reg && d.src.reg == g) return 0;
+            break;
         case Op::Lea:
-            if (writes && wide && d.src.mem.base == g && plain_base(d.src.mem)) return d.src.mem.disp;
+            if (writes && wide && !d.src.mem.addr32 &&
+                ((d.src.mem.base == g && d.src.mem.index == no_reg) ||
+                 (d.src.mem.base == no_reg && d.src.mem.index == g && d.src.mem.scale == 1)))
+                return d.src.mem.disp;
             break;
         default: break;
         }
         if (writes) return {};
         return 0;
-    }
-    static bool plain_base(const Address& m) {
-        return m.base != no_reg && m.index == no_reg && !m.addr32 && !m.segmented();
     }
     static bool window_base(const Address& m) {
         return m.base != no_reg && !m.addr32 && !m.segmented();
@@ -1356,7 +1374,7 @@ private:
         case Op::Pop: stack(Rsp,0,bytes,reads); break;
         case Op::Ret: stack(Rsp,0,8,reads); break;
         case Op::Leave: stack(Rbp,0,bytes,reads); break;
-        case Op::Cmp: case Op::Test: case Op::Jmp:
+        case Op::Cmp: case Op::Test: case Op::Jmp: case Op::Bt:
             operand(d.dst,reads);
             operand(d.src,reads);
             break;
@@ -1475,6 +1493,10 @@ private:
         });
         if (count < 2) return nullptr;
         lo -= static_cast<std::int64_t>(static_cast<Va>(lo - anchor) & (align - 1));
+        // A small positive field offset fits the host transfer itself.
+        // Including the prefix in the probe saves address arithmetic and
+        // cannot make a rejected access succeed. Keep the alignment phase.
+        if (lo > 0 && lo <= 32 && !(lo & (align - 1)) && hi <= static_cast<std::int64_t>(page_size)) lo = 0;
 
         const unsigned slots = guard_mode == Guard::On ? guard_base - window_register : windows.size();
         unsigned chosen = slots - 1;
@@ -1492,6 +1514,12 @@ private:
             at = 1;
         }
         Sites slow, misaligned;
+        // A naturally aligned span fits a page. An AND can test that and
+        // the high bits together, even across a live carry. The out-of-line
+        // check still accepts less aligned spans and two-page windows.
+        const auto span = static_cast<U>(hi - lo);
+        const bool natural = !guarded && span <= 16 && (align > 1 || g.reg == Rsp) &&
+                             !(lo & (std::bit_ceil(span) - 1));
         if (guarded) {
             guard();
             if (tested) check_guarded_page(at,static_cast<U>(hi - lo));
@@ -1499,14 +1527,17 @@ private:
             slow.add(cbnz(17));
         } else {
             check_page(at,rights,slow);
-            check_range(at,static_cast<U>(hi - lo),slow,align);
+            if (natural) {
+                and_hi_low(17,at,std::bit_width(std::max(span,align) - 1));
+                slow.add(cbnz(17));
+            } else check_range(at,span,slow,align);
         }
         const auto check_alignment = [this,align](U start, Sites& failed) {
             if (align == 1) return;
             and_mask(17,start,static_cast<U>(std::countr_zero(align)));
             failed.add(cbnz(17));
         };
-        if (tested && (guarded || !scratch_nzcv())) check_alignment(at,misaligned);
+        if (tested && (guarded || (!natural && !scratch_nzcv()))) check_alignment(at,misaligned);
         add(host,guarded ? guard_base : 15,at);
         const auto back = mark();
         const auto entry = window_entries.size();
@@ -1709,7 +1740,8 @@ private:
     // address proves that *all* accesses can complete. On failure replay
     // them individually, updating the pins (including RSP) after each one.
     struct Transfer {
-        U base{}, pin{}, bytes{}, rights{};
+        Base base{};
+        U pin{}, bytes{}, rights{};
         std::int64_t disp{};
         int step{};
         bool sign{}, wide{};
@@ -1733,19 +1765,22 @@ private:
             t.step = store ? -8 : 8;
         } else {
             const auto& m = store ? d.dst : d.src;
-            if (m.kind != Kind::Mem || !plain_base(m.mem)) return false;
-            t.base = m.mem.base;
+            if (m.kind != Kind::Mem || !window_base(m.mem)) return false;
+            t.base = {m.mem.base,m.mem.index,m.mem.scale};
             t.disp = m.mem.disp;
             t.bytes = m.width / 8;
             t.sign = d.op == Op::Movsx && (t.wide || t.bytes < 4);
-            if (!store && t.base == r.reg) return false;
+            if (!store && t.base.factor(r.reg)) return false;
         }
         return true;
     }
     bool transfer_run(const Decoded& d) {
-        if (careful || guard_mode == Guard::On || retired + 1 == block.size()) return false;
-        std::array<Transfer,8> run{};
-        if (!transfer(d,run[0]) || !transfer(block[retired + 1],run[1]) || run[0].base != run[1].base ||
+        if (careful || guard_mode == Guard::On || retired + 1 >= straight_end) return false;
+        Transfer head;
+        if (!transfer(d,head)) return false;
+        std::array<Transfer,8> run;
+        run[0] = head;
+        if (!transfer(block[retired + 1],run[1]) || run[0].base != run[1].base ||
             run[0].step != run[1].step) return false;
         const auto& first = run[0];
         const auto align = [&](const Transfer& t) { return scalar_alignment(t.bytes,t.disp); };
@@ -1753,7 +1788,7 @@ private:
         if (!a.window) return false;
         const auto& w = windows[a.host - window_register];
         std::size_t n = 1;
-        for (; n < run.size() && retired + n < block.size(); ++n) {
+        for (; n < run.size() && retired + n < straight_end; ++n) {
             auto& t = run[n];
             if (n > 1 && !transfer(block[retired + n],t)) break;
             if (t.base != first.base || t.step != first.step) break;
@@ -1771,7 +1806,7 @@ private:
             (run[i].rights == reads ? pins_written : pins_read) |= 1u << reg;
             if (run[i].rights == reads) changed(reg);
             run[i].fault = snapshots.size();
-            snapshots.push_back({flags,halves,insn.rip,retired + i});
+            snapshots.push_back({flags,save_halves(),insn.rip,retired + i});
         }
         Sites miss;
         check(a,first.rights,align(first),miss);
@@ -1787,12 +1822,16 @@ private:
                 ordered_access(store,t.pin,current,t.sign,t.wide);
                 continue;
             }
-            if (i + 1 < n && t.bytes == 8 && t.rights == run[i+1].rights && run[i+1].bytes == 8 &&
+            if (i + 1 < n && (t.bytes == 8 || t.bytes == 4) && t.rights == run[i+1].rights &&
+                run[i+1].bytes == t.bytes && t.sign == run[i+1].sign &&
                 (store || t.pin != run[i+1].pin)) {
                 const U lo = std::min(at(i),at(i+1));
-                if (!(lo & 7) && lo <= 504 && std::max(at(i),at(i+1)) == lo + 8) {
+                if (!(lo & (t.bytes - 1)) && lo / t.bytes <= 63 && std::max(at(i),at(i+1)) == lo + t.bytes) {
                     const U r1 = run[i + (at(i) != lo)].pin, r2 = run[i + (at(i) == lo)].pin;
-                    if (store) stp(r1,r2,a.host,lo);
+                    if (t.bytes == 4) {
+                        const U op = store ? 0x29000000 : t.sign ? 0x69400000 : 0x29400000; // STP/LDP W or LDPSW
+                        emit(op | ((lo / 4) << 15) | (r2 << 10) | (a.host << 5) | r1);
+                    } else if (store) stp(r1,r2,a.host,lo);
                     else ldp(r1,r2,a.host,lo);
                     ++i;
                     continue;
@@ -1822,8 +1861,9 @@ private:
                 for (std::size_t i = 0; i < n; ++i) {
                     const auto& t = run[i];
                     if (t.rights == writes) mov(0,t.pin);
-                    if (t.disp) offset(1,guest_reg(t.base,1),t.disp,17);
-                    else mov(1,guest_reg(t.base,1));
+                    const U base = base_address(t.base);
+                    if (t.disp) offset(1,base,t.disp,17);
+                    else mov(1,base);
                     if (!same) load(16,10,static_cast<U>(stub(t)));
                     call(same ? 10 : 16);
                     snapshots[t.fault].transfer_frame = framed;
@@ -1933,6 +1973,9 @@ private:
         count_references(value,1);
         count_references(halves[h],-1);
         halves[h] = value;
+        saved_halves = nullptr;
+        if (value.dirty || value.low_dirty) dirty_halves |= 1u << h;
+        else dirty_halves &= ~(1u << h);
     }
     static Half whole(U v) { return {Half::Register,static_cast<std::uint8_t>(v),0,0,true,false}; }
     static Half zeros() { return {Half::Zero,0,0,0,true,false}; }
@@ -1972,7 +2015,7 @@ private:
         if (references[best]) {
             Halves old{};
             for (U h = 0; h < 32; ++h) if (halves[h].uses(best)) old[h] = halves[h];
-            write_back(old);
+            write_back(old,dirty_halves);
             for (U h = 0; h < 32; ++h) if (halves[h].uses(best)) set_half(h,{});
         }
         return touch(best);
@@ -1980,7 +2023,10 @@ private:
     void insert_low(U vd, U vn, U bytes) { emit(0x6e000400 | (bytes << 16) | (vn << 5) | vd); } // INS Vd.T[0],Vn.T[0]
 
     // Store what Cpu does not have. Changes v17 and v18 only.
-    void write_back(const Halves& hs) {
+    void write_back(const SavedHalves* s) {
+        if (s) write_back(s->values,s->dirty);
+    }
+    void write_back(const Halves& hs, U dirty) {
         if (!has_vectors) return;
         bool zero = false;
         U pending = 0, pending_at = 0; // the last store, which may become a pair
@@ -1994,7 +2040,8 @@ private:
             pending = v;
             pending_at = at;
         };
-        for (U h = 0; h < 32; ++h) {
+        for (; dirty; dirty &= dirty - 1) {
+            const auto h = static_cast<U>(std::countr_zero(dirty));
             const auto& x = hs[h];
             if (!x.dirty) {
                 if (x.low_dirty) mem(x.low_bytes == 4 ? 0xbd000000 : 0xfd000000,x.low,cpu,half_at(h),x.low_bytes);
@@ -2011,13 +2058,18 @@ private:
         if (pending) mem(0x3d800000,pending,cpu,pending_at,16);
     }
     void flush() {
-        if (!has_vectors) return;
-        for (U h = 0; h < 32; ++h) {
+        if (!dirty_halves) return;
+        for (auto mask = dirty_halves; mask; mask &= mask - 1) {
+            const auto h = static_cast<U>(std::countr_zero(mask));
             const auto& x = halves[h];
             if (x.dirty && x.state == Half::Register && x.low_bytes && references[x.reg] == 1) vread(h);
         }
-        write_back(halves);
-        for (auto& x : halves) x.dirty = x.low_dirty = false;
+        write_back(halves,dirty_halves);
+        for (; dirty_halves; dirty_halves &= dirty_halves - 1) {
+            auto& x = halves[std::countr_zero(dirty_halves)];
+            x.dirty = x.low_dirty = false;
+        }
+        saved_halves = nullptr;
     }
     void drop_vectors() {
         if (!has_vectors) return;
@@ -2379,12 +2431,19 @@ private:
 
     // ---- floating point groups ----
 
+    void start_fp() {
+        if (linked) return trampoline(offsetof(ArenaStubs,fp_sync));
+        imm(9,1u << 24); // nearest, FZ, exceptions disabled
+        emit(0xd51b4409); // MSR FPCR,x9
+        emit(0xd51b443f); // MSR FPSR,XZR
+    }
+
     // C++ code and the exact sequences expect the default host environment.
     template<class F> void default_environment(F f) {
         const bool native = linked || standalone_fp;
         if (native) emit(0xd51b441f); // MSR FPCR,XZR
         f();
-        if (native) trampoline(offsetof(ArenaStubs,fp_sync));
+        if (native) start_fp();
     }
     // Cold code will call C++ with the guest registers in Cpu.
     void uses_all_pins() { pins_read = pins_written = (1u << regs::pinned_count) - 1; }
@@ -2393,10 +2452,10 @@ private:
         group.emplace();
         group->first = retired;
         group->first_fault = group_faults.size();
-        group->start = halves;
+        group->start = save_halves();
         group->flags = flags;
-        for (const auto& h : halves) {
-            if (!h.dirty && !h.low_dirty) continue;
+        for (auto mask = dirty_halves; mask; mask &= mask - 1) {
+            const auto& h = halves[std::countr_zero(mask)];
             if (h.state == Half::Register) group->locks |= 1u << h.reg;
             if (h.low_bytes) group->locks |= 1u << h.low;
         }
@@ -2439,8 +2498,17 @@ private:
         for (U i = 0; i < windows.size(); ++i)
             if (windows[i].open && !(g.opened & (1u << (window_register + i)))) g.save_windows |= 1u << i;
         emit(0xd53b4429); // MRS x9,FPSR
-        load(10,frame,offsetof(Frame,fp_allowed));
-        rr(0x0a200000,9,9,10); // BIC
+        if (standalone_fp) {
+            // Standalone code enters with a clean FPSR. Fold the MXCSR
+            // control check into the test instead of calling fp_sync on
+            // entry. Only the six low sticky bits may differ from 0x1f80.
+            mem(0xb9400000,10,cpu,offsetof(Cpu,mxcsr),4);
+            bitwise(Op::Xor,10,10,{zr,true,0x1f80},false,false);
+            rr(0x2a400000 | (6 << 10),9,9,10,false);
+        } else {
+            load(10,frame,offsetof(Frame,fp_allowed));
+            rr(0x0a200000,9,9,10); // BIC
+        }
         const auto failed = cbnz(9);
         const auto checked = mark();
         if (g.delayed) assignment(*g.delayed);
@@ -2448,11 +2516,19 @@ private:
         const auto done = mark();
         cold([=,this,end = halves,held = flags.held,count = flags.count] {
             bind(failed,mark());
+            // MXCSR bit 10 is the one control that overlaps FPSR.IXC.
+            const auto controls = standalone_fp ? tbnz(10,10) : 0;
             sub_imm(10,9,0x10);
             const auto exact = cbnz(10);
-            trampoline(offsetof(ArenaStubs,fp_inexact)); // the first inexact result since MXCSR.PE was clear
+            if (standalone_fp) {
+                mem(0xb9400000,10,cpu,offsetof(Cpu,mxcsr),4);
+                rr(0x2a000000 | (1 << 10),10,10,9,false); // IXC -> PE
+                mem(0xb9000000,10,cpu,offsetof(Cpu,mxcsr),4);
+                emit(0xd51b443f); // MSR FPSR,XZR
+            } else trampoline(offsetof(ArenaStubs,fp_inexact));
             jump_back(checked);
             if (g.fault_count) guard_miss(std::span(group_faults).subspan(g.first_fault,g.fault_count));
+            if (standalone_fp) bind(controls,mark());
             bind(exact,mark());
             for (auto at : refused_loads) bind(at,mark());
             refused_loads.clear();
@@ -2473,6 +2549,14 @@ private:
     // pairs here, in the wrapper's reserved slots, including on a fault.
     void replay_pins(bool save) {
         if (linked) return;
+        // A leaf saved x19/x20 at SP instead of a frame record, so the
+        // next pair is free. Only replay needs to call through cpu_call.
+        if (leaf) {
+            if (save) {
+                stp(29,30,31,16);
+                add_imm(29,31,16);
+            } else ldp(29,30,31,16);
+        }
         const auto pins = pins_read | pins_written;
         for (U g = regs::caller_saved_pins; g < regs::pinned_count; g += 2) {
             if (pins & (3u << g)) continue;
@@ -2687,6 +2771,37 @@ private:
             if (d.vex && count == 1) set_half(dst + 16,zeros());
             return true;
         };
+        // MOVLPS/PD and MOVHPS/PD transfer exactly one qword. A low
+        // insert can stay split, like a scalar FP result. ZIP selects both
+        // lanes without first copying a live register for a destructive INS.
+        if (d.simd_map == 1) switch (d.variant) {
+        case 0x0013: case 0x6613:
+            vector_store(d,vread_low(src,8));
+            return true;
+        case 0x0017: case 0x6617: {
+            const U source = vread(src), high = valloc();
+            emit(0x5e180400 | (source << 5) | high); // MOV Dhigh,Vsource.D[1]
+            vector_store(d,high);
+            return true;
+        }
+        case 0x0012: case 0x6612: case 0x0016: case 0x6616: {
+            const U one = d.vex ? d.vvvv : dst;
+            if (!from_vector) vector_load(d);
+            if (!(d.variant & 4) && !from_vector) {
+                if (d.vex) copy_half(dst,one);
+                set_low(dst,scratch_in[0],8);
+            } else {
+                const bool low = d.variant & 4; // MOVLHPS or a high load uses both low lanes
+                const U a = low ? vread_low(one,8) : vread(src);
+                const U b = !from_vector ? scratch_in[0] : low ? vread_low(src,8) : vread(one);
+                const U out = valloc();
+                emit((low ? 0x4ec03800 : 0x4ec07800) | (b << 16) | (a << 5) | out); // ZIP1/2 .2D
+                set_half(dst,whole(out));
+            }
+            return finish();
+        }
+        default: break;
+        }
         if (is_pure_vector_move(d)) {
             if (!to_vector) {
                 const U out = d.dst.width / 8u;
@@ -2785,7 +2900,10 @@ private:
         const auto start = mark();
         vectors = &hooks;
         bool compared = false;
-        if (retired && d.simd_map == 1 && d.variant == 0x66d7 && d.vector_bits == 256) {
+        // A forward join drops the cached halves. The preceding comparison
+        // in the decoded trace may have been skipped on the other edge.
+        if (retired && d.simd_map == 1 && d.variant == 0x66d7 && d.vector_bits == 256 &&
+            halves[d.src.reg].dirty && halves[d.src.reg + 16].dirty) {
             const auto& prev = block[retired - 1];
             compared = prev.op == Op::Simd && prev.vector_bits == 256 && prev.dst.reg == d.src.reg &&
                 ((prev.simd_map == 1 && ((prev.variant >= 0x6674 && prev.variant <= 0x6676) ||
@@ -3083,6 +3201,8 @@ private:
     }
 
     void move(const Decoded& d) {
+        if (d.dst.kind == Kind::Reg && d.dst.width == 64 && d.src.kind == Kind::Reg && d.dst.reg == d.src.reg)
+            return;
         if (d.dst.kind == Kind::Mem) {
             const Access a = place(d,d.dst,writes);
             return scalar_store(a,in_register(value(d.src,0),0));
@@ -3266,6 +3386,30 @@ private:
         const bool memory = d.dst.kind == Kind::Mem, atomic = d.lock || (memory && d.op == Op::Xchg);
         detach(d,false,atomic);
         get(d,d.src,rhs);
+        if (memory && !atomic) {
+            // Both unlocked exchanges write even on a failed comparison.
+            // Check update rights once, and commit no pin before the store.
+            const bool compare = d.op == Op::Cmpxchg;
+            if (compare) extract(aux,guest_reg(Rax,aux),bits);
+            scalar_update(place(d,d.dst,reads | writes),result,[=,this] {
+                mov(lhs,0);
+                if (compare) {
+                    rr(0x6b000000,zr,aux,lhs);
+                    csel(result,rhs,lhs,0);
+                } else add(result,lhs,rhs);
+            });
+            if (compare) {
+                // The scalar stubs preserve NZCV on a successful return.
+                const auto success = b_cond(0);
+                write_part(Rax,bits,lhs);
+                bind(success,mark());
+                attach();
+                return set_flags(held(Op::Cmp,bits,flag_operands,aux,{lhs}));
+            }
+            put(d,d.src,lhs);
+            attach();
+            return set_flags(held(Op::Add,bits,flag_result,result,{rhs}));
+        }
         if (atomic) {
             address(d,d.dst,1);
             atomic_access(d);
@@ -3273,11 +3417,6 @@ private:
         if (d.op == Op::Cmpxchg) {
             extract(aux,guest_reg(Rax,aux),bits);
             rr(0x4b000000,result,aux,lhs);
-            if (memory && !atomic) {
-                sub_imm(zr,result,0,true,true);
-                csel(11,rhs,lhs,0);
-                put(d,d.dst,11);
-            }
             const auto success = cbz(result);
             write_part(Rax,bits,lhs);
             if (memory) bind(success,mark());
@@ -3292,7 +3431,6 @@ private:
         }
         if (d.op == Op::Xadd) add(result,lhs,rhs);
         else mov(result,rhs);
-        if (memory && !atomic) put(d,d.dst,result);
         put(d,d.src,lhs);
         if (!memory) put(d,d.dst,result);
         attach();
@@ -3340,6 +3478,25 @@ private:
         bind(success,mark());
         attach();
     }
+    // The immediate selects a bit within the addressed word. Unlike a
+    // register index it cannot move the access out of a checked window.
+    void memory_bit(const Decoded& d) {
+        const U bits = d.dst.width, shift = static_cast<U>(d.src.imm) & (bits - 1);
+        const U bit = need ? spare() : zr;
+        if (d.op == Op::Bt) {
+            scalar_load(place(d,d.dst,reads),0);
+            if (need) lsr(bit,0,shift);
+        } else {
+            const auto one = Va{1} << shift;
+            const auto mask = static_cast<std::int64_t>(d.op == Op::Btr ? ~one : one);
+            const Op op = d.op == Op::Bts ? Op::Or : d.op == Op::Btr ? Op::And : Op::Xor;
+            scalar_update(place(d,d.dst,reads | writes),0,[=,this] {
+                if (bit != zr) lsr(bit,0,shift);
+                bitwise(op,0,0,{zr,true,mask},true,false);
+            });
+        }
+        set_flags(held(Op::Bt,bits,flag_only,bit));
+    }
     void bit_operation(const Decoded& d) {
         detach(d,true,d.lock);
         const U bits = d.dst.width, shift = static_cast<U>(std::countr_zero(bits));
@@ -3366,11 +3523,17 @@ private:
         else if (d.lock) {
             mov(1,aux);
             atomic_access(d);
-        } else scalar_load(at,lhs,false,true,d.op != Op::Bt);
+        } else if (d.op == Op::Bt) scalar_load(at,lhs);
         if (!d.lock && d.op != Op::Bt) {
-            rr(d.op == Op::Bts ? 0x2a000000 : d.op == Op::Btr ? 0x0a200000 : 0x4a000000,result,lhs,rhs);
-            if (memory) scalar_store(at,result);
-            else put(d,d.dst,result);
+            const U word = d.op == Op::Bts ? 0x2a000000 : d.op == Op::Btr ? 0x0a200000 : 0x4a000000;
+            if (memory) scalar_update(at,result,[=,this] {
+                mov(lhs,0);
+                rr(word,result,lhs,rhs);
+            });
+            else {
+                rr(word,result,lhs,rhs);
+                put(d,d.dst,result);
+            }
         }
         rr(0x6a000000,zr,lhs,rhs); // TST old,mask
         cset(9,1);
@@ -3672,14 +3835,14 @@ private:
             scalar_load(place(d,d.src,reads),0);
             lsr(9,0,16,false);
             const auto bad = cbnz(9);
-            cold([=,this,s = Snapshot{flags,halves,d.rip,retired}] {
+            cold([=,this,s = Snapshot{flags,save_halves(),d.rip,retired}] {
                 bind(bad,mark());
                 write_back(s.halves);
                 snapshots.push_back({s.flags,{},s.rip,s.retired});
                 raise(0xc0000005,snapshots.size() - 1,s.rip);
             });
             mem(0xb9000000,0,cpu,offsetof(Cpu,mxcsr),4);
-            if (linked || standalone_fp) trampoline(offsetof(ArenaStubs,fp_sync));
+            if (linked || standalone_fp) start_fp();
             return;
         }
         detach(d,false,true);
@@ -3935,6 +4098,50 @@ private:
         drop_vectors();
         raise(code,snapshot(),current_rip);
     }
+    // Let a taken Jcc skip a straight-line arm without dispatching. Only the
+    // fallthrough may do the loads or stores. Its fault snapshots still use
+    // the original block length. Do not combine transfers across the join.
+    bool branch_forward(const Decoded& jump, std::size_t end, bool vector_arm) {
+        const auto count = end - retired - 1;
+        const auto skip = b_cond(condition(jump.cc));
+        const auto before = flags;
+        const auto* skipped = vector_arm ? save_halves() : nullptr;
+        const auto saved_windows = windows;
+        const bool flat_before = flat_ready, guard_before = guard_ready;
+        const auto limit = std::exchange(straight_end,end);
+        while (++retired < end) instruction(block[retired]);
+        if (vector_arm) {
+            close_group();
+            drop_vectors();
+        }
+        straight_end = limit;
+        --retired;
+
+        // Pins have fixed homes. A window is reusable only if both edges
+        // have the very same checked range and base in that register.
+        for (unsigned i = 0; i < windows.size(); ++i) {
+            auto& w = windows[i];
+            const auto& old = saved_windows[i];
+            if (!old.open || w.used != old.used || w.lo != old.lo || w.hi != old.hi) w.open = false;
+        }
+        flat_ready &= flat_before;
+        guard_ready &= guard_before;
+        live = Nzcv::None;
+        std::size_t next = end;
+        const bool changed_flags = flags != before;
+        const bool merge = changed_flags && need_flags(block,next);
+        if (merge) spill_flags();
+        if (changed_flags) flags = {};
+        cold([=,this,join = mark()] {
+            bind(skip,mark());
+            if (merge) store_flags(before);
+            write_back(skipped);
+            adjust_budget(count);
+            jump_back(join);
+        });
+        return true;
+    }
+
     // A short forward Jcc can rejoin this trace without a dispatcher edge.
     // Predicate the assignments and refund exactly the skipped instructions.
     // Both arms have identical flag and vector state. Invalidate affected
@@ -3943,14 +4150,18 @@ private:
         if (careful || loop_head || (guard_mode == Guard::On && guard_ready) || jump.dst.imm < jump.next)
             return false;
         std::size_t end = retired + 1;
-        for (; end < block.size() && block[end].rip != jump.dst.imm; ++end) {
+        bool predicate = true, vector_arm = false;
+        for (; end < straight_end && block[end].rip != jump.dst.imm; ++end) {
             const auto& d = block[end];
-            if (end > retired + 3 || d.rip > jump.dst.imm || d.lock) return false;
+            if (end > retired + 12 || d.rip > jump.dst.imm || !keeps_windows(d) ||
+                (branch(d.op) && !continues(d))) return false;
+            vector_arm |= d.op == Op::Simd;
             if (d.op == Op::Nop) continue;
-            if (!in_pin(d.dst) || d.dst.width < 32 ||
-                (d.op != Op::Lea && (d.op != Op::Mov || d.src.kind == Kind::Mem))) return false;
+            if (end > retired + 3 || !in_pin(d.dst) || d.dst.width < 32 ||
+                (d.op != Op::Lea && (d.op != Op::Mov || d.src.kind == Kind::Mem))) predicate = false;
         }
-        if (end == block.size()) return false;
+        if (end == block.size() || block[end].rip != jump.dst.imm) return false;
+        if (!predicate) return branch_forward(jump,end,vector_arm);
         const auto count = static_cast<U>(end - retired - 1);
         if (!count) return true;
         const auto taken = condition(jump.cc);
@@ -3989,7 +4200,7 @@ private:
         const auto at = zero ? jump((top().bits == 64 ? 0xb4000000u : 0x34000000u) |
                                     ((d.cc & 1) << 24) | top().lhs)
                              : b_cond(condition(d.cc));
-        cold([=,this,s = Snapshot{flags,halves,d.rip,retired + 1}] {
+        cold([=,this,s = Snapshot{flags,save_halves(),d.rip,retired + 1}] {
             bind(at,mark());
             store_flags(s.flags);
             write_back(s.halves);
@@ -4040,7 +4251,7 @@ private:
         // bases, not the page permissions, which another thread can change.
         // Find values consumed before their first definition, including
         // two-address SSE operations and the original addend of an FMA.
-        U inputs = 0, outputs = 0;
+        U inputs = 0, outputs = 0, room = 0;
         for (const auto& d : block) {
             if (d.op != Op::Lea && (d.dst.kind == Kind::Mem || d.src.kind == Kind::Mem ||
                 d.op == Op::Push || d.op == Op::Pop || d.op == Op::Leave)) {
@@ -4048,6 +4259,9 @@ private:
                 else guard();
             }
             if (d.op != Op::Simd) continue;
+            const bool inplace = d.dst.kind == Kind::Xmm && d.src.kind == Kind::Xmm &&
+                (!d.vex || d.vvvv == d.dst.reg) && vector_word(d);
+            room = std::max(room,inplace ? d.vector_bits / 64u : room_for(d));
             const U lanes = d.vector_bits == 256 ? 0x10001u : 1u;
             const auto read = [&](U r) { inputs |= (lanes << r) & ~outputs; };
             if (d.src.kind == Kind::Xmm) read(d.src.reg);
@@ -4060,48 +4274,59 @@ private:
             } else if (vector_word(d)) read(d.vex ? d.vvvv : d.dst.reg);
             outputs |= (d.vex ? 0x10001u : lanes) << d.dst.reg;
         }
-        for (U input = inputs & ~outputs; input && std::popcount(loop_locks) < 2; input &= input - 1)
-            loop_locks |= 1u << vread(static_cast<U>(std::countr_zero(input)));
-        for (U input = inputs & outputs; input && carried < accumulators.size(); input &= input - 1) {
+        const auto capacity = regs::cached_vectors - std::min(room,regs::cached_vectors);
+        for (U input = inputs & outputs; input && carried < std::min<std::size_t>(capacity,accumulators.size());
+             input &= input - 1) {
             const U h = static_cast<U>(std::countr_zero(input)), v = vread(h);
             accumulators[carried++] = {h,v};
             loop_locks |= 1u << v;
             // From iteration two onward Cpu may be stale even before the
             // first instruction. Fault and side-exit snapshots must see it.
             halves[h].dirty = true;
+            dirty_halves |= 1u << h;
         }
+        for (U input = inputs & ~outputs; input && static_cast<U>(std::popcount(loop_locks)) < capacity; input &= input - 1)
+            loop_locks |= 1u << vread(static_cast<U>(std::countr_zero(input)));
         loop_head = mark();
     }
 
     void latch_vectors() {
         if (!carried) return flush();
-        Halves other = halves;
-        for (unsigned i = 0; i < carried; ++i) other[accumulators[i].half] = {};
-        write_back(other);
-        // A rename can swap the accumulators. Save the first home if the
-        // second still uses it. No current instruction uses v16 here.
-        if (carried == 2) {
-            const U first = accumulators[0].home;
-            auto& second = halves[accumulators[1].half];
-            if (second.uses(first)) {
-                mov_v(16,first);
-                if (second.reg == first) second.reg = 16;
-                if (second.low == first) second.low = 16;
-            }
-        }
+        U other = dirty_halves;
+        for (unsigned i = 0; i < carried; ++i) other &= ~(1u << accumulators[i].half);
+        write_back(halves,other);
+        // A rename may permute several accumulators. If a later copy needs
+        // this home, preserve it in a different dead scratch register for
+        // each source. Nothing can call out between here and the back edge.
         for (unsigned i = 0; i < carried; ++i) {
             const auto [h,v] = accumulators[i];
             const auto& x = halves[h];
+            if (x.state == Half::Register && x.reg == v && !x.low_bytes) continue;
+            bool saved = false;
+            for (unsigned j = i + 1; j < carried; ++j) {
+                auto& later = halves[accumulators[j].half];
+                if (!later.uses(v)) continue;
+                if (!saved) mov_v(i,v);
+                saved = true;
+                if (later.reg == v) later.reg = static_cast<std::uint8_t>(i);
+                if (later.low == v) later.low = static_cast<std::uint8_t>(i);
+            }
+            const bool save_low = x.low_bytes && x.low == v && x.state != Half::Zero && x.reg != v;
+            if (save_low) mov_v(4,v);
             if (x.state == Half::Register) mov_v(v,x.reg);
             else if (x.state == Half::Memory) mem(0x3dc00000,v,cpu,half_at(h),16);
             else if (x.low_bytes) { mov_v(v,x.low); continue; }
             else zero_v(v);
-            if (x.low_bytes) insert_low(v,x.low,x.low_bytes);
+            if (x.low_bytes) insert_low(v,save_low ? 4 : x.low,x.low_bytes);
         }
     }
     void store_accumulators() {
-        for (unsigned i = 0; i < carried; ++i)
-            mem(0x3d800000,accumulators[i].home,cpu,half_at(accumulators[i].half),16);
+        for (unsigned i = 0; i < carried; ++i) {
+            const auto [h,v] = accumulators[i];
+            if (i + 1 < carried && half_at(accumulators[i + 1].half) == half_at(h) + 16)
+                stp_q(v,accumulators[++i].home,cpu,static_cast<int>(half_at(h)));
+            else mem(0x3d800000,v,cpu,half_at(h),16);
+        }
     }
 
     // A trace can also test for exit at its head (or in the middle)
@@ -4251,11 +4476,9 @@ private:
                 write_register(d.dst,0);
                 break;
             }
-            const auto& m = d.src.mem;
-            const bool step = d.dst.width == 64 && plain_base(m) && m.base == d.dst.reg;
             const U next = target(d.dst.reg,0);
             address(d,d.src,next,d.dst.width == 64);
-            wrote(d.dst.reg,next,step ? std::optional(m.disp) : std::nullopt);
+            wrote(d.dst.reg,next,change(d,d.dst.reg));
             break;
         }
         case Op::Cmp: case Op::Test: compare(d); break;
@@ -4332,6 +4555,7 @@ private:
             break;
         case Op::Bt: case Op::Bts: case Op::Btr: case Op::Btc:
             if (!memory && d.dst.width >= 32) test_bit(d);
+            else if (memory && !d.lock && d.src.kind == Kind::Imm) memory_bit(d);
             else bit_operation(d);
             break;
         case Op::Xchg: case Op::Xadd: case Op::Cmpxchg: exchange(d); break;
@@ -4543,7 +4767,7 @@ private:
                 }
             } else imm(0,retired);
             epilogue = mark();
-            leaf = !calls_helper && !standalone_fp;
+            leaf = !calls_helper;
             if (borrowed() && !leaf) throw Retry{};
             for (U g = regs::caller_saved_pins; g < regs::pinned_count; ++g)
                 if (used_pins & (1u << g)) preserved |= 1u << pins[g];
@@ -4635,13 +4859,12 @@ private:
         for (U r = leaf ? 21 : 19; r < 29; r += 2)
             if (preserved & (3u << r)) stp(r,r + 1,31,static_cast<int>(16 + 8 * (r - 19)));
         mov(cpu,0);
-        // Register-only leaves have no fault exits or memory stubs.
-        if (!borrowed() || counted || !cold_code.empty() || !snapshots.empty()) mov(frame,1);
+        mov(frame,1);
         if (standalone_fp) {
             emit(0xd53b4409);     // MRS x9,FPCR
             emit(0xd53b442a);     // MRS x10,FPSR
             stp(9,10,31,96);
-            trampoline(offsetof(ArenaStubs,fp_sync));
+            start_fp();
         }
         transfer_pins((pins_read | pins_written) & ~overwritten,false);
     }

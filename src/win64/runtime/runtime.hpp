@@ -92,6 +92,15 @@ struct ProcessStats {
 
 class Runtime {
 public:
+    // Keep launch policy with the runtime that supplies inherited handles.
+    // Standalone ProcessApi callers can still bind just a handle provider.
+    struct ChildInheritance {
+        Runtime& owner;
+        bool cache() const { return owner.options_.cache; }
+        std::vector<darwin::Inherited> operator()(const std::vector<Va>* only, bool any) const {
+            return owner.inheritance(only,any);
+        }
+    };
     struct ImportBinding {
         enum Kind { Service, Data, Missing, External };
         std::string library, target;

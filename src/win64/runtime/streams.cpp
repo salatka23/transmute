@@ -343,9 +343,43 @@ struct Stream {
     Va buffer{};
     std::size_t capacity{}, used{}, consumed{};
     bool reading{}, configured{}, line_flush{};
-    // The implicit FILE buffer is private to the CRT. Only caller-supplied
-    // buffers need to go through guest memory on every character.
+    // The implicit FILE buffer is private to the CRT. Legacy inline getc
+    // can also consume a snapshot, tracked separately below.
     std::shared_ptr<char[]> storage;
+
+    // MSVCRT's inline getc decrements FILE._cnt (+8), then advances
+    // FILE._ptr (+0) itself. Lend it the untranslated part of a refill.
+    // Keep the private buffer authoritative and never follow a guest pointer.
+    std::size_t published{};
+
+    void reclaim_input(Memory& memory) {
+        if (!published) return;
+        const auto taken = memory.read<Va>(handle) - scratch;
+        memory.write(handle+8,0u);
+        if (taken <= published) consumed += taken;
+        published = 0;
+    }
+
+    void publish_input(Memory& memory) {
+        if (unicode || buffer || !reading || consumed == used ||
+            queued || pushed != -1 || eof || memory.ordered()) return;
+        const auto* start = storage.get()+consumed;
+        auto count = std::min(buffer_size,used-consumed);
+        // A CR can span refills, and Ctrl-Z ends a text stream. Let get()
+        // handle both so the guest cursor still counts physical bytes.
+        if (text) {
+            std::size_t n = 0;
+            while (n < count && start[n] != '\r' && start[n] != 0x1a) ++n;
+            count = n;
+        }
+        if (!count) return;
+        if (!scratch) scratch = process->vm.allocate(buffer_size);
+        if (!scratch) return; // still a valid one-character refill
+        store_bytes(memory,scratch,start,count);
+        memory.write(handle,scratch);
+        memory.write(handle+8,static_cast<unsigned>(count));
+        published = count;
+    }
 
     void start(int fd) {
         if (started) return;
@@ -864,7 +898,7 @@ struct Streams::Impl {
     // Refills, flushes, guest buffers and errors use the regular reservation.
     std::optional<Va> buffered_char(Call& c, bool reading) {
         auto* s = find(c.arg(reading ? 0 : 1));
-        if (!s || s->active != Stream::Idle || !s->started) return std::nullopt;
+        if (!s || s->active != Stream::Idle || !s->started || s->published) return std::nullopt;
         if (reading) {
             if (!s->stream_read || !s->readable) return std::nullopt;
             const auto ch = s->buffered_get();
@@ -932,6 +966,7 @@ struct Streams::Impl {
     }
 
     void release(int fd, Stream& stream) {
+        stream.reclaim_input(*bridge.memory);
         if (stream.capacity || stream.queued) stream.flush();
         if (stream.token) {
             if (stream.file) file_api->close_file(stream.token,*stream.file);
@@ -1065,6 +1100,7 @@ struct Streams::Impl {
         if (fd == source) return 0;
         auto copy = stream;
         copy.handle = copy.buffer = copy.scratch = 0;
+        copy.published = 0;
         copy.storage.reset();
         copy.configured = copy.line_flush = false;
         copy.capacity = copy.used = copy.consumed = 0;
@@ -1396,7 +1432,7 @@ struct Streams::Impl {
     }
 
 
-    std::optional<Va> call(Lock& lock, std::string_view name, Call& c, Va teb) {
+    std::optional<Va> call(Lock& lock, std::string_view name, Call& c, Va teb, bool filbuf) {
         if (!bridge.memory) bridge.memory = &c.memory;
         if (name == "_errno") return error_cell(teb);
         if (name == "__doserrno") return error_cell(teb)+4;
@@ -1472,6 +1508,12 @@ struct Streams::Impl {
         }
         const int replace = name == "_dup2" ? static_cast<int>(c.arg(1)) : -1;
         auto& stream = reserve(lock,fd,replace);
+        // A direct call to _filbuf need not have decremented _cnt. Avoid
+        // copying the unread suffix on each such call.
+        if (filbuf) filbuf = stream.handle && stream.file && !stream.writable &&
+                             c.memory.read<int>(stream.handle+8) < 0;
+        if (stream.published && name != "_isatty" && name != "_get_osfhandle" && name != "feof" && name != "ferror")
+            stream.reclaim_input(c.memory);
         if (name == "fclose" || name == "_close") {
             flush(lock,stream);
             release(fd,stream);
@@ -1490,7 +1532,9 @@ struct Streams::Impl {
                     stream.start(fd);
                     return scan_input(c,*scan,&stream,cell);
                 }
-                return operate(name,c,fd,stream);
+                const auto result = operate(name,c,fd,stream);
+                if (filbuf && result != failed) stream.publish_input(c.memory);
+                return result;
             }
             return operate(name,c,fd,stream);
         } catch (const FileError&) {
@@ -1650,6 +1694,8 @@ bool Streams::supports_leaf(std::string_view name) {
 // locale and pairs surrogates across calls.
 std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
     try {
+        const bool filbuf = name == "_filbuf" && !c.memory.ordered();
+        if (name == "_filbuf") name = "fgetc";
         const bool reading = name == "fgetc" || name == "getc";
         const bool byte = reading || name == "fputc" || name == "putc";
         if (!byte) {
@@ -1657,10 +1703,10 @@ std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
             if (auto result = strings(name, c)) return result;
         }
         std::unique_lock lock(impl_->mutex);
-        if (byte) {
+        if (byte && !filbuf) {
             if (const auto hit = impl_->buffered_char(c,reading)) return hit;
         }
-        return impl_->call(lock,name,c,teb);
+        return impl_->call(lock,name,c,teb,filbuf);
     } catch (const FileError& e) {
         std::lock_guard lock(impl_->mutex);
         const auto cell = impl_->error_cell(teb);

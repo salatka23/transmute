@@ -260,7 +260,8 @@ Va directory(Files& files, OpenFile& object, Call& c, Va output, Dword size, Dwo
     }
     const auto& entries = *object.state->entries;
     auto next = object.state->next;
-    if (next == entries.size()) throw Status{no_more};
+    // The end of every successful enumeration is an ordinary result.
+    if (next == entries.size()) return 0;
     // Size this batch before encoding it, so a large directory needs only
     // one allocation and no copies as the output grows. Keep the final
     // record unpadded and advance the shared cursor only after the write.
@@ -337,8 +338,9 @@ void get_file_information(Files& files, OpenFile& object, Call& c) try {
     case 8: query(files,object,28,data); break;
     case 9: query(files,object,35,data); break;
     case 10: case 11: case 14: case 15: case 19: case 20:
-        directory(files,object,c,output,size,kind<14 ? 37 : kind<19 ? 2 : 60,
-                  false,kind==11 || kind==15 || kind==20,true);
+        if (!directory(files,object,c,output,size,kind<14 ? 37 : kind<19 ? 2 : 60,
+                       false,kind==11 || kind==15 || kind==20,true))
+            throw FileError(18,"end of directory");
         return;
     case 13: throw FileError(50,"local volume has no remote protocol");
     case 16: { // FILE_STORAGE_INFO describes the same volume as GetDiskFreeSpace.
@@ -360,7 +362,6 @@ void get_file_information(Files& files, OpenFile& object, Call& c) try {
     c.memory.write(output,data.data(),data.size());
 } catch (Status status) {
     switch (status.code) {
-    case no_more: throw FileError(18,"end of directory");
     case bad_length: throw FileError(24,"file information buffer too small");
     case overflow: throw FileError(234,"incomplete file information");
     case not_directory: throw FileError(267,"not a directory");
@@ -404,8 +405,9 @@ Va nt_file_call(Files& files, OpenFile* object, std::string_view name, Call& c) 
         if (extended) {
             if (c.arg(1) || c.arg(2)) return finish(unsupported); // synchronous disk handles only
             if (name == "NtDeviceIoControlFile") return finish(bad_device);
-            return finish(0,directory(files,*object,c,c.arg(5),Dword(c.arg(6)),Dword(c.arg(7)),
-                                      c.arg(8)&0xff,c.arg(10)&0xff,false));
+            const auto bytes = directory(files,*object,c,c.arg(5),Dword(c.arg(6)),Dword(c.arg(7)),
+                                         c.arg(8)&0xff,c.arg(10)&0xff,false);
+            return finish(bytes ? 0 : no_more,bytes);
         }
         const auto size = static_cast<Dword>(c.arg(3)), kind = static_cast<Dword>(c.arg(4));
         if (name == "NtSetInformationFile") {

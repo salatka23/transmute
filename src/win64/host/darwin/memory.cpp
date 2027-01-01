@@ -296,7 +296,7 @@ struct Backing {
     }
     ~Backing() {
         filled();
-        if (!view && !flat) munmap(bytes, size);
+        if (bytes && !view && !flat) munmap(bytes, size);
     }
 
     bool unfilled(Va address) const { return fill && pending[(address - base) / Memory::image_unit]; }
@@ -433,6 +433,15 @@ struct Memory::Impl {
         // can own files), but never recycle this flat or guard window.
         if (exiting) {
             guard.margins = false;
+            // The last owner is about to _exit. Leave private anonymous
+            // mappings and lazy image aliases to the kernel along with
+            // the flat window. Keep normal destruction of ImageFill and
+            // MemoryView owners (file mappings and sharing leases).
+            for (auto& [base, segment] : segments) {
+                auto& store = *segment.storage;
+                store.alias = nullptr;
+                if (!store.view) store.bytes = nullptr;
+            }
             return;
         }
         if (!flat) return;

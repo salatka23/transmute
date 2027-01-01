@@ -68,6 +68,15 @@ void check_base(Va base, Rva size) {
         fail("invalid load base");
 }
 
+// Most linkers already order these tables. Use the smaller heap sort
+// fallback for unusual layouts instead of instantiating introsort for
+// each record type. Both have an O(n log n) worst-case bound.
+template<class T, class Compare>
+void sort_unordered(std::vector<T>& rows, Compare before) {
+    std::make_heap(rows.begin(), rows.end(), before);
+    std::sort_heap(rows.begin(), rows.end(), before);
+}
+
 } // namespace
 
 // Translate an RVA to a bounded range of *file* bytes. A zero-filled tail
@@ -255,6 +264,7 @@ void PeReader::headers() {
     check_base(h_.image_base, image_.size_);
     image_.preferred_base_ = h_.image_base;
     image_.entry_rva_ = h_.entry_rva;
+    image_.subsystem_ = h_.subsystem;
     image_.stack_reserve_ = h_.stack_reserve;
     image_.stack_commit_ = h_.stack_commit;
     image_.is_dll_ = h_.is_dll();
@@ -267,8 +277,8 @@ void PeReader::headers() {
     segments.push_back({0, file_.first(h_.size_of_headers)});
 
     std::erase_if(h_.sections, [](const auto& s) { return !extent(s); });
-    std::sort(h_.sections.begin(), h_.sections.end(),
-              [](const auto& a, const auto& b) { return a.rva < b.rva; });
+    const auto before = [](const auto& a, const auto& b) { return a.rva < b.rva; };
+    if (!std::is_sorted(h_.sections.begin(), h_.sections.end(), before)) sort_unordered(h_.sections, before);
     Va prior_end = h_.size_of_headers;
     for (const auto& s : h_.sections) {
         if (s.rva < prior_end) fail("overlapping sections or headers");
@@ -361,16 +371,16 @@ void PeReader::relocations() {
             if (actions.size() >= limit) fail("too many relocations");
             ordered &= target >= prior_end;
             prior_end = target + width;
-            actions.push_back({target, width});
+            actions.push_back({target, width == 8});
         }
         table = table.subspan(size);
     }
     // The usual ordered, non-overlapping table needs no second pass.
     if (ordered) return;
     const auto before = [](auto a, auto b) { return a.rva < b.rva; };
-    std::sort(actions.begin(), actions.end(), before);
+    sort_unordered(actions, before);
     for (std::size_t i = 1; i < actions.size(); ++i)
-        if (actions[i - 1].rva + actions[i - 1].width > actions[i].rva)
+        if (actions[i - 1].rva + actions[i - 1].width() > actions[i].rva)
             fail("overlapping relocation targets");
 }
 
@@ -449,15 +459,21 @@ void PeReader::exports() {
         }
     }
 
+    image_.ordinal_base_ = first;
     if (named) {
         const auto names = bytes(number<Rva>(d, 32), named * 4, "export names");
         const auto ordinals = bytes(number<Rva>(d, 36), named * 2, "export ordinals");
+        // Linkers commonly assign dense ordinals in name order. Validate
+        // that order while the names are hot, avoiding three more walks
+        // of a large string table (e.g. node.exe).
+        bool dense = named == count;
         for (Rva i = 0; i < named; ++i) {
             const auto index = number<Ordinal>(ordinals, 2 * i);
             if (index >= count) fail("invalid export ordinal");
             const auto& e = out[index];
             if (!e.rva && e.forwarder.empty()) fail("named export has no target");
             auto symbol = name(number<Rva>(names, i * 4), "export name");
+            if (dense && (index != i || (i && out[i-1].name >= symbol))) dense = false;
             if (e.name.empty()) {
                 out[index].name = std::move(symbol);
             } else {
@@ -466,14 +482,14 @@ void PeReader::exports() {
                 out.push_back({std::move(symbol), e.ordinal, e.rva, e.forwarder});
             }
         }
+        if (dense) return; // first_named_ is zero, every ordinal is present
     }
     std::erase_if(out, [](const auto& e) { return !e.rva && e.forwarder.empty(); });
     const auto before = [](const auto& a, const auto& b) { return a.name < b.name; };
-    if (!std::is_sorted(out.begin(), out.end(), before)) std::sort(out.begin(), out.end(), before);
+    if (!std::is_sorted(out.begin(), out.end(), before)) sort_unordered(out, before);
     // Ordinal-only entries sort before the PE name table. Aliases have
     // their own entry even when two names select the same ordinal.
     image_.first_named_ = out.size() - named;
-    image_.ordinal_base_ = first;
     bool dense = true;
     for (std::size_t i = 0; i < out.size(); ++i) {
         dense &= out[i].ordinal == first + i;
@@ -556,6 +572,14 @@ void PeReader::exceptions() {
     bool unsorted = false;
     for (std::size_t i = 0; i < table.size(); i += 12) {
         const auto [start, end, unwind] = number<std::array<Rva, 3>>(table, i);
+        // Normal, disjoint functions with direct unwind data in the
+        // already checked sections need no linker-specific handling.
+        if (start >= prior_end && start < end && start >= code_lo && end <= code_hi &&
+            !(unwind & 1) && unwind >= unwind_lo && Va{unwind} + 4 <= unwind_hi) {
+            prior_start = start;
+            prior_end = end;
+            continue;
+        }
         // GNU ld keeps the slots of garbage-collected functions as empty
         // [0,0) entries at the front of the sorted table. They never match
         // a PC, so the lookup's binary search passes over them.
@@ -602,7 +626,7 @@ void PeReader::exceptions() {
         // fixups, indirect chains, or overlapping/ambiguous ranges.
         auto& contents = *image_.contents_;
         for (const auto& r : contents.relocations)
-            if (r.rva < Va{dir.rva} + dir.size && Va{r.rva} + r.width > dir.rva)
+            if (r.rva < Va{dir.rva} + dir.size && Va{r.rva} + r.width() > dir.rva)
                 fail("relocation in unordered exception table");
         auto& sorted = contents.sorted_exceptions;
         static_assert(sizeof(sorted.front()) == 12);
@@ -698,13 +722,13 @@ void PeImage::Contents::copy(Va rva, std::span<std::byte> out, Va delta) const {
     }
     if (!delta) return;
     auto target = std::partition_point(relocations.begin(), relocations.end(),
-        [&](const auto& r) { return Va{r.rva} + r.width <= rva; });
+        [&](const auto& r) { return Va{r.rva} + r.width() <= rva; });
     for (; target != relocations.end() && target->rva < end; ++target) {
-        const auto from = std::max<Va>(target->rva, rva), to = std::min<Va>(Va{target->rva} + target->width, end);
+        const auto from = std::max<Va>(target->rva, rva), to = std::min<Va>(Va{target->rva} + target->width(), end);
         Va value{};
-        const auto bytes = std::as_writable_bytes(std::span(&value, 1)).first(target->width);
+        const auto bytes = std::as_writable_bytes(std::span(&value, 1)).first(target->width());
         // An operand can reach over an end of `out`. Add to all of it.
-        if (to - from == target->width) std::memcpy(bytes.data(), out.data() + (from - rva), bytes.size());
+        if (to - from == target->width()) std::memcpy(bytes.data(), out.data() + (from - rva), bytes.size());
         else copy(target->rva, bytes, 0);
         value += delta; // the low half is all that a 32-bit target takes
         std::memcpy(out.data() + (from - rva), bytes.data() + (from - target->rva), to - from);
@@ -721,7 +745,7 @@ void PeImage::map(Memory& memory, Va base) const {
         for (auto i = rva / unit; i <= (rva + size - 1) / unit; ++i) backed[i] = true;
     };
     for (const auto& segment : contents_->segments) mark(segment.rva, segment.data.size());
-    if (delta) for (const auto& target : contents_->relocations) mark(target.rva, target.width);
+    if (delta) for (const auto& target : contents_->relocations) mark(target.rva, target.width());
     // Gaps remain reserved and inaccessible even within one native 16 KiB page.
     memory.map_image(base, page_rights_, std::move(backed),
         [contents = contents_, delta](std::size_t rva, std::span<std::byte> out) { contents->copy(rva, out, delta); },
@@ -760,7 +784,7 @@ void PeImage::bind_imports(Memory& memory, Va base, const std::function<Va(const
     // Keep resolver order, then validate the entire IAT before changing
     // any rights. A slot can straddle two pages, even in a sorted table.
     const auto before = [](const auto& a, const auto& b) { return a.first < b.first; };
-    if (!std::is_sorted(patches.begin(), patches.end(), before)) std::sort(patches.begin(), patches.end(), before);
+    if (!std::is_sorted(patches.begin(), patches.end(), before)) sort_unordered(patches, before);
     std::vector<std::pair<Va, unsigned>> pages;
     Rva end = 0;
     for (const auto& [rva, _] : patches) {

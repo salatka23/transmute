@@ -102,21 +102,50 @@ Va Runtime::import_handle(Transfer& from, std::uint32_t access, std::uint32_t fl
 std::vector<darwin::Inherited> Runtime::inheritance(const std::vector<Va>* only, bool any) {
     if (only && any) { // whether they are inheritable or not
         std::vector<darwin::Inherited> result;
-        for (const auto handle : *only)
-            if (std::ranges::find(result,handle,&darwin::Inherited::token) == result.end())
+        result.reserve(only->size());
+        if (only->size() <= 16) {
+            for (const auto handle : *only)
+                if (std::ranges::find(result,handle,&darwin::Inherited::token) == result.end())
+                    try { result.push_back({handle,export_handle(handle)}); }
+                    catch (const FileError&) {} catch (const ThreadFailure&) {}
+        } else {
+            std::vector<Va> seen;
+            seen.reserve(only->size());
+            for (const auto handle : *only) {
+                const auto pos = std::lower_bound(seen.begin(),seen.end(),handle);
+                if (pos != seen.end() && *pos == handle) continue;
+                seen.insert(pos,handle);
                 try { result.push_back({handle,export_handle(handle)}); }
                 catch (const FileError&) {} catch (const ThreadFailure&) {}
+            }
+        }
         return result;
     }
     auto handles = threads_.inheritable();
-    for (const auto& more : {process_.inheritable(),file_api_.inheritable()}) handles.insert(handles.end(),more.begin(),more.end());
+    const auto proc_handles = process_.inheritable();
+    const auto file_handles = file_api_.inheritable();
+    handles.reserve(handles.size() + proc_handles.size() + file_handles.size());
+    handles.insert(handles.end(),proc_handles.begin(),proc_handles.end());
+    handles.insert(handles.end(),file_handles.begin(),file_handles.end());
     if (only) {
         // The child's standard handles have values of their own.
         const auto standard = [](Va handle) { return handle >= 0x100 && handle <= 0x102; };
-        for (const auto handle : *only)
-            if (!standard(handle) && std::ranges::find(handles,handle) == handles.end())
-                throw FileError(87,"listed handle is not inheritable");
-        std::erase_if(handles,[&](Va handle) { return std::ranges::find(*only,handle) == only->end(); });
+        if (handles.size() > 16) std::ranges::sort(handles);
+        const auto contains_inheritable = [&](Va handle) {
+            return handles.size() > 16 ? std::ranges::binary_search(handles,handle)
+                                       : std::ranges::find(handles,handle) != handles.end();
+        };
+        std::vector<Va> selected;
+        selected.reserve(only->size());
+        for (const auto handle : *only) {
+            if (contains_inheritable(handle)) selected.push_back(handle);
+            else if (!standard(handle)) throw FileError(87,"listed handle is not inheritable");
+        }
+        if (selected.size() > 1) {
+            std::ranges::sort(selected);
+            selected.erase(std::unique(selected.begin(),selected.end()),selected.end());
+        }
+        handles = std::move(selected);
     }
     std::vector<darwin::Inherited> result;
     result.reserve(handles.size());
@@ -133,7 +162,8 @@ void Runtime::close_local(Va token) {
     const std::array<Va,1> args{token};
     Call call(memory_,args);
     if (FileApi::owns_wait(token)) file_api_.dispatch("CloseHandle",call);
-    else if (!threads_.dispatch("CloseHandle",call)) process_.dispatch("CloseHandle",call);
+    else if ((token >= 0x30000 && token < 0x40000) || token == thread_self) threads_.dispatch("CloseHandle",call);
+    else process_.dispatch("CloseHandle",call);
 }
 
 namespace {
@@ -201,12 +231,17 @@ std::span<const CoreOps::Entry> CoreOps::handles() {
         {K,"GetFileInformationByHandleEx",pipe_information},
         // (source process, source, target process, target*, access, inherit, options)
         {K,"DuplicateHandle",[](Context& x) -> Va {
+            const auto src_proc = x.arg(0), dst_proc = x.arg(2);
+            const auto options = x.arg32(6);
+            const auto token = x.arg(1);
+            const bool local_src = src_proc == process_self;
+            const bool local_dst = dst_proc == process_self || !dst_proc;
+            const bool here = local_src && dst_proc == process_self;
+            const bool real = token && token != process_self && token != thread_self;
+            const bool special_here = here && (options & 4 || (real && (options & 3) == 3 && x.arg(3)));
+            if (local_src && local_dst && !special_here) { x.declined = true; return 0; }
             try {
-                const auto options = x.arg32(6);
-                const auto token = x.arg(1);
-                const bool here = x.arg(0) == process_self && x.arg(2) == process_self;
-                const bool real = token && token != process_self && token != thread_self;
-                if (here && (options & 4 || (real && (options & 3) == 3 && x.arg(3)))) {
+                if (special_here) {
                     if (options & ~7u) return x.fail(87);
                     const auto flags = scratch(x,sizeof(Dword));
                     if (real && !invoke(x,K,"GetHandleInformation",{token,flags.address})) return 0;
@@ -228,16 +263,16 @@ std::span<const CoreOps::Entry> CoreOps::handles() {
                     if (wanted & 2) invoke(x,K,"SetHandleInformation",{x.m.read<Va>(x.arg(3)),2,2});
                     return 1;
                 }
-                const auto from = side(x,x.r.process_,x.arg(0));
-                const auto to = x.arg(2) ? side(x,x.r.process_,x.arg(2)) : nullptr;
+                const auto from = side(x,x.r.process_,src_proc);
+                const auto to = dst_proc ? side(x,x.r.process_,dst_proc) : nullptr;
                 if (!from && !to) {
-                    if (x.arg(0) == process_self && (x.arg(2) == process_self || !x.arg(2))) { x.declined = true; return 0; }
-                    return invoke(x,K,"DuplicateHandle",{process_self,token,x.arg(2) ? process_self : 0,x.arg(3),x.arg(4),
+                    if (local_src && local_dst) { x.declined = true; return 0; }
+                    return invoke(x,K,"DuplicateHandle",{process_self,token,dst_proc ? process_self : 0,x.arg(3),x.arg(4),
                                                          x.arg(5),x.arg(6)});
                 }
                 if (options & ~3u) return x.fail(87);
-                if (!x.arg(2) && !(options & close_source)) return x.fail(6);
-                if (x.arg(2)) x.m.check_write(x.arg(3),sizeof(Va));
+                if (!dst_proc && !(options & close_source)) return x.fail(6);
+                if (dst_proc) x.m.check_write(x.arg(3),sizeof(Va));
                 Transfer handle;
                 if (from) handle = peer::take(*from,token,options & close_source);
                 else if (token == thread_self) {
@@ -246,7 +281,7 @@ std::span<const CoreOps::Entry> CoreOps::handles() {
                     handle.put(ProcessApi::current_id());
                     handle.put(Dword(x.r.threads_.thread_id()));
                 } else handle = x.r.export_handle(token);
-                if (x.arg(2)) {
+                if (dst_proc) {
                     const auto access = options & same_access ? handle.access : granted(handle,x.arg32(4));
                     const Dword flags = x.arg32(5) ? 1 : 0;
                     x.m.write<Va>(x.arg(3),to ? peer::give(*to,handle,access,flags) : x.r.import_handle(handle,access,flags));
@@ -259,8 +294,7 @@ std::span<const CoreOps::Entry> CoreOps::handles() {
         }},
         {K,"OpenThread",[](Context& x) -> Va { // (access, inherit, thread)
             const auto id = x.arg32(2);
-            const auto running = x.r.threads_.live_threads();
-            if (std::ranges::any_of(running,[&](const auto& thread) { return thread.id == id; })) { x.declined = true; return 0; }
+            if (x.r.threads_.has_live_thread(id)) { x.declined = true; return 0; }
             ChildPtr owner = id > 1 ? x.r.process_.process_by_id(id-1) : nullptr; // its first thread
             if (!owner) for (const auto& other : x.r.process_.other_processes()) {
                 auto process = x.r.process_.process_by_id(other.id);

@@ -3,6 +3,7 @@
 #include "win64/runtime/automation_ordinals.hpp"
 #include "win64/runtime/darwin_framework.hpp"
 #include "win64/runtime/modules.hpp"
+#include "win64/runtime/resources.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -93,6 +94,34 @@ bool system_library(std::string_view name) {
 // An ordinal never identifies a host code address.
 std::string automation_ordinal(unsigned ordinal) {
     return std::string(automation_ordinal_name(ordinal));
+}
+
+// assembly::discover only installs private dependency redirects and
+// checks for elevation. Avoid loading libxml2 just for an asInvoker /
+// compatibility manifest. Only rule out effects for plain ASCII without
+// character references. Leave decoding and all positive matches to XML.
+PeDirectory manifest_resources(const Memory& memory, Va base, PeDirectory resources) {
+    if (!resources.size) return {};
+    try {
+        auto read = [&](unsigned offset, unsigned length) {
+            std::vector<std::uint8_t> data(length);
+            memory.read(base + resources.rva + offset,data.data(),length);
+            return data;
+        };
+        const auto leaf = find_resource(resources,read,24,1); // RT_MANIFEST, process manifest
+        if (!leaf || !leaf->size) return {};
+        if (leaf->size > 16384) return resources;
+        const auto data = read(leaf->offset,leaf->size);
+        std::string_view text(reinterpret_cast<const char*>(data.data()),data.size());
+        if (text.starts_with("\xef\xbb\xbf")) text.remove_prefix(3); // UTF-8 BOM
+        if (text.ends_with('\0')) text.remove_suffix(1);
+        if (std::ranges::any_of(text,[](unsigned char c) { return !c || c >= 128 || c == '&'; }) ||
+            text.find("dependency") != text.npos || text.find("requireAdministrator") != text.npos ||
+            text.find("highestAvailable") != text.npos) return resources;
+    } catch (const MemoryFault&) {
+        // As in assembly::discover, an unreadable resource has no effect.
+    }
+    return {};
 }
 
 } // namespace
@@ -328,15 +357,21 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     }
     if (main == mod.image->is_dll()) throw std::runtime_error("unexpected PE image type for " + name);
     if (!main || !premapped_) mod.base = map_image(*mod.image,name);
-    if (main) premapped_.reset();
     const auto base = mod.base;
     if (main) {
         image_base_ = base;
         version_.set_image(image_name_,memory_,base,mod.image->resource_directory());
         memory_.write(peb+0x10,base);
-        // IMAGE_OPTIONAL_HEADER64.Subsystem: 3 is IMAGE_SUBSYSTEM_WINDOWS_CUI.
-        const auto header = base + memory_.read<std::uint32_t>(base + 0x3c);
-        const bool console = memory_.read<std::uint16_t>(header + 24 + 68) == 3;
+        // Avoid faulting in the first 64 KiB of a lazy image just to
+        // reread the subsystem. A suspended child's parent could have
+        // edited the mapped header, so keep reading that one from memory.
+        auto subsystem = mod.image->subsystem();
+        if (premapped_) {
+            premapped_.reset();
+            const auto header = base + memory_.read<std::uint32_t>(base + 0x3c);
+            subsystem = memory_.read<std::uint16_t>(header + 24 + 68);
+        }
+        const bool console = subsystem == 3; // IMAGE_SUBSYSTEM_WINDOWS_CUI
         process_.set_console_subsystem(console);
         // CoreFoundation takes the thread that loads it for the main thread,
         // and AppKit relies on that. Load it here, before a guest thread can.
@@ -359,7 +394,8 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         }
         resources_.set_image(base,current.image->resource_directory(),main);
         if (main) {
-            platform_.set_elevated(library_paths_.manifest(memory_,base,current.image->resource_directory()));
+            const auto directory = manifest_resources(memory_,base,current.image->resource_directory());
+            platform_.set_elevated(library_paths_.manifest(memory_,base,directory));
         }
         if (const auto& tls = current.image->tls()) {
             const auto free = std::find(static_tls_.begin(),static_tls_.end(),false);
@@ -609,6 +645,20 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     // publish that slot as an export to a dynamic caller.
     const bool available = entry.kind == ImportBinding::Service;
     if (!binding && !available) return 0;
+    // Until the first alias or ordinal, requested names and service names
+    // are identical. Keep one map for this common case. On the first
+    // divergence seed the service index so aliases reuse earlier slots.
+    if (mod.symbols.empty()) {
+        if (symbol == name) {
+            const auto address = register_service(entry.library,name,!available);
+            mod.resolved.emplace_hint(known,std::move(entry.target),Module::Resolved{address,available});
+            return address;
+        }
+        decltype(mod.symbols) symbols;
+        for (const auto& [key,slot] : mod.resolved)
+            symbols.emplace_hint(symbols.end(),key,slot.address);
+        mod.symbols.swap(symbols);
+    }
     auto existing = mod.symbols.lower_bound(name);
     // The guest can only reach a named native service through a registered
     // slot. Unimplemented static imports fail at first use with the full name.
@@ -631,7 +681,8 @@ Va Runtime::register_service(std::string_view library, std::string_view name, bo
 
 void Runtime::add_service(Va address, std::string_view library, std::string_view name, bool unavailable) {
     const auto hot = unavailable || options_.trace ? HotService{} : HotServices::find(library,name);
-    const auto item = services_.try_emplace(address,Service{std::string(library),std::string(name),unavailable},hot).first;
+    const auto item = services_.try_emplace(services_.end(),address,
+                                            Service{std::string(library),std::string(name),unavailable},hot);
     service_index_.insert(address,&item->second);
     if (address >= service_base+second_address) return;
     auto& stub = stubs_[(address-service_base)/page_size];

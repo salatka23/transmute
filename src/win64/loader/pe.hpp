@@ -65,6 +65,7 @@ public:
     Va preferred_base() const noexcept { return preferred_base_; }
     std::uint32_t size() const noexcept { return size_; } // page-rounded mapping extent
     std::uint32_t entry_rva() const noexcept { return entry_rva_; }
+    std::uint16_t subsystem() const noexcept { return subsystem_; }
     bool is_dll() const noexcept { return is_dll_; }
     bool relocatable() const noexcept { return relocatable_; }
     Va stack_reserve() const noexcept { return stack_reserve_; }
@@ -99,8 +100,11 @@ private:
         std::span<const std::uint8_t> data; // in Contents::file
     };
     struct Relocation {
-        std::uint32_t rva;
-        unsigned width;
+        // The validated image is at most 2 GiB even after alignment.
+        // Keep the fixup width in the spare bit of the target RVA.
+        std::uint32_t rva : 31;
+        std::uint32_t wide : 1;
+        unsigned width() const { return wide ? 8 : 4; }
     };
     struct Contents {
         std::shared_ptr<const void> file;
@@ -113,6 +117,7 @@ private:
     };
     Va preferred_base_{}, stack_reserve_{}, stack_commit_{};
     std::uint32_t size_{}, entry_rva_{};
+    std::uint16_t subsystem_{};
     bool is_dll_{}, relocatable_{};
     bool lazy_{}; // the contents are a mapped file, read them on first use
     std::shared_ptr<const void> lease_;

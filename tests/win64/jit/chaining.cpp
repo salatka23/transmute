@@ -43,21 +43,21 @@ void setup(Memory& m) {
 }
 
 // Exact dispatch bounds, including the first block when either override
-// is zero. Only guarded entries have to test the hop limit.
-Va extent(const Memory& m, Va budget, Va length, bool guarded = false) {
+// is zero. By default only the instructions count.
+Va extent(const Memory& m, Va budget, Va length) {
     if (budget < length) return budget;
     if (!m.flat().base) return std::min<Va>(budget/length,32)*length;
     const char* limit = std::getenv("TRANSMUTE_CHAIN_LIMIT");
     const char* hops = std::getenv("TRANSMUTE_CHAIN_HOPS");
     const auto grant = limit ? std::min<Va>(std::strtoull(limit,nullptr,0),jit::regs::max_chain_blocks)
-                             : jit::regs::default_chain_limit;
-    const auto count = hops ? std::strtoull(hops,nullptr,0) : guarded ? Va{16384} : UINT64_MAX;
+                             : jit::regs::max_chain_blocks;
+    const auto count = hops ? std::strtoull(hops,nullptr,0) : UINT64_MAX;
     return std::max<Va>(1,std::min<Va>(std::min(budget,grant)/length,count))*length;
 }
 
 void bounds() {
     // At one instruction per block, refusing the next entry must not
-    // overflow x28's block counter. Also exercise the guarded-hop bound.
+    // overflow x28's block counter, with and without a guard in the loop.
     for (const bool guarded : {false,true}) {
         Memory m;
         m.map(code,page_size,rw,guarded ? MappingOrigin::GuestAllocation : MappingOrigin::Internal);
@@ -68,9 +68,44 @@ void bounds() {
         constexpr auto budget = jit::regs::max_chain_blocks + 1;
         jit.step(c,budget,boundary);
         const auto& s=jit.counters();
-        check(c.rip==code && s.jit_instructions==extent(m,budget,1,guarded) &&
+        check(c.rip==code && s.jit_instructions==extent(m,budget,1) &&
               s.jit_blocks==s.jit_instructions && s.native_links+1==s.jit_blocks,
               "one-instruction chain overflow or wrong limit");
+    }
+}
+
+// A loop in generated code and one in an image run to their end in one grant,
+// far past the 16384 blocks and the 524288 instructions that used to end one.
+void long_loops() {
+    for (const bool guarded : {false,true}) {
+        Memory m;
+        m.map(code,page_size,rw,guarded ? MappingOrigin::GuestAllocation : MappingOrigin::Internal);
+        // code: add rax,rcx / dec ecx / jmp code+16
+        put(m,code,{0x48,0x01,0xc8,0xff,0xc9,0xeb,9});
+        // code+16: test ecx,ecx / jnz code, then code+20: jmp rdx
+        put(m,code+16,{0x85,0xc9,0x75,0xec,0xff,0xe2});
+        m.protect(code,page_size,rx);
+        const auto previous = profiler.enabled;
+        profiler.enabled = true;
+        Engine jit(m,Mode::Jit);
+        profiler.enabled = previous;
+        constexpr Va turns = 150000, budget = 5*turns+1;
+        static_assert(budget > 524288 && budget < jit::regs::max_chain_blocks);
+        if (extent(m,budget,1) != budget) return;
+        const auto& s = jit.counters();
+        // The first turn translates both blocks.
+        for (Va count : {Va{1},turns}) {
+            auto c = start();
+            c.gpr[Rax] = 0;
+            c.gpr[Rcx] = count;
+            c.gpr[Rdx] = boundary;
+            const auto hops = s.exit_hops, out = s.exit_budget, blocks = s.jit_blocks;
+            unsigned steps = 0;
+            for (; c.rip != boundary; ++steps) jit.step(c,budget,boundary);
+            check(c.gpr[Rax]==count*(count+1)/2,"result of a long loop");
+            check(s.exit_hops==hops && s.exit_budget==out && (count==1 || (steps==1 && s.jit_blocks-blocks>=turns)),
+                  "a long loop came back to C++");
+        }
     }
 }
 
@@ -500,6 +535,7 @@ void atomic_and_trace() {
 int main() try {
     const auto begin=std::chrono::steady_clock::now();
     bounds();
+    long_loops();
     image_loops();
     multi_slab();
     associative_links();

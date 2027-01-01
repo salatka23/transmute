@@ -207,7 +207,8 @@ bool Runtime::kernel_extra_export(std::string_view library, std::string_view nam
 }
 
 std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, GuestThread& t) {
-    if (std::ranges::find(extra_names,name) == std::end(extra_names)) return std::nullopt;
+    // Runtime has already classified the slot in kernel_extra_export().
+    // The direct volume-name query in kernel_core also uses a known name.
     static std::mutex extra_mutex;
     static unsigned search_mode = 0; // BASE_SEARCH_PATH_* flags
     auto& m = c.memory;
@@ -262,9 +263,9 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
                         done += n;
                     }
                 } else {
-                    const Va unit = wide ? 2 : 1;
-                    for (Va i = 0; i < count; ++i)
-                        if (!(wide ? m.read<std::uint16_t>(address+i*unit) : m.read<std::uint8_t>(address+i))) break;
+                    GuestReader reader(m);
+                    if (wide) reader.length<char16_t>(address,count);
+                    else reader.length<char>(address,count);
                 }
             } catch (const MemoryFault&) {
                 return 1;

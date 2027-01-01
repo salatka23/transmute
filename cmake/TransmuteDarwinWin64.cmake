@@ -282,9 +282,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_compile_options(transmute-win64 PRIVATE
         "$<$<CONFIG:Release>:-Os>"
         -fvisibility=hidden -fvisibility-inlines-hidden -ffunction-sections -fdata-sections)
+    # Strip only the final distribution image. Keep the UUID (cache
+    # identity), unwind tables and RTTI (guest fault reporting) intact.
     target_link_options(transmute-win64 PRIVATE
-        "$<$<CONFIG:Release,MinSizeRel>:LINKER:-no_exported_symbols>"
-        "$<$<CONFIG:Release,MinSizeRel>:LINKER:-x>")
+        "$<$<CONFIG:Release,MinSizeRel>:LINKER:-no_exported_symbols,-dead_strip_dylibs,-x,-S>")
 endif()
 
 if(BUILD_TESTING)

@@ -69,6 +69,8 @@ struct AccessStubs {
     // x16 = the host address of x1, or zero unless all bytes up to x1 + x16 are
     // plain memory for reads, for writes or for both. Keeps x0 and x1.
     std::array<const void*,3> window{};
+    // Read-only packed arithmetic flags indexed by NZCV and the result byte.
+    std::array<const void*,2> status{};
 };
 inline constexpr unsigned ordered_vector = 0x1000;
 
