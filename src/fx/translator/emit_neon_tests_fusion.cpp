@@ -1,7 +1,7 @@
+#include "fx/host/fault.hpp"
+#include "fx/host/vm.hpp"
 #include "fx/translator/emit_neon_internal.hpp"
 #include "fx/translator/emit_neon_test_util.hpp"
-
-#include <windows.h>
 
 #include <algorithm>
 #include <array>
@@ -363,16 +363,14 @@ struct MaskFault {
     bool intact{};
 } mask_fault;
 
-LONG CALLBACK observe_mask_fault(EXCEPTION_POINTERS* info) {
-    const auto& record = *info->ExceptionRecord;
-    if (!mask_fault.page || record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
-        record.ExceptionInformation[1] != reinterpret_cast<ULONG_PTR>(mask_fault.page)) return EXCEPTION_CONTINUE_SEARCH;
+host::FaultAction observe_mask_fault(host::FaultRecord& record, host::CpuContext&) {
+    if (!mask_fault.page || record.code != host::kFaultAccessViolation ||
+        record.parameters[1] != reinterpret_cast<std::uintptr_t>(mask_fault.page)) return host::FaultAction::pass;
     const auto& c = *mask_fault.live;
     ++mask_fault.hits;
     mask_fault.intact = c.x[13] == mask_fault.sum && c.v[2][0] == mask_fault.sum && c.v[2][1] == 0;
-    DWORD old;
-    return VirtualProtect(mask_fault.page, 4096, PAGE_READWRITE, &old) ? EXCEPTION_CONTINUE_EXECUTION
-                                                                     : EXCEPTION_CONTINUE_SEARCH;
+    return host::vm::protect(mask_fault.page, 4096, host::vm::kReadWrite) ? host::FaultAction::resume
+                                                                          : host::FaultAction::pass;
 }
 
 FX_TEST(neon_fusion_guarded_mask_then_faulting_overwrite) {
@@ -380,16 +378,16 @@ FX_TEST(neon_fusion_guarded_mask_then_faulting_overwrite) {
     neon::neon_set_knobs_for_testing(0);
     neon_set_feature_level(2);
     if (!neon::features().avx2) return;
+    static const bool installed = host::install_fault_handler(observe_mask_fault);
+    FX_REQUIRE(installed);
     struct Allocation {
-        void* page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        void* handler = AddVectoredExceptionHandler(1, observe_mask_fault);
+        void* page = host::vm::allocate(nullptr, 4096, host::vm::kReadWrite);
         ~Allocation() {
             mask_fault = {};
-            if (handler) RemoveVectoredExceptionHandler(handler);
-            if (page) VirtualFree(page, 0, MEM_RELEASE);
+            if (page) host::vm::release(page);
         }
     } mem;
-    FX_REQUIRE(mem.page && mem.handler);
+    FX_REQUIRE(mem.page);
     const std::uint32_t words[]{and_16b(2, 2, 0), ushl_4s(2, 2, 1), addv_4s(2, 2), fmov_ws(13, 2)};
     const std::uint32_t load = 0x3dc00162u;   // LDR Q2, [X11]
     const Facts facts{.lanes = 1u << 2, .flags_live = false, .guarded = true};
@@ -419,8 +417,7 @@ FX_TEST(neon_fusion_guarded_mask_then_faulting_overwrite) {
         a.ret();
         for (auto& fn : ctx.cold) fn();
         a.finalize();
-        DWORD old;
-        FX_REQUIRE(VirtualProtect(mem.page, 4096, PAGE_NOACCESS, &old));
+        FX_REQUIRE(host::vm::protect(mem.page, 4096, host::vm::kNoAccess));
         testing::Snippet(a.bytes()).run(c);
         c.pc += 20;
         FX_REQUIRE(mask_fault.hits == 1 && mask_fault.intact);
