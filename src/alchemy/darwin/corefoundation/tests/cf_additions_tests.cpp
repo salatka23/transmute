@@ -25,7 +25,7 @@ void test_plist() {
         if (a.kind != b.kind) return false;
         switch (a.kind) {
         case vd::Plist::Kind::string: return a.text == b.text;
-        case vd::Plist::Kind::integer: return a.integer == b.integer;
+        case vd::Plist::Kind::integer: case vd::Plist::Kind::uid: return a.integer == b.integer;
         case vd::Plist::Kind::real: case vd::Plist::Kind::date: return a.real == b.real;
         case vd::Plist::Kind::boolean: return a.boolean == b.boolean;
         case vd::Plist::Kind::data: return a.bytes == b.bytes;

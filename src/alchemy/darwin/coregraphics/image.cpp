@@ -61,8 +61,9 @@ std::shared_ptr<const Pbgra> Quartz::image_pixels(Address image) {
         // Expand the palette to RGB once.
         const auto space = space_info(info->space);
         const auto base_count = space->base ? space_info(space->base)->components() : 3;
+        desc.palette.reserve(static_cast<std::size_t>(space->last_index + 1) * 3);
+        std::vector<double> values(base_count);
         for (std::uint32_t index = 0; index <= space->last_index; ++index) {
-            std::vector<double> values(base_count);
             for (unsigned component = 0; component < base_count; ++component) {
                 const auto offset = static_cast<std::size_t>(index) * base_count + component;
                 values[component] = offset < space->table.size() ? space->table[offset] / 255.0 : 0;
@@ -142,9 +143,10 @@ void Quartz::install_images() {
         for (;;) {
             const auto count = call_guest(get_bytes, {info_pointer, buffer.address(), 65536});
             if (count == 0 || count > 65536) break;
-            const auto chunk = read(buffer.address(), static_cast<std::size_t>(count));
-            bytes->insert(bytes->end(), chunk.begin(), chunk.end());
-            if (bytes->size() > (1ULL << 30)) fail("sequential data provider exceeds 1 GiB");
+            if (bytes->size() + count > (1ULL << 30)) fail("sequential data provider exceeds 1 GiB");
+            const auto prev = bytes->size();
+            bytes->resize(prev + static_cast<std::size_t>(count));
+            m.read_bytes(buffer.address(), std::span(bytes->data() + prev, static_cast<std::size_t>(count)));
         }
         auto info = std::make_shared<DataProviderInfo>();
         info->bytes = bytes;
@@ -166,13 +168,15 @@ void Quartz::install_images() {
             *bytes = read(pointer, static_cast<std::size_t>(size));
             if (release_pointer) static_cast<void>(call_guest(release_pointer, {info_pointer, pointer}));
         } else if (get_at) {
+            bytes->reserve(static_cast<std::size_t>(size));
             Scratch buffer(*this, 65536);
             for (Address position = 0; position < size;) {
                 const auto want = std::min<Address>(65536, size - position);
                 const auto count = call_guest(get_at, {info_pointer, buffer.address(), position, want});
                 if (count == 0 || count > want) break;
-                const auto chunk = read(buffer.address(), static_cast<std::size_t>(count));
-                bytes->insert(bytes->end(), chunk.begin(), chunk.end());
+                const auto prev = bytes->size();
+                bytes->resize(prev + static_cast<std::size_t>(count));
+                m.read_bytes(buffer.address(), std::span(bytes->data() + prev, static_cast<std::size_t>(count)));
                 position += count;
             }
         }
@@ -370,7 +374,7 @@ void Quartz::install_images() {
         const auto bytes = require<DataProviderInfo>(provider_object, "CGDataProvider")->snapshot(memory());
         const auto type = codec::sniff(*bytes);
         if (!type || *type != expected) return 0;
-        const auto frame = codec::decode(*bytes, 0);
+        auto frame = codec::decode(*bytes, 0);
         if (!frame) return 0;
         PixelLayout layout;
         layout.width = frame->width;
@@ -378,7 +382,7 @@ void Quartz::install_images() {
         layout.bytes_per_row = static_cast<std::uint64_t>(frame->width) * 4;
         layout.bitmap_info = frame->has_alpha ? alpha_info::last : alpha_info::none_skip_last;
         layout.straight_alpha = true;
-        const auto result = make_image(layout, srgb(), std::make_shared<const std::vector<std::uint8_t>>(frame->rgba), std::string(expected));
+        const auto result = make_image(layout, srgb(), std::make_shared<const std::vector<std::uint8_t>>(std::move(frame->rgba)), std::string(expected));
         const auto decoded = find<ImageInfo>(result);
         decoded->should_interpolate = bool_arg(s, 2);
         decoded->intent = static_cast<std::int32_t>(s.x[3]);

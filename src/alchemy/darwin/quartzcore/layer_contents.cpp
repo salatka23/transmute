@@ -539,8 +539,15 @@ void composite_window(Support& support, WindowServer& server, WindowId window, R
                 resolve(support, snapshot, keep, &s.read_pool);
                 if (layer_trace_enabled() && (composite.frames < 3 || composite.frames % 50 == 0)) dump_layer(snapshot, 0);
                 const auto stats = tree::compose(snapshot, {s.roots[root].frame, content.height, scale}, target, clip);
+                constexpr std::size_t max_read_pool_bytes = 32ULL * 1024 * 1024;
+                std::size_t pooled_bytes = 0;
+                for (const auto& buf : s.read_pool) pooled_bytes += buf.capacity();
                 for (auto& item : keep) {
-                    if (s.read_pool.size() < 4 && !item->bgra.empty()) s.read_pool.push_back(std::move(item->bgra));
+                    if (s.read_pool.size() < 4 && !item->bgra.empty() &&
+                        pooled_bytes + item->bgra.capacity() <= max_read_pool_bytes) {
+                        pooled_bytes += item->bgra.capacity();
+                        s.read_pool.push_back(std::move(item->bgra));
+                    }
                 }
                 if (stats.unsupported_transforms && !s.transform_reported) {
                     s.transform_reported = true;
@@ -604,6 +611,7 @@ void composite_roots(Support& support, const std::set<Address>& roots) {
     for (const auto& [window, area] : damage) {
         if (!server->window_exists(window)) {
             s.windows.erase(window);   // closed: nothing to hand back
+            if (s.windows.empty()) s.read_pool.clear();
             continue;
         }
         if (server->is_visible(window)) composite_window(support, *server, window, area);

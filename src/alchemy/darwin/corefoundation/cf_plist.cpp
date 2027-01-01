@@ -91,9 +91,9 @@ std::optional<double> parse_date(std::string_view text) {
 }
 
 // ---- base64 ----
-std::string base64(std::span<const std::uint8_t> bytes) {
+void append_base64(std::string& out, std::span<const std::uint8_t> bytes) {
     static constexpr char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
+    out.reserve(out.size() + ((bytes.size() + 2) / 3) * 4);
     for (std::size_t at = 0; at < bytes.size(); at += 3) {
         const std::uint32_t value = (std::uint32_t{bytes[at]} << 16) | (at + 1 < bytes.size() ? std::uint32_t{bytes[at + 1]} << 8 : 0) |
                                     (at + 2 < bytes.size() ? bytes[at + 2] : 0);
@@ -102,10 +102,10 @@ std::string base64(std::span<const std::uint8_t> bytes) {
         out += at + 1 < bytes.size() ? table[(value >> 6) & 63] : '=';
         out += at + 2 < bytes.size() ? table[value & 63] : '=';
     }
-    return out;
 }
 std::vector<std::uint8_t> unbase64(std::string_view text) {
     std::vector<std::uint8_t> out;
+    out.reserve((text.size() / 4) * 3);
     std::uint32_t buffer{};
     int bits{};
     for (const auto c : text) {
@@ -120,8 +120,8 @@ std::vector<std::uint8_t> unbase64(std::string_view text) {
 }
 
 // ---- XML ----
-std::string escape(std::string_view text) {
-    std::string out;
+void append_escaped(std::string& out, std::string_view text) {
+    out.reserve(out.size() + text.size());
     for (const auto c : text) {
         switch (c) {
         case '&': out += "&amp;"; break;
@@ -130,7 +130,6 @@ std::string escape(std::string_view text) {
         default: out += c;
         }
     }
-    return out;
 }
 std::string real_text(double value) {
     if (std::isnan(value)) return "nan";
@@ -141,34 +140,44 @@ std::string real_text(double value) {
     return buffer;
 }
 void write_xml(std::string& out, const Plist& value, int depth) {
-    const std::string indent(static_cast<std::size_t>(depth), '\t');
+    const auto indent = [&](int extra = 0) { out.append(static_cast<std::size_t>(depth + extra), '\t'); };
     switch (value.kind) {
-    case Plist::Kind::string: out += indent + "<string>" + escape(value.text) + "</string>\n"; break;
-    case Plist::Kind::integer: out += indent + "<integer>" + std::to_string(value.integer) + "</integer>\n"; break;
-    case Plist::Kind::real: out += indent + "<real>" + real_text(value.real) + "</real>\n"; break;
-    case Plist::Kind::boolean: out += indent + (value.boolean ? "<true/>\n" : "<false/>\n"); break;
+    case Plist::Kind::string:
+        indent(); out += "<string>"; append_escaped(out, value.text); out += "</string>\n"; break;
+    case Plist::Kind::integer:
+        indent(); out += "<integer>"; out += std::to_string(value.integer); out += "</integer>\n"; break;
+    case Plist::Kind::real:
+        indent(); out += "<real>"; out += real_text(value.real); out += "</real>\n"; break;
+    case Plist::Kind::boolean:
+        indent(); out += (value.boolean ? "<true/>\n" : "<false/>\n"); break;
     case Plist::Kind::uid:
-        out += indent + "<dict>\n" + indent + "\t<key>CF$UID</key>\n" + indent + "\t<integer>" + std::to_string(value.integer) +
-               "</integer>\n" + indent + "</dict>\n";
+        indent(); out += "<dict>\n";
+        indent(1); out += "<key>CF$UID</key>\n";
+        indent(1); out += "<integer>"; out += std::to_string(value.integer); out += "</integer>\n";
+        indent(); out += "</dict>\n";
         break;
-    case Plist::Kind::date: out += indent + "<date>" + format_date(value.real) + "</date>\n"; break;
-    case Plist::Kind::data: out += indent + "<data>\n" + indent + base64(value.bytes) + "\n" + indent + "</data>\n"; break;
+    case Plist::Kind::date:
+        indent(); out += "<date>"; out += format_date(value.real); out += "</date>\n"; break;
+    case Plist::Kind::data:
+        indent(); out += "<data>\n"; indent(); append_base64(out, value.bytes); out += '\n'; indent(); out += "</data>\n"; break;
     case Plist::Kind::array:
-        if (value.items.empty()) { out += indent + "<array/>\n"; break; }
-        out += indent + "<array>\n";
+        if (value.items.empty()) { indent(); out += "<array/>\n"; break; }
+        indent(); out += "<array>\n";
         for (const auto& item : value.items) write_xml(out, item, depth + 1);
-        out += indent + "</array>\n";
+        indent(); out += "</array>\n";
         break;
     case Plist::Kind::dictionary: {
-        if (value.entries.empty()) { out += indent + "<dict/>\n"; break; }
-        out += indent + "<dict>\n";
-        auto sorted = value.entries;
-        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        for (const auto& [key, item] : sorted) {
-            out += indent + "\t<key>" + escape(key) + "</key>\n";
-            write_xml(out, item, depth + 1);
+        if (value.entries.empty()) { indent(); out += "<dict/>\n"; break; }
+        indent(); out += "<dict>\n";
+        std::vector<const Plist::Entry*> sorted;
+        sorted.reserve(value.entries.size());
+        for (const auto& entry : value.entries) sorted.push_back(&entry);
+        std::sort(sorted.begin(), sorted.end(), [](const auto* a, const auto* b) { return a->first < b->first; });
+        for (const auto* entry : sorted) {
+            indent(1); out += "<key>"; append_escaped(out, entry->first); out += "</key>\n";
+            write_xml(out, entry->second, depth + 1);
         }
-        out += indent + "</dict>\n";
+        indent(); out += "</dict>\n";
         break;
     }
     }
@@ -225,12 +234,27 @@ public:
     }
     // Text up to </name>, entities decoded.
     std::string content(std::string_view name) {
-        const auto close = "</" + std::string(name) + ">";
+        std::array<char, 32> close_buf{};
+        std::string close_heap;
+        std::string_view close;
+        if (name.size() + 3 <= close_buf.size()) {
+            close_buf[0] = '<';
+            close_buf[1] = '/';
+            std::memcpy(close_buf.data() + 2, name.data(), name.size());
+            close_buf[2 + name.size()] = '>';
+            close = std::string_view(close_buf.data(), name.size() + 3);
+        } else {
+            close_heap.reserve(name.size() + 3);
+            close_heap.append("</").append(name).push_back('>');
+            close = close_heap;
+        }
         const auto end = text_.find(close, at_);
         if (end == std::string_view::npos) throw XmlError{};
         const auto raw = text_.substr(at_, end - at_);
         at_ = end + close.size();
+        if (raw.find('&') == std::string_view::npos) return std::string(raw);
         std::string out;
+        out.reserve(raw.size());
         for (std::size_t i = 0; i < raw.size(); ++i) {
             if (raw[i] != '&') { out += raw[i]; continue; }
             const auto semicolon = raw.find(';', i);
@@ -430,6 +454,7 @@ private:
             charge(size, 2); // a high byte may expand to two UTF-8 bytes
             const auto bytes = range(at, size);
             value.kind = Plist::Kind::string;
+            value.text.reserve(bytes.size());
             for (const auto byte : bytes) append_utf8(value.text, byte);
             return value;
         }
@@ -438,6 +463,7 @@ private:
             charge(size, 3); // maximum UTF-8 expansion per UTF-16 code unit
             const auto bytes = range(at, size * 2);
             value.kind = Plist::Kind::string;
+            value.text.reserve(static_cast<std::size_t>(size));
             for (std::size_t i = 0; i < bytes.size(); i += 2) {
                 std::uint32_t code = (std::uint32_t{bytes[i]} << 8) | bytes[i + 1];
                 if (code >= 0xd800 && code < 0xdc00 && i + 3 < bytes.size()) {
@@ -451,12 +477,14 @@ private:
         case 10: {
             const auto size = count(at, marker);
             value.kind = Plist::Kind::array;
+            value.items.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(size, remaining_ / sizeof(Plist))));
             for (std::uint64_t i = 0; i < size; ++i) value.items.push_back(object(big(range(at + i * reference_size_, reference_size_)), depth + 1));
             return value;
         }
         case 13: {
             const auto size = count(at, marker);
             value.kind = Plist::Kind::dictionary;
+            value.entries.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(size, remaining_ / (2 * sizeof(Plist)))));
             for (std::uint64_t i = 0; i < size; ++i) {
                 auto key = object(big(range(at + i * reference_size_, reference_size_)), depth + 1);
                 if (key.kind != Plist::Kind::string) throw BinaryError{};
@@ -503,14 +531,17 @@ public:
     std::vector<std::uint8_t> write(const Plist& top) {
         flatten(top);
         std::vector<std::uint8_t> out{'b', 'p', 'l', 'i', 's', 't', '0', '0'};
+        out.reserve(objects_.size() * 16 + 64);
         reference_size_ = objects_.size() < 256 ? 1 : objects_.size() < 65536 ? 2 : 4;
         std::vector<std::uint64_t> offsets;
+        offsets.reserve(objects_.size());
         for (std::size_t index = 0; index < objects_.size(); ++index) {
             offsets.push_back(out.size());
-            encode(out, *objects_[index]);
+            encode(out, objects_[index]);
         }
         const auto table = out.size();
         const unsigned offset_size = table < 256 ? 1 : table < 65536 ? 2 : table < (1ULL << 32) ? 4 : 8;
+        out.reserve(out.size() + offsets.size() * offset_size + 32);
         for (const auto offset : offsets) put_big(out, offset, offset_size);
         std::array<std::uint8_t, 32> trailer{};
         trailer[6] = static_cast<std::uint8_t>(offset_size);
@@ -524,29 +555,40 @@ public:
     }
 
 private:
+    struct FlatObject {
+        const Plist* node{};
+        std::string_view key_text{};
+        std::size_t ref_begin{}, ref_count{};
+    };
     static void put_big(std::vector<std::uint8_t>& out, std::uint64_t value, unsigned size) {
         for (unsigned i = 0; i < size; ++i) out.push_back(static_cast<std::uint8_t>(value >> (8 * (size - 1 - i))));
     }
-    // Objects in depth-first order; containers refer to children by index.
+    // Objects in depth-first order; dictionary keys reference the source string
+    // directly and container child indices live in one flat pool.
     std::uint64_t flatten(const Plist& value) {
         const auto index = objects_.size();
-        objects_.push_back(&value);
-        references_.emplace_back();
-        std::vector<std::uint64_t> children;
+        objects_.push_back({&value, {}, 0, 0});
         if (value.kind == Plist::Kind::array) {
-            for (const auto& item : value.items) children.push_back(flatten(item));
+            const auto begin = ref_pool_.size();
+            const auto count = value.items.size();
+            ref_pool_.resize(begin + count);
+            for (std::size_t i = 0; i < count; ++i) ref_pool_[begin + i] = flatten(value.items[i]);
+            objects_[index].ref_begin = begin;
+            objects_[index].ref_count = count;
         } else if (value.kind == Plist::Kind::dictionary) {
-            std::vector<std::uint64_t> keys, values;
-            for (const auto& [key, item] : value.entries) {
-                key_storage_.push_back(std::make_unique<Plist>());
-                key_storage_.back()->text = key;
-                keys.push_back(flatten(*key_storage_.back()));
-                values.push_back(flatten(item));
+            const auto begin = ref_pool_.size();
+            const auto count = value.entries.size();
+            ref_pool_.resize(begin + count * 2);
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto& [key, item] = value.entries[i];
+                const auto key_index = objects_.size();
+                objects_.push_back({nullptr, key, 0, 0});
+                ref_pool_[begin + i] = key_index;
+                ref_pool_[begin + count + i] = flatten(item);
             }
-            children = keys;
-            children.insert(children.end(), values.begin(), values.end());
+            objects_[index].ref_begin = begin;
+            objects_[index].ref_count = count * 2;
         }
-        references_[index] = std::move(children);
         return index;
     }
     void marker(std::vector<std::uint8_t>& out, std::uint8_t kind, std::uint64_t count) {
@@ -560,7 +602,16 @@ private:
         else if (value >= 0 && value < (1LL << 32)) { out.push_back(0x12); put_big(out, static_cast<std::uint64_t>(value), 4); }
         else { out.push_back(0x13); put_big(out, static_cast<std::uint64_t>(value), 8); }
     }
-    void encode(std::vector<std::uint8_t>& out, const Plist& value) {
+    void encode_string(std::vector<std::uint8_t>& out, std::string_view text) {
+        const bool ascii = std::all_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
+        if (ascii) { marker(out, 5, text.size()); out.insert(out.end(), text.begin(), text.end()); return; }
+        const auto units = utf16(text);
+        marker(out, 6, units.size());
+        for (const auto unit : units) put_big(out, unit, 2);
+    }
+    void encode(std::vector<std::uint8_t>& out, const FlatObject& entry) {
+        if (!entry.node) { encode_string(out, entry.key_text); return; }
+        const auto& value = *entry.node;
         switch (value.kind) {
         case Plist::Kind::boolean: out.push_back(value.boolean ? 9 : 8); break;
         case Plist::Kind::uid: {
@@ -575,30 +626,20 @@ private:
         case Plist::Kind::real: out.push_back(0x23); put_big(out, std::bit_cast<std::uint64_t>(value.real), 8); break;
         case Plist::Kind::date: out.push_back(0x33); put_big(out, std::bit_cast<std::uint64_t>(value.real), 8); break;
         case Plist::Kind::data: marker(out, 4, value.bytes.size()); out.insert(out.end(), value.bytes.begin(), value.bytes.end()); break;
-        case Plist::Kind::string: {
-            const bool ascii = std::all_of(value.text.begin(), value.text.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
-            if (ascii) { marker(out, 5, value.text.size()); out.insert(out.end(), value.text.begin(), value.text.end()); break; }
-            const auto units = utf16(value.text);
-            marker(out, 6, units.size());
-            for (const auto unit : units) put_big(out, unit, 2);
-            break;
-        }
+        case Plist::Kind::string: encode_string(out, value.text); break;
         case Plist::Kind::array:
         case Plist::Kind::dictionary: {
-            const auto& children = references_[current_];
-            marker(out, value.kind == Plist::Kind::array ? 10 : 13, value.kind == Plist::Kind::array ? children.size() : children.size() / 2);
-            for (const auto child : children) put_big(out, child, reference_size_);
+            marker(out, value.kind == Plist::Kind::array ? 10 : 13,
+                   value.kind == Plist::Kind::array ? entry.ref_count : entry.ref_count / 2);
+            for (std::size_t i = 0; i < entry.ref_count; ++i) put_big(out, ref_pool_[entry.ref_begin + i], reference_size_);
             break;
         }
         }
-        ++current_;
     }
 
-    std::vector<const Plist*> objects_;
-    std::vector<std::vector<std::uint64_t>> references_;
-    std::vector<std::unique_ptr<Plist>> key_storage_;
+    std::vector<FlatObject> objects_;
+    std::vector<std::uint64_t> ref_pool_;
     unsigned reference_size_{1};
-    std::size_t current_{};
 };
 
 // ---- OpenStep (old-style) property lists, read only ----

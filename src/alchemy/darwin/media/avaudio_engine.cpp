@@ -106,14 +106,18 @@ std::vector<double> read_list(Support& support, const af::Pcm& pcm, Address list
     auto& m = support.memory();
     const auto planes = pcm.non_interleaved ? pcm.channels : 1;
     const auto bytes = static_cast<std::size_t>(frames) * pcm.frame_bytes();
-    std::vector<std::vector<std::uint8_t>> storage(planes, std::vector<std::uint8_t>(bytes));
+    std::vector<std::uint8_t> storage(static_cast<std::size_t>(planes) * bytes);
     const auto count = list ? m.read32(list) : 0;
     for (std::uint32_t i = 0; i < planes && i < count; ++i) {
         const auto at = list + 8 + 16ULL * i;
         const auto size = std::min<std::size_t>(m.read32(at + 4), bytes);
-        if (const auto data = m.read64(at + 8); data && size) m.read_bytes(data, std::span(storage[i]).first(size));
+        if (const auto data = m.read64(at + 8); data && size)
+            m.read_bytes(data, std::span(storage.data() + static_cast<std::size_t>(i) * bytes, size));
     }
-    std::vector<std::span<const std::uint8_t>> spans(storage.begin(), storage.end());
+    std::vector<std::span<const std::uint8_t>> spans;
+    spans.reserve(planes);
+    for (std::uint32_t i = 0; i < planes; ++i)
+        spans.emplace_back(storage.data() + static_cast<std::size_t>(i) * bytes, bytes);
     return af::decode(pcm, spans, frames);
 }
 
@@ -123,13 +127,16 @@ void write_list(Support& support, const af::Pcm& pcm, Address list, std::span<co
     auto& m = support.memory();
     const auto planes = pcm.non_interleaved ? pcm.channels : 1;
     const auto bytes = static_cast<std::size_t>(frames) * pcm.frame_bytes();
-    std::vector<std::vector<std::uint8_t>> storage(planes, std::vector<std::uint8_t>(bytes));
-    std::vector<std::span<std::uint8_t>> spans(storage.begin(), storage.end());
+    std::vector<std::uint8_t> storage(static_cast<std::size_t>(planes) * bytes);
+    std::vector<std::span<std::uint8_t>> spans;
+    spans.reserve(planes);
+    for (std::uint32_t i = 0; i < planes; ++i)
+        spans.emplace_back(storage.data() + static_cast<std::size_t>(i) * bytes, bytes);
     af::encode(pcm, interleaved, channels, frames, spans);
     const auto count = m.read32(list);
     for (std::uint32_t i = 0; i < planes && i < count; ++i) {
         const auto at = list + 8 + 16ULL * i;
-        if (const auto data = m.read64(at + 8)) m.write_bytes(data, storage[i]);
+        if (const auto data = m.read64(at + 8)) m.write_bytes(data, spans[i]);
         m.write32(at + 4, static_cast<std::uint32_t>(bytes));
     }
 }

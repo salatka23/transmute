@@ -767,25 +767,60 @@ struct FxEngine::Shared {
     // Addresses are never reused. Each slot is written once, then remains
     // alive until Shared dies, including during self-unregister and reentry.
     // Only the published pointer changes when a handler is unregistered.
-    std::unique_ptr<std::atomic<const GuestCallHandler*>[]> call_table{
-        new std::atomic<const GuestCallHandler*>[kMaximumGuestCalls]{}};
+    // Per-slot metadata (published pointer, integer-only / leaf / native-entry
+    // flags, and handler storage) is allocated lazily in 256-slot blocks so
+    // small processes avoid eagerly allocating 65,536-slot tables (704 KiB).
     static constexpr std::size_t handlers_per_block = 256;
-    std::unique_ptr<GuestCallHandler[]> call_blocks[kMaximumGuestCalls / handlers_per_block];
+    static constexpr std::size_t call_block_count = kMaximumGuestCalls / handlers_per_block;
     static_assert(kMaximumGuestCalls % handlers_per_block == 0);
+    static constexpr std::uint8_t kLeafMask = 0x3f;
+    static constexpr std::uint8_t kIntegerOnlyBit = 0x40;
+    static constexpr std::uint8_t kNativeEntryBit = 0x80;
+    struct CallBlock {
+        std::atomic<const GuestCallHandler*> published[handlers_per_block]{};
+        std::atomic<std::uint8_t> flags[handlers_per_block]{};
+        GuestCallHandler storage[handlers_per_block];
+    };
+    std::atomic<CallBlock*> call_blocks[call_block_count]{};
+    std::unique_ptr<CallBlock> owned_call_blocks[call_block_count];
+
+    [[nodiscard]] CallBlock* call_block(std::uint64_t index) const noexcept {
+        return call_blocks[index / handlers_per_block].load(std::memory_order_acquire);
+    }
+
+    // Under call_lock, or during construction for the fault continuation.
+    CallBlock& ensure_call_block(std::uint64_t index) {
+        const auto block_index = index / handlers_per_block;
+        auto& owned = owned_call_blocks[block_index];
+        if (!owned) {
+            owned = std::make_unique<CallBlock>();
+            call_blocks[block_index].store(owned.get(), std::memory_order_release);
+        }
+        return *owned;
+    }
 
     // Under call_lock, or during construction for the fault continuation.
     void publish_call(std::uint64_t index, GuestCallHandler handler) {
-        auto& block = call_blocks[index / handlers_per_block];
-        if (!block) block = std::make_unique<GuestCallHandler[]>(handlers_per_block);
-        auto& slot = block[index % handlers_per_block];
+        auto& block = ensure_call_block(index);
+        const auto offset = index % handlers_per_block;
+        auto& slot = block.storage[offset];
         slot = std::move(handler);
-        call_table[index].store(&slot, std::memory_order_release);
+        block.published[offset].store(&slot, std::memory_order_release);
     }
 
-    // Slots whose handlers use no SIMD/FP register (set_guest_call_integer_only).
-    std::unique_ptr<std::atomic<std::uint8_t>[]> integer_only{new std::atomic<std::uint8_t>[kMaximumGuestCalls]{}};
-    // Slots with a leaf fast path (set_guest_call_leaf): a Leaf value.
-    std::unique_ptr<std::atomic<std::uint8_t>[]> leaf{new std::atomic<std::uint8_t>[kMaximumGuestCalls]{}};
+    void set_leaf_kind(std::uint64_t index, std::uint8_t kind) {
+        auto* block = call_block(index);
+        if (!block) {
+            std::unique_lock lock(call_lock);
+            block = &ensure_call_block(index);
+        }
+        auto& cell = block->flags[index % handlers_per_block];
+        auto current = cell.load(std::memory_order_relaxed);
+        while (!cell.compare_exchange_weak(
+            current, static_cast<std::uint8_t>((current & ~kLeafMask) | (kind & kLeafMask)),
+            std::memory_order_relaxed)) {}
+    }
+
     // Provider leaves (kLeafCustom slots, set_guest_call_custom_leaf), under
     // call_lock; a node's address is the leaf data of its native entry.
     struct CustomLeaf {
@@ -793,12 +828,6 @@ struct FxEngine::Shared {
         void* data;
     };
     std::unordered_map<std::uint64_t, CustomLeaf> custom_leaves;
-    // Slots that have their native host-callback entry (set under call_lock).
-    // A slot gets it at its first call, through the SVC slot: a Chrome process
-    // registers about 14,000 provider calls and calls a small part of them,
-    // and each entry costs arena code, map entries and an instruction-cache
-    // flush.
-    std::unique_ptr<std::atomic<std::uint8_t>[]> native_entry{new std::atomic<std::uint8_t>[kMaximumGuestCalls]{}};
     std::atomic<std::uint64_t> native_entries{};   // installed so far (ALCHEMY_FX_STATS)
     std::uint64_t next_call{};
 
@@ -2086,10 +2115,13 @@ std::uint64_t FxEngine::invoke_callback(std::uint64_t address, std::span<const s
     if (!outermost && native_synthetic_calls() && address >= kGuestCallBase && address < kGuestCallEnd &&
         ((address - kGuestCallBase) & (kGuestCallStride - 1)) == 0) {
         const auto index = (address - kGuestCallBase) / kGuestCallStride;
-        if (shared_->leaf[index].load(std::memory_order_relaxed) == 0) {
-            if (!shared_->native_entry[index].load(std::memory_order_acquire)) install_native_entry(address);
-            if (const auto* handler = shared_->call_table[index].load(std::memory_order_acquire)) {
-                const bool vectors = !shared_->integer_only[index].load(std::memory_order_relaxed);
+        const auto* block = shared_->call_block(index);
+        const auto offset = index % Shared::handlers_per_block;
+        const auto flags = block ? block->flags[offset].load(std::memory_order_acquire) : std::uint8_t{0};
+        if (block && (flags & Shared::kLeafMask) == 0) {
+            if (!(flags & Shared::kNativeEntryBit)) install_native_entry(address);
+            if (const auto* handler = block->published[offset].load(std::memory_order_acquire)) {
+                const bool vectors = !(flags & Shared::kIntegerOnlyBit);
                 struct SavedInt {
                     std::array<std::uint64_t, 31> x;
                     std::uint64_t sp, pc;
@@ -2345,6 +2377,7 @@ enum Leaf : std::uint8_t {
     kLeafAtan2f, kLeafAtan2, kLeafPowf, kLeafPow,
     kLeafFmodf, kLeafFmod, kLeafHypotf, kLeafHypot, kLeafCopysignf, kLeafCopysign,
 };
+static_assert(static_cast<std::uint8_t>(kLeafCopysign) <= FxEngine::Shared::kLeafMask);
 
 constexpr std::size_t kLeafStringLimit = std::size_t{1} << 20;   // = services' string_limit
 // Non-default rounding mode (23:22), FZ (24), or any FP exception trap enable (15, 12..8).
@@ -2963,7 +2996,12 @@ void FxEngine::set_guest_call_custom_leaf(std::uint64_t address, bool (*leaf)(st
     if (address < kGuestCallBase || address >= kGuestCallEnd || !leaf) return;
     std::unique_lock lock(shared_->call_lock);
     shared_->custom_leaves.insert_or_assign(address, Shared::CustomLeaf{leaf, data});
-    shared_->leaf[(address - kGuestCallBase) / kGuestCallStride].store(kLeafCustom, std::memory_order_relaxed);
+    const auto index = (address - kGuestCallBase) / kGuestCallStride;
+    auto& cell = shared_->ensure_call_block(index).flags[index % Shared::handlers_per_block];
+    auto current = cell.load(std::memory_order_relaxed);
+    while (!cell.compare_exchange_weak(
+        current, static_cast<std::uint8_t>((current & ~Shared::kLeafMask) | kLeafCustom),
+        std::memory_order_relaxed)) {}
 }
 
 void FxEngine::set_guest_call_leaf(std::uint64_t address, std::string_view symbol) {
@@ -3030,29 +3068,31 @@ void FxEngine::set_guest_call_leaf(std::uint64_t address, std::string_view symbo
         else if (symbol == "_copysignf") kind = kLeafCopysignf;
         else if (symbol == "_copysign" || symbol == "_copysignl") kind = kLeafCopysign;
     }
-    shared_->leaf[(address - kGuestCallBase) / kGuestCallStride].store(kind, std::memory_order_relaxed);
+    shared_->set_leaf_kind((address - kGuestCallBase) / kGuestCallStride, kind);
 }
 
 void FxEngine::install_native_entry(std::uint64_t pc) {
     if (!native_synthetic_calls() || pc < kGuestCallBase || pc >= kGuestCallEnd) return;
     const auto index = (pc - kGuestCallBase) / kGuestCallStride;
-    if (shared_->native_entry[index].load(std::memory_order_acquire)) return;
+    const auto offset = index % Shared::handlers_per_block;
+    auto* block = shared_->call_block(index);
+    if (!block || (block->flags[offset].load(std::memory_order_acquire) & Shared::kNativeEntryBit)) return;
     std::unique_lock lock(shared_->call_lock);
     // Only registered calls: the two reserved top slots stay on the SVC path
     // (the rethrow must leave through the dispatcher).
-    if (index >= shared_->next_call || !shared_->call_table[index].load(std::memory_order_relaxed) ||
-        shared_->native_entry[index].load(std::memory_order_relaxed))
+    if (index >= shared_->next_call || !block->published[offset].load(std::memory_order_relaxed) ||
+        (block->flags[offset].load(std::memory_order_relaxed) & Shared::kNativeEntryBit))
         return;
     // Leaf fast paths skip the perf frame: with ALCHEMY_PERF every call is counted by its handler.
     fx::HostLeaf leaf = nullptr;
     bool fp_leaf = false;
     if (!alchemy::perf::enabled()) {
-        const auto kind = shared_->leaf[index].load(std::memory_order_relaxed);
+        const auto kind = static_cast<Leaf>(block->flags[offset].load(std::memory_order_relaxed) & Shared::kLeafMask);
         if (kind == kLeafCustom) {
             if (const auto found = shared_->custom_leaves.find(pc); found != shared_->custom_leaves.end())
                 fx::register_host_leaf(pc, &custom_leaf_call, &found->second, &FxEngine::host_callback, reinterpret_cast<void*>(pc));
             else fx::register_host_callback(pc, &FxEngine::host_callback, reinterpret_cast<void*>(pc));
-            shared_->native_entry[index].store(1, std::memory_order_release);
+            block->flags[offset].fetch_or(Shared::kNativeEntryBit, std::memory_order_release);
             shared_->native_entries.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -3060,14 +3100,14 @@ void FxEngine::install_native_entry(std::uint64_t pc) {
             // The inline FX probe takes a 32-bit size. Darwin LP64 needs all of
             // X9 and the adapter that publishes SP before entering this leaf.
             fx::register_host_leaf(pc, &leaf_call<kLeafStackProbe>, &FxEngine::host_callback, reinterpret_cast<void*>(pc));
-            shared_->native_entry[index].store(1, std::memory_order_release);
+            block->flags[offset].fetch_or(Shared::kNativeEntryBit, std::memory_order_release);
             shared_->native_entries.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         if (kind == kLeafJitWriteProtect) {
             fx::register_host_leaf(pc, &jit_write_protect_leaf, shared_.get(), &FxEngine::host_callback,
                                    reinterpret_cast<void*>(pc));
-            shared_->native_entry[index].store(1, std::memory_order_release);
+            block->flags[offset].fetch_or(Shared::kNativeEntryBit, std::memory_order_release);
             shared_->native_entries.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -3139,7 +3179,7 @@ void FxEngine::install_native_entry(std::uint64_t pc) {
     if (leaf && fp_leaf) fx::register_host_fp_leaf(pc, leaf, &FxEngine::host_callback, reinterpret_cast<void*>(pc));
     else if (leaf) fx::register_host_leaf(pc, leaf, &FxEngine::host_callback, reinterpret_cast<void*>(pc));
     else fx::register_host_callback(pc, &FxEngine::host_callback, reinterpret_cast<void*>(pc));
-    shared_->native_entry[index].store(1, std::memory_order_release);
+    block->flags[offset].fetch_or(Shared::kNativeEntryBit, std::memory_order_release);
     shared_->native_entries.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -3170,10 +3210,14 @@ FX_GENERATED_ABI void FxEngine::host_callback(fx::GuestContext& ctx, void* user)
 void FxEngine::unregister_guest_call(std::uint64_t address) {
     std::unique_lock lock(shared_->call_lock);
     const auto index = (address - kGuestCallBase) / kGuestCallStride;
-    if (address < kGuestCallBase || address >= kGuestCallEnd || !shared_->call_table[index].load(std::memory_order_relaxed))
+    auto* block = address >= kGuestCallBase && address < kGuestCallEnd ? shared_->call_block(index) : nullptr;
+    const auto offset = index % Shared::handlers_per_block;
+    if (!block || !block->published[offset].load(std::memory_order_relaxed))
         throw std::runtime_error("unknown synthetic guest call address");
-    shared_->call_table[index].store(nullptr, std::memory_order_release);
-    if (shared_->native_entry[index].exchange(0, std::memory_order_acq_rel)) fx::unregister_host_entry(address);
+    block->published[offset].store(nullptr, std::memory_order_release);
+    if (block->flags[offset].fetch_and(static_cast<std::uint8_t>(~Shared::kNativeEntryBit), std::memory_order_acq_rel) &
+        Shared::kNativeEntryBit)
+        fx::unregister_host_entry(address);
 }
 
 void FxEngine::invoke_synthetic(void* guest_context, std::uint64_t pc) {
@@ -3184,11 +3228,13 @@ void FxEngine::invoke_synthetic(void* guest_context, std::uint64_t pc) {
         ~PerfLeave() { alchemy::perf::slot_leave(frame); }
     } perf_leave{perf_frame};
     const auto index = (pc - kGuestCallBase) / kGuestCallStride;
-    const bool vectors = !shared_->integer_only[index].load(std::memory_order_relaxed);
+    const auto* block = shared_->call_block(index);
+    const auto offset = index % Shared::handlers_per_block;
+    const bool vectors = !(block && (block->flags[offset].load(std::memory_order_relaxed) & Shared::kIntegerOnlyBit));
     load_state(state_, ctx, vectors);
     ++state_epoch_;
     state_.pc = pc;
-    const auto* handler = shared_->call_table[index].load(std::memory_order_acquire);
+    const auto* handler = block ? block->published[offset].load(std::memory_order_acquire) : nullptr;
     if (!handler) {
         std::ostringstream message;
         message << "unknown synthetic guest call address 0x" << std::hex << pc;
@@ -3213,7 +3259,13 @@ void FxEngine::invoke_synthetic(void* guest_context, std::uint64_t pc) {
 
 void FxEngine::set_guest_call_integer_only(std::uint64_t address) {
     if (address < kGuestCallBase || address >= kGuestCallEnd) return;
-    shared_->integer_only[(address - kGuestCallBase) / kGuestCallStride].store(1, std::memory_order_relaxed);
+    const auto index = (address - kGuestCallBase) / kGuestCallStride;
+    auto* block = shared_->call_block(index);
+    if (!block) {
+        std::unique_lock lock(shared_->call_lock);
+        block = &shared_->ensure_call_block(index);
+    }
+    block->flags[index % Shared::handlers_per_block].fetch_or(Shared::kIntegerOnlyBit, std::memory_order_relaxed);
 }
 
 void FxEngine::handle_svc(void* guest_context, std::uint32_t immediate) {

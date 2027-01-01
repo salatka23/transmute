@@ -1,10 +1,9 @@
 #include "alchemy/objc_metadata.hpp"
+#include "alchemy/hash_map.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <limits>
-#include <map>
-#include <set>
 #include <stdexcept>
 
 namespace alchemy {
@@ -88,7 +87,7 @@ public:
                 class_properties = (flags & 0x40U) != 0;
             }
         }
-        std::set<std::uint64_t> classes, categories, listed;
+        hash_set<std::uint64_t, address_hash> classes, categories, listed;
         std::vector<std::uint64_t> pending;
         const auto decode_pair = [&](std::uint64_t address) {
             // A class reached through a non-lazy list can reference a
@@ -137,6 +136,7 @@ public:
                 if (section.size % 8 != 0) malformed("selector-reference section is not pointer sized");
                 if (section.size / 8 > maximum_items) malformed("selector-reference count exceeds limit");
                 range(section.address, section.size);
+                result.selectors.reserve(result.selectors.size() + static_cast<std::size_t>(section.size / 8));
                 for (std::uint64_t offset = 0; offset < section.size; offset += 8) {
                     const auto slot = add(section.address, offset);
                     result.selectors.push_back({slot, string(memory_.read64(slot))});
@@ -150,6 +150,7 @@ public:
                 if (section.size % 8 != 0) malformed("protocol-reference section is not pointer sized");
                 if (section.size / 8 > maximum_items) malformed("protocol-reference count exceeds limit");
                 range(section.address, section.size);
+                result.protocol_references.reserve(result.protocol_references.size() + static_cast<std::size_t>(section.size / 8));
                 for (std::uint64_t offset = 0; offset < section.size; offset += 8) {
                     const auto slot = add(section.address, offset);
                     result.protocol_references.push_back({slot, reference(memory_.read64(slot))});
@@ -158,6 +159,7 @@ public:
                 if (section.size % 8 != 0) malformed("class-reference section is not pointer sized");
                 if (section.size / 8 > maximum_items) malformed("class-reference count exceeds limit");
                 range(section.address, section.size);
+                result.class_references.reserve(result.class_references.size() + static_cast<std::size_t>(section.size / 8));
                 for (std::uint64_t offset = 0; offset < section.size; offset += 8) result.class_references.push_back(add(section.address, offset));
             } else if (section.name == "__objc_nlclslist") {
                 pointers(section, [&](auto address) { if (address) result.nonlazy_classes.push_back(address); });
@@ -184,7 +186,7 @@ public:
         for (const auto& info : result.categories) queue(info.protocols);
         queue(result.protocol_references);
         // Decode every protocol reachable from this image, listed protocols first.
-        std::map<std::uint64_t, std::size_t> decoded;
+        hash_map<std::uint64_t, std::size_t, address_hash> decoded;
         for (std::size_t next = 0; next < pending.size(); ++next) {
             if (decoded.contains(pending[next])) continue;
             if (decoded.size() >= maximum_items) malformed("protocol graph exceeds count limit");
@@ -195,15 +197,15 @@ public:
             result.protocols.push_back(std::move(info));
         }
         // Protocol inheritance must be acyclic: conformance queries recurse through it.
-        std::map<std::uint64_t, int> state;
-        const auto visit = [&](auto&& self, std::uint64_t address) -> void {
-            if (state[address] == 2) return;
-            if (state[address] == 1) malformed("cyclic protocol inheritance");
-            state[address] = 1;
-            for (const auto& entry : result.protocols[decoded.at(address)].protocols) self(self, entry.protocol);
-            state[address] = 2;
+        std::vector<std::uint8_t> state(result.protocols.size(), 0);
+        const auto visit = [&](auto&& self, std::size_t index) -> void {
+            if (state[index] == 2) return;
+            if (state[index] == 1) malformed("cyclic protocol inheritance");
+            state[index] = 1;
+            for (const auto& entry : result.protocols[index].protocols) self(self, decoded.at(entry.protocol));
+            state[index] = 2;
         };
-        for (const auto& [address, index] : decoded) { static_cast<void>(index); visit(visit, address); }
+        for (std::size_t index = 0; index < result.protocols.size(); ++index) visit(visit, index);
         return result;
     }
 
@@ -276,8 +278,9 @@ private:
         if (count > maximum_items) malformed("method-list count exceeds limit");
         range(address, add(8, static_cast<std::uint64_t>(count) * stride));
         std::vector<ObjcMethodInfo> result;
-        std::set<std::string> selectors;
+        hash_set<std::string_view, string_hash, string_equal> selectors;
         result.reserve(count);
+        selectors.reserve(count);
         for (std::uint32_t index = 0; index < count; ++index) {
             const auto entry = add(address, 8 + static_cast<std::uint64_t>(index) * stride);
             std::uint64_t name{}, types{}, imp{};
@@ -298,12 +301,13 @@ private:
             auto selector = string(name);
             // A list naming a selector twice resolves to its first entry, as
             // objc4's linear and sorted method-list searches do.
-            if (!selectors.insert(selector).second) continue;
+            if (selectors.contains(selector)) continue;
             // Non-null encodings still have to name a nonempty string.
             auto type_string = !types && !description ? std::string{} : string(types);
             // Block parameters ("@?") are object pointers at the call ABI;
             // the Blocks runtime (_Block_copy/_Block_release) handles them.
             result.push_back({std::move(selector), std::move(type_string), imp, description && !small ? entry : 0});
+            selectors.insert(result.back().selector);
         }
         return result;
     }
@@ -314,6 +318,7 @@ private:
         if (stride != 16 || count > maximum_items) malformed("invalid property-list size or count");
         range(address, add(8, static_cast<std::uint64_t>(stride) * count));
         std::vector<ObjcPropertyInfo> result;
+        result.reserve(count);
         for (std::uint32_t index = 0; index < count; ++index) {
             const auto entry = add(address, 8 + static_cast<std::uint64_t>(stride) * index);
             auto name = string(memory_.read64(entry));
@@ -336,6 +341,7 @@ private:
         if (count > maximum_items) malformed("protocol-list count exceeds limit");
         range(address, add(8, count * 8));
         std::vector<ObjcProtocolReference> result;
+        result.reserve(static_cast<std::size_t>(count));
         for (std::uint64_t index = 0; index < count; ++index) {
             const auto slot = add(address, 8 + index * 8);
             result.push_back({slot, reference(memory_.read64(slot))});
@@ -369,7 +375,10 @@ private:
                 const auto count = static_cast<std::uint64_t>(result.instance_methods.size()) + result.class_methods.size() +
                     result.optional_instance_methods.size() + result.optional_class_methods.size();
                 if (types % 8) malformed("unaligned protocol extended method types");
-                if (count) range(types, count * 8);
+                if (count) {
+                    range(types, count * 8);
+                    result.extended_types.reserve(static_cast<std::size_t>(count));
+                }
                 for (std::uint64_t index = 0; index < count; ++index)
                     result.extended_types.push_back(string(memory_.read64(add(types, index * 8))));
             }
@@ -459,7 +468,9 @@ private:
         const auto stride = memory_.read32(ivars), count = memory_.read32(add(ivars, 4));
         if (stride != 32 || count > maximum_items) malformed("invalid ivar-list size or count");
         range(ivars, add(8, static_cast<std::uint64_t>(stride) * count));
-        std::set<std::string> names;
+        hash_set<std::string_view, string_hash, string_equal> names;
+        result.ivars.reserve(count);
+        names.reserve(count);
         for (std::uint32_t index = 0; index < count; ++index) {
             const auto entry = add(ivars, 8 + static_cast<std::uint64_t>(stride) * index);
             ObjcIvarInfo ivar;
@@ -486,9 +497,10 @@ private:
             if (!zero_size_swift && (ivar.offset < result.instance_start || ivar.offset > result.instance_size ||
                 ivar.size > result.instance_size - ivar.offset || !ivar.size))
                 malformed("ivar outside class instance extent");
-            if (!names.insert(ivar.name).second) malformed("duplicate ivar name");
+            if (names.contains(ivar.name)) malformed("duplicate ivar name");
             // Block ivars ("@?") hold object pointers that compiled code copies and releases.
             result.ivars.push_back(std::move(ivar));
+            names.insert(result.ivars.back().name);
         }
         return result;
     }
@@ -527,7 +539,7 @@ std::vector<ObjcImageInfo> parse_objc_images(const ProcessContext& process,
     Decoder decoder(process, memory, images);
     std::vector<ObjcImageInfo> result;
     result.reserve(images.size());
-    std::set<std::uint64_t> ids;
+    hash_set<std::uint64_t, address_hash> ids;
     for (const auto& image : images) {
         if (!ids.insert(image.module_id).second) malformed("duplicate image identity in batch");
         // A failure names the image it is in.

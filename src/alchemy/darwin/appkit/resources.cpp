@@ -228,9 +228,16 @@ Address AppKit::make_data(std::span<const std::uint8_t> bytes) {
     return data;
 }
 std::optional<std::vector<std::uint8_t>> AppKit::read_file(std::string_view guest_path) {
-    std::ifstream file(utf8_path(host_path(guest_path)), std::ios::binary);
+    std::ifstream file(utf8_path(host_path(guest_path)), std::ios::binary | std::ios::ate);
     if (!file) return std::nullopt;
-    return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    const auto size = file.tellg();
+    if (size < 0) return std::nullopt;
+    std::vector<std::uint8_t> data(static_cast<std::size_t>(size));
+    if (size > 0) {
+        file.seekg(0);
+        if (!file.read(reinterpret_cast<char*>(data.data()), size)) return std::nullopt;
+    }
+    return data;
 }
 void AppKit::setup_bitmap(Address rep, std::int64_t width, std::int64_t height) {
     if (width <= 0 || height <= 0 || width > 32768 || height > 32768) fail("invalid bitmap size");
@@ -758,7 +765,7 @@ void AppKit::install_resources() {
         } else for (const auto& item : state->items) for (const auto& flavor : item) add(flavor.type);
         return types;
     };
-    const auto change_count = [this, board](Address value) -> std::int64_t {
+    const auto change_count = [board](Address value) -> std::int64_t {
         const auto state = board(value);
         if (state->general) if (const auto server = window_server_or_null()) return server->clipboard_change_count();
         return state->change_count;
@@ -819,7 +826,7 @@ void AppKit::install_resources() {
             if (std::find(types.begin(), types.end(), text(value)) != types.end()) { s.x[0] = value; return; }
         s.x[0] = 0;
     });
-    const auto write_string = [this, board](Address self, std::string_view type, std::string_view value, bool string = true) {
+    const auto write_string = [board](Address self, std::string_view type, std::string_view value, bool string = true) {
         const auto state = board(self);
         if (state->drag || type.empty()) return false;
         if (state->general) {
@@ -836,7 +843,7 @@ void AppKit::install_resources() {
         if (std::find(state->declared.begin(), state->declared.end(), type) == state->declared.end()) state->declared.emplace_back(type);
         return true;
     };
-    const auto read_string = [this, board](Address self, std::string_view type) -> std::optional<std::string> {
+    const auto read_string = [board](Address self, std::string_view type) -> std::optional<std::string> {
         const auto state = board(self);
         if (state->drag) {
             if (type == "public.file-url" && !state->file_paths.empty()) return "file://" + percent_encode_path(state->file_paths.front());
@@ -1315,7 +1322,7 @@ void AppKit::install_resources() {
                 s.x[0] = auto_array({auto_string("public.tiff"), auto_string("public.png"), auto_string("public.jpeg"),
                                      auto_string("com.compuserve.gif"), auto_string("com.microsoft.bmp")});
             });
-    const auto board_pixels = [this, board](Address value) -> std::optional<Image> {
+    const auto board_pixels = [board](Address value) -> std::optional<Image> {
         const auto state = board(value);
         if (state->general) {
             const auto server = window_server_or_null();
@@ -1489,7 +1496,7 @@ void AppKit::install_resources() {
     method(br, "samplesPerPixel", [rep_of](CpuState& s, GuestMemory&) { s.x[0] = static_cast<Address>(rep_of(s.x[0])->samples_per_pixel); }, "q@:");
     method(br, "isPlanar", [rep_of](CpuState& s, GuestMemory&) { return_bool(s, rep_of(s.x[0])->planar); }, "B@:");
     // Raw samples of one pixel (top-left origin), one NSUInteger each.
-    const auto sample_at = [this, rep_of](Address self, Address x, Address y, std::string_view what) {
+    const auto sample_at = [rep_of](Address self, Address x, Address y, std::string_view what) {
         const auto state = rep_of(self);
         if (state->planar && state->samples_per_pixel > 1) unsupported("planar NSBitmapImageRep data");
         if (state->bits_per_sample != 8 && state->bits_per_sample != 16)

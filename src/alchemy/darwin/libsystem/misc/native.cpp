@@ -1,4 +1,6 @@
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
 #define _CRT_SECURE_NO_WARNINGS
+#endif
 #include "alchemy/darwin_native.hpp"
 #include "alchemy/darwin_services.hpp"
 #include "alchemy/process_context.hpp"

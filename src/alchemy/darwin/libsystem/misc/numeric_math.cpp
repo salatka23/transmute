@@ -394,9 +394,9 @@ namespace {
 template <class R, bool IsMax>
 R ieee_fminmax(R a, R b) noexcept {
     using U = std::conditional_t<sizeof(R) == 4, std::uint32_t, std::uint64_t>;
-    constexpr U kExpMask = sizeof(R) == 4 ? 0x7f800000u : 0x7ff0000000000000ull;
-    constexpr U kSignBit = sizeof(R) == 4 ? 0x80000000u : 0x8000000000000000ull;
-    constexpr U kQuietBit = sizeof(R) == 4 ? 0x00400000u : 0x0008000000000000ull;
+    constexpr U kExpMask = static_cast<U>(sizeof(R) == 4 ? 0x7f800000u : 0x7ff0000000000000ull);
+    constexpr U kSignBit = static_cast<U>(sizeof(R) == 4 ? 0x80000000u : 0x8000000000000000ull);
+    constexpr U kQuietBit = static_cast<U>(sizeof(R) == 4 ? 0x00400000u : 0x0008000000000000ull);
     const U ba = std::bit_cast<U>(a), bb = std::bit_cast<U>(b);
     const bool na = (ba & ~kSignBit) > kExpMask;
     const bool nb = (bb & ~kSignBit) > kExpMask;

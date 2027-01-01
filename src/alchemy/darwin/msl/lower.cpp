@@ -595,7 +595,7 @@ private:
     std::uint32_t stack_var_{};
     std::map<std::uint32_t, std::uint64_t> threadgroup_storage_offsets_;   // by id
     std::uint64_t threadgroup_static_{};
-    std::uint32_t workgroup_var_{}, workgroup_words_{};
+    std::uint32_t workgroup_var_{};
     std::map<std::uint32_t, std::uint32_t> threadgroup_param_offsets_;     // index -> spec constant offset id
     std::unordered_map<Value*, std::uint64_t> constdata_offsets_;
     std::vector<std::uint8_t> constdata_;
@@ -1184,7 +1184,7 @@ private:
     }
     std::uint32_t load_physical(std::uint32_t address_id, const ir::Type* t, std::uint64_t align, bool is_volatile) {
         if (t->kind == ir::Type::Kind::array || t->kind == ir::Type::Kind::structure ||
-            (t->is_vector() && (t->count > 4 || t->element->is_int() && t->element->bits == 1))) {
+            (t->is_vector() && (t->count > 4 || (t->element->is_int() && t->element->bits == 1)))) {
             std::vector<std::uint32_t> parts;
             const auto count = t->kind == ir::Type::Kind::structure ? t->members.size() : t->count;
             for (std::uint64_t i = 0; i < count; ++i) {
@@ -1230,7 +1230,7 @@ private:
     }
     void store_physical(std::uint32_t address_id, const ir::Type* t, std::uint32_t value, std::uint64_t align, bool is_volatile) {
         if (t->kind == ir::Type::Kind::array || t->kind == ir::Type::Kind::structure ||
-            (t->is_vector() && (t->count > 4 || t->element->is_int() && t->element->bits == 1))) {
+            (t->is_vector() && (t->count > 4 || (t->element->is_int() && t->element->bits == 1)))) {
             const auto count = t->kind == ir::Type::Kind::structure ? t->members.size() : t->count;
             for (std::uint64_t i = 0; i < count; ++i) {
                 const ir::Type* element = t->kind == ir::Type::Kind::structure ? t->members[i] : t->element;
@@ -4240,6 +4240,7 @@ private:
         case Stage::kernel: model = 5; break;
         case Stage::object: model = 5364; break;                     // TaskEXT
         case Stage::mesh: model = 5365; break;                       // MeshEXT
+        case Stage::intersection: fail("intersection functions are not lowered to standalone SPIR-V entry points");
         }
         m_.capability(spv::capability::Shader);
         if (entry_.stage == Stage::object || entry_.stage == Stage::mesh) {

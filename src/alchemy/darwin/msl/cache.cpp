@@ -2,14 +2,16 @@
 
 #include "frontend.hpp"
 
+#include "alchemy/hash_map.hpp"
 #include "alchemy/perf.hpp"
 
 #include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <map>
+#include <list>
 #include <mutex>
+#include <span>
 #include <type_traits>
 
 #include "alchemy/host/process.hpp"
@@ -33,7 +35,7 @@ struct Writer {
 };
 
 struct Reader {
-    const std::vector<std::uint8_t>& bytes;
+    std::span<const std::uint8_t> bytes;
     std::size_t at{};
     static constexpr bool reading = true;
     bool ok{true};
@@ -152,9 +154,79 @@ std::string hex(std::uint64_t value) {
     return text;
 }
 
+// Bounded O(1) LRU in-memory shader cache. Caps resident SPIR-V + reflection
+// footprint while keeping hot shader lookups faster than std::map and retaining
+// all recent shaders without thrashing disk.
+constexpr std::size_t kMaxMemoryCacheEntries = 256;
+constexpr std::size_t kMaxMemoryCacheBytes = 8ULL * 1024 * 1024;
+
+std::size_t estimate_result_bytes(std::string_view key, const CompileResult& result) {
+    std::size_t total = sizeof(CompileResult) + key.size() + 64;
+    for (const auto& fn : result.functions) {
+        total += sizeof(Function) + fn.name.size() + fn.spirv.size() * sizeof(std::uint32_t);
+        total += fn.reflection.buffers.size() * sizeof(BufferBinding) +
+                 fn.reflection.textures.size() * sizeof(TextureBinding) +
+                 fn.reflection.samplers.size() * sizeof(SamplerBinding) +
+                 fn.reflection.types.size() * sizeof(Type);
+    }
+    for (const auto& diag : result.diagnostics) total += sizeof(Diagnostic) + diag.message.size();
+    return total;
+}
+
+struct MemoryEntry {
+    std::string key;
+    CompileResult value;
+    std::size_t bytes{};
+};
+
 std::mutex memory_mutex;
-std::map<std::string, CompileResult, std::less<>> memory;
+std::list<MemoryEntry> memory_lru;
+string_view_hash_map<std::list<MemoryEntry>::iterator> memory_index;
+std::size_t memory_bytes{};
 std::atomic<std::uint64_t> memory_hits{}, disk_hits{}, misses{}, seed_hits{};
+
+void memory_evict_locked() {
+    while (!memory_lru.empty() &&
+           (memory_lru.size() > kMaxMemoryCacheEntries ||
+            (memory_bytes > kMaxMemoryCacheBytes && memory_lru.size() > 1))) {
+        const auto victim = std::prev(memory_lru.end());
+        memory_index.erase(victim->key);
+        memory_bytes -= victim->bytes;
+        memory_lru.erase(victim);
+    }
+}
+
+void memory_insert_locked(std::string key, CompileResult value, bool replace) {
+    const auto bytes = estimate_result_bytes(key, value);
+    if (const auto found = memory_index.find(key); found != memory_index.end()) {
+        if (!replace) return;
+        const auto it = found->second;
+        memory_bytes -= it->bytes;
+        it->value = std::move(value);
+        it->bytes = bytes;
+        memory_bytes += bytes;
+        memory_lru.splice(memory_lru.begin(), memory_lru, it);
+        memory_evict_locked();
+        return;
+    }
+    memory_lru.push_front(MemoryEntry{std::move(key), std::move(value), bytes});
+    const auto it = memory_lru.begin();
+    memory_index.emplace(std::string_view(it->key), it);
+    memory_bytes += bytes;
+    memory_evict_locked();
+}
+
+std::optional<CompileResult> deserialize_span(std::span<const std::uint8_t> bytes) {
+    Reader reader{bytes};
+    std::uint32_t magic{}, version{};
+    io(reader, magic);
+    io(reader, version);
+    if (!reader.ok || magic != format_magic || version != format_version) return std::nullopt;
+    CompileResult result;
+    io(reader, result);
+    if (!reader.ok || reader.at != bytes.size()) return std::nullopt;
+    return result;
+}
 
 // Read-only seed results (set_seed_directory): <seed>/results/<name>.bin.
 std::mutex seed_mutex;
@@ -194,6 +266,7 @@ std::string cache_key(std::string_view source, const CompileOptions& options) {
 
 std::vector<std::uint8_t> serialize(const CompileResult& result) {
     Writer writer;
+    writer.bytes.reserve(estimate_result_bytes({}, result));
     auto magic = format_magic;
     auto version = format_version;
     io(writer, magic);
@@ -203,15 +276,7 @@ std::vector<std::uint8_t> serialize(const CompileResult& result) {
 }
 
 std::optional<CompileResult> deserialize(const std::vector<std::uint8_t>& bytes) {
-    Reader reader{bytes};
-    std::uint32_t magic{}, version{};
-    io(reader, magic);
-    io(reader, version);
-    if (!reader.ok || magic != format_magic || version != format_version) return std::nullopt;
-    CompileResult result;
-    io(reader, result);
-    if (!reader.ok || reader.at != bytes.size()) return std::nullopt;
-    return result;
+    return deserialize_span(bytes);
 }
 
 // The whole file in one sized read (empty when it cannot be read).
@@ -234,8 +299,7 @@ std::optional<std::pair<std::string, CompileResult>> parse_result_file(const std
     std::memcpy(&length, bytes.data(), 4);
     if (bytes.size() < 4ULL + length) return std::nullopt;
     std::string key(reinterpret_cast<const char*>(bytes.data() + 4), length);
-    std::vector<std::uint8_t> body(bytes.begin() + 4 + length, bytes.end());
-    auto result = deserialize(body);
+    auto result = deserialize_span(std::span<const std::uint8_t>(bytes).subspan(4 + length));
     if (!result) return std::nullopt;
     return std::pair{std::move(key), std::move(*result)};
 }
@@ -243,10 +307,12 @@ std::optional<std::pair<std::string, CompileResult>> parse_result_file(const std
 std::optional<CompileResult> cache_lookup(const std::string& key) {
     {
         std::lock_guard lock(memory_mutex);
-        const auto found = memory.find(key);
-        if (found != memory.end()) {
+        const auto found = memory_index.find(key);
+        if (found != memory_index.end()) {
+            const auto it = found->second;
+            memory_lru.splice(memory_lru.begin(), memory_lru, it);
             ++memory_hits;
-            return found->second;
+            return it->value;
         }
     }
     const auto path = result_path(key);
@@ -254,7 +320,7 @@ std::optional<CompileResult> cache_lookup(const std::string& key) {
         if (auto entry = parse_result_file(read_file(path)); entry && entry->first == key) {
             ++disk_hits;
             std::lock_guard lock(memory_mutex);
-            memory.emplace(key, entry->second);
+            memory_insert_locked(key, entry->second, false);
             return std::move(entry->second);
         }
     }
@@ -270,7 +336,7 @@ std::optional<CompileResult> cache_lookup(const std::string& key) {
             perf::add(perf::msl_seed_hits);
             {
                 std::lock_guard lock(memory_mutex);
-                memory.emplace(key, entry->second);
+                memory_insert_locked(key, entry->second, false);
             }
             // Into the user cache as well: later starts read it from there.
             if (!path.empty()) {
@@ -308,7 +374,10 @@ std::size_t cache_preload() {
         auto entry = parse_result_file(read_file(item.path()));
         if (!entry || !std::string_view(entry->first).starts_with(prefix)) continue;
         std::lock_guard lock(memory_mutex);
-        if (memory.emplace(std::move(entry->first), std::move(entry->second)).second) ++loaded;
+        if (!memory_index.contains(entry->first)) {
+            memory_insert_locked(std::move(entry->first), std::move(entry->second), false);
+            ++loaded;
+        }
     }
     return loaded;
 }
@@ -316,19 +385,15 @@ std::size_t cache_preload() {
 void cache_store(const std::string& key, const CompileResult& result) {
     {
         std::lock_guard lock(memory_mutex);
-        memory.insert_or_assign(key, result);
+        memory_insert_locked(key, result, true);
     }
     if (!result.success()) return;   // errors may depend on a missing toolchain or include; recompute
     const auto path = result_path(key);
     if (path.empty()) return;
     std::error_code error;
     std::filesystem::create_directories(path.parent_path(), error);
-    auto body = serialize(result);
-    std::vector<std::uint8_t> bytes(4);
+    const auto body = serialize(result);
     const auto length = static_cast<std::uint32_t>(key.size());
-    std::memcpy(bytes.data(), &length, 4);
-    bytes.insert(bytes.end(), key.begin(), key.end());
-    bytes.insert(bytes.end(), body.begin(), body.end());
     // Write privately and rename, so readers never see a partial file.
     auto staging = path;
     staging += ".tmp" + std::to_string(alchemy::host::process::current_pid()) + "-" +
@@ -336,7 +401,9 @@ void cache_store(const std::string& key, const CompileResult& result) {
     {
         std::ofstream file(staging, std::ios::binary);
         if (!file) return;
-        file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        file.write(reinterpret_cast<const char*>(&length), 4);
+        if (!key.empty()) file.write(key.data(), static_cast<std::streamsize>(key.size()));
+        if (!body.empty()) file.write(reinterpret_cast<const char*>(body.data()), static_cast<std::streamsize>(body.size()));
         if (!file) {
             file.close();
             std::filesystem::remove(staging, error);
@@ -351,7 +418,9 @@ CacheStatistics cache_statistics() { return {memory_hits.load(), disk_hits.load(
 
 void clear_memory_cache() {
     std::lock_guard lock(memory_mutex);
-    memory.clear();
+    memory_index.clear();
+    memory_lru.clear();
+    memory_bytes = 0;
 }
 
 } // namespace alchemy::msl::detail

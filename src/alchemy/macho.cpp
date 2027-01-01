@@ -1,5 +1,6 @@
 #include "alchemy/macho.hpp"
 
+#include "alchemy/hash_map.hpp"
 #include "alchemy/host/files.hpp"
 #include "alchemy/host/sections.hpp"
 #include "alchemy/path.hpp"
@@ -322,11 +323,17 @@ std::pair<std::uint64_t, std::uint64_t> omittable_string_table(
     if (symbols->second != 0) {
         const auto table_size = symbols->second * 16;
         if (table_size > 64ULL * 1024 * 1024 || !fits(symbols->first, table_size, slice_size)) return none;
-        std::vector<std::uint8_t> table(static_cast<std::size_t>(table_size));
-        if (!read_at(slice + symbols->first, table_size, table.data())) return none;
+        std::array<std::uint8_t, 65536> chunk{};
         std::uint64_t last = 0;
-        for (std::uint64_t index = 0; index < symbols->second; ++index) {
-            last = std::max<std::uint64_t>(last, le32(table.data() + index * 16));
+        for (std::uint64_t remaining = symbols->second, pos = symbols->first; remaining != 0;) {
+            const auto batch = std::min<std::uint64_t>(remaining, chunk.size() / 16);
+            const auto batch_bytes = batch * 16;
+            if (!read_at(slice + pos, batch_bytes, chunk.data())) return none;
+            for (std::uint64_t index = 0; index < batch; ++index) {
+                last = std::max<std::uint64_t>(last, le32(chunk.data() + index * 16));
+            }
+            pos += batch_bytes;
+            remaining -= batch;
         }
         if (last >= string_size) return none;
         std::array<std::uint8_t, 4096> name{};
@@ -524,6 +531,7 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
     image.omitted_size_ = file.hole_size();
     image.dylib_ = type == 6;
     image.bundle_ = type == 8;
+    image.segments_.reserve(std::min<std::uint32_t>(command_count, 16U));
     std::optional<std::uint64_t> entry_offset;
     std::optional<std::pair<std::uint64_t, std::uint64_t>> export_data;
     bool has_fixups = false;
@@ -609,6 +617,7 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
                     segment.address < prior.address + prior.size &&
                     prior.address < segment.address + segment.size) invalid("overlapping segments");
             }
+            segment.sections.reserve(section_count);
             for (std::uint32_t s = 0; s < section_count; ++s) {
                 const auto pos = 72ULL + s * 80ULL;
                 MachOSection section;
@@ -857,11 +866,54 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
         // Depth-first order leaves the parent's path intact beneath the
         // last visited child. Save its lengths and a view of the edge,
         // avoiding a copy of the whole path for every sibling.
+        // Duplicate detection indexes directly into image.exports_ via an
+        // open-addressed table of (hash, index + 1) slots, avoiding a second
+        // copy of every symbol name and all RB-tree node allocations.
+        struct ExportSlot { std::uint32_t hash{}; std::uint32_t index_plus_one{}; };
+        std::vector<ExportSlot> seen_slots;
+        const auto hash_name = [](std::string_view sv) noexcept -> std::uint32_t {
+            std::uint64_t h = 0xcbf29ce484222325ULL;
+            for (const auto c : sv) h = (h ^ static_cast<unsigned char>(c)) * 0x100000001b3ULL;
+            return static_cast<std::uint32_t>(h ^ (h >> 32));
+        };
+        const auto grow_seen = [&](std::size_t target_cap) {
+            std::size_t cap = 64;
+            while (cap < target_cap) cap <<= 1;
+            std::vector<ExportSlot> next(cap);
+            const std::size_t mask = cap - 1;
+            for (const auto& s : seen_slots) {
+                if (!s.index_plus_one) continue;
+                std::size_t slot = s.hash & mask;
+                while (next[slot].index_plus_one) slot = (slot + 1) & mask;
+                next[slot] = s;
+            }
+            seen_slots.swap(next);
+        };
+        const auto insert_export_name = [&](std::string_view sv, std::uint32_t idx) -> bool {
+            if (seen_slots.empty() || (idx + 1) * 10 >= seen_slots.size() * 7) {
+                grow_seen(std::max<std::size_t>(64, seen_slots.size() * 2));
+            }
+            const std::uint32_t h = hash_name(sv);
+            const std::size_t mask = seen_slots.size() - 1;
+            std::size_t slot = h & mask;
+            while (seen_slots[slot].index_plus_one) {
+                if (seen_slots[slot].hash == h &&
+                    image.exports_[seen_slots[slot].index_plus_one - 1].name == sv) {
+                    return false;
+                }
+                slot = (slot + 1) & mask;
+            }
+            seen_slots[slot] = {h, idx + 1};
+            return true;
+        };
         struct Pending { std::uint64_t offset; std::size_t depth, prefix; std::string_view edge; };
-        std::vector<Pending> pending{{0, 0, 0, {}}};
+        std::vector<Pending> pending;
+        pending.reserve(128);
+        pending.push_back({0, 0, 0, {}});
         std::vector<std::uint64_t> ancestors;
+        ancestors.reserve(32);
         std::string name;
-        std::set<std::string> names;
+        name.reserve(256);
         std::size_t node_count = 0;
         std::uint64_t name_bytes = 0;
         while (!pending.empty()) {
@@ -902,7 +954,7 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
                 } else {
                     exported.offset = trie.uleb(pos, terminal_end);
                 }
-                if (pos != terminal_end || name.empty() || !names.insert(name).second) {
+                if (pos != terminal_end || name.empty()) {
                     invalid("malformed or duplicate export terminal");
                 }
                 const auto address = exported.absolute ? exported.offset : add(image.preferred_base_, exported.offset);
@@ -919,6 +971,10 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
                                 ((address - section.address) % 24) == 0;
                         });
                     })) invalid("thread-local export does not point to a TLS descriptor");
+                const auto export_index = static_cast<std::uint32_t>(image.exports_.size());
+                if (!insert_export_name(exported.name, export_index)) {
+                    invalid("malformed or duplicate export terminal");
+                }
                 image.exports_.push_back(std::move(exported));
             }
             pos = terminal_end;
@@ -934,6 +990,9 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
                 pending.push_back({child_offset, ancestors.size(), name.size(), edge});
             }
         }
+        if (image.exports_.capacity() > image.exports_.size() + image.exports_.size() / 4) {
+            image.exports_.shrink_to_fit();
+        }
     }
 
     if (has_fixups && image.classic_fixups_) invalid("mixed chained and classic fixups unsupported");
@@ -942,7 +1001,7 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
         // itself indexes that sorted prefix. Keep a separate index only
         // for the unsorted tail (backward steps and later bind streams).
         std::size_t sorted = 0;
-        std::map<std::uint64_t, std::size_t> tail;
+        hash_map<std::uint64_t, std::size_t, address_hash> tail;
         const auto record_location = [&](std::uint64_t location) -> std::size_t {
             const auto& fixups = image.fixups_;
             if (sorted == fixups.size() && (!sorted || location > fixups.back().offset))
@@ -1155,6 +1214,7 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
         if (imports > symbols || import_size * import_count > symbols - imports) {
             invalid("chained imports overlap symbol strings");
         }
+        image.imports_.reserve(import_count);
         for (std::uint32_t i = 0; i < import_count; ++i) {
             const auto pos = imports + i * import_size;
             const auto raw = import_format == 3 ? data.u64(pos) : data.u32(pos);
@@ -1405,45 +1465,75 @@ void MachOImage::bind(transmute::GuestMemory& memory, std::uint64_t load_base,
                                            " from library ordinal " + std::to_string(import.library_ordinal));
         resolved.push_back(value);
     }
-    std::vector<transmute::GuestScalarWrite> writes;
-    writes.reserve(fixups_.size());
+    const auto compute_value = [&](const Fixup& fixup) -> std::uint64_t {
+        if (fixup.import) {
+            const auto index = *fixup.import;
+            if (!resolved[index]) return 0;
+            if (imports_[index].full_width_addend) {
+                // ADDEND64 arithmetic acts on a pointer value, including tag
+                // bits. Unsigned addition preserves its defined 64-bit pattern.
+                return *resolved[index] + static_cast<std::uint64_t>(imports_[index].addend) +
+                    static_cast<std::uint64_t>(fixup.addend);
+            }
+            try { return add_signed(*resolved[index], sum_signed(imports_[index].addend, fixup.addend)); }
+            catch (const std::runtime_error& error) {
+                invalid("binding " + imports_[index].symbol + " in " + source_.string() +
+                    " address " + std::to_string(*resolved[index]) + " import addend " +
+                    std::to_string(imports_[index].addend) + " pointer addend " +
+                    std::to_string(fixup.addend) + ": " + error.what());
+            }
+        }
+        return add(load_base, fixup.target_offset) | (static_cast<std::uint64_t>(fixup.high8) << 56);
+    };
+    constexpr std::size_t kBatchSize = 2048;
+    std::array<transmute::GuestScalarWrite, kBatchSize> batch{};
     // Chained fixups usually visit many consecutive slots in one mapping.
     // All resolver calls are complete and no writes occur until the entire
     // batch has passed preflight, so reuse its bounds for adjacent slots.
-    std::optional<transmute::GuestMemory::RegionInfo> region;
-    for (const auto& fixup : fixups_) {
-        std::uint64_t value;
-        if (fixup.import) {
-            const auto index = *fixup.import;
-            if (!resolved[index]) value = 0;
-            else if (imports_[index].full_width_addend) {
-                // ADDEND64 arithmetic acts on a pointer value, including tag
-                // bits. Unsigned addition preserves its defined 64-bit pattern.
-                value = *resolved[index] + static_cast<std::uint64_t>(imports_[index].addend) +
-                    static_cast<std::uint64_t>(fixup.addend);
-            }
-            else {
-                try { value = add_signed(*resolved[index], sum_signed(imports_[index].addend, fixup.addend)); }
-                catch (const std::runtime_error& error) {
-                    invalid("binding " + imports_[index].symbol + " in " + source_.string() +
-                        " address " + std::to_string(*resolved[index]) + " import addend " +
-                        std::to_string(imports_[index].addend) + " pointer addend " +
-                        std::to_string(fixup.addend) + ": " + error.what());
+    if (fixups_.size() <= kBatchSize) {
+        std::size_t count = 0;
+        std::optional<transmute::GuestMemory::RegionInfo> region;
+        for (const auto& fixup : fixups_) {
+            const auto value = compute_value(fixup);
+            const auto location = add(load_base, fixup.offset);
+            if (!region || !fits(location - region->base, 8, region->size)) {
+                region = memory.query_region(location);
+                if (!region || !region->writable || !fits(location - region->base, 8, region->size)) {
+                    invalid("fixup destination is not writable mapped memory");
                 }
             }
-        } else {
-            value = add(load_base, fixup.target_offset) | (static_cast<std::uint64_t>(fixup.high8) << 56);
+            batch[count++] = transmute::GuestScalarWrite{location, value, 8};
         }
-        const auto location = add(load_base, fixup.offset);
-        if (!region || !fits(location - region->base, 8, region->size)) {
-            region = memory.query_region(location);
-            if (!region || !region->writable || !fits(location - region->base, 8, region->size)) {
-                invalid("fixup destination is not writable mapped memory");
+        if (count) memory.write_scalar_fields({batch.data(), count});
+    } else {
+        // Large images (e.g. Chrome Framework with 1.5M fixups): preflight all
+        // destinations and addends first with zero heap allocation, then stream
+        // writes in page-aligned stack batches instead of allocating a 36+ MiB
+        // GuestScalarWrite vector while fixups_ is still live.
+        std::optional<transmute::GuestMemory::RegionInfo> region;
+        for (const auto& fixup : fixups_) {
+            static_cast<void>(compute_value(fixup));
+            const auto location = add(load_base, fixup.offset);
+            if (!region || !fits(location - region->base, 8, region->size)) {
+                region = memory.query_region(location);
+                if (!region || !region->writable || !fits(location - region->base, 8, region->size)) {
+                    invalid("fixup destination is not writable mapped memory");
+                }
             }
         }
-        writes.push_back(transmute::GuestScalarWrite{location, value, 8});
+        std::size_t count = 0;
+        for (const auto& fixup : fixups_) {
+            const auto value = compute_value(fixup);
+            const auto location = add(load_base, fixup.offset);
+            if (count == kBatchSize ||
+                (count >= kBatchSize - 512 && (location >> 12) != (batch[count - 1].address >> 12))) {
+                memory.write_scalar_fields({batch.data(), count});
+                count = 0;
+            }
+            batch[count++] = transmute::GuestScalarWrite{location, value, 8};
+        }
+        if (count) memory.write_scalar_fields({batch.data(), count});
     }
-    memory.write_scalar_fields(writes);
     bound_ = true;
     std::vector<Fixup>().swap(fixups_);
 }

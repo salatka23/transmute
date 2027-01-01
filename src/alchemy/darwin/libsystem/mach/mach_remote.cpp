@@ -142,7 +142,8 @@ void MachIpc::write_right(Writer& out, Right right, std::uint32_t recipient, std
         lock.unlock();
         const auto data = guest_.serialize_object ? guest_.serialize_object(object, recipient) : std::nullopt;
         if (data) { out.u8(wire_object); out.blob(*data); } else {
-            degraded(1, "a kernel object (%s) for pid %u could not travel: sent as a dead name", object ? typeid(*object).name() : "none", recipient);
+            const auto* raw_object = object.get();
+            degraded(1, "a kernel object (%s) for pid %u could not travel: sent as a dead name", raw_object ? typeid(*raw_object).name() : "none", recipient);
             out.u8(wire_dead);
         }
         return;

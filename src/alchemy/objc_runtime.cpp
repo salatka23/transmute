@@ -17,6 +17,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <cstdio>
 #include <filesystem>
@@ -30,6 +31,7 @@
 #include <shared_mutex>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -273,6 +275,51 @@ private:
     std::vector<std::unique_ptr<Table>> tables_;
     std::size_t used_{};
 };
+
+// Monotonic chunked storage for interned selector and type strings. Pointers
+// stay valid for the lifetime of ObjcRuntime::Impl so hash maps can store
+// compact string_view keys with zero per-string heap allocations.
+class StringPool {
+public:
+    std::string_view intern(std::string_view text) {
+        const std::size_t need = text.size() + 1;
+        if (need > remaining_) {
+            const std::size_t chunk_size = std::max<std::size_t>(65536, need);
+            auto block = std::make_unique<char[]>(chunk_size);
+            cursor_ = block.get();
+            remaining_ = chunk_size;
+            chunks_.push_back(std::move(block));
+        }
+        if (!text.empty()) std::memcpy(cursor_, text.data(), text.size());
+        cursor_[text.size()] = '\0';
+        const std::string_view view(cursor_, text.size());
+        cursor_ += need;
+        remaining_ -= need;
+        return view;
+    }
+private:
+    std::vector<std::unique_ptr<char[]>> chunks_;
+    char* cursor_{};
+    std::size_t remaining_{};
+};
+
+// Pointer-stable chunked array (1 heap block per ChunkSize items; avoids
+// MSVC std::deque's 1-element-per-block overhead for std::function).
+template<class T, std::size_t ChunkSize = 128>
+class ChunkedList {
+public:
+    template<class... Args>
+    T& emplace_back(Args&&... args) {
+        if (chunks_.empty() || chunks_.back()->size() == ChunkSize) {
+            auto chunk = std::make_unique<std::vector<T>>();
+            chunk->reserve(ChunkSize);
+            chunks_.push_back(std::move(chunk));
+        }
+        return chunks_.back()->emplace_back(std::forward<Args>(args)...);
+    }
+private:
+    std::vector<std::unique_ptr<std::vector<T>>> chunks_;
+};
 }
 
 struct ObjcRuntime::Impl {
@@ -294,10 +341,127 @@ struct ObjcRuntime::Impl {
         bool root_default{};
         bool dynamic{};
     };
+    // Flat sorted method array keyed by Method::selector. Avoids per-method
+    // std::map RB-tree nodes and MSVC's empty-map heap sentinel allocation
+    // while keeping lookups cache-local.
+    struct MethodTable {
+        std::vector<Method> entries;
+
+        using iterator = std::vector<Method>::iterator;
+        using const_iterator = std::vector<Method>::const_iterator;
+
+        iterator begin() noexcept { return entries.begin(); }
+        iterator end() noexcept { return entries.end(); }
+        const_iterator begin() const noexcept { return entries.begin(); }
+        const_iterator end() const noexcept { return entries.end(); }
+        std::size_t size() const noexcept { return entries.size(); }
+        bool empty() const noexcept { return entries.empty(); }
+        void reserve(std::size_t n) { entries.reserve(n); }
+
+        iterator lower_bound(Address sel) noexcept {
+            if (entries.size() <= 8) {
+                for (auto it = entries.begin(); it != entries.end(); ++it)
+                    if (it->selector >= sel) return it;
+                return entries.end();
+            }
+            return std::lower_bound(entries.begin(), entries.end(), sel,
+                [](const Method& m, Address key) { return m.selector < key; });
+        }
+        const_iterator lower_bound(Address sel) const noexcept {
+            if (entries.size() <= 8) {
+                for (auto it = entries.begin(); it != entries.end(); ++it)
+                    if (it->selector >= sel) return it;
+                return entries.end();
+            }
+            return std::lower_bound(entries.begin(), entries.end(), sel,
+                [](const Method& m, Address key) { return m.selector < key; });
+        }
+        iterator find(Address sel) noexcept {
+            auto it = lower_bound(sel);
+            return it != entries.end() && it->selector == sel ? it : entries.end();
+        }
+        const_iterator find(Address sel) const noexcept {
+            auto it = lower_bound(sel);
+            return it != entries.end() && it->selector == sel ? it : entries.end();
+        }
+        bool contains(Address sel) const noexcept { return find(sel) != entries.end(); }
+        Method& at(Address sel) {
+            auto it = find(sel);
+            if (it == entries.end()) throw std::out_of_range("Objective-C method not found");
+            return *it;
+        }
+        void insert_or_assign(const Method& m) {
+            auto it = lower_bound(m.selector);
+            if (it != entries.end() && it->selector == m.selector) *it = m;
+            else entries.insert(it, m);
+        }
+        void emplace(const Method& m) {
+            auto it = lower_bound(m.selector);
+            if (it == entries.end() || it->selector != m.selector) entries.insert(it, m);
+        }
+        void erase(Address sel) {
+            if (auto it = find(sel); it != entries.end()) entries.erase(it);
+        }
+        void append_unsorted(const Method& m) { entries.push_back(m); }
+        void sort_unique_last() {
+            if (entries.size() <= 1) return;
+            std::stable_sort(entries.begin(), entries.end(),
+                [](const Method& a, const Method& b) { return a.selector < b.selector; });
+            std::size_t out = 0;
+            for (std::size_t i = 0; i < entries.size(); ++i) {
+                if (i + 1 < entries.size() && entries[i].selector == entries[i + 1].selector) continue;
+                if (out != i) entries[out] = entries[i];
+                ++out;
+            }
+            entries.resize(out);
+        }
+        iterator rekey(iterator it, Address new_sel) noexcept {
+            it->selector = new_sel;
+            const Method moved = *it;
+            if (it != entries.begin() && new_sel < std::prev(it)->selector) {
+                auto dest = std::lower_bound(entries.begin(), it, new_sel,
+                    [](const Method& m, Address key) { return m.selector < key; });
+                std::move_backward(dest, it, std::next(it));
+                *dest = moved;
+                return dest;
+            }
+            if (std::next(it) != entries.end() && std::next(it)->selector < new_sel) {
+                auto dest = std::lower_bound(std::next(it), entries.end(), new_sel,
+                    [](const Method& m, Address key) { return m.selector < key; });
+                std::move(std::next(it), dest, it);
+                auto pos = std::prev(dest);
+                *pos = moved;
+                return pos;
+            }
+            return it;
+        }
+    };
     struct Class {
+        // Lazily allocated synchronization/continuation state for +initialize
+        // and Swift realization so metaclasses and untouched classes carry no
+        // mutex/condition_variable footprint.
+        struct InitState {
+            std::mutex initialize_mutex;
+            std::condition_variable initialize_changed;
+            std::thread::id owner;
+            std::thread::id swift_owner;
+            ThreadContext::PriorityScope* initializer_priority{}; // protected by initialize_mutex
+            std::unique_ptr<ActiveInitializer> guest_initializer;
+            std::exception_ptr initialize_error;
+            // Only the initializer's owner links and drains pending subclasses.
+            // Class records remain stable even on disposal (retired_classes).
+            Class* pending_children{};
+            Class* pending_sibling{};
+        };
+        enum class State : std::uint8_t { fresh, running, waiting_super, complete, failed };
         Address address{}, meta{}, name_address{}, module{};
         ProcessContext::RuntimeStorage storage;
         std::atomic<Address> super{};
+        // Swift class metadata (class_t data bits FAST_IS_SWIFT_*). A class
+        // with a Swift metadata initializer has no layout until that
+        // initializer publishes it through _objc_realizeClassFromSwift.
+        Address swift_initializer{};
+        std::atomic<Address> flags_address{};
         std::string name;
         std::atomic<std::uint32_t> size{16};
         std::uint32_t instance_start{};
@@ -314,18 +478,22 @@ struct ObjcRuntime::Impl {
         bool constructed{};     // Created with objc_allocateClassPair.
         bool disposable{};      // A guest-owned runtime pair, including a duplicate.
         bool generation_pending{}; // A provider can preinstall a class long before guest realization.
-        // Swift class metadata (class_t data bits FAST_IS_SWIFT_*). A class
-        // with a Swift metadata initializer has no layout until that
-        // initializer publishes it through _objc_realizeClassFromSwift.
         bool swift{};
-        Address swift_initializer{};
         std::atomic<bool> swift_pending{false};
-        std::thread::id swift_owner;
         bool forbids_associated_objects{};   // RO_FORBIDS_ASSOCIATED_OBJECTS (subclasses inherit it)
         bool custom_dealloc_initiation{};    // Inherited at final release, including by existing subclasses.
-        std::atomic<Address> flags_address{};
-        std::map<Address, Method> methods;
         bool has_dynamic_methods{};
+        bool cache_disabled{};
+        bool permits_packing{}; // cached along with the class hierarchy
+        std::atomic<State> state{State::fresh};
+        std::atomic<bool> initialized{}; // This class and its superclasses are ready for cached dispatch.
+        bool initializing() const noexcept {
+            const auto current = state.load(std::memory_order_acquire);
+            return current == State::running || current == State::waiting_super;
+        }
+        std::atomic<InitState*> init_state{nullptr};
+        std::unique_ptr<InitState> init_state_storage;
+        MethodTable methods;
         // A category can hide a method from dispatch while its Method remains
         // visible to reflection. Keep descriptors in order of replacement.
         std::vector<Address> shadowed_methods;
@@ -335,23 +503,9 @@ struct ObjcRuntime::Impl {
         std::vector<ObjcPropertyInfo> properties;
         std::vector<Address> protocols; // Canonical protocols adopted by this class itself.
         std::vector<std::string> native_protocols; // add_native_protocol names, matched when queried.
-        std::mutex initialize_mutex;
-        std::condition_variable initialize_changed;
-        enum class State { fresh, running, waiting_super, complete, failed } state{State::fresh};
-        bool initializing() const { return state == State::running || state == State::waiting_super; }
-        std::thread::id owner;
-        ThreadContext::PriorityScope* initializer_priority{}; // protected by initialize_mutex
-        std::unique_ptr<ActiveInitializer> guest_initializer;
-        std::exception_ptr initialize_error;
-        // Only the initializer's owner links and drains pending subclasses.
-        // Class records remain stable even on disposal (retired_classes).
-        Class* pending_children{};
-        Class* pending_sibling{};
-        std::atomic<bool> initialized{}; // This class and its superclasses are ready for cached dispatch.
         // Method cache published at address + 16 (runtime lock).
         Address cache_buckets{};
         std::uint32_t cache_mask{}, cache_occupied{};
-        bool cache_disabled{};
         // (generation << 2) | 1 for the root implementations, | 2 for overrides.
         std::atomic<std::uint64_t> default_rr{0}, default_alloc{0}, default_core{0};
         std::atomic<std::uint64_t> missing_weak_notification{0};
@@ -367,7 +521,6 @@ struct ObjcRuntime::Impl {
         struct Constructor { Address implementation, superclass; };
         std::vector<Constructor> constructors;
         std::vector<Address> destructors;
-        bool permits_packing{}; // cached along with the class hierarchy
         std::uint64_t hooks_generation{};
         // (generation << 3) | (permits_packing << 2) | (has_ctors << 1) | has_dtors
         std::atomic<std::uint64_t> hooks_summary{0};
@@ -431,18 +584,20 @@ struct ObjcRuntime::Impl {
     ProcessContext& process;
     const bool packed_capable, packed_instances;
     std::recursive_mutex mutex;
+    std::mutex init_alloc_mutex;
     std::condition_variable_any image_changed;
-    std::map<Address, std::thread::id> resolving_classrefs;
+    hash_map<Address, std::thread::id, address_hash> resolving_classrefs;
     // Selector names are looked up on every sel_registerName/@selector fixup;
     // `names` stays ordered (objc_copyClassList enumerates it).
-    string_hash_map<Address> selectors;
+    StringPool selector_pool;
+    string_view_hash_map<Address> selectors;
     std::map<std::string, Address, std::less<>> names;
     // Future class storage belongs to this process even when its defining
     // image unloads. Only a completed class enters names or the class table.
     static constexpr std::uint32_t rw_future = 1U << 30;
     struct FutureClass { Address address, data, name_address; };
     std::map<std::string, FutureClass, std::less<>> future_classes;
-    std::map<Address, Address> future_remaps; // static address -> realized class, owned by the image
+    hash_map<Address, Address, address_hash> future_remaps; // static address -> realized class, owned by the image
     // Only names defined more than once need a queue. Image identifiers
     // and class addresses need not follow registration order.
     std::map<std::string, std::vector<Address>, std::less<>> duplicate_names;
@@ -450,9 +605,9 @@ struct ObjcRuntime::Impl {
     // Classes (and their metaclasses) ignored because their superclass is a
     // missing weak-linked class, as objc4's missingWeakSuperclass: they are
     // never realized and every class reference to them reads nil.
-    std::set<Address> ignored_classes;
+    hash_set<Address, address_hash> ignored_classes;
     hash_set<Address, address_hash> selector_addresses;
-    std::map<Address, std::shared_ptr<Class>> classes;
+    hash_map<Address, std::shared_ptr<Class>, address_hash> classes;
     std::map<Address, Image> images;
     // Recorded after image binding, before +load or C constructors. The
     // baseline describes the metadata the fresh child can rebuild itself.
@@ -494,21 +649,22 @@ struct ObjcRuntime::Impl {
     // usual, but the nested +load methods wait for the caller to return.
     std::map<std::thread::id, std::vector<Address>> load_queues;
     hash_map<Address, Address, address_hash> method_owners;
-    std::map<Address, ObjcIvarInfo> ivar_records;
-    std::map<Address, std::size_t> extra_ivar_owners;
+    hash_map<Address, ObjcIvarInfo, address_hash> ivar_records;
+    hash_map<Address, std::size_t, address_hash> extra_ivar_owners;
     // objc_duplicateClass shares property_t records with its source. Retiring
     // either class must leave the other class's descriptors usable.
-    std::unordered_map<Address, std::size_t> property_records;
+    hash_map<Address, std::size_t, address_hash> property_records;
     // Keep an objc_property_t stable even when its original property_t lives
     // in read-only image data or is shared by a duplicate class.
-    std::unordered_map<Address, Address> replaced_attributes;
-    std::map<Address, std::shared_ptr<Protocol>> protocols;
+    hash_map<Address, Address, address_hash> replaced_attributes;
+    hash_map<Address, std::shared_ptr<Protocol>, address_hash> protocols;
     std::map<std::string, Address, std::less<>> protocol_names;
-    std::set<Address> constructing_protocols;   // objc_allocateProtocol'd, not yet registered
+    hash_set<Address, address_hash> constructing_protocols;   // objc_allocateProtocol'd, not yet registered
     struct ImageCallback { Address function; bool with_sections; };
     std::vector<ImageCallback> load_image_functions; // both APIs in registration order
-    string_hash_map<Address> type_strings;
-    std::map<Address, Address> protocol_aliases; // Every known protocol_t, canonical ones included.
+    StringPool type_string_pool;
+    string_view_hash_map<Address> type_strings;
+    hash_map<Address, Address, address_hash> protocol_aliases; // Every known protocol_t, canonical ones included.
     Address protocol_class{}, mutation_handler{};
     Address send{}, send_super{}, send_super2{}, nil{}, cleanup{};
     std::atomic<bool> has_custom_dealloc_initiation{};
@@ -527,7 +683,11 @@ struct ObjcRuntime::Impl {
     // through protocol_marker) and the host handlers of native IMPs.
     AddressMap<Class> class_table;
     AddressMap<const transmute::GuestCallHandler> handler_table;
-    std::vector<std::shared_ptr<const transmute::GuestCallHandler>> handlers;
+    ChunkedList<transmute::GuestCallHandler, 128> handlers;
+    std::vector<Address> direct_imps;
+    const bool trace_or_delay_calls =
+        host::process::environment("ALCHEMY_TRACE_CALLS").has_value() ||
+        host::process::environment("ALCHEMY_DEBUG_CALL_DELAY").has_value();
     std::vector<std::shared_ptr<Class>> retired_classes; // Removed classes stay alive for lock-free readers.
     std::shared_ptr<Class> protocol_marker = std::make_shared<Class>();
     // Classes with a published cache, and replaced bucket arrays. Bucket
@@ -629,7 +789,7 @@ struct ObjcRuntime::Impl {
     WeakNodes<decltype(weak_targets)> target_nodes;
     WeakNodes<decltype(weak_referrers)> referrer_nodes;
     std::mutex monitor_mutex;
-    std::unordered_map<Address, std::shared_ptr<Monitor>> monitors;
+    hash_map<Address, std::shared_ptr<Monitor>, address_hash> monitors;
     // Hooks the Swift runtime installs (objc_setHook_*); guest functions.
     std::atomic<Address> get_class_hook{0}, image_name_hook{0}, lazy_namer_hook{0};
     // Both hook publication and updates to the guest debugger word use mutex.
@@ -680,7 +840,7 @@ struct ObjcRuntime::Impl {
     // Diagnostics: the message probe (ALCHEMY_PROBE_MISSING=zero) and the
     // class dump (ALCHEMY_DUMP_OBJC=<file>).
     std::atomic<bool> probe_messages{ProcessContext::probe_mode() == ProcessContext::ProbeMode::zero};
-    std::set<std::string, std::less<>> probed_set; // runtime lock
+    string_hash_set probed_set; // runtime lock
     std::vector<std::string> probed_order;          // runtime lock
     const std::string dump_path = host_environment("ALCHEMY_DUMP_OBJC");
     std::atomic<bool> dumped_first{false};
@@ -715,18 +875,42 @@ struct ObjcRuntime::Impl {
         arena.cursor = cursor + size;
         return cursor;
     }
-    Address string(const std::string& value) {
+    Class::InitState& ensure_init_state(Class& value) {
+        if (auto* existing = value.init_state.load(std::memory_order_acquire)) return *existing;
+        std::lock_guard lock(init_alloc_mutex);
+        if (auto* existing = value.init_state.load(std::memory_order_relaxed)) return *existing;
+        value.init_state_storage = std::make_unique<Class::InitState>();
+        auto* created = value.init_state_storage.get();
+        value.init_state.store(created, std::memory_order_release);
+        return *created;
+    }
+    Address string(std::string_view value) {
         const auto result = arena_allocate(value.size() + 1);
-        process.main_engine().write_bytes(result, {reinterpret_cast<const std::uint8_t*>(value.c_str()), value.size() + 1});
+        auto& memory = process.main_engine();
+        if (!value.empty()) memory.write_bytes(result, {reinterpret_cast<const std::uint8_t*>(value.data()), value.size()});
+        constexpr std::uint8_t zero = 0;
+        memory.write_bytes(result + value.size(), {&zero, 1});
         return result;
     }
     Address selector(std::string_view name) {
         if (name.empty() || name.size() > 65535) throw std::runtime_error("invalid Objective-C selector");
         std::lock_guard lock(mutex);
         if (const auto found = selectors.find(name); found != selectors.end()) return found->second;
-        std::string owned(name);
-        const auto result = string(owned);
-        selectors.emplace(std::move(owned), result);
+        const auto interned = selector_pool.intern(name);
+        const auto result = string(interned);
+        selectors.emplace(interned, result);
+        selector_addresses.insert(result);
+        return result;
+    }
+    // Reuse a mapped read-only __TEXT,__objc_methname address for non-bundle images
+    // instead of duplicating the selector spelling into the guest arena.
+    Address selector_or_reuse(std::string_view name, Address guest_address) {
+        if (name.empty() || name.size() > 65535) throw std::runtime_error("invalid Objective-C selector");
+        std::lock_guard lock(mutex);
+        if (const auto found = selectors.find(name); found != selectors.end()) return found->second;
+        const auto interned = selector_pool.intern(name);
+        const auto result = (guest_address && !selector_addresses.contains(guest_address)) ? guest_address : string(interned);
+        selectors.emplace(interned, result);
         selector_addresses.insert(result);
         return result;
     }
@@ -759,7 +943,7 @@ struct ObjcRuntime::Impl {
     }
     void forget_property(Address address) {
         const auto it = property_records.find(address);
-        if (it != property_records.end() && --it->second == 0) {
+        if (it != property_records.end() && --mapped(it) == 0) {
             replaced_attributes.erase(address);
             property_records.erase(it);
         }
@@ -970,7 +1154,7 @@ struct ObjcRuntime::Impl {
                 if (borrowers->second.empty()) metaclass_borrowers.erase(borrowers);
             }
         }
-        for (const auto& entry : value.methods) method_owners.erase(entry.second.descriptor);
+        for (const auto& entry : value.methods) method_owners.erase(entry.descriptor);
         for (const auto descriptor : value.shadowed_methods) method_owners.erase(descriptor);
         class_versions.erase(address);
         for (const bool weak : {false, true}) ivar_layouts.erase({address, weak});
@@ -978,7 +1162,7 @@ struct ObjcRuntime::Impl {
         while (it != ivar_descriptors.end() && it->first.first == address) {
             const auto extra = extra_ivar_owners.find(it->second);
             if (extra == extra_ivar_owners.end()) ivar_records.erase(it->second);
-            else if (!--extra->second) extra_ivar_owners.erase(extra);
+            else if (!--mapped(extra)) extra_ivar_owners.erase(extra);
             it = ivar_descriptors.erase(it);
         }
         if (tags.enabled) {
@@ -1081,10 +1265,11 @@ struct ObjcRuntime::Impl {
         std::lock_guard lock(mutex);
         return hierarchy_conforms(address, canonical_protocol(proto));
     }
-    Address type_string(const std::string& value) {
+    Address type_string(std::string_view value) {
         if (const auto found = type_strings.find(value); found != type_strings.end()) return found->second;
         note_fork_mutation();
-        return type_strings.emplace(value, string(value)).first->second;
+        const auto interned = type_string_pool.intern(value);
+        return type_strings.emplace(interned, string(interned)).first->second;
     }
     // Returns a malloc-owned array the guest releases with free(), as libobjc does.
     Address copy_words(const std::vector<Address>& values, Address count_out, transmute::GuestMemory& memory) {
@@ -1275,23 +1460,19 @@ struct ObjcRuntime::Impl {
     auto find_method(Class& owner, Address sel) {
         auto& table = owner.methods;
         auto found = table.find(sel);
-        if (!owner.has_dynamic_methods || (found != table.end() && !found->second.dynamic)) return found;
+        if (!owner.has_dynamic_methods || (found != table.end() && !found->dynamic)) return found;
         const auto& memory = static_cast<const transmute::GuestMemory&>(process.calling_engine());
         if (found != table.end()) {
-            const auto current = memory.read64(found->second.descriptor);
+            const auto current = memory.read64(found->descriptor);
             if (current == sel) return found;
             if (selector_addresses.contains(current) && !table.contains(current)) {
-                auto node = table.extract(found);
-                node.key() = node.mapped().selector = current;
-                table.insert(std::move(node));
+                static_cast<void>(table.rekey(found, current));
             } else return table.end();
         }
         if (!selector_addresses.contains(sel)) return table.end();
         for (auto it = table.begin(); it != table.end(); ++it) {
-            if (!it->second.dynamic || memory.read64(it->second.descriptor) != sel) continue;
-            auto node = table.extract(it);
-            node.key() = node.mapped().selector = sel;
-            return table.insert(std::move(node)).position;
+            if (!it->dynamic || memory.read64(it->descriptor) != sel) continue;
+            return table.rekey(it, sel);
         }
         return table.end();
     }
@@ -1309,7 +1490,7 @@ struct ObjcRuntime::Impl {
             if (depth > 4096) throw std::runtime_error("cyclic Objective-C inheritance");
             const auto value = cls(start);
             if (!own) check_superclass(*value);
-            if (const auto found = find_method(*value, sel); found != value->methods.end()) return found->second;
+            if (const auto found = find_method(*value, sel); found != value->methods.end()) return *found;
             // Guest edits to a writable Method's selector can introduce a
             // match without a runtime mutation or a generation change.
             if (value->has_dynamic_methods) missing = nullptr;
@@ -1632,7 +1813,7 @@ struct ObjcRuntime::Impl {
     // Both sides derive all destinations locally. Never use a snapshot
     // address as an allocation request or as an unchecked write target.
     bool place_fork_method(ForkState::AddedMethod& entry, Address& cursor,
-                           const string_hash_map<Address>& encodings) const {
+                           const string_view_hash_map<Address>& encodings) const {
         if (entry.encoding.size() > ForkState::max_encoding || entry.encoding.find('\0') != std::string::npos) return false;
         entry.descriptor = cursor;
         cursor += 24;
@@ -1644,13 +1825,14 @@ struct ObjcRuntime::Impl {
         return cursor <= fork_layout->method_base + arena_chunk;
     }
     void publish_fork_method(Class& owner, const ForkState::AddedMethod& entry) {
-        if (type_strings.emplace(entry.encoding, entry.types).second) {
+        if (!type_strings.contains(entry.encoding)) {
+            type_strings.emplace(type_string_pool.intern(entry.encoding), entry.types);
             process.main_engine().write_bytes(entry.types,
                 {reinterpret_cast<const std::uint8_t*>(entry.encoding.c_str()), entry.encoding.size() + 1});
         }
         Method value{entry.descriptor, entry.selector, entry.implementation, entry.types, false, true};
         write_method(value);
-        owner.methods.emplace(value.selector, value);
+        owner.methods.emplace(value);
         owner.has_dynamic_methods = true;
         method_owners[value.descriptor] = owner.address;
         fork_layout->methods.push_back(entry);
@@ -1662,9 +1844,9 @@ struct ObjcRuntime::Impl {
             if (owner == classes.end() || !fork_method_target(*owner->second, entry.selector, entry.implementation))
                 return refuse("added method no longer targets static guest code");
             const auto found = owner->second->methods.find(entry.selector);
-            if (found == owner->second->methods.end() || !found->second.dynamic ||
-                found->second.descriptor != entry.descriptor || found->second.implementation != entry.implementation ||
-                found->second.types != entry.types) return refuse("added method registration changed");
+            if (found == owner->second->methods.end() || !found->dynamic ||
+                found->descriptor != entry.descriptor || found->implementation != entry.implementation ||
+                found->types != entry.types) return refuse("added method registration changed");
             // Guest code can edit a published Method directly, bypassing
             // method_setImplementation and the mutation flag.
             if (memory.read64(entry.descriptor) != entry.selector || memory.read64(entry.descriptor + 8) != entry.types ||
@@ -2018,21 +2200,38 @@ struct ObjcRuntime::Impl {
     }
     Address add_native(Address address, std::string name, transmute::GuestCallHandler handler, bool class_method, std::string types = "@@:") {
         if (!handler) throw std::runtime_error("Objective-C native method has no handler");
-        auto shared = std::make_shared<const transmute::GuestCallHandler>(std::move(handler));
-        constexpr std::string_view prefix = "___alchemy_objc_method_";
-        std::string symbol;
-        symbol.reserve(prefix.size() + 21 + name.size()); // decimal uint64 + '_'
-        symbol.append(prefix).append(std::to_string(address)).append(1, '_').append(name);
-        const auto imp = process.install_function(std::move(symbol),
-            [shared](transmute::CpuState& state, transmute::GuestMemory& memory) { (*shared)(state, memory); }, objc_library);
+        const bool slow_register = process.child_launch || trace_or_delay_calls || name == "loadAppleScriptObjectiveCScripts";
+        const transmute::GuestCallHandler* stored{};
+        Address imp{};
+        if (slow_register) {
+            {
+                std::lock_guard lock(mutex);
+                stored = &handlers.emplace_back(std::move(handler));
+            }
+            constexpr std::string_view prefix = "___alchemy_objc_method_";
+            std::string symbol;
+            symbol.reserve(prefix.size() + 21 + name.size()); // decimal uint64 + '_'
+            symbol.append(prefix).append(std::to_string(address)).append(1, '_').append(name);
+            imp = process.install_function(std::move(symbol),
+                [stored](transmute::CpuState& state, transmute::GuestMemory& memory) { (*stored)(state, memory); }, objc_library);
+        }
         std::unique_lock lock(mutex);
+        if (!slow_register) {
+            stored = &handlers.emplace_back(std::move(handler));
+            imp = process.main_engine().register_guest_call(
+                [stored](transmute::CpuState& state, transmute::GuestMemory& memory) {
+                    if (auto* guard = ProcessContext::fork_child_guard())
+                        guard->check_call(objc_library, "___alchemy_objc_method");
+                    (*stored)(state, memory);
+                });
+            direct_imps.push_back(imp);
+        }
         const bool report = print_custom && class_record(address).initialized.load(std::memory_order_acquire);
         const auto record = make_method(name, imp, type_string(types));
         if (perf::enabled()) perf::name_address(imp, std::string(class_method ? "+[" : "-[") + cls(address)->name + " " + name + "]");
-        handlers.push_back(shared);
-        handler_table.insert(imp, shared.get());
+        handler_table.insert(imp, stored);
         if (class_method) address = cls(address)->meta;
-        cls(address)->methods[record.selector] = record;
+        cls(address)->methods.insert_or_assign(record);
         method_owners[record.descriptor] = address;
         flush_caches();
         lock.unlock();
@@ -2154,35 +2353,39 @@ struct ObjcRuntime::Impl {
         else static_cast<void>(invoke_imp(implementation, {receiver, sel}));
     }
     void finish_initialization(Class& value, Class* unfinished_super, std::exception_ptr failure = {}) {
+        auto& value_init = ensure_init_state(value);
         if (unfinished_super && !failure) {
             // The owner can message this subclass recursively. Other threads
             // must still pass through the unfinished ancestor and donate there.
-            std::lock_guard lock(value.initialize_mutex);
-            value.initializer_priority = nullptr; // this callback's scope is about to unwind
-            value.state = Class::State::waiting_super;
-            value.pending_sibling = std::exchange(unfinished_super->pending_children, &value);
+            auto& super_init = ensure_init_state(*unfinished_super);
+            std::lock_guard lock(value_init.initialize_mutex);
+            value_init.initializer_priority = nullptr; // this callback's scope is about to unwind
+            value.state.store(Class::State::waiting_super, std::memory_order_release);
+            value_init.pending_sibling = std::exchange(super_init.pending_children, &value);
             return;
         }
-        const bool nested = value.pending_children != nullptr;
+        const bool nested = value_init.pending_children != nullptr;
         // Flatten each sibling list onto the remaining work, superclass
         // first. Completion must not allocate or retain a child's stack frame.
         for (auto* current = &value; current;) {
-            auto* next = std::exchange(current->pending_sibling, nullptr);
-            for (auto* child = std::exchange(current->pending_children, nullptr); child;) {
-                auto* sibling = child->pending_sibling;
-                child->pending_sibling = next;
+            auto& cur_init = ensure_init_state(*current);
+            auto* next = std::exchange(cur_init.pending_sibling, nullptr);
+            for (auto* child = std::exchange(cur_init.pending_children, nullptr); child;) {
+                auto& child_init = ensure_init_state(*child);
+                auto* sibling = child_init.pending_sibling;
+                child_init.pending_sibling = next;
                 next = child;
                 child = sibling;
             }
             {
-                std::lock_guard lock(current->initialize_mutex);
-                current->initializer_priority = nullptr;
-                current->owner = {};
-                current->initialize_error = failure;
-                current->state = failure ? Class::State::failed : Class::State::complete;
+                std::lock_guard lock(cur_init.initialize_mutex);
+                cur_init.initializer_priority = nullptr;
+                cur_init.owner = {};
+                cur_init.initialize_error = failure;
+                current->state.store(failure ? Class::State::failed : Class::State::complete, std::memory_order_release);
                 if (!failure) current->initialized.store(true, std::memory_order_release);
             }
-            current->initialize_changed.notify_all();
+            cur_init.initialize_changed.notify_all();
             current = next;
         }
         if (!failure && print_custom) report_custom_methods(nested ? nullptr : &value);
@@ -2215,8 +2418,8 @@ struct ObjcRuntime::Impl {
         if (value.metaclass || (value.super && !class_record(value.super).initialized.load(std::memory_order_acquire))) return 0;
         const auto& meta = class_record(value.meta);
         const auto entry = meta.methods.find(sel_initialize);
-        if (entry == meta.methods.end() || entry->second.dynamic) return 0;
-        const auto& declared = entry->second;
+        if (entry == meta.methods.end() || entry->dynamic) return 0;
+        const auto& declared = *entry;
         const auto& memory = process.main_engine();
         if (!fork_method_target(value, sel_initialize, declared.implementation) ||
             memory.read64(value.address) != value.meta || memory.read64(value.address + 8) != value.super ||
@@ -2240,16 +2443,17 @@ struct ObjcRuntime::Impl {
     }
     void activate_initializer(Class& value, const std::shared_ptr<ThreadContext>& thread,
                               ForkState::Initializer saved, bool restoring = false) {
+        auto& st = ensure_init_state(value);
         auto active = std::make_unique<ActiveInitializer>(saved, thread);
         if (!restoring) thread->engine->write64(initializer_entries(*thread), value.meta);
         if (thread->engine == &process.main_engine()) main_initializer = &value;
         thread->objc_guest_initializer = value.address;
         thread->objc_initializing_array = initializer_entries(*thread);
         thread->objc_initializing_depth = 1;
-        value.initializer_priority = &active->priority;
-        value.owner = active->host;
-        value.guest_initializer = std::move(active);
-        value.state = Class::State::running;
+        st.initializer_priority = &active->priority;
+        st.owner = active->host;
+        st.guest_initializer = std::move(active);
+        value.state.store(Class::State::running, std::memory_order_release);
     }
     template<class Engine>
     bool outer_guest_run(Engine& engine) const {
@@ -2281,8 +2485,9 @@ struct ObjcRuntime::Impl {
         if (found == classes.end() || found->second.get() != target || !will_initialize.empty() ||
             fork_runtime_changed || !process.can_fork_static_objc() || !eligible_thread()) return false;
         auto& value = *found->second;
-        std::lock_guard guard(value.initialize_mutex);
-        if (value.state != Class::State::fresh) return false;
+        auto& st = ensure_init_state(value);
+        std::lock_guard guard(st.initialize_mutex);
+        if (value.state.load(std::memory_order_acquire) != Class::State::fresh) return false;
         const auto imp = initializer_imp(value);
         if (!imp || !initializer_frame(*thread->engine, s.sp, value.address)) return false;
         if (!memory.read64(thread->pthread_storage + ThreadContext::objc_key * 8)) thread->bind_objc_storage(memory);
@@ -2298,7 +2503,7 @@ struct ObjcRuntime::Impl {
     std::exception_ptr close_guest_initializer(Class& value, std::exception_ptr failure) {
         // Keep the donation target alive until finish_initialization
         // clears it under the class lock and wakes any waiting callers.
-        auto active = std::move(value.guest_initializer);
+        auto active = std::move(ensure_init_state(value).guest_initializer);
         auto& thread = *active->thread;
         if (thread.engine == &process.main_engine()) main_initializer = nullptr;
         thread.objc_guest_initializer = 0;
@@ -2312,7 +2517,8 @@ struct ObjcRuntime::Impl {
     void finish_guest_initializer(const transmute::CpuState& s, transmute::GuestMemory& memory) {
         const auto thread = process.current_thread();
         auto* value = class_table.find(thread->objc_guest_initializer);
-        auto* active = value ? value->guest_initializer.get() : nullptr;
+        auto* st = value ? value->init_state.load(std::memory_order_acquire) : nullptr;
+        auto* active = st ? st->guest_initializer.get() : nullptr;
         if (thread->engine != &memory || !thread->in_guest_initializer() || !active || active->thread != thread || active->finishing ||
             active->host != std::this_thread::get_id() || s.sp != active->saved.frame ||
             s.x[30] != fork_layout->initializer_stub_address + 16 || thread->priority_scope != &active->priority)
@@ -2327,7 +2533,8 @@ struct ObjcRuntime::Impl {
         if (const auto error = close_guest_initializer(*value, failure)) std::rethrow_exception(error);
     }
     void abandon_initializer(Class* value) noexcept {
-        if (!value || !value->guest_initializer || value->guest_initializer->finishing) return;
+        auto* st = value ? value->init_state.load(std::memory_order_acquire) : nullptr;
+        if (!st || !st->guest_initializer || st->guest_initializer->finishing) return;
         // Called only by the owner after unwinding. Leave the autorelease
         // pool for normal cleanup, never call a guest IMP here.
         try {
@@ -2343,22 +2550,23 @@ struct ObjcRuntime::Impl {
     bool valid_guest_initializer(const ForkState::Initializer& saved, const Class& value,
                                  const ThreadContext& thread) const {
         const auto& memory = *thread.engine;
+        const auto* st = value.init_state.load(std::memory_order_acquire);
         return fork_layout->initializer_stub_address && process.can_fork_static_objc() &&
             !thread.exiting_process && thread.objc_exception_handlers.empty() &&
             thread.unpooled_autoreleases.empty() && !thread.autorelease_pools.empty() &&
             thread.autorelease_pools.back().token == saved.pool && saved.pool &&
             std::all_of(thread.autorelease_pools.begin(), thread.autorelease_pools.end(),
                 [](const auto& pool) { return pool.objects.empty(); }) &&
-            !value.initialized && !value.pending_children && !value.pending_sibling &&
+            !value.initialized && (!st || (!st->pending_children && !st->pending_sibling)) &&
             saved.implementation && saved.implementation == initializer_imp(value) &&
             initializer_frame(memory, saved.frame, value.address) && memory.read64(saved.frame + 216) == send + dispatcher_resume &&
             initializer_storage(thread, memory, value.meta);
     }
     // Called with this class locked. A discarded peer must be a real,
     // parked member of the checked roster before inspecting its engine.
-    bool capture_guest_initializer(const Class& value, ForkState& state, ForkRefusal refuse,
+    bool capture_guest_initializer(const Class& value, const Class::InitState& st, ForkState& state, ForkRefusal refuse,
                                    std::span<const std::uint64_t> parked) const {
-        const auto& active = *value.guest_initializer;
+        const auto& active = *st.guest_initializer;
         const auto& thread = *active.thread;
         const bool caller = thread.engine == &process.main_engine();
         if (parked.empty() ? (!caller || process.threads_seen() != 1)
@@ -2369,9 +2577,9 @@ struct ObjcRuntime::Impl {
         if (!thread.in_guest_initializer() || thread.priority_scope != &active.priority ||
             thread.objc_guest_initializer != value.address || active.saved.owner != value.address ||
             thread.objc_initializing_array != initializer_entries(thread) ||
-            value.state != Class::State::running || value.owner != active.host ||
+            value.state.load(std::memory_order_acquire) != Class::State::running || st.owner != active.host ||
             caller != (active.host == std::this_thread::get_id()) || caller != (main_initializer == &value) ||
-            value.initializer_priority != &active.priority) return refuse("initializer owner or nesting changed");
+            st.initializer_priority != &active.priority) return refuse("initializer owner or nesting changed");
         if (!valid_guest_initializer(active.saved, value, thread)) return refuse("invalid guest initializer continuation");
         if (caller) state.initializer = active.saved;
         return true;
@@ -2383,8 +2591,9 @@ struct ObjcRuntime::Impl {
             process.threads_seen() != 1 || thread->objc_initializing_depth || thread->objc_initializing_array)
             throw std::runtime_error("invalid Objective-C initializer owner at fork");
         auto& value = *owner->second;
-        std::lock_guard guard(value.initialize_mutex);
-        if (value.state != Class::State::fresh || !valid_guest_initializer(saved, value, *thread))
+        auto& st = ensure_init_state(value);
+        std::lock_guard guard(st.initialize_mutex);
+        if (value.state.load(std::memory_order_acquire) != Class::State::fresh || !valid_guest_initializer(saved, value, *thread))
             throw std::runtime_error("invalid Objective-C initializer frame at fork");
         activate_initializer(value, thread, saved, true);
     }
@@ -2423,27 +2632,29 @@ struct ObjcRuntime::Impl {
         const auto thread = process.current_thread();
         ThreadContext::PriorityScope priority(*thread);
         decltype(will_initialize) observers;
+        auto& st = ensure_init_state(value);
         {
             std::unique_lock registration(will_initialize_mutex);
-            std::unique_lock lock(value.initialize_mutex);
-            if (value.state != Class::State::fresh) {
+            std::unique_lock lock(st.initialize_mutex);
+            if (value.state.load(std::memory_order_acquire) != Class::State::fresh) {
                 registration.unlock();
                 if (value.initializing()) {
-                    if (value.owner == std::this_thread::get_id()) return &value;
+                    if (st.owner == std::this_thread::get_id()) return &value;
                     // A higher-priority caller cannot make progress until this
                     // +initialize returns. Scope the donation to this class,
                     // including when its owner initializes another class inside.
-                    if (value.initializer_priority) value.initializer_priority->donate(thread->effective_priority());
-                    value.initialize_changed.wait(lock, [&] { return !value.initializing(); });
+                    if (st.initializer_priority) st.initializer_priority->donate(thread->effective_priority());
+                    st.initialize_changed.wait(lock, [&] { return !value.initializing(); });
                 }
-                if (value.state == Class::State::failed) std::rethrow_exception(value.initialize_error);
+                if (value.state.load(std::memory_order_acquire) == Class::State::failed) std::rethrow_exception(st.initialize_error);
                 return nullptr;
             }
             // A later registration sees this class running and replays it
             // directly. Only earlier observers belong to this snapshot.
             observers = will_initialize;
-            value.initializer_priority = &priority;
-            value.state = Class::State::running; value.owner = std::this_thread::get_id();
+            st.initializer_priority = &priority;
+            value.state.store(Class::State::running, std::memory_order_release);
+            st.owner = std::this_thread::get_id();
         }
         try {
             if (multithreaded_child && value.module) check_fork_child_initializer(value);
@@ -2652,16 +2863,20 @@ struct ObjcRuntime::Impl {
         out << "{\"classes\":[";
         bool first = true;
         std::size_t native_count{};
-        for (const auto& [address, value] : classes) {
+        std::vector<std::pair<Address, const Class*>> ordered_classes;
+        ordered_classes.reserve(classes.size());
+        for (const auto& [address, value] : classes) ordered_classes.emplace_back(address, value.get());
+        std::sort(ordered_classes.begin(), ordered_classes.end());
+        for (const auto& [address, value] : ordered_classes) {
             if (value->metaclass || value->protocol_marker) continue;
             native_count += value->native;
             std::array<std::vector<std::string>, 4> lists; // instance, class, guest_instance, guest_class
             for (const bool meta : {false, true}) {
                 const auto owner = classes.find(meta ? value->meta : address);
                 if (owner == classes.end()) continue;
-                for (const auto& [selector_address, method] : owner->second->methods) {
+                for (const auto& method : owner->second->methods) {
                     std::string selector_name;
-                    try { selector_name = text(process.main_engine(), selector_address); } catch (const std::exception&) { continue; }
+                    try { selector_name = text(process.main_engine(), method.selector); } catch (const std::exception&) { continue; }
                     const bool host = handler_table.find(method.implementation) != nullptr;
                     lists[(host ? 0 : 2) + (meta ? 1 : 0)].push_back(std::move(selector_name));
                 }
@@ -3440,23 +3655,24 @@ struct ObjcRuntime::Impl {
     // _objc_realizeClassFromSwift, which publishes it.
     void realize_swift(Class& value) {
         if (!value.swift_pending.load(std::memory_order_acquire)) return;
+        auto& st = ensure_init_state(value);
         {
-            std::unique_lock lock(value.initialize_mutex);
-            while (value.swift_owner != std::thread::id{}) {
-                if (value.swift_owner == std::this_thread::get_id()) return;
-                value.initialize_changed.wait(lock);
+            std::unique_lock lock(st.initialize_mutex);
+            while (st.swift_owner != std::thread::id{}) {
+                if (st.swift_owner == std::this_thread::get_id()) return;
+                st.initialize_changed.wait(lock);
             }
             if (!value.swift_pending.load(std::memory_order_acquire)) return;
-            value.swift_owner = std::this_thread::get_id();
+            st.swift_owner = std::this_thread::get_id();
         }
         struct Finish {
-            Class& value;
+            Class::InitState& st;
             ~Finish() {
-                std::lock_guard lock(value.initialize_mutex);
-                value.swift_owner = {};
-                value.initialize_changed.notify_all();
+                std::lock_guard lock(st.initialize_mutex);
+                st.swift_owner = {};
+                st.initialize_changed.notify_all();
             }
-        } finish{value};
+        } finish{st};
         static_cast<void>(invoke_imp(value.swift_initializer, {value.address, 0}));
         if (value.swift_pending.load(std::memory_order_acquire)) publish_swift_layout(value.address);
     }
@@ -3834,10 +4050,12 @@ struct ObjcRuntime::Impl {
             value->swift_pending = source.swift_initializer != 0;
             value->forbids_associated_objects = source.forbids_associated_objects;
             value->flags_address = source.flags_address;
+            value->methods.reserve(source.methods.size());
             for (const auto& method : source.methods) {
                 auto entry = make_method(method, &source);
-                value->methods[entry.selector] = entry; method_owners[entry.descriptor] = value->address;
+                value->methods.append_unsorted(entry); method_owners[entry.descriptor] = value->address;
             }
+            value->methods.sort_unique_last();
             return value;
         };
         auto value = make(info);
@@ -3953,7 +4171,7 @@ struct ObjcRuntime::Impl {
                 const auto previous = method(owner->address, entry.selector, true);
                 image.replaced.push_back({owner->address, entry.selector, previous, entry.descriptor});
                 if (previous) owner->shadowed_methods.push_back(previous->descriptor);
-                owner->methods[entry.selector] = entry;
+                owner->methods.insert_or_assign(entry);
                 method_owners[entry.descriptor] = owner->address;
             }
             owner->properties.insert(owner->properties.begin(), properties.begin(), properties.end());
@@ -4240,7 +4458,7 @@ struct ObjcRuntime::Impl {
                 std::lock_guard lock(mutex);
                 const auto owner = cls(s.x[0]);
                 values.reserve(owner->methods.size() + owner->shadowed_methods.size());
-                for (const auto& [sel, entry] : owner->methods) values.push_back(entry.descriptor);
+                for (const auto& entry : owner->methods) values.push_back(entry.descriptor);
                 values.insert(values.end(), owner->shadowed_methods.rbegin(), owner->shadowed_methods.rend());
             }
             s.x[0] = copy_words(values, s.x[1], m);
@@ -4296,9 +4514,9 @@ struct ObjcRuntime::Impl {
     }
     // Runtime API state: class_setVersion's versions, layouts set before registration, and the
     // guest copies of image names class_getImageName returns (runtime lock).
-    std::map<Address, std::int32_t> class_versions;
+    hash_map<Address, std::int32_t, address_hash> class_versions;
     std::map<std::pair<Address, bool>, Address> ivar_layouts;
-    std::map<Address, Address> image_names;
+    hash_map<Address, Address, address_hash> image_names;
     Address image_name(Address module) {
         {
             std::lock_guard lock(mutex);
@@ -4469,7 +4687,7 @@ struct ObjcRuntime::Impl {
     // LLVM runtime's, found as dlsym(RTLD_DEFAULT) finds it (provider resolution sees provider
     // exports only). Found addresses are kept.
     std::mutex cxx_mutex;
-    std::unordered_map<std::string, Address> cxx_found;
+    string_hash_map<Address> cxx_found;
     Address cxx_runtime(std::string_view name) {
         const ProcessContext::RuntimeLookup lookup;   // internal probe must never bind a probe stub
         for (const auto library : {std::string_view("/usr/lib/libc++abi.dylib"), std::string_view("/usr/lib/libc++.1.dylib"),
@@ -4477,7 +4695,7 @@ struct ObjcRuntime::Impl {
             if (const auto found = process.resolve(library, name)) return found->address;
         {
             std::lock_guard lock(cxx_mutex);
-            if (const auto found = cxx_found.find(std::string(name)); found != cxx_found.end()) return found->second;
+            if (const auto found = cxx_found.find(name); found != cxx_found.end()) return found->second;
         }
         const auto dlsym = process.resolve(system_library, "_dlsym");
         if (!dlsym || name.size() < 2 || name.front() != '_') return 0;
@@ -5558,7 +5776,7 @@ struct ObjcRuntime::Impl {
                                           Address types, bool replace, bool& changed, bool single = false) -> Address {
             const auto sel = selector_addresses.contains(name) ? name : selector(text(m, name));
             const auto existing = target.methods.find(sel);
-            if (existing != target.methods.end() && !replace) return existing->second.implementation;
+            if (existing != target.methods.end() && !replace) return existing->implementation;
             // Only a new class_addMethod entry can be replayed. Keep the
             // ordinary mutation guard for replacement, bulk changes, new
             // selectors and anything that cannot fit in the reserved arena.
@@ -5581,14 +5799,14 @@ struct ObjcRuntime::Impl {
             if (!imp) imp = message_forward;
             if (existing != target.methods.end()) {
                 // Preserve both the Method identity and its original type encoding.
-                m.write64(existing->second.descriptor + 16, imp);
-                existing->second.root_default = false;
-                return std::exchange(existing->second.implementation, imp);
+                m.write64(existing->descriptor + 16, imp);
+                existing->root_default = false;
+                return std::exchange(existing->implementation, imp);
             }
             auto value = make_method(text(m, sel), imp, type_string(types ? text(m, types) : std::string()));
             value.dynamic = true;
             target.has_dynamic_methods = true;
-            target.methods.emplace(sel, value);
+            target.methods.emplace(value);
             method_owners[value.descriptor] = target.address;
             return 0;
         };
@@ -5661,9 +5879,13 @@ struct ObjcRuntime::Impl {
                 std::scoped_lock lock(mutex, will_initialize_mutex);
                 for (const auto& [address, record] : classes) {
                     if (!record->registered || !realized(*record)) continue;
-                    std::lock_guard guard(record->initialize_mutex);
-                    if (record->initializing() || record->state == Class::State::complete)
+                    if (auto* st = record->init_state.load(std::memory_order_acquire)) {
+                        std::lock_guard guard(st->initialize_mutex);
+                        if (record->initializing() || record->state.load(std::memory_order_acquire) == Class::State::complete)
+                            replay.push_back(address);
+                    } else if (record->initializing() || record->state.load(std::memory_order_acquire) == Class::State::complete) {
                         replay.push_back(address);
+                    }
                 }
                 will_initialize.emplace_back(function_address, context);
             }
@@ -5787,8 +6009,9 @@ struct ObjcRuntime::Impl {
                 method_owners[copy] = target->address;
                 return copy;
             };
-            for (const auto& [sel, meth] : original->methods)
-                target->methods[sel] = Method{copy_descriptor(meth.descriptor), sel, meth.implementation, meth.types, meth.root_default};
+            target->methods.reserve(original->methods.size());
+            for (const auto& meth : original->methods)
+                target->methods.append_unsorted(Method{copy_descriptor(meth.descriptor), meth.selector, meth.implementation, meth.types, meth.root_default});
             for (const auto descriptor : original->shadowed_methods)
                 target->shadowed_methods.push_back(copy_descriptor(descriptor));
             memory.write64(target->address, target->meta);
@@ -6354,7 +6577,7 @@ struct ObjcRuntime::Impl {
             s.x[0] = invoke_imp(imp, {s.x[0], sel_try_retain}) & 0xff;
         }, false, "B@:");
         for (const auto address : {root, cls(root)->meta})
-            for (auto& pair : cls(address)->methods) pair.second.root_default = true;
+            for (auto& meth : cls(address)->methods) meth.root_default = true;
         protocol_class = native_class("Protocol", root, 8);
         protocol_marker->meta = protocol_class;
         {
@@ -6416,7 +6639,11 @@ void ObjcRuntime::prepare_process_fork() {
         mix(spelling.size());
         for (const auto c : spelling) mix(static_cast<unsigned char>(c));
     };
-    for (const auto& [address, value] : runtime.classes) {
+    std::vector<std::pair<Address, Impl::Class*>> ordered_classes;
+    ordered_classes.reserve(runtime.classes.size());
+    for (const auto& [address, value] : runtime.classes) ordered_classes.emplace_back(address, value.get());
+    std::sort(ordered_classes.begin(), ordered_classes.end());
+    for (const auto& [address, value] : ordered_classes) {
         mix(address); mix(value->meta); mix(value->super.load()); mix(value->module);
         mix(value->name_address); name(value->name);
         // Guest code can keep Ivar and class_getImageName results across
@@ -6530,16 +6757,22 @@ bool ObjcRuntime::capture_process_fork(ForkState& state, std::string* refusal,
     }
     state.layout = layout.identity;
     state.classes.reserve(layout.classes);
-    for (const auto& [address, value] : runtime.classes) {
-        std::lock_guard guard(value->initialize_mutex);
+    std::vector<std::pair<Address, Impl::Class*>> ordered_classes;
+    ordered_classes.reserve(runtime.classes.size());
+    for (const auto& [address, value] : runtime.classes) ordered_classes.emplace_back(address, value.get());
+    std::sort(ordered_classes.begin(), ordered_classes.end());
+    for (const auto& [address, value] : ordered_classes) {
+        auto* st = value->init_state.load(std::memory_order_acquire);
+        std::unique_lock<std::mutex> guard;
+        if (st) guard = std::unique_lock<std::mutex>(st->initialize_mutex);
         if (value->disposable) return refuse("disposable class " + std::to_string(address));
         if (value->swift) return refuse("Swift class " + std::to_string(address));
         if (!value->registered) return refuse("unregistered class " + std::to_string(address));
-        if (value->guest_initializer) {
-            if (!runtime.capture_guest_initializer(*value, state, refuse, parked)) return false;
+        if (st && st->guest_initializer) {
+            if (!runtime.capture_guest_initializer(*value, *st, state, refuse, parked)) return false;
         } else if (value->initializing())
             return refuse("unresumable initialization of class " + std::to_string(address));
-        if (value->state == Impl::Class::State::failed)
+        if (value->state.load(std::memory_order_acquire) == Impl::Class::State::failed)
             return refuse("failed initialization of class " + std::to_string(address));
         state.classes.push_back(static_cast<std::uint8_t>((value->initialized ? 1 : 0) |
             (value->generation_pending ? 2 : 0)));
@@ -6564,8 +6797,12 @@ void ObjcRuntime::restore_process_fork(const ForkState& state, bool multithreade
         runtime.selectors.size() != runtime.fork_layout->selectors)
         throw std::runtime_error("Objective-C class or selector layout changed across fork");
     auto& memory = runtime.process.main_engine();
+    std::vector<std::pair<Address, Impl::Class*>> ordered_classes;
+    ordered_classes.reserve(runtime.classes.size());
+    for (const auto& [address, value] : runtime.classes) ordered_classes.emplace_back(address, value.get());
+    std::sort(ordered_classes.begin(), ordered_classes.end());
     std::size_t index{};
-    for (const auto& [address, value] : runtime.classes) {
+    for (const auto& [address, value] : ordered_classes) {
         static_cast<void>(address);
         const auto flags = state.classes[index++];
         if (flags > 3 || (!(flags & 1) && value->initialized) || ((flags & 2) && !value->generation_pending))
@@ -6573,11 +6810,11 @@ void ObjcRuntime::restore_process_fork(const ForkState& state, bool multithreade
     }
     runtime.restore_fork_methods(state);
     index = 0;
-    for (const auto& [address, value] : runtime.classes) {
+    for (const auto& [address, value] : ordered_classes) {
         const auto flags = state.classes[index++];
         if (!(flags & 2)) runtime.observe_class(*value);
         if ((flags & 1) && !value->metaclass) {
-            value->state = Impl::Class::State::complete;
+            value->state.store(Impl::Class::State::complete, std::memory_order_release);
             value->initialized.store(true, std::memory_order_release);
         }
         // The parent populated its dispatch cache in a private engine
@@ -6608,6 +6845,8 @@ ObjcRuntime::ObjcRuntime(ProcessContext& process, IsaMode isa) : impl_(std::make
 ObjcRuntime::~ObjcRuntime() {
     abandon_initializer();
     try { impl_->write_dump(); } catch (const std::exception&) {}
+    for (const auto imp : impl_->direct_imps) impl_->process.main_engine().unregister_guest_call(imp);
+    impl_->direct_imps.clear();
     impl_->process.prepare_images = {}; impl_->process.rollback_images = {};
     impl_->process.can_unload_bundle = {}; impl_->process.unload_bundle = {};
     impl_->process.initialize_image = {}; impl_->process.cleanup_objects = {};
@@ -6869,13 +7108,24 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
         for (const auto& image : decoded) {
             if (!fresh(image)) continue;
             auto& transaction = impl_->images.at(image.module_id);
+            const auto& memory = static_cast<const transmute::GuestMemory&>(impl_->process.main_engine());
             for (const auto& info : image.classes) {
                 if (ignored(info.address)) continue;
                 if (impl_->classes.contains(info.address))
                     throw std::runtime_error("duplicate Objective-C class " + info.name);
                 auto value = std::make_shared<Impl::Class>();
                 value->address = info.address; value->meta = info.metaclass; value->super = info.superclass;
-                value->name = info.name; value->name_address = info.name.empty() ? 0 : impl_->string(info.name); value->size = info.instance_size;
+                value->name = info.name;
+                Address reused_name{};
+                if (!transaction.bundle && !info.name.empty() && info.flags_address) {
+                    const auto candidate = memory.read64(info.flags_address + 24);
+                    if (candidate >= transaction.begin && candidate < transaction.end) {
+                        const auto region = memory.query_region(candidate);
+                        if (region && region->readable && !region->writable) reused_name = candidate;
+                    }
+                }
+                value->name_address = info.name.empty() ? 0 : (reused_name ? reused_name : impl_->string(info.name));
+                value->size = info.instance_size;
                 value->instance_start = info.instance_start;
                 value->metaclass = info.is_metaclass; value->module = image.module_id; value->ivars = info.ivars;
                 value->properties = info.properties;
@@ -6890,21 +7140,23 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                     if (const auto first = impl_->index_name(*value))
                         impl_->duplicate_class(value->name, first, value->address, runtime_images);
                 }
+                value->methods.reserve(info.methods.size());
                 for (const auto& method : info.methods) { auto entry = impl_->make_method(method, &info);
-                    value->methods[entry.selector] = entry; impl_->method_owners[entry.descriptor] = value->address; }
+                    value->methods.append_unsorted(entry); impl_->method_owners[entry.descriptor] = value->address; }
+                value->methods.sort_unique_last();
             }
         }
         // Non-fragile ivars: a class compiled against a smaller superclass
         // (ivars hidden in the superclass's @implementation, or a provider
         // class larger than the SDK's) has its ivars slid past the
         // superclass, superclasses first, as objc4's reconcileInstanceVariables.
-        std::map<Address, Impl::Image*> fresh_classes;
+        hash_map<Address, Impl::Image*, address_hash> fresh_classes;
         for (const auto& image : decoded) {
             if (!fresh(image)) continue;
             for (const auto& info : image.classes)
                 if (!info.is_metaclass && !ignored(info.address)) fresh_classes.emplace(info.address, &impl_->images.at(image.module_id));
         }
-        std::set<Address> reconciled;
+        hash_set<Address, address_hash> reconciled;
         std::function<void(Address)> reconcile = [&](Address address) {
             const auto found = fresh_classes.find(address);
             if (found == fresh_classes.end() || !reconciled.insert(address).second) return;
@@ -6931,8 +7183,22 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                         throw std::runtime_error("Objective-C metaclass inheritance or isa of " + value->name + " is invalid" +
                             (meta->super != expected_super ? " (metaclass superclass is not " +
                                 (value->super ? impl_->cls(value->super)->name : value->name) + "'s metaclass)" : " (isa is not the root metaclass)"));
-                    std::set<Address> seen; auto parent = value->address;
-                    while (parent) { if (!seen.insert(parent).second) throw std::runtime_error("cyclic Objective-C superclass metadata"); parent = impl_->cls(parent)->super; }
+                    std::array<Address, 16> seen_inline{};
+                    std::size_t seen_count = 0;
+                    hash_set<Address, address_hash> seen_overflow;
+                    auto parent = value->address;
+                    while (parent) {
+                        if (seen_count < seen_inline.size()) {
+                            for (std::size_t k = 0; k < seen_count; ++k)
+                                if (seen_inline[k] == parent) throw std::runtime_error("cyclic Objective-C superclass metadata");
+                            seen_inline[seen_count++] = parent;
+                        } else {
+                            if (seen_overflow.empty())
+                                for (const auto addr : seen_inline) seen_overflow.insert(addr);
+                            if (!seen_overflow.insert(parent).second) throw std::runtime_error("cyclic Objective-C superclass metadata");
+                        }
+                        parent = impl_->cls(parent)->super;
+                    }
                     const auto start = value->instance_start;
                     // A root without an explicit isa and any ivar-free
                     // descendants may all have zero declared storage. Real
@@ -6945,10 +7211,6 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                             ") overlaps its superclass" + (value->super ? " " + impl_->cls(value->super)->name + " (size " +
                             std::to_string(impl_->cls(value->super)->size) + ")" : std::string()) + " or isa");
                 }
-            }
-            for (const auto& reference : image.selectors) {
-                transaction.slots.push_back({reference.slot, impl_->process.main_engine().read64(reference.slot)});
-                impl_->process.main_engine().write64(reference.slot, impl_->selector(reference.name));
             }
             // Protocol objects get the Protocol class as isa; every reference names the canonical object.
             const auto adopt = [&](const std::vector<ObjcProtocolReference>& references) {
@@ -6982,7 +7244,7 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                     for (const auto& entry : category.class_methods) if (entry.selector == "load") transaction.loads.emplace_back(target, entry.implementation);
             }
             std::vector<std::pair<Address, Address>> class_loads;
-            std::set<Address> loaded;
+            hash_set<Address, address_hash> loaded;
             const auto append_load = [&](auto&& self, Address address) -> void {
                 const auto value = impl_->cls(address); if (value->super && value->module == impl_->cls(value->super)->module) self(self, value->super);
                 if (!loaded.insert(address).second) return;
@@ -6992,6 +7254,27 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
             };
             for (const auto address : image.nonlazy_classes) if (!ignored(address)) append_load(append_load, address);
             transaction.loads.insert(transaction.loads.begin(), class_loads.begin(), class_loads.end());
+        }
+        // Fix up __objc_selrefs last (after all validation and category attachment
+        // succeed) so non-bundle images can safely intern read-only __objc_methname
+        // pointers without duplicating selector strings into the guest arena.
+        for (const auto& image : decoded) {
+            if (std::find(added.begin(), added.end(), image.module_id) == added.end()) continue;
+            auto& transaction = impl_->images.at(image.module_id);
+            auto& memory = impl_->process.main_engine();
+            transaction.slots.reserve(transaction.slots.size() + image.selectors.size());
+            for (const auto& reference : image.selectors) {
+                const auto original = memory.read64(reference.slot);
+                transaction.slots.push_back({reference.slot, original});
+                Address sel{};
+                if (!transaction.bundle && original >= transaction.begin && original < transaction.end) {
+                    const auto region = memory.query_region(original);
+                    if (region && region->readable && !region->writable)
+                        sel = impl_->selector_or_reuse(reference.name, original);
+                }
+                if (!sel) sel = impl_->selector(reference.name);
+                if (sel != original) memory.write64(reference.slot, sel);
+            }
         }
         // Categories may have replaced cached IMPs of existing classes.
         impl_->flush_caches();
@@ -7061,7 +7344,7 @@ bool ObjcRuntime::can_unload_bundle(Address id) const {
             if (owner == rt.classes.end()) return false;
             const auto current = owner->second->methods.find(it->selector);
             if (current == owner->second->methods.end()) return false;
-            auto& top = visible.try_emplace(std::pair{it->owner, it->selector}, current->second.descriptor).first->second;
+            auto& top = visible.try_emplace(std::pair{it->owner, it->selector}, current->descriptor).first->second;
             if (top != it->descriptor) return false;
             top = it->previous ? it->previous->descriptor : 0;
             detached.insert(it->descriptor);
@@ -7091,7 +7374,7 @@ bool ObjcRuntime::can_unload_bundle(Address id) const {
                 if (!value->cache_buckets || (published & cache_buckets_mask) != value->cache_buckets ||
                     !region || !region->writable) return false;
             }
-            for (const auto& [sel, method] : value->methods)
+            for (const auto& method : value->methods)
                 if (!detached.contains(method.descriptor) &&
                     (inside(method.implementation) || method_references_image(method.descriptor))) return false;
             for (const auto descriptor : value->shadowed_methods)
@@ -7135,7 +7418,10 @@ void ObjcRuntime::unload_bundle(Address id) {
             protocol.module = 0;
         }
         image.protocols.clear();
-        std::erase_if(impl_->monitors, [&](const auto& entry) { return entry.first >= image.begin && entry.first < image.end; });
+        for (auto it = impl_->monitors.begin(); it != impl_->monitors.end();) {
+            if (it->first >= image.begin && it->first < image.end) it = impl_->monitors.erase(it);
+            else ++it;
+        }
         auto& slot = Impl::return_slot();
         if (slot.caller >= image.begin && slot.caller < image.end) slot = {};
     }
@@ -7170,13 +7456,13 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
             const auto& previous = it->previous;
             const auto target = impl_->cls(owner);
             const auto current = target->methods.find(sel);
-            if (current != target->methods.end()) impl_->method_owners.erase(current->second.descriptor);
+            if (current != target->methods.end()) impl_->method_owners.erase(current->descriptor);
             if (previous) {
                 std::erase(target->shadowed_methods, previous->descriptor);
                 // A caller may have changed the hidden IMP through its Method.
                 auto restored = *previous;
                 restored.implementation = impl_->process.main_engine().read64(restored.descriptor + 16);
-                target->methods[sel] = restored;
+                target->methods.insert_or_assign(restored);
             } else target->methods.erase(sel);
         }
         for (auto it = image.adopted.rbegin(); it != image.adopted.rend(); ++it) {

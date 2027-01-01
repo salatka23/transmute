@@ -233,7 +233,7 @@ void DarwinServices::Impl::discard_pending_signal(std::uint64_t signal) {
     }
     process_pending &= bit;
     if (context.child_launch) static_cast<void>(process_tree::take_parent_signal(~bit));
-    for (auto& [identity, pending] : thread_pending) { static_cast<void>(identity); pending &= bit; }
+    for (auto it = thread_pending.begin(); it != thread_pending.end(); ++it) mapped(it) &= bit;
 }
 
 std::uint32_t DarwinServices::Impl::pending_for_thread(std::uint64_t identity) {
@@ -656,6 +656,10 @@ void DarwinServices::Impl::retire_child_process(void* process, std::uint32_t pid
         std::atomic<std::uintptr_t> wait{};
     };
     const auto handle = child_process(process);
+    std::call_once(ending_children_once, [&] {
+        ending_children = std::make_shared<EndingChildren>();
+        has_ending_children.store(true, std::memory_order_release);
+    });
     { std::lock_guard lock(ending_children->mutex); ending_children->pids.insert(pid); }
     auto* watch = new Watch{handle, pid, ending_children};
     const auto registered = host::sync::watch_once(handle, [](void* context) {
@@ -1916,7 +1920,7 @@ void DarwinServices::Impl::install_process_services() {
                     alternate.active = signal_frame::on_alternate_stack(alternate, context.calling_engine().state().sp);
                     if ((action.flags & 1) && !alternate.disabled && !alternate.active) {
                         stack_top = (alternate.base + alternate.size) & ~15ULL;
-                        found->second.active = true;
+                        mapped(found).active = true;
                     }
                 }
             }
@@ -2065,7 +2069,7 @@ void DarwinServices::Impl::install_process_services() {
                 if (found != children.end()) return signal_child(found->second, signal);
             }
             // A child already reaped while the host still ends its process.
-            {
+            if (has_ending_children.load(std::memory_order_acquire)) {
                 std::lock_guard lock(ending_children->mutex);
                 if (ending_children->pids.contains(static_cast<std::uint32_t>(pid))) throw ServiceError{esrch_error};
             }
@@ -2321,7 +2325,7 @@ void DarwinServices::Impl::install_process_services() {
     const auto timer_state = [](const IntervalTimer& timer, microseconds now) -> TimerValue {
         return {std::max(microseconds{}, timer.due - now), timer.period};
     };
-    const auto interval = [this, timer_thread, timer_state, sample, parkable_timer](std::uint64_t which,
+    const auto interval = [this, timer_thread, timer_state, sample](std::uint64_t which,
         std::optional<TimerValue> replacement) -> TimerValue {
         if (which >= interval_timers.size()) throw ServiceError{einval};
         // The pre-exec worker shares the parent's address space, but fork

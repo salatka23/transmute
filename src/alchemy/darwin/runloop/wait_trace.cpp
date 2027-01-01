@@ -299,8 +299,11 @@ void install_wait_trace(Support& support) {
                 for (const auto& [key, count] : signals) {
                     const auto record = s->process.objects().find(key.first);
                     out << "[alchemy support] source 0x" << std::hex << key.first << std::dec << " record " << (record ? "alive" : "GONE");
-                    if (record) out << " refs " << record->references.load() << " payload " << (record->payload ? typeid(*record->payload).name() : "none")
-                                    << " destroying " << record->destroying.load();
+                    if (record) {
+                        const auto* payload = record->payload.get();
+                        out << " refs " << record->references.load() << " payload " << (payload ? typeid(*payload).name() : "none")
+                            << " destroying " << record->destroying.load();
+                    }
                     out << '\n';
                 }
                 for (const auto& [key, count] : signals)

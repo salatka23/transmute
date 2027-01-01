@@ -183,12 +183,12 @@ void job_model() {
     const auto relative = parse_job(job("<key>Label</key><string>r</string><key>ProgramArguments</key><array><string>tool</string></array>"));
     require(relative.program == "tool", "job: a PATH-searched ProgramArguments[0]");
 
-    require(throws([] { parse_job(job("<key>Program</key><string>/bin/x</string>")); }), "job: no Label");
-    require(throws([] { parse_job(job("<key>Label</key><string>x</string>")); }), "job: no program");
-    require(throws([] { parse_job(job("<key>Label</key><string>x</string><key>Program</key><string>relative</string>")); }), "job: relative Program");
-    require(throws([] { parse_job(job("<key>Label</key><string>x</string><key>Program</key><string>/x</string><key>RunAtLoad</key><string>yes</string>")); }),
+    require(throws([] { static_cast<void>(parse_job(job("<key>Program</key><string>/bin/x</string>"))); }), "job: no Label");
+    require(throws([] { static_cast<void>(parse_job(job("<key>Label</key><string>x</string>"))); }), "job: no program");
+    require(throws([] { static_cast<void>(parse_job(job("<key>Label</key><string>x</string><key>Program</key><string>relative</string>"))); }), "job: relative Program");
+    require(throws([] { static_cast<void>(parse_job(job("<key>Label</key><string>x</string><key>Program</key><string>/x</string><key>RunAtLoad</key><string>yes</string>"))); }),
             "job: a key of the wrong type");
-    require(throws([] { parse_job(job("<key>Label</key><string>x</string><key>Program</key><string>/x</string><key>KeepAlive</key><dict><key>Bogus</key><true/></dict>")); }),
+    require(throws([] { static_cast<void>(parse_job(job("<key>Label</key><string>x</string><key>Program</key><string>/x</string><key>KeepAlive</key><dict><key>Bogus</key><true/></dict>"))); }),
             "job: an unknown KeepAlive condition");
 
     require(loads_in_session(job("<key>Label</key><string>x</string>")), "session: no limit");

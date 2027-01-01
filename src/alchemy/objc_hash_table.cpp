@@ -1,4 +1,5 @@
 #include "alchemy/objc_runtime.hpp"
+#include "alchemy/hash_map.hpp"
 #include "alchemy/process_context.hpp"
 
 #include <algorithm>
@@ -6,7 +7,6 @@
 #include <bit>
 #include <cstdint>
 #include <initializer_list>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -75,7 +75,7 @@ struct HashTables {
     explicit HashTables(ProcessContext& context) : process(context) {}
     ProcessContext& process;
     std::mutex mutex;
-    std::map<Address, std::shared_ptr<Table>> tables;
+    hash_map<Address, std::shared_ptr<Table>, address_hash> tables;
     std::array<Callbacks, 4> defaults{};
     Address prototypes{};
 

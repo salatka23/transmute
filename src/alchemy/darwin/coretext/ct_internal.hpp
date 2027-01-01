@@ -8,14 +8,14 @@
 #include "alchemy/darwin/coregraphics/q2d_internal.hpp"
 #include "alchemy/host/gpu.hpp"
 
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace alchemy::gui::quartz2d {
 
-// The glyph names of a face's 'post' table, read on first use (glyph_names.cpp).
+// The glyph names of a face's 'post' table, allocated and read on first use (glyph_names.cpp).
 struct GlyphNames;
-[[nodiscard]] std::shared_ptr<GlyphNames> make_glyph_names();
 
 // A host font face with the names and metrics CoreText reports.
 struct FontFace {
@@ -27,7 +27,8 @@ struct FontFace {
     int stretch{host::gpu::font_stretch::normal};
     FontMetrics metrics;
     bool monospace{}, symbol{}, color{};
-    std::shared_ptr<GlyphNames> glyph_names = make_glyph_names();
+    mutable std::once_flag glyph_names_once;
+    mutable std::shared_ptr<GlyphNames> glyph_names;
 };
 
 // CTFontSymbolicTraits

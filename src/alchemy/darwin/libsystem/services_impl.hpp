@@ -4,7 +4,7 @@
 // that define Impl's installers (services.cpp, fs/files.cpp,
 // process/identity.cpp, process/process_model.cpp, net/sockets.cpp).
 // Include it first: it sets the CRT macros.
-#ifndef _CRT_SECURE_NO_WARNINGS
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include "alchemy/darwin_services.hpp"
@@ -2106,9 +2106,9 @@ public:
     std::map<int, std::shared_ptr<File>> files;
     std::shared_ptr<NetworkSession> network_session;
     std::uint64_t network_identity{}, network_h_errno{};
-    std::set<std::uint64_t> network_results;
-    std::set<std::uint64_t> network_interface_results;
-    std::map<std::string, std::uint64_t> network_strings;
+    hash_set<std::uint64_t, address_hash> network_results;
+    hash_set<std::uint64_t, address_hash> network_interface_results;
+    string_hash_map<std::uint64_t> network_strings;
     std::map<std::uint64_t, Stream> streams;
     std::uint64_t pending_streams{};
     std::optional<std::array<std::string, 4>> stdio_environment;
@@ -2131,8 +2131,8 @@ public:
         std::int64_t copied{};
         bool cloned{};
     };
-    std::map<std::uint64_t, CopyState> copy_states;
-    std::map<std::string, std::uint64_t> environment_strings;
+    hash_map<std::uint64_t, CopyState, address_hash> copy_states;
+    string_hash_map<std::uint64_t> environment_strings;
     std::uint64_t environment_cell{};
     std::uint64_t environment_array{}, environment_capacity{};   // the environ array update_environment owns, in entries
     std::once_flag volumes_listed;                               // volumes_directory's drive entries
@@ -2149,7 +2149,7 @@ public:
     const bool implicit_process_fork = context.auto_process_fork && !host::process::environment("ALCHEMY_FORK_MODE");
     struct SignalAction { std::uint64_t handler{}; std::uint32_t mask{}, flags{}; };
     std::array<SignalAction, 32> signal_actions{};
-    std::map<std::uint64_t, std::uint32_t> signal_masks;
+    hash_map<std::uint64_t, std::uint32_t, address_hash> signal_masks;
     // Signals whose handler ran (process/process_model.cpp's delivery): sigsuspend
     // and pause wait for the count to move. Guarded by `mutex`.
     std::condition_variable signal_handled;
@@ -2159,12 +2159,12 @@ public:
     // pthread_kill) or for the process (kill, the interval timer), until unblocked or taken by sigwait.
     // signal_handled is notified when one becomes pending. deliver_pending_signals(mask) runs, on the calling
     // thread, the pending signals `mask` does not block (sigprocmask after unblocking); false when there were none.
-    std::map<std::uint64_t, std::uint32_t> thread_pending;
+    hash_map<std::uint64_t, std::uint32_t, address_hash> thread_pending;
     std::uint32_t process_pending{};
     // sigaltstack per thread, under `mutex`: the alternate stack, whether it is disabled, and whether a handler runs
     // on it now (SS_ONSTACK).
     struct AlternateStack { std::uint64_t base{}, size{}; bool disabled{true}, active{}; };
-    std::map<std::uint64_t, AlternateStack> alternate_stacks;
+    hash_map<std::uint64_t, AlternateStack, address_hash> alternate_stacks;
     std::function<bool(std::uint32_t)> deliver_pending_signals;
     std::function<void(std::uint64_t)> deliver_self_signal;
     void publish_signal_masks();   // caller holds mutex or is restoring the initial image
@@ -2225,7 +2225,7 @@ public:
     // each thread reaped (wait4's rusage): read while the child's handle still names it. Under children_mutex.
     struct ReapedUsage { std::uint32_t pid{}; std::uint64_t user_ns{}, system_ns{}; };
     std::uint64_t reaped_user_ns{}, reaped_system_ns{};
-    std::map<std::uint64_t, ReapedUsage> last_reaped;   // by thread identity
+    hash_map<std::uint64_t, ReapedUsage, address_hash> last_reaped;   // by thread identity
     // EVFILT_PROC: whether `pid` is a child (nullopt: not one, or reaped),
     // and its wait status once it has ended (inner nullopt: still running).
     // Never reaps (process_model.cpp).
@@ -2235,9 +2235,11 @@ public:
     // live until the host process has really exited (process_model.cpp).
     struct EndingChildren {
         std::mutex mutex;
-        std::set<std::uint32_t> pids;
+        hash_set<std::uint32_t> pids;
     };
-    std::shared_ptr<EndingChildren> ending_children = std::make_shared<EndingChildren>();
+    std::once_flag ending_children_once;
+    std::atomic<bool> has_ending_children{false};
+    std::shared_ptr<EndingChildren> ending_children;
     void retire_child_process(void* process, std::uint32_t pid);
     std::uint32_t next_pseudo_pid{1000001};
     std::uint32_t own_pid{}, own_ppid{}, own_pgid{}, own_sid{};
@@ -2250,14 +2252,14 @@ public:
     // getpwent's position in the password database.
     std::optional<int> nice_value;
     bool process_background{};
-    std::set<std::uint64_t> background_threads;
+    hash_set<std::uint64_t, address_hash> background_threads;
     std::size_t password_cursor{};
     std::array<std::uint32_t, 4> current_credentials() const;
     void set_credential(std::size_t index, std::uint32_t value);
     struct SpawnFileActions;
     struct SpawnAttributes;
-    std::map<std::uint64_t, std::shared_ptr<SpawnFileActions>> spawn_actions;
-    std::map<std::uint64_t, std::shared_ptr<SpawnAttributes>> spawn_attributes;
+    hash_map<std::uint64_t, std::shared_ptr<SpawnFileActions>, address_hash> spawn_actions;
+    hash_map<std::uint64_t, std::shared_ptr<SpawnAttributes>, address_hash> spawn_attributes;
     void note_child_allocation(std::uint64_t address);
     bool child_owns_block(std::uint64_t address);
 
@@ -2268,18 +2270,33 @@ public:
     // value (0 for all but a few calls) in x1, and some callers read it. Chrome calls _sendto as a
     // two-register function and takes a nonzero x1 for a known macOS 13.3-26.0 kernel bug (crbug.com/400642488),
     // failing the write with ERR_NETWORK_CHANGED. Operations that return a pair use install_raw instead.
-    void install(std::string name, Operation operation, std::uint64_t failure = UINT64_MAX) {
-        auto call = trace_efault() ? name : std::string{};
-        static_cast<void>(context.install_function(std::move(name),
-            [this, operation = std::move(operation), failure, call = std::move(call)](auto& state, auto& memory) {
-                std::array<std::uint64_t, 6> arguments{};
-                if (!call.empty()) {
+    // Templated on the callable so non-tracing handlers keep small captures
+    // inside std::function's SBO without an intermediate Operation wrapper or
+    // per-function call-name string copy.
+    template <class Fn>
+    void install(std::string name, Fn&& operation, std::uint64_t failure = UINT64_MAX) {
+        if (trace_efault()) {
+            auto call = name;
+            static_cast<void>(context.install_function(std::move(name),
+                [this, operation = std::forward<Fn>(operation), failure, call = std::move(call)](auto& state, auto& memory) {
+                    std::array<std::uint64_t, 6> arguments{};
                     efault_note.set = false;
                     for (std::size_t index = 0; index < arguments.size(); ++index) arguments[index] = state.x[index];
-                }
+                    try { state.x[0] = operation(state, memory); }
+                    catch (const ServiceError& error) {
+                        if (error.value == efault) report_efault(call, arguments, memory);
+                        context.set_errno(error.value);
+                        state.x[0] = failure;
+                    }
+                    catch (const std::bad_alloc&) { context.set_errno(enomem); state.x[0] = failure; }
+                    state.x[1] = 0;
+                }));
+            return;
+        }
+        static_cast<void>(context.install_function(std::move(name),
+            [this, operation = std::forward<Fn>(operation), failure](auto& state, auto& memory) {
                 try { state.x[0] = operation(state, memory); }
                 catch (const ServiceError& error) {
-                    if (error.value == efault && !call.empty()) report_efault(call, arguments, memory);
                     context.set_errno(error.value);
                     state.x[0] = failure;
                 }
@@ -2584,7 +2601,7 @@ public:
         return 0;
     }
     // One stderr line per distinct message (unsupported shared-memory requests).
-    std::set<std::string> reported_notices;
+    string_hash_set reported_notices;
     void notice(const std::string& message) {
         {
             std::lock_guard lock(mutex);

@@ -1,4 +1,6 @@
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
 #define _CRT_SECURE_NO_WARNINGS
+#endif
 #include "alchemy/darwin_support.hpp"
 #include "alchemy/darwin/libsystem/errno.hpp"
 #include "alchemy/darwin_version.hpp"

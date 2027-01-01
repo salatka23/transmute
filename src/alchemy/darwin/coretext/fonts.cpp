@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <list>
 #include <map>
 #include <mutex>
 #include <tuple>
@@ -139,8 +140,10 @@ const StyleSuffix* find_suffix(std::string_view text) {
 }
 
 using FaceKey = std::tuple<std::string, int, int, int, const host::gpu::FontCollection::Impl*>;
+constexpr std::size_t kMaxFaceCacheEntries = 256;
 std::mutex registry_mutex;
-std::map<FaceKey, std::shared_ptr<FontFace>> face_cache;
+std::list<std::pair<FaceKey, std::shared_ptr<FontFace>>> face_lru;
+std::map<FaceKey, decltype(face_lru)::iterator> face_cache;
 
 host::gpu::FontCollection system_collection() {
     auto fonts = host::gpu::system_fonts();
@@ -189,13 +192,26 @@ std::shared_ptr<FontFace> family_face(const host::gpu::FontCollection& collectio
     const FaceKey key{std::string(family), weight, style, stretch, collection.impl()};
     {
         std::lock_guard lock(registry_mutex);
-        if (const auto found = face_cache.find(key); found != face_cache.end()) return found->second;
+        if (const auto found = face_cache.find(key); found != face_cache.end()) {
+            face_lru.splice(face_lru.begin(), face_lru, found->second);
+            return found->second->second;
+        }
     }
     auto font = host::gpu::family_font(collection, family, weight, style, stretch);
     if (!font) return nullptr;
     auto result = build_face(std::move(*font), collection);
     std::lock_guard lock(registry_mutex);
-    face_cache.emplace(key, result);
+    if (const auto found = face_cache.find(key); found != face_cache.end()) {
+        face_lru.splice(face_lru.begin(), face_lru, found->second);
+        return found->second->second;
+    }
+    face_lru.emplace_front(key, result);
+    face_cache.emplace(face_lru.front().first, face_lru.begin());
+    while (face_lru.size() > kMaxFaceCacheEntries) {
+        const auto victim = std::prev(face_lru.end());
+        face_cache.erase(victim->first);
+        face_lru.erase(victim);
+    }
     return result;
 }
 
@@ -462,6 +478,7 @@ bool register_font_file(std::span<const std::uint8_t> bytes, std::string* error)
     }
     std::lock_guard lock(registry_mutex);
     face_cache.clear();
+    face_lru.clear();
     return true;
 }
 

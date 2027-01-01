@@ -684,7 +684,7 @@ void DarwinServices::Impl::install_extra() {
         std::lock_guard lock(mutex);
         const auto found = copy_states.find(s.x[0]);
         if (found == copy_states.end()) throw ServiceError{einval};
-        auto& state = found->second;
+        auto& state = mapped(found);
         const auto keep = [&](std::uint64_t& slot) {
             const auto address = context.allocate_guest(name.size() + 1);
             put_text(m, address, name);
@@ -714,7 +714,7 @@ void DarwinServices::Impl::install_extra() {
                 while (written < count) { const auto done = write(m, static_cast<int>(s.x[1]), buffer + written, count - written); if (!done) throw ServiceError{eio}; written += done; }
             }
             const auto length = seek(static_cast<int>(s.x[1]), 0, 1);
-            if (s.x[2]) { std::lock_guard lock(mutex); if (const auto found = copy_states.find(s.x[2]); found != copy_states.end()) found->second.copied = static_cast<std::int64_t>(length); }
+            if (s.x[2]) { std::lock_guard lock(mutex); if (const auto found = copy_states.find(s.x[2]); found != copy_states.end()) mapped(found).copied = static_cast<std::int64_t>(length); }
             const auto record = file(static_cast<int>(s.x[1]));
             std::lock_guard lock(record->mutex);
             if (record->closed) throw ServiceError{ebadf};
@@ -738,8 +738,9 @@ void DarwinServices::Impl::install_extra() {
             std::lock_guard lock(mutex);
             const auto found = copy_states.find(s.x[2]);
             if (found == copy_states.end()) throw ServiceError{einval};
-            found->second.source_fd = static_cast<std::int32_t>(s.x[0]); found->second.destination_fd = static_cast<std::int32_t>(s.x[1]);
-            found->second.copied = 0; found->second.cloned = false;
+            auto& state = mapped(found);
+            state.source_fd = static_cast<std::int32_t>(s.x[0]); state.destination_fd = static_cast<std::int32_t>(s.x[1]);
+            state.copied = 0; state.cloned = false;
         }
         const auto describe = [](const auto& record) {
             std::lock_guard lock(record->mutex);
@@ -1041,7 +1042,7 @@ void DarwinServices::Impl::install_extra() {
     // Wide-character printf: wide_format_text. swscanf over the narrow
     // implementation: formats and scanned input must be ASCII (C locale), and
     // wide string/character conversions (%ls, %lc, %S, %C, %l[) fail explicitly.
-    const auto narrow_wide = [this](auto& m, std::uint64_t address, const char* function) {
+    const auto narrow_wide = [](auto& m, std::uint64_t address, const char* function) {
         std::string narrow;
         for (std::uint64_t at = 0;; ++at) {
             if (at == string_limit) throw std::runtime_error(std::string("Darwin ") + function + " string exceeds limit");
@@ -1615,7 +1616,7 @@ void DarwinServices::Impl::install_libsystem_files() {
     // ssize_t fsgetpath(char* buffer, size_t size, fsid_t* fsid, uint64_t object): the path of the file `object`
     // (st_ino) on the volume `fsid` (f_fsid: {st_dev, 0}) under whatever name it has now; the length with the NUL.
     // ENOENT when the volume has no such file, ENOSPC when the path does not fit.
-    install("_fsgetpath", [this](auto& s, auto& m) -> std::uint64_t {
+    install("_fsgetpath", [](auto& s, auto& m) -> std::uint64_t {
         if (!s.x[0] || !s.x[2]) throw ServiceError{einval};
         validate(m, s.x[2], 8, false);
         const auto found = host::files::path_of(m.read32(s.x[2]), s.x[3]);
@@ -1642,7 +1643,7 @@ void DarwinServices::Impl::install_libsystem_files() {
         return result;
     };
     // Fills `count` statfs records at `output`; returns how many were written.
-    const auto fill_mounts = [this, statfs, mounted](transmute::GuestMemory& m, std::uint64_t output, std::uint64_t count) {
+    const auto fill_mounts = [statfs, mounted](transmute::GuestMemory& m, std::uint64_t output, std::uint64_t count) {
         std::uint64_t written = 0;
         for (const auto& volume_root : mounted()) {
             if (written == count) break;
@@ -1840,7 +1841,7 @@ void DarwinServices::Impl::install_libsystem_files() {
             std::error_code size_error;
             const auto size = std::filesystem::is_regular_file(to, size_error) ? std::filesystem::file_size(to, size_error) : 0;
             std::lock_guard lock(mutex);
-            if (const auto found = copy_states.find(s.x[2]); found != copy_states.end() && !size_error) found->second.copied = static_cast<std::int64_t>(size);
+            if (const auto found = copy_states.find(s.x[2]); found != copy_states.end() && !size_error) mapped(found).copied = static_cast<std::int64_t>(size);
         };
         if (flags & ((1U << 22) | (1U << 23))) throw ServiceError{45}; // AppleDouble pack/unpack
         if (flags & clone_force) throw ServiceError{45};   // no copy-on-write clones on the host
