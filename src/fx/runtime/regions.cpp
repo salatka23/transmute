@@ -3,13 +3,13 @@
 // guest pages (self-modifying code), and the reclaim of dead code chunks.
 //
 // Locks (cold paths only; the lookup-table hit path takes none):
-//   g_translate  serializes tier-ups, and guards the JIT's reusable regions
-//                (first translations run in parallel, one thread per pc: g_in_flight)
+//   g.translate  guards the JIT's reusable regions. Demand translations and
+//                tier-ups share a per-PC claim (g_in_flight).
 //   g_reclaim_pass  serializes reclaim passes (taken before g_map)
 //   g_map        SRW lock over every structure below and the lookup-table writes
 //   registry     (threads.cpp) taken inside g_map to scrub RSBs / kick threads
 //   arena        (arena.cpp) taken inside g_map (never held while threads are suspended)
-//   g_preload, g_reclaim.lock, g_in_flight.lock  queues (innermost; never held while taking another lock)
+//   g_preload, g_reclaim.lock, InFlight::lock  queues (innermost; never held while taking another lock)
 //
 // Linking is eager in both directions: installing a region links its exits
 // to existing entries and links the pending (unlinked) exits of live regions
@@ -1438,7 +1438,10 @@ const void* publish_region_locked(const PreparedRegion& prepared, std::uint64_t 
     }
 
     Region* r = region;
-    r->install_seq = g_install_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    // All publishers hold g.map exclusively. Readers need the release
+    // watermark before any entry is exposed, not a locked increment.
+    r->install_seq = g_install_seq.load(std::memory_order_relaxed) + 1;
+    g_install_seq.store(r->install_seq, std::memory_order_release);
     add_to_chunk(r);
     g.entries.ensure_capacity(g.entries.size() + r->entries.size());
     g.pages.reserve_additional(pages.size());
@@ -1562,9 +1565,10 @@ const void* install(const Input& t, std::uint64_t pc, std::uint64_t epoch,
                     std::uint64_t protections = 0) {
     // Avoid copying a region another installer already published. A normal
     // demand lookup cannot promote a tier-0 entry with another tier-0 copy.
-    if (!t.tier || !g_counters.tier0_regions.load(std::memory_order_acquire)) {
-        if (const void* host = lookup_probe(pc)) return host;
-    } else {
+    if (const void* host = lookup_probe(pc)) {
+        if (!t.tier || !g_counters.tier0_regions.load(std::memory_order_acquire)) return host;
+        // Only a hit needs its tier checked here. A displaced entry is
+        // still arbitrated under the publication lock after preparation.
         TimedShared lock(g.map);
         if (const MapEntry* entry = g.entries.find(pc); entry && !replaceable(*entry, t.tier)) return entry->host;
     }
@@ -1700,9 +1704,10 @@ namespace {
 // region on the page, and most of them are needed again with the same bytes.
 // A kept region is installed only if the words it was translated from are
 // unchanged, verified under write protection like a fresh translation.
+using ReadLog = std::vector<std::pair<std::uint64_t, std::uint32_t>>;
 struct Reusable {
     TranslatedRegion region;
-    std::vector<std::pair<std::uint64_t, std::uint32_t>> reads;
+    ReadLog reads;
 };
 auto& g_reusable = *new std::unordered_map<std::uint64_t, Reusable>();
 // Secondary page index (4 KiB page -> kept region start pcs) so
@@ -1720,7 +1725,9 @@ void reusable_index_add(std::uint64_t pc, const TranslatedRegion& region) {
             if (page == last_page) continue;
             last_page = page;
             auto& list = g_reusable_by_page[page];
-            if (std::find(list.begin(), list.end(), pc) == list.end()) list.push_back(pc);
+            // keep_reusable removed any old entry, and holds g.translate
+            // throughout. Only a repeated range of this PC can duplicate it.
+            if (list.empty() || list.back() != pc) list.push_back(pc);
         }
     }
 }
@@ -1835,10 +1842,10 @@ void apply_reusable_drops() {
     g_reusable_count.store(g_reusable.size(), std::memory_order_release);
 }
 
-void keep_reusable(std::uint64_t pc, TranslatedRegion& region, LiveCodeSource& source,
+void keep_reusable(std::uint64_t pc, TranslatedRegion& region, ReadLog& reads,
                    std::optional<std::unordered_map<std::uint64_t, Reusable>>& drop_reusable,
                    std::optional<std::map<std::uint64_t, std::vector<std::uint64_t>>>& drop_index) {
-    const std::size_t bytes = region.code.size() + source.reads().size() * 16 + 256;
+    const std::size_t bytes = region.code.size() + reads.size() * 16 + 256;
     if (g_reusable_bytes + bytes > kReusableLimit) {
         drop_reusable.emplace();
         drop_index.emplace();
@@ -1852,7 +1859,7 @@ void keep_reusable(std::uint64_t pc, TranslatedRegion& region, LiveCodeSource& s
         g_reusable_bytes -= std::min(g_reusable_bytes, kept.region.code.size() + kept.reads.size() * 16 + 256);
     }
     std::swap(kept.region, region);
-    source.swap_reads(kept.reads);
+    reads.swap(kept.reads);
     reusable_index_add(pc, kept.region);
     g_reusable_bytes += bytes;
     for (const auto& [rb, re] : kept.region.guest_ranges) {
@@ -1903,44 +1910,50 @@ const void* install_from_copy_source(std::uint64_t pc, std::int64_t delta, LiveC
 // The pcs guest threads are translating now (translate_and_install). Another
 // thread that needs one of them waits for its installation instead of
 // translating the same code again; different pcs translate in parallel.
-struct InFlight {
+struct alignas(64) InFlight {
     host::RwLock lock;
     host::CondVar done;
     std::vector<std::uint64_t> pcs;
     std::uint32_t waiters{0};
 };
-InFlight& g_in_flight = *new InFlight();
+// Keep unrelated translations and their wait queues independent. Hash the
+// whole PC so functions with the same alignment don't all use the same lock.
+constexpr unsigned kClaimBits = 5;
+InFlight* const g_in_flight = new InFlight[1u << kClaimBits];
 
 struct InFlightClaim {
-    explicit InFlightClaim(std::uint64_t pc) : pc_(pc) {
-        ExclusiveLock lock(g_in_flight.lock);
-        while (std::find(g_in_flight.pcs.begin(), g_in_flight.pcs.end(), pc) != g_in_flight.pcs.end()) {
+    explicit InFlightClaim(std::uint64_t pc)
+        : pc_(pc), shard_(g_in_flight[((pc >> 2) * 0x9E3779B97F4A7C15ull) >> (64 - kClaimBits)]) {
+        ExclusiveLock lock(shard_.lock);
+        auto& pcs = shard_.pcs;
+        while (std::find(pcs.begin(), pcs.end(), pc) != pcs.end()) {
             count(g_counters.translation_waits);
-            ++g_in_flight.waiters;
-            g_in_flight.done.wait_for(g_in_flight.lock, host::kWaitForever);
-            --g_in_flight.waiters;
+            ++shard_.waiters;
+            shard_.done.wait_for(shard_.lock, host::kWaitForever);
+            --shard_.waiters;
         }
-        g_in_flight.pcs.push_back(pc);
+        pcs.push_back(pc);
     }
     ~InFlightClaim() {
         bool wake = false;
         {
-            ExclusiveLock lock(g_in_flight.lock);
-            auto& pcs = g_in_flight.pcs;
+            ExclusiveLock lock(shard_.lock);
+            auto& pcs = shard_.pcs;
             const auto it = std::find(pcs.begin(), pcs.end(), pc_);
             if (it != pcs.end()) {
                 *it = pcs.back();
                 pcs.pop_back();
             }
-            wake = g_in_flight.waiters != 0;
+            wake = shard_.waiters != 0;
         }
-        if (wake) g_in_flight.done.notify_all();
+        if (wake) shard_.done.notify_all();
     }
     InFlightClaim(const InFlightClaim&) = delete;
     InFlightClaim& operator=(const InFlightClaim&) = delete;
 
 private:
     std::uint64_t pc_;
+    InFlight& shard_;
 };
 
 // Persists a JIT translation: in its module's cache, or in the source
@@ -1957,18 +1970,27 @@ bool preload_following(std::uint64_t base, std::uint64_t pc);
 } // namespace
 
 const void* translate_and_install(std::uint64_t pc) {
+    // A collision in the direct-mapped lookup is not a translation. Resolve
+    // it under just the shared map lock. If a translation completed between
+    // the miss and our claim, check again (even if its slot was displaced).
+    const auto seq = current_install_seq();
+    if (const void* host = find_entry(pc)) return host;
     TickScope total{g_counters.translate_ticks};
     // Cache lookups, translations and installs of different pcs run in
     // parallel (install arbitrates under the map lock, as for the preloader);
     // g.translate guards only g_reusable here.
     InFlightClaim claim(pc);
+    if (seq != current_install_seq())
+        if (const void* host = find_entry(pc)) return host;
     const TranslateOptions topts = first_tier_options(pc);
     const bool cache = options().enable_translation_cache;
     bool try_cache = cache;
     unsigned cache_attempts = 0;
     for (unsigned attempt = 0; attempt < 32; ++attempt) {
-        if (const void* host = find_entry(pc)) return host;
-        if (attempt) count(g_counters.translation_retries);
+        if (attempt) {
+            if (const void* host = find_entry(pc)) return host;
+            count(g_counters.translation_retries);
+        }
         thread_local TranslatedRegion region;
         if (try_cache) {
             // One attempt (two if the first one had to write-protect a page):
@@ -2002,7 +2024,11 @@ const void* translate_and_install(std::uint64_t pc) {
         // region's vectors once warm.
         thread_local LiveCodeSource source;
         const bool registered = in_non_image_code_memory(pc);
-        if (registered && attempt == 0 && g_reusable_count.load(std::memory_order_acquire) != 0) {
+        // A JIT appending code past the last kept range can't reuse it.
+        // Avoid serializing these first translations on g.translate twice.
+        if (registered && attempt == 0 && g_reusable_count.load(std::memory_order_acquire) != 0 &&
+            (g_reusable_drops_pending.load(std::memory_order_acquire) ||
+             (pc >= g_reusable_min.load(std::memory_order_relaxed) && pc < g_reusable_max.load(std::memory_order_relaxed)))) {
             std::lock_guard reusable(g.translate);
             apply_reusable_drops();
             if (auto it = g_reusable.find(pc); it != g_reusable.end() && same_words(it->second.reads)) {
@@ -2050,11 +2076,18 @@ const void* translate_and_install(std::uint64_t pc) {
             // Explicit-flush (MAP_JIT) pages only invalidate the exact flushed
             // byte range, so deep-copying every JIT region hurts compile time.
             if (registered && !page_explicit_flush(pc & ~(kPage - 1))) {
+                // LiveCodeSource reserves at least 256 reads (4 KiB). A
+                // tiny region shouldn't retain a whole scratch allocation
+                // and force a new one on the next translation. Compact it
+                // before taking g.translate, and still move long logs.
+                ReadLog reads;
+                if (source.reads().size() < source.reads().capacity() / 4) reads = source.reads();
+                else source.swap_reads(reads);
                 std::optional<std::unordered_map<std::uint64_t, Reusable>> drop_reusable;
                 std::optional<std::map<std::uint64_t, std::vector<std::uint64_t>>> drop_index;
                 {
                     std::lock_guard reusable(g.translate);
-                    keep_reusable(pc, region, source, drop_reusable, drop_index);
+                    keep_reusable(pc, region, reads, drop_reusable, drop_index);
                 }
             }
             return installed;
@@ -2566,7 +2599,8 @@ std::uint32_t preload_main(void*) {
             }
             if (g_preload.stopping && g_preload.busy == 0) g_preload.wake.notify_all();
         }
-        g_preload.wake.notify_all();
+        // This worker immediately polls the queue again. A continuation
+        // replaces one consumed range, so it creates no extra parallel work.
     }
 }
 
@@ -2605,7 +2639,7 @@ void module_ready(std::uint64_t base, std::uint64_t sequence) {
             --g_preload.threads;
         }
     }
-    g_preload.wake.notify_all();
+    g_preload.wake.notify_one();
 }
 
 } // namespace
@@ -3073,18 +3107,20 @@ static bool ends_inline_cache(const Region& r, const ExitInfo& e) {
 // emptied from time to time and refill with what they call then: 50 ms after
 // the first one filled up, and after twice as long each time.
 static auto& g_full_inline_caches = *new std::vector<std::uint64_t>();
-static std::uint64_t g_inline_cache_reset_at = 0;
+static std::atomic<std::uint64_t> g_inline_cache_reset_at{UINT64_MAX};
 static std::uint64_t g_inline_cache_reset_delay = 0;
 
 // True if no thread but the caller can be in translated code, nor the caller
 // itself in an outer guest call. After the caller's own writes, a thread that
-// enters later sees them (the fence pairs with GuestActiveScope's exchange).
+// enters later sees them (the fence pairs with GuestActiveScope's exchange
+// or the callback stub's locked unpark). Plain unbracketed host entries
+// remain active. The FP live bit alone provides no such ordering.
 static bool no_other_active_guest() {
     const ThreadState* self = current_thread_state();
     bool alone = !self || self->guest_active_depth <= 1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     for_each_thread_state([&](ThreadState& ts) {
-        if (&ts != self && ts.guest_inactive_seq.load(std::memory_order_acquire) == UINT64_MAX) alone = false;
+        if (&ts != self && ts.guest_inactive_seq.load(std::memory_order_acquire) == ThreadState::kActive) alone = false;
     });
     return alone;
 }
@@ -3098,6 +3134,7 @@ static bool reset_full_inline_caches() {
     if (!no_other_active_guest()) return false;
     struct Emptied { Region* region; std::uint32_t index; std::int32_t linked, tail; };
     std::vector<Emptied> emptied;
+    emptied.reserve(g_full_inline_caches.size() * 2);
     for (const auto field : g_full_inline_caches) {
         Region* r = region_at(field);
         std::uint32_t index;
@@ -3140,11 +3177,26 @@ bool reset_full_inline_caches_for_tests() {
 }
 
 void link_exit(std::uint64_t field, std::uint64_t target_pc, const void* host) {
-    ExclusiveLock lock(g.map);
-    if (!g_full_inline_caches.empty() && ticks_now() >= g_inline_cache_reset_at) {
-        reset_full_inline_caches();
-        g_inline_cache_reset_delay *= 2;
-        g_inline_cache_reset_at = ticks_now() + g_inline_cache_reset_delay;
+    // Resolving a demand miss normally linked the pending branch already.
+    // A matching rel32 needs no map mutation. Read only the aligned branch
+    // word, never region metadata, and keep the guarded read for stale exits.
+    // A concurrent unlink is responsible for queuing its own pending link.
+    std::uint32_t displacement;
+    if ((field & 3) == 0 && in_arena(field) && safe_read32(field, displacement) &&
+        displacement == static_cast<std::uint32_t>(reinterpret_cast<std::uint64_t>(host) - (field + 4))) {
+        const auto deadline = g_inline_cache_reset_at.load(std::memory_order_relaxed);
+        if (deadline == UINT64_MAX || ticks_now() < deadline) return;
+    }
+    // Signal waiting demand traffic just like install(): a preloader holding
+    // the map then yields between regions instead of finishing its batch.
+    TimedExclusive lock(g.map);
+    if (!g_full_inline_caches.empty() && ticks_now() >= g_inline_cache_reset_at.load(std::memory_order_relaxed)) {
+        // A busy peer is a missed opportunity, not a completed reset.
+        // Retry at the initial cadence instead of doubling the delay.
+        const bool reset = reset_full_inline_caches();
+        if (reset) g_inline_cache_reset_delay *= 2;
+        const auto delay = reset ? g_inline_cache_reset_delay : host::tick_frequency() / 20;
+        g_inline_cache_reset_at.store(ticks_now() + delay, std::memory_order_relaxed);
     }
     Region* r = region_at(field);
     if (!r || r->dead) return;
@@ -3181,7 +3233,7 @@ void link_exit(std::uint64_t field, std::uint64_t target_pc, const void* host) {
                 x64::Assembler::patch_rel32(r->code + after_je + 4, r->code + lookup);
                 if (g_full_inline_caches.empty() && !g_inline_cache_reset_delay) {
                     g_inline_cache_reset_delay = host::tick_frequency() / 20;
-                    g_inline_cache_reset_at = ticks_now() + g_inline_cache_reset_delay;
+                    g_inline_cache_reset_at.store(ticks_now() + g_inline_cache_reset_delay, std::memory_order_relaxed);
                 }
                 g_full_inline_caches.push_back(field);
             }
@@ -3552,11 +3604,25 @@ const void* host_callback_code(HostCallback callback, void* user) {
     x64::Assembler a(160);
     a.mov(64, Gp::rbx, ptr(Gp::r15, x_disp(30)));
     a.mov(64, field(offsetof(GuestContext, pc)), Gp::rbx);
+    // R12 is callee-saved. This is a flushed-state trampoline, so the
+    // convention registers are reloaded before the guest continuation.
+    constexpr auto activity = static_cast<std::int32_t>(offsetof(rt::ThreadState, guest_inactive_seq));
+    a.mov(64, Gp::r12, field(offsetof(GuestContext, thread)));
     rt::emit_fp_state_to_context(a, ptr(Gp::rsp, 8));
+    // At deeper nesting an interrupted outer guest may still have a
+    // pending compare. Keep the same conservative rule as the resetter.
+    const auto nested = a.new_label();
+    a.cmp(32, ptr(Gp::r12, offsetof(rt::ThreadState, guest_active_depth)), 1);
+    a.jcc_short(x64::Cond::ne, nested);
+    a.mov(64, ptr(Gp::r12, activity), static_cast<std::int32_t>(rt::ThreadState::kHostCallback));
+    a.bind(nested);
     a.lea(64, Gp::rcx, ptr(Gp::r15, -kContextBias));
     a.mov_imm64(Gp::rdx, reinterpret_cast<std::uint64_t>(user));
     a.mov_imm64(Gp::rax, reinterpret_cast<std::uint64_t>(callback));
     a.call(Gp::rax);
+    // Store -> load barrier before any translated comparison can run.
+    a.mov_imm(Gp::rax, rt::ThreadState::kActive);
+    a.xchg(64, ptr(Gp::r12, activity), Gp::rax);
     rt::emit_fp_state_from_context(a, ptr(Gp::rsp, 8));
     const x64::Label redirect = a.new_label(), miss = a.new_label(), interrupt = a.new_label();
     a.cmp(64, Gp::rbx, field(offsetof(GuestContext, pc)));
@@ -3674,7 +3740,7 @@ void install_leaf_code(std::uint64_t guest_pc, x64::Assembler& a) {
     rt::install_host_entry(guest_pc, code);
 }
 
-void register_host_leaf_impl(std::uint64_t guest_pc, HostLeafWithData leaf, void* leaf_data, bool has_data,
+void register_host_leaf_impl(std::uint64_t guest_pc, std::uint64_t leaf, void* leaf_data, bool has_data,
                              bool needs_sp, HostCallback callback, void* user) {
     using x64::Gp;
     using x64::ptr;
@@ -3727,7 +3793,7 @@ void register_host_leaf_impl(std::uint64_t guest_pc, HostLeafWithData leaf, void
     }
     a.lea(64, Gp::rcx, ptr(Gp::r15, -kContextBias));
     if (has_data) a.mov_imm64(Gp::rdx, reinterpret_cast<std::uint64_t>(leaf_data));
-    a.mov_imm64(Gp::rax, reinterpret_cast<std::uint64_t>(leaf));
+    a.mov_imm64(Gp::rax, leaf);
     a.call(Gp::rax);
     if (rsp_save != Gp::none) a.mov(64, Gp::rsp, rsp_save);
     else a.mov(64, Gp::rsp, ptr(Gp::rsp, 32));
@@ -3750,15 +3816,15 @@ void register_host_leaf_impl(std::uint64_t guest_pc, HostLeafWithData leaf, void
 // entry covers it). It is installed without an adapter; the callback's own
 // entry, behind its adapter, is the fallback.
 void register_host_leaf(std::uint64_t guest_pc, HostLeaf leaf, HostCallback callback, void* user) {
-    register_host_leaf_impl(guest_pc, reinterpret_cast<HostLeafWithData>(leaf), nullptr, false, true, callback, user);
+    register_host_leaf_impl(guest_pc, reinterpret_cast<std::uint64_t>(leaf), nullptr, false, true, callback, user);
 }
 
 void register_host_leaf(std::uint64_t guest_pc, HostLeafWithData leaf, void* leaf_data, HostCallback callback, void* user) {
-    register_host_leaf_impl(guest_pc, leaf, leaf_data, true, true, callback, user);
+    register_host_leaf_impl(guest_pc, reinterpret_cast<std::uint64_t>(leaf), leaf_data, true, true, callback, user);
 }
 
 void register_host_fp_leaf(std::uint64_t guest_pc, HostLeaf leaf, HostCallback callback, void* user) {
-    register_host_leaf_impl(guest_pc, reinterpret_cast<HostLeafWithData>(leaf), nullptr, false, false, callback, user);
+    register_host_leaf_impl(guest_pc, reinterpret_cast<std::uint64_t>(leaf), nullptr, false, false, callback, user);
 }
 
 void register_host_stack_probe(std::uint64_t guest_pc, HostCallback callback, void* user) {

@@ -1335,6 +1335,86 @@ FX_TEST(core_tier2_entry_counter_policy_boundary) {
     }
 }
 
+// A RET polls for interrupts where it can run from a continuation without
+// having raised SP (PlanInst::return_poll): only such returns can follow each
+// other forever. Every program is main up to its first RET, then a leaf.
+FX_TEST(core_return_poll_needs_a_popped_frame) {
+    using namespace a64;
+    register_families();
+    DiffRunner r;
+    const auto push = ldst_pair(2, 3, false, -2, 30, 31, 29);   // stp x29, x30, [sp, #-16]!
+    const auto pop = ldst_pair(2, 1, true, 2, 30, 31, 29);      // ldp x29, x30, [sp], #16
+    const auto save = mov_x(19, 30), restore = mov_x(30, 19);
+    struct Case {
+        const char* label;
+        std::vector<std::uint32_t> main;
+        bool poll;
+    };
+    const std::vector<Case> cases = {
+        {"frame", {push, blr(12), pop, ret()}, false},
+        {"frame, str/ldr", {ldst_imm9(3, 0, -16, 3, 31, 30), blr(12), ldst_imm9(3, 1, 16, 1, 31, 30), ret()}, false},
+        {"frame, sub/add", {add_imm(true, true, false, 31, 31, 32), save, blr(12), restore, add_imm(true, false, false, 31, 31, 32), ret()}, false},
+        {"frame, ldp d8, d9", {save, 0x6dbf27e8, blr(12), restore, 0x6cc127e8, ret()}, false},
+        {"both paths pop", {push, blr(12), cbz(true, false, 3, 0), pop, ret(), pop, ret()}, false},
+        {"no frame", {save, blr(12), restore, ret()}, true},
+        {"balanced after the call", {save, blr(12), restore, push, pop, ret()}, true},
+        {"one path pops", {push, pop, save, blr(12), restore, cbz(true, true, 3, 31), push, pop, ret()}, true},
+        {"sp from a register", {push, add_imm(true, false, false, 29, 31, 0), blr(12), add_imm(true, false, false, 31, 29, 0), pop, ret()}, true},
+        {"a loop lowers sp", {save, movw(true, 2, 0, 3, 20), blr(12), restore, add_imm(true, true, false, 31, 31, 16),
+                              add_imm(true, true, false, 20, 20, 1), cbz(true, true, -2, 20), add_imm(true, false, false, 31, 31, 48), ret()}, true},
+    };
+    for (const auto& c : cases) {
+        auto prog = c.main;
+        const auto leaf = prog.size();
+        prog.push_back(ret());
+        std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(r.program_base())), prog.data(), prog.size() * 4);
+        const BufferCode code(r.code_base(), r.program_base() + prog.size() * 4);
+        core::Plan plan;
+        core::build_plan(r.program_base(), code, {}, core::default_plan_overrides(), plan);
+        const auto last = plan.find(r.program_base() + 4 * (leaf - 1));
+        FX_REQUIRE(last >= 0 && plan.entries.size() > 1);
+        if (plan.insts[last].return_poll != c.poll) std::fprintf(stderr, "    %s\n", c.label);
+        FX_CHECK_EQ(plan.insts[last].return_poll, c.poll);
+        for (unsigned k = 0; k < 4; ++k) {
+            auto ctx = r.context(0xf700 + k);
+            ctx.x[0] = k & 1;
+            ctx.x[12] = r.program_base() + 4 * leaf;
+            r.machine.options.optimize = static_cast<std::int8_t>(k >> 1);
+            FX_CHECK(r.run(prog, ctx, c.label));
+        }
+    }
+    r.machine.options.optimize = -1;
+}
+
+// target_flags_dead looks through a callee's own first calls: what runs next
+// is their target. All of it is a dependency of the region.
+FX_TEST(core_dead_target_scan_follows_calls) {
+    using namespace a64;
+    register_families();
+    DiffRunner r;
+    const auto base = r.program_base();
+    const auto cmp = add_shift(true, true, true, 0, 2, 0, 1, 31);   // cmp x1, x2
+    const auto use = csel(true, false, 6, 0, 0, 5, 7);              // csel x7, x5, x6, eq
+    const auto push = ldst_pair(2, 3, false, -2, 30, 31, 29);
+    const auto dead = [&](const std::vector<std::uint32_t>& words, bool image = true) {
+        std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(base)), words.data(), words.size() * 4);
+        BufferCode code(r.code_base(), base + words.size() * 4);
+        code.image = image;
+        core::Plan plan;
+        const bool result = core::target_flags_dead(code, base, plan);
+        const std::vector<std::pair<std::uint64_t, std::uint64_t>> scanned = {{base, base + 8}, {base + 16, base + 20}};
+        if (result) FX_CHECK(plan.dependency_ranges == scanned);
+        else FX_CHECK(plan.dependency_ranges.empty());
+        return result;
+    };
+    FX_CHECK(dead({push, bl(3), use, ret(), cmp, ret()}));
+    FX_CHECK(!dead({push, bl(3), cmp, ret(), use, ret()}));           // the callee reads first
+    FX_CHECK(!dead({push, bl(3), cmp, ret(), ret(), cmp}));           // it returns with the caller's flags
+    FX_CHECK(!dead({push, blr(8), cmp, ret(), cmp, ret()}));          // an unknown callee
+    FX_CHECK(!dead({push, bl(3), use, ret(), cmp, ret()}, false));
+    FX_CHECK(!dead({push, bl(3), use, ret(), bl(1), bl(1), cmp}));    // too many
+}
+
 // Fast Tier-0 mode for volatile/non-image JIT code: skips multi-pass liveness,
 // pin-weight selection, cross-block carry, and Belady lookahead while keeping
 // global convention pins intact, counting both small acyclic and cyclic regions

@@ -65,6 +65,67 @@ FX_TEST(fp_length_decoder_counts_assembled_sequences) {
     FX_CHECK_EQ(count_x64_instructions(a.bytes()), n);
 }
 
+FX_TEST(fp_short_vector_masks_clear_inactive_lanes) {
+    if (!fp_host_features().avx) return;
+    const auto abs = enc::v2(0, 0, 2, 0x0f, 0, 1);
+    const auto neg = enc::v2(0, 1, 2, 0x0f, 0, 1);
+    const auto abd = enc::v3(0, 1, 2, 0x1a, 0, 1, 2);
+    FX_CHECK_EQ(emitted_instructions(abs), 1u);
+    FX_CHECK_EQ(emitted_instructions(neg, true, true), 1u);
+    if (fpx::fp_on(fpx::fp_old_mask)) FX_CHECK_EQ(emitted_instructions(abd), 2u);
+    auto c = testing::random_context(721);
+    c.v[1][0] = 0x80000000c0000000ull;   // -2, -0
+    c.v[1][1] = 0x40000000bf800000ull;
+    c.v[2][0] = 0x3f80000040400000ull;
+    c.v[2][1] = 0x3f80000040000000ull;
+    for (auto w : {abs, neg, abd})
+        FX_REQUIRE(check_word(w, c, {}, "short vector mask"));
+}
+
+FX_TEST(fp_scalar_clean_factor_and_reversed_compare) {
+    if (!fp_host_features().avx) return;
+    for (const unsigned ft : {0u, 1u}) {
+        auto start = testing::random_context(722 + ft);
+        start.fpcr = 0;
+        start.v[1][0] = ft ? d2b(3.0) : f2b(3.0f);
+        start.v[2][0] = ft ? d2b(-2.0) : f2b(-2.0f);
+        start.v[3][0] = ft ? d2b(1.0) : f2b(1.0f);
+        for (const unsigned clean : {1u, 2u}) {
+            AliasOptions opt{};
+            if (ft) opt.zero64 = 1u << clean;
+            else opt.zero32 = 1u << clean;
+            auto input = start;
+            apply_zero_claims(input, opt);
+            const auto run = [&](std::uint32_t word, const GuestContext& expected) {
+                auto actual = input;
+                FX_REQUIRE(run_aliasing(actual, std::span(&word, 1), fp_mxcsr_for_fpcr(0), opt));
+                FX_REQUIRE(compare_fp(expected, actual, {}, 0, "one zero-extended operand"));
+            };
+            if (fp_host_features().fma) {
+                for (unsigned op = 0; op < 4; ++op) {
+                    auto expected = input;
+                    const auto word = enc::fp3(op >> 1, op & 1, ft, 0, 1, 2, 3);
+                    FX_REQUIRE(testing::oracle_step(expected, word));
+                    run(word, expected);
+                }
+            }
+            // Scalar FCMGE/FCMGT have no oracle. Check 3 vs -2 and 3 vs 3.
+            for (const bool equal : {false, true}) {
+                if (equal) input.v[2][0] = input.v[1][0];
+                for (const unsigned rd : {0u, 1u, 2u}) {
+                    auto expected = input;
+                    expected.pc += 4;
+                    expected.v[rd][0] = ft ? ~0ull : 0xffffffffull;
+                    expected.v[rd][1] = 0;
+                    run(enc::s3(1, ft, 0x1c, rd, 1, 2), expected);
+                    if (equal) expected.v[rd][0] = 0;
+                    run(enc::s3(1, 2 | ft, 0x1c, rd, 1, 2), expected);
+                }
+            }
+        }
+    }
+}
+
 // ---- driver ------------------------------------------------------------------------------
 
 namespace transmute::fx::fptest {

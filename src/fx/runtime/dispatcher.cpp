@@ -160,15 +160,17 @@ void raise_brk(GuestContext& ctx, std::uint32_t immediate) {
 
 struct GuestActiveScope {
     ThreadState& ts;
-    bool was_inactive;
+    std::uint64_t previous;
     explicit GuestActiveScope(ThreadState& state) noexcept
-        : ts(state), was_inactive(state.guest_inactive_seq.load(std::memory_order_relaxed) != UINT64_MAX) {
+        : ts(state), previous(ts.guest_inactive_seq.exchange(ThreadState::kActive, std::memory_order_seq_cst)) {
         ++ts.guest_active_depth;
-        if (was_inactive) ts.guest_inactive_seq.exchange(UINT64_MAX, std::memory_order_seq_cst);
     }
     ~GuestActiveScope() noexcept {
         --ts.guest_active_depth;
-        if (was_inactive) ts.guest_inactive_seq.store(current_install_seq(), std::memory_order_release);
+        // Nested calls (including exceptional unwinds) restore the enclosing
+        // callback or active guest. An idle thread gets a fresh watermark.
+        ts.guest_inactive_seq.store(previous >= ThreadState::kHostCallback ? previous : current_install_seq(),
+                                    std::memory_order_release);
     }
 };
 
@@ -176,11 +178,12 @@ struct GuestHostCallScope {
     ThreadState& ts;
     bool suspended;
     explicit GuestHostCallScope(ThreadState& state) noexcept
-        : ts(state), suspended(state.guest_inactive_seq.load(std::memory_order_relaxed) == UINT64_MAX) {
+        : ts(state), suspended(state.guest_active_depth == 1 &&
+                               state.guest_inactive_seq.load(std::memory_order_relaxed) == ThreadState::kActive) {
         if (suspended) ts.guest_inactive_seq.store(current_install_seq(), std::memory_order_release);
     }
     ~GuestHostCallScope() noexcept {
-        if (suspended) ts.guest_inactive_seq.exchange(UINT64_MAX, std::memory_order_seq_cst);
+        if (suspended) ts.guest_inactive_seq.exchange(ThreadState::kActive, std::memory_order_seq_cst);
     }
 };
 
@@ -493,7 +496,6 @@ static void run_guest_from_code(GuestContext& ctx, const void* code) {
         ctx.fp_mxcsr_live = 1;
         const auto mxcsr = g_stubs.enter(&ctx, code, entry_mxcsr);
         ctx.fp_mxcsr_live = 0;
-        nzcv_normalize(ctx);   // a region exit's raw flags (context.hpp)
         ctx.fpsr = fpsr_with_mxcsr_flags(ctx.fpsr, mxcsr);
         const auto reason = ctx.exit_reason;
         const auto arg = ctx.exit_arg;
@@ -503,14 +505,19 @@ static void run_guest_from_code(GuestContext& ctx, const void* code) {
         ctx.exit_arg = 0;
         ++ts.exits[reason & 15];   // per-thread: no shared cache line on the exit path
         if (trace) trace_exit(ctx, reason);
+        // invoke restores the caller's NZCV on return, as does the
+        // RepeatedGuestCall scope. Only dispatcher exits consume these flags.
         if (reason == static_cast<std::uint32_t>(ExitReason::return_to_host)) return;
+        nzcv_normalize(ctx);
         code = handle_exit(ctx, ts, reason, arg);
     }
 }
 
 void run_guest(GuestContext& ctx) {
     GuestActiveScope active_scope(*static_cast<ThreadState*>(ctx.thread));
-    run_guest_from_code(ctx, code_for_pc(ctx));
+    // Keep an ordinary host-to-guest hit out of the translation/fault frame.
+    const void* code = lookup_probe(ctx.pc);
+    run_guest_from_code(ctx, code ? code : code_for_pc(ctx));
 }
 
 std::uint64_t host_call_bridge_entry(std::uint64_t target, const std::uint64_t* args, std::uint64_t* xmm) {
@@ -614,6 +621,10 @@ namespace transmute::fx {
 void set_svc_handler(SvcHandler handler) { rt::g_svc_handler.store(handler, std::memory_order_release); }
 
 [[noreturn]] void exit_to_dispatcher(GuestContext& ctx, ExitReason reason, std::uint64_t arg) {
+    // The nonlocal exit skips the callback's normal return sequence.
+    auto& ts = *static_cast<rt::ThreadState*>(ctx.thread);
+    if (ts.guest_inactive_seq.load(std::memory_order_relaxed) == rt::ThreadState::kHostCallback)
+        ts.guest_inactive_seq.exchange(rt::ThreadState::kActive, std::memory_order_seq_cst);
     // From host code at an FP boundary (a host callback, override thunk, or
     // interrupt request): ctx.fpsr is authoritative (fp_mxcsr_live == 0), so
     // the stale MXCSR flags must not be folded in at the exit (the next region

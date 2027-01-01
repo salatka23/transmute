@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cwctype>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -124,8 +125,13 @@ std::uint32_t scheduler_main(void*) {
             while (n < b.pending.size() && length + b.pending[n].size() + 10 < kMaxCommandLine)
                 length += b.pending[n++].size() + 10;
             n = std::max<std::size_t>(n, 1);
-            batch.assign(b.pending.begin(), b.pending.begin() + static_cast<std::ptrdiff_t>(n));
-            b.pending.erase(b.pending.begin(), b.pending.begin() + static_cast<std::ptrdiff_t>(n));
+            if (n == b.pending.size()) {
+                batch.swap(b.pending);
+            } else {
+                const auto end = b.pending.begin() + static_cast<std::ptrdiff_t>(n);
+                std::move(b.pending.begin(), end, std::back_inserter(batch));
+                b.pending.erase(b.pending.begin(), end);
+            }
             b.first_ms = b.last_ms = host::monotonic_ms() - kQuietMs;   // a remainder goes out right away
             program = b.program;
             threads = b.threads;
@@ -259,11 +265,14 @@ void set_background_thread_qos(void* thread) noexcept {
 void background_aot_request(const std::wstring& image_path) {
     Background& b = B();
     if (b.stopping.load() || image_path.empty()) return;
-    bool start = false;
+    bool start = false, wake = false;
     b.lock.lock();
     if (!b.program.empty() && b.requested.insert(lower(image_path)).second) {
         const std::uint64_t now = host::monotonic_ms();
-        if (b.pending.empty()) b.first_ms = now;
+        if (b.pending.empty()) {
+            b.first_ms = now;
+            wake = true;
+        }
         b.last_ms = now;
         b.pending.push_back(image_path);
         b.requests.fetch_add(1);
@@ -283,7 +292,9 @@ void background_aot_request(const std::wstring& image_path) {
             b.lock.unlock();
         }
     }
-    b.wake.notify_all();
+    // Further appends only extend the quiet period. The single scheduler
+    // rechecks last_ms and the original maximum deadline when it wakes.
+    if (wake && !start) b.wake.notify_one();
 }
 
 bool background_aot_quiescent() noexcept {

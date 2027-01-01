@@ -556,12 +556,6 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
     };
 
     if (!exact) {
-        // Start the vector-to-integer transfer as soon as the compare
-        // finishes. The deferred fallback still has all its vector inputs
-        // and replaces out on a mismatch. Keep CMP adjacent to JNE.
-        const bool early = flag && defer && counter == Gp::none && sign_is_bit0 && !m.inv &&
-                           flag->flag.base != out && flag->flag.index != out;
-        if (early) short_form();
         if (flag) {
             if (counter == Gp::none) a.cmp(pair ? 32 : 16, flag->flag, 0);
             else if (pair) a.mov(32, counter, flag->flag);
@@ -586,8 +580,10 @@ unsigned emit_movemask(EmitContext& ctx, std::span<const std::uint32_t> words) {
             } else {
                 a.jcc(x64::Cond::ne, cold);
             }
-            // Fast path runs straight through inline; general fallback is deferred cold.
-            if (!early) short_form();
+            // Schedule the independent guard between the lane compare and
+            // MOVMSKPS. Keep CMP/JNE together and skip the vector-to-GPR
+            // transfer entirely on the fallback path.
+            short_form();
             a.bind(done);
             if (!drop_vd) {
                 emit_vmovd_from_gpr(a, v.avx, dst, out);   // every source is consumed

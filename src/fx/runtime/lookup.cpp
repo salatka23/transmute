@@ -14,10 +14,10 @@
 #include <atomic>
 
 namespace transmute::fx::rt {
-namespace {
 
-std::uint64_t* g_table{};
-std::uint8_t* g_base{};   // immutable for the lifetime of the table
+LookupStorage g_lookup;
+
+namespace {
 
 // Both generated probes index from the low dword and the full shifted tag.
 // The live probe rejects zero as a whole word before checking the tag, so
@@ -26,37 +26,31 @@ static_assert(kLookupIndexBits + 2 <= 32 && kArenaReserve <= (1ull << 32));
 
 bool encode(std::uint64_t pc, const void* host, std::uint64_t& value) noexcept {
     const auto tag = pc >> kLookupTagShift;
-    const auto offset = reinterpret_cast<std::uint64_t>(host) - reinterpret_cast<std::uint64_t>(g_base);
+    const auto offset = reinterpret_cast<std::uint64_t>(host) - reinterpret_cast<std::uint64_t>(g_lookup.base);
     if ((pc & 3) != 0 || tag > 0xffffffffULL || offset == 0 || offset >= kArenaReserve) return false;
     value = (tag << 32) | offset;
     return true;
 }
 
-std::atomic_ref<std::uint64_t> slot(std::uint64_t pc) noexcept {
-    return std::atomic_ref<std::uint64_t>(g_table[lookup_index(pc)]);
-}
-
 } // namespace
 
 void lookup_initialize() {
-    g_base = arena_base();
-    g_table = static_cast<std::uint64_t*>(host::vm::allocate(nullptr, (kLookupMask + 1) * sizeof(std::uint64_t),
-                                                             host::vm::kReadWrite));
-    if (!g_table) fatal("fx runtime: cannot allocate the lookup table");
+    g_lookup.base = arena_base();
+    g_lookup.table = static_cast<std::uint64_t*>(
+        host::vm::allocate(nullptr, (kLookupMask + 1) * sizeof(std::uint64_t), host::vm::kReadWrite));
+    if (!g_lookup.table) fatal("fx runtime: cannot allocate the lookup table");
 }
-
-std::uint64_t* lookup_table() noexcept { return g_table; }
 
 void lookup_install(std::uint64_t pc, const void* host) noexcept {
     std::uint64_t value;
-    if (encode(pc, host, value)) slot(pc).store(value, std::memory_order_release);
+    if (encode(pc, host, value)) lookup_slot(pc).store(value, std::memory_order_release);
 }
 
 void lookup_remove_noscrub(std::uint64_t pc, const void* host) noexcept {
     table_shadow_scrub(host);   // every path that drops an entry comes here
     std::uint64_t value;
     if (encode(pc, host, value)) {
-        auto s = slot(pc);
+        auto s = lookup_slot(pc);
         std::uint64_t expected = value;
         // Full fence so both refill_live and indirect fills either get
         // scrubbed by the caller or observe the removal on their re-check.
@@ -67,14 +61,6 @@ void lookup_remove_noscrub(std::uint64_t pc, const void* host) noexcept {
 void lookup_remove(std::uint64_t pc, const void* host) noexcept {
     lookup_remove_noscrub(pc, host);
     fast_lookup_scrub(pc);
-}
-
-const void* lookup_probe(std::uint64_t pc) noexcept {
-    if ((pc & 3) != 0) return nullptr;
-    const auto value = slot(pc).load(std::memory_order_acquire);
-    const auto offset = static_cast<std::uint32_t>(value);
-    if (offset == 0 || (value >> 32) != (pc >> kLookupTagShift)) return nullptr;
-    return g_base + offset;
 }
 
 } // namespace transmute::fx::rt

@@ -92,6 +92,17 @@ FX_TEST(vector_ldr_str_unscaled_pre_post) {
     print_stats("after ldr_str_imm9");
 }
 
+FX_TEST(vector_ldr_str_s_preserve_bits_and_clear_upper_lanes) {
+    fill_buffer(18);
+    auto ctx = memory_context(420, 1);
+    ctx.v[0][0] = ctx.v[0][1] = ~0ull;
+    const std::uint32_t words[]{0xbd400420u, 0xbd000820u};   // LDR S0,[X1,#4], STR S0,[X1,#8]
+    for (const auto bits : {0x80000000u, 0x7f800123u, 0xffc00321u, 1u}) {
+        std::memcpy(buffer().data() + kBaseOffset + 4, &bits, sizeof(bits));
+        FX_REQUIRE(check_sequence(emit_vector_memory, ctx, words, "scalar S load/store", whole()));
+    }
+}
+
 FX_TEST(vector_ldr_str_register_offset) {
     fill_buffer(3);
     std::uint64_t state = 44;

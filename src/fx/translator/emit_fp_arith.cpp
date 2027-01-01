@@ -22,8 +22,6 @@ K base_minmax(K k) {
     }
 }
 
-bool is_nm(K k) { return k == K::fmaxnm || k == K::fminnm; }
-
 std::uint64_t abs_bits(unsigned es) {
     return es == 64 ? 0x7fffffffffffffffULL : es == 32 ? 0x7fffffffULL : 0x7fffULL;
 }
@@ -125,7 +123,11 @@ void guest_binary(FpEmit& e, const Inst& in, SseOp o, bool commutative, int imm,
     const auto cost = [&](const Opnd& x, int g) {
         return (x.is_mem ? 2 : 0) + (s.scalar && !zero_first(x, g) ? 3 : 0);
     };
-    const bool swap = commutative && e.avx() && cost(m, mg) < cost(n, ng);
+    // The ordered signalling greater predicates can also exchange their
+    // operands. Keep a slot on the right or a zero-extended scalar on the left.
+    const bool reverse_cmp = in.k == K::fcmgt || in.k == K::fcmge;
+    const bool swap = (commutative || reverse_cmp) && e.avx() && cost(m, mg) < cost(n, ng);
+    if (swap && reverse_cmp) imm = in.k == K::fcmgt ? pred_lt : pred_le;
     const Opnd& a = swap ? m : n;
     const Opnd& b = swap ? n : m;
     // 64-bit vectors: when both sources are zero above bit 64 and 0 OP 0 is
@@ -351,7 +353,7 @@ bool emit_minmax_const(FpEmit& e, const Inst& in, Shape s, unsigned w) {
         const Gp g = (!s.scalar && w == 64) ? e.gtmp() : Gp::none;
         const Xmm d = e.dest(in.rd);
         const SseOp mm = s.pick(is_max ? fops::max : fops::min), cmp = s.pick(fops::cmp);
-        const SseOp and_ = s.pick(fops::and_), or_ = s.pick(fops::or_), andn = s.pick(fops::andn);
+        const SseOp or_ = s.pick(fops::or_), andn = s.pick(fops::andn);
         const Label cold = e.as.new_label(), done = e.as.new_label();
         // c is known finite (never NaN): check NaN on x alone.
         if (s.scalar) {
@@ -1925,19 +1927,14 @@ bool emit_arith(FpEmit& e, const Inst& in) {
     }
     case K::fabd: {
         if (e.avx() && fp_on(fp_old_mask)) {
-            // |n - m|: AND with a pooled magnitude mask (scalar: upper lanes
-            // zero, so the result's upper lanes are zero too). A 64-bit
-            // vector's upper lanes are |0 - 0| = +0 when both sources are
-            // zero above bit 64.
+            // The magnitude mask also clears every inactive lane.
             const Xmm a = e.vec(in.rn);
             const Opnd b = e.src(in.rm);
             const Xmm t = e.tmp();
             const std::uint64_t mag = abs_bits(s.es);
-            const bool zero = s.scalar || w == 128 || (e.zero_above(in.rn, 64) && e.zero_above(in.rm, 64));
             e.op(s.pick(fops::sub), t, a, b);
             const Xmm d = e.dest(in.rd);
-            e.op(s.pick(fops::and_), d, t, Opnd::at(s.scalar ? e.kscalar(s.es, mag) : e.ksplat(s.es, mag)));
-            if (!zero) e.zero_upper(d, w);
+            e.op(s.pick(fops::and_), d, t, Opnd::at(s.scalar ? e.kscalar(s.es, mag) : e.ksplat(s.es, mag, w)));
             return true;
         }
         const Xmm a = e.vec(in.rn), b = e.vec(in.rm);
@@ -2478,10 +2475,18 @@ bool emit_fused(FpEmit& e, const Inst& in) {
     default: kind = FmaKind::fmsub; break;
     }
     const Opnd a = e.src(in.ra), n = e.src(in.rn), m = e.src(in.rm);
+    const SseOp load = dbl ? op::movsd : op::movss;   // scalar loads zero the upper lanes
+    if (!a.is_mem && n.is_mem && m.is_mem && in.rd != in.ra) {
+        // Load one factor into the fresh destination. The other stays in
+        // its slot even when it is also Rd (vsrc keeps the old value).
+        const Xmm d = e.dest(in.rd);
+        e.un(load, d, n);
+        e.fma(kind, FmaForm::f132, dbl, true, d, a.reg, m);
+        return true;
+    }
     const auto [f1, f1g, f2, f2gi] = factors(n, in.rn, m, in.rm, in.rd);
     const auto f2g = static_cast<unsigned>(f2gi);
     const Xmm d = e.dest(in.rd);
-    const SseOp load = dbl ? op::movsd : op::movss;   // scalar loads zero the upper lanes
     if (!a.is_mem && d == a.reg) {
         e.fma(kind, FmaForm::f231, dbl, true, d, f1, f2);
         if (!e.zero_above(in.ra, w)) e.zero_upper(d, w);
@@ -2501,6 +2506,12 @@ bool emit_fused(FpEmit& e, const Inst& in) {
     } else if (f2.is_mem) {   // d = f2 (loaded) * f1 + a
         e.un(load, d, f2);
         e.fma(kind, FmaForm::f213, dbl, true, d, f1, a);
+    } else if (e.zero_above(static_cast<unsigned>(f1g), w) || e.zero_above(f2g, w)) {
+        // Copy a clean factor instead of shuffling the addend to clear
+        // its upper lanes. The scalar FMA retains those of the destination.
+        const bool first = e.zero_above(static_cast<unsigned>(f1g), w);
+        e.mov(d, first ? f1 : f2.reg);
+        e.fma(kind, FmaForm::f213, dbl, true, d, first ? f2.reg : f1, a);
     } else {
         if (dbl) e.movq(d, a.reg);
         else e.ins0(d, a.reg);
@@ -2536,14 +2547,14 @@ bool emit_unary(FpEmit& e, const Inst& in) {
     case K::fabs: case K::fneg: {
         const bool neg = in.k == K::fneg;
         if (e.avx()) {
-            // One AND/XOR with a pooled mask. Scalar masks have zero upper
-            // lanes: FABS zeroes the result's upper lanes, FNEG keeps n's.
+            // The mask has zeros outside the active lanes. FABS clears
+            // those bits, FNEG preserves them.
             const std::uint64_t bits = neg ? FpEmit::sign_bits(s.es) : FpEmit::abs_bits(s.es);
-            const Mem mask = s.scalar ? e.kscalar(s.es, bits) : e.ksplat(s.es, bits);
+            const Mem mask = s.scalar ? e.kscalar(s.es, bits) : e.ksplat(s.es, bits, w);
             const SseOp o = neg ? op::xorps : op::andps;
             const Opnd n = e.src(in.rn);
             const Xmm d = e.dest(in.rd);
-            bool zero = w == 128 || (s.scalar && !neg);
+            bool zero = w == 128 || !neg || e.zero_above(in.rn, w);
             if (n.is_mem) {
                 if (s.scalar && s.es != 16) {   // scalar load: zero upper lanes
                     e.un(s.es == 64 ? op::movsd : op::movss, d, n);
@@ -2555,7 +2566,6 @@ bool emit_unary(FpEmit& e, const Inst& in) {
                 }
             } else {
                 e.op(o, d, n.reg, Opnd::at(mask));
-                if (s.scalar && neg) zero = e.zero_above(in.rn, w);
             }
             if (!zero) e.zero_upper(d, w);
             return true;

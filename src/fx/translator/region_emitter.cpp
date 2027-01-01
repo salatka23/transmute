@@ -103,7 +103,6 @@ namespace {
 
 constexpr Gp kScratch[] = {Gp::r8, Gp::r9, Gp::r10, Gp::r11, Gp::rcx, Gp::rdx, Gp::rax, Gp::r12, Gp::r14};
 constexpr unsigned kRaxSaveSlot = 63;
-constexpr unsigned kFcmpConstSlot = 62;
 constexpr unsigned kHelperArgSlot = 56;
 constexpr unsigned kLoopCounterSlot = 55;   // tier 2: per-thread loop iteration counter (counted code)
 constexpr unsigned kBoolSlot = 61;          // e_ccmp fusion: the parked answer (park_bool)
@@ -290,8 +289,23 @@ const RegionEmitter::CacheSnapshot* RegionEmitter::merge_state() {
 }
 
 Gp RegionEmitter::alloc_for(unsigned g) {
-    const auto want = merge_host(g, false);
-    if (want < 0) return alloc();
+    const auto* entry = merge_state();
+    if (!entry) return alloc();
+    const auto want = entry->gpr.host[g];
+    if (want < 0) {
+        // Avoid occupying the destination of a later definition if an
+        // equally free host is available. Preserve alloc's scratch order.
+        const auto free = free_gpr_ & ~gc_.mask;
+        if ((free & entry->gpr.mask) && (free & ~entry->gpr.mask)) {
+            for (const auto r : kScratch) {
+                const auto bit = 1u << x64::id(r);
+                if (!(free & ~entry->gpr.mask & bit) || r == lit_base_reg_) continue;
+                free_gpr_ &= ~bit;
+                return r;
+            }
+        }
+        return alloc();
+    }
     const auto h = static_cast<unsigned>(want);
     const auto r = x64::gp(h);
     if (!is_free(r) || r == lit_base_reg_) return alloc();
@@ -357,10 +371,18 @@ x64::Xmm RegionEmitter::alloc_vec() {
 }
 
 x64::Xmm RegionEmitter::alloc_vec_for(unsigned v) {
-    const auto want = merge_host(v, true);
-    if (want < 0) return alloc_vec();
-    const auto h = static_cast<unsigned>(want);
-    if (!((free_xmm_ & ~vc_.mask) >> h & 1u)) return alloc_vec();
+    const auto* entry = merge_state();
+    if (!entry) return alloc_vec();
+    const auto want = entry->vec.host[v];
+    const auto spare = free_xmm_ & ~(vc_.mask | entry->vec.mask);
+    if (want < 0 && !spare) return alloc_vec();
+    const auto h = static_cast<unsigned>(want < 0 ? std::countr_zero(spare) : want);
+    if (!(free_xmm_ & (1u << h))) return alloc_vec();
+    if (vc_.mask & (1u << h)) {
+        if (valias_of_[h] || (evict_cost(static_cast<unsigned>(vc_.guest[h]), ((vc_.dirty >> h) & 1u) != 0, true, 0) >> 48))
+            return alloc_vec();
+        evict_vec(h);
+    }
     free_xmm_ &= ~(1u << h);
     vslot_[h] = 0;   // a new value
     return x64::xmm(h);
@@ -970,8 +992,12 @@ void RegionEmitter::compute_pin_need() {
     }
     std::uint64_t unloaded_any = 0;
     for (const auto& e : plan_.entries) {
-        if (e.index >= 0 && static_cast<std::size_t>(e.index) < s_.pin_need_in.size())
-            unloaded_any |= cand & ~s_.pin_need_in[static_cast<std::size_t>(e.index)];
+        if (e.index < 0 || static_cast<std::size_t>(e.index) >= s_.pin_need_in.size()) continue;
+        // A dirty incoming arm at a join can make a pin look necessary
+        // even at a clean secondary entry. An overwrite before every read,
+        // fault, poll and exit also kills the value on that entry.
+        need[e.index] &= ~dead_at(e.index);
+        unloaded_any |= cand & ~need[e.index];
     }
     pin_unloaded_any_ = unloaded_any;
     s_.pin_unloaded_any = unloaded_any;
@@ -998,7 +1024,7 @@ void RegionEmitter::entry_pins(std::int32_t index) {
     std::uint32_t dead = 0;
     std::uint32_t vdead = 0;
     if (!s_.pin_need_in.empty() && index >= 0 && static_cast<std::size_t>(index) < s_.pin_need_in.size()) {
-        const std::uint64_t skip = pin_unloaded_any_ & ~s_.pin_need_in[static_cast<std::size_t>(index)];
+        const auto skip = pin_unloaded_any_ & ~s_.pin_need_in[static_cast<std::size_t>(index)];
         dead = static_cast<std::uint32_t>(skip);
         vdead = static_cast<std::uint32_t>(skip >> 32);
     } else {
@@ -1447,6 +1473,7 @@ bool RegionEmitter::follows_locked_access() const {
 }
 
 void RegionEmitter::mark_may_fault() {
+    if (remat_.use >= 0) throw RetryTranslation{pc_, false, RetryTranslation::Resource::writeback};
     if (delayed_cmp_ || branch_compare_) throw RetryTranslation{pc_, false};
     if (slot_alias_count_ != 0)   // tier 2: materialized before instructions that may fault
         throw RetryTranslation{pc_, false, RetryTranslation::Resource::aliases};
@@ -2078,7 +2105,7 @@ void RegionEmitter::rsb_push(std::uint64_t return_pc, std::int32_t continuation,
             a_.jcc(Cond::ne, fill);
             a_.bind(done);
             a_.mov(8, top, (slot + 1) & (kRsbEntries - 1));
-            defer_cold([this, fill, done, slot, rsb, ret_reg]() {
+            defer_cold([this, fill, done, slot, ret_reg]() {
                 a_.bind(fill);
                 a_.mov(64, ptr(Gp::r15, rsb + slot * 16), ret_reg);
                 a_.mov(64, ptr(Gp::r15, rsb + slot * 16 + 8), Gp::rax);
@@ -2277,8 +2304,9 @@ void RegionEmitter::merge_entry(std::int32_t target, bool with_current, CacheSna
         reset_cache(e.vec);
     }
     const bool entry = plan_.insts[target].entry;
-    if (loop < 0 && merge_dirty_ && plan_.merge_moves && preds + (entry ? 1 : 0) > 1) {
-        // Outside loops every edge is known here: place the values by cost.
+    if ((loop < 0 || (body && alloc_pass_ == 2 && !plan_.insts[target].back_target)) &&
+        merge_dirty_ && plan_.merge_moves && preds + (entry ? 1 : 0) > 1) {
+        // Every forward edge is known here: place the values by cost.
         thread_local std::vector<MergeEdge> edges;
         edges.clear();
         CacheSnapshot none;   // an entry stub is one more edge: it loads every value
@@ -2338,7 +2366,7 @@ void RegionEmitter::merge_entry(std::int32_t target, bool with_current, CacheSna
     }
 }
 
-// The entry registers of a merge point outside every loop. A value that all
+// The entry registers of a forward merge. A value that all
 // edges hold in the same register costs nothing to keep. One they hold in
 // different registers, or that some edge has only in the context, is kept too
 // when moving or loading it there costs less than what dropping it does: a
@@ -2373,6 +2401,12 @@ void RegionEmitter::merge_values(std::int32_t target, std::vector<MergeEdge>& ed
         common &= held;
     }
     for (auto m = present & ~(near | far); m; m &= m - 1) order[count++] = static_cast<std::uint8_t>(std::countr_zero(m));
+    const auto loop = s_.loop_of[target];
+    if (alloc_pass_ == 2 && loop >= 0 && dispatch_.loop_hoist) {
+        // A clean header preload is live again at the latch even if its
+        // next explicit use is beyond this scan.
+        near |= static_cast<std::uint32_t>(s_.invariants[loop] >> shift);
+    }
     auto hosts = static_cast<std::uint32_t>(cache_hosts_at(target) >> shift);
     if (!vec && plan_.insts[static_cast<std::size_t>(target)].flags_live_in && !is_host(inherited_[target]))
         hosts &= ~1u;   // rax: edge flag materialization clobbers it
@@ -2769,6 +2803,7 @@ unsigned RegionEmitter::try_families(std::int32_t index) {
     while (index + len < n && len < 64 && plan_.insts[index + len].pc == pc_ + 4u * static_cast<unsigned>(len) &&
            !plan_.insts[index + len].leader && index + len != tz_clz_)   // a pending RBIT->TZCNT CLZ stays core
         ++len;
+    if (remat_.use >= 0) len = std::min(len, remat_.use - index);
     const std::span<const std::uint32_t> words(plan_.words.data() + index, static_cast<std::size_t>(len));
     const auto faults_before = out_.faults.size();
     const auto cold_before = cold_fns_.size();
@@ -2861,6 +2896,12 @@ void RegionEmitter::emit_instruction(std::int32_t index) {
         map->push_back({pi.pc, static_cast<std::uint32_t>(pi.leader ? a_.offset_of(label_of(index)) : a_.size()),
                         static_cast<std::uint32_t>(a_.size()), pi.leader});
     begin_instruction(index);
+    if (remat_.use == index) restore_literal();
+    else if (remat_.use < 0 && plan_.optimize && dead_on_ && alloc_pass_ != 1 && switch_end_ < 0 &&
+             !delayed_cmp_ && !branch_compare_ && bool_reader_ < 0) {
+        if (pi.writes) displace_literal(false);
+        else if (pi.vwrites) displace_literal(true);
+    }
     ++out_.stats.guest_instructions;
     // tier 2: copy aliases are resolved before control flow (a core
     // instruction may also emit a following branch with itself).
@@ -3015,6 +3056,7 @@ void RegionEmitter::emit_instruction(std::int32_t index) {
     pending_gpr_count_ = 0;
     pending_vec_count_ = 0;
     family_mode_ = false;
+    if (remat_.use >= 0) throw RetryTranslation{pc_, false, RetryTranslation::Resource::writeback};
     emit_interpret_exit(index);
     reset_scratch();
     no_fall_at_ = a_.size();
@@ -3032,6 +3074,30 @@ void RegionEmitter::emit_stubs() {
             emit_direct_exit(s.pc, s.dirty, s.flags, !s.boundary);
             break;
         case Stub::K::edge: {
+            // Repeated guards often branch to one join with identical
+            // transfers. Ignore timestamps and clean entries the join drops.
+            const auto same_transfer = [&](const Stub& other) {
+                if (other.k != Stub::K::edge || other.target != s.target || other.flags != s.flags ||
+                    other.lent != s.lent || other.snap < 0 || s.snap < 0) return false;
+                const auto& a = s_.cache_snaps[s.snap];
+                const auto& b = s_.cache_snaps[other.snap];
+                const auto& t = s_.cache_snaps[s_.cache_slot[s.target]];
+                const auto same = [](const RegCache& x, const RegCache& y, const RegCache& dst) {
+                    if (x.dirty != y.dirty) return false;
+                    for (auto m = x.dirty; m; m &= m - 1) {
+                        const auto h = std::countr_zero(m);
+                        if (x.guest[h] != y.guest[h]) return false;
+                    }
+                    for (auto m = dst.mask; m; m &= m - 1) {
+                        const auto g = dst.guest[std::countr_zero(m)];
+                        if (x.host[g] != y.host[g]) return false;
+                    }
+                    return true;
+                };
+                return same(a.gpr, b.gpr, t.gpr) && same(a.vec, b.vec, t.vec);
+            };
+            while (k + 1 < stubs_.size() && same_transfer(stubs_[k + 1]))
+                a_.bind(stubs_[++k].label);
             const auto to = lent_at(s.target);   // tier 2: pin lending changes on the edge
             lend_enter(s.lent, to);
             if (s.snap >= 0) {   // reconcile the cache at the branch to the target's entry state
@@ -3354,6 +3420,8 @@ void RegionEmitter::run() {
         if (i < skip_until_) continue;
         try {
             emit_instruction(i);
+            if (remat_.use >= 0 && skip_until_ > remat_.use)
+                throw RetryTranslation{pc_, false, RetryTranslation::Resource::writeback};
         } catch (const std::logic_error& error) {
             // An emitter invariant: name the guest instruction, so the stop can be reproduced in a unit test.
             const auto& pi = plan_.insts[static_cast<std::size_t>(i)];
@@ -4502,6 +4570,7 @@ void RegionEmitter::store_gpr(unsigned index, Gp src, bool sp) {
 }
 
 Gp RegionEmitter::call_helper(unsigned id, std::initializer_list<HelperArg> args, HelperEffects effects) {
+    if (remat_.use >= 0) throw RetryTranslation{pc_, false, RetryTranslation::Resource::writeback};
     if (pending_gpr_count_ != 0 || pending_vec_count_ != 0) throw RetryTranslation{pc_, false};
     if (afold_.active) throw RetryTranslation{pc_, true};   // neon (additive): no helpers in a folded access
     if (args.size() > 3) throw std::logic_error("call_helper supports at most 3 arguments");

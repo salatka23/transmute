@@ -63,7 +63,7 @@ struct Mover {
             break;
         case 4:
             ctx.mark_may_fault();
-            if (v.avx) a.vex_rm({1, 1, 0x6e, false}, false, x64::id(d), 0, m);
+            if (v.avx) a.vex_rm({2, 1, 0x10, false}, false, x64::id(d), 0, m);   // VMOVSS m32 clears bits 127:32
             else a.movd(d, m);
             break;
         case 8:
@@ -109,7 +109,7 @@ struct Mover {
             a.db(0);
             break;
         case 4:
-            if (v.avx) a.vex_rm({1, 1, 0x7e, false}, false, x64::id(x), 0, m);
+            if (v.avx) a.vex_rm({2, 1, 0x11, false}, false, x64::id(x), 0, m);   // VMOVSS m32
             else a.movd(m, x);
             break;
         case 8:

@@ -463,6 +463,24 @@ FX_TEST(neon_fusion_copy_update) {
     FX_CHECK_EQ(consumed(both), 1u);
 }
 
+FX_TEST(neon_scalar_lane_copies_and_zero_high_half) {
+    auto c = special_context(91, 2);
+    c.v[4][0] = 0x7f80000180000000ull;
+    c.v[4][1] = ~0ull;
+    c.v[5][0] = 0x01234567ffc00001ull;
+    for (const auto w : {0x6e0404a4u,   // INS V4.S[0], V5.S[0] keeps V4.S[1..3]
+                         0x4e181fe4u})  // INS V4.D[1], XZR keeps V4.D[0]
+        FX_REQUIRE(check(emit_neon, c, w, "low lane copy and high half clear") == Outcome::ok);
+    for (const unsigned size : {2u, 3u}) {
+        c.v[4][0] = size == 2 ? 0x80000000ull : 0x8000000000000000ull;
+        c.v[4][1] = 0;
+        for (const unsigned rd : {4u, 5u}) {
+            const auto w = 0x5e000400u | (1u << (16 + size)) | (4u << 5) | rd;
+            FX_REQUIRE(check(emit_neon, c, w, "scalar DUP of a zero-extended lane") == Outcome::ok);
+        }
+    }
+}
+
 FX_TEST(neon_fusion_insert_and_zero_lane) {
     KnobGuard guard;
     neon::neon_set_knobs_for_testing(0);

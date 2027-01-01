@@ -203,9 +203,26 @@ const void* make_trampoline(const void* target);
 // ---- lookup table ------------------------------------------------------------------------
 inline constexpr std::uint64_t kLookupMask = (std::uint64_t{1} << kLookupIndexBits) - 1;
 void lookup_initialize();
-std::uint64_t* lookup_table() noexcept;
+// Set once at initialization. Keep the packed probe inline for guest
+// entry and the two probes around each speculative cache read.
+struct LookupStorage {
+    std::uint64_t* table{};
+    std::uint8_t* base{};
+};
+extern LookupStorage g_lookup;
+inline std::uint64_t* lookup_table() noexcept { return g_lookup.table; }
 inline std::size_t lookup_index(std::uint64_t pc) noexcept {
     return static_cast<std::size_t>(((pc >> 2) ^ (pc >> kLookupTagShift)) & kLookupMask);
+}
+inline std::atomic_ref<std::uint64_t> lookup_slot(std::uint64_t pc) noexcept {
+    return std::atomic_ref<std::uint64_t>(g_lookup.table[lookup_index(pc)]);
+}
+inline const void* lookup_probe(std::uint64_t pc) noexcept {
+    if ((pc & 3) != 0) return nullptr;
+    const auto value = lookup_slot(pc).load(std::memory_order_acquire);
+    const auto offset = static_cast<std::uint32_t>(value);
+    if (offset == 0 || (value >> 32) != (pc >> kLookupTagShift)) return nullptr;
+    return g_lookup.base + offset;
 }
 void lookup_install(std::uint64_t pc, const void* host) noexcept;
 void lookup_remove(std::uint64_t pc, const void* host) noexcept;
@@ -227,7 +244,6 @@ void table_shadow_scrub(const void* host) noexcept;
 // Runs fn(host, arg) with pc's map entry under the shared map lock, so no
 // kill (exclusive) runs meanwhile. False if pc has none.
 bool with_map_entry(std::uint64_t pc, void (*fn)(const void* host, void* arg), void* arg);
-const void* lookup_probe(std::uint64_t pc) noexcept;
 
 // ---- regions / translation / linking -----------------------------------------------------
 struct ExitInfo {
@@ -515,9 +531,12 @@ struct ThreadState {
     // Reclaim's handle for suspending and reading the thread (host::sample;
     // opened by the reclaimer, closed with the state).
     void* scan_handle{};
-    // Guest activity watermark (paired with Region::install_seq): UINT64_MAX
-    // while executing guest code (or looking up code to enter); otherwise the
-    // install sequence observed on leaving guest code (0 before first entry).
+    // Both sentinels sort above every install sequence for RSB/SMC scrubs.
+    // Only the active one can be between an inline cache compare and jump.
+    // Otherwise this is the install sequence on leaving the guest (0 before
+    // first entry). An ordinary host import remains active.
+    static constexpr std::uint64_t kActive = UINT64_MAX;
+    static constexpr std::uint64_t kHostCallback = UINT64_MAX - 1;
     std::atomic<std::uint64_t> guest_inactive_seq{0};
     std::uint32_t guest_active_depth{0};
 };

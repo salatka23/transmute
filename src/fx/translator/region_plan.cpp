@@ -9,6 +9,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 
@@ -298,18 +299,6 @@ struct TableMatch {
     bool byte_index;     // the index register holds a byte offset (8 * entry)
     bool compared;       // the bound is a cmp + b.hi/b.hs (not the index's own range)
 };
-
-// Decodes the straight-line instruction at `pc` (false: unreadable or not core).
-// Treats NOP and BTI hint words as Kind::nop so Apple ld64-relaxed ADR+NOP
-// jump tables and BTI landing pads do not break table/bound/flag scans.
-bool decode_at(const CodeSource& code, std::uint64_t pc, Inst& out) {
-    std::uint32_t word = 0;
-    if (!code.read(pc, word)) return false;
-    decode(word, pc, out);
-    if (out.kind == Kind::unknown && (word == 0xd503201fu || (word & 0xffffff3fu) == 0xd503241fu))
-        out.kind = Kind::nop;
-    return out.kind != Kind::unknown;
-}
 
 // Straight-line instruction at `pc` for table/bound/shadow scans: core
 // instructions (including NOP/BTI), or a family-described non-branch
@@ -820,8 +809,8 @@ bool table_target(const CodeSource& code, const TableMatch& m, unsigned k, std::
 } // namespace
 
 // A bounded DAG scan of the target's first kFlagScan instructions (in image
-// code only, CodeSource::image_code), following unconditional B veneers and
-// flag-free CBZ/CBNZ/TBZ/TBNZ splits: returns true only if EVERY reachable
+// code only, CodeSource::image_code), following unconditional B veneers, BLs
+// and flag-free CBZ/CBNZ/TBZ/TBNZ splits: returns true only if EVERY reachable
 // path writes NZCV before reading it, leaving image_code, hitting any other
 // branch/call/ret/trap/undecodable word, cycling, or exhausting the budget.
 // Non-core instructions accepted by a registered family (e.g. prologue
@@ -943,7 +932,7 @@ bool target_flags_dead(const CodeSource& code, std::uint64_t target_pc, Plan& pl
                 pc += 4;
                 continue;
             }
-            if (d.kind == Kind::branch) {
+            if (d.kind == Kind::branch || d.kind == Kind::branch_link) {   // (the code after a BL runs later)
                 if (hops >= 2) return finish(false);
                 ++hops;
                 if (!add_seg(seg_start, pc + 4)) return finish(false);
@@ -979,6 +968,31 @@ bool target_flags_dead(const CodeSource& code, std::uint64_t target_pc, Plan& pl
     if (!ok) return false;
     for (unsigned s = 0; s < nsegs; ++s) plan.dependency_ranges.push_back(segs[s]);
     return true;
+}
+
+// What `pi` adds to SP. False: SP becomes a value that is not known here.
+static bool sp_step(const PlanInst& pi, std::int64_t& step) {
+    step = 0;
+    if (!((pi.writes >> 31) & 1u)) return true;
+    const auto w = pi.inst.word;
+    if (pi.conservative_writes || ((w >> 5) & 31u) != 31u) return false;
+    if (pi.inst.kind == Kind::add_sub_imm) {
+        step = pi.inst.op ? -pi.inst.imm : pi.inst.imm;
+        return (w >> 31) != 0;
+    }
+    // Writeback, general and SIMD registers alike (the latter are a family's).
+    const bool vec = (w >> 26) & 1u;
+    const auto opc = w >> 30;
+    if ((w & 0x3a800000u) == 0x28800000u) {   // LDP/STP/LDPSW: a scaled imm7
+        if (opc == 1 && !vec && !((w >> 22) & 1u)) return false;   // STGP
+        step = (static_cast<std::int32_t>(w << 10) >> 25) * (std::int64_t{1} << (vec ? 2 + opc : opc == 2 ? 3 : 2));
+        return true;
+    }
+    if ((w & 0x3b200400u) == 0x38000400u) {   // LDR/STR: imm9
+        step = static_cast<std::int32_t>(w << 11) >> 23;
+        return true;
+    }
+    return false;
 }
 
 // A backward layout edge u -> h closes a cycle iff h can reach u, i.e.
@@ -2279,20 +2293,34 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         // A continuation is independently callable, even through an RSB
         // hit from another region. Follow all internal edges (including
         // switch cases and checked inline returns), never a call itself.
-        // Mark once per instruction, so loops and diamonds cost O(V + E).
-        thread_local std::vector<std::int32_t> work;
-        work.clear();
-        const auto enqueue = [&](std::int32_t index) {
-            auto& p = plan.insts[index];
-            if (p.return_poll) return;
-            p.return_poll = true;
-            work.push_back(index);
-        };
-        for (std::size_t k = 1; k < plan.entries.size(); ++k) enqueue(plan.entries[k].index);
-        while (!work.empty()) {
-            const auto index = work.back();
-            work.pop_back();
-            plan.for_each_successor(index, enqueue);
+        // A return that has popped its frame needs no check: each one
+        // raises SP, so a run of them ends with the stack. `BL f; RET`
+        // without a frame returns to itself forever and keeps it.
+        // rise: the least SP at an instruction, relative to those entries.
+        constexpr std::int64_t kUnreached = std::numeric_limits<std::int64_t>::max();
+        constexpr std::int64_t kUnknown = -(std::int64_t{1} << 48);
+        constexpr unsigned kMaxPasses = 8;
+        thread_local std::vector<std::int64_t> rise;
+        rise.assign(static_cast<std::size_t>(n), kUnreached);
+        for (std::size_t k = 1; k < plan.entries.size(); ++k) rise[static_cast<std::size_t>(plan.entries[k].index)] = 0;
+        bool again = true;
+        for (unsigned pass = 0; again && pass < kMaxPasses; ++pass) {
+            again = false;
+            for (std::int32_t i = 0; i < n; ++i) {
+                if (rise[static_cast<std::size_t>(i)] == kUnreached) continue;
+                std::int64_t step = 0;
+                const auto out = sp_step(plan.insts[i], step) ? rise[static_cast<std::size_t>(i)] + step : kUnknown;
+                plan.for_each_successor(i, [&](std::int32_t s) {
+                    auto& r = rise[static_cast<std::size_t>(s)];
+                    if (out >= r) return;
+                    r = out;
+                    again |= s <= i;
+                });
+            }
+        }
+        for (std::int32_t i = 0; i < n; ++i) {
+            const auto r = rise[static_cast<std::size_t>(i)];
+            if (r != kUnreached && (again || r <= 0)) plan.insts[i].return_poll = true;   // again: a loop lowers SP
         }
     }
     const bool back_edges = !backward.empty();   // dataflow needs iteration only with back edges

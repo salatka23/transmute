@@ -246,6 +246,14 @@ struct JournalFile {
     std::uint64_t size;
 };
 
+// Demand threads and preloaders enter the epoch on every lookup. Keep the
+// two reader counts and hot statistics local to a stripe. Collisions just
+// share counters. There is no thread registration or teardown to synchronize.
+struct alignas(64) ReaderStripe {
+    std::atomic<std::int64_t> readers[2]{};
+    std::atomic<std::uint64_t> lookups{}, hits{};
+};
+
 struct Global {
     // Configuration (config_lock).
     host::RwLock config_lock;
@@ -259,7 +267,8 @@ struct Global {
     std::vector<CacheModule*> modules;   // sorted by base, non-overlapping
     std::atomic<const ModuleTable*> table{nullptr};
     std::atomic<std::uint64_t> epoch{0};
-    std::atomic<std::int64_t> readers[2]{};
+    std::atomic<unsigned> next_stripe{0};
+    ReaderStripe stripes[32];
     std::atomic<std::int64_t> tasks_in_flight{0};
     std::atomic<std::int64_t> tasks_running{0};  // build_files in progress (process-exit check)
 
@@ -289,7 +298,7 @@ struct Global {
     std::unordered_map<std::wstring, std::vector<JournalFile>> listing_journals;
 
     // Statistics.
-    std::atomic<std::uint64_t> modules_loaded{}, modules_with_cache{}, files_rejected{}, lookups{}, hits{},
+    std::atomic<std::uint64_t> modules_loaded{}, modules_with_cache{}, files_rejected{},
         records_rejected{}, guest_mismatches{}, stores{}, stores_ignored{}, stores_unrelocatable{}, pinned_mismatches{}, records_queued{},
         journal_bytes{}, merges{}, cold_files{}, cold_hits{}, cold_promoted{}, prefetch_index_ranges{},
         prefetch_windows{}, prefetch_bytes{};
@@ -337,30 +346,38 @@ Global& configured() {
 // ---------------------------------------------------------------------------
 // epoch-protected readers
 
+ReaderStripe& reader_stripe(Global& g) noexcept {
+    thread_local const unsigned index = g.next_stripe.fetch_add(1, std::memory_order_relaxed) % std::size(g.stripes);
+    return g.stripes[index];
+}
+
 class ReadGuard {
 public:
-    explicit ReadGuard(Global& g) : g_(g) {
+    explicit ReadGuard(Global& g) {
+        auto& stripe = reader_stripe(g);
         for (;;) {
             const std::uint64_t e = g.epoch.load();
-            slot_ = static_cast<unsigned>(e & 1);
-            g.readers[slot_].fetch_add(1);
+            readers_ = &stripe.readers[e & 1];
+            readers_->fetch_add(1);
             if (g.epoch.load() == e) break;
-            g.readers[slot_].fetch_sub(1);
+            readers_->fetch_sub(1);
         }
     }
-    ~ReadGuard() { g_.readers[slot_].fetch_sub(1, std::memory_order_release); }
+    ~ReadGuard() { readers_->fetch_sub(1, std::memory_order_release); }
     ReadGuard(const ReadGuard&) = delete;
     ReadGuard& operator=(const ReadGuard&) = delete;
 
 private:
-    Global& g_;
-    unsigned slot_{};
+    std::atomic<std::int64_t>* readers_;
 };
 
 // Waits until no reader can still hold anything unpublished before the call.
 void synchronize(Global& g) {
     const std::uint64_t old = g.epoch.fetch_add(1);
-    while (g.readers[old & 1].load() != 0) _mm_pause();
+    // A reader arriving after its stripe was drained must observe the
+    // changed epoch on recheck before it can dereference the old table.
+    for (auto& stripe : g.stripes)
+        while (stripe.readers[old & 1].load() != 0) _mm_pause();
 }
 
 // registry_lock held exclusively.
@@ -740,7 +757,7 @@ bool try_record(Global& g, const CacheModule& m, const std::uint8_t* data, std::
         const auto base = t_copy_lookup ? m.base + static_cast<std::uint64_t>(t_copy_delta) : m.base;
         cachefmt::rebuild_region(v, base, out.rebuilt);
     }
-    g.hits.fetch_add(1, std::memory_order_relaxed);
+    reader_stripe(g).hits.fetch_add(1, std::memory_order_relaxed);
     if (used) *used = v;
     return true;
 }
@@ -1206,7 +1223,11 @@ void testing_reset(bool flush) {
         Exclusive lock(g.listing_lock);
         g.listing_valid = false;
     }
-    for (auto* counter : {&g.modules_loaded, &g.modules_with_cache, &g.files_rejected, &g.lookups, &g.hits,
+    for (auto& stripe : g.stripes) {
+        stripe.lookups.store(0);
+        stripe.hits.store(0);
+    }
+    for (auto* counter : {&g.modules_loaded, &g.modules_with_cache, &g.files_rejected,
                           &g.records_rejected, &g.guest_mismatches, &g.stores, &g.stores_ignored, &g.stores_unrelocatable, &g.pinned_mismatches, &g.records_queued,
                           &g.journal_bytes, &g.merges, &g.cold_files, &g.cold_hits, &g.cold_promoted,
                           &g.prefetch_index_ranges, &g.prefetch_windows, &g.prefetch_bytes})
@@ -1365,7 +1386,7 @@ void cache_module_unloaded(const GuestModule& module) {
 static bool lookup_region(std::uint64_t guest_pc, LookupOutput out) {
     if (!g_enabled.load(std::memory_order_relaxed)) return false;
     Global& g = G();
-    g.lookups.fetch_add(1, std::memory_order_relaxed);
+    reader_stripe(g).lookups.fetch_add(1, std::memory_order_relaxed);
     return with_module(g, guest_pc, [&](const CacheModule& m, const ModuleFiles& f) {
         return lookup_files(g, m, f, guest_pc, out);
     });
@@ -1394,7 +1415,7 @@ void cache_store(const TranslatedRegion& region) {
 bool cache_lookup_copy(std::uint64_t source_pc, std::int64_t delta, TranslatedRegion& region) {
     if (!g_enabled.load(std::memory_order_relaxed) || delta == 0) return false;
     Global& g = G();
-    g.lookups.fetch_add(1, std::memory_order_relaxed);
+    reader_stripe(g).lookups.fetch_add(1, std::memory_order_relaxed);
     struct Scope {
         Scope(std::int64_t d) { t_copy_lookup = true; t_copy_delta = d; }
         ~Scope() { t_copy_lookup = false; t_copy_delta = 0; }
@@ -1553,7 +1574,9 @@ void cache_flush_journals() noexcept {
 
 bool cache_exit_quiescent() noexcept {
     Global& g = G();
-    if (g.readers[0].load() != 0 || g.readers[1].load() != 0 || g.tasks_running.load() != 0) return false;
+    if (g.tasks_running.load() != 0) return false;
+    for (auto& stripe : g.stripes)
+        if (stripe.readers[0].load() != 0 || stripe.readers[1].load() != 0) return false;
     if (!cache_detail::background_aot_quiescent() || !cache_detail::external_aot_quiescent()) return false;
     for (host::RwLock* lock : {&g.config_lock, &g.registry_lock, &g.writers_lock, &g.write_lock, &g.wake_lock,
                                &g.listing_lock}) {
@@ -1661,8 +1684,10 @@ CacheStats cache_stats() noexcept {
     s.modules_loaded = g.modules_loaded.load();
     s.modules_with_cache = g.modules_with_cache.load();
     s.files_rejected = g.files_rejected.load();
-    s.lookups = g.lookups.load();
-    s.hits = g.hits.load();
+    for (auto& stripe : g.stripes) {
+        s.hits += stripe.hits.load();
+        s.lookups += stripe.lookups.load();
+    }
     s.records_rejected = g.records_rejected.load();
     s.guest_mismatches = g.guest_mismatches.load();
     s.stores = g.stores.load();

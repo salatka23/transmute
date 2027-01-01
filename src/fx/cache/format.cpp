@@ -523,11 +523,14 @@ unsigned main_find(const MainView& view, std::uint32_t rva, std::uint64_t* offse
     std::uint32_t hi = view.buckets[bucket + 1];
     if (hi > view.index_count) hi = view.index_count;
     if (lo > hi) return 0;
-    while (lo < hi) {  // lower_bound
+    // Most buckets occupy a single cache line. Finish the lower bound
+    // sequentially there and keep binary search for dense code ranges.
+    while (hi - lo > 6) {
         const std::uint32_t mid = lo + (hi - lo) / 2;
         if (view.index[mid].rva < rva) lo = mid + 1;
         else hi = mid;
     }
+    while (lo < hi && view.index[lo].rva < rva) ++lo;
     unsigned n = 0;
     for (std::uint32_t i = lo; i < view.index_count && view.index[i].rva == rva && n < max; ++i) {
         const std::uint64_t rel = std::uint64_t{view.index[i].record} * 8;
@@ -542,35 +545,34 @@ bool build_main(const Key& key, std::uint64_t generation, std::span<const Record
     struct Chosen {
         std::uint32_t start;
         std::uint32_t input;  // position in `records`; later wins (within a tier)
-        std::uint32_t order;  // output position: the first input with this start
         bool tier0;
     };
     std::vector<Chosen> chosen;
     chosen.reserve(records.size());
     for (std::uint32_t i = 0; i < records.size(); ++i) {
         const auto* h = reinterpret_cast<const RecordHeader*>(records[i].data);
-        chosen.push_back({h->start_rva, i, i, record_tier0(*h)});
+        chosen.push_back({h->start_rva, i, record_tier0(*h)});
     }
     std::stable_sort(chosen.begin(), chosen.end(),
                      [](const Chosen& a, const Chosen& b) { return a.start < b.start; });
     // Keep one input for each start RVA: the last tier-1 one, else the last
     // (a tier-up's record replaces the tier-0 record it grew from), at the
     // position of the first one.
-    std::vector<Chosen> unique;
-    unique.reserve(chosen.size());
+    // Scatter into the original input positions. Compacting this array
+    // preserves first-use order without a second sort of every record.
+    std::vector<std::uint32_t> unique(chosen.size(), UINT32_MAX);
     for (std::size_t i = 0; i < chosen.size();) {
         std::size_t j = i;
         Chosen best = chosen[i];
         for (; j < chosen.size() && chosen[j].start == chosen[i].start; ++j)
             if (!chosen[j].tier0 || best.tier0) best = chosen[j];
-        best.order = chosen[i].input;   // stable sort: the first input
-        unique.push_back(best);
+        unique[chosen[i].input] = best.input;   // stable sort: the first input
         i = j;
     }
     // Records keep input order (existing file order, then journal append
     // order, which follows first execution), so regions used together at
     // startup share pages; the index alone is sorted by RVA.
-    std::sort(unique.begin(), unique.end(), [](const Chosen& a, const Chosen& b) { return a.order < b.order; });
+    std::erase(unique, UINT32_MAX);
 
     struct Indexed {
         std::uint32_t rva;
@@ -578,20 +580,21 @@ bool build_main(const Key& key, std::uint64_t generation, std::span<const Record
         std::uint32_t rank;  // 0 = region start, then newer inputs first
     };
     std::vector<Indexed> index;
+    index.reserve(unique.size());
     std::uint64_t offset = 0;
     std::uint64_t span = 1;
     std::uint64_t code_bytes = 0;
-    for (const Chosen& c : unique) {
+    for (const auto input : unique) {
         RecordView view;
-        const RecordRef& ref = records[c.input];
+        const RecordRef& ref = records[input];
         if (!decode_record(ref.data, ref.size, false, view)) return false;
         const RecordHeader& h = *view.header;
         if (offset / 8 > std::numeric_limits<std::uint32_t>::max()) return false;
         for (std::uint32_t e = 0; e < h.n_entries; ++e) {
             const std::uint32_t rva = view.entries[e].rva;
             // Tier-1 records first, then the region starting at rva, then newer inputs.
-            const std::uint32_t rank = (c.tier0 ? 0x8000'0000u : 0u) |
-                                       (rva == h.start_rva ? 0u : 0x4000'0000u - (c.input & 0x3fff'ffffu));
+            const std::uint32_t rank = (record_tier0(h) ? 0x8000'0000u : 0u) |
+                                       (rva == h.start_rva ? 0u : 0x4000'0000u - (input & 0x3fff'ffffu));
             index.push_back({rva, static_cast<std::uint32_t>(offset / 8), rank});
             span = std::max<std::uint64_t>(span, std::uint64_t{rva} + 1);
         }
@@ -642,9 +645,9 @@ bool build_main(const Key& key, std::uint64_t generation, std::span<const Record
 
     const FileHeader placeholder{};
     if (!sink.write(&placeholder, sizeof(placeholder))) return false;
-    for (const Chosen& c : unique) {
-        const auto* h = reinterpret_cast<const RecordHeader*>(records[c.input].data);
-        if (!sink.write(records[c.input].data, h->size)) return false;
+    for (const auto input : unique) {
+        const auto* h = reinterpret_cast<const RecordHeader*>(records[input].data);
+        if (!sink.write(records[input].data, h->size)) return false;
     }
     if (!disk_index.empty() && !sink.write(disk_index.data(), disk_index.size() * sizeof(IndexEntry))) return false;
     if (!sink.write(buckets.data(), buckets.size() * sizeof(std::uint32_t))) return false;

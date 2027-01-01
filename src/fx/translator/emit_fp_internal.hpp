@@ -296,7 +296,7 @@ public:
     // behind a jmp; 16-byte aligned).
     Mem kconst(std::uint64_t lo, std::uint64_t hi);
     // Every 16/32/64-bit lane = value / lane 0 = value and other bits zero.
-    Mem ksplat(unsigned es, std::uint64_t value);
+    Mem ksplat(unsigned es, std::uint64_t value, unsigned width = 128);
     Mem kscalar(unsigned es, std::uint64_t value);
     // Fills all lanes (32/64-bit elements) with `value`.
     void splat(unsigned es, Xmm d, std::uint64_t value);

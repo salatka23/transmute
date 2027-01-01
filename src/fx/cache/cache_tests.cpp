@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <fstream>
+#include <latch>
 #include <optional>
 #include <random>
 #include <thread>
@@ -240,6 +241,58 @@ FX_TEST(cache_install_record_pins_mapping_across_unload) {
     FX_CHECK(regions_equal(got, expected));
     FX_CHECK(!cache_lookup_for_install(expected.guest_start, hit, fallback));
     FX_CHECK(!hit.view.header && !hit.owner);
+}
+
+FX_TEST(cache_parallel_warm_preload_keeps_first_use_order_and_mapping) {
+    TempDir dir(L"parallel_preload");
+    FakeModule a(4u << 20, 7);
+    auto regions = plan(257, 0x1000, 0x2000);
+    std::mt19937 rng(31);
+    std::shuffle(regions.begin(), regions.end(), rng);
+    start_session(dir);
+    cache_module_loaded(a.info(kImageHash));
+    store_all(a, regions, 27);
+    cache_flush();
+    start_session(dir);
+    FakeModule b(a, 0);
+    cache_module_loaded(b.info(kImageHash));
+    TranslatedRegion initial;
+    FX_REQUIRE(cache_lookup(b.base() + regions.front().rva, initial));   // completes asynchronous open
+    const auto before = cache_stats();
+    std::atomic<unsigned> errors{0};
+    std::thread threads[16];
+    fmt::InstallRecord pins[std::size(threads)];
+    std::latch start(std::size(threads));
+    for (unsigned t = 0; t < std::size(threads); ++t) {
+        threads[t] = std::thread([&, t] {
+            std::uint64_t cursor = 0, pcs[13];
+            std::size_t next = 0;
+            TranslatedRegion fallback;
+            start.arrive_and_wait();
+            while (const auto n = cache_region_starts(b.base(), cursor, kCacheCursorEnd, pcs, std::size(pcs))) {
+                for (std::size_t i = 0; i < n; ++i, ++next) {
+                    if (next >= regions.size() || pcs[i] != b.base() + regions[next].rva ||
+                        !cache_lookup_for_install(pcs[i], pins[t], fallback) || !pins[t].owner ||
+                        !pins[t].view.header || pins[t].view.header->start_rva != regions[next].rva ||
+                        pins[t].base != b.base()) ++errors;
+                }
+            }
+            if (next != regions.size() || !fallback.code.empty()) ++errors;
+        });
+    }
+    for (auto& t : threads) t.join();
+    const auto after = cache_stats();
+    FX_CHECK_EQ(errors.load(), 0u);
+    FX_CHECK_EQ(after.lookups - before.lookups, regions.size() * std::size(threads));
+    FX_CHECK_EQ(after.hits - before.hits, after.lookups - before.lookups);
+    cache_module_unloaded(b.info(kImageHash));
+    const auto& p = regions.back();
+    for (auto& pin : pins) {
+        FX_REQUIRE(pin.view.header && pin.owner);
+        TranslatedRegion rebuilt;
+        fmt::rebuild_region(pin.view, pin.base, rebuilt);
+        FX_CHECK(regions_equal(rebuilt, make_region(b.base(), p.rva, p.instructions, 27)));
+    }
 }
 
 FX_TEST(cache_round_trip_relocated_module) {

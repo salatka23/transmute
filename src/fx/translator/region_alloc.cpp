@@ -60,6 +60,97 @@ std::uint32_t RegionEmitter::loop_invariants(bool vec) const {
     return h < 0 ? 0u : static_cast<std::uint32_t>(s_.invariants[h] >> (vec ? 32 : 0));
 }
 
+// Make room for a new destination in a full, dirty bank. An unaliased
+// constant can give up its host without a store if we can reconstruct it
+// before the next use. Require a single reaching definition in this block.
+void RegionEmitter::displace_literal(bool vec) {
+    auto& c = vec ? vc_ : gc_;
+    const auto hosts = vec ? free_xmm_ : free_gpr_;
+    if (!hosts || (hosts & ~c.dirty) || alias_count_ || galias_count_ || slot_alias_count_ || cur_->leader ||
+        cur_->may_fault || cur_->flow != Flow::normal || cur_->conservative_writes) return;
+    const auto defs = vec ? cur_->vwrites & ~plan_.vpinned : cur_->writes & ~plan_.pinned;
+    if (!std::has_single_bit(defs) || c.host[std::countr_zero(defs)] >= 0) return;
+    std::uint32_t candidates = 0;
+    for (auto m = hosts; m; m &= m - 1) {
+        const auto g = static_cast<unsigned>(c.guest[std::countr_zero(m)]);
+        if (!observed(g, vec)) return;   // already a free victim
+        candidates |= 1u << g;
+    }
+    // Displace a farthest-next-use value only. If another host doesn't
+    // need reloading, forcing a literal out could just add an instruction.
+    candidates &= ~(vec ? cur_->vreads : cur_->reads);
+    if (!candidates) return;
+    const auto n = static_cast<std::int32_t>(plan_.insts.size());
+    std::int32_t use = -1;
+    for (auto j = index_; j + 1 < n && j < index_ + 16; ++j) {
+        const auto& a = plan_.insts[j];
+        const auto& b = plan_.insts[j + 1];
+        if (a.may_fault || a.conservative_writes || a.flow != Flow::normal || a.fall != j + 1 ||
+            a.inline_call || a.inline_ret || b.leader || b.conservative_writes || a.writes_flags ||
+            b.flow != Flow::normal || b.inline_call || b.inline_ret ||
+            ((vec ? a.vwrites : a.writes) & candidates)) return;
+        // Only simple arithmetic in the gap. Do not allow folded
+        // addresses, ADD chains or MOVK chains to absorb the use.
+        const auto k = a.inst.kind;
+        const bool add = is_add_sub(k) && !b.may_fault && b.inst.kind != Kind::add_sub_imm;
+        const bool mov = k == Kind::move_wide && b.inst.kind == Kind::move_wide && b.inst.op != 3;
+        const auto op = a.inst.word & 0xffe0fc00u;
+        const bool simd = a.family >= 0 && (op == 0x4ea08400u || op == 0x6ea08400u || op == 0x6e201c00u);
+        if (!add && !mov && !simd && k != Kind::dp3 && k != Kind::extr) return;
+        const auto pending = candidates & ~(vec ? b.vreads : b.reads);
+        if (!pending) {
+            use = j + 1;
+            break;
+        }
+        candidates = pending;
+    }
+    if (use < 0) return;
+    for (auto i = index_ - 1; candidates && i >= 0 && i >= index_ - 24; --i) {
+        const auto& p = plan_.insts[i];
+        if (p.conservative_writes || p.flow != Flow::normal || p.inline_call || p.inline_ret) break;
+        const auto writes = vec ? p.vwrites : p.writes;
+        const auto& d = p.inst;
+        const auto w = d.word;
+        const unsigned g = w & 31u;
+        const auto bit = 1u << g;
+        if (writes & candidates & bit) {
+            const bool address = d.kind == Kind::adr;
+            const bool wide = d.kind == Kind::move_wide && d.op == 2 && d.amount < 32;
+            const bool zero = (w & 0xffffffe0u) == 0x4f00e400u ||   // MOVI Vd.16B, #0
+                              ((w & 0xffe0fc00u) == 0x6e201c00u && ((w >> 16) & 31) == ((w >> 5) & 31));
+            if (vec ? zero : (address || wide)) {
+                const auto value = static_cast<std::uint64_t>(d.imm);
+                remat_ = {use, g, vec, address, wide ? value << d.amount : value};
+                drop_entry(c, static_cast<unsigned>(c.host[g]));
+                return;
+            }
+        }
+        candidates &= ~writes;
+        if (p.leader) break;
+    }
+}
+
+void RegionEmitter::restore_literal() {
+    const auto g = remat_.guest;
+    if (remat_.vec) {
+        const auto x = alloc_vec_for(g);
+        const auto h = x64::id(x);
+        if (vex_moves_) a_.vex_rr({0, 1, 0x57, false}, false, h, h, h);
+        else a_.pxor(x, x);
+        cache_set(vc_, g, h);
+        vc_.dirty |= 1u << h;
+    } else {
+        const auto r = alloc_for(g);
+        if (remat_.address) fixup_imm64(r, remat_.value);
+        else if (!remat_.value && !is_host(flags_)) a_.xor_(32, r, r);
+        else mov_literal(r, remat_.value);
+        cache_set(gc_, g, x64::id(r));
+        gc_.dirty |= 1u << x64::id(r);
+    }
+    remat_.use = -1;
+    reset_scratch();
+}
+
 // One lookahead for all eligible victims of this allocation. Further
 // allocations at the same instruction can free more hosts, so only memoize
 // the guest registers actually queried. Current reads are scored separately.
@@ -78,23 +169,36 @@ void RegionEmitter::batch_next_use(bool vec, std::uint32_t current_reads) {
     known |= pending;
     auto& score = next_use_score_[vec];
     for (auto m = pending; m; m &= m - 1) score[std::countr_zero(m)] = 0;
+    // At a pure definition only the new value has future users. The old
+    // one can still incur a store at a fault, accounted for by evict_cost.
+    if (cur_) pending &= ~(vec ? cur_->vwrites : cur_->writes);
 
     constexpr std::int32_t kLookahead = 64;
-    const auto end = std::min(static_cast<std::int32_t>(plan_.uses.size()), index_ + kLookahead + 1);
+    const auto end = static_cast<std::int32_t>(plan_.uses.size());
     const auto carry = pending & loop_invariants(vec);
     unsigned reload = 2;
-    for (auto j = index_ + 1; pending && j < end; ++j) {
+    auto j = index_ + 1;
+    for (unsigned distance = 1; pending && j < end && distance <= kLookahead; ++distance) {
         const auto& u = plan_.uses[j];
         if (u.bits & kUseOpaque) break;
-        if (u.bits & kUseLeader) reload = 1;
+        if (u.bits & kUseLeader) {
+            // A read in a nested loop can cost a reload per iteration.
+            reload = alloc_pass_ == 2 && s_.depth[j] > s_.depth[index_] ? 2 : 1;
+        }
         const auto reads = vec ? u.vreads : u.reads;
         const auto writes = vec ? u.vwrites : u.writes;
         // A read-modify-write still needs its input. A pure overwrite
         // resolves the candidate with the default score of zero.
         for (auto m = pending & reads; m; m &= m - 1)
-            score[std::countr_zero(m)] = (reload << 16) | (255u - static_cast<unsigned>(j - index_));
+            score[std::countr_zero(m)] = (reload << 16) | (255u - distance);
         pending &= ~(reads | writes);
-        if (!(u.bits & kUseStraight)) break;
+        if (u.bits & kUseStraight) {
+            ++j;
+        } else {
+            const auto& pj = plan_.insts[j];
+            if (pj.flow != Flow::jump || pj.taken < 0 || !plan_.optimize) break;
+            j = pj.taken;
+        }
     }
     // A header preload has a use across the latch even if layout lookahead
     // found a colder read beyond a leader or a write on the exit path.
@@ -380,6 +484,7 @@ void RegionEmitter::compute_liveness() {
         // ADD/SUB or UBFIZ/LSL whose result an adjacent access may fold
         // (a fault there reports the producer's pc with the state before it).
         if (pi.may_fault || pi.conservative_writes || pi.flow == Flow::interpret ||
+            (pi.family < 0 && (pi.try_family || pi.inst.kind == Kind::unknown)) ||
             (pi.loop_header && options_.interrupt_checks && (!no_check || !no_check[i])))
             return true;
         if (i + 1 < n && !insts[i + 1].leader) {
@@ -582,7 +687,11 @@ void RegionEmitter::build_presets() {
         const auto& pt = plan_.insts[static_cast<std::size_t>(t)];
         const bool in_loop_merge = !pt.loop_header && !pt.entry && pt.preds > 1 && pt.first_pred < t &&
                                    s_.loop_of[static_cast<std::size_t>(t)] >= 0;
-        const bool need = pt.loop_header || pt.first_pred >= t || in_loop_merge;
+        // A purely forward join can choose from the actual incoming
+        // caches in pass 2. First-pass placements there go stale as soon
+        // as a header preload changes which scratch hosts are available.
+        const bool need = pt.loop_header || pt.first_pred >= t ||
+                          (in_loop_merge && (pt.back_target || !plan_.merge_moves || !merge_dirty_));
         if (need) {
             std::int64_t total = 0;
             for (auto k = a; k < b; ++k) total += weight(recs[k].from);

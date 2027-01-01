@@ -190,6 +190,7 @@ unsigned emit_copy(EmitContext& ctx, std::uint32_t w) {
             const Xmm dold = ctx.read_vec(rd);
             const Xmm d = ctx.write_vec(rd);
             if (n.is_mem) v.op_imm(op::insertps, d, dold, n.element(2, index2), static_cast<std::uint8_t>(index << 4));
+            else if (index == 0 && index2 == 0) v.op(SseOp{0xf3, 1, 0x10}, d, dold, n.reg);   // MOVSS merges registers
             else v.op_imm(op::insertps, d, dold, n.reg, static_cast<std::uint8_t>((index2 << 6) | (index << 4)));
             return 1;
         }
@@ -293,6 +294,12 @@ unsigned emit_copy(EmitContext& ctx, std::uint32_t w) {
     case 0x3: {   // INS (general)
         if (!q) return 0;
         V v(ctx);
+        if (rn == 31 && size == 3 && index == 1) {
+            const Xmm old = ctx.read_vec(rd);
+            v.movq(ctx.write_vec(rd), old);
+            ctx.note_vec_zero_above(rd, 64);
+            return 1;
+        }
         if (rn == 31 && size == 2) {   // MOV Vd.S[i], WZR: insertps zero mask
             const Xmm dold = ctx.read_vec(rd);
             const Xmm d = ctx.write_vec(rd);
@@ -366,6 +373,11 @@ unsigned emit_scalar_copy(EmitContext& ctx, std::uint32_t w) {
         }
     }
     const Xmm n = ctx.read_vec(rn);
+    if (size >= 2 && index == 0 && ((ctx.vec_zero_above(8u << size) >> rn) & 1u)) {
+        // A scalar producer already cleared the other lanes.
+        v.mov(ctx.write_vec(rd), n);
+        return 1;
+    }
     const Xmm d = ctx.write_vec(rd);
     switch (size) {
     case 0: case 1: v.pshufb(d, n, dup_control(size, index, 1u << size)); break;

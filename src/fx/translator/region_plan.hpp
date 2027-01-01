@@ -85,7 +85,7 @@ struct PlanInst {
     bool inline_call{};
     bool inline_ret{};
     bool back_target{};               // target of at least one backward CFG edge (to <= from)
-    bool return_poll{};               // reachable from a secondary entry or a folded external tail
+    bool return_poll{};               // reachable from a secondary entry without popping a frame, or a folded external tail
     std::uint8_t switch_prefix{};     // core instructions before a whole-switch handler's shared tail
     // A recognised switch too wide for a JumpTable (index into
     // Plan::wide_switches, else -1). shadow_index >= 0 with shadow_base < 0:

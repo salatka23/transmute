@@ -3228,3 +3228,526 @@ FX_TEST(core_merge_points_place_values) {
     FX_CHECK(sizes[0] < sizes[1]);
     FX_CHECK(sizes[1] < sizes[2]);
 }
+
+// Wave 11: SDIV/UDIV + MSUB fusion (adjacent and interleaved 3/4-insn Cycles
+// schedules), constant-divisor fast paths, and direct rax/rdx binding.
+FX_TEST(core_wave11_sdiv_udiv_msub_fusion) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved_opt = r.machine.options.optimize;
+    const auto sdiv = [](bool sf, unsigned rd, unsigned rn, unsigned rm) { return dp2(sf, 3, rm, rn, rd); };
+    const auto udiv = [](bool sf, unsigned rd, unsigned rn, unsigned rm) { return dp2(sf, 2, rm, rn, rd); };
+    const auto msub = [](bool sf, unsigned rd, unsigned rn, unsigned rm, unsigned ra) {
+        return dp3(sf, 0, true, rm, ra, rn, rd);
+    };
+
+    for (const bool wide : {false, true}) {
+        // 1. Adjacent SDIV/UDIV + MSUB: dead q (b.rd == d.rd and b.rd != d.rd), live q (divmod),
+        //    pinned and unpinned, plus live flags preserved across the fused pair.
+        const std::vector<std::uint32_t> adj_prog = {
+            add_imm(true, false, false, 19, 19, 0),            // keep x19/x20/x21 hot (pinned)
+            add_imm(true, false, false, 20, 20, 0),
+            add_imm(true, false, false, 21, 21, 0),
+            // Live flags across SDIV+MSUB (b.rd == d.rd, dead quotient)
+            add_shift(true, true, true, 0, 2, 0, 1, 31),       // cmp x1, x2
+            sdiv(wide, 8, 19, 20),                             // sdiv q8 = x19 / x20
+            msub(wide, 8, 8, 20, 19),                          // msub r8 = x19 - q8 * x20
+            csel(true, false, 2, 12, 0, 1, 22),                // csel x22, x1, x2, gt (observes cmp!)
+            // Adjacent SDIV+MSUB with distinct dead quotient (x9 overwritten) & swapped MSUB operands (rm, rn)
+            sdiv(wide, 9, 19, 20),
+            msub(wide, 10, 20, 9, 19),
+            movw(true, 2, 0, 7, 9),
+            // Adjacent SDIV+MSUB with BOTH quotient and remainder live (divmod, unpinned + pinned)
+            sdiv(wide, 21, 19, 20),
+            msub(wide, 11, 21, 20, 19),
+            // Adjacent UDIV+MSUB (dead q and live q)
+            udiv(wide, 12, 19, 20),
+            msub(wide, 12, 12, 20, 19),
+            udiv(wide, 13, 19, 20),
+            msub(wide, 14, 13, 20, 19),
+            // Negative aliasing safety: d.rd == d.rn and d.rd == d.rm MUST NOT fuse!
+            add_imm(wide, false, false, 4, 19, 0),
+            sdiv(wide, 4, 4, 20),
+            msub(wide, 5, 4, 20, 4),                           // ra reads q, NOT original dividend!
+            add_imm(wide, false, false, 6, 20, 0),
+            sdiv(wide, 6, 19, 6),
+            msub(wide, 7, 6, 6, 19),                           // rm reads q, NOT original divisor!
+            nop(),
+        };
+
+        // 2. Interleaved 4-insn (sdiv1; sdiv2; msub1; msub2) and 3-insn (sdiv1; sdiv2; msub1)
+        //    Blender Cycles schedules (both shared divisor and distinct divisors, dead & live q),
+        //    plus negative interfering schedule that must NOT reorder.
+        const std::vector<std::uint32_t> interleaved_prog = {
+            // 4-insn disjoint SDIV pair (dead q1, live q2, r1 overwrites divisor d1)
+            add_imm(wide, false, false, 9, 20, 0),
+            add_imm(wide, false, false, 10, 19, 0),
+            add_imm(wide, false, false, 12, 21, 0),
+            add_imm(wide, false, false, 13, 22, 0),
+            sdiv(wide, 11, 10, 9),                             // q1 = x10 / x9
+            sdiv(wide, 14, 12, 13),                            // q2 = x12 / x13
+            msub(wide, 9, 11, 9, 10),                          // r1 = x10 % x9
+            msub(wide, 12, 14, 13, 12),                        // r2 = x12 % x13
+            movw(true, 2, 0, 3, 11),                           // kill q1 (q2 stays live!)
+            // 4-insn UDIV pair sharing divisor x20
+            udiv(wide, 4, 19, 20),
+            udiv(wide, 5, 21, 20),
+            msub(wide, 6, 4, 20, 19),
+            msub(wide, 7, 5, 20, 21),
+            // 3-insn interleaved (sdiv1; sdiv2; msub1) with no msub2
+            sdiv(wide, 23, 19, 20),
+            udiv(wide, 24, 21, 22),
+            msub(wide, 25, 23, 20, 19),
+            // Negative interfering 3-insn: d2 reads b1.rd (must NOT reorder msub1 above sdiv2!)
+            add_imm(wide, false, false, 15, 20, 0),
+            sdiv(wide, 16, 19, 15),
+            sdiv(wide, 17, 21, 15),
+            msub(wide, 15, 16, 15, 19),                        // writes x15, which d2 reads!
+            nop(),
+        };
+
+        // 3. Constant-divisor fast paths for both plain SDIV/UDIV and fused SDIV/UDIV+MSUB:
+        //    divisors 0, 1, -1, 2, 16, 256, 65536 (powers of 2), 7, -3.
+        const std::vector<std::uint32_t> const_div_prog = {
+            // d = 0
+            movw(wide, 2, 0, 0, 8),
+            sdiv(wide, 9, 19, 8),
+            msub(wide, 10, 9, 8, 19),
+            udiv(wide, 11, 19, 8),
+            // d = 1
+            movw(wide, 2, 0, 1, 8),
+            sdiv(wide, 12, 19, 8),
+            msub(wide, 13, 12, 8, 19),
+            udiv(wide, 14, 19, 8),
+            // d = -1 (tests INT_MIN / -1 wrapping!)
+            movw(wide, 0, 0, 0, 8),                            // movn #0 == -1
+            sdiv(wide, 15, 19, 8),
+            msub(wide, 16, 15, 8, 19),
+            sdiv(wide, 17, 19, 8),
+            // d = 256 (UDIV power of 2 -> shr + movzx)
+            movw(wide, 2, 0, 256, 8),
+            udiv(wide, 4, 19, 8),
+            msub(wide, 5, 4, 8, 19),
+            // d = 16 (UDIV power of 2 -> shr + and)
+            movw(wide, 2, 0, 16, 8),
+            udiv(wide, 6, 19, 8),
+            msub(wide, 7, 6, 8, 19),
+            // d = 7 (safe non-trapping constant)
+            movw(wide, 2, 0, 7, 8),
+            sdiv(wide, 23, 19, 8),
+            msub(wide, 24, 23, 8, 19),
+            udiv(wide, 25, 19, 8),
+            nop(),
+        };
+
+        const std::uint64_t nums[] = {
+            0ull, 1ull, ~0ull, 7ull, 0x80000000ull, 0x7fffffffull, 0x8000000000000000ull,
+            0x7fffffffffffffffull, 0xdeadbeef12345678ull, static_cast<std::uint64_t>(-1234567LL),
+        };
+        const std::uint64_t divs[] = {0ull, 1ull, ~0ull, 2ull, 3ull, static_cast<std::uint64_t>(-3LL), 0x80000000ull};
+        for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+            r.machine.options.optimize = opt;
+            for (std::size_t ni = 0; ni < std::size(nums); ++ni) {
+                for (std::size_t di = 0; di < std::size(divs); ++di) {
+                    auto ctx = r.context(0x18000 + (wide ? 256u : 0u) + static_cast<unsigned>(opt) * 128u +
+                                         static_cast<unsigned>(ni * 8 + di));
+                    ctx.x[19] = nums[ni];
+                    ctx.x[20] = divs[di];
+                    ctx.x[21] = nums[(ni + 3) % std::size(nums)];
+                    ctx.x[22] = divs[(di + 2) % std::size(divs)];
+                    ctx.x[1] = ni;
+                    ctx.x[2] = di;
+                    FX_CHECK(r.run(adj_prog, ctx, "wave11 adj div+msub"));
+                    FX_CHECK(r.run(interleaved_prog, ctx, "wave11 interleaved div+msub"));
+                }
+                auto ctx = r.context(0x18400 + (wide ? 64u : 0u) + static_cast<unsigned>(opt) * 16u + static_cast<unsigned>(ni));
+                ctx.x[19] = nums[ni];
+                FX_CHECK(r.run(const_div_prog, ctx, "wave11 const div+msub"));
+            }
+        }
+    }
+    r.machine.options.optimize = saved_opt;
+
+    // Verify fused SDIV+MSUB eliminates imul (0x0f 0xaf) when folding is enabled.
+    if (core::isel_on(core::isel_no_fold)) {
+        const auto reg = translate_words(
+            {sdiv(false, 8, 19, 20), msub(false, 8, 8, 20, 19), nop()}, true);
+        FX_CHECK(!contains(reg, {0x0f, 0xaf}));
+    }
+}
+
+// Wave 11: NEG/NEGS via x86 NEG, flag-free sub_value, SUB Rd, Rn, Rd (neg+add),
+// shifted ADD/SUB direct-into-dest, and extended ADD/SUB direct widening.
+FX_TEST(core_wave11_neg_sub_and_ext_alu) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved_opt = r.machine.options.optimize;
+
+    for (const bool wide : {false, true}) {
+        const std::vector<std::uint32_t> prog = {
+            // In-place NEG (dead flags), distinct NEG, dead-source handoff NEG, shifted NEG
+            add_shift(wide, true, false, 0, 8, 0, 31, 8),      // neg r8, r8
+            add_shift(wide, true, false, 0, 8, 0, 31, 9),      // neg r9, r8
+            add_shift(wide, true, false, 0, 9, 0, 31, 10),     // neg r10, r9 (r9 dead next!)
+            movw(true, 2, 0, 0, 9),
+            add_shift(wide, true, false, 0, 10, 3, 31, 11),    // neg r11, r10, lsl #3
+            add_shift(wide, true, false, 2, 11, 2, 31, 12),    // neg r12, r11, asr #2
+            add_shift(wide, true, false, 0, 31, 0, 31, 13),    // neg r13, xzr
+            // Flag-preserving NEG (live flags from CMP observed by CSEL)
+            add_shift(wide, true, true, 0, 2, 0, 1, 31),       // cmp r1, r2
+            add_shift(wide, true, false, 0, 8, 0, 31, 8),      // neg r8, r8 (live flags!)
+            add_shift(wide, true, false, 0, 8, 4, 31, 14),     // neg r14, r8, lsl #4 (live flags!)
+            csel(true, false, 2, 11, 0, 1, 15),                // csel x15, x1, x2, lt
+            // NEGS: check all 4 flags (N, Z, C, V) via CSEL/ADC + shifted NEGS + NEGS XZR
+            add_shift(wide, true, true, 0, 19, 0, 31, 19),     // negs r19, r19
+            csel(true, false, 2, 4, 0, 1, 4),                  // mi (N)
+            csel(true, false, 2, 0, 0, 1, 5),                  // eq (Z)
+            csel(true, false, 2, 2, 0, 1, 6),                  // cs (C: 1 iff src==0)
+            csel(true, false, 2, 6, 0, 1, 7),                  // vs (V: 1 iff src==INT_MIN)
+            add_shift(wide, true, true, 0, 20, 2, 31, 21),     // negs r21, r20, lsl #2
+            csel(true, false, 2, 12, 0, 1, 22),                // gt
+            add_shift(wide, true, true, 0, 31, 0, 31, 23),     // negs r23, xzr (Z=1, C=1)
+            adc(wide, false, false, 23, 22, 23),               // adc observes C=1
+            // SUB Rd, Rn, Rd (neg+add in-place) + shifted ADD/SUB (dead & live flags)
+            add_shift(wide, true, false, 0, 8, 0, 1, 8),       // sub r8, r1, r8
+            add_shift(wide, false, false, 0, 10, 4, 8, 10),    // add r10, r8, r10, lsl #4
+            add_shift(wide, true, false, 0, 10, 3, 8, 11),     // sub r11, r8, r10, lsl #3
+            add_shift(wide, true, true, 0, 2, 0, 1, 31),       // cmp r1, r2 (live flags!)
+            add_shift(wide, true, false, 0, 10, 3, 8, 12),     // sub r12, r8, r10, lsl #3 (live flags!)
+            add_shift(wide, false, false, 0, 10, 5, 8, 13),    // add r13, r8, r10, lsl #5 (live flags!)
+            add_shift(wide, true, false, 0, 10, 0, 8, 10),     // sub r10, r8, r10 (live flags, rd==rm!)
+            csel(true, false, 2, 10, 0, 1, 24),                // ge
+            // Extended ADD/SUB (uxtw/sxtw/uxtb/sxtb/uxth/sxth, shifts 0..4, dead & live flags)
+            add_ext(wide, false, false, 19, 6, 3, 1, 25),      // add r25, r1, w19, sxtw #3
+            add_ext(wide, false, false, 19, 6, 4, 1, 26),      // add r26, r1, w19, sxtw #4
+            add_ext(wide, true, false, 19, 6, 3, 1, 27),       // sub r27, r1, w19, sxtw #3
+            add_ext(wide, true, false, 20, 0, 2, 1, 28),       // sub r28, r1, w20, uxtb #2
+            add_shift(wide, true, true, 0, 2, 0, 1, 31),       // cmp r1, r2 (live flags!)
+            add_ext(wide, true, false, 19, 6, 3, 1, 27),       // sub r27, r1, w19, sxtw #3 (live flags!)
+            add_ext(wide, false, false, 20, 5, 1, 1, 20),      // add r20, r1, w20, sxth #1 (rd==rm!)
+            csel(true, false, 2, 13, 0, 1, 29),                // le
+            nop(),
+        };
+        const std::uint64_t vals[] = {
+            0ull, 1ull, ~0ull, 0x80000000ull, 0x7fffffffull, 0x8000000000000000ull,
+            0xdeadbeef80000000ull, 0x123456789abcdef0ull,
+        };
+        for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+            r.machine.options.optimize = opt;
+            for (std::size_t i = 0; i < std::size(vals); ++i) {
+                auto ctx = r.context(0x18600 + (wide ? 64u : 0u) + static_cast<unsigned>(opt) * 16u + static_cast<unsigned>(i));
+                ctx.x[1] = vals[(i + 2) % std::size(vals)];
+                ctx.x[2] = vals[(i + 5) % std::size(vals)];
+                ctx.x[8] = vals[i];
+                ctx.x[19] = vals[i];
+                ctx.x[20] = vals[(i + 1) % std::size(vals)];
+                FX_CHECK(r.run(prog, ctx, "wave11 neg/sub/ext"));
+            }
+        }
+    }
+    r.machine.options.optimize = saved_opt;
+}
+
+// Wave 11: BMI2 BFI/BFXIL/BFC/SBFX, 32-bit zero-extend elision (positive and
+// dirty-upper negative), MADD/MSUB/MNEG/SMADDL/UMADDL, CCMN #imm, CSET/CINC.
+FX_TEST(core_wave11_bitfield_zext_dp3_ccmp) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved_opt = r.machine.options.optimize;
+
+    for (const bool wide : {false, true}) {
+        const unsigned bits = wide ? 64u : 32u;
+        const auto bfi = [&](unsigned rd, unsigned rn, unsigned pos, unsigned len) {
+            return bitfield(wide, 1, (bits - pos) & (bits - 1), len - 1, rn, rd);
+        };
+        const auto bfxil = [&](unsigned rd, unsigned rn, unsigned lsb, unsigned len) {
+            return bitfield(wide, 1, lsb, lsb + len - 1, rn, rd);
+        };
+        const std::vector<std::uint32_t> bf_prog = {
+            // Live flags across BMI2 BFI/BFXIL/BFC!
+            add_shift(true, true, true, 0, 2, 0, 1, 31),       // cmp x1, x2
+            bfi(8, 9, 16, 16),                                 // bfi r8, r9, #16, #16 (rn != rd)
+            bfi(10, 10, 8, 8),                                 // bfi r10, r10, #8, #8 (rn == rd!)
+            bfi(11, 31, 8, 16),                                // bfc r11, #8, #16 (rn == xzr)
+            bfi(12, 31, 0, 8),                                 // bfc r12, #0, #8
+            bfi(13, 31, 0, 16),                                // bfc r13, #0, #16
+            bfi(14, 15, 24, 8),                                // bfi r14, r15, #24, #8 (unpinned mem src)
+            bfxil(19, 20, 5, 8),                               // bfxil r19, r20, #5, #8 (non-byte lsb)
+            bfxil(20, 20, 3, 16),                              // bfxil r20, r20, #3, #16 (rn == rd)
+            bfi(21, 9, 12, 20),                                // fallback mask inv==0xfff / 64-bit
+            csel(true, false, 2, 12, 0, 1, 22),                // csel x22, x1, x2, gt (checks live flags!)
+            // 64-bit SBFX lsb + len == 32 with both live and dead flags
+            add_shift(true, true, true, 0, 2, 0, 1, 31),
+            bitfield(true, 0, 3, 31, 9, 23),                   // sbfx x23, x9, #3, #29 (live flags)
+            csel(true, false, 2, 1, 0, 1, 24),                 // ne
+            bitfield(true, 0, 1, 31, 9, 25),                   // sbfx x25, x9, #1, #31 (dead flags)
+            // 64-bit BFI at pos >= 32 after 32-bit zero-extending producer (skip_mask)
+            add_imm(false, false, false, 26, 8, 1),            // w26 zero-extended
+            bitfield(true, 1, 32, 15, 9, 26),                  // bfi x26, x9, #32, #16
+            // 64-bit BFI at pos == 32, len == 32 -> inv == 0xffffffff (mov 32, dd, dd)
+            bitfield(true, 1, 32, 31, 9, 27),                  // bfi x27, x9, #32, #32
+            nop(),
+        };
+        // 32-bit zero-extend elision: both proven-zero32 (must elide cleanly) and dirty-upper (must still zero!)
+        const std::vector<std::uint32_t> zext_prog = {
+            // Dirty upper 32 bits in x8..x14 on entry -> MUST zero upper 32 bits!
+            logic_shift(false, 1, 0, false, 8, 0, 31, 8),      // mov w8, w8 (dirty!)
+            logic_imm(true, 0, 1, 0, 31, 9, 9),                // and x9, x9, #0xffffffff (dirty!)
+            add_imm(false, false, false, 10, 10, 0),           // add w10, w10, #0 (dirty!)
+            logic_shift(false, 1, 0, false, 31, 0, 11, 11),    // orr w11, w11, wzr (dirty!)
+            logic_shift(false, 1, 0, true, 12, 0, 31, 12),     // mvn w12, w12 (dirty!)
+            logic_shift(false, 2, 0, true, 31, 0, 13, 13),     // eon w13, w13, wzr (dirty!)
+            // Now x8..x13 ARE zero32 -> subsequent 32-bit self-ops can elide upper-half zeroing!
+            logic_shift(false, 1, 0, false, 8, 0, 31, 8),      // mov w8, w8 (known z32!)
+            logic_imm(true, 0, 1, 0, 31, 9, 9),                // and x9, x9, #0xffffffff (known z32!)
+            add_imm(false, false, false, 10, 10, 0),           // add w10, w10, #0 (known z32!)
+            logic_shift(false, 0, 0, true, 31, 0, 11, 11),     // bic w11, w11, wzr (known z32!)
+            logic_shift(false, 1, 0, true, 12, 0, 31, 12),     // mvn w12, w12 (known z32!)
+            nop(),
+        };
+        // MADD/MSUB/MNEG/SMADDL/UMADDL + CCMN #imm + CSET/CINC
+        const std::vector<std::uint32_t> dp3_ccmp_prog = {
+            // MADD/MSUB/MNEG: rd==rn, rd==rm, rd==rn==rm, rd==ra, distinct, dead-source handoff (incl. squaring & ra==rn)
+            dp3(wide, 0, false, 9, 10, 8, 8),                  // madd r8, r8, r9, r10 (rd==rn)
+            dp3(wide, 0, true, 9, 10, 8, 8),                   // msub r8, r8, r9, r10 (rd==rn)
+            dp3(wide, 0, true, 11, 10, 9, 11),                 // msub r11, r9, r11, r10 (rd==rm)
+            dp3(wide, 0, true, 11, 31, 9, 11),                 // mneg r11, r9, r11 (av==xzr)
+            dp3(wide, 0, false, 12, 13, 12, 14),               // madd r14, r12, r12, r13 (dead square handoff!)
+            movw(true, 2, 0, 0, 12),
+            dp3(wide, 0, false, 14, 15, 15, 19),               // madd r19, r15, r14, r15 (rn==ra, dead r15!)
+            movw(true, 2, 0, 0, 15),
+            dp3(wide, 0, true, 19, 19, 14, 19),                // msub r19, r14, r19, r19 (rd==ra)
+            // SMADDL/UMADDL with constant factor (reusing widening temp) + zero_extended UMADDL
+            movw(false, 2, 0, 0x88, 20),
+            dp3(true, 1, false, 20, 21, 8, 21),                // smaddl x21, w8, w20, x21
+            add_imm(false, false, false, 22, 9, 3),            // w22 zero32
+            dp3(true, 5, false, 20, 21, 22, 23),               // umaddl x23, w22, w20, x21
+            // CCMN #imm (imm=0 vs imm=5, with bool_reader B.cond and CSEL)
+            add_shift(wide, true, true, 0, 2, 0, 1, 31),       // cmp r1, r2
+            ccmp(wide, false, true, 5, 1, 8, 0),               // ccmn r8, #5, #0, ne (bool_reader!)
+            csel(wide, false, 31, 0, 1, 31, 24),               // cset r24, ne
+            add_shift(wide, true, true, 0, 2, 0, 1, 31),       // cmp r1, r2
+            ccmp(wide, false, true, 0, 0, 8, 4),               // ccmn r8, #0, #4, eq (imm == 0!)
+            csel(wide, false, 31, 2, 1, 31, 25),               // cset r25, cc (tests C!)
+            // CINC (ADC fast path on unpinned cached reg)
+            add_imm(wide, false, false, 26, 8, 1),             // cache unpinned r26
+            add_shift(wide, true, true, 0, 2, 0, 1, 31),       // cmp r1, r2
+            csel(wide, false, 26, 2, 1, 26, 26),               // cinc r26, r26, cc (flags dead after!)
+            nop(),
+        };
+
+        for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+            r.machine.options.optimize = opt;
+            for (unsigned k = 0; k < 6; ++k) {
+                auto ctx = r.context(0x18800 + (wide ? 64u : 0u) + static_cast<unsigned>(opt) * 16u + k);
+                ctx.x[1] = k == 0 ? 5 : (k == 1 ? ~0ull : k * 13);
+                ctx.x[2] = k == 0 ? 5 : (k == 2 ? ~0ull : 10);
+                for (unsigned g = 8; g <= 27; ++g)
+                    ctx.x[g] = (0xdeadbeef00000000ULL ^ (static_cast<std::uint64_t>(k) << 40)) |
+                               (g * 0x1020304u + k * 7u);
+                if (k == 3) ctx.x[8] = static_cast<std::uint64_t>(-5LL);   // ccmn #5 -> Z=1, C=1!
+                if (k == 4) ctx.x[8] = 0;                                  // ccmn #0 -> Z=1, C=0!
+                FX_CHECK(r.run(bf_prog, ctx, "wave11 bitfield"));
+                FX_CHECK(r.run(zext_prog, ctx, "wave11 zext"));
+                FX_CHECK(r.run(dp3_ccmp_prog, ctx, "wave11 dp3/ccmp/cset"));
+            }
+        }
+    }
+    r.machine.options.optimize = saved_opt;
+}
+
+// Wave 11: Memory-source fusions (LDRB/H+CMP reg, LDR+CMP ext/SP, LDR+ROR,
+// LDR+CLZ, LDR+BIC/BICS, LDR+MUL const/reg), ADRP+LDR self-fold, LDP/STP
+// unpinned writeback & mixed zero stores, Tier-1 branch deadness, and exact
+// VEH fault reconstruction on every faulting pattern.
+FX_TEST(core_wave11_load_alu_adrp_and_pair_faults) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved_opt = r.machine.options.optimize;
+    const auto kill_reg = [](unsigned g) { return movw(true, 2, 0, 0, g); };
+    const auto kill_flags = add_imm(false, true, true, 31, 0, 0);
+
+    // 1. Differential: LDRB/LDRH + CMP reg (both narrow valid and wide/NV negative),
+    //    LDR + CMP (add_sub_ext, including SP), LDR + ROR, LDR + CLZ, LDR + BIC/BICS, LDR + MUL.
+    const std::vector<std::uint32_t> load_alu_prog = {
+        // Narrow LDRB/LDRH + CMP reg (other is already_narrow from movz/ldrb)
+        movw(false, 2, 0, 0x80, 10),
+        ldst_uimm(0, 1, 0, 16, 8),                         // ldrb w8, [x16]
+        add_shift(false, true, true, 0, 8, 0, 10, 31),     // cmp w10, w8
+        bcond(2, 2),                                       // b.hs +2 (ZF/CF only)
+        add_imm(true, false, false, 0, 0, 11),
+        kill_reg(8),
+        kill_flags,
+        // Narrow negative: wide register w11 (0x180) MUST NOT fuse to 8-bit cmp!
+        movw(false, 2, 0, 0x180, 11),
+        ldst_uimm(0, 1, 0, 16, 8),
+        add_shift(false, true, true, 0, 11, 0, 8, 31),     // cmp w8, w11 (always <)
+        bcond(0, 2),                                       // b.eq +2 (must NOT be taken when byte==0x80!)
+        add_imm(true, false, false, 0, 0, 13),
+        kill_reg(8),
+        kill_flags,
+        // Narrow negative: N/V consumer b.lt MUST NOT fuse!
+        ldst_uimm(0, 1, 0, 16, 8),
+        add_shift(false, true, true, 0, 10, 0, 8, 31),     // cmp w8, w10 (w10 = 0x80)
+        bcond(11, 2),                                      // b.lt +2 (reads N^V)
+        add_imm(true, false, false, 0, 0, 17),
+        kill_reg(8),
+        kill_flags,
+        // LDR + CMP (add_sub_ext): Go prologue `CMP SP, Xt` + `CMP Xt, Wm, sxtw`
+        ldst_uimm(3, 1, 1, 16, 8),                         // ldr x8, [x16, #8]
+        add_ext(true, true, true, 8, 3, 0, 31, 31),        // cmp sp, x8, uxtx
+        csel(true, false, 2, 9, 0, 1, 4),                  // ls
+        kill_reg(8),
+        ldst_uimm(3, 1, 1, 16, 8),                         // ldr x8, [x16, #8]
+        add_ext(true, true, true, 19, 6, 0, 8, 31),        // cmp x8, w19, sxtw
+        csel(true, false, 2, 12, 0, 1, 5),                 // gt
+        kill_reg(8),
+        // LDR + ROR #lsb (32 & 64, live flags preserved!)
+        add_shift(true, true, true, 0, 2, 0, 1, 31),       // cmp x1, x2 (live flags!)
+        ldst_uimm(2, 1, 4, 16, 8),                         // ldr w8, [x16, #16]
+        extr(false, 8, 7, 8, 8),                           // ror w8, w8, #7
+        ldst_uimm(3, 1, 3, 16, 9),                         // ldr x9, [x16, #24]
+        extr(true, 9, 13, 9, 20),                          // ror x20, x9, #13 (dead x9 -> pinned x20!)
+        kill_reg(9),
+        csel(true, false, 2, 11, 0, 1, 6),                 // lt (observes live flags!)
+        // LDR + CLZ (32 & 64, with live flags materialized)
+        add_shift(true, true, true, 0, 2, 0, 1, 31),
+        ldst_uimm(2, 1, 4, 16, 9),
+        dp1(false, 4, 9, 21),                              // clz w21, w9
+        kill_reg(9),
+        ldst_uimm(3, 1, 3, 16, 9),
+        dp1(true, 4, 9, 9),                                // clz x9, x9
+        csel(true, false, 2, 0, 0, 1, 7),                  // eq (observes live cmp!)
+        // LDR + BIC / BICS (32 & 64, pinned & unpinned, live flags before BIC)
+        add_shift(true, true, true, 0, 2, 0, 1, 31),
+        ldst_uimm(3, 1, 3, 16, 12),
+        logic_shift(true, 0, 0, true, 19, 0, 12, 22),      // bic x22, x12, x19
+        kill_reg(12),
+        csel(true, false, 2, 1, 0, 1, 23),                 // ne (live cmp!)
+        ldst_uimm(2, 1, 4, 16, 12),
+        logic_shift(false, 3, 0, true, 19, 0, 12, 12),     // bics w12, w12, w19
+        cbz(false, false, 2, 12),                          // tests zf_inst_ forwarding from BICS!
+        add_imm(true, false, false, 0, 0, 29),
+        // LDR + MUL (3-op known constant & 2-op reg in-place & distinct)
+        movw(true, 2, 0, 17, 13),
+        ldst_uimm(3, 1, 3, 16, 14),
+        dp3(true, 0, false, 13, 31, 14, 24),               // mul x24, x14, #17
+        kill_reg(14),
+        ldst_uimm(2, 1, 4, 16, 14),
+        dp3(false, 0, false, 14, 31, 19, 19),              // mul w19, w19, w14 (in-place!)
+        kill_reg(14),
+        // STP mixed XZR disp8/disp32 + LDP/STP unpinned writeback reuse
+        add_imm(true, false, false, 25, 16, 0x40),         // unpinned cached x25
+        ldst_pair(2, 2, false, 15, 19, 25, 31),            // stp xzr, x19, [x25, #0x78] (m1 disp8, m2 disp32!)
+        ldst_pair(2, 1, true, 2, 27, 25, 26),              // ldp x26, x27, [x25], #16 (unpinned writeback!)
+        ldst_pair(2, 3, false, -2, 27, 25, 26),            // stp x26, x27, [x25, #-16]!
+        // Tier-1 branch deadness: MOVZ + TST + B.cond with dead temp on both arms
+        movw(false, 2, 0, 0x160, 28),
+        logic_shift(false, 3, 0, false, 28, 0, 19, 31),    // tst w19, w28
+        bcond(0, 2),                                       // b.eq +2
+        add_imm(true, false, false, 0, 0, 37),
+        kill_reg(28),
+        nop(),
+    };
+
+    // 2. ADR + LDR self-fold reusing nearby ADR base (with valid readable target in code buffer)
+    const std::vector<std::uint32_t> adr_ldr_prog = {
+        adr(false, 8 * 4, 19),                             // 0: x19 = base + 32 (known_adr_at!)
+        adr(false, 8 * 4, 8),                              // 1: x8 = base + 32
+        ldst_uimm(3, 1, 0, 8, 8),                          // 2: ldr x8, [x8] (self-fold -> [x19 + 0]!)
+        adr(false, 8 * 4, 9),                              // 3: x9 = base + 32
+        add_imm(true, false, false, 9, 9, 8),              // 4: add x9, x9, #8
+        ldst_uimm(3, 1, 0, 9, 9),                          // 5: ldr x9, [x9] (3-insn self-fold -> [x19 + 8]!)
+        add_shift(true, false, false, 0, 9, 0, 8, 0),      // 6: x0 = x8 + x9
+        b(5),                                              // 7: skip inline data to stop
+        0x11223344u, 0x55667788u,                          // 8..9: data[0]
+        0x99aabbcdu, 0xef012345u,                          // 10..11: data[1]
+    };
+
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        auto* mem = reinterpret_cast<std::uint8_t*>(r.data_base());
+        const std::uint8_t bvals[] = {0x00, 0x7f, 0x80, 0xff};
+        for (std::size_t i = 0; i < std::size(bvals); ++i) {
+            mem[0] = bvals[i];
+            const std::uint64_t q1 = i == 0 ? 0ull : (i == 1 ? r.data_base() + 512 : 0x8000000000000001ULL);
+            const std::uint32_t w1 = i == 0 ? 0u : (i == 1 ? 0x80000000u : 0x12345678u);
+            const std::uint64_t q2 = i == 0 ? 0ull : (0xfedcba9876543210ULL ^ (i * 0x11111111ULL));
+            std::memcpy(mem + 8, &q1, 8);
+            std::memcpy(mem + 16, &w1, 4);
+            std::memcpy(mem + 24, &q2, 8);
+            auto ctx = r.context(0x18c00 + static_cast<unsigned>(opt) * 16 + static_cast<unsigned>(i));
+            ctx.x[16] = r.data_base();
+            ctx.x[19] = i == 0 ? 0x80000000ull : (0x01010101u * static_cast<unsigned>(i + 1));
+            ctx.x[1] = i;
+            ctx.x[2] = 2;
+            FX_CHECK(r.run(load_alu_prog, ctx, "wave11 load+alu opt=" + std::to_string(opt)));
+        }
+        FX_CHECK(r.run(adr_ldr_prog, r.context(0x18d00 + static_cast<unsigned>(opt)), "wave11 adr+ldr self-fold"));
+    }
+    r.machine.options.optimize = saved_opt;
+
+    // 3. Exact VEH fault reconstruction for EVERY new faulting fusion + negative chained-fold test!
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        // LDR + ROR into distinct pinned dest (x20 hot)
+        check_fold_fault(
+            {add_imm(true, false, false, 20, 20, 1), add_imm(true, false, false, 20, 20, 1),
+             add_imm(true, false, false, 20, 20, 1), add_shift(true, true, true, 0, 2, 0, 1, 31),
+             ldst_uimm(3, 1, 0, 9, 8), extr(true, 8, 13, 8, 20), kill_reg(8),
+             csel(true, false, 2, 11, 0, 1, 20)},
+            3, "wave11 ldr+ror pinned dest fault", false, 0, 0, 0, 0);
+        // LDR + CLZ with live flags + distinct pinned dest
+        check_fold_fault(
+            {add_imm(true, false, false, 20, 20, 1), add_imm(true, false, false, 20, 20, 1),
+             add_imm(true, false, false, 20, 20, 1), add_shift(true, true, true, 0, 2, 0, 1, 31),
+             ldst_uimm(3, 1, 0, 9, 8), dp1(true, 4, 8, 20), kill_reg(8),
+             csel(true, false, 2, 0, 0, 1, 20)},
+            3, "wave11 ldr+clz live flags fault", false, 0, 0, 0, 0);
+        // LDR + BIC with live flags + distinct pinned dest
+        check_fold_fault(
+            {add_imm(true, false, false, 20, 20, 1), add_imm(true, false, false, 20, 20, 1),
+             add_imm(true, false, false, 20, 20, 1), add_shift(true, true, true, 0, 2, 0, 1, 31),
+             ldst_uimm(3, 1, 0, 9, 8), logic_shift(true, 0, 0, true, 10, 0, 8, 20), kill_reg(8),
+             csel(true, false, 2, 1, 0, 1, 20)},
+            3, "wave11 ldr+bic live flags fault", false, 0, 0, 0, 0);
+        // LDR + MUL (3-op constant and 2-op in-place pinned) with live flags
+        check_fold_fault(
+            {movw(true, 2, 0, 19, 12), add_imm(true, false, false, 20, 20, 1),
+             add_imm(true, false, false, 20, 20, 1), add_shift(true, true, true, 0, 2, 0, 1, 31),
+             ldst_uimm(3, 1, 0, 9, 8), dp3(true, 0, false, 12, 31, 8, 20), kill_reg(8),
+             csel(true, false, 2, 12, 0, 1, 20)},
+            3, "wave11 ldr+mul const fault", false, 0, 0, 0, 0);
+        check_fold_fault(
+            {add_imm(true, false, false, 20, 20, 1), add_imm(true, false, false, 20, 20, 1),
+             add_imm(true, false, false, 20, 20, 1), add_shift(true, true, true, 0, 2, 0, 1, 31),
+             ldst_uimm(3, 1, 0, 9, 8), dp3(true, 0, false, 8, 31, 20, 20), kill_reg(8),
+             csel(true, false, 2, 12, 0, 1, 20)},
+            3, "wave11 ldr+mul in-place fault", false, 0, 0, 0, 0);
+        // LDR + CMP (add_sub_ext SP) fault
+        check_fold_fault(
+            {add_imm(true, false, false, 20, 20, 1), ldst_uimm(3, 1, 0, 9, 8),
+             add_ext(true, true, true, 8, 3, 0, 31, 31), bcond(9, 2),
+             add_imm(true, false, false, 0, 0, 1), kill_reg(8), kill_flags},
+            0, "wave11 ldr+cmp sp fault", false, 0, 0, 0, 0);
+        // LDRB + CMP reg (narrow) fault
+        check_fold_fault(
+            {movw(false, 2, 0, 0x41, 10), ldst_uimm(0, 1, 0, 9, 8),
+             add_shift(false, true, true, 0, 8, 0, 10, 31), bcond(0, 2),
+             add_imm(true, false, false, 0, 0, 1), kill_reg(8), kill_flags},
+            0, "wave11 ldrb+cmp reg fault", false, 0, 0, 0, 0);
+        // LDP unpinned writeback fault on second word crossing page boundary: neither dest nor base may change!
+        check_fold_fault(
+            {add_imm(true, false, false, 14, 9, 0), ldst_pair(2, 1, true, 2, 13, 14, 12),
+             add_shift(true, false, false, 0, 13, 0, 12, 0)},
+            0, "wave11 ldp unpinned writeback second-word fault", false, 4096 - 8, 4096, 0, 4096);
+        // Chained fold negative test: two back-to-back ADD x8 + LDR [x8] where the 2nd faults at page 4096.
+        // The 1st ADD MUST write x8 = x9 + 0 so that at the 2nd fault (PC of 2nd ADD), x8 is exact!
+        check_fold_fault(
+            {add_imm(true, false, false, 8, 9, 0), ldst_uimm(3, 1, 0, 8, 0),
+             add_imm(true, false, false, 8, 9, 16), ldst_uimm(3, 1, 0, 8, 1),
+             kill_reg(8)},
+            2, "wave11 chained fold first add must commit", true, 4096 - 16, 4096, 0, 4096);
+    }
+    r.machine.options.optimize = saved_opt;
+}

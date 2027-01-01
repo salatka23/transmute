@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <cstdio>
+#include <latch>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -480,6 +481,79 @@ FX_TEST(inline_cache_reset_needs_every_other_thread_outside_guest_code) {
     FX_CHECK(rt::reset_full_inline_caches_for_tests());
     FX_CHECK_EQ(s.key(site, 0), kInlineCacheEmpty);
     set_region_factory(spin, nullptr);
+}
+
+FX_TEST(inline_cache_reset_parked_callbacks_and_nested_guest) {
+    init();
+    InlineCacheSite site;
+    GuestCode code({});
+    constexpr unsigned workers = 8;
+    struct Rendezvous {
+        std::atomic<unsigned> parked{0};
+        std::atomic<bool> enter{false}, returned{false}, finish{false};
+        std::atomic<bool> in_callback{false}, resume{false};
+        std::uint64_t nested{}, nested_callback{};
+        alignas(8) volatile std::uint32_t spin[2]{};   // release, entered
+    } state;
+    state.nested = code.at(16);
+    state.nested_callback = code.at(32);
+    register_host_callback(state.nested_callback, [](GuestContext&, void* user) {
+        auto& r = *static_cast<Rendezvous*>(user);
+        r.in_callback = true;
+        while (!r.resume.load()) Sleep(1);
+    }, &state);
+    set_region_factory(state.nested, [&](std::uint64_t pc) {
+        RegionBuilder b(pc);
+        b.entry(pc);
+        auto& a = b.as();
+        a.mov_imm64(Gp::rdx, reinterpret_cast<std::uintptr_t>(state.spin));
+        a.mov(32, ptr(Gp::rdx, 4), 1);
+        const auto loop = a.bound_label();
+        a.cmp(32, ptr(Gp::rdx), 0);
+        a.jcc(x64::Cond::e, loop);
+        b.return_via_x30();
+        return b.finish();
+    });
+    const auto callback = code.at(0);
+    register_host_callback(callback, [](GuestContext&, void* user) {
+        auto& r = *static_cast<Rendezvous*>(user);
+        if (++r.parked == 1) {
+            while (!r.enter.load()) Sleep(1);
+            call_guest(r.nested_callback, {});
+            call_guest(r.nested, {});
+            r.returned = true;
+        }
+        while (!r.finish.load()) Sleep(1);
+    }, &state);
+    FX_REQUIRE(site.call(0) && site.call(1));
+    const auto* host = rt::find_entry(site.pc);
+    FX_REQUIRE(host);
+    std::thread threads[workers];
+    for (auto& t : threads) t = std::thread([&] { call_guest(callback, {}); });
+    for (int i = 0; i < 5000 && state.parked.load() != workers; ++i) Sleep(1);
+    FX_CHECK_EQ(state.parked.load(), workers);
+    FX_CHECK(rt::reset_full_inline_caches_for_tests());
+    FX_CHECK(site.call(2) && site.call(3));
+    FX_CHECK_EQ(site.key(host, 0), site.target(2));
+    state.enter = true;
+    for (int i = 0; i < 5000 && !state.in_callback.load(); ++i) Sleep(1);
+    FX_CHECK(state.in_callback.load());
+    FX_CHECK(!rt::reset_full_inline_caches_for_tests());
+    state.resume = true;
+    for (int i = 0; i < 5000 && !state.spin[1]; ++i) Sleep(1);
+    FX_CHECK_EQ(state.spin[1], 1u);
+    FX_CHECK(!rt::reset_full_inline_caches_for_tests());
+    FX_CHECK_EQ(site.key(host, 1), site.target(3));
+    state.spin[0] = 1;
+    for (int i = 0; i < 5000 && !state.returned.load(); ++i) Sleep(1);
+    FX_CHECK(state.returned.load());
+    FX_CHECK(rt::reset_full_inline_caches_for_tests());
+    FX_CHECK_EQ(site.key(host, 1), kInlineCacheEmpty);
+    state.finish = true;
+    for (auto& t : threads) t.join();
+    unregister_host_entry(callback);
+    unregister_host_entry(state.nested_callback);
+    set_region_factory(state.nested, nullptr);
 }
 
 // Threads call through one site with changing targets while it is reset:
@@ -2192,6 +2266,43 @@ FX_TEST(threads_translate_different_pcs_in_parallel_and_the_same_pc_once) {
     set_region_factory(pb, nullptr);
 }
 
+FX_TEST(parallel_translation_claims_survive_shared_lookup_collisions) {
+    init();
+    GuestCode code({});
+    constexpr unsigned count = 16;
+    std::atomic<unsigned> builds[count]{}, errors{0};
+    std::latch start(count);
+    const auto pc = [&](unsigned i) { return code.at(i * 16); };
+    const auto alias = [&](unsigned i) { return pc(i) ^ (1ull << kLookupTagShift) ^ 4ull; };
+    for (unsigned i = 0; i < count; ++i) {
+        FX_REQUIRE(rt::lookup_index(pc(i)) == rt::lookup_index(alias(i)));
+        register_host_entry(alias(i), make_add_host_entry(100 + i));
+        set_region_factory(pc(i), [&, i](std::uint64_t at) {
+            ++builds[i];
+            return tier1_region(at, static_cast<std::int32_t>(i + 1));
+        });
+    }
+    std::thread threads[count];
+    for (unsigned t = 0; t < count; ++t) threads[t] = std::thread([&, t] {
+        ensure_thread_context();
+        start.arrive_and_wait();
+        const std::uint64_t args[] = {0};
+        for (unsigned j = 0; j < 256; ++j) {
+            // Pairs of threads race on the same initial misses. The host
+            // alias displaces the shared slot before the next demand hit.
+            const auto i = (j + t / 2) % count;
+            if (call_guest(pc(i), args) != i + 1 || call_guest(alias(i), args) != 100 + i) ++errors;
+        }
+    });
+    for (auto& t : threads) t.join();
+    FX_CHECK_EQ(errors.load(), 0u);
+    for (unsigned i = 0; i < count; ++i) {
+        FX_CHECK_EQ(builds[i].load(), 1u);
+        set_region_factory(pc(i), nullptr);
+        unregister_host_entry(alias(i));
+    }
+}
+
 FX_TEST(fast_lookup_empty_keys_never_collide_at_16k_slots) {
     FX_CHECK_EQ(kFastLookupBits, 14u);
     FX_CHECK_EQ(kFastLookupSlots, 16384u);
@@ -2263,6 +2374,43 @@ FX_TEST(install_bulk_regions_links_metadata_and_invalidation) {
     invalidate_guest_code(code.base(), kBytes);
     FX_CHECK(rt::find_entry(pcs.front()) == nullptr);
     FX_CHECK(rt::find_entry(pcs.back()) == nullptr);
+}
+
+FX_TEST(table_shadow_parallel_switches_scrub_both_tables) {
+    init();
+    LinkedPair pair;
+    const auto* first = rt::translate_and_install(pair.pa);
+    const auto* second = rt::translate_and_install(pair.pb);
+    FX_REQUIRE(first && second);
+    const auto miss = reinterpret_cast<std::uintptr_t>(rt::g_stubs.table_shadow_miss);
+    std::atomic<unsigned> ready{0}, errors{0};
+    std::atomic<bool> scrubbed{false};
+    std::thread threads[8];
+    std::latch start(std::size(threads));
+    for (auto& t : threads) t = std::thread([&] {
+        GuestContext ctx{};
+        rt::table_shadow_init_context(ctx);
+        const std::uint64_t* shadows[2]{};
+        start.arrive_and_wait();
+        for (unsigned i = 0; i < 4096; ++i) {
+            const auto which = i & 1;
+            ctx.table_shadow_base = 0x700012340ull + which * 0x10000;
+            rt::table_shadow_miss(ctx, 3, which ? pair.pb : pair.pa);
+            if (i < 2) shadows[which] = ctx.table_shadow;
+            if (ctx.table_shadow != shadows[which] ||
+                ctx.table_shadow[7] != reinterpret_cast<std::uintptr_t>(which ? second : first)) ++errors;
+        }
+        ++ready;
+        while (!scrubbed.load()) Sleep(1);
+        if (shadows[0][7] != miss || shadows[1][7] != miss) ++errors;
+        rt::table_shadow_destroy_context(ctx);
+    });
+    const bool filled = wait_for([&] { return ready.load() == std::size(threads); });
+    if (filled) invalidate_guest_code(pair.code.base(), 0x1000);
+    scrubbed = true;
+    for (auto& t : threads) t.join();
+    FX_CHECK(filled);
+    FX_CHECK_EQ(errors.load(), 0u);
 }
 
 FX_TEST(table_shadow_wide_switch_1024_entries_fill_scrub_and_destroy) {

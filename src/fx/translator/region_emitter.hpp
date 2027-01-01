@@ -284,6 +284,16 @@ private:
     std::int32_t next_use_index_[2]{-1, -1};
     std::uint32_t next_use_known_[2]{};
     std::uint32_t next_use_score_[2][32];   // (reload << 16) | (255 - distance)
+    // At most one displaced literal, strictly within a straight-line run
+    // of non-faulting operations. Never part of an edge or a fault map.
+    struct Remat {
+        std::int32_t use{-1};
+        unsigned guest{};
+        bool vec{}, address{};
+        std::uint64_t value{};
+    } remat_;
+    void displace_literal(bool vec);
+    void restore_literal();
     void take(Gp r);
     // take(r) for an implicit use of guest value `v` in r (the target of BR,
     // BLR): when r already caches v's guest, the value stays in r (stored
@@ -310,7 +320,6 @@ private:
     // the nofaultmap fallback need their values in the context.
     void flush_dirty(bool edge = false);   // edge: code on one edge (no internal-path check)
     void flush_dirty_except(std::uint32_t keep_g, std::uint32_t keep_v, std::uint64_t dead);   // tier 2
-    struct CacheSnapshot;
     void keep_matching(const CacheSnapshot& e, std::uint32_t& keep_g, std::uint32_t& keep_v) const;
     void carried_dirty(std::int32_t index, std::uint32_t& keep_g, std::uint32_t& keep_v) const;
     [[nodiscard]] bool leaves_loop(std::int32_t index, std::int32_t target) const;

@@ -407,11 +407,13 @@ void generate_stubs() {
     }
     const auto enter_prolog = a.size() - enter_offset;
     a.stmxcsr(ptr(Gp::rsp, kHostMxcsr));
-    a.mov(32, ptr(Gp::rsp, kGuestMxcsr), Gp::r8);
     {
+        // dispatch_exit saves the outgoing MXCSR itself. The incoming
+        // scratch word is only needed when the control state changes.
         const Label same = a.new_label();
         a.cmp(32, Gp::r8, ptr(Gp::rsp, kHostMxcsr));
         a.jcc_short(Cond::e, same);
+        a.mov(32, ptr(Gp::rsp, kGuestMxcsr), Gp::r8);
         a.ldmxcsr(ptr(Gp::rsp, kGuestMxcsr));
         a.bind(same);
     }

@@ -46,6 +46,9 @@ struct ShadowKeyHash {
 
 struct ShadowEntry {
     std::uint64_t* pcs{};
+    // Owner-thread only. All of a context's shadows live until teardown,
+    // so alternating between two tables needs no global registry lookup.
+    ShadowEntry* previous{};
     std::vector<std::uint8_t> updates;   // per-slot target replacement count (allocated on demand)
     std::uint32_t reg_head{kNone};       // doubly-linked list of filled slots in this shadow
 };
@@ -260,44 +263,53 @@ void table_shadow_destroy_context(GuestContext& ctx) noexcept {
 
 void table_shadow_miss(GuestContext& ctx, std::uint64_t index, std::uint64_t target) {
     const std::uint64_t base = ctx.table_shadow_base;
-    const std::uint64_t* cur = ctx.table_shadow;
-    std::uint64_t* pcs = nullptr;
-    ShadowEntry* direct = nullptr;
-    // Fast refill path for wide switches (e.g. CPython 256-entry, Go 611-entry,
-    // 1,024-entry tables): when ctx.table_shadow already points at this table's
-    // shadow, skip the first g_mutex lock + g_shadows lookup completely.
-    if (cur && cur != g_empty && cur != g_disabled && cur[-2] == base) {
-        direct = reinterpret_cast<ShadowEntry*>(static_cast<std::uintptr_t>(cur[-3]));
-        pcs = direct ? direct->pcs : nullptr;
-    } else {
+    const auto* cur = ctx.table_shadow;
+    auto* current = cur ? reinterpret_cast<ShadowEntry*>(static_cast<std::uintptr_t>(cur[-3])) : nullptr;
+    auto* direct = current;
+    if (direct && cur[-2] != base) {
+        direct = current->previous;
+        if (direct && direct->pcs[-2] != base) direct = nullptr;
+    }
+    if (!direct) {
         const ShadowKey key{&ctx, base};
-        pcs = g_disabled;
+        bool allocate = false;
         {
             std::lock_guard lock(g_mutex);
             if (const auto it = g_shadows.find(key); it != g_shadows.end()) {
                 direct = &it->second;
-                pcs = direct->pcs;
             } else if (g_shadows.size() < kMaxTotalShadows) {
                 std::size_t owned = 0;
                 for (const auto& [k, _] : g_shadows)
                     if (k.owner == &ctx) ++owned;
-                if (owned < kMaxShadowsPerThread) {
-                    try {
-                        ShadowEntry e;
-                        e.pcs = make_shadow(0u, base);
-                        auto [ins, _ok] = g_shadows.emplace(key, std::move(e));
-                        direct = &ins->second;
-                        pcs = direct->pcs;
-                        pcs[-3] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(direct));
-                    } catch (const std::bad_alloc&) {
-                    }
-                }
+                allocate = owned < kMaxShadowsPerThread;
             }
         }
-        ctx.table_shadow = pcs;
+        // Only this thread adds shadows to ctx. Don't serialize 33 first
+        // page faults with every other thread's fills and invalidations.
+        if (allocate) {
+            std::uint64_t* fresh = nullptr;
+            try {
+                fresh = make_shadow(0u, base);
+                std::lock_guard lock(g_mutex);
+                if (g_shadows.size() < kMaxTotalShadows) {
+                    const auto [it, inserted] = g_shadows.try_emplace(key);
+                    direct = &it->second;
+                    if (inserted) {
+                        fresh[-3] = reinterpret_cast<std::uintptr_t>(direct);
+                        direct->pcs = fresh;
+                        fresh = nullptr;
+                    }
+                }
+            } catch (const std::bad_alloc&) {
+            }
+            if (fresh) host::vm::release(fresh - 4);
+        }
     }
+    if (direct && current && current != direct) direct->previous = current;
+    auto* pcs = direct ? direct->pcs : g_disabled;
+    ctx.table_shadow = pcs;
     ctx.table_shadow_retry = kTableShadowRetry;
-    if (!direct || !pcs || pcs == g_disabled || index >= kSlots) return;
+    if (!direct || index >= kSlots) return;
     // Switching back to a populated table needs no new registration.
     // A concurrent scrub still wins, leaving the next branch to refill.
     if (word(pcs[2 * index]).load(std::memory_order_acquire) == target &&

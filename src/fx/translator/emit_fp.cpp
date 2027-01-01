@@ -432,13 +432,13 @@ bool contiguous(std::uint64_t v, unsigned bits, unsigned& lo, unsigned& hi) {
 
 Mem FpEmit::kconst(std::uint64_t lo, std::uint64_t hi) { return neon::constant(ctx, neon::Const128{lo, hi}); }
 
-Mem FpEmit::ksplat(unsigned es, std::uint64_t value) {
+Mem FpEmit::ksplat(unsigned es, std::uint64_t value, unsigned width) {
     switch (es) {
     case 16: value = (value & 0xffff) * 0x0001000100010001ULL; break;
     case 32: value = (value & 0xffffffff) * 0x0000000100000001ULL; break;
     default: break;
     }
-    return kconst(value, value);
+    return kconst(value, width == 64 ? 0 : value);
 }
 
 Mem FpEmit::kscalar(unsigned es, std::uint64_t value) {
@@ -1400,7 +1400,7 @@ const FamilyEmitter& fp_family() {
         if (b & fpx::fp_select_mask) n += "+selectmask";
         // The core keeps V zero-above facts across labels (Plan::vzero_join; its
         // knob novzjoin is in the layout bits): cached fp code must follow it.
-        n += "+vzj+fpdrv+ws+ucvt+w3+reduce2+neoncopy+vscvt+step2+pairzero+fcmp2";
+        n += "+vzj+fpdrv+ws+ucvt+w3+reduce2+neoncopy+vscvt+step2+pairzero+fcmp3+mask64+fma3";
         return n;
     }();
     static const FamilyEmitter family{name.c_str(), &fp_emit, &fp_describe, nullptr, fpx::fp_family_facts()};

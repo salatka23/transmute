@@ -34,6 +34,7 @@ function(fx_translator_core_family_tests)
             SOURCES
                 ${FX_TRANSLATOR_CORE_DIR}/core_test_machine.cpp
                 ${FX_TRANSLATOR_CORE_DIR}/core_integration_tests.cpp
+                ${FX_TRANSLATOR_CORE_DIR}/core_regalloc_tests.cpp
                 ${FX_TRANSLATOR_CORE_DIR}/core_tier2_tests.cpp
             LIBS fx_translator fx_emit_fp fx_emit_neon fx_emit_system
         )
