@@ -490,7 +490,7 @@ int run(int argc, char** argv) {
                          "  --controllers host the Mac's controllers, for XInput, DirectInput and winmm\n"
                          "  --controllers FILE made-up controllers for tests, a line such as\n"
                          "                     `0 buttons=0x1000 lt=255 lx=-32768` for each\n"
-                         "  --d3d builtin      (default) built-in Direct3D 9/11 and DXGI on Metal\n"
+                         "  --d3d builtin      (default) built-in Direct3D 9/10/11 and DXGI on Metal\n"
                          "  --d3d dxvk[=DIR]   load DXVK's d3d9/d3d10core/d3d11/dxgi(/d3d8) from DIR over\n"
                          "                     vulkan-1.dll and MoltenVK (scripts/win64/fetch-dxvk.sh)\n"
                          "  --d3d vkd3d[=DIR]  load vkd3d-proton's d3d12/d3d12core from DIR, with DXVK's\n"

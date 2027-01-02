@@ -75,7 +75,7 @@ bool system_library(std::string_view name) {
     static constexpr std::string_view native[]{
         "advapi32.dll", "authz.dll", "avicap32.dll", "bcrypt.dll", "bcryptprimitives.dll",
         "cabinet.dll", "cfgmgr32.dll", "combase.dll", "comctl32.dll", "comdlg32.dll",
-        "credui.dll", "crypt32.dll", "d2d1.dll", "d3d11.dll", "d3d12.dll", "d3d8.dll",
+        "credui.dll", "crypt32.dll", "d2d1.dll", "d3d10.dll", "d3d10_1.dll", "d3d11.dll", "d3d12.dll", "d3d8.dll",
         "d3d9.dll", "d3dcompiler_47.dll", "dbghelp.dll", "ddraw.dll", "ddrawex.dll", "dnsapi.dll", "dwmapi.dll",
         "dwrite.dll", "dxgi.dll", "gdi32.dll", "gdiplus.dll", "glu32.dll", "hid.dll",
         "icu.dll", "imagehlp.dll", "imm32.dll", "iphlpapi.dll", "kernel32.dll",

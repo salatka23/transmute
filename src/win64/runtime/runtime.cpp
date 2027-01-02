@@ -1228,6 +1228,7 @@ void Runtime::dispatch(GuestThread& t, const RegisteredService* found) {
         else if (library=="usp10.dll") result = uniscribe_.dispatch(name,call);
         else if (library=="d3dcompiler_47.dll") result = d3dcompiler_.dispatch(name,call);
         else if (library=="d3d11.dll" || library=="d3d12.dll" || library=="dxgi.dll" || library=="d3d9.dll" ||
+                 library=="d3d10.dll" || library=="d3d10_1.dll" ||
                  library=="d3d8.dll" || library=="ddraw.dll")
             result = graphics_.dispatch(name,call);
     }

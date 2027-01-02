@@ -1219,6 +1219,7 @@ How the routes behave:
 
 - `TRANSMUTE_DXVK` and `TRANSMUTE_VKD3D_PROTON` (environment, or CMake cache) replace the default directories.
 - A named DLL that is missing stops the launch with a message naming the fetch script.
+- DXVK 2.0 and later ship `d3d10core.dll` but neither `d3d10.dll` nor `d3d10_1.dll`. With those, a program that imports one of the two gets the built-in one on Metal (see "Direct3D 10 on Metal").
 - Replaced modules keep the guest path `C:\Windows\System32\<name>`.
 - Child processes inherit the routes.
 - `win64_d3d_route` checks all of this with an owned stand-in DLL on both engines.
@@ -1349,6 +1350,15 @@ Missing or known wrong:
 - YUY2/UYVY textures (scratch pool only) and compressed volume textures sample as black; point sprites and point size, table fog and some fog/vertex-shader combinations, N-patches, software vertex processing differences, multisampled render targets render single-sampled.
 - Some `d3d9ex` resource creation pool/usage combinations return the wrong result.
 - Only windowed presentation to a hidden window has been tested; full-screen devices and display mode changes are not.
+
+## Direct3D 10 on Metal
+
+`d3d10.dll` and `d3d10_1.dll` are built in (`src/win64/graphics/d3d10.cpp`) as a layer over the D3D11/DXGI path. A D3D10 object is the D3D11 core's own object behind a D3D10 vtable. The layer only translates what differs: the merged device and context, 3-argument shader creation, `Map` on the resource, integer viewports, and the buffer, blend and depth view descriptions. `--d3d dxvk` still replaces either DLL when DXVK's directory has it.
+
+- Exports: `D3D10CreateDevice`, `D3D10CreateDeviceAndSwapChain` and their `...1` variants. The blob, effect and shader reflection exports are missing.
+- A D3D10 pipeline holds no reference to what is bound to it, and the last `Release` unbinds the object. The core counts one per slot for both versions, so `bound()` in `graphics.cpp` hides that part from a D3D10 program.
+- GS buffers, views and samplers can be set and read back, but geometry shaders cannot be created. Also missing: stream output, `DrawAuto`, `ResolveSubresource`, 1D and 3D textures, counters, private data, exception mode, shared resources and `ID3D10Multithread`. A call to a missing method is reported as `ID3D10<Interface>.slot<N>`.
+- `win64_d3d10_tests` checks every vtable slot by name, the structures, reference counts, and an ImGui frame between a state backup and restore. The `dx10` ImGui example in `scripts/imgui` covers a real program.
 
 ## OLE Automation, structured storage and the shell namespace (`feat/com-typelib`)
 

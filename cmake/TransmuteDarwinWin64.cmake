@@ -66,6 +66,7 @@ add_library(win64_graphics src/win64/graphics/graphics.cpp src/win64/graphics/dx
     src/win64/graphics/d3dcompiler.cpp
     src/win64/graphics/d3d12.cpp
     src/win64/graphics/d3d9.cpp src/win64/graphics/d3d9_shader.cpp src/win64/graphics/d3d8.cpp
+    src/win64/graphics/d3d10.cpp
     src/win64/graphics/ddraw.cpp src/win64/graphics/ddraw_pixels.cpp src/win64/graphics/d3d7.cpp
     src/win64/graphics/vertex_processing.cpp
     src/win64/graphics/metal.mm src/win64/graphics/gl.cpp src/win64/graphics/gl_core.cpp
@@ -328,6 +329,7 @@ if(BUILD_TESTING)
     win64_test(seh_tests abi/seh_tests.cpp win64_seh)
     win64_test(graphics_tests graphics/graphics_tests.cpp win64_graphics)
     win64_test(dxbc_tests graphics/dxbc_tests.cpp win64_graphics)
+    win64_test(d3d10_tests graphics/d3d10_tests.cpp win64_graphics)
     win64_test(d3d11_state_tests graphics/d3d11_state_tests.cpp win64_graphics)
     win64_test(d3d12_tests graphics/d3d12_tests.cpp win64_graphics)
     win64_test(cgl_chooser_tests graphics/cgl_chooser_tests.cpp win64_graphics)

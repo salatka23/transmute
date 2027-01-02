@@ -54,7 +54,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target transmute-win64 win64_graphics_tests win64_dxbc_tests \
-            win64_d3d11_state_tests win64_cgl_chooser_tests win64_gl_probe -j "$(sysctl -n hw.ncpu)"
+            win64_d3d10_tests win64_d3d11_state_tests win64_d3d12_tests win64_cgl_chooser_tests win64_gl_probe -j "$(sysctl -n hw.ncpu)"
       - name: Save build cache before running compatibility probes
         uses: actions/cache/save@v5
         with:
@@ -62,7 +62,7 @@ jobs:
           key: win64-imgui-ccache-${{ github.run_id }}
       - name: Run Win64 graphics unit tests
         run: |
-          ctest --test-dir build -R '^win64_(graphics|dxbc|d3d11_state|cgl_chooser)_tests$|^win64_gl_probe$' --output-on-failure
+          ctest --test-dir build -R '^win64_(graphics|dxbc|d3d10|d3d11_state|d3d12|cgl_chooser)_tests$|^win64_gl_probe$' --output-on-failure
       - name: Fetch native and Windows LLVM-MinGW
         run: |
           mkdir -p artifacts/imgui

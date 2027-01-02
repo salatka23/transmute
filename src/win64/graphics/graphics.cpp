@@ -3,6 +3,7 @@
 #include "win64/abi/call.hpp"
 #include "win64/graphics/metal.hpp"
 #include "win64/graphics/raster.hpp"
+#include "win64/graphics/d3d10.hpp"
 #include "win64/graphics/d3d8.hpp"
 #include "win64/graphics/d3d9.hpp"
 #include "win64/graphics/d3d12.hpp"
@@ -364,9 +365,10 @@ struct DrawState {
     std::array<Va,8> targets{};
     std::array<Va,8> unordered{};
     // Preserve all API slots, including unreferenced high bindings.
-    std::array<Va,128> vertex_resources{}, resources{}, compute_resources{};
-    std::array<Va,16> vertex_samplers{}, samplers{}, compute_samplers{};
-    std::array<Va,14> vertex_constants{}, pixel_constants{}, compute_constants{};
+    // No geometry shader can exist yet, so its stage only keeps what is set.
+    std::array<Va,128> vertex_resources{}, geometry_resources{}, resources{}, compute_resources{};
+    std::array<Va,16> vertex_samplers{}, geometry_samplers{}, samplers{}, compute_samplers{};
+    std::array<Va,14> vertex_constants{}, geometry_constants{}, pixel_constants{}, compute_constants{};
     Va predicate{};
     Dword predicate_value{};
     std::vector<VertexBinding> streams;
@@ -395,6 +397,7 @@ struct Object {
     // A device's secondary DXGI interface shares its IUnknown and refcount.
     Va parent{}, enumerated{}, alias{}, association{};
     bool read_only{}, presentable{};
+    bool tenth{}; // behind Direct3D 10 interfaces
     Dword level{}, flags{};
     Description desc{};
     metal::Image texture;
@@ -516,6 +519,9 @@ constexpr Interface layout[KindCount] = {
     {"ID3D11ComputeShader",7,device_child}, {"ID3D11UnorderedAccessView",9,unordered_view}
 };
 
+// The Direct3D 10 counterpart of an interface, without its prefix.
+constexpr Name tenth_name(Kind kind) { return layout[kind].name.substr(Name("ID3D11").size()); }
+
 bool accepts(Kind kind, const Guid& id) {
     if (kind == SwapChain)
         return id == unknown || id == dxgi_object || id == dxgi_child || id == interfaces[kind] ||
@@ -569,6 +575,7 @@ struct Graphics::Impl {
     Va allocated_bytes{};
     std::unique_ptr<d3d9::Runtime> d3d9;
     std::unique_ptr<d3d8::Runtime> d3d8;
+    std::unique_ptr<d3d10::Runtime> d3d10;
     std::unique_ptr<ddraw::Runtime> ddraw;
     std::unique_ptr<d3d12::Runtime> d3d12;
 
@@ -598,6 +605,19 @@ struct Graphics::Impl {
     d3d8::Runtime& direct3d8() {
         if (!d3d8) d3d8 = std::make_unique<d3d8::Runtime>(memory, vm, direct3d9());
         return *d3d8;
+    }
+
+    d3d10::Runtime& direct3d10() {
+        if (!d3d10)
+            d3d10 = std::make_unique<d3d10::Runtime>(d3d10::Host{
+                memory, vm, register_service,
+                [this](Name op, Call& c) { return method(op, c); },
+                [this](Call& c) { return factory(c, true, true); },
+                [this](Va p) {
+                    const auto& o = get(p);
+                    return o.kind == Device ? o.context : get(o.device).context;
+                }});
+        return *d3d10;
     }
 
     ddraw::Runtime& direct_draw() {
@@ -634,9 +654,10 @@ struct Graphics::Impl {
         return p;
     }
 
-    Va vtable(Kind kind) {
-        if (tables[kind]) return tables[kind];
+    Va vtable(Kind kind, bool tenth) {
+        if (!tenth && tables[kind]) return tables[kind];
         if (!register_service) throw std::runtime_error("D3D11 service registry unavailable");
+        if (tenth) return direct3d10().vtable(tenth_name(kind));
         const auto& spec = layout[kind];
         std::vector<Va> entries(spec.count);
         auto add = [&](Slot slot) { entries[slot.index] = register_service("d3d11.dll", "D3D11." + std::string(slot.name)); };
@@ -657,9 +678,12 @@ struct Graphics::Impl {
         return it->second;
     }
 
-    Va create(Kind kind, Va owner = 0, Va target = 0) {
+    // The children of a Direct3D 10 device have such interfaces too. Its
+    // context has none, and DXGI objects are the same for all versions.
+    Va create(Kind kind, Va owner = 0, Va target = 0, bool tenth = false) {
+        if (owner && kind != SwapChain) tenth = get(owner).tenth;
         auto bindings = kind == Context ? std::make_unique<DrawState>() : nullptr;
-        auto table = vtable(kind);
+        auto table = tenth && kind == Context ? Va{} : vtable(kind, tenth);
         auto p = allocate(sizeof(Va));
         try {
             memory.write(p, table);
@@ -667,6 +691,7 @@ struct Graphics::Impl {
             if (!inserted) throw Failure{invalid};
             auto& o = it->second;
             o.kind = kind;
+            o.tenth = tenth;
             o.bindings = std::move(bindings);
             o.device = owner;
             o.resource = target;
@@ -680,8 +705,41 @@ struct Graphics::Impl {
         return p;
     }
 
+    // Every pipeline slot that can refer to an object.
+    template<class Fn>
+    static void each_binding(DrawState& state, Fn fn) {
+        for (auto* id : {&state.layout, &state.indices, &state.vertex, &state.pixel, &state.compute,
+                         &state.blend, &state.depth_view, &state.depth, &state.rasterizer, &state.predicate}) fn(*id);
+        for (auto& stream : state.streams) fn(stream.buffer);
+        for (auto& id : state.targets) fn(id);
+        for (auto& id : state.unordered) fn(id);
+        for (auto* slots : {&state.vertex_resources, &state.geometry_resources, &state.resources, &state.compute_resources})
+            for (auto& id : *slots) fn(id);
+        for (auto* slots : {&state.vertex_samplers, &state.geometry_samplers, &state.samplers, &state.compute_samplers})
+            for (auto& id : *slots) fn(id);
+        for (auto* slots : {&state.vertex_constants, &state.geometry_constants,
+                            &state.pixel_constants, &state.compute_constants})
+            for (auto& id : *slots) fn(id);
+    }
+
+    // Unlike in Direct3D 11, a Direct3D 10 pipeline holds no reference to the
+    // objects bound to it, and the last Release unbinds them. Every slot still
+    // counts here, so this is the part of `references` to hide from the guest.
+    Dword bound(Va p) {
+        const auto& o = get(p);
+        if (!o.tenth || o.kind == Device) return 0;
+        Dword count{};
+        each_binding(*get(get(o.device).context).bindings, [&](Va id) { count += id == p; });
+        return count;
+    }
+
     Dword release(Va p) {
         auto& o = get(p);
+        if (const auto slots = bound(p)) {
+            if (o.references > slots + 1) return --o.references - slots;
+            each_binding(*get(get(o.device).context).bindings, [&](Va& id) { if (id == p) id = 0; });
+            o.references = 1;
+        }
         if (o.references == 1 && queue && (o.texture || o.buffer || o.kind == Context || o.kind == SwapChain))
             queue->flush();
         if (--o.references) return o.references;
@@ -691,6 +749,11 @@ struct Graphics::Impl {
         if (o.alias) {
             objects.erase(o.alias);
             vm.release(o.alias);
+        }
+        if (o.kind == Device && o.tenth && o.context) {
+            // Everything that could be bound would still hold the device.
+            objects.erase(o.context);
+            vm.release(o.context);
         }
         if (o.kind == SwapChain) {
             const auto& chain = *o.chain;
@@ -910,7 +973,8 @@ struct Graphics::Impl {
                 get(root.alias).device = source; // weak reference to the controlling identity
             }
             result = root.alias;
-        } else if (!accepts(root.kind,id)) return no_interface;
+        } else if (!(root.tenth ? d3d10::Runtime::accepts(tenth_name(root.kind),std::bit_cast<d3d9::Guid>(id))
+                                : accepts(root.kind,id))) return no_interface;
         memory.write(out,result);
         ++root.references;
         return 0;
@@ -1096,7 +1160,7 @@ struct Graphics::Impl {
         return unsupported;
     }
 
-    Va factory(Call& c, bool with_chain) {
+    Va factory(Call& c, bool with_chain, bool tenth = false) {
         const auto base = with_chain ? 9u : 7u;
         const auto out_device = c.arg(base), out_level = c.arg(base+1), out_context = c.arg(base+2);
         const auto out_chain = with_chain ? c.arg(8) : 0;
@@ -1125,7 +1189,7 @@ struct Graphics::Impl {
             if (out_level) memory.write(out_level, level);
             return 0;
         }
-        const auto d = create(Device);
+        const auto d = create(Device,0,0,tenth);
         auto& o = get(d);
         if (selected) {
             o.parent = selected;
@@ -1135,6 +1199,10 @@ struct Graphics::Impl {
         o.flags = flags;
         Va ctx{}, chain{};
         try {
+            if (tenth) {
+                o.context = create(Context, d);
+                --o.references; // owned by the device, not by the guest
+            }
             if (out_chain) chain = make_chain(d, desc);
             if (out_context) ctx = immediate(d);
             if (out_chain) memory.write(out_chain, chain);
@@ -1157,7 +1225,8 @@ struct Graphics::Impl {
             auto& bindings = *get(context,Context).bindings;
             for (auto& target : bindings.targets)
                 if (target && get(target).resource == o.resource) set(target,0,View,o.device);
-            for (auto slots : {&bindings.vertex_resources,&bindings.resources,&bindings.compute_resources})
+            for (auto slots : {&bindings.vertex_resources,&bindings.geometry_resources,
+                               &bindings.resources,&bindings.compute_resources})
                 for (auto& input : *slots)
                     if (input && get(input).resource == o.resource) set(input,0,ShaderView,o.device);
         }
@@ -1644,7 +1713,9 @@ struct Graphics::Impl {
         if (out) memory.write(out, Va{});
         if (!c.arg(1)) return invalid;
         auto desc = memory.read<BlendDesc>(c.arg(1));
-        if (desc.coverage || (desc.independent && get(device).level < 0xa100)) return unsupported;
+        // Direct3D 10.0 has an enable and a mask, if not factors, per target.
+        const auto& d = get(device);
+        if (desc.coverage || (desc.independent && !d.tenth && d.level < 0xa100)) return unsupported;
         // Only slot zero is significant without independent blending.
         // Ignore reserved bytes for state object identity.
         desc.independent = desc.independent != 0;
@@ -1948,21 +2019,7 @@ struct Graphics::Impl {
 
     void clear_state(Object& ctx) {
         auto state = std::exchange(*ctx.bindings, DrawState{});
-        for (auto id : state.targets) if (id) release(id);
-        for (auto object : {state.layout, state.indices, state.vertex, state.pixel, state.compute,
-                            state.blend, state.depth_view, state.depth, state.rasterizer, state.predicate})
-            if (object) release(object);
-        for (auto stream : state.streams) if (stream.buffer) release(stream.buffer);
-        for (auto id : state.vertex_resources) if (id) release(id);
-        for (auto id : state.vertex_samplers) if (id) release(id);
-        for (auto id : state.resources) if (id) release(id);
-        for (auto id : state.samplers) if (id) release(id);
-        for (auto id : state.vertex_constants) if (id) release(id);
-        for (auto id : state.pixel_constants) if (id) release(id);
-        for (auto id : state.compute_resources) if (id) release(id);
-        for (auto id : state.compute_samplers) if (id) release(id);
-        for (auto id : state.compute_constants) if (id) release(id);
-        for (auto id : state.unordered) if (id) release(id);
+        each_binding(state, [&](Va id) { if (id) release(id); });
     }
 
     bool overlaps(Va input, Va output) {
@@ -1975,7 +2032,7 @@ struct Graphics::Impl {
 
     void unbind_reads(Object& ctx, Va output) {
         auto& state = *ctx.bindings;
-        for (auto slots : {&state.vertex_resources,&state.resources,&state.compute_resources})
+        for (auto slots : {&state.vertex_resources,&state.geometry_resources,&state.resources,&state.compute_resources})
             for (auto& id : *slots)
                 if (overlaps(id,output)) set(id,0,ShaderView,ctx.device);
     }
@@ -1986,14 +2043,15 @@ struct Graphics::Impl {
         const bool constants = op.ends_with("ConstantBuffers"), sampling = op.ends_with("Samplers");
         auto& state = *ctx.bindings;
         const bool compute = op.starts_with("CS"), writing = op.ends_with("UnorderedAccessViews");
-        const bool vertex = op.starts_with("VS");
+        const bool vertex = op.starts_with("VS"), geometry = op.starts_with("GS");
         std::span<Va> slots;
         if (writing) slots = state.unordered;
-        else if (constants) slots = compute ? state.compute_constants :
-                                    vertex ? state.vertex_constants : state.pixel_constants;
-        else if (sampling) slots = compute ? state.compute_samplers :
-                                   vertex ? state.vertex_samplers : state.samplers;
-        else slots = compute ? state.compute_resources : vertex ? state.vertex_resources : state.resources;
+        else if (constants) slots = compute ? state.compute_constants : vertex ? state.vertex_constants :
+                                    geometry ? state.geometry_constants : state.pixel_constants;
+        else if (sampling) slots = compute ? state.compute_samplers : vertex ? state.vertex_samplers :
+                                   geometry ? state.geometry_samplers : state.samplers;
+        else slots = compute ? state.compute_resources : vertex ? state.vertex_resources :
+                     geometry ? state.geometry_resources : state.resources;
         if (first >= slots.size() || count > slots.size() - first)
             throw std::runtime_error("D3D11 shader input slot out of range");
         if (op.substr(2, 3) == "Get") {
@@ -2763,7 +2821,7 @@ struct Graphics::Impl {
         auto& o = get(self);
         const auto identity = o.kind == DxgiDevice ? o.device : self;
         if (op == "Release") return release(identity);
-        if (op == "AddRef") return ++get(identity).references;
+        if (op == "AddRef") return ++get(identity).references - bound(identity);
         if (op == "QueryInterface") return query_interface(identity,c.arg(1),c.arg(2));
         if (op == "GetParent") return parent_of(o,c);
         if (o.kind == SwapChain) return chain_method(op, o, c);
@@ -2871,6 +2929,7 @@ bool Graphics::supports(Name name) {
            name == "CreateDXGIFactory" || name == "CreateDXGIFactory1" || name == "CreateDXGIFactory2" ||
            name == "DXGIGetDebugInterface1" ||
            d3d12::Runtime::exports(name) ||
+           d3d10::Runtime::exports(name) ||
            d3d9::Runtime::exports(name) || d3d8::Runtime::exports(name) || ddraw::Runtime::exports(name);
 }
 
@@ -2878,13 +2937,15 @@ Name Graphics::owner(Name name) {
     if (d3d12::Runtime::exports(name)) return "d3d12.dll";
     if (d3d8::Runtime::exports(name)) return "d3d8.dll";
     if (d3d9::Runtime::exports(name)) return "d3d9.dll";
+    if (d3d10::Runtime::exports(name)) return d3d10::Runtime::owner(name);
     if (ddraw::Runtime::exports(name)) return "ddraw.dll";
     return (name.starts_with("CreateDXGIFactory") || name == "DXGIGetDebugInterface1") ? "dxgi.dll" : "d3d11.dll";
 }
 
 std::optional<Va> Graphics::dispatch(Name name, Call& call) {
     if (!supports(name) && !name.starts_with("D3D11.") && !name.starts_with("D3D12.") &&
-        !name.starts_with("D3D9.") && !name.starts_with("D3D8.") && !name.starts_with("DDRAW."))
+        !name.starts_with("D3D10.") && !name.starts_with("D3D9.") && !name.starts_with("D3D8.") &&
+        !name.starts_with("DDRAW."))
         return std::nullopt;
     std::lock_guard lock(mutex_);
     auto& impl = state();
@@ -2898,6 +2959,7 @@ std::optional<Va> Graphics::dispatch(Name name, Call& call) {
             return no_interface;
         }
         if (name.starts_with("CreateDXGIFactory")) return impl.create_factory(name,call);
+        if (name.starts_with("D3D10.") || d3d10::Runtime::exports(name)) return impl.direct3d10().dispatch(name, call);
         if (supports(name)) return impl.factory(call, name == "D3D11CreateDeviceAndSwapChain");
         return impl.method(name.substr(6), call);
     } catch (const Failure& error) {
