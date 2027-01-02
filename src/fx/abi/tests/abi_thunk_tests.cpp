@@ -120,6 +120,17 @@ FX_TEST(thunk_get_current_thread_id) {
     FX_CHECK_EQ(api("kernel32.dll", "GetCurrentThreadId"), thunk);
 }
 
+FX_TEST(thunk_binding_key_includes_module_name_export_and_address) {
+    const auto* tid = reinterpret_cast<const void*>(&GetCurrentThreadId);
+    const auto* pid = reinterpret_cast<const void*>(&GetCurrentProcessId);
+    const auto first = bind_host_function("kernel32.dll", "GetCurrentThreadId", tid);
+    FX_REQUIRE(first != 0);
+    FX_CHECK_EQ(bind_host_function("C:\\Windows\\System32\\KERNEL32.DLL", "GetCurrentThreadId", tid), first);
+    FX_CHECK(bind_host_function("another.dll", "GetCurrentThreadId", tid) != first);
+    FX_CHECK(bind_host_function("kernel32.dll", "GetCurrentProcessId", tid) != first);
+    FX_CHECK(bind_host_function("kernel32.dll", "GetCurrentThreadId", pid) != first);
+}
+
 FX_TEST(thunk_zero_return_address_misses_empty_slot) {
     const auto thunk = api("kernel32.dll", "GetCurrentProcessId");
     auto& c = ctx();
@@ -547,6 +558,9 @@ FX_TEST(thunk_vcruntime_replacements) {
     FX_REQUIRE(memcpy_thunk != 0);
     FX_CHECK(is_abi_thunk(memcpy_thunk));
     FX_CHECK_EQ(abi_guest_import_replacement("vcruntime140.dll", "memcpy"), memcpy_thunk);
+    FX_CHECK_EQ(abi_guest_import_replacement("C:\\crt\\VCRUNTIME140_1.dll", "memcpy"), memcpy_thunk);
+    FX_CHECK_EQ(abi_guest_import_replacement("vcruntime140.dll", "Memcpy"), 0u);
+    FX_CHECK_EQ(abi_guest_import_replacement("vcruntime140.dll", "memcpy_s"), 0u);
     FX_CHECK_EQ(abi_guest_import_replacement("VCRUNTIME140.dll", "__CxxFrameHandler3"), 0u);
     FX_CHECK_EQ(abi_guest_import_replacement("guestlib.dll", "memcpy"), 0u);
     char source[] = "replacement memcpy";

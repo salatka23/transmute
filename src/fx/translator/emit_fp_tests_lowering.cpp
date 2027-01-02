@@ -108,7 +108,7 @@ struct KnobScope {
     ~KnobScope() { fp_set_knobs_for_testing(-1); }
 };
 
-enum class Probe { normal, pair, clamp, numeric_clamp, select, sign_select, fma132, reduction, compare_select };
+enum class Probe { normal, pair, clamp, numeric_clamp, select, sign_select, fma132, reduction, compare_select, cvtt_slot };
 
 // Exercise the region-only guards and cold stubs with the family harness.
 // The min/max tests supply V1 and V2 as known splats, leaving V3 dynamic.
@@ -137,6 +137,7 @@ struct DeferredFp final : EmitContext {
     Xmm read_vec(unsigned i) override { return mem.read_vec(i); }
     Xmm write_vec(unsigned i) override { return probe == Probe::fma132 && i == 1 ? factor : mem.write_vec(i); }
     VecSrc vsrc(unsigned i) override {
+        if (probe == Probe::cvtt_slot) return {{}, x64::ptr(Gp::r15, v_disp(i)), true};
         if (probe == Probe::fma132) {
             if (i == 1) return {factor, {}, false};
             if (i == 2) return {{}, x64::ptr(Gp::r15, v_disp(i)), true};
@@ -208,6 +209,12 @@ void check_deferred(const std::vector<std::uint32_t>& words, GuestContext ctx, c
     if (flags) a.cmp(32, x64::Gp::rax, x64::Gp::rax);
     const auto start = a.size();
     FX_REQUIRE(fp_emit(emit, words) == words.size());   // the whole chain must fuse
+    if (probe == Probe::cvtt_slot) {
+        // VCVTTSS2SI / VCVTTSD2SI with a context operand, then CMP + JO.
+        FX_REQUIRE(a.size() >= start + 5);
+        FX_CHECK(a.data()[start] == 0xc4 && a.data()[start + 3] == 0x2c && a.data()[start + 4] < 0xc0);
+        FX_CHECK_EQ(emit.cold.size(), 1u);
+    }
     if (no_vec_temps) FX_CHECK_EQ(emit.temps, 0u);
     if (probe == Probe::reduction) FX_CHECK_EQ(emit.temps, 1u);
     if (probe == Probe::compare_select) {
@@ -526,6 +533,8 @@ FX_TEST(fp_lowering_fcvtz_range_and_flags) {
                     FX_REQUIRE(check_word(sig, ctx, opt, "fcvtzs GPR"));
                     check_deferred({uns}, ctx, "fcvtzu GPR deferred");
                     check_deferred({sig}, ctx, "fcvtzs GPR deferred", true);
+                    if (fp_features().avx && fpx::fp_on(fpx::fp_no_slot))
+                        check_deferred({sig}, ctx, "fcvtzs context slot", false, Probe::cvtt_slot);
                 }
                 const auto packed = enc::v2(1, 1, ft + 2, 0x1b, 1, 1);
                 check_deferred({packed}, ctx, "fcvtzu packed deferred");
@@ -655,7 +664,7 @@ FX_TEST(fp_lowering_masks_special_pairs) {
             const unsigned ft = es == 64 ? 1 : 0, sz = es == 64 ? 1 : 0;
             const auto ctxs = special_pairs(es, true);
             unsigned n = 0;
-            for (const auto [rd, rn, rm] : {std::tuple{3u, 1u, 2u}, std::tuple{1u, 1u, 2u}, std::tuple{2u, 1u, 2u}}) {
+            for (const auto& [rd, rn, rm] : {std::tuple{3u, 1u, 2u}, std::tuple{1u, 1u, 2u}, std::tuple{2u, 1u, 2u}}) {
                 n += check_batch(enc::fp2(8, ft, rd, rn, rm), ctxs, fp_opt(es), "fnmul");
                 n += check_batch(enc::s3(1, 2 | sz, 0x1a, rd, rn, rm), ctxs, fp_opt(es), "fabd scalar");
                 for (unsigned q : {0u, 1u}) {

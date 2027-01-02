@@ -61,14 +61,19 @@ void emit_mirror_last_error(Assembler& a) {
     a.bind(skip);
 }
 
-// Returns to the guest address in rbx: RSB top hit -> its host entry;
-// otherwise ctx->pc = x30 and the runtime's indirect-branch stub. x30 is
-// written back first: nested callbacks may have clobbered ctx->x[30], and
+// Returns to the guest address in rbx through the runtime's return probe.
+// Write x30 back first: nested callbacks may have clobbered ctx->x[30], and
 // scrubbed RSB entries (the runtime's rsb_redispatch) re-read it.
 void emit_return_to_guest(Assembler& a) {
     const auto rsb = ctx_disp(offsetof(GuestContext, rsb));
     a.mov(64, xreg(30), kReturn);
-    const Label miss = a.new_label(), direct = a.new_label();
+    const Label miss = a.new_label(), standalone = a.new_label();
+    a.mov(64, Gp::rax, field(offsetof(GuestContext, stub_host_return)));
+    a.test(64, Gp::rax, Gp::rax);
+    a.jcc_short(Cond::z, standalone);
+    a.jmp(Gp::rax);
+    // Standalone ABI clients have no runtime stub or convention registers.
+    a.bind(standalone);
     // Empty return slots have a zero guest key and no host continuation.
     a.test(64, kReturn, kReturn);
     a.jcc_short(Cond::z, miss);
@@ -82,15 +87,6 @@ void emit_return_to_guest(Assembler& a) {
     a.cmp(64, kReturn, ptr(kCtx, Gp::rdx, 1, rsb));
     a.jcc_short(Cond::ne, miss);
     a.mov(32, field(offsetof(GuestContext, rsb_top)), Gp::rax);
-    // (translator core, additive) Cross-region register convention: the RSB
-    // entry expects the convention registers in their host registers; the
-    // runtime's stub_host_return loads them and does this jump (nullptr:
-    // no convention, e.g. the abi tests' zeroed contexts).
-    a.mov(64, Gp::rax, field(offsetof(GuestContext, stub_host_return)));
-    a.test(64, Gp::rax, Gp::rax);
-    a.jcc_short(Cond::z, direct);
-    a.jmp(Gp::rax);
-    a.bind(direct);
     a.jmp(ptr(kCtx, Gp::rdx, 1, rsb + 8));
     a.bind(miss);
     a.mov(64, field(offsetof(GuestContext, pc)), kReturn);

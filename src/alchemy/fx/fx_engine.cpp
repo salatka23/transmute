@@ -3111,9 +3111,9 @@ void FxEngine::install_native_entry(std::uint64_t pc) {
             shared_->native_entries.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        // None of the built-in memory/string/cache/math leaves read x[31] (sp),
-        // so use the no-sp leaf adapter to skip an unnecessary stack-pointer store.
-        fp_leaf = kind >= kLeafMemcpy;
+        // None of these leaves read SP. Only libm needs the vector arguments,
+        // so memory, string and cache calls can keep those registers live.
+        fp_leaf = kind >= kLeafSincosfStret;
         switch (kind) {
         case kLeafMemcpy: leaf = &leaf_call<kLeafMemcpy>; break;
         case kLeafBcopy: leaf = &leaf_call<kLeafBcopy>; break;
@@ -3177,7 +3177,7 @@ void FxEngine::install_native_entry(std::uint64_t pc) {
         }
     }
     if (leaf && fp_leaf) fx::register_host_fp_leaf(pc, leaf, &FxEngine::host_callback, reinterpret_cast<void*>(pc));
-    else if (leaf) fx::register_host_leaf(pc, leaf, &FxEngine::host_callback, reinterpret_cast<void*>(pc));
+    else if (leaf) fx::register_host_gpr_leaf(pc, leaf, &FxEngine::host_callback, reinterpret_cast<void*>(pc));
     else fx::register_host_callback(pc, &FxEngine::host_callback, reinterpret_cast<void*>(pc));
     block->flags[offset].fetch_or(Shared::kNativeEntryBit, std::memory_order_release);
     shared_->native_entries.fetch_add(1, std::memory_order_relaxed);

@@ -210,6 +210,9 @@ std::uint32_t codegen_tier2_bits() {
 const RegisterConvention& translator_register_convention() {
     static const RegisterConvention conv = [] {
         RegisterConvention c;
+        const auto& opts = core::default_plan_overrides();
+        c.pc_indexed_returns = !opts.old_layout && !opts.old_rsb && !opts.rsb_call &&
+                               core::codegen_on(core::knob_hw_rsb);
         std::fill(std::begin(c.host), std::end(c.host), static_cast<std::int8_t>(-1));
         // Preferred host per guest register; others take the next free one.
         struct Pref { unsigned guest; std::uint8_t host; };
@@ -253,6 +256,13 @@ const RegisterConvention& translator_register_convention() {
         }
         for (unsigned g = 0; g < 32; ++g)
             if (c.host[g] >= 0) c.guest_mask |= 1u << g;
+        // v0-v3: FP/SIMD arguments and results.
+        static constexpr std::int8_t kVectorHosts[] = {6, 7, 10, 11};
+        std::fill(std::begin(c.vector_host), std::end(c.vector_host), static_cast<std::int8_t>(-1));
+        if (c.guest_mask != 0) {
+            c.vector_mask = 0xf;
+            std::copy(std::begin(kVectorHosts), std::end(kVectorHosts), std::begin(c.vector_host));
+        }
         return c;
     }();
     return conv;

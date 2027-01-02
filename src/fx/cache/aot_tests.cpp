@@ -112,6 +112,47 @@ FX_TEST(aot_pdata_reads_only_backed_words_and_preserves_section_order) {
     FX_CHECK_EQ(overlapping[1].end, 0x312cu);
 }
 
+FX_TEST(aot_entry_queries_stay_within_the_image) {
+    // A one-instruction ARM64 image. The region planner may probe an external
+    // branch target with has_entry() before it tries to read the target.
+    std::vector<std::uint8_t> data(0x400);
+    const auto put = [&](std::size_t offset, auto value) {
+        std::memcpy(data.data() + offset, &value, sizeof(value));
+    };
+    put(0, std::uint16_t{0x5a4d});
+    put(0x3c, 0x80u);
+    put(0x80, 0x4550u);
+    put(0x84, pe::kMachineArm64);
+    put(0x86, std::uint16_t{1});
+    put(0x94, std::uint16_t{112});
+    constexpr unsigned opt = 0x98, section = opt + 112;
+    put(opt, std::uint16_t{0x20b});
+    put(opt + 16, 0x1000u);
+    put(opt + 24, 0x140000000ull);
+    put(opt + 56, 0x2000u);
+    put(opt + 60, 0x200u);
+    put(section + 8, 4u);
+    put(section + 12, 0x1000u);
+    put(section + 16, 4u);
+    put(section + 20, 0x200u);
+    put(section + 36, 0x60000020u);
+    put(0x200, 0xd65f03c0u);  // RET
+    TempDir dir(L"entry-bounds");
+    const auto path = dir.path() + L"\\entry.exe";
+    FX_REQUIRE(write_bytes(path, data.data(), data.size()));
+    const auto probe = [](std::uint64_t pc, const CodeSource& code, const TranslateOptions& opts) {
+        FX_CHECK(code.has_entry(pc));
+        FX_CHECK(!code.has_entry(pc + 4));
+        FX_CHECK(!code.has_entry(pc - 0x1004));
+        FX_CHECK(!code.has_entry(pc + 0x1000));
+        FX_CHECK(!code.has_entry(pc + 0x4000000));
+        return stub_translate(pc, code, opts);
+    };
+    AotOptions options;
+    options.write_cache = false;
+    FX_CHECK_EQ(aot_detail::translate_image(path, options, probe, nullptr, nullptr, nullptr), std::size_t{1});
+}
+
 FX_TEST(aot_fold_keeps_serial_order_and_each_journals_valid_prefix) {
     namespace fmt = cachefmt;
     TempDir dir(L"fold-order");

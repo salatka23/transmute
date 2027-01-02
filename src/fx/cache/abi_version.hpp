@@ -49,6 +49,11 @@ namespace transmute::fx {
 // 22: preserve current branch operands when pruning dead stores before
 //     materializing NZCV, so CBZ/TBZ cannot reload an unstored stale value.
 // 23: PMCCNTR_EL0 reads the host TSC instead of taking an illegal-instruction exit.
-inline constexpr std::uint32_t kTranslatorAbiVersion = 23;
+// 24: v0-v3 join the cross-region register convention (host callee-saved XMM
+//     registers across region boundaries; context vector moves are MOVUPS)
+// 25: preserve vector slot aliases across copy cycles and register evictions.
+// 26: PC-indexed calls and host returns no longer maintain the stack cursor.
+// 27: retain pre-fault register values for structure loads and folded addresses.
+inline constexpr std::uint32_t kTranslatorAbiVersion = 27;
 
 } // namespace transmute::fx

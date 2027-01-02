@@ -24,3 +24,8 @@ fx_add_test(fx_host_tests
         ${CMAKE_CURRENT_LIST_DIR}/tests/host_${TRANSMUTE_FX_HOST}_tests.cpp
     LIBS fx_host
 )
+if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT MSVC)
+    # host_sample_thread resolves a local function by name, also in Release.
+    target_compile_options(fx_host_tests PRIVATE -g -gcodeview)
+    target_link_options(fx_host_tests PRIVATE LINKER:/DEBUG)
+endif()

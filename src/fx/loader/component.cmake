@@ -124,12 +124,15 @@ if(TARGET arm64_fixture)
     set(FXL_LEGACY_FIXTURE_DIR "${PROJECT_BINARY_DIR}")
 else()
     # FX-only builds can reuse the fixtures of a separate core build.
-    set(FXL_LEGACY_FIXTURE_DIR "${PROJECT_SOURCE_DIR}/build")
+    set(FXL_LEGACY_FIXTURE_DIR "${PROJECT_SOURCE_DIR}/build" CACHE PATH
+        "Directory containing the core build's arm64_fixture executables and DLLs")
 endif()
+set(FXL_BLENDER_DIR "${PROJECT_SOURCE_DIR}/artifacts/arm64-stage/Blender Foundation/Blender 4.5"
+    CACHE PATH "Optional ARM64 Blender installation for loader integration tests")
 target_compile_definitions(fx_loader_tests PRIVATE
     FXL_FIXTURE_DIR="${FX_LOADER_FIXTURE_OUT}"
     FXL_LEGACY_FIXTURE_DIR="${FXL_LEGACY_FIXTURE_DIR}"
-    FXL_BLENDER_DIR="${PROJECT_SOURCE_DIR}/artifacts/arm64-stage/Blender Foundation/Blender 4.5")
+    FXL_BLENDER_DIR="${FXL_BLENDER_DIR}")
 target_link_libraries(fx_loader_tests PRIVATE Shell32 Dbghelp)
 if(TARGET fx_loader_fixtures)
     add_dependencies(fx_loader_tests fx_loader_fixtures)

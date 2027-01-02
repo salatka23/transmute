@@ -556,7 +556,7 @@ FX_TEST(core_interrupt_checks_secondary_returns) {
     FX_CHECK_EQ(res.interrupts, 1u);
 }
 
-FX_TEST(core_rsb_reused_call_slot_updates_top) {
+FX_TEST(core_rsb_pc_indexed_call_slot_leaves_stack_cursor_untouched) {
     using namespace a64;
     const auto& o = core::default_plan_overrides();
     if (!core::codegen_on(core::knob_hw_rsb) || o.old_layout || o.old_rsb || o.rsb_call) return;
@@ -580,7 +580,7 @@ FX_TEST(core_rsb_reused_call_slot_updates_top) {
         FX_REQUIRE(res.ok && res.reason == ExitReason::brk && res.arg == 23);
         FX_CHECK_EQ(ctx.x[0], i);
         FX_CHECK_EQ(ctx.rsb[slot].guest_return, base + 4);
-        FX_CHECK_EQ(ctx.rsb_top & (kRsbEntries - 1), (slot + 1) & (kRsbEntries - 1));
+        FX_CHECK_EQ(ctx.rsb_top, 42u);
     }
 }
 

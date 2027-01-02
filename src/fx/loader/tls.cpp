@@ -160,7 +160,10 @@ void assign_tls_slot(Module& m) {
     m.has_tls = true;
     g_tls_generation.fetch_add(1, std::memory_order_acq_rel);
     if (m.tls.index_address) {
-        std::memcpy(reinterpret_cast<void*>(m.tls.index_address), &index, 4);
+        ScopedViewWrite writer(m.image);
+        if (writer.allow(m.tls.index_address - m.info.base, 4)) {
+            std::memcpy(reinterpret_cast<void*>(m.tls.index_address), &index, 4);
+        }
     }
 }
 

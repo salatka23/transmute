@@ -2535,6 +2535,269 @@ FX_TEST(table_shadow_wide_switch_1024_entries_fill_scrub_and_destroy) {
     invalidate_guest_code(code.base(), kBytes);
 }
 
+FX_TEST(exit_info_and_region_compact_layout_covers_skip_and_ic) {
+    init();
+    FX_CHECK_EQ(sizeof(rt::ExitInfo), std::size_t{32});
+    FX_CHECK_EQ(sizeof(rt::Region), std::size_t{80});
+    {
+        rt::ExitInfo plain{0x1000, 16, -4, 0, UINT32_MAX, rt::ExitInfo::pack_aux(false, 0, 0)};
+        FX_CHECK(!plain.linked());
+        FX_CHECK_EQ(plain.skip_offset(), 0u);
+        FX_CHECK_EQ(plain.ic_offset(), 0u);
+        plain.set_linked(true);
+        FX_CHECK(plain.linked());
+        FX_CHECK_EQ(plain.skip_offset(), 0u);
+        FX_CHECK_EQ(plain.ic_offset(), 0u);
+        plain.set_linked(false);
+        FX_CHECK(!plain.linked());
+
+        rt::ExitInfo with_skip{0x2000, 32, -8, -4, UINT32_MAX, rt::ExitInfo::pack_aux(false, 20, 0)};
+        FX_CHECK(!with_skip.linked());
+        FX_CHECK_EQ(with_skip.skip_offset(), 20u);
+        FX_CHECK_EQ(with_skip.ic_offset(), 0u);
+        with_skip.set_linked(true);
+        FX_CHECK(with_skip.linked());
+        FX_CHECK_EQ(with_skip.skip_offset(), 20u);
+        FX_CHECK_EQ(with_skip.ic_offset(), 0u);
+        with_skip.set_linked(false);
+        FX_CHECK(!with_skip.linked());
+        FX_CHECK_EQ(with_skip.skip_offset(), 20u);
+
+        rt::ExitInfo with_ic{0, 48, -12, 0, UINT32_MAX, rt::ExitInfo::pack_aux(false, 0, 64)};
+        FX_CHECK(!with_ic.linked());
+        FX_CHECK_EQ(with_ic.skip_offset(), 0u);
+        FX_CHECK_EQ(with_ic.ic_offset(), 64u);
+        with_ic.set_linked(true);
+        FX_CHECK(with_ic.linked());
+        FX_CHECK_EQ(with_ic.skip_offset(), 0u);
+        FX_CHECK_EQ(with_ic.ic_offset(), 64u);
+        with_ic.set_linked(false);
+        FX_CHECK(!with_ic.linked());
+        FX_CHECK_EQ(with_ic.ic_offset(), 64u);
+    }
+
+    // Exercise a flag-skip exit on a mapped cached region: links to skip_offset
+    // when target has flags_dead, restores both fields on invalidation.
+    GuestCode code({});
+    const auto pa = code.at(0), pb = code.at(16);
+    std::uint32_t main_off{}, skip_off{};
+    set_cached_region(pa, [&](std::uint64_t pc) {
+        RegionBuilder b(pc);
+        b.entry(pc);
+        auto& a = b.as();
+        const auto tail = a.new_label(), save = a.new_label();
+        a.align_rel32_after(1);
+        skip_off = static_cast<std::uint32_t>(a.jmp(save));
+        a.bind(save);
+        a.mov(64, ptr(Gp::r15, ctx_disp(offsetof(GuestContext, nzcv))), 0x40000000);
+        a.align_rel32_after(1);
+        main_off = static_cast<std::uint32_t>(a.jmp(tail));
+        a.bind(tail);
+        const auto fixup = a.mov_imm64(Gp::rcx, pb);
+        a.jmp(ptr(Gp::r15, ctx_disp(offsetof(GuestContext, arena_base))));
+        auto t = b.finish();
+        t.fixups.push_back({static_cast<std::uint32_t>(fixup), FixupKind::guest_address_imm64, pb});
+        t.exits.push_back({main_off, pb, skip_off});
+        return t;
+    });
+    set_cached_region(pb, [&](std::uint64_t pc) {
+        RegionBuilder b(pc);
+        b.entry(pc);
+        add_x0(b, 7);
+        b.return_via_x30();
+        auto t = b.finish();
+        t.entries[0].flags_dead = true;
+        return t;
+    });
+    const void* host_a = rt::translate_and_install(pa);
+    FX_REQUIRE(host_a != nullptr);
+    const void* orig_save = rel32_target(host_a, skip_off);
+    const void* orig_tail = rel32_target(host_a, main_off);
+    const void* host_b = rt::translate_and_install(pb);
+    FX_REQUIRE(host_b != nullptr);
+    FX_CHECK(rel32_target(host_a, skip_off) == host_b);
+    FX_CHECK(rel32_target(host_a, main_off) == orig_tail);
+    const std::uint64_t args[] = {5};
+    FX_CHECK_EQ(call_guest(pa, args), 12u);
+    invalidate_guest_code(pb, 4);
+    FX_CHECK(rel32_target(host_a, skip_off) == orig_save);
+    FX_CHECK(rel32_target(host_a, main_off) == orig_tail);
+    set_cached_region(pa, nullptr);
+    set_cached_region(pb, nullptr);
+    invalidate_guest_code(code.base(), 0x4000);
+}
+
+FX_TEST(mapped_cached_region_borrows_immutable_metadata_and_frees_owner_on_reclaim) {
+    init();
+    rt::reclaim_resume_for_tests();
+    ensure_thread_context();
+    // Install 64 cached regions carrying ~10 KiB of immutable metadata each
+    // (~640 KiB total if copied into chunk metadata blocks). Borrowing from the
+    // validated record keeps private chunk metadata growth tiny (<= 1 block)
+    // while serving fault sites, fault maps, pins, sampling and guest ranges.
+    constexpr std::size_t kRegions = 64;
+    constexpr std::size_t kFaultsPerRegion = 256;
+    GuestCode code({}, 0x4000);
+    for (std::size_t i = 0; i < kRegions; ++i) {
+        const auto pc = code.at(i * 4);
+        set_cached_region(pc, [pc, i](std::uint64_t) {
+            RegionBuilder b(pc);
+            b.entry(pc);
+            add_x0(b, static_cast<std::int32_t>(i + 1));
+            b.pin(19, Gp::rbx);
+            b.pin(20, Gp::rsi);
+            for (std::size_t f = 0; f < kFaultsPerRegion; ++f) {
+                const auto fb = b.as().size();
+                b.as().nop();
+                const auto fe = b.as().size();
+                b.fault_site(fb, fe, pc + (f & 3u) * 4, FlagsLocation::context, 0);
+                if (f == 0 || f + 1 == kFaultsPerRegion) {
+                    b.fault_map({{static_cast<std::uint8_t>(1 + (f & 7u)), static_cast<std::uint8_t>(x64::id(Gp::r12)), false},
+                                 {static_cast<std::uint8_t>(2 + (f & 7u)), static_cast<std::uint8_t>(x64::id(Gp::r13)), false}});
+                }
+            }
+            b.return_via_x30();
+            // Pad code so the batch fills multiple 2 MiB chunks and exposes a
+            // non-current chunk for reclaim verification.
+            for (std::size_t p = 0; p < 64 * 1024; ++p) b.as().db(0xcc);
+            b.cover(pc, pc + 16);
+            b.cover(pc + 16, pc + 20);
+            return b.finish();
+        });
+    }
+
+    const auto s0 = runtime_stats();
+    std::uint32_t victim_chunk = ~0u;
+    std::weak_ptr<const void> weak_owner;
+
+    // Run installs and host-address checks on a short-lived thread so no arena
+    // pointer lingers on the caller's stack during reclaim's conservative scan.
+    std::thread producer([&] {
+        std::vector<const void*> hosts(kRegions, nullptr);
+        for (std::size_t i = 0; i < kRegions; ++i) {
+            hosts[i] = rt::translate_and_install(code.at(i * 4));
+            FX_REQUIRE(hosts[i] != nullptr);
+        }
+        // Pick a region in a full (non-current) chunk installed by this batch.
+        const auto last_chunk = rt::arena_chunk_of(reinterpret_cast<std::uint64_t>(hosts.back()));
+        std::size_t picked = 0;
+        for (std::size_t i = kRegions; i-- > 0;) {
+            const auto ch = rt::arena_chunk_of(reinterpret_cast<std::uint64_t>(hosts[i]));
+            if (ch != last_chunk && ch < rt::kArenaChunks && !rt::arena_chunk(ch).cache_owners.empty()) {
+                picked = i;
+                victim_chunk = ch;
+                break;
+            }
+        }
+        FX_REQUIRE(victim_chunk < rt::kArenaChunks);
+        const std::uint64_t sample_pc = code.at(picked * 4);
+        const std::uint64_t sample_host = reinterpret_cast<std::uint64_t>(hosts[picked]);
+        weak_owner = rt::arena_chunk(victim_chunk).cache_owners.back();
+        FX_CHECK(!weak_owner.expired());
+
+        // Verify all borrowed immutable queries match exact region data.
+        std::vector<FaultSite> faults;
+        FX_REQUIRE(rt::region_fault_sites(sample_host, faults));
+        FX_REQUIRE(faults.size() == kFaultsPerRegion);
+        const std::uint32_t first_fault_begin = faults.front().host_begin;
+        const std::uint32_t last_fault_begin = faults.back().host_begin;
+        FX_CHECK_EQ(faults.front().guest_pc, sample_pc);
+        FX_CHECK_EQ(faults.back().guest_pc, sample_pc + ((kFaultsPerRegion - 1u) & 3u) * 4);
+
+        rt::FaultInfo fi{};
+        FX_REQUIRE(rt::find_fault_site(sample_host + last_fault_begin, fi));
+        FX_CHECK_EQ(fi.site.guest_pc, faults.back().guest_pc);
+        FX_CHECK_EQ(fi.pins.size(), 2u);
+        FX_CHECK_EQ(fi.pins[0].guest, 19u);
+        FX_CHECK_EQ(fi.pins[1].guest, 20u);
+        FX_CHECK_EQ(fi.site.map, 1u);
+        FX_REQUIRE(fi.map.size() == 2u);
+        FX_CHECK_EQ(fi.map[0].host, static_cast<std::uint8_t>(x64::id(Gp::r12)));
+        FX_CHECK_EQ(fi.map[1].host, static_cast<std::uint8_t>(x64::id(Gp::r13)));
+
+        rt::RegionSample sample{};
+        FX_REQUIRE(rt::sample_region(sample_host + last_fault_begin, sample));
+        FX_CHECK_EQ(sample.guest_start, sample_pc);
+        FX_CHECK_EQ(sample.guest_pc, faults.back().guest_pc);
+
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        FX_REQUIRE(rt::region_guest_ranges(sample_host, ranges));
+        FX_REQUIRE(ranges.size() == 2u);
+        FX_CHECK_EQ(ranges[0].first, sample_pc);
+        FX_CHECK_EQ(ranges[0].second, sample_pc + 16);
+        FX_CHECK_EQ(ranges[1].first, sample_pc + 16);
+        FX_CHECK_EQ(ranges[1].second, sample_pc + 20);
+
+        const std::uint64_t args[] = {10};
+        FX_CHECK_EQ(call_guest(sample_pc, args), 10u + picked + 1u);
+
+        // Invalidate: dead region's borrowed fault sites stay valid until reclaim.
+        invalidate_guest_code(code.base(), 0x4000);
+        FX_CHECK(!weak_owner.expired());
+        rt::FaultInfo dead_fi{};
+        FX_REQUIRE(rt::find_fault_site(sample_host + first_fault_begin, dead_fi));
+        FX_CHECK_EQ(dead_fi.site.guest_pc, sample_pc);
+    });
+    producer.join();
+
+    // Copied immutable metadata for 64 regions * 256 faults would require > 500 KiB
+    // across >= 9 64-KiB metadata blocks; borrowed metadata uses 80 B/region (~5 KiB)
+    // across <= 3 chunks (at most 1 block per new chunk = <= 192 KiB).
+    const auto s1 = runtime_stats();
+    FX_CHECK_EQ(s1.translations - s0.translations, 0u);
+    FX_CHECK(s1.cache_hits - s0.cache_hits >= kRegions);
+    FX_CHECK(s1.arena_metadata - s0.arena_metadata <= 3u * 64u * 1024u);
+
+    // Reclaim frees the dead non-current chunk and releases its cache owner.
+    rt::ReclaimResult rr{};
+    FX_REQUIRE(rt::reclaim_run(false, &rr));
+    FX_CHECK(rr.scanned);
+    FX_CHECK(rt::arena_chunk(victim_chunk).state == rt::ChunkState::free);
+    FX_CHECK(rt::arena_chunk(victim_chunk).cache_owners.empty());
+    FX_CHECK(weak_owner.expired());
+
+    for (std::size_t i = 0; i < kRegions; ++i) set_cached_region(code.at(i * 4), nullptr);
+}
+
+FX_TEST(mapped_cached_region_unsorted_faults_falls_back_to_owned_sorted_meta) {
+    init();
+    GuestCode code({});
+    const auto pc = code.at(0);
+    std::uint32_t f0_begin = 0, f1_begin = 0;
+    set_cached_region(pc, [&](std::uint64_t) {
+        RegionBuilder b(pc);
+        b.entry(pc);
+        const auto a0 = b.as().size();
+        b.as().nop();
+        const auto a1 = b.as().size();
+        const auto b0 = b.as().size();
+        b.as().nop();
+        const auto b1 = b.as().size();
+        f0_begin = static_cast<std::uint32_t>(a0);
+        f1_begin = static_cast<std::uint32_t>(b0);
+        // Deliberately push fault sites in reverse host_begin order.
+        b.fault_site(b0, b1, pc + 4);
+        b.fault_site(a0, a1, pc);
+        b.return_via_x30();
+        b.cover(pc, pc + 8);
+        return b.finish();
+    });
+    const void* host = rt::translate_and_install(pc);
+    set_cached_region(pc, nullptr);
+    FX_REQUIRE(host != nullptr);
+    const auto host_addr = reinterpret_cast<std::uint64_t>(host);
+    std::vector<FaultSite> faults;
+    FX_REQUIRE(rt::region_fault_sites(host_addr, faults));
+    FX_REQUIRE(faults.size() == 2u);
+    FX_CHECK(faults[0].host_begin < faults[1].host_begin);
+    rt::FaultInfo fi0{}, fi1{};
+    FX_REQUIRE(rt::find_fault_site(host_addr + f0_begin, fi0));
+    FX_REQUIRE(rt::find_fault_site(host_addr + f1_begin, fi1));
+    FX_CHECK_EQ(fi0.site.guest_pc, pc);
+    FX_CHECK_EQ(fi1.site.guest_pc, pc + 4);
+    invalidate_guest_code(code.base(), 0x4000);
+}
+
 // Warm/idle exit preparation must complete without stalling, remain idempotent,
 // and keep translated regions and guest execution intact for DLL_PROCESS_DETACH.
 FX_TEST(process_exit_warm_idle_prepare_is_fast_and_preserves_detach) {

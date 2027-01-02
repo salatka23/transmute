@@ -1296,18 +1296,16 @@ FX_TEST(core_tier2_long_loop_scratch_carry) {
     FX_CHECK_EQ(slot_loads(region, 12, map[1].label, code.size()), 0u);
     unsigned preloads = 0, stores = 0;
     for (std::size_t i = 0; i + 8 <= code.size(); ++i) {
-        // (v)movups xmm,[r15+disp32] or its store form, including stubs.
-        const bool vex = code[i] == 0xc4 && (code[i + 1] & 0x7f) == 0x41 && code[i + 2] == 0x78;
-        const bool sse = (code[i] & 0xfb) == 0x41 && code[i + 1] == 0x0f;
-        if (!vex && !sse) continue;
-        const auto op = i + (vex ? 3 : 2);
-        if (op + 6 > code.size() || (code[op] & 0xfe) != 0x10 || (code[op + 1] & 0xc7) != 0x87) continue;
+        // movups xmm,[r15+disp32] or its store form, including stubs.
+        if ((code[i] & 0xfb) != 0x41 || code[i + 1] != 0x0f) continue;
+        const auto op = i + 2;
+        if ((code[op] & 0xfe) != 0x10 || (code[op + 1] & 0xc7) != 0x87) continue;
         std::int32_t disp;
         std::memcpy(&disp, code.data() + op + 2, 4);
-        FX_CHECK(vex == cpu_features().avx);
         if (code[op] == 0x11) {
             ++stores;
-            if (disp == v_disp(0)) FX_CHECK(i >= map[7].label);
+            // Before the loop: the entry's store of an evicted convention register.
+            if (disp == v_disp(0) && i >= map[1].label) FX_CHECK(i >= map[7].label);
         } else if (disp == v_disp(29)) {
             FX_CHECK(i < map[1].label);
             ++preloads;

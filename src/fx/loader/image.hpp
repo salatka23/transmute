@@ -39,10 +39,44 @@ struct MapOptions {
 };
 
 // Reads the file at `path` and maps it as an image. On failure `error` is set
-// and nothing stays allocated. Protections are NOT applied yet (the loader
-// still writes the IAT and TLS index); call protect_image afterwards.
+// and nothing stays allocated. For image-section views (`out.view` with
+// page-aligned sections), headers and read-only sections stay PAGE_READONLY
+// and writable sections become writable; use ScopedViewWrite for targeted
+// loader writes (IAT, TLS index) before protect_image. Private copies stay
+// PAGE_READWRITE until protect_image.
 bool map_image(const std::wstring& path, const MapOptions& options, MappedImage& out,
                std::string& error);
+
+// Temporarily makes individual pages of a SEC_IMAGE_NO_EXECUTE view writable
+// for targeted loader writes (relocations, IAT, TLS index) and restores any
+// originally read-only pages on page advance or destruction. No-op for private
+// copies and already-writable sections, avoiding a full-image commit spike.
+class ScopedViewWrite {
+public:
+    ScopedViewWrite(std::uint8_t* base, std::uint64_t size, bool active) noexcept;
+    explicit ScopedViewWrite(const MappedImage& image) noexcept;
+    ~ScopedViewWrite() noexcept;
+    ScopedViewWrite(const ScopedViewWrite&) = delete;
+    ScopedViewWrite& operator=(const ScopedViewWrite&) = delete;
+
+    // Ensures [base + rva, base + rva + size) is writable (size <= 4096).
+    bool allow(std::uint64_t rva, std::size_t size) noexcept;
+    void restore() noexcept;
+
+private:
+    bool ensure_page(std::uint64_t page_rva) noexcept;
+
+    std::uint8_t* base_ = nullptr;
+    std::uint64_t size_ = 0;
+    bool active_ = false;
+    struct Held {
+        std::uint64_t page_rva = UINT64_MAX;
+        unsigned long old_protect = 0;
+        bool restore = false;
+    };
+    Held held_[2]{};
+    unsigned count_ = 0;
+};
 
 // Applies final section protections:
 //   executable          -> PAGE_READONLY (translated, never executed directly)

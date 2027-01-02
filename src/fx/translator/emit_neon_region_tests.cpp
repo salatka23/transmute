@@ -144,6 +144,15 @@ static bool has_guard_pair(const std::vector<std::uint8_t>& code) {
     return false;
 }
 
+// VMOVMSKPS r32, xmm can have a two- or three-byte VEX prefix depending
+// on the source register. Return the destination at opcode offset i.
+static int movemask_dest(const std::vector<std::uint8_t>& code, std::size_t i) {
+    if (i < 2 || i + 1 >= code.size() || code[i] != 0x50 || code[i + 1] < 0xc0 ||
+        (code[i - 1] & 0x7f) != 0x78) return -1;
+    if (code[i - 2] != 0xc5 && !(i >= 3 && code[i - 3] == 0xc4 && (code[i - 2] & 31) == 1)) return -1;
+    return ((code[i + 1] >> 3) & 7) | ((code[i - 2] & 0x80) ? 0 : 8);
+}
+
 FX_TEST(neon_loop_invariant_movemask) {
     ensure_registered();
     DiffRunner r;
@@ -200,8 +209,8 @@ FX_TEST(neon_weighted_mask_reduction) {
         if (!seed && neon::features().avx2 && !core::codegen_knob_bits() && neon::neon_on(neon::neon_no_mask_fusion)) {
             const auto& code = r.machine.regions.front().code;
             bool movemask = false;
-            for (std::size_t i = 0; i + 2 < code.size(); ++i)
-                movemask |= code[i] == 0x0f && code[i + 1] == 0x50 && code[i + 2] >= 0xc0;
+            for (std::size_t i = 2; i + 1 < code.size(); ++i)
+                movemask |= movemask_dest(code, i) >= 0;
             FX_CHECK(movemask);
         }
         FX_REQUIRE(r.run({
@@ -1076,6 +1085,41 @@ std::string hex(const std::vector<std::uint32_t>& words) {
 } // namespace ta
 } // namespace
 
+FX_TEST(neon_region_tier2_slot_alias_rotations) {
+    ensure_registered();
+    DiffRunner runner;
+    runner.machine.options.optimize = 1;
+    // Keep a copy of the last slot, shift the others up and copy it to
+    // the first. Materializing any slot too early loses a live source.
+    for (unsigned count = 2; count <= 8; ++count) {
+        std::vector<std::uint32_t> words{ta::mov16b(5, 5 + count)};
+        for (unsigned d = 5 + count; d > 6; --d) words.push_back(ta::mov16b(d, d - 1));
+        words.push_back(ta::mov16b(6, 5));
+        FX_REQUIRE(runner.run(words, runner.context(3300 + count), "slot rotation" + ta::hex(words)));
+        FX_CHECK_EQ(runner.last.interprets, 0u);
+    }
+}
+
+FX_TEST(neon_region_tier2_slot_alias_eviction) {
+    ensure_registered();
+    DiffRunner runner;
+    runner.machine.options.optimize = 1;
+    // Keep v4..v11 hot alongside the four convention registers. The next
+    // four writes fill the scratch registers. Reading v31 can then evict
+    // v14, copying the old v14 to v31's own slot before the reload.
+    std::vector<std::uint32_t> words{movz_x(0, 3), subs_x_imm(0, 0, 1)};
+    for (unsigned rep = 0; rep < 2; ++rep)
+        for (unsigned r = 4; r < 12; ++r) words.push_back(ta::add4s(r, r, r == 11 ? 4 : r + 1));
+    words.push_back(ta::mov16b(31, 14));
+    for (unsigned r = 0; r < 4; ++r) words.push_back(ta::mov16b(14 + r, 4 + r));
+    words.push_back(ta::mov16b(4, 31));
+    words.push_back(ta::mov16b(20, 15));   // another alias must survive the eviction
+    words.push_back(0xf100001fu);           // cmp x0, #0
+    words.push_back(b_cond(kNe, -static_cast<int>(words.size() - 1)));
+    FX_REQUIRE(runner.run(words, runner.context(3333), "reload of evicted slot alias"));
+    FX_CHECK_EQ(runner.last.interprets, 0u);
+}
+
 FX_TEST(neon_region_tier2_alias_differential) {
     ensure_registered();
     DiffRunner runner;
@@ -1734,8 +1778,9 @@ unsigned count_vector_context_loads(const std::vector<std::uint8_t>& code, std::
 FX_TEST(neon_region_dead_vector_pin_loads_skipped) {
     using namespace mf;
     ensure_registered();
-    // v0-v2 are written by MOVI before anything reads them; v0-v9 are hot (pins).
-    std::vector<std::uint32_t> w{movi4s(0, 1), movi4s(1, 2), movi4s(2, 3), movz_x(0, 20)};
+    // v0-v3 already arrive in registers. Overwrite three region-local
+    // pins before their first read so the entry can omit those loads.
+    std::vector<std::uint32_t> w{movi4s(4, 1), movi4s(5, 2), movi4s(6, 3), movz_x(0, 20)};
     const auto body = w.size();
     for (unsigned rep = 0; rep < 3; ++rep)
         for (unsigned r = 0; r < 10; ++r) w.push_back(ta::add4s(r, r, (r + 1) % 10));
@@ -1782,9 +1827,9 @@ FX_TEST(neon_region_loop_load_pin) {
 
 FX_TEST(neon_region_dead_vector_pin_loads_fault_state) {
     using namespace vf;
-    // ldr q3, [x9] faults first: v0-v2, overwritten later, must still hold
+    // ldr q3, [x9] faults first: v4-v6, overwritten later, must still hold
     // their entry values in the fault state.
-    std::vector<std::uint32_t> w{ldst_uimm(4, true, 0, 9, 3), mf::movi4s(0, 1), mf::movi4s(1, 2), mf::movi4s(2, 3)};
+    std::vector<std::uint32_t> w{ldst_uimm(4, true, 0, 9, 3), mf::movi4s(4, 1), mf::movi4s(5, 2), mf::movi4s(6, 3)};
     for (unsigned rep = 0; rep < 3; ++rep)
         for (unsigned r = 0; r < 10; ++r) w.push_back(ta::add4s(r, r, (r + 1) % 10));
     w.push_back(movz(8, 7));
@@ -2421,15 +2466,15 @@ FX_TEST(neon_independent_minmax_pairs) {
     ensure_registered();
     DiffRunner r;
     r.machine.options.optimize = 1;
-    constexpr std::uint32_t edge[] = {0, 0x80000000, 1, 0x80000001, 0x7f800000,
-                                      0xff800000, 0x7fc00123, 0xff800042, 0x3f800000};
+    static constexpr std::uint32_t edge[] = {0, 0x80000000, 1, 0x80000001, 0x7f800000,
+                                             0xff800000, 0x7fc00123, 0xff800042, 0x3f800000};
+    const auto pair = [](unsigned a, unsigned b) {
+        return edge[a % std::size(edge)] | (std::uint64_t{edge[b % std::size(edge)]} << 32);
+    };
     for (unsigned k = 0; k < std::size(edge); ++k) {
         for (unsigned fz : {0u, 1u << 24}) {
             auto ctx = r.context(4715 + k);
             ctx.fpcr = fz;
-            const auto pair = [&](unsigned a, unsigned b) {
-                return edge[a % std::size(edge)] | (std::uint64_t{edge[b % std::size(edge)]} << 32);
-            };
             for (unsigned n = 4; n <= 7; ++n) {
                 ctx.v[n][0] = pair(k + (n & 1), k + (n == 4));
                 ctx.v[n][1] = pair(k + 3 + (n == 6), k + 5);
@@ -2438,8 +2483,9 @@ FX_TEST(neon_independent_minmax_pairs) {
             if (!k && !fz && cpu_features().avx && !core::codegen_knob_bits()) {
                 const auto& code = r.machine.regions.front().code;
                 unsigned guards = 0;
-                for (std::size_t i = 0; i + 2 < code.size(); ++i)
-                    if (code[i] == 0xc2 && code[i + 1] >= 0xc0 && code[i + 2] == 8) ++guards;
+                // VCMPPS EQ_UQ against the RIP-relative zero constant.
+                for (std::size_t i = 0; i + 6 < code.size(); ++i)
+                    if (code[i] == 0xc2 && (code[i + 1] & 0xc7) == 5 && code[i + 6] == 8) ++guards;
                 FX_CHECK_EQ(guards, 2u);
             }
             // Fresh destinations let the guard borrow an output as scratch.
@@ -2535,13 +2581,12 @@ FX_TEST(fp_region_minmax_chain_live_flags) {
                     FX_CHECK_EQ(runner.actual.x[8], value == 1 ? 1u : 0u);
                     FX_CHECK_EQ(runner.actual.x[0] & 1u, lane == snan ? 1u : 0u);
                     if (value == 1 && lane == one && cpu_features().avx && !core::codegen_knob_bits()) {
-                        // MOVMSKPS ECX, xmm; JRCXZ over the jump to cold replay.
+                        // VMOVMSKPS ECX, xmm; JRCXZ over the jump to cold replay.
                         unsigned guards = 0;
                         for (const auto& region : runner.machine.regions) {
                             const auto& c = region.code;
-                            for (std::size_t i = 0; i + 5 < c.size(); ++i)
-                                if (c[i] == 0x0f && c[i + 1] == 0x50 && (c[i + 2] & 0xf8) == 0xc8 &&
-                                    c[i + 3] == 0xe3 && c[i + 4] == 5 && c[i + 5] == 0xe9)
+                            for (std::size_t i = 2; i + 4 < c.size(); ++i)
+                                if (movemask_dest(c, i) == 1 && c[i + 2] == 0xe3 && c[i + 3] == 5 && c[i + 4] == 0xe9)
                                     ++guards;
                         }
                         FX_CHECK_EQ(guards, 1u);

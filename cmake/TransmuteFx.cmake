@@ -37,6 +37,31 @@ function(fx_component_options target)
     endif()
 endfunction()
 
+if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    # Clang can erase __except around an inlined load/store under synchronous
+    # EH. Keep SEH on the guarded memory operations and their template callers
+    # without changing exception handling for the translator or the whole app.
+    set_property(SOURCE
+        src/fx/host/win32/guard.cpp
+        src/fx/host/win32/sample.cpp
+        src/fx/host/tests/host_tests.cpp
+        src/fx/cache/cache.cpp
+        src/fx/cache/external_aot.cpp
+        src/fx/loader/tests/runtime_stubs.cpp
+        src/fx/runtime/dispatcher.cpp
+        src/fx/runtime/regions.cpp
+        src/fx/runtime/tests/runtime_invalidation_tests.cpp
+        src/fx/seh/function_table.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -Xclang -fasync-exceptions)
+    # The interpreter's 128-bit compare/exchange intrinsic requires CMPXCHG16B.
+    set_property(SOURCE src/fx/common/interpreter.cpp APPEND PROPERTY COMPILE_OPTIONS -mcx16)
+    set_property(SOURCE src/fx/testing/harness_selftest.cpp APPEND PROPERTY COMPILE_OPTIONS -mcrc32)
+    set_property(SOURCE src/fx/translator/emit_fp_tests_perf.cpp APPEND PROPERTY COMPILE_OPTIONS -msse4.1)
+    # These references change MXCSR at run time to exercise all rounding modes.
+    set_property(SOURCE src/fx/translator/emit_fp_tests_half.cpp src/fx/translator/emit_fp_tests_perf.cpp
+                 APPEND PROPERTY COMPILE_OPTIONS -ffp-model=strict)
+endif()
+
 # Drops sources that do not exist yet (with a warning) so one component's
 # in-progress file list never breaks configuration for everyone else.
 function(fx_existing_sources out)

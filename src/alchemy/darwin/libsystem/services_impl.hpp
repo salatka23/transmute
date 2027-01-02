@@ -2278,7 +2278,8 @@ public:
         if (trace_efault()) {
             auto call = name;
             static_cast<void>(context.install_function(std::move(name),
-                [this, operation = std::forward<Fn>(operation), failure, call = std::move(call)](auto& state, auto& memory) {
+                [this, operation = std::forward<Fn>(operation), failure, call = std::move(call)](
+                    transmute::CpuState& state, transmute::GuestMemory& memory) {
                     std::array<std::uint64_t, 6> arguments{};
                     efault_note.set = false;
                     for (std::size_t index = 0; index < arguments.size(); ++index) arguments[index] = state.x[index];
@@ -2294,7 +2295,8 @@ public:
             return;
         }
         static_cast<void>(context.install_function(std::move(name),
-            [this, operation = std::forward<Fn>(operation), failure](auto& state, auto& memory) {
+            [this, operation = std::forward<Fn>(operation), failure](
+                transmute::CpuState& state, transmute::GuestMemory& memory) {
                 try { state.x[0] = operation(state, memory); }
                 catch (const ServiceError& error) {
                     context.set_errno(error.value);

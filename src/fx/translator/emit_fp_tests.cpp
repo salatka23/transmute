@@ -101,6 +101,14 @@ FX_TEST(fp_scalar_clean_factor_and_reversed_compare) {
                 FX_REQUIRE(run_aliasing(actual, std::span(&word, 1), fp_mxcsr_for_fpcr(0), opt));
                 FX_REQUIRE(compare_fp(expected, actual, {}, 0, "one zero-extended operand"));
             };
+            // A clean subtrahend can provide the upper lanes, unless it
+            // would be destroyed while constructing the minuend.
+            for (const unsigned rd : {0u, 1u, 2u}) {
+                auto expected = input;
+                const auto word = enc::fp2(3, ft, rd, 1, 2);
+                FX_REQUIRE(testing::oracle_step(expected, word));
+                run(word, expected);
+            }
             if (fp_host_features().fma) {
                 for (unsigned op = 0; op < 4; ++op) {
                     auto expected = input;

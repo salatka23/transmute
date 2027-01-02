@@ -1537,7 +1537,7 @@ void DarwinServices::Impl::install_process_services() {
     });
 
     // ---- posix_spawn ----
-    install("_posix_spawn_file_actions_init", [this](auto& s, auto& m) -> std::uint64_t {
+    install("_posix_spawn_file_actions_init", [this](transmute::CpuState& s, transmute::GuestMemory& m) -> std::uint64_t {
         validate(m, s.x[0], 8, true);
         const auto token = context.allocate_guest(16);
         { std::lock_guard lock(mutex); spawn_actions[token] = std::make_shared<SpawnFileActions>(); }
@@ -1577,7 +1577,7 @@ void DarwinServices::Impl::install_process_services() {
     install("_posix_spawn_file_actions_addchdir_np", [add_action](auto& s, auto& m) { return add_action(s, m, 4); });
     install("_posix_spawn_file_actions_addfchdir_np", [add_action](auto& s, auto& m) { return add_action(s, m, 5); });
 
-    install("_posix_spawnattr_init", [this](auto& s, auto& m) -> std::uint64_t {
+    install("_posix_spawnattr_init", [this](transmute::CpuState& s, transmute::GuestMemory& m) -> std::uint64_t {
         validate(m, s.x[0], 8, true);
         const auto token = context.allocate_guest(16);
         { std::lock_guard lock(mutex); spawn_attributes[token] = std::make_shared<SpawnAttributes>(); }

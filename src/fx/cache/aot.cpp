@@ -135,7 +135,9 @@ public:
 
 private:
     bool to_rva(std::uint64_t address, std::uint32_t& rva) const {
-        if (address < base_ || address - base_ > 0xFFFF'FFFFull) return false;
+        // The planner can query a branch target before reading it. The entry
+        // bitmaps cover only this image, even when the target fits in an RVA.
+        if (address < base_ || address - base_ >= image_.size_of_image()) return false;
         rva = static_cast<std::uint32_t>(address - base_);
         return true;
     }

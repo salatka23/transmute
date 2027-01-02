@@ -83,7 +83,7 @@ const char* neon_knob_suffix() {
         n += (b & neon_old_ushl8) ? "+oldushl8" : "+ushl8mul";
         n += (b & neon_no_elem_derived) ? "+noelemderived" : "+elemderived";
         n += (b & neon_no_widen_derived) ? "+nowidenderived" : "+widenderived";
-        n += "+ws2+shrn+vload3+perm3+inszero+cmhi2";
+        n += "+ws2+shrn+vload4+perm4+inszero+cmhi2+ushlbyte+vex2";
         return n;
     }();
     return suffix.c_str();
@@ -235,6 +235,8 @@ Xmm V::alias_tmp() {
 
 void V::op(SseOp o, Xmm d, Xmm x, Xmm y, bool commutative) {
     if (avx) {
+        // VEX2 can name any XMM in vvvv, but only XMM0..7 in r/m.
+        if (commutative && o.map == 1 && id(x) < 8 && id(y) >= 8) std::swap(x, y);
         a.vex_rr(vex_of(o), false, id(d), id(x), id(y));
         return;
     }
@@ -325,7 +327,8 @@ void V::shift_imm(std::uint8_t group, unsigned ext, Xmm d, Xmm x, unsigned n) {
 
 void V::mov(Xmm d, Xmm x) {
     if (d == x) return;
-    if (avx) a.vex_rr(vex_of(op::movaps), false, id(d), 0, id(x));
+    if (avx && id(d) < 8 && id(x) >= 8) a.vex_rr({0, 1, 0x29, false}, false, id(x), 0, id(d));
+    else if (avx) a.vex_rr(vex_of(op::movaps), false, id(d), 0, id(x));
     else a.sse(op::movaps, d, x);
 }
 

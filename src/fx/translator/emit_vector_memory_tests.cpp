@@ -238,11 +238,11 @@ struct FaultPages {
     }
 };
 
-// Expose one deferred destination to the emitter. The standard test contexts
-// conservatively report every vector as pinned, even when they stage writes.
+// Model deferred or pinned destinations while the harness stages writes.
 class DeferredLoad final : public EmitContext {
 public:
-    DeferredLoad(EmitContext& base, unsigned deferred) : base_(base), deferred_(deferred) {}
+    DeferredLoad(EmitContext& base, unsigned deferred, bool pinned = false)
+        : base_(base), deferred_(deferred), pinned_(pinned) {}
     x64::Assembler& as() override { return base_.as(); }
     std::uint64_t pc() const override { return base_.pc(); }
     x64::Gp read_gpr(unsigned i, bool sp) override { return base_.read_gpr(i, sp); }
@@ -253,6 +253,7 @@ public:
     x64::Xmm write_vec(unsigned i) override { return base_.write_vec(i); }
     x64::Xmm temp_vec() override { ++temps; return base_.temp_vec(); }
     bool vec_write_deferred(unsigned i) const override { return i == deferred_; }
+    bool vec_pinned(unsigned) const override { return pinned_; }
     void clobber_host_flags() override { base_.clobber_host_flags(); }
     void set_flags(FlagsProducer p) override { base_.set_flags(p); }
     void set_nzcv(x64::Gp v) override { base_.set_nzcv(v); }
@@ -266,6 +267,7 @@ public:
 private:
     EmitContext& base_;
     unsigned deferred_;
+    bool pinned_;
 };
 
 template <unsigned Deferred>
@@ -282,6 +284,14 @@ unsigned emit_structure(EmitContext& ctx, std::span<const std::uint32_t> words) 
     DeferredLoad load(ctx, 32);
     const unsigned n = emit_vector_memory(load, words);
     FX_CHECK(load.temps <= 1);
+    return n;
+}
+
+unsigned emit_pinned_pair(EmitContext& ctx, std::span<const std::uint32_t> words) {
+    DeferredLoad load(ctx, 32, true);
+    const unsigned n = emit_vector_memory(load, words);
+    FX_CHECK_EQ(load.temps, 1u);
+    FX_CHECK_EQ(load.marks, 2u);
     return n;
 }
 } // namespace
@@ -303,7 +313,8 @@ FX_TEST(vector_load_deferred_endpoints_and_faults) {
     for (const int level : levels()) {
         neon_set_feature_level(level);
         for (const auto [word, bytes] : loads)
-            for (const auto family : {emit_vector_memory, emit_deferred<30>, emit_deferred<1>})
+            for (const auto family : {emit_vector_memory, emit_deferred<30>, emit_deferred<1>, emit_pinned_pair}) {
+                if (family == emit_pinned_pair && word != 0x2cc1043eu) continue;
                 for (const unsigned closed : {0u, 1u})
                     for (const unsigned before : {1u, bytes / 2, bytes - 1}) {
                         auto start = special_context(word + before, 2);
@@ -317,6 +328,7 @@ FX_TEST(vector_load_deferred_endpoints_and_faults) {
                         FX_REQUIRE(g_struct_fault.hits == 1 && g_struct_fault.registers_kept);
                         FX_REQUIRE(testing::compare_contexts(expected, actual, "deferred load fault"));
                     }
+            }
     }
 }
 

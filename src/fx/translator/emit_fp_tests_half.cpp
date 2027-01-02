@@ -91,7 +91,8 @@ double dop(char op, double a, double b, unsigned rm) {
     });
 }
 double dfma(double a, double b, double c, unsigned rm) {   // a * b + c, single rounding
-    return in_mode(rm, [&] { return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c))); });
+    // The test oracle must also run on hosts without hardware FMA.
+    return in_mode(rm, [&] { return std::fma(a, b, c); });
 }
 
 std::uint16_t hmax(std::uint16_t a, std::uint16_t b, bool is_max, bool nm) {

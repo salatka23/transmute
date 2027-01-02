@@ -12,6 +12,14 @@
 find_program(FX_POWERSHELL NAMES powershell pwsh)
 option(TRANSMUTE_FX_CORPUS_TESTS "Register the fx end-to-end corpus as a CTest test" OFF)
 set(TRANSMUTE_FX_CPYTHON_EXECUTABLE "" CACHE FILEPATH "Optional ARM64 CPython for dictionary iteration regression")
+if(WIN32)
+    # The runtime unit tests stub the translator's register convention.
+    # Exercise the actual region/host entry adapters together here.
+    fx_add_test(fx_fp_leaf_tests
+        SOURCES ${CMAKE_CURRENT_LIST_DIR}/fp_leaf_tests.cpp
+        LIBS fx_loader fx_runtime fx_abi fx_seh fx_cache fx_translator
+             fx_emit_fp fx_emit_neon fx_emit_system fx_common fx_oracle)
+endif()
 if(TRANSMUTE_FX_CPYTHON_EXECUTABLE)
     add_test(NAME fx_python_dict_iteration
         COMMAND $<TARGET_FILE:transmute-fx> --no-cache ${TRANSMUTE_FX_CPYTHON_EXECUTABLE}

@@ -1,7 +1,7 @@
 """Where translated code spends its samples: an fx sampling profile (TRANSMUTE_FX_SAMPLE) split into
 buckets (docs/FX_PERF.md, "Profiling").
 
-usage: python -I profile_mix.py <profile.txt> [--image <guest Mach-O> ...] [--regions N] [--top 25]
+usage: python -I profile_mix.py <profile.txt> [--image <guest Mach-O> ...] [--regions N] [--top 25] [--llvm-bin DIR]
 
 * Host buckets: the profile's host symbols grouped by subsystem (dispatcher and lookup, synthetic calls into
   Alchemy, translation, waits, ...).
@@ -19,11 +19,22 @@ import bisect
 import collections
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 
-LLVM = pathlib.Path(r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin")
+VS_LLVM = pathlib.Path(r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin")
+
+
+def llvm_tool(name, directory):
+    if directory is not None:
+        tool = shutil.which(str(directory / name))
+    else:
+        tool = shutil.which(name) or shutil.which(str(VS_LLVM / name))
+    if not tool:
+        raise SystemExit(f"Cannot find {name}. Set --llvm-bin to the LLVM bin directory.")
+    return tool
 
 HOST_BUCKETS = [
     ("waits (ntdll waits, sleeps)", r"ntdll\.dll!(Nt|Zw)(WaitFor|Delay|RemoveIoCompletion|WaitForAlert)|NtWaitForSingleObject|NtWaitForMultipleObjects"),
@@ -64,10 +75,10 @@ def classify(op, args):
     return "other integer"
 
 
-def load_symbols(images):
+def load_symbols(images, llvm_bin):
     syms = []  # (address, name)
     for image in images:
-        out = subprocess.run([str(LLVM / "llvm-nm.exe"), "--defined-only", "-n", image], capture_output=True, text=True).stdout
+        out = subprocess.check_output([llvm_tool("llvm-nm", llvm_bin), "--defined-only", "-n", image], text=True)
         for line in out.splitlines():
             m = re.match(r"([0-9a-f]+) [tT] (\S+)", line)
             if m:
@@ -89,6 +100,7 @@ def main():
     ap.add_argument("--image", action="append", default=[])
     ap.add_argument("--regions", type=int, default=24)
     ap.add_argument("--top", type=int, default=25)
+    ap.add_argument("--llvm-bin", type=pathlib.Path, help="directory containing clang, llvm-objdump and llvm-nm")
     args = ap.parse_args()
     profile = pathlib.Path(args.profile)
     text = profile.read_text(errors="replace")
@@ -112,7 +124,7 @@ def main():
         print(f"| {b} | {100 * n / total:.1f} | {', '.join(examples[b])} |")
 
     # Regions and their sampled host instructions.
-    syms = load_symbols(args.image)
+    syms = load_symbols(args.image, args.llvm_bin)
     regions = []
     rt = pathlib.Path(str(profile) + ".regions.txt")
     for line in rt.read_text().splitlines():
@@ -143,8 +155,8 @@ def main():
                     s.write(".byte " + ",".join(map(str, data[i:i + 16])) + "\n")
                 cursor += len(data)
         obj = pathlib.Path(tmp) / "hot.obj"
-        subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-c", str(src), "-o", str(obj)], check=True)
-        asm = subprocess.check_output([str(LLVM / "llvm-objdump.exe"), "-d", "--no-show-raw-insn", "--x86-asm-syntax=intel", str(obj)], text=True)
+        subprocess.run([llvm_tool("clang", args.llvm_bin), "--target=x86_64-pc-windows-msvc", "-c", str(src), "-o", str(obj)], check=True)
+        asm = subprocess.check_output([llvm_tool("llvm-objdump", args.llvm_bin), "-d", "--no-show-raw-insn", "--x86-asm-syntax=intel", str(obj)], text=True)
     decoded = 0
     for line in asm.splitlines():
         m = re.match(r"\s*([0-9a-f]+):\s+(\S+)\s*(.*)", line)

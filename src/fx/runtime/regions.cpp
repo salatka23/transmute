@@ -252,7 +252,7 @@ public:
             nodes_[*head].prev = node;
             *head = node;
         }
-        ref.region->exits[ref.index].ref_node = node;
+        ref.region->exits_data[ref.index].ref_node = node;
     }
     [[nodiscard]] bool contains(std::uint64_t key) const noexcept { return heads_.find(key) != nullptr; }
     [[nodiscard]] bool empty() const noexcept { return heads_.empty(); }
@@ -267,14 +267,14 @@ public:
         while (node != kNone) {
             const Node n = nodes_[node];
             release(node);
-            n.ref.region->exits[n.ref.index].ref_node = kNone;
+            n.ref.region->exits_data[n.ref.index].ref_node = kNone;
             fn(n.ref);
             node = n.next;
         }
     }
     // Removes the reference to exit `index` of `region` from the list of `key`.
     void remove(std::uint64_t key, Region* region, std::uint32_t index) {
-        ExitInfo& exit = region->exits[index];
+        ExitInfo& exit = region->exits_data[index];
         const std::uint32_t node = exit.ref_node;
         exit.ref_node = kNone;
         if (node >= nodes_.size() || nodes_[node].ref.region != region || nodes_[node].ref.index != index) return;
@@ -598,18 +598,20 @@ void add_to_chunk(Region* r) {
 }
 
 ExitInfo* find_exit(Region& r, std::uint32_t rel32_offset, std::uint32_t& index) {
-    auto it = std::lower_bound(r.exits.begin(), r.exits.end(), rel32_offset,
+    const auto exits = r.exits();
+    auto it = std::lower_bound(exits.begin(), exits.end(), rel32_offset,
                                [](const ExitInfo& e, std::uint32_t off) { return e.rel32_offset < off; });
-    if (it == r.exits.end() || it->rel32_offset != rel32_offset) return nullptr;
-    index = static_cast<std::uint32_t>(it - r.exits.begin());
+    if (it == exits.end() || it->rel32_offset != rel32_offset) return nullptr;
+    index = static_cast<std::uint32_t>(it - exits.begin());
     return &*it;
 }
 
 void restore_exit(Region& r, ExitInfo& e) {
     auto* field = r.code + e.rel32_offset;
     *reinterpret_cast<volatile std::int32_t*>(field) = e.original;
-    if (e.skip_offset) *reinterpret_cast<volatile std::int32_t*>(r.code + e.skip_offset) = e.skip_original;
-    e.linked = false;
+    if (const auto skip = e.skip_offset())
+        *reinterpret_cast<volatile std::int32_t*>(r.code + skip) = e.skip_original;
+    e.set_linked(false);
 }
 
 // Map lock held exclusively. Invariant: an exit has a `pending` reference
@@ -618,10 +620,11 @@ void restore_exit(Region& r, ExitInfo& e) {
 // An exit with a flag store (skip_offset) links its jmp A past the store when
 // the target's entry writes NZCV first, else its jmp B after the store.
 void patch_link_uncounted(Region& r, std::uint32_t index, const MapEntry& target) {
-    auto& e = r.exits[index];
+    auto& e = r.exits_data[index];
     const void* host = target.host;
-    x64::Assembler::patch_rel32(r.code + (e.skip_offset && target.flags_dead() ? e.skip_offset : e.rel32_offset), host);
-    e.linked = true;
+    const auto skip = e.skip_offset();
+    x64::Assembler::patch_rel32(r.code + (skip && target.flags_dead() ? skip : e.rel32_offset), host);
+    e.set_linked(true);
     g.links.add(e.target_pc, {&r, index});
 }
 
@@ -637,8 +640,8 @@ void unlink_target(std::uint64_t pc) {
     if (g.links.empty()) return;
     std::uint64_t unlinked = 0;
     g.links.take(pc, [&](const ExitRef& ref) {
-        auto& e = ref.region->exits[ref.index];
-        if (!e.linked || e.target_pc != pc) return;
+        auto& e = ref.region->exits_data[ref.index];
+        if (!e.linked() || e.target_pc != pc) return;
         restore_exit(*ref.region, e);
         ++unlinked;
         if (!ref.region->dead) g.pending.add(pc, ref);
@@ -652,8 +655,8 @@ std::uint64_t link_pending_uncounted(std::uint64_t pc, const MapEntry& entry) {
     if (g.pending.empty()) return 0;
     std::uint64_t linked = 0;
     g.pending.take(pc, [&](const ExitRef& ref) {
-        const auto& e = ref.region->exits[ref.index];
-        if (!ref.region->dead && !e.linked && e.target_pc == pc) {
+        const auto& e = ref.region->exits_data[ref.index];
+        if (!ref.region->dead && !e.linked() && e.target_pc == pc) {
             patch_link_uncounted(*ref.region, ref.index, entry);
             ++linked;
         }
@@ -673,16 +676,91 @@ void forget_link(std::uint64_t target, Region* region, std::uint32_t index) {
     g.links.remove(target, region, index);
 }
 
+// Reconstructs the validated array pointers of an on-disk cache record
+// directly from its header (layout validated by cachefmt::decode_record).
+// Kept local to runtime so cache format sources (and thus cache keys) do not change.
+cachefmt::RecordView validated_record_view(const cachefmt::RecordHeader* h) noexcept {
+    const auto* const data = reinterpret_cast<const std::uint8_t*>(h);
+    std::size_t pos = sizeof(cachefmt::RecordHeader);
+    cachefmt::RecordView v{};
+    v.header = h;
+    v.entries = reinterpret_cast<const cachefmt::DiskEntry*>(data + pos);
+    pos += std::size_t{h->n_entries} * sizeof(cachefmt::DiskEntry);
+    v.exits = reinterpret_cast<const cachefmt::DiskExit*>(data + pos);
+    pos += std::size_t{h->n_exits} * sizeof(cachefmt::DiskExit);
+    v.fixups = reinterpret_cast<const cachefmt::DiskFixup*>(data + pos);
+    pos += std::size_t{h->n_fixups} * sizeof(cachefmt::DiskFixup);
+    v.faults = reinterpret_cast<const cachefmt::DiskFault*>(data + pos);
+    pos += std::size_t{h->n_faults} * sizeof(cachefmt::DiskFault);
+    v.pins = reinterpret_cast<const cachefmt::DiskPin*>(data + pos);
+    pos += std::size_t{h->n_pins} * sizeof(cachefmt::DiskPin);
+    v.ranges = reinterpret_cast<const cachefmt::DiskRange*>(data + pos);
+    pos += std::size_t{h->n_ranges} * sizeof(cachefmt::DiskRange);
+    v.maps = reinterpret_cast<const cachefmt::DiskFaultMap*>(data + pos);
+    pos += std::size_t{h->n_maps} * sizeof(cachefmt::DiskFaultMap);
+    v.map_regs = reinterpret_cast<const cachefmt::DiskPin*>(data + pos);
+    pos += std::size_t{h->n_map_regs} * sizeof(cachefmt::DiskPin);
+    v.code = data + pos;
+    return v;
+}
+
+bool mapped_faults_sorted(const cachefmt::DiskFault* faults, std::uint32_t count) noexcept {
+    for (std::uint32_t i = 1; i < count; ++i)
+        if (faults[i].host_begin < faults[i - 1].host_begin) return false;
+    return true;
+}
+
+std::size_t region_entry_count(const Region& r) noexcept {
+    return r.mapped ? r.record->n_entries : r.owned->entries.size();
+}
+
+template <typename F>
+void for_each_entry(const Region& r, F&& f) {
+    if (r.mapped) {
+        const auto v = validated_record_view(r.record);
+        const std::uint64_t base = r.record_base;
+        for (std::uint32_t i = 0; i < v.header->n_entries; ++i) f(cachefmt::rebase(v.entries[i], base));
+        return;
+    }
+    for (const auto& e : r.owned->entries) f(e);
+}
+
+template <typename F>
+void for_each_guest_range(const Region& r, F&& f) {
+    if (r.mapped) {
+        const auto v = validated_record_view(r.record);
+        const std::uint64_t base = r.record_base;
+        for (std::uint32_t i = 0; i < v.header->n_ranges; ++i)
+            f(base + v.ranges[i].begin_rva, base + v.ranges[i].end_rva);
+        return;
+    }
+    for (const auto& [begin, end] : r.owned->guest_ranges) f(begin, end);
+}
+
+template <typename F>
+bool any_guest_range(const Region& r, F&& f) {
+    if (r.mapped) {
+        const auto v = validated_record_view(r.record);
+        const std::uint64_t base = r.record_base;
+        for (std::uint32_t i = 0; i < v.header->n_ranges; ++i)
+            if (f(base + v.ranges[i].begin_rva, base + v.ranges[i].end_rva)) return true;
+        return false;
+    }
+    for (const auto& [begin, end] : r.owned->guest_ranges)
+        if (f(begin, end)) return true;
+    return false;
+}
+
 template <typename F>
 void for_each_page(const Region& r, F&& f) {
-    for (const auto& range : r.guest_ranges) {
-        if (range.second <= range.first) continue;
-        const auto last = (range.second - 1) & ~(kPage - 1);
-        for (auto page = range.first & ~(kPage - 1);; page += kPage) {
+    for_each_guest_range(r, [&](std::uint64_t begin, std::uint64_t end) {
+        if (end <= begin) return;
+        const auto last = (end - 1) & ~(kPage - 1);
+        for (auto page = begin & ~(kPage - 1);; page += kPage) {
             f(page);
             if (page == last) break;
         }
-    }
+    });
 }
 
 // Stack-backed page list for collect_pages(): avoids TLS, heap allocations,
@@ -735,9 +813,7 @@ void collect_pages(const Region& r, LocalPages& pages) {
 }
 
 bool overlaps(const Region& r, std::uint64_t begin, std::uint64_t end) {
-    for (const auto& range : r.guest_ranges)
-        if (range.first < end && begin < range.second) return true;
-    return false;
+    return any_guest_range(r, [&](std::uint64_t rb, std::uint64_t re) { return rb < end && begin < re; });
 }
 
 // Why a region dies: its guest code changed (or was dropped); reclaim takes
@@ -758,7 +834,7 @@ void kill_core(Region& r, Kill why, std::vector<std::uint64_t>* batch_pcs,
         --chunk.live;
         chunk.live_bytes -= r.size;
     }
-    for (const auto& e : r.entries) {
+    for_each_entry(r, [&](const RegionEntry& e) {
         const MapEntry* entry = g.entries.find(e.guest_pc);
         if (entry && entry->region() == &r) {
             if (batch_pcs) {
@@ -770,10 +846,10 @@ void kill_core(Region& r, Kill why, std::vector<std::uint64_t>* batch_pcs,
             g.entries.erase(e.guest_pc);
             unlink_target(e.guest_pc);
         }
-    }
-    for (std::uint32_t i = 0; i < r.exits.size(); ++i) {
-        auto& e = r.exits[i];
-        if (!e.linked) {
+    });
+    for (std::uint32_t i = 0; i < r.exit_count; ++i) {
+        auto& e = r.exits_data[i];
+        if (!e.linked()) {
             forget_pending(e.target_pc, &r, i);
             continue;
         }
@@ -1029,8 +1105,9 @@ bool protect_pages(const Region& r, const std::uint64_t* pages, std::size_t page
     // The same pages mapped elsewhere (shared guest memory): protect them there too.
     if (shared) {
         std::vector<std::uint64_t> aliases;
-        for (const auto& [begin, end] : r.guest_ranges)
+        for_each_guest_range(r, [&](std::uint64_t begin, std::uint64_t end) {
             if (shared_memory_has_alias(begin, end)) shared_memory_aliases(begin, end, aliases);
+        });
         for (const std::uint64_t alias : aliases) newly_protected |= protect_page(alias);
     }
     return newly_protected;
@@ -1040,22 +1117,34 @@ bool protect_pages(const Region& r, const std::uint64_t* pages, std::size_t page
 // names as everything the code depends on); never 0, and 0 if a word cannot
 // be read.
 std::uint64_t guest_bytes_hash(const Region& r) {
-    const auto* ranges = r.guest_ranges.begin();
-    const std::size_t n = r.guest_ranges.size();
     std::uint64_t h = 0x9E3779B97F4A7C15ull;
+    const auto hash_range = [&h](std::uint64_t begin, std::uint64_t end) {
+        h = (h ^ begin) * 0xff51afd7ed558ccdull;
+        for (std::uint64_t address = begin & ~std::uint64_t{3}; address < end; address += 4) {
+            const std::uint32_t word = *reinterpret_cast<const volatile std::uint32_t*>(address);
+            h = (h ^ word) * 0xc4ceb9fe1a85ec53ull;
+            h ^= h >> 29;
+        }
+    };
     host::FaultRecord fault{};
-    if (!host::call_guarded([ranges, n, &h] {
-            for (std::size_t i = 0; i < n; ++i) {
-                const auto [begin, end] = ranges[i];
-                h = (h ^ begin) * 0xff51afd7ed558ccdull;
-                for (std::uint64_t address = begin & ~std::uint64_t{3}; address < end; address += 4) {
-                    const std::uint32_t word = *reinterpret_cast<const volatile std::uint32_t*>(address);
-                    h = (h ^ word) * 0xc4ceb9fe1a85ec53ull;
-                    h ^= h >> 29;
-                }
-            }
-        }, fault)) {
-        return 0;
+    if (r.mapped) {
+        const auto v = validated_record_view(r.record);
+        const std::uint64_t base = r.record_base;
+        const std::uint32_t n = v.header->n_ranges;
+        if (!host::call_guarded([&] {
+                for (std::uint32_t i = 0; i < n; ++i)
+                    hash_range(base + v.ranges[i].begin_rva, base + v.ranges[i].end_rva);
+            }, fault)) {
+            return 0;
+        }
+    } else {
+        const auto* ranges = r.owned->guest_ranges.begin();
+        const std::size_t n = r.owned->guest_ranges.size();
+        if (!host::call_guarded([&] {
+                for (std::size_t i = 0; i < n; ++i) hash_range(ranges[i].first, ranges[i].second);
+            }, fault)) {
+            return 0;
+        }
     }
     return h | 1;
 }
@@ -1215,19 +1304,26 @@ struct MappedRegion {
     TranslationStats stats;
     std::uint8_t tier;
     std::uint32_t tier_counter, tier_counter_slot;
+    const cachefmt::RecordHeader* record_header;
+    std::uint64_t record_base;
+    const std::shared_ptr<const void>& owner;
+    bool borrow_immutable;
 
     explicit MappedRegion(const cachefmt::InstallRecord& record)
-        : MappedRegion(record.view, *record.view.header, record.base) {}
+        : MappedRegion(record.view, *record.view.header, record.base, record.owner) {}
 
 private:
-    MappedRegion(const cachefmt::RecordView& v, const cachefmt::RecordHeader& h, std::uint64_t base)
+    MappedRegion(const cachefmt::RecordView& v, const cachefmt::RecordHeader& h, std::uint64_t base,
+                 const std::shared_ptr<const void>& pin_owner)
         : guest_start(base + h.start_rva), code(v.code, h.code_size),
           entries{v.entries, h.n_entries, base}, exits{v.exits, h.n_exits, base},
           fixups{v.fixups, h.n_fixups, base}, faults{v.faults, h.n_faults, base},
           guest_ranges{v.ranges, h.n_ranges, base}, fault_maps{v.maps, h.n_maps, base},
           pins{v.pins, h.n_pins, base}, fault_map_regs{v.map_regs, h.n_map_regs, base},
           stats{h.guest_instructions, h.interpreted_instructions, h.blocks, h.hot_bytes},
-          tier(cachefmt::record_tier0(h) ? 0 : 1), tier_counter(h.tier_counter), tier_counter_slot(h.tier_counter_slot) {}
+          tier(cachefmt::record_tier0(h) ? 0 : 1), tier_counter(h.tier_counter), tier_counter_slot(h.tier_counter_slot),
+          record_header(&h), record_base(base), owner(pin_owner),
+          borrow_immutable(pin_owner != nullptr && mapped_faults_sorted(v.faults, h.n_faults)) {}
 };
 
 template <typename T, typename Source>
@@ -1264,6 +1360,7 @@ struct PreparedRegion {
     CodeBlock block;
     Region* region = nullptr;
     LocalPages pages;
+    std::shared_ptr<const void> owner;
 
     PreparedRegion() = default;
     PreparedRegion(const PreparedRegion&) = delete;
@@ -1275,17 +1372,29 @@ void prepare_region(PreparedRegion& prepared, const Input& t, const LiveCodeSour
     // Copy and relocate outside the map lock. JIT code of registered guest
     // code memory goes into the volatile stream: a guest JIT discards it
     // together, so its chunks empty out without evicting anything.
-    // Pack arrays in descending alignment order (8 -> 4 -> <=2) so empty arrays
-    // cost zero bytes and non-empty arrays pack with zero wasted padding.
+    // For validated cached records backed by a shared read-only mapping, borrow
+    // the six immutable arrays directly from the mapped record instead of
+    // copying them into private chunk metadata blocks; only Region + mutable
+    // ExitInfo entries are allocated in the chunk metadata block.
     using Range = std::pair<std::uint64_t, std::uint64_t>;
+    static_assert(std::is_trivially_destructible_v<Region>);
+    static_assert(std::is_trivially_destructible_v<OwnedRegionMeta>);
+    static_assert(std::is_trivially_destructible_v<ExitInfo>);
+    constexpr bool is_mapped = std::is_same_v<Input, MappedRegion>;
+    bool borrow = false;
+    if constexpr (is_mapped) borrow = t.borrow_immutable;
+
     std::size_t meta = sizeof(Region);
-    advance_meta<RegionEntry>(meta, t.entries.size());
+    if (!borrow) advance_meta<OwnedRegionMeta>(meta, 1);
     advance_meta<ExitInfo>(meta, t.exits.size());
-    advance_meta<FaultSite>(meta, t.faults.size());
-    advance_meta<Range>(meta, t.guest_ranges.size());
-    advance_meta<FaultMap>(meta, t.fault_maps.size());
-    advance_meta<PinnedRegister>(meta, t.pins.size());
-    advance_meta<PinnedRegister>(meta, t.fault_map_regs.size());
+    if (!borrow) {
+        advance_meta<RegionEntry>(meta, t.entries.size());
+        advance_meta<FaultSite>(meta, t.faults.size());
+        advance_meta<Range>(meta, t.guest_ranges.size());
+        advance_meta<FaultMap>(meta, t.fault_maps.size());
+        advance_meta<PinnedRegister>(meta, t.pins.size());
+        advance_meta<PinnedRegister>(meta, t.fault_map_regs.size());
+    }
     const bool counted = t.tier == 0 && t.tier_counter != 0;
     const bool jit = (source || t.tier == 0) && in_non_image_code_memory(t.guest_start);
     const CodeStream stream = source && jit ? CodeStream::volatile_code : CodeStream::stable;
@@ -1325,68 +1434,86 @@ void prepare_region(PreparedRegion& prepared, const Input& t, const LiveCodeSour
 
     auto* const meta_base = static_cast<std::uint8_t*>(block.meta);
     auto* at = meta_base + sizeof(Region);
-    const auto entries = place_array<RegionEntry>(at, t.entries);
-    RegionArray<ExitInfo> exits{nullptr, 0};
-    if (!t.exits.empty()) {
+    OwnedRegionMeta* owned_meta = nullptr;
+    if (!borrow) {
+        auto p = reinterpret_cast<std::uintptr_t>(at);
+        p = (p + alignof(OwnedRegionMeta) - 1) & ~(alignof(OwnedRegionMeta) - 1);
+        owned_meta = new (reinterpret_cast<void*>(p)) OwnedRegionMeta{};
+        at = reinterpret_cast<std::uint8_t*>(p + sizeof(OwnedRegionMeta));
+    }
+    ExitInfo* exits_data = nullptr;
+    const auto exits_n = static_cast<std::uint32_t>(t.exits.size());
+    if (exits_n != 0) {
         auto p = reinterpret_cast<std::uintptr_t>(at);
         p = (p + alignof(ExitInfo) - 1) & ~(alignof(ExitInfo) - 1);
-        auto* const exits_data = reinterpret_cast<ExitInfo*>(p);
-        const std::size_t exits_n = t.exits.size();
-        exits = {exits_data, static_cast<std::uint32_t>(exits_n)};
-        at = reinterpret_cast<std::uint8_t*>(p + exits_n * sizeof(ExitInfo));
+        exits_data = reinterpret_cast<ExitInfo*>(p);
+        at = reinterpret_cast<std::uint8_t*>(p + std::size_t{exits_n} * sizeof(ExitInfo));
         bool exits_sorted = true;
         std::uint32_t prev_off = 0;
-        for (std::size_t i = 0; i < exits_n; ++i) {
+        for (std::uint32_t i = 0; i < exits_n; ++i) {
             const auto& e = t.exits[i];
+            assert((e.skip_rel32_offset & 3) == 0 && (e.ic_offset & 7) == 0 && !(e.skip_rel32_offset && e.ic_offset));
             if (i != 0 && e.rel32_offset < prev_off) exits_sorted = false;
             prev_off = e.rel32_offset;
             std::int32_t original;
             std::memcpy(&original, code + e.rel32_offset, 4);
             std::int32_t skip_original = 0;
             if (e.skip_rel32_offset) std::memcpy(&skip_original, code + e.skip_rel32_offset, 4);
-            new (&exits_data[i]) ExitInfo{e.rel32_offset, original, e.target_pc, false,
-                                          e.skip_rel32_offset, skip_original, UINT32_MAX, e.ic_offset};
+            new (&exits_data[i]) ExitInfo{e.target_pc, e.rel32_offset, original, skip_original, UINT32_MAX,
+                                          ExitInfo::pack_aux(false, e.skip_rel32_offset, e.ic_offset)};
         }
         if (!exits_sorted) {
-            std::sort(exits.begin(), exits.end(),
+            std::sort(exits_data, exits_data + exits_n,
                       [](const ExitInfo& a, const ExitInfo& b) { return a.rel32_offset < b.rel32_offset; });
         }
     }
-    const auto faults = place_array<FaultSite>(at, t.faults);
-    if (faults.size() > 1) {
-        const auto fault_less = [](const FaultSite& a, const FaultSite& b) { return a.host_begin < b.host_begin; };
-        if (!std::is_sorted(faults.begin(), faults.end(), fault_less))
-            std::sort(faults.begin(), faults.end(), fault_less);
+    if (!borrow) {
+        owned_meta->entries = place_array<RegionEntry>(at, t.entries);
+        owned_meta->faults = place_array<FaultSite>(at, t.faults);
+        if (owned_meta->faults.size() > 1) {
+            const auto fault_less = [](const FaultSite& a, const FaultSite& b) { return a.host_begin < b.host_begin; };
+            if (!std::is_sorted(owned_meta->faults.begin(), owned_meta->faults.end(), fault_less))
+                std::sort(owned_meta->faults.begin(), owned_meta->faults.end(), fault_less);
+        }
+        owned_meta->guest_ranges = place_array<Range>(at, t.guest_ranges);
+        owned_meta->fault_maps = place_array<FaultMap>(at, t.fault_maps);
+        owned_meta->pins = place_array<PinnedRegister>(at, t.pins);
+        owned_meta->fault_map_regs = place_array<PinnedRegister>(at, t.fault_map_regs);
+        owned_meta->guest_hash = 0;
     }
-    const auto guest_ranges = place_array<Range>(at, t.guest_ranges);
-    const auto fault_maps = place_array<FaultMap>(at, t.fault_maps);
-    const auto pins = place_array<PinnedRegister>(at, t.pins);
-    const auto fault_map_regs = place_array<PinnedRegister>(at, t.fault_map_regs);
     assert(static_cast<std::size_t>(at - meta_base) == meta);
 
     const auto code_size = static_cast<std::uint32_t>(t.code.size());
     const auto hot_size = t.stats.hot_bytes != 0 && t.stats.hot_bytes <= code_size ? t.stats.hot_bytes : code_size;
-    Region* const region = new (meta_base) Region{
-        .guest_start = t.guest_start,
-        .code = code,
-        .size = code_size,
-        .hot_size = hot_size,
-        .entries = entries,
-        .exits = exits,
-        .faults = faults,
-        .pins = pins,
-        .fault_maps = fault_maps,
-        .fault_map_regs = fault_map_regs,
-        .guest_ranges = guest_ranges,
-        .dead = false,
-        .tier = t.tier,
-        .counter = counter,
-        .chunk = block.chunk,
-        .retired = false,
-        .page_list_head = UINT32_MAX,
-        .guest_hash = 0,
-        .install_seq = 0,
-    };
+    Region* const region = new (meta_base) Region{};
+    region->guest_start = t.guest_start;
+    region->code = code;
+    region->exits_data = exits_data;
+    region->counter = counter;
+    region->install_seq = 0;
+    if constexpr (is_mapped) {
+        if (borrow) {
+            assert(validated_record_view(t.record_header).code == t.code.data());
+            region->record = t.record_header;
+            region->record_base = t.record_base;
+            region->mapped = true;
+            prepared.owner = t.owner;
+        } else {
+            region->owned = owned_meta;
+            region->mapped = false;
+        }
+    } else {
+        region->owned = owned_meta;
+        region->mapped = false;
+    }
+    region->size = code_size;
+    region->hot_size = hot_size;
+    region->exit_count = exits_n;
+    region->chunk = block.chunk;
+    region->page_list_head = UINT32_MAX;
+    region->dead = false;
+    region->tier = t.tier;
+    region->retired = false;
 
     prepared.region = region;
     collect_pages(*region, prepared.pages);
@@ -1395,7 +1522,7 @@ void prepare_region(PreparedRegion& prepared, const Input& t, const LiveCodeSour
 // Exclusive map lock held. Both input representations share the same epoch
 // checks, linking and retirement. A cached hash taken before write protection
 // must be checked again after protection, even if the epoch did not change.
-const void* publish_region_locked(const PreparedRegion& prepared, std::uint64_t pc, std::uint64_t epoch,
+const void* publish_region_locked(PreparedRegion& prepared, std::uint64_t pc, std::uint64_t epoch,
                                   const LiveCodeSource* source, bool* recheck, bool interrupt_on_replace,
                                   std::uint64_t protections) {
     Region* const region = prepared.region;
@@ -1415,17 +1542,16 @@ const void* publish_region_locked(const PreparedRegion& prepared, std::uint64_t 
     const bool registered = source && in_non_image_code_memory(pc);
     bool immutable_clean = source && !registered && !newly_protected && epoch != 0 &&
                            g.epoch.load(std::memory_order_acquire) == epoch;
-    if (immutable_clean) {
-        for (const auto& [rb, re] : region->guest_ranges) {
-            if (in_non_image_code_memory(rb) || (re > rb && in_non_image_code_memory(re - 1))) {
-                immutable_clean = false;
-                break;
-            }
-        }
+    if (immutable_clean && any_guest_range(*region, [](std::uint64_t rb, std::uint64_t re) {
+            return in_non_image_code_memory(rb) || (re > rb && in_non_image_code_memory(re - 1));
+        })) {
+        immutable_clean = false;
     }
     if (source && !immutable_clean && !verify_reads(*source)) return nullptr;   // modified meanwhile: retry
-    if (registered && !page_explicit_flush(pc & ~(kPage - 1)))
-        region->guest_hash = guest_bytes_hash(*region);
+    if (registered && !page_explicit_flush(pc & ~(kPage - 1))) {
+        assert(!region->mapped);
+        region->owned->guest_hash = guest_bytes_hash(*region);
+    }
     if (!source && newly_protected) {
         if (recheck) *recheck = true;
         return nullptr;
@@ -1440,13 +1566,26 @@ const void* publish_region_locked(const PreparedRegion& prepared, std::uint64_t 
     }
 
     Region* r = region;
+    if (r->mapped) {
+        assert(prepared.owner != nullptr);
+        ArenaChunk& chunk = arena_chunk(r->chunk);
+        const void* const raw = prepared.owner.get();
+        bool pinned = false;
+        for (const auto& existing : chunk.cache_owners) {
+            if (existing.get() == raw) {
+                pinned = true;
+                break;
+            }
+        }
+        if (!pinned) chunk.cache_owners.push_back(std::move(prepared.owner));
+    }
+    g.entries.ensure_capacity(g.entries.size() + region_entry_count(*r));
+    g.pages.reserve_additional(pages.size());
     // All publishers hold g.map exclusively. Readers need the release
     // watermark before any entry is exposed, not a locked increment.
     r->install_seq = g_install_seq.load(std::memory_order_relaxed) + 1;
     g_install_seq.store(r->install_seq, std::memory_order_release);
     add_to_chunk(r);
-    g.entries.ensure_capacity(g.entries.size() + r->entries.size());
-    g.pages.reserve_additional(pages.size());
     const void* result = nullptr;
     struct Replaced {
         std::uint64_t pc;
@@ -1457,7 +1596,7 @@ const void* publish_region_locked(const PreparedRegion& prepared, std::uint64_t 
     const bool can_replace = r->tier > 0 && g_counters.tier0_regions.load(std::memory_order_relaxed) != 0;
     std::vector<Replaced> replaced;
     std::uint64_t new_links = 0;
-    for (const auto& e : r->entries) {
+    for_each_entry(*r, [&](const RegionEntry& e) {
         const void* host = code + e.offset;
         auto [entry, inserted] = g.entries.insert(e.guest_pc, MapEntry{host, r, e.flags_dead});
         if (!inserted && can_replace && replaceable(*entry, r->tier)) {
@@ -1470,10 +1609,10 @@ const void* publish_region_locked(const PreparedRegion& prepared, std::uint64_t 
             inserted = true;
         }
         if (e.guest_pc == pc) result = entry->host;
-        if (!inserted) continue;   // first translation of a pc keeps it (same or higher tier)
+        if (!inserted) return;   // first translation of a pc keeps it (same or higher tier)
         lookup_install(e.guest_pc, host);
         new_links += link_pending_uncounted(e.guest_pc, *entry);
-    }
+    });
     if (!replaced.empty()) {
         // RSB entries that would return into a replaced entry return into its
         // replacement (both are valid; this keeps the old code cold).
@@ -1532,10 +1671,11 @@ const void* publish_region_locked(const PreparedRegion& prepared, std::uint64_t 
         Region* old = rp.old;
         if (old->dead || old->retired) continue;
         bool reachable = false;
-        for (const auto& e : old->entries) {
+        for_each_entry(*old, [&](const RegionEntry& e) {
+            if (reachable) return;
             const MapEntry* entry = g.entries.find(e.guest_pc);
-            reachable = reachable || (entry && entry->region() == old);
-        }
+            reachable = entry && entry->region() == old;
+        });
         if (reachable) continue;
         old->retired = true;
         ArenaChunk& chunk = arena_chunk(old->chunk);
@@ -1546,9 +1686,9 @@ const void* publish_region_locked(const PreparedRegion& prepared, std::uint64_t 
     for (const auto page : pages) g.pages.add(page, r);
     // Link exits whose targets already exist; the others link when their
     // target is installed. Inline caches wait for their first target.
-    for (std::uint32_t i = 0; i < r->exits.size(); ++i) {
-        if (r->exits[i].ic_offset) continue;
-        const std::uint64_t target = r->exits[i].target_pc;
+    for (std::uint32_t i = 0; i < r->exit_count; ++i) {
+        if (r->exits_data[i].ic_offset()) continue;
+        const std::uint64_t target = r->exits_data[i].target_pc;
         if (const MapEntry* entry = g.entries.find(target)) {
             patch_link_uncounted(*r, i, *entry);
             ++new_links;
@@ -2872,6 +3012,9 @@ ReclaimResult reclaim_pass(bool evict) {
     std::lock_guard serialize(g_reclaim_pass);
     const std::uint64_t start = ticks_now();
     ReclaimResult result;
+    // Destroy released cache mapping owners after unlocking g.map so any final
+    // UnmapViewOfFile runs outside the region map lock.
+    std::vector<std::vector<std::shared_ptr<const void>>> released_owners;
     TimedExclusive lock(g.map);
     static std::vector<ChunkSummary> chunks, order;
     static std::vector<std::uint32_t> victims;
@@ -2925,6 +3068,7 @@ ReclaimResult reclaim_pass(bool evict) {
         const std::uint64_t scan_start = ticks_now();
         result.scanned = scan_guest_threads({&pass_thread, &pass_word, &pass_context, &g_pass});
         count(g_counters.reclaim_scan_ticks, ticks_now() - scan_start);
+        released_owners.reserve(victims.size());
         for (const std::uint32_t v : victims) {
             ArenaChunk& chunk = arena_chunk(v);
             if (!result.scanned || g_pass.pinned[v]) {
@@ -2933,6 +3077,10 @@ ReclaimResult reclaim_pass(bool evict) {
             }
             chunk.regions.clear();
             chunk.regions.shrink_to_fit();
+            if (!chunk.cache_owners.empty()) {
+                released_owners.push_back(std::move(chunk.cache_owners));
+                chunk.cache_owners = {};
+            }
             chunk.live_bytes = 0;
             const std::uint32_t span = chunk.span;
             arena_free_chunk(v);
@@ -3116,11 +3264,11 @@ std::size_t live_regions_on_page(std::uint64_t address) {
 // entry of a two-entry site, kInlineCacheStride away) holds: a thread that
 // read the first entry before another filled it misses with the same target.
 static bool inline_cache_sibling_holds(const Region& r, std::uint32_t index, std::uint64_t target_pc) {
-    const auto& e = r.exits[index];
+    const auto& e = r.exits_data[index];
     for (const std::uint32_t other : {index - 1, index + 1}) {
-        if (other >= r.exits.size()) continue;
-        const auto& o = r.exits[other];
-        if (inline_cache_siblings(o.ic_offset, e.ic_offset) && o.target_pc == target_pc)
+        if (other >= r.exit_count) continue;
+        const auto& o = r.exits_data[other];
+        if (inline_cache_siblings(o.ic_offset(), e.ic_offset()) && o.target_pc == target_pc)
             return true;
     }
     return false;
@@ -3174,29 +3322,29 @@ static bool reset_full_inline_caches() {
         std::uint32_t index;
         if (!r || r->dead) continue;
         const ExitInfo* last = find_exit(*r, static_cast<std::uint32_t>(field - reinterpret_cast<std::uint64_t>(r->code)), index);
-        if (!last || !last->ic_offset || !last->skip_original) continue;
+        if (!last || !last->ic_offset() || !last->skip_original) continue;
         for (;; --index) {
-            auto& e = r->exits[index];
+            auto& e = r->exits_data[index];
             auto* je = reinterpret_cast<volatile std::int32_t*>(r->code + e.rel32_offset);
             emptied.push_back({r, index, *je, std::exchange(e.skip_original, 0)});
             *je = e.original;
-            *reinterpret_cast<volatile std::uint64_t*>(r->code + e.ic_offset) = kInlineCacheEmpty;
+            *reinterpret_cast<volatile std::uint64_t*>(r->code + e.ic_offset()) = kInlineCacheEmpty;
             if (!index) break;
-            const auto& previous = r->exits[index - 1];
-            if (previous.ic_offset + kInlineCacheStride != e.ic_offset || ends_inline_cache(*r, previous)) break;
+            const auto& previous = r->exits_data[index - 1];
+            if (previous.ic_offset() + kInlineCacheStride != e.ic_offset() || ends_inline_cache(*r, previous)) break;
         }
     }
     const bool alone = no_other_active_guest();
     for (const auto& x : emptied) {
-        auto& e = x.region->exits[x.index];
+        auto& e = x.region->exits_data[x.index];
         if (alone) {
-            if (e.linked) forget_link(e.target_pc, x.region, x.index);
+            if (e.linked()) forget_link(e.target_pc, x.region, x.index);
             else forget_pending(e.target_pc, x.region, x.index);
-            e.linked = false;
+            e.set_linked(false);
             e.target_pc = 0;
             if (x.tail) *reinterpret_cast<volatile std::int32_t*>(x.region->code + e.rel32_offset + 8) = x.tail;
         } else {
-            *reinterpret_cast<volatile std::uint64_t*>(x.region->code + e.ic_offset) = e.target_pc;
+            *reinterpret_cast<volatile std::uint64_t*>(x.region->code + e.ic_offset()) = e.target_pc;
             *reinterpret_cast<volatile std::int32_t*>(x.region->code + e.rel32_offset) = x.linked;
             e.skip_original = x.tail;
         }
@@ -3236,15 +3384,16 @@ void link_exit(std::uint64_t field, std::uint64_t target_pc, const void* host) {
     if (!r || r->dead) return;
     std::uint32_t index;
     ExitInfo* e = find_exit(*r, static_cast<std::uint32_t>(field - reinterpret_cast<std::uint64_t>(r->code)), index);
-    if (!e || e->linked) return;
-    const bool fill = e->ic_offset && e->target_pc == 0 && target_pc != 0 && (target_pc & 3) == 0;
+    if (!e || e->linked()) return;
+    const auto ic = e->ic_offset();
+    const bool fill = ic && e->target_pc == 0 && target_pc != 0 && (target_pc & 3) == 0;
     if (!fill && e->target_pc != target_pc) return;
     if (fill && inline_cache_sibling_holds(*r, index, target_pc)) return;
     const MapEntry* entry = g.entries.find(target_pc);
     if (!entry || entry->host != host) return;
     if (fill) {
         e->target_pc = target_pc;
-        *reinterpret_cast<volatile std::uint64_t*>(r->code + e->ic_offset) = target_pc;
+        *reinterpret_cast<volatile std::uint64_t*>(r->code + ic) = target_pc;
         count(g_counters.inline_cache_fills);
     } else {
         forget_pending(target_pc, r, index);   // an unlinked exit of a live region is pending
@@ -3256,7 +3405,7 @@ void link_exit(std::uint64_t field, std::uint64_t target_pc, const void* host) {
     // redundant empty-slot check until reset_full_inline_caches restores it.
     if (fill) {
         const bool has_next_slot =
-            index + 1 < r->exits.size() && inline_cache_siblings(r->exits[index + 1].ic_offset, e->ic_offset);
+            index + 1 < r->exit_count && inline_cache_siblings(r->exits_data[index + 1].ic_offset(), ic);
         const auto after_je = e->rel32_offset + 4;
         if (!has_next_slot && ends_inline_cache(*r, *e)) {
             const auto lookup = static_cast<std::int64_t>(after_je) + e->original;
@@ -3416,18 +3565,44 @@ bool find_fault_site(std::uint64_t rip, FaultInfo& info) {
     Region* r = region_at(rip);
     if (!r) return false;
     const auto offset = static_cast<std::uint32_t>(rip - reinterpret_cast<std::uint64_t>(r->code));
-    auto it = std::upper_bound(r->faults.begin(), r->faults.end(), offset,
+    if (r->mapped) {
+        const auto v = validated_record_view(r->record);
+        const auto* const f_begin = v.faults;
+        const auto* const f_end = f_begin + v.header->n_faults;
+        auto it = std::upper_bound(f_begin, f_end, offset,
+                                   [](std::uint32_t off, const cachefmt::DiskFault& f) { return off < f.host_begin; });
+        if (it == f_begin) return false;
+        --it;
+        if (offset < it->host_begin || offset >= it->host_end) return false;
+        info.site = cachefmt::rebase(*it, r->record_base);
+        info.pins.resize(v.header->n_pins);
+        for (std::uint32_t i = 0; i < v.header->n_pins; ++i)
+            info.pins[i] = cachefmt::rebase(v.pins[i], r->record_base);
+        info.map.clear();
+        if (it->map != 0 && it->map <= v.header->n_maps) {
+            const cachefmt::DiskFaultMap& m = v.maps[it->map - 1u];
+            if (m.count != 0 && m.begin <= v.header->n_map_regs && m.count <= v.header->n_map_regs - m.begin) {
+                info.map.resize(m.count);
+                for (std::uint32_t i = 0; i < m.count; ++i)
+                    info.map[i] = cachefmt::rebase(v.map_regs[m.begin + i], r->record_base);
+            }
+        }
+        info.site.map = info.map.empty() ? 0 : 1;
+        return true;
+    }
+    const auto& owned = *r->owned;
+    auto it = std::upper_bound(owned.faults.begin(), owned.faults.end(), offset,
                                [](std::uint32_t off, const FaultSite& f) { return off < f.host_begin; });
-    if (it == r->faults.begin()) return false;
+    if (it == owned.faults.begin()) return false;
     --it;
     if (offset < it->host_begin || offset >= it->host_end) return false;
     info.site = *it;
-    info.pins.assign(r->pins.begin(), r->pins.end());
+    info.pins.assign(owned.pins.begin(), owned.pins.end());
     info.map.clear();
-    if (it->map != 0 && it->map <= r->fault_maps.size()) {
-        const FaultMap& m = r->fault_maps[it->map - 1u];
-        if (m.count != 0 && m.begin <= r->fault_map_regs.size() && m.count <= r->fault_map_regs.size() - m.begin)
-            info.map.assign(r->fault_map_regs.begin() + m.begin, r->fault_map_regs.begin() + m.begin + m.count);
+    if (it->map != 0 && it->map <= owned.fault_maps.size()) {
+        const FaultMap& m = owned.fault_maps[it->map - 1u];
+        if (m.count != 0 && m.begin <= owned.fault_map_regs.size() && m.count <= owned.fault_map_regs.size() - m.begin)
+            info.map.assign(owned.fault_map_regs.begin() + m.begin, owned.fault_map_regs.begin() + m.begin + m.count);
     }
     info.site.map = info.map.empty() ? 0 : 1;
     return true;
@@ -3444,9 +3619,19 @@ bool sample_region(std::uint64_t rip, RegionSample& sample) {
     sample.hot_size = r->hot_size ? r->hot_size : r->size;
     sample.offset = offset;
     sample.guest_pc = r->guest_start;
-    auto it = std::upper_bound(r->faults.begin(), r->faults.end(), offset,
-                               [](std::uint32_t off, const FaultSite& f) { return off < f.host_begin; });
-    if (it != r->faults.begin()) sample.guest_pc = std::prev(it)->guest_pc;
+    if (r->mapped) {
+        const auto v = validated_record_view(r->record);
+        const auto* const f_begin = v.faults;
+        const auto* const f_end = f_begin + v.header->n_faults;
+        auto it = std::upper_bound(f_begin, f_end, offset,
+                                   [](std::uint32_t off, const cachefmt::DiskFault& f) { return off < f.host_begin; });
+        if (it != f_begin) sample.guest_pc = r->record_base + std::prev(it)->guest_rva;
+    } else {
+        const auto& faults = r->owned->faults;
+        auto it = std::upper_bound(faults.begin(), faults.end(), offset,
+                                   [](std::uint32_t off, const FaultSite& f) { return off < f.host_begin; });
+        if (it != faults.begin()) sample.guest_pc = std::prev(it)->guest_pc;
+    }
     return true;
 }
 
@@ -3454,7 +3639,14 @@ bool region_fault_sites(std::uint64_t code, std::vector<FaultSite>& faults) {
     SharedLock lock(g.map);
     Region* r = region_at(code);
     if (!r) return false;
-    faults.assign(r->faults.begin(), r->faults.end());
+    if (r->mapped) {
+        const auto v = validated_record_view(r->record);
+        faults.resize(v.header->n_faults);
+        for (std::uint32_t i = 0; i < v.header->n_faults; ++i)
+            faults[i] = cachefmt::rebase(v.faults[i], r->record_base);
+    } else {
+        faults.assign(r->owned->faults.begin(), r->owned->faults.end());
+    }
     return true;
 }
 
@@ -3462,7 +3654,14 @@ bool region_guest_ranges(std::uint64_t code, std::vector<std::pair<std::uint64_t
     SharedLock lock(g.map);
     Region* r = region_at(code);
     if (!r) return false;
-    ranges.assign(r->guest_ranges.begin(), r->guest_ranges.end());
+    if (r->mapped) {
+        const auto v = validated_record_view(r->record);
+        ranges.resize(v.header->n_ranges);
+        for (std::uint32_t i = 0; i < v.header->n_ranges; ++i)
+            ranges[i] = cachefmt::rebase(v.ranges[i], r->record_base);
+    } else {
+        ranges.assign(r->owned->guest_ranges.begin(), r->owned->guest_ranges.end());
+    }
     return true;
 }
 
@@ -3530,7 +3729,8 @@ void check_deferred_pages() {
         protect_page(page);
         g.pages.for_each(page, [&](Region* r) {
             if (!seen.insert(r).second) return;
-            if (r->guest_hash != 0 && guest_bytes_hash(*r) == r->guest_hash) {
+            const std::uint64_t hash = r->guest_hash();
+            if (hash != 0 && guest_bytes_hash(*r) == hash) {
                 count(g_counters.jit_window_regions_kept);
             } else {
                 victims.push_back(r);
@@ -3638,7 +3838,6 @@ const void* host_callback_code(HostCallback callback, void* user) {
     using x64::Gp;
     using x64::ptr;
     const auto field = [](std::size_t offset) { return ptr(Gp::r15, ctx_disp(offset)); };
-    const std::int32_t rsb = ctx_disp(offsetof(GuestContext, rsb));
     x64::Assembler a(160);
     a.mov(64, Gp::rbx, ptr(Gp::r15, x_disp(30)));
     a.mov(64, field(offsetof(GuestContext, pc)), Gp::rbx);
@@ -3674,26 +3873,13 @@ const void* host_callback_code(HostCallback callback, void* user) {
     a.xchg(64, ptr(Gp::r12, activity), Gp::rax);
     a.bind(resumed);
     rt::emit_fp_state_from_context(a, ptr(Gp::rsp, 8));
-    const x64::Label redirect = a.new_label(), miss = a.new_label(), interrupt = a.new_label();
+    const x64::Label redirect = a.new_label(), interrupt = a.new_label();
     a.cmp(64, Gp::rbx, field(offsetof(GuestContext, pc)));
     a.jcc(x64::Cond::ne, redirect);
     a.mov(64, Gp::rbx, ptr(Gp::r15, x_disp(30)));
     a.cmp(32, field(offsetof(GuestContext, interrupt_pending)), 0);
     a.jcc(x64::Cond::ne, interrupt);
-    // A zero return address must miss even when the slot is empty.
-    a.test(64, Gp::rbx, Gp::rbx);
-    a.jcc(x64::Cond::z, miss);
-    static_assert(kRsbEntries == 256);
-    a.movzx(32, Gp::rax, field(offsetof(GuestContext, rsb_top)), 8);
-    a.alu(x64::Alu::sub, 8, Gp::rax, 1);
-    a.lea(32, Gp::rdx, ptr(Gp::rax, Gp::rax, 1));
-    a.cmp(64, Gp::rbx, ptr(Gp::r15, Gp::rdx, 8, rsb));
-    a.jcc(x64::Cond::ne, miss);
-    a.mov(32, field(offsetof(GuestContext, rsb_top)), Gp::rax);
-    rt::load_globals(a);   // the RSB entry expects the convention registers live (rdx is not one)
-    a.jmp(ptr(Gp::r15, Gp::rdx, 8, rsb + 8));
-    a.bind(miss);
-    a.mov(64, field(offsetof(GuestContext, pc)), Gp::rbx);
+    a.jmp(field(offsetof(GuestContext, stub_host_return)));
     a.bind(redirect);
     a.jmp(field(offsetof(GuestContext, stub_indirect)));   // flushed state: loads them on a hit
     a.bind(interrupt);   // flushed state (rbx was reused): the dispatcher exit that stores nothing
@@ -3720,27 +3906,17 @@ void emit_leaf_return(x64::Assembler& a, int lr_host, x64::Label miss, x64::Labe
     using x64::Gp;
     using x64::ptr;
     const auto field = [](std::size_t offset) { return ptr(Gp::r15, ctx_disp(offset)); };
-    const std::int32_t rsb = ctx_disp(offsetof(GuestContext, rsb));
     Gp x30 = Gp::r8;   // x30: in its convention host (kept by the call), else its context slot
     if (lr_host >= 0) x30 = x64::gp(static_cast<unsigned>(lr_host));
     else a.mov(64, x30, ptr(Gp::r15, x_disp(30)));
     a.cmp(32, field(offsetof(GuestContext, interrupt_pending)), 0);   // as host_callback_code
     a.jcc(x64::Cond::ne, interrupt);
     // Hardware RSB hit only when active (hw_rsb_free < kHwRsbEntries). When
-    // off (the default), fall straight through into the tight byte-wrapped SW
-    // RSB pop with zero taken branches and no redundant host_rsp reload.
+    // off (the default), fall through to the software return probe.
     const x64::Label try_hw_rsb = a.new_label(), hw_miss = a.new_label();
     a.cmp(32, field(offsetof(GuestContext, hw_rsb_free)), static_cast<std::int32_t>(kHwRsbEntries));
     a.jcc(x64::Cond::b, try_hw_rsb);
-    a.test(64, x30, x30);
-    a.jcc(x64::Cond::z, miss);
-    a.movzx(32, Gp::rax, field(offsetof(GuestContext, rsb_top)), 8);
-    a.alu(x64::Alu::sub, 8, Gp::rax, 1);
-    a.lea(32, Gp::rdx, ptr(Gp::rax, Gp::rax, 1));
-    a.cmp(64, x30, ptr(Gp::r15, Gp::rdx, 8, rsb));
-    a.jcc(x64::Cond::ne, miss);
-    a.mov(8, field(offsetof(GuestContext, rsb_top)), Gp::rax);
-    a.jmp(ptr(Gp::r15, Gp::rdx, 8, rsb + 8));   // the continuation expects the convention registers live
+    rt::emit_return_probe(a, x30, miss, true);
     a.bind(try_hw_rsb);
     a.test(64, x30, x30);
     a.jcc_short(x64::Cond::z, hw_miss);
@@ -3790,8 +3966,10 @@ void install_leaf_code(std::uint64_t guest_pc, x64::Assembler& a) {
     rt::install_host_entry(guest_pc, code);
 }
 
+enum class LeafInputs { gpr, gpr_sp, gpr_fp };
+
 void register_host_leaf_impl(std::uint64_t guest_pc, std::uint64_t leaf, void* leaf_data, bool has_data,
-                             bool needs_sp, HostCallback callback, void* user) {
+                             LeafInputs inputs, HostCallback callback, void* user) {
     using x64::Gp;
     using x64::ptr;
     rt::ensure_initialized();
@@ -3826,9 +4004,17 @@ void register_host_leaf_impl(std::uint64_t guest_pc, std::uint64_t leaf, void* l
     const int lr_host = (conv.guest_mask >> 30) & 1u ? conv.host[30] : -1;
     x64::Assembler a(320);
     const x64::Label slow = a.new_label(), miss = a.new_label(), interrupt = a.new_label(), data = a.new_label();
-    if (needs_sp && ((conv.guest_mask >> 31) & 1u))
+    if (inputs == LeafInputs::gpr_sp && ((conv.guest_mask >> 31) & 1u))
         a.mov(64, ptr(Gp::r15, x_disp(31)), x64::gp(static_cast<unsigned>(conv.host[31])));
     each_argument([&](x64::Mem slot, Gp host) { a.mov(64, slot, host); });
+    // Only an FP leaf reads and writes the context's vectors.
+    const auto each_vector = [&](auto&& fn) {
+        for (auto m = inputs == LeafInputs::gpr_fp ? conv.vector_mask : 0u; m; m &= m - 1) {
+            const auto v = static_cast<unsigned>(std::countr_zero(m));
+            fn(ptr(Gp::r15, v_disp(v)), x64::xmm(static_cast<unsigned>(conv.vector_host[v])));
+        }
+    };
+    each_vector([&](x64::Mem slot, x64::Xmm host) { a.movups(slot, host); });
     // Align rsp to 16 bytes + 32-byte shadow space while keeping any HW RSB
     // frames above rsp intact (100% re-entrant).
     if (rsp_save != Gp::none) {
@@ -3850,6 +4036,7 @@ void register_host_leaf_impl(std::uint64_t guest_pc, std::uint64_t leaf, void* l
     a.test(8, Gp::rax, Gp::rax);
     a.jcc(x64::Cond::e, slow);
     each_argument([&](x64::Mem slot, Gp host) { a.mov(64, host, slot); });
+    each_vector([&](x64::Mem slot, x64::Xmm host) { a.movups(host, slot); });
     emit_leaf_return(a, lr_host, miss, interrupt);
     a.bind(slow);
     a.jmp(x64::rip(data));
@@ -3866,15 +4053,19 @@ void register_host_leaf_impl(std::uint64_t guest_pc, std::uint64_t leaf, void* l
 // entry covers it). It is installed without an adapter; the callback's own
 // entry, behind its adapter, is the fallback.
 void register_host_leaf(std::uint64_t guest_pc, HostLeaf leaf, HostCallback callback, void* user) {
-    register_host_leaf_impl(guest_pc, reinterpret_cast<std::uint64_t>(leaf), nullptr, false, true, callback, user);
+    register_host_leaf_impl(guest_pc, reinterpret_cast<std::uint64_t>(leaf), nullptr, false, LeafInputs::gpr_sp, callback, user);
 }
 
 void register_host_leaf(std::uint64_t guest_pc, HostLeafWithData leaf, void* leaf_data, HostCallback callback, void* user) {
-    register_host_leaf_impl(guest_pc, reinterpret_cast<std::uint64_t>(leaf), leaf_data, true, true, callback, user);
+    register_host_leaf_impl(guest_pc, reinterpret_cast<std::uint64_t>(leaf), leaf_data, true, LeafInputs::gpr_sp, callback, user);
+}
+
+void register_host_gpr_leaf(std::uint64_t guest_pc, HostLeaf leaf, HostCallback callback, void* user) {
+    register_host_leaf_impl(guest_pc, reinterpret_cast<std::uint64_t>(leaf), nullptr, false, LeafInputs::gpr, callback, user);
 }
 
 void register_host_fp_leaf(std::uint64_t guest_pc, HostLeaf leaf, HostCallback callback, void* user) {
-    register_host_leaf_impl(guest_pc, reinterpret_cast<std::uint64_t>(leaf), nullptr, false, false, callback, user);
+    register_host_leaf_impl(guest_pc, reinterpret_cast<std::uint64_t>(leaf), nullptr, false, LeafInputs::gpr_fp, callback, user);
 }
 
 void register_host_stack_probe(std::uint64_t guest_pc, HostCallback callback, void* user) {

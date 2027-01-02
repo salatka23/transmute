@@ -180,7 +180,10 @@ Gp FpEmit::const_gpr() {
 
 void FpEmit::mov(Xmm d, Xmm s) {
     if (d == s) return;
-    if (avx()) as.vex_rr(vex_of(op::movaps), false, x64::id(d), 0, x64::id(s));
+    // The store encoding puts a low destination in r/m, allowing VEX2.
+    if (avx() && x64::id(d) < 8 && x64::id(s) >= 8)
+        as.vex_rr({0, 1, 0x29, false}, false, x64::id(s), 0, x64::id(d));
+    else if (avx()) as.vex_rr(vex_of(op::movaps), false, x64::id(d), 0, x64::id(s));
     else as.movaps(d, s);
 }
 
@@ -1400,7 +1403,7 @@ const FamilyEmitter& fp_family() {
         if (b & fpx::fp_select_mask) n += "+selectmask";
         // The core keeps V zero-above facts across labels (Plan::vzero_join; its
         // knob novzjoin is in the layout bits): cached fp code must follow it.
-        n += "+vzj+fpdrv+ws+ucvt+w3+reduce2+neoncopy+vscvt+step2+pairzero+fcmp3+mask64+fma3+mm3";
+        n += "+vzj+fpdrv+ws+ucvt+w3+reduce2+neoncopy+vscvt+step2+pairzero+fcmp3+mask64+fma3+mm3+vex2+cvttslot";
         return n;
     }();
     static const FamilyEmitter family{name.c_str(), &fp_emit, &fp_describe, nullptr, fpx::fp_family_facts()};

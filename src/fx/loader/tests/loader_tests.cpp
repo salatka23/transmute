@@ -8,6 +8,7 @@
 #include "fx/testing/test.hpp"
 
 #include <windows.h>
+#include <psapi.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -1020,7 +1021,10 @@ FX_TEST(external_modules_are_found_listed_and_keyed) {
     FX_CHECK_EQ(found->text_begin, base + 0x4000);
     FX_CHECK_EQ(found->image_hash, m.image_hash);
     FX_CHECK(found->name == L"libfake.dylib");
+    FX_CHECK(find_guest_module(base) == found);
+    FX_CHECK(find_guest_module(base + m.size - 1) == found);
     FX_CHECK(find_guest_module(base + 0x40000) == nullptr);
+    FX_CHECK(find_guest_module(UINT64_MAX) == nullptr);
     const auto modules = guest_modules();
     FX_CHECK(std::find(modules.begin(), modules.end(), found) != modules.end());
     FX_REQUIRE(!stubs().cache_loaded.empty());
@@ -1046,4 +1050,328 @@ FX_TEST(external_modules_are_found_listed_and_keyed) {
     FX_CHECK(stubs().invalidated.back() == std::make_pair(base, std::uint64_t{0x40000}));
     unregister_external_module(base);   // no-op
     VirtualFree(memory, 0, MEM_RELEASE);
+}
+
+namespace {
+
+// Builds a minimal valid ARM64 PE32+ executable with a large read-only .text
+// section and a single writable .data page, accepted by SEC_IMAGE_NO_EXECUTE.
+std::vector<std::uint8_t> build_large_readonly_arm64_pe(std::uint32_t text_size) {
+    constexpr std::uint32_t kPageSize = 0x1000;
+    constexpr std::uint32_t kFileAlign = 0x200;
+    constexpr std::uint32_t kNtOffset = 0x80;
+    constexpr std::uint32_t kOptSize = 0xF0;
+    const std::uint32_t text_rva = kPageSize;
+    const std::uint32_t text_raw = kFileAlign;
+    const std::uint32_t data_rva = text_rva + text_size;
+    const std::uint32_t data_raw = text_raw + text_size;
+    const std::uint32_t size_of_image = data_rva + kPageSize;
+    std::vector<std::uint8_t> file(data_raw + kFileAlign, 0);
+    auto put16 = [&](std::size_t off, std::uint16_t v) { std::memcpy(file.data() + off, &v, 2); };
+    auto put32 = [&](std::size_t off, std::uint32_t v) { std::memcpy(file.data() + off, &v, 4); };
+    auto put64 = [&](std::size_t off, std::uint64_t v) { std::memcpy(file.data() + off, &v, 8); };
+
+    // DOS header
+    put16(0, 0x5A4D);
+    put32(0x3C, kNtOffset);
+    // NT signature + COFF header
+    put32(kNtOffset, 0x00004550);
+    put16(kNtOffset + 4, kMachineArm64);
+    put16(kNtOffset + 6, 2);            // NumberOfSections
+    put16(kNtOffset + 20, kOptSize);    // SizeOfOptionalHeader
+    put16(kNtOffset + 22, 0x0022);      // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    // Optional header (PE32+)
+    const std::size_t opt = kNtOffset + 24;
+    put16(opt + 0, 0x020B);
+    put32(opt + 16, text_rva);          // AddressOfEntryPoint
+    put64(opt + 24, 0x140000000ull);    // ImageBase
+    put32(opt + 32, kPageSize);         // SectionAlignment
+    put32(opt + 36, kFileAlign);        // FileAlignment
+    put16(opt + 40, 10);                // MajorOperatingSystemVersion
+    put16(opt + 48, 10);                // MajorSubsystemVersion
+    put32(opt + 56, size_of_image);     // SizeOfImage
+    put32(opt + 60, kFileAlign);        // SizeOfHeaders
+    put16(opt + 68, 3);                 // IMAGE_SUBSYSTEM_WINDOWS_CUI
+    put16(opt + 70, 0x8160);            // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
+    put64(opt + 72, 0x100000);          // SizeOfStackReserve
+    put64(opt + 80, 0x1000);            // SizeOfStackCommit
+    put64(opt + 88, 0x100000);          // SizeOfHeapReserve
+    put64(opt + 96, 0x1000);            // SizeOfHeapCommit
+    put32(opt + 108, 16);               // NumberOfRvaAndSizes
+    // Section table
+    const std::size_t sec = opt + kOptSize;
+    std::memcpy(file.data() + sec + 0, ".text", 5);
+    put32(sec + 8, text_size);          // VirtualSize
+    put32(sec + 12, text_rva);          // VirtualAddress
+    put32(sec + 16, text_size);         // SizeOfRawData
+    put32(sec + 20, text_raw);          // PointerToRawData
+    put32(sec + 36, IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ);
+
+    const std::size_t sec2 = sec + 40;
+    std::memcpy(file.data() + sec2 + 0, ".data", 5);
+    put32(sec2 + 8, kPageSize);
+    put32(sec2 + 12, data_rva);
+    put32(sec2 + 16, kFileAlign);
+    put32(sec2 + 20, data_raw);
+    put32(sec2 + 36, IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE);
+
+    // One ARM64 RET instruction at entry point, nonzero byte in .data.
+    put32(text_raw, 0xD65F03C0u);
+    file[data_raw] = 0x5Au;
+    return file;
+}
+
+std::size_t current_private_bytes() {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), pmc.cb))
+        return 0;
+    return pmc.PrivateUsage;
+}
+
+// Builds a minimal valid ARM64 PE32+ executable with read-only .text and
+// 2-page .rdata (containing an IAT importing kernel32!GetCurrentProcessId, a
+// TLS directory, and a DIR64 relocated pointer), a writable .data page (TLS
+// index + DIR64 pointer), and .reloc. Accepted by SEC_IMAGE_NO_EXECUTE.
+std::vector<std::uint8_t> build_synthetic_arm64_pe_with_imports_tls_relocs() {
+    constexpr std::uint32_t kPageSize = 0x1000;
+    constexpr std::uint32_t kFileAlign = 0x200;
+    constexpr std::uint32_t kNtOffset = 0x80;
+    constexpr std::uint32_t kOptSize = 0xF0;
+    constexpr std::uint64_t kPrefBase = 0x140000000ull;
+    constexpr std::uint32_t kHeadersRaw = 0x400;
+    constexpr std::uint32_t kTextRva = 0x1000, kTextRaw = 0x400, kTextRawSz = 0x200;
+    constexpr std::uint32_t kRdataRva = 0x2000, kRdataVsz = 0x2000, kRdataRaw = 0x600, kRdataRawSz = 0x1200;
+    constexpr std::uint32_t kDataRva = 0x4000, kDataRaw = 0x1800, kDataRawSz = 0x200;
+    constexpr std::uint32_t kRelocRva = 0x5000, kRelocRaw = 0x1A00, kRelocRawSz = 0x200;
+    constexpr std::uint32_t kSizeOfImage = 0x6000;
+
+    std::vector<std::uint8_t> file(kRelocRaw + kRelocRawSz, 0);
+    auto put16 = [&](std::size_t off, std::uint16_t v) { std::memcpy(file.data() + off, &v, 2); };
+    auto put32 = [&](std::size_t off, std::uint32_t v) { std::memcpy(file.data() + off, &v, 4); };
+    auto put64 = [&](std::size_t off, std::uint64_t v) { std::memcpy(file.data() + off, &v, 8); };
+
+    put16(0, 0x5A4D);
+    put32(0x3C, kNtOffset);
+    put32(kNtOffset, 0x00004550);
+    put16(kNtOffset + 4, kMachineArm64);
+    put16(kNtOffset + 6, 4);
+    put16(kNtOffset + 20, kOptSize);
+    put16(kNtOffset + 22, 0x0022);
+    const std::size_t opt = kNtOffset + 24;
+    put16(opt + 0, 0x020B);
+    put32(opt + 16, kTextRva);
+    put64(opt + 24, kPrefBase);
+    put32(opt + 32, kPageSize);
+    put32(opt + 36, kFileAlign);
+    put16(opt + 40, 10);
+    put16(opt + 48, 10);
+    put32(opt + 56, kSizeOfImage);
+    put32(opt + 60, kHeadersRaw);
+    put16(opt + 68, 3);
+    put16(opt + 70, 0x8160);
+    put64(opt + 72, 0x100000);
+    put64(opt + 80, 0x1000);
+    put64(opt + 88, 0x100000);
+    put64(opt + 96, 0x1000);
+    put32(opt + 108, 16);
+    // Data directories: import (1), basereloc (5), tls (9), iat (12).
+    put32(opt + 112 + 1 * 8, kRdataRva + 0x20);
+    put32(opt + 116 + 1 * 8, 40);
+    put32(opt + 112 + 5 * 8, kRelocRva);
+    put32(opt + 116 + 5 * 8, 28);
+    put32(opt + 112 + 9 * 8, kRdataRva + 0x100);
+    put32(opt + 116 + 9 * 8, 40);
+    put32(opt + 112 + 12 * 8, kRdataRva);
+    put32(opt + 116 + 12 * 8, 16);
+
+    auto add_sec = [&](unsigned idx, const char* name, std::uint32_t vsz, std::uint32_t rva,
+                       std::uint32_t rsz, std::uint32_t roff, std::uint32_t chars) {
+        const std::size_t s = opt + kOptSize + idx * 40;
+        std::memcpy(file.data() + s, name, std::min<std::size_t>(std::strlen(name), 8));
+        put32(s + 8, vsz);
+        put32(s + 12, rva);
+        put32(s + 16, rsz);
+        put32(s + 20, roff);
+        put32(s + 36, chars);
+    };
+    add_sec(0, ".text", kPageSize, kTextRva, kTextRawSz, kTextRaw,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ);
+    add_sec(1, ".rdata", kRdataVsz, kRdataRva, kRdataRawSz, kRdataRaw,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ);
+    add_sec(2, ".data", kPageSize, kDataRva, kDataRawSz, kDataRaw,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE);
+    add_sec(3, ".reloc", kPageSize, kRelocRva, kRelocRawSz, kRelocRaw,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_DISCARDABLE);
+
+    // .text: ARM64 RET
+    put32(kTextRaw, 0xD65F03C0u);
+
+    // .rdata: IAT (0x00), ILT (0x10), ImportDescriptor (0x20), strings (0x70, 0x80),
+    // relocated RO pointer (0xB0), IMAGE_TLS_DIRECTORY64 (0x100), page-boundary qword (0xFFC).
+    put64(kRdataRaw + 0x00, kRdataRva + 0x80);   // IAT[0]
+    put64(kRdataRaw + 0x10, kRdataRva + 0x80);   // ILT[0]
+    put32(kRdataRaw + 0x20 + 0, kRdataRva + 0x10);   // OriginalFirstThunk
+    put32(kRdataRaw + 0x20 + 12, kRdataRva + 0x70);  // Name
+    put32(kRdataRaw + 0x20 + 16, kRdataRva + 0x00);  // FirstThunk (IAT)
+    std::memcpy(file.data() + kRdataRaw + 0x70, "kernel32.dll", 13);
+    put16(kRdataRaw + 0x80, 0);
+    std::memcpy(file.data() + kRdataRaw + 0x82, "GetCurrentProcessId", 20);
+    put64(kRdataRaw + 0xB0, kPrefBase + kTextRva);
+    put64(kRdataRaw + 0x100 + 0, kPrefBase + kDataRva + 0x10);   // StartAddressOfRawData
+    put64(kRdataRaw + 0x100 + 8, kPrefBase + kDataRva + 0x20);   // EndAddressOfRawData
+    put64(kRdataRaw + 0x100 + 16, kPrefBase + kDataRva + 0x00);  // AddressOfIndex
+    put64(kRdataRaw + 0x100 + 24, 0);                            // AddressOfCallBacks
+    put32(kRdataRaw + 0x100 + 32, 16);                           // SizeOfZeroFill
+    put64(kRdataRaw + 0xFFC, 0x1122334455667788ull);
+
+    // .data: TLS index (0x00), relocated RW pointer (0x08), TLS template (0x10..0x20).
+    put32(kDataRaw + 0x00, 0xFFFFFFFFu);
+    put64(kDataRaw + 0x08, kPrefBase + kTextRva);
+    for (std::size_t i = 0; i < 16; ++i) file[kDataRaw + 0x10 + i] = static_cast<std::uint8_t>(0xA0 + i);
+
+    // .reloc: Block 1 (page 0x2000, size 16) + Block 2 (page 0x4000, size 12).
+    put32(kRelocRaw + 0, kRdataRva);
+    put32(kRelocRaw + 4, 16);
+    put16(kRelocRaw + 8, static_cast<std::uint16_t>((IMAGE_REL_BASED_DIR64 << 12) | 0x0B0));
+    put16(kRelocRaw + 10, static_cast<std::uint16_t>((IMAGE_REL_BASED_DIR64 << 12) | 0x100));
+    put16(kRelocRaw + 12, static_cast<std::uint16_t>((IMAGE_REL_BASED_DIR64 << 12) | 0x108));
+    put16(kRelocRaw + 14, static_cast<std::uint16_t>((IMAGE_REL_BASED_DIR64 << 12) | 0x110));
+    put32(kRelocRaw + 16, kDataRva);
+    put32(kRelocRaw + 20, 12);
+    put16(kRelocRaw + 24, static_cast<std::uint16_t>((IMAGE_REL_BASED_DIR64 << 12) | 0x008));
+    put16(kRelocRaw + 26, 0);
+    return file;
+}
+
+} // namespace
+
+FX_TEST(map_image_view_keeps_readonly_sections_protected_and_scoped_write_restores) {
+    namespace fs = std::filesystem;
+    const auto pe = build_synthetic_arm64_pe_with_imports_tls_relocs();
+    const auto path = fs::temp_directory_path() /
+                      (L"fxl_view_scoped_" + std::to_wstring(GetCurrentProcessId()) + L".exe");
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(pe.data()), static_cast<std::streamsize>(pe.size()));
+        FX_REQUIRE(out.good());
+    }
+
+    // 1. Map two simultaneous image-section views of the same file. The first
+    //    lands at the kernel's ASLR base; the second collides with it and forces
+    //    actual != kernel_base, exercising per-page ScopedViewWrite relocations
+    //    and ImageBase header update without making the whole image writable.
+    MappedImage first, second;
+    std::string error;
+    MapOptions options;
+    options.image_view = true;
+    FX_REQUIRE(map_image(path.wstring(), options, first, error));
+    FX_REQUIRE(first.view);
+    FX_REQUIRE(map_image(path.wstring(), options, second, error));
+    FX_REQUIRE(second.view);
+    FX_CHECK(first.base != second.base);
+    FX_CHECK_EQ(second.relocations_applied, 5);
+
+    for (const MappedImage* img : {&first, &second}) {
+        const auto base = reinterpret_cast<std::uint64_t>(img->base);
+        // Immediately after map_image (before protect_image): headers, .text and
+        // .rdata are already PAGE_READONLY; .data is already writable.
+        FX_CHECK_EQ(protection_at(base), static_cast<DWORD>(PAGE_READONLY));
+        FX_CHECK_EQ(protection_at(base + 0x1000), static_cast<DWORD>(PAGE_READONLY));
+        FX_CHECK_EQ(protection_at(base + 0x2000), static_cast<DWORD>(PAGE_READONLY));
+        FX_CHECK_EQ(protection_at(base + 0x3000), static_cast<DWORD>(PAGE_READONLY));
+        FX_CHECK(writable_data(protection_at(base + 0x4000)));
+        FX_CHECK_EQ(headers_at(base).image_base, base);
+        std::uint64_t ro_ptr = 0, rw_ptr = 0;
+        std::memcpy(&ro_ptr, img->base + 0x20B0, 8);
+        std::memcpy(&rw_ptr, img->base + 0x4008, 8);
+        FX_CHECK_EQ(ro_ptr, base + 0x1000);
+        FX_CHECK_EQ(rw_ptr, base + 0x1000);
+    }
+
+    // 2. ScopedViewWrite handles single-page RO writes, 2-page boundary-straddling
+    //    RO writes, and already-writable .data pages without downgrading .data.
+    const auto base = reinterpret_cast<std::uint64_t>(first.base);
+    const std::uint8_t orig_hdr = first.base[0];
+    const std::uint64_t sentinel = 0xDEADBEEFCAFEBABEull;
+    {
+        ScopedViewWrite writer(first);
+        FX_REQUIRE(writer.allow(0, 1));
+        first.base[0] = static_cast<std::uint8_t>(orig_hdr ^ 0xFFu);
+        FX_REQUIRE(writer.allow(0x2FFC, 8));   // straddles .rdata pages 0x2000 and 0x3000
+        std::memcpy(first.base + 0x2FFC, &sentinel, 8);
+        FX_REQUIRE(writer.allow(0x4000, 4));   // writable .data page
+    }
+    FX_CHECK_EQ(protection_at(base), static_cast<DWORD>(PAGE_READONLY));
+    FX_CHECK_EQ(protection_at(base + 0x2000), static_cast<DWORD>(PAGE_READONLY));
+    FX_CHECK_EQ(protection_at(base + 0x3000), static_cast<DWORD>(PAGE_READONLY));
+    FX_CHECK(writable_data(protection_at(base + 0x4000)));
+    FX_CHECK_EQ(first.base[0], static_cast<std::uint8_t>(orig_hdr ^ 0xFFu));
+    std::uint64_t boundary_read = 0;
+    std::memcpy(&boundary_read, first.base + 0x2FFC, 8);
+    FX_CHECK_EQ(boundary_read, sentinel);
+    FX_REQUIRE(protect_image(first, error));
+    FX_REQUIRE(protect_image(second, error));
+    unmap_image(second);
+    unmap_image(first);
+
+    // 3. Full load_exe exercises assign_tls_slot + resolve_imports (IAT in RO
+    //    .rdata) + protect_image on a SEC_IMAGE_NO_EXECUTE view.
+    fresh_loader();
+    LoaderConfig config;
+    config.application_path = path.wstring();
+    config.run_initializers = false;
+    loader_configure(config);
+    bool init_failed = false;
+    const std::uint64_t loaded = load_exe(path.wstring(), error, init_failed);
+    FX_REQUIRE(loaded != 0);
+    FX_CHECK(!init_failed);
+    FX_CHECK_EQ(protection_at(loaded + 0x1000), static_cast<DWORD>(PAGE_READONLY));
+    FX_CHECK_EQ(protection_at(loaded + 0x2000), static_cast<DWORD>(PAGE_READONLY));
+    FX_CHECK(writable_data(protection_at(loaded + 0x4000)));
+    std::uint64_t bound_iat = 0;
+    std::memcpy(&bound_iat, reinterpret_cast<const void*>(loaded + 0x2000), 8);
+    FX_CHECK(is_fake_host(bound_iat));
+    std::uint32_t tls_idx = 0xFFFFFFFFu;
+    std::memcpy(&tls_idx, reinterpret_cast<const void*>(loaded + 0x4000), 4);
+    FX_CHECK_EQ(tls_idx, 0u);
+    fresh_loader();
+
+    std::error_code ec;
+    fs::remove(path, ec);
+}
+
+FX_TEST(map_image_view_avoids_full_image_commit_spike) {
+    namespace fs = std::filesystem;
+    constexpr std::uint32_t kTextBytes = 16u << 20;   // 16 MiB read-only .text
+    const auto pe = build_large_readonly_arm64_pe(kTextBytes);
+    const auto path = fs::temp_directory_path() /
+                      (L"fxl_view_commit_" + std::to_wstring(GetCurrentProcessId()) + L".exe");
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(pe.data()), static_cast<std::streamsize>(pe.size()));
+        FX_REQUIRE(out.good());
+    }
+    const std::size_t before = current_private_bytes();
+    MappedImage image;
+    std::string error;
+    MapOptions options;
+    options.image_view = true;
+    const bool mapped = map_image(path.wstring(), options, image, error);
+    const std::size_t after_map = current_private_bytes();
+    FX_REQUIRE(mapped);
+    FX_CHECK(image.view);
+    const auto base = reinterpret_cast<std::uint64_t>(image.base);
+    FX_CHECK_EQ(protection_at(base), static_cast<DWORD>(PAGE_READONLY));
+    FX_CHECK_EQ(protection_at(base + 0x1000), static_cast<DWORD>(PAGE_READONLY));
+    FX_CHECK(writable_data(protection_at(base + 0x1000 + kTextBytes)));
+    // Whole-image VirtualProtect(PAGE_READWRITE) would charge >= 16 MiB of
+    // PrivateUsage here; selective protection charges only the 4 KiB .data page.
+    const std::size_t delta = after_map > before ? after_map - before : 0;
+    std::printf("  16 MiB SEC_IMAGE_NO_EXECUTE map_image PrivateUsage delta: %zu KiB\n", delta >> 10);
+    FX_CHECK(delta < (2u << 20));
+    FX_CHECK(protect_image(image, error));
+    unmap_image(image);
+    std::error_code ec;
+    fs::remove(path, ec);
 }

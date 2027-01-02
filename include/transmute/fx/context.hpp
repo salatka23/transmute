@@ -165,9 +165,9 @@ struct alignas(64) GuestContext {
     // (still in their hosts); used by translated code, stub_indirect by
     // flushed-state code (thunks, callbacks).
     const void* stub_indirect_live;
-    // jmp, from flushed-state code returning through an RSB hit (abi thunks):
-    // loads the convention registers, then jmp [r15 + rdx + rsb + 8].
-    // nullptr: no convention (jump to the RSB entry directly).
+    // jmp with flushed state, rbx = guest x30. Probes the return slot and
+    // restores the convention on a hit, otherwise dispatches indirectly.
+    // Null for standalone ABI clients using the stack protocol.
     const void* stub_host_return;
     // ---- appended (translator core: table shadows) -------------------------
     // A BR whose target was loaded by `ldr xT, [xB, xI, lsl #3]` from a table

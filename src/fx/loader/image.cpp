@@ -352,6 +352,56 @@ unsigned long section_protection(std::uint32_t c) noexcept {
     return PAGE_NOACCESS;
 }
 
+ScopedViewWrite::ScopedViewWrite(std::uint8_t* base, std::uint64_t size, bool active) noexcept
+    : base_(base), size_(size), active_(active) {}
+
+ScopedViewWrite::ScopedViewWrite(const MappedImage& image) noexcept
+    : base_(image.base), size_(image.size), active_(image.view && image.headers.section_alignment >= kPage) {}
+
+ScopedViewWrite::~ScopedViewWrite() noexcept { restore(); }
+
+void ScopedViewWrite::restore() noexcept {
+    for (unsigned i = 0; i < count_; ++i) {
+        if (!held_[i].restore) continue;
+        const std::size_t len = static_cast<std::size_t>(std::min<std::uint64_t>(kPage, size_ - held_[i].page_rva));
+        DWORD ignored = 0;
+        VirtualProtect(base_ + held_[i].page_rva, len, held_[i].old_protect, &ignored);
+    }
+    count_ = 0;
+}
+
+bool ScopedViewWrite::ensure_page(std::uint64_t page_rva) noexcept {
+    if (page_rva >= size_) return false;
+    const std::size_t len = static_cast<std::size_t>(std::min<std::uint64_t>(kPage, size_ - page_rva));
+    DWORD old = 0;
+    if (!VirtualProtect(base_ + page_rva, len, PAGE_READWRITE, &old)) return false;
+    const DWORD access = old & 0xffu;
+    const bool already_writable = access == PAGE_READWRITE || access == PAGE_WRITECOPY ||
+                                  access == PAGE_EXECUTE_READWRITE || access == PAGE_EXECUTE_WRITECOPY;
+    held_[count_++] = {page_rva, old, !already_writable};
+    return true;
+}
+
+bool ScopedViewWrite::allow(std::uint64_t rva, std::size_t size) noexcept {
+    if (!active_ || size == 0) return true;
+    if (rva > size_ || size > size_ - rva) return false;
+    const std::uint64_t first = rva & ~(kPage - 1);
+    const std::uint64_t last = (rva + size - 1) & ~(kPage - 1);
+    if (last - first > kPage) return false;
+    if (first == last) {
+        if ((count_ >= 1 && held_[0].page_rva == first) || (count_ == 2 && held_[1].page_rva == first)) return true;
+    } else if (count_ == 2 && held_[0].page_rva == first && held_[1].page_rva == last) {
+        return true;
+    }
+    restore();
+    if (!ensure_page(first)) return false;
+    if (last != first && !ensure_page(last)) {
+        restore();
+        return false;
+    }
+    return true;
+}
+
 bool map_image(const std::wstring& path, const MapOptions& options, MappedImage& out,
                std::string& error) {
     out = MappedImage{};
@@ -406,20 +456,45 @@ bool map_image(const std::wstring& path, const MapOptions& options, MappedImage&
     if (options.image_view && image_views_enabled() && headers.section_alignment >= kPage) {
         std::uint64_t kernel_base = 0;
         if (std::uint8_t* view = map_image_view(file.get(), headers, options, kernel_base)) {
-            // Writable (copy-on-write) for the loader until protect_image.
+            // Keep headers and read-only/executable sections PAGE_READONLY so
+            // the kernel does not charge private commit for the whole image;
+            // only writable sections become copy-on-write up front.
             DWORD old = 0;
-            bool ok = VirtualProtect(view, size, PAGE_READWRITE, &old) != FALSE;
+            bool ok = true;
+            for (const auto& s : headers.sections) {
+                const std::uint64_t extent = s.virtual_size ? s.virtual_size : s.raw_size;
+                if (extent == 0 || section_protection(s.characteristics) != PAGE_READWRITE) continue;
+                const std::uint64_t begin = s.rva;
+                const std::uint64_t end =
+                    std::min<std::uint64_t>(align_up(begin + extent, headers.section_alignment), size);
+                if (end <= begin) continue;
+                if (!VirtualProtect(view + begin, end - begin, PAGE_READWRITE, &old)) {
+                    ok = false;
+                    break;
+                }
+            }
             const auto actual = reinterpret_cast<std::uint64_t>(view);
             std::int64_t applied = 0;
             if (ok && actual != kernel_base) {
-                // Not at the base the kernel relocated for: relocate the rest of the way.
+                // Not at the base the kernel relocated for: relocate only the
+                // touched pages without making the entire view writable.
+                ScopedViewWrite writer(view, size, true);
+                auto allow_write = [](void* user, std::uint64_t rva, std::size_t len) -> bool {
+                    return static_cast<ScopedViewWrite*>(user)->allow(rva, len);
+                };
                 std::string reloc_error;
                 applied = headers.relocs_stripped()
                               ? -1
                               : apply_base_relocations(view, headers.size_of_image, relocs,
-                                                       static_cast<std::int64_t>(actual - kernel_base), reloc_error);
-                if (applied >= 0) std::memcpy(view + headers.nt_offset + 24 + 24, &actual, 8);
-                ok = applied >= 0;
+                                                       static_cast<std::int64_t>(actual - kernel_base), reloc_error,
+                                                       allow_write, &writer);
+                if (applied >= 0) {
+                    const std::uint64_t base_rva = static_cast<std::uint64_t>(headers.nt_offset) + 24 + 24;
+                    ok = writer.allow(base_rva, 8);
+                    if (ok) std::memcpy(view + base_rva, &actual, 8);
+                } else {
+                    ok = false;
+                }
             }
             if (ok) {
                 out.base = view;
@@ -538,7 +613,9 @@ bool protect_image(const MappedImage& image, std::string& error) {
         }
         return true;
     }
-    if (!VirtualProtect(image.base, image.size, PAGE_READONLY, &old)) {
+    // Image-section views already keep headers and read-only sections
+    // PAGE_READONLY and writable sections PAGE_READWRITE from map_image.
+    if (!image.view && !VirtualProtect(image.base, image.size, PAGE_READONLY, &old)) {
         error = win32_error("VirtualProtect(headers) failed");
         return false;
     }
@@ -551,6 +628,7 @@ bool protect_image(const MappedImage& image, std::string& error) {
         if (end <= begin) continue;
         const DWORD protection = section_protection(s.characteristics);
         if (protection == PAGE_READONLY) continue;   // already
+        if (image.view && protection == PAGE_READWRITE) continue;   // already set by map_image
         if (!VirtualProtect(image.base + begin, end - begin, protection, &old)) {
             error = win32_error("VirtualProtect(section) failed");
             return false;

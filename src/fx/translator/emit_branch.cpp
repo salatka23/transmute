@@ -399,7 +399,7 @@ void RegionEmitter::e_test_branch(const PlanInst& pi) {
 // A local continuation has a stable guest key in LR, also when the call
 // goes through an inlined import veneer. Compute its host address only on
 // a miss. The runtime retargets replaced entries and scrubbed slots safely
-// redispatch through x30. Host leaves and thunks still need top on a hit.
+// redispatch through x30. Host returns use the same PC-indexed lookup.
 static void cache_return(RegionEmitter& emitter, std::uint64_t return_pc, Gp lr, x64::Label host) {
     auto& a = emitter.as();
     const auto slot = static_cast<std::int32_t>((return_pc >> 2) & (kRsbEntries - 1));
@@ -408,7 +408,6 @@ static void cache_return(RegionEmitter& emitter, std::uint64_t return_pc, Gp lr,
     a.cmp(64, lr, ptr(Gp::r15, offset));
     a.jcc(Cond::ne, fill);
     a.bind(done);
-    a.mov(8, ptr(Gp::r15, ctx_disp(offsetof(GuestContext, rsb_top))), (slot + 1) & (kRsbEntries - 1));
     emitter.defer_cold([&a, fill, done, offset, lr, host]() {
         a.bind(fill);
         a.mov(64, ptr(Gp::r15, offset), lr);

@@ -470,11 +470,14 @@ using namespace abi;
 
 std::uint64_t bind_host_function(std::string_view dll, std::string_view function, const void* host_address) {
     const std::string module = dll_key(dll);
-    std::string key = module;
-    key += '!';
+    // This key is process-local. A fixed-width address suffix needs no
+    // formatting, and the DLL and export names are NUL-terminated in PE.
+    std::string key;
+    key.reserve(module.size() + 1 + function.size() + sizeof(host_address));
+    key += module;
+    key += '\0';
     key += function;
-    key += '@';
-    key += std::to_string(reinterpret_cast<std::uint64_t>(host_address));
+    key.append(reinterpret_cast<const char*>(&host_address), sizeof(host_address));
     auto& r = registry();
     {
         std::shared_lock lock(r.mutex);
@@ -603,17 +606,18 @@ bool is_crt_dll(const std::string& module) {
 // case-insensitively. Used both before binding a guest export (vcruntime
 // mem*/str* -> native) and when a host DLL lacks an export (fabsf).
 std::uint64_t abi_guest_import_replacement(std::string_view dll, std::string_view function) {
-    const std::string module = dll_key(dll);
-    if (is_crt_dll(module) && function == "fabsf")
+    // Every guest import comes through here. Check the case-sensitive
+    // export first so ordinary imports never allocate or fold the DLL name.
+    if (function == "fabsf" && is_crt_dll(dll_key(dll)))
         return bind_host_function("ucrtbase.dll", "fabsf", reinterpret_cast<const void*>(&host_fabsf));
-    if (module.rfind("vcruntime140", 0) != 0) return 0;
-    static constexpr const char* kReplaced[] = {
+    static constexpr std::string_view kReplaced[] = {
         "memchr", "memcmp", "memcpy", "memmove", "memset",
         "strchr", "strrchr", "strstr", "wcschr", "wcsrchr", "wcsstr",
     };
-    for (const char* name : kReplaced) {
+    for (const auto name : kReplaced) {
         if (function != name) continue;
-        const void* native = vcruntime_native(name);
+        if (!dll_key(dll).starts_with("vcruntime140")) return 0;
+        const void* native = vcruntime_native(name.data());
         if (native == nullptr) return 0;
         return bind_host_function("vcruntime140.dll", name, native);
     }

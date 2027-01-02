@@ -2,6 +2,7 @@
 // programs that mix family instructions (vector ops and memory, FCMP feeding
 // the core's lazy flags, MRS/MSR NZCV, barriers, CRC) with core code
 // (owner: translator core). Built only when all three family libraries exist.
+#include "fx/common/cpu_features.hpp"
 #include "fx/testing/test.hpp"
 #include "fx/testing/harness.hpp"
 #include "fx/translator/core_test_encode.hpp"
@@ -210,6 +211,9 @@ double seconds() {
     QueryPerformanceCounter(&c);
     return static_cast<double>(c.QuadPart) / static_cast<double>(f.QuadPart);
 }
+#if defined(__clang__)
+__attribute__((target("fma")))
+#endif
 __declspec(noinline) void native_fma(float* acc, const float* in, std::uint64_t n) {
     __m128 a0 = _mm_loadu_ps(acc), a1 = _mm_loadu_ps(acc + 4), a2 = _mm_loadu_ps(acc + 8), a3 = _mm_loadu_ps(acc + 12);
     __m128 x = _mm_loadu_ps(in);
@@ -231,6 +235,7 @@ __declspec(noinline) void native_fma(float* acc, const float* in, std::uint64_t 
 
 // NEON FMA loop (vector pins in xmm6..15) vs the same loop with x64 FMA intrinsics.
 FX_TEST(core_integration_perf_neon_fma_loop) {
+    if (!cpu_features().fma) return;
     register_all();
     static DiffRunner r;
     const DWORD_PTR old = SetThreadAffinityMask(GetCurrentThread(), 1);

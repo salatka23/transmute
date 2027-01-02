@@ -452,6 +452,27 @@ void RegionEmitter::compute_tier2() {
     compute_liveness();
 }
 
+// A folded access reports the producer's PC. Preserve the pre-producer
+// state both when evicting dirty registers and when skipping entry loads.
+bool RegionEmitter::may_fold_fault(std::int32_t i) const {
+    const auto n = static_cast<std::int32_t>(plan_.insts.size());
+    const auto* insts = plan_.insts.data();
+    if (i + 1 >= n || insts[i + 1].leader) return false;
+    const auto& d = insts[i].inst;
+    const auto& next = insts[i + 1];
+    if (is_add_sub(d.kind) || (d.kind == Kind::dp3 && (d.op == dp3_smaddl || d.op == dp3_umaddl)))
+        return next.may_fault;
+    if (d.kind == Kind::bitfield || d.kind == Kind::adr)
+        return next.may_fault || (next.inst.kind == Kind::add_sub_imm && i + 2 < n &&
+                                  !insts[i + 2].leader && insts[i + 2].may_fault);
+    if (d.kind != Kind::move_wide || d.op == 3) return false;
+    auto k = i + 1;
+    while (k < n && k <= i + 3 && !insts[k].leader && insts[k].inst.kind == Kind::move_wide &&
+           insts[k].inst.op == 3 && insts[k].inst.rd == d.rd)
+        ++k;
+    return k < n && !insts[k].leader && insts[k].may_fault;
+}
+
 void RegionEmitter::compute_liveness() {
     const auto n = static_cast<std::int32_t>(plan_.insts.size());
     const auto* insts = plan_.insts.data();
@@ -480,29 +501,13 @@ void RegionEmitter::compute_liveness() {
     const auto* no_check = s_.no_check.empty() ? nullptr : s_.no_check.data();
     const auto compute_obs = [&](std::int32_t i, const PlanInst& pi) -> bool {
         // Observation points: a fault (the state before the instruction),
-        // unknown family usage, an interrupt check at the block start, an
-        // ADD/SUB or UBFIZ/LSL whose result an adjacent access may fold
-        // (a fault there reports the producer's pc with the state before it).
+        // unknown family usage, an interrupt check at the block start,
+        // or a producer folded into an adjacent faulting access.
         if (pi.may_fault || pi.conservative_writes || pi.flow == Flow::interpret ||
             (pi.family < 0 && (pi.try_family || pi.inst.kind == Kind::unknown)) ||
             (pi.loop_header && options_.interrupt_checks && (!no_check || !no_check[i])))
             return true;
-        if (i + 1 < n && !insts[i + 1].leader) {
-            if (is_add_sub(pi.inst.kind) && insts[i + 1].may_fault) return true;
-            if (pi.inst.kind == Kind::bitfield &&
-                (insts[i + 1].may_fault ||
-                 (i + 2 < n && insts[i + 1].inst.kind == Kind::add_sub_imm && insts[i + 2].may_fault &&
-                  !insts[i + 2].leader)))
-                return true;
-            if (pi.inst.kind == Kind::move_wide && pi.inst.op != 3) {
-                std::int32_t k = i + 1;
-                while (k < n && k <= i + 3 && !insts[k].leader && insts[k].inst.kind == Kind::move_wide &&
-                       insts[k].inst.op == 3 && insts[k].inst.rd == pi.inst.rd)
-                    ++k;
-                if (k < n && !insts[k].leader && insts[k].may_fault) return true;
-            }
-        }
-        return false;
+        return may_fold_fault(i);
     };
     if (!back_edges) {
         for (std::int32_t i = n - 1; i >= 0; --i) {

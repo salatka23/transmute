@@ -163,12 +163,43 @@ void store_globals(x64::Assembler& a) {
     const auto& conv = translator_register_convention();
     for (unsigned g = 0; g < 32; ++g)
         if ((conv.guest_mask >> g) & 1u) a.mov(64, ptr(Gp::r15, x_disp(g)), x64::gp(static_cast<unsigned>(conv.host[g])));
+    for (unsigned v = 0; v < 32; ++v)
+        if ((conv.vector_mask >> v) & 1u) a.movups(ptr(Gp::r15, v_disp(v)), x64::xmm(static_cast<unsigned>(conv.vector_host[v])));
 }
 
 void load_globals(x64::Assembler& a) {
     const auto& conv = translator_register_convention();
     for (unsigned g = 0; g < 32; ++g)
         if ((conv.guest_mask >> g) & 1u) a.mov(64, x64::gp(static_cast<unsigned>(conv.host[g])), ptr(Gp::r15, x_disp(g)));
+    for (unsigned v = 0; v < 32; ++v)
+        if ((conv.vector_mask >> v) & 1u) a.movups(x64::xmm(static_cast<unsigned>(conv.vector_host[v])), ptr(Gp::r15, v_disp(v)));
+}
+
+// A host call with a live register convention (leaf) and one in flushed
+// state (callback or ABI thunk) must agree with the caller's BL/BLR. RDX is
+// outside the convention and survives load_globals. Always check the full
+// return PC, including after a nested callback has overwritten the slot.
+void emit_return_probe(x64::Assembler& a, Gp target, Label miss, bool live) {
+    static_assert(kRsbEntries == 256 && sizeof(RsbEntry) == 16);
+    const auto rsb = ctx_disp(offsetof(GuestContext, rsb));
+    const auto top = ptr(Gp::r15, ctx_disp(offsetof(GuestContext, rsb_top)));
+    const bool indexed = translator_register_convention().pc_indexed_returns;
+    a.test(64, target, target);   // zeroed contexts have a null host entry
+    a.jcc(Cond::z, miss);
+    if (indexed) {
+        a.mov(32, Gp::rdx, target);
+        a.and_(32, Gp::rdx, (kRsbEntries - 1) * 4);
+    } else {
+        a.movzx(32, Gp::rax, top, 8);
+        a.alu(x64::Alu::sub, 8, Gp::rax, 1);
+        a.lea(32, Gp::rdx, ptr(Gp::rax, Gp::rax, 1));
+    }
+    const unsigned scale = indexed ? 4 : 8;
+    a.cmp(64, target, ptr(Gp::r15, Gp::rdx, scale, rsb));
+    a.jcc(Cond::ne, miss);
+    if (!indexed) a.mov(32, top, Gp::rax);
+    if (!live) load_globals(a);
+    a.jmp(ptr(Gp::r15, Gp::rdx, scale, rsb + 8));
 }
 
 void generate_stubs() {
@@ -359,14 +390,14 @@ void generate_stubs() {
         a.jmp(dispatch_exit);
     }
 
-    // ---- host_return: flushed-state RSB hit (abi thunks), rdx = slot ---------
-    std::size_t host_return_offset = 0;
-    if (globals) {
-        a.align(16);
-        host_return_offset = a.size();
-        load_globals(a);
-        a.jmp(ptr(Gp::r15, Gp::rdx, 1, ctx_disp(offsetof(GuestContext, rsb)) + 8));
-    }
+    // ---- host_return: flushed-state thunks and callbacks, rbx = x30 ---------
+    a.align(16);
+    const auto host_return_offset = a.size();
+    const auto return_miss = a.new_label();
+    emit_return_probe(a, Gp::rbx, return_miss, false);
+    a.bind(return_miss);
+    a.mov(64, ptr(Gp::r15, kPc), Gp::rbx);
+    a.jmp(indirect);
 
     // ---- dispatch_exit -----------------------------------------------------
     a.align(16);
@@ -497,7 +528,7 @@ void generate_stubs() {
     g_stubs.indirect = base + indirect_offset;
     g_stubs.indirect_live = base + indirect_live_offset;
     g_stubs.dispatch_exit_live = base + exit_live_offset;
-    g_stubs.host_return = globals ? base + host_return_offset : nullptr;
+    g_stubs.host_return = base + host_return_offset;
     g_stubs.link = base + link_offset;
     g_stubs.rsb_push = base + rsb_push_offset;
     g_stubs.table_shadow_miss = base + shadow_miss_offset;

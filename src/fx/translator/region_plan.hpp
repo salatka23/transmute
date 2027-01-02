@@ -175,6 +175,8 @@ struct Plan {
     std::int8_t vpin_host[32]{};      // host xmm id (6..15) or -1
     std::uint32_t vpinned{};          // guest vector register mask
     std::uint32_t vpin_hosts{};       // host xmm mask used by vector pins
+    std::uint32_t vglobals{};         // as globals, for the convention's vector registers
+    std::uint32_t vevicted{};         // as evicted
     bool reg_cache{true};             // block-local register cache for unpinned registers
     bool fcmp_fusion{true};           // FCMP hands raw (u)comis EFLAGS to its consumers
     bool rbit_fusion{true};           // RBIT feeding only CLZ -> TZCNT

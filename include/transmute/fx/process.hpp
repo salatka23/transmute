@@ -133,8 +133,11 @@ void register_host_leaf(std::uint64_t guest_pc, HostLeaf leaf, HostCallback call
 // The same with `leaf_data` passed to the leaf (its second argument).
 using HostLeafWithData = bool (FX_GENERATED_ABI*)(GuestContext& ctx, void* leaf_data);
 void register_host_leaf(std::uint64_t guest_pc, HostLeafWithData leaf, void* leaf_data, HostCallback callback, void* user);
-// (additive) Same as register_host_leaf for pure register/FP leaves that do not
-// read guest sp (x[31]), skipping the sp context store on entry.
+// Only x0..x9 and guest memory. No stack pointer or vector handoff.
+void register_host_gpr_leaf(std::uint64_t guest_pc, HostLeaf leaf, HostCallback callback, void* user);
+// As register_host_leaf for pure register/FP leaves. The entry also makes
+// v0..v7 available in ctx and reloads vector results on success. A leaf
+// cannot read guest sp (x[31]) or change MXCSR, FPCR or FPSR.
 void register_host_fp_leaf(std::uint64_t guest_pc, HostLeaf leaf, HostCallback callback, void* user);
 // (additive) Pure inline x64 fast path for Darwin ___chkstk_darwin: verifies
 // [sp - (uint32_t)x9, sp) lies within [ctx.guest_stack_limit, ctx.guest_stack_base]

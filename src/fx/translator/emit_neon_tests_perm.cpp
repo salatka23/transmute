@@ -77,6 +77,20 @@ FX_TEST(neon_permute) {
     print_stats("after permute");
 }
 
+FX_TEST(neon_trn_duplicate_lanes) {
+    auto ctx = special_context(203, 2);
+    ctx.v[1][0] = 0xff80000100000000ull;
+    ctx.v[1][1] = 0x7f80000080000000ull;
+    for (unsigned d : {0u, 1u}) for (unsigned side : {0u, 1u}) {
+        const auto word = 0x4e812820u | (side << 14) | d;   // TRN1/2 Vd.4S, V1.4S, V1.4S
+        FX_REQUIRE(check(emit_neon, ctx, word, "TRN identical sources") == Outcome::ok);
+        for (const int level : levels()) {
+            const auto code = emit_bytes(emit_neon, word, level, true);
+            FX_REQUIRE(code.size() == 4 && code[2] == (side ? 0x16 : 0x12));
+        }
+    }
+}
+
 FX_TEST(neon_d_permute_aliases_and_high_bytes) {
     // Poison the high bytes differently for both inputs. Cover every alias
     // of the two sources and the destination, including in-place rotations.

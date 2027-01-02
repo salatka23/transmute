@@ -181,7 +181,9 @@ constexpr Inst make_template(unsigned top11) {
             d.kind = Kind::test_branch;
             d.sf = sf;
             d.op = static_cast<std::uint8_t>(bits(w, 24, 24));
-            d.amount = static_cast<std::uint8_t>((bits(w, 31, 31) << 5) | (bits(w, 23, 21) << 2));
+            // TBZ/TBNZ share all five low bit-number bits. Extract them
+            // together below instead of replicating each template eight times.
+            d.amount = sf ? 32u : 0u;
             d.imm = pack_slow(SlowCls::test_branch);
             return d;
         }
@@ -336,8 +338,18 @@ constexpr CompactDecodeTable make_compact_table() {
     return t;
 }
 
-constexpr CompactDecodeTable kDecodeTable = make_compact_table();
-static_assert(kDecodeTable.count <= 256);
+// Keep the spare slots of the compile-time interning table out of .rdata.
+constexpr auto kDecodeTable = [] {
+    constexpr auto table = make_compact_table();
+    static_assert(table.count <= 256);
+    struct Table {
+        std::array<std::uint8_t, 2048> index;
+        std::array<Inst, table.count> tpls;
+    };
+    Table compact{table.index, {}};
+    for (unsigned i = 0; i < table.count; ++i) compact.tpls[i] = table.tpls[i];
+    return compact;
+}();
 
 // Replication multipliers for 64-bit element widths 2^len (len = 1..6).
 constexpr std::uint64_t kBitMaskRep[7] = {
@@ -437,7 +449,7 @@ bool decode_slow(SlowCls cls, const Inst& tpl, std::uint32_t w, std::uint64_t pc
         out = tpl;
         out.word = w;
         out.rd = static_cast<std::uint8_t>(w & 31u);
-        out.amount = static_cast<std::uint8_t>(tpl.amount | ((w >> 19) & 3u));
+        out.amount = static_cast<std::uint8_t>(tpl.amount | ((w >> 19) & 31u));
         out.imm = static_cast<std::int64_t>(pc + (static_cast<std::uint64_t>(sext((w >> 5) & 0x3fffu, 14)) << 2));
         return true;
     case SlowCls::bitfield: {

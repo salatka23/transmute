@@ -39,7 +39,6 @@ struct Module {
     std::string name_utf8;            // file name, original case
     std::wstring key;                 // lower-case file name
     std::wstring path_key;            // lower-case full path
-    std::wstring directory;           // directory of the file (no trailing separator)
     int refcount = 0;
     bool pinned = false;              // EXE and its static closure
     bool is_exe = false;
@@ -69,7 +68,8 @@ struct ThreadRecord {
 struct ModuleTable {
     struct Entry {
         std::uint64_t base;
-        std::uint64_t end;
+        // The module outlives every snapshot. Read its immutable size
+        // only for the final candidate, keeping the search keys compact.
         const GuestModule* module;
     };
     std::vector<Entry> entries;       // sorted by base
@@ -95,7 +95,6 @@ struct LoadTransaction {
 struct Dependency {
     Module* guest = nullptr;
     HMODULE host = nullptr;
-    std::string host_name;            // host module file name (UTF-8) for bind_host_function
 };
 
 // The loader lock (recursive). Guest DllMain / TLS callbacks run under it.
@@ -147,7 +146,6 @@ struct State {
     std::vector<std::unique_ptr<GuestModule>> external;
     std::vector<std::unique_ptr<GuestModule>> external_retired;
     std::vector<Module*> init_order;                   // PROCESS_ATTACH completion order
-    std::atomic<const ModuleTable*> table{nullptr};
     std::vector<std::unique_ptr<const ModuleTable>> retired_tables;
     Module* exe = nullptr;
 

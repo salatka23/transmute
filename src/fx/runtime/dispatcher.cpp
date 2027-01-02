@@ -345,10 +345,12 @@ void restore_state(GuestContext& ctx, const SavedState& s) {
 }
 
 void push_return_to_host(GuestContext& ctx) {
-    auto& entry = ctx.rsb[ctx.rsb_top % kRsbEntries];
+    const auto slot = translator_register_convention().pc_indexed_returns
+                          ? (kReturnToHostPc >> 2) & (kRsbEntries - 1)
+                          : ctx.rsb_top++ % kRsbEntries;
+    auto& entry = ctx.rsb[slot];
     entry.guest_return = kReturnToHostPc;
     entry.host_entry = g_stubs.return_to_host;
-    ++ctx.rsb_top;
 }
 
 // New calls return to kReturnToHostPc. A resumed guest already has an LR

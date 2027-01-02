@@ -31,14 +31,21 @@ void cvtt(FpEmit& e, bool dbl, Gp g, Xmm x, unsigned bits) {
 // allocated. Clobbers EFLAGS (the caller has called clobber_host_flags()).
 // When EmitContext::can_defer_cold() is available, the rare NaN/overflow
 // fixup is emitted out-of-line in the cold section so the hot path is 3-4 insns.
-void cvtt_scalar(FpEmit& e, bool dbl, Xmm x, Gp g, unsigned ibits, bool uns, Gp gt, Xmm tc) {
+void cvtt_scalar(FpEmit& e, bool dbl, Opnd src, Gp g, unsigned ibits, bool uns, Gp gt, Xmm tc) {
     auto& a = e.as;
+    const Xmm x = src.is_mem ? tc : src.reg;
     const Label done = a.new_label();
     const bool defer = e.ctx.can_defer_cold();
     const bool avx = e.avx();
     x64::Assembler* as = &a;
     if (!uns) {
-        cvtt(e, dbl, g, x, ibits);
+        // A deferred signed conversion can read the context slot directly.
+        // Only the exceptional result needs the source in an XMM.
+        if (src.is_mem) {
+            a.vex_rm({static_cast<std::uint8_t>(dbl ? 3 : 2), 1, 0x2c, ibits == 64}, false, x64::id(g), 0, src.mem);
+        } else {
+            cvtt(e, dbl, g, x, ibits);
+        }
         // x64 returns the "integer indefinite" (INT_MIN) for NaN and overflow.
         if (defer) {
             const Label cold = a.new_label();
@@ -50,8 +57,9 @@ void cvtt_scalar(FpEmit& e, bool dbl, Xmm x, Gp g, unsigned ibits, bool uns, Gp 
                 a.jcc(Cond::o, cold);
             }
             a.bind(done);
-            e.ctx.defer_cold([as, avx, dbl, x, g, ibits, gt, cold, done] {
+            e.ctx.defer_cold([as, avx, dbl, x, g, ibits, gt, cold, done, src] {
                 as->bind(cold);
+                if (src.is_mem) as->vex_rm(vex_of(dbl ? op::movsd : op::movss), false, x64::id(x), 0, src.mem);
                 if (dbl) {
                     if (avx) as->vex_rr(VexOp{1, 1, 0x7e, true}, false, x64::id(x), 0, x64::id(gt));
                     else as->movq(gt, x);
@@ -211,10 +219,16 @@ Xmm prepare_f2i(FpEmit& e, const Inst& in, Shape s, Xmm x, const Xmm (&T)[4]) {
 bool f2i_scalar(FpEmit& e, const Inst& in) {
     auto& a = e.as;
     Shape s = in.sh;
-    Xmm x = e.vec(in.rn);
-    // FCVTZS W/X, S/D needs only the source XMM, even in the cold fixup.
+    // FCVTZS W/X, S/D writes no vector state, so the slot remains current
+    // through the cold fixup. Reserve its scratch before branching.
+    const bool direct = in.gpr && !in.is_unsigned && !in.fbits && in.rnd == Rnd::z && s.es != 16;
+    Opnd src = direct && e.avx() && e.ctx.can_defer_cold() && fp_on(fp_no_slot) ?
+               e.src(in.rn) : Opnd::of(e.vec(in.rn));
     Xmm T[4]{};
-    if (!in.gpr || in.is_unsigned || in.fbits || in.rnd != Rnd::z || s.es == 16) {
+    if (src.is_mem) {
+        T[0] = e.tmp();
+    } else if (!direct) {
+        Xmm x = src.reg;
         for (auto& t : T) t = e.tmp();
         e.const_gpr();   // before internal labels
         if (s.es == 16) {
@@ -222,7 +236,7 @@ bool f2i_scalar(FpEmit& e, const Inst& in) {
             x = T[3];
             s.es = 32;
         }
-        x = prepare_f2i(e, in, s, x, T);
+        src = Opnd::of(prepare_f2i(e, in, s, x, T));
     }
     const unsigned ibits = in.gpr ? in.ibits : (in.sh.es == 16 ? 32 : in.sh.es);
     const Gp gt = e.gtmp();
@@ -235,7 +249,7 @@ bool f2i_scalar(FpEmit& e, const Inst& in) {
         d = e.dest(in.rd);
     }
     e.ctx.clobber_host_flags();
-    cvtt_scalar(e, s.dbl(), x, g, ibits, in.is_unsigned, gt, T[0]);
+    cvtt_scalar(e, s.dbl(), src, g, ibits, in.is_unsigned, gt, T[0]);
     if (in.gpr) return true;
     if (in.sh.es == 16) {   // saturate to 16 bits
         if (in.is_unsigned) {
@@ -386,8 +400,8 @@ bool f2i_vector(FpEmit& e, const Inst& in) {
         const Gp g0 = e.gtmp(), g1 = e.gtmp(), gt = e.gtmp();
         const Xmm d = e.dest(in.rd);
         e.ctx.clobber_host_flags();
-        cvtt_scalar(e, true, x, g0, 64, in.is_unsigned, gt, T[0]);
-        cvtt_scalar(e, true, hi, g1, 64, in.is_unsigned, gt, T[0]);
+        cvtt_scalar(e, true, Opnd::of(x), g0, 64, in.is_unsigned, gt, T[0]);
+        cvtt_scalar(e, true, Opnd::of(hi), g1, 64, in.is_unsigned, gt, T[0]);
         e.movq(d, g0);
         if (e.avx()) {
             e.as.vex_rr(VexOp{1, 3, 0x22, true}, false, x64::id(d), x64::id(d), x64::id(g1));

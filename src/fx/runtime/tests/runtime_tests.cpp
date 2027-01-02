@@ -58,8 +58,8 @@ FX_TEST(arena_has_unwind_info) {
 FX_TEST(lookup_table_install_probe_alias_remove) {
     init();
     const std::uint64_t pc = 0x0000'0123'4560'0000ULL;
-    const void* a = rt::make_trampoline(&host_add3);
-    const void* b = rt::make_trampoline(&host_add3);
+    const void* a = rt::make_trampoline(reinterpret_cast<const void*>(&host_add3));
+    const void* b = rt::make_trampoline(reinterpret_cast<const void*>(&host_add3));
     rt::lookup_install(pc, a);
     FX_CHECK(rt::lookup_probe(pc) == a);
     FX_CHECK(rt::lookup_probe(pc + 2) == nullptr);       // misaligned never hits
@@ -79,6 +79,24 @@ FX_TEST(lookup_table_install_probe_alias_remove) {
     FX_CHECK(rt::lookup_probe(0x8000'0000'0000'0000ULL) == nullptr);
 }
 
+FX_TEST(fast_lookup_fresh_thread_has_no_matching_key) {
+    init();
+    bool valid = true;
+    std::thread worker([&] {
+        const auto* slots = ensure_thread_context().fast_lookup;
+        if (!slots) { valid = false; return; }
+        for (std::size_t i = 0; i < kFastLookupSlots; ++i) {
+            const auto key = slots[2 * i];
+            if (key != (i == 0 ? fast_lookup_empty(0) : 0) || fast_lookup_index(key) == i) {
+                valid = false;
+                break;
+            }
+        }
+    });
+    worker.join();
+    FX_CHECK(valid);
+}
+
 FX_TEST(fast_lookup_populate_and_scrub) {
     init();
     GuestContext& ctx = ensure_thread_context();
@@ -91,7 +109,7 @@ FX_TEST(fast_lookup_populate_and_scrub) {
     }
     const std::uint64_t pc = 0x0000'0123'4567'8900ULL;
     const std::size_t fi = fast_lookup_index(pc);
-    FX_CHECK_EQ(ctx.fast_lookup[2 * fi], fast_lookup_empty(fi));
+    FX_CHECK_EQ(ctx.fast_lookup[2 * fi], 0u);
     rt::lookup_install(pc, rt::g_stubs.return_to_host);
     ctx.pc = pc;
     ctx.exit_reason = 0;

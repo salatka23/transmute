@@ -126,7 +126,11 @@ void guest_binary(FpEmit& e, const Inst& in, SseOp o, bool commutative, int imm,
     // The ordered signalling greater predicates can also exchange their
     // operands. Keep a slot on the right or a zero-extended scalar on the left.
     const bool reverse_cmp = in.k == K::fcmgt || in.k == K::fcmge;
-    const bool swap = (commutative || reverse_cmp) && e.avx() && cost(m, mg) < cost(n, ng);
+    // Equal-cost compares can put the low XMM in ModRM.r/m for VEX2.
+    // Preserve the established NaN payload order for arithmetic.
+    const bool shorter_cmp = imm >= 0 && !n.is_mem && !m.is_mem && x64::id(n.reg) < 8 && x64::id(m.reg) >= 8;
+    const bool swap = (commutative || reverse_cmp) && e.avx() &&
+                      (cost(m, mg) < cost(n, ng) || (shorter_cmp && cost(m, mg) == cost(n, ng)));
     if (swap && reverse_cmp) imm = in.k == K::fcmgt ? pred_lt : pred_le;
     const Opnd& a = swap ? m : n;
     const Opnd& b = swap ? n : m;
@@ -137,11 +141,12 @@ void guest_binary(FpEmit& e, const Inst& in, SseOp o, bool commutative, int imm,
     const bool zero = w == 128 || vec_zero || (e.avx() && zero_first(a, swap ? mg : ng));
     const Xmm ar = load_opnd(e, a, s);
     const Xmm d = e.dest(in.rd);
-    // VSUBSS/SD takes its upper bits from the minuend. Clear those bits
-    // before waiting for a scalar subtrahend (often a load) when the output
-    // can hold the cleaned input without destroying the other operand.
+    // VSUBSS/SD takes its upper bits from the minuend. Clean it in the
+    // destination if that preserves the other operand. For a known scalar
+    // subtrahend VMOVSS can copy its zero upper lanes without an immediate.
     if (e.avx() && s.scalar && in.k == K::fsub && !zero && (b.is_mem || d != b.reg)) {
         if (s.dbl()) e.movq(d, ar);
+        else if (!b.is_mem && zero_first(b, mg)) e.op(op::movss, d, b.reg, ar);
         else e.ins0(d, ar);
         e.op(o, d, d, b);
         return;

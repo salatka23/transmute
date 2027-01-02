@@ -56,6 +56,11 @@ std::uint64_t translator_family_fingerprint() {
         for (unsigned b = 0; b < 32; b += 8) mix(static_cast<unsigned char>(conv.guest_mask >> b));
         for (unsigned g = 0; g < 32; ++g)
             if ((conv.guest_mask >> g) & 1u) mix(static_cast<unsigned char>(conv.host[g]));
+        for (unsigned v = 0; v < 32; ++v)
+            if ((conv.vector_mask >> v) & 1u) {
+                mix(static_cast<unsigned char>(0x80u | v));
+                mix(static_cast<unsigned char>(conv.vector_host[v]));
+            }
     }
     if (const auto layout = core::codegen_layout_bits(); layout != 0) {
         mix(0xfc);   // code layout knobs (all 32 bits)
@@ -2613,6 +2618,17 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     const auto& conv = translator_register_convention();
     plan.globals = 0;
     plan.evicted = conv.guest_mask;   // without pins: every convention register lives in the context
+    plan.vglobals = 0;
+    plan.vevicted = conv.vector_mask;
+    if (!overrides.no_pins && overrides.vector_pin_limit != 0 && n > 0) {
+        plan.vglobals = plan.vpinned = conv.vector_mask;
+        plan.vevicted = 0;
+        for (auto m = conv.vector_mask; m; m &= m - 1) {
+            const auto v = static_cast<unsigned>(std::countr_zero(m));
+            plan.vpin_host[v] = conv.vector_host[v];
+            plan.vpin_hosts |= 1u << static_cast<unsigned>(conv.vector_host[v]);
+        }
+    }
     if (fast_tier0 && !overrides.no_pins && n > 0) {
         // Fast Tier-0: keep the cross-region convention registers pinned in
         // their convention hosts with zero entry/exit pin spills, plus up to
@@ -3175,7 +3191,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         const bool vpressure = std::popcount(vused) > 12;
         const bool integer_fast_path =
             has_loops && has_fast_exit && plan.entries.size() > 2 && loop_free_count > 16 && vfast_used == 0;
-        for (unsigned k = 0, used_v = 0; k < 32 && used_v < vlimit; ++k) {
+        // The convention's vectors are pinned already and count towards the limit.
+        unsigned vhost = 15;   // xmm15 downwards, around the convention's hosts
+        for (unsigned k = 0, used_v = static_cast<unsigned>(std::popcount(plan.vpinned)); k < 32 && used_v < vlimit; ++k) {
             const auto r = vorder[k];
             if (vbenefit[r] < kPinScale) break;
             // Pure integer fast paths (e.g. V8 Call builtins with a cold SIMD
@@ -3185,9 +3203,11 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             // basic block) waste entry loads and exit stores when the block-local
             // vector cache already has ample free XMMs.
             if (!vpressure && !((vexposed >> r) & 1u)) continue;
+            if ((plan.vpinned >> r) & 1u) continue;
+            while ((plan.vpin_hosts >> vhost) & 1u) --vhost;
             plan.vpinned |= 1u << r;
-            plan.vpin_host[r] = static_cast<std::int8_t>(15 - used_v);   // xmm15 downwards
-            plan.vpin_hosts |= 1u << (15 - used_v);
+            plan.vpin_host[r] = static_cast<std::int8_t>(vhost);
+            plan.vpin_hosts |= 1u << vhost;
             ++used_v;
         }
     }

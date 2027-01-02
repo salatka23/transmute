@@ -414,6 +414,21 @@ void emit_register_shift(EmitContext& ctx, unsigned size, unsigned lanes, RegShi
     const Xmm d = ctx.write_vec(rd);
     const unsigned esize = 8u << size;
     const bool q = scalar || lanes * esize == 128;
+    if (v.avx2 && size >= 2 && kind.is_unsigned && !kind.saturating && !kind.rounding && neon_on(neon_old_shl)) {
+        // USHL uses only the low byte of each count. Negate that byte modulo
+        // 256: for a nonzero count at least one of c and -c is >= 128, so
+        // that variable shift contributes zero. At zero both give x, and
+        // at -128 both give zero. No sign extension or lane selection.
+        const Xmm l = v.temp(), r = v.temp();
+        const Mem mask = v.k(splat(size, 0xff));   // -1 in the count bytes, 0 elsewhere
+        v.op(op::pand, l, m, mask);
+        v.op(op::psignb, r, m, mask);
+        v.vex3(size == 2 ? vop::vpsllvd : vop::vpsllvq, l, x, l);
+        v.vex3(size == 2 ? vop::vpsrlvd : vop::vpsrlvq, r, x, r);
+        v.por(d, l, r);
+        v.finish(d, !scalar && q);
+        return;
+    }
     if (v.avx2 && size == 2 && !kind.saturating && !kind.rounding) {
         // USHL/SSHL on 32-bit lanes: variable shifts saturate their counts, so
         // USHL = (x << s) | (x >> -s); SSHL selects by the sign of s.
@@ -436,10 +451,10 @@ void emit_register_shift(EmitContext& ctx, unsigned size, unsigned lanes, RegShi
         return;
     }
     if (v.avx2 && size == 3 && !kind.saturating && !kind.rounding && neon_on(neon_old_shl)) {
-        // USHL/SSHL on 64-bit lanes. s = the signed count bytes (pshufb
+        // SSHL on 64-bit lanes. s = the signed count bytes (pshufb
         // gathers bytes 0 and 8, pmovsxbq widens them). vpsllvq/vpsrlvq give
         // 0 for counts >= 64, negative counts included (they read as huge):
-        // USHL = (x << s) | (x >>u -s); SSHL takes ((x ^ sx) >>u -s) ^ sx
+        // SSHL takes ((x ^ sx) >>u -s) ^ sx
         // (sx = sign fill of x; a count >= 64 leaves sx) where s < 0.
         static const Const128 kCountBytes =
             bytes_const({0, 8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80});
@@ -449,18 +464,12 @@ void emit_register_shift(EmitContext& ctx, unsigned size, unsigned lanes, RegShi
         v.zero(z);
         v.op(op::psubq, r, z, s);
         const Xmm out = scalar ? z : d;
-        if (kind.is_unsigned) {
-            v.vex3(vop::vpsllvq, l, x, s);
-            v.vex3(vop::vpsrlvq, r, x, r);
-            v.por(out, l, r);
-        } else {
-            v.op(op::pcmpgtq, z, z, x);           // sx
-            v.pxor(l, x, z);
-            v.vex3(vop::vpsrlvq, l, l, r);
-            v.pxor(r, l, z);                      // right result
-            v.vex3(vop::vpsllvq, l, x, s);        // left result
-            v.blendv_lane(3, out, l, r, s);
-        }
+        v.op(op::pcmpgtq, z, z, x);           // sx
+        v.pxor(l, x, z);
+        v.vex3(vop::vpsrlvq, l, l, r);
+        v.pxor(r, l, z);                      // right result
+        v.vex3(vop::vpsllvq, l, x, s);        // left result
+        v.blendv_lane(3, out, l, r, s);
         if (scalar) v.keep_element0(3, d, out);
         return;
     }

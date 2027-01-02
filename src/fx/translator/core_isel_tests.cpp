@@ -318,9 +318,10 @@ LONG CALLBACK fold_fault_handler(EXCEPTION_POINTERS* info) {
 // interpreter run from the start.
 void check_fold_fault(const std::vector<std::uint32_t>& prog, unsigned fault_word, const char* label,
                       bool folded = true, unsigned x9_offset = 0, unsigned protect_from = 0, unsigned prior_visits = 0,
-                      int fault_offset = -1) {
+                      int fault_offset = -1, std::uint8_t* adr_page = nullptr) {
     auto& r = runner();
-    auto* page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    auto* page = adr_page ? adr_page : static_cast<std::uint8_t*>(
+        VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     FX_REQUIRE(page);
     for (unsigned k = 0; k < 8192; ++k) page[k] = static_cast<std::uint8_t>(k * 37 + 11);
     DWORD old = 0;
@@ -347,11 +348,14 @@ void check_fold_fault(const std::vector<std::uint32_t>& prog, unsigned fault_wor
     ctx.pc = r.program_base();
     r.machine.enter(ctx, host);
     RemoveVectoredExceptionHandler(handler);
+    VirtualProtect(page + protect_from, 8192 - protect_from, old, &old);
     if (!g_ff.hit) {
         testing::report_failure(__FILE__, __LINE__, std::string(label) + ": no access fault" + hex_words(prog));
-        VirtualFree(page, 0, MEM_RELEASE);
+        if (!adr_page) VirtualFree(page, 0, MEM_RELEASE);
         return;
     }
+    // Snapshot retired stores before replaying any instructions on the oracle.
+    std::vector<std::uint8_t> fault_page(page, page + 8192);
     if (fault_offset >= 0) FX_CHECK_EQ(g_ff.address, reinterpret_cast<std::uintptr_t>(page + fault_offset));
     const bool fold = folded && core::isel_on(core::isel_no_fold);
     auto expected_word = fold ? fault_word : fault_word + 1;
@@ -399,7 +403,7 @@ void check_fold_fault(const std::vector<std::uint32_t>& prog, unsigned fault_wor
 
     // Resume at the reported pc with the page readable: same result as the
     // reference from the start.
-    VirtualProtect(page + protect_from, 8192 - protect_from, PAGE_READWRITE, &old);
+    for (unsigned k = 0; k < 8192; ++k) page[k] = static_cast<std::uint8_t>(k * 37 + 11);
     auto expect = initial;
     expect.pc = r.program_base();
     const auto stop = r.program_base() + prog.size() * 4;
@@ -408,14 +412,14 @@ void check_fold_fault(const std::vector<std::uint32_t>& prog, unsigned fault_wor
         FX_REQUIRE(testing::oracle_step(expect, word));
     }
     std::vector<std::uint8_t> expect_page(page, page + 8192);
-    for (unsigned k = 0; k < 8192; ++k) page[k] = static_cast<std::uint8_t>(k * 37 + 11);
+    std::memcpy(page, fault_page.data(), fault_page.size());
     r.machine.reset();
     const auto res = r.machine.run(state, code, kReturnToHostPc);
     FX_CHECK(res.ok && res.reason == ExitReason::brk && res.arg == 0xdead);
     expect.pc = state.pc;
     testing::compare_contexts(expect, state, label);
     FX_CHECK(std::memcmp(expect_page.data(), page, 8192) == 0);
-    VirtualFree(page, 0, MEM_RELEASE);
+    if (!adr_page) VirtualFree(page, 0, MEM_RELEASE);
 }
 } // namespace
 
@@ -4881,4 +4885,390 @@ FX_TEST(core_fx14_4_direct_ctx_and_fusions) {
              di.imm == static_cast<std::int64_t>(0xffffffff00000000ULL));
     FX_CHECK(!core::decode(logic_imm(false, 0, 1, 0, 7, 5, 6), 0x1000, di));      // invalid: sf=0 with N=1
     FX_CHECK(!core::decode(logic_imm(true, 0, 1, 0, 63, 5, 6), 0x1000, di));      // invalid: all-ones mask
+}
+
+// The high bit of the bit number comes from sf, the other five from
+// bits 23:19. The low immediate still has to sign-extend independently.
+FX_TEST(isel_test_branch_shared_templates) {
+    for (unsigned bit = 0; bit < 64; ++bit) {
+        for (const bool nz : {false, true}) {
+            for (const int offset : {-8192, -1, 0, 8191}) {
+                core::Inst d;
+                const auto w = a64::tbz(nz, bit, offset, 23);
+                FX_REQUIRE(core::decode(w, 0x10000, d));
+                FX_CHECK(d.kind == core::Kind::test_branch && d.rd == 23 && d.word == w);
+                FX_CHECK(d.sf == (bit >= 32) && d.op == static_cast<unsigned>(nz) && d.amount == bit);
+                FX_CHECK(d.imm == 0x10000 + 4 * offset);
+            }
+        }
+    }
+}
+
+FX_TEST(isel_scalar_mask_flags_and_carry) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved = r.machine.options;
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        for (unsigned i = 0; i < 32; ++i) {
+            auto ctx = r.context(0x15a00 + i);
+            ctx.x[16] = (i & 1) ? 0x80000080u : 0x7fffff7fu;
+            ctx.x[17] = (i & 2) ? ~0ULL : 1;
+            const auto kill_flags = add_imm(true, true, true, 31, 0, 1);
+            // Defer a TST past a flag-free ADD to a sign-sensitive branch
+            // whose *outgoing* flags are dead. SF of a byte TEST is wrong.
+            FX_CHECK(r.run({logic_imm(false, 3, 0, 25, 0, 16, 31), add_imm(true, false, false, 1, 1, 1),
+                            bcond(4, 2), add_imm(true, false, false, 2, 2, 1), kill_flags},
+                           ctx, "deferred bit 7 TST before MI"));
+            // A word ALU can compute the X value, but cannot forward SF from
+            // bit 31 into TST Xd,Xd. Observe both NZCV and the condition.
+            FX_CHECK(r.run({add_imm(false, false, false, 8, 16, 0),
+                            logic_imm(true, 1 + (i & 1), 1, 0, 2, 8, 8),
+                            logic_shift(true, 3, 0, false, 8, 0, 8, 31),
+                            csel(true, true, 31, 4, 0, 31, 7)},
+                           ctx, "zero-extended logic and full-width TST"));
+            // Exercise every CCMP immediate NZCV with the condition true
+            // and false. CSETM has to leave carry intact for the ADC/SBC.
+            ctx.nzcv = (i & 16) ? 0x40000000u : 0u;
+            FX_CHECK(r.run({ccmp(true, (i & 1) != 0, true, 2, 0, 17, i & 15),
+                            csel(true, true, 31, 1, 0, 31, 15),
+                            adc(true, (i & 2) != 0, true, 31, 23, 23),
+                            adc(true, (i & 4) != 0, false, 16, 24, 24)},
+                           ctx, "conditional flags and carry chain"));
+            for (const unsigned cond : {2u, 3u}) {
+                const auto carry = add_imm(true, (i & 1) != 0, true, 31, 17, 1);
+                FX_CHECK(r.run({carry, csel(true, true, 31, cond, 0, 31, 8), kill_flags,
+                                carry, csel(false, false, 16, cond, 1, 16, 16), kill_flags},
+                               ctx, "CSETM and CINC with dead carry"));
+            }
+        }
+    }
+    r.machine.options = saved;
+}
+
+FX_TEST(isel_widening_multiply_aliases) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved = r.machine.options;
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        for (const unsigned op : {0u, 1u, 5u}) {
+            for (const bool sub : {false, true}) {
+                for (const unsigned rd : {8u, 12u, 19u, 21u}) {
+                    for (unsigned i = 0; i < 8; ++i) {
+                        auto ctx = r.context(0x15b00 + i);
+                        ctx.x[8] = 0xffffffff80000001ULL;
+                        ctx.x[12] = 0x01234567ffffffffULL;
+                        std::vector<std::uint32_t> w;
+                        if (i & 1) w.push_back(bitfield(true, op == 1 ? 0 : 2, 0, 31, 8, 8));
+                        if (i & 2) w.push_back(movw(true, 2, 0, 43, 12));
+                        w.push_back(add_imm(true, true, true, 31, 19, 1));
+                        w.push_back(dp3(true, op, sub, 12, 19, 8, rd));
+                        if (i & 4) w.push_back(csel(true, false, 19, 2, 0, 21, 22));
+                        else w.push_back(add_imm(true, true, true, 31, rd, 1));
+                        FX_CHECK(r.run(w, ctx, "multiply destination alias" + hex_words(w)));
+                    }
+                }
+            }
+        }
+    }
+    r.machine.options = saved;
+}
+
+FX_TEST(isel_folded_adr_and_load_faults) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved = r.machine.options;
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        const auto cmp = add_imm(true, true, true, 31, 2, 128);
+        const auto kill = movw(true, 2, 0, 7, 8);
+        // LDRSB/SH W writes a zero-extended 32-bit result to X. A negative
+        // narrow source is positive when a following CMP reads X.
+        for (const unsigned size : {0u, 1u}) {
+            auto ctx = r.context(0x15d00 + size);
+            ctx.x[16] = r.data_base();
+            std::memset(reinterpret_cast<void*>(ctx.x[16]), 0xff, 2);
+            FX_CHECK(r.run({ldst_uimm(size, 3, 0, 16, 8), add_imm(true, true, true, 31, 8, 1),
+                            csel(true, false, 1, 11, 0, 0, 3), kill, cmp},
+                           ctx, "signed W load before X compare"));
+        }
+        // Straddle the guard page. AND must not narrow the eight-byte read.
+        check_fold_fault({cmp, ldst_uimm(3, 1, 0, 9, 8), logic_imm(true, 0, 1, 0, 7, 8, 19), kill,
+                          csel(true, false, 1, 2, 0, 0, 3)},
+                         0, "wide load and byte mask", false, 4092, 4096, 0, 4096);
+        check_fold_fault({cmp, ldst_uimm(3, 1, 0, 9, 8), add_shift(true, true, false, 0, 1, 0, 8, 19), kill,
+                          csel(true, false, 1, 2, 0, 0, 3)},
+                         0, "load minus register with live NZCV", false, 0, 0, 0, 0);
+        // The second store must report its own PC, after the first has retired.
+        check_fold_fault({ldst_uimm(3, 0, 0, 9, 31), ldst_uimm(3, 0, 1, 9, 31)},
+                         0, "second zero store", false, 4088, 4096, 0, 4096);
+        // Place the faulting data at a fixed page delta from our ADRP.
+        auto* page = reinterpret_cast<std::uint8_t*>((r.program_base() & ~0xfffULL) + 0x8000);
+        check_fold_fault({adr(true, 8, 8), add_imm(true, false, false, 8, 8, 0x100), ldst_uimm(3, 1, 32, 8, 8)},
+                         0, "ADRP ADD load into base", true, 0, 0, 0, 0x200, page);
+        // NZCV is dead after the store, but it is still visible to a fault
+        // handler. A scratch zero made with XOR would corrupt that snapshot.
+        const auto overwrite_flags = add_imm(true, true, true, 31, 1, 128);
+        check_fold_fault({cmp, ldst_uimm(3, 0, 0, 9, 31), ldst_uimm(3, 0, 1, 9, 31), overwrite_flags},
+                         1, "zero run before flag overwrite", false, 4088, 4096, 0, 4096);
+        check_fold_fault({cmp, adr(true, 8, 8), add_imm(true, false, false, 8, 8, 0x100),
+                          ldst_uimm(3, 0, 32, 8, 31), kill, overwrite_flags},
+                         1, "folded zero store with dead NZCV", true, 0, 0, 0, 0x200, page);
+        check_fold_fault({cmp, adr(true, 8, 8), add_imm(true, false, false, 8, 8, 0x100),
+                          ldst_uimm(3, 1, 32, 8, 8), add_shift(true, false, false, 0, 1, 0, 8, 19), kill},
+                         1, "folded load and add with live NZCV", true, 0, 0, 0, 0x200, page);
+        // After folding ADRP + ADD + STR, x8 need not contain the ADD result.
+        // A later ADRP must use a real base. Observe the reloaded value and
+        // the newly materialized address, with and without a live literal base.
+        const std::vector<std::uint32_t> w = {
+            adr(true, 2, 8), add_imm(true, false, false, 8, 8, 0x100), ldst_uimm(3, 0, 32, 8, 3),
+            adr(true, 2, 8), add_imm(true, false, false, 8, 8, 0x80), ldst_uimm(3, 1, 48, 8, 8),
+            adr(true, 3, 19), add_imm(true, false, false, 19, 19, 0x88), nop(),
+        };
+        auto ctx = r.context(0x15c00);
+        ctx.x[8] = ~0ULL;
+        FX_CHECK(r.run(w, ctx, "folded ADD must not become an address base"));
+        FX_CHECK_EQ(r.actual.x[8], ctx.x[3]);
+        FX_CHECK_EQ(r.actual.x[19], (r.program_base() & ~0xfffULL) + 0x3088);
+    }
+    r.machine.options = saved;
+}
+
+FX_TEST(core_n16_4_direct_ctx_across_fault) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved_opts = r.machine.options;
+
+    const auto mov_gmem_imm32_bytes = [](unsigned g, std::uint32_t imm) {
+        const auto disp = static_cast<std::int8_t>(ctx_disp(offsetof(GuestContext, x) + g * 8));
+        return std::vector<std::uint8_t>{
+            0x49, 0xc7, 0x47, static_cast<std::uint8_t>(disp),
+            static_cast<std::uint8_t>(imm & 0xffu),
+            static_cast<std::uint8_t>((imm >> 8) & 0xffu),
+            static_cast<std::uint8_t>((imm >> 16) & 0xffu),
+            static_cast<std::uint8_t>((imm >> 24) & 0xffu),
+        };
+    };
+    const auto has_gmem_reg_store = [](const TranslatedRegion& region, unsigned g) {
+        const auto disp = static_cast<std::uint8_t>(static_cast<std::int8_t>(ctx_disp(offsetof(GuestContext, x) + g * 8)));
+        const auto& code = region.code;
+        for (std::size_t i = 0; i + 3 < code.size(); ++i) {
+            if ((code[i] == 0x49 || code[i] == 0x4d) && code[i + 1] == 0x89 &&
+                (code[i + 2] & 0xc7u) == 0x47u && code[i + 3] == disp)
+                return true;
+        }
+        return false;
+    };
+
+    // 1. Differential correctness (positive + negative controls) across tiers.
+    // 1a. Positive: direct-ctx writes (MOVZ/MOVN/#0, MOV Xd,SP, MOV Wd,Wm with
+    //     already_z32, proven no-op SXTW/UXTW/UXTB/UXTH, CSET, in-place RMWs)
+    //     across an intervening may_fault access before a branch/exit boundary.
+    const std::vector<std::uint32_t> pos_prog = {
+        ldst_uimm(1, 1, 0, 16, 9),                          // ldrh w9, [x16]
+        bitfield(false, 2, 8, 31, 9, 21),                   // lsr w21, w9, #8 (proves ext_zero32 | ext_sign32)
+        bitfield(true, 0, 0, 31, 21, 22),                   // sxtw x22, w21 (no-op -> direct [r15+x_disp(22)])
+        ldst_uimm(0, 1, 0, 16, 10),                         // ldrb w10, [x16] (already_narrow 8)
+        bitfield(false, 2, 0, 7, 10, 23),                   // uxtb w23, w10 (no-op -> direct [r15+x_disp(23)])
+        bitfield(true, 2, 0, 15, 9, 24),                    // uxth x24, w9 (no-op -> direct [r15+x_disp(24)])
+        bitfield(true, 0, 0, 31, 21, 31),                   // sxtw xzr, w21 (rd==31 must be ignored!)
+        movw(true, 2, 0, 0, 0),                             // mov x0, #0 (direct across str -> b!)
+        movw(true, 0, 0, 0, 25),                            // mov x25, #-1 (direct across str)
+        add_imm(true, false, false, 26, 31, 0),             // mov x26, sp (direct across str)
+        logic_shift(false, 1, 0, false, 21, 0, 31, 27),     // mov w27, w21 (already_z32 -> direct across str)
+        add_shift(true, true, true, 0, 2, 0, 1, 31),        // cmp x1, x2
+        csel(true, false, 31, 1, 1, 31, 28),                // cset x28, eq (direct across str)
+        add_imm(true, false, false, 14, 14, 5),             // in-place add x14, x14, #5 (direct across str)
+        ldst_uimm(3, 0, 1, 16, 9),                          // str x9, [x16, #8] (may_fault!)
+        b(1),                                               // flush boundary
+        nop(),
+    };
+
+    // 1b. Negative controls: cases where direct-ctx across may_fault MUST NOT
+    //     corrupt values or defeat dead-store elimination.
+    const std::vector<std::uint32_t> neg_prog = {
+        // Unproven SXTW with bit 31 set (0x00000000_80000001 -> must sign-extend to 0xffffffff_80000001):
+        bitfield(true, 0, 0, 31, 5, 22),                    // sxtw x22, w5 (x5 unproven!)
+        // Unproven MOV Wd, Wm with dirty upper 32 bits (must zero upper 32):
+        logic_shift(false, 1, 0, false, 6, 0, 31, 23),      // mov w23, w6 (x6 has dirty high half!)
+        // 32-bit MOVN w24, #0 (0x00000000_ffffffff, must NOT sign-extend via mov qword [mem], -1):
+        movw(false, 0, 0, 0, 24),                           // mov w24, #-1
+        // Relocation-guarded immediates (1 and 0x100) before may_fault:
+        movw(true, 2, 0, 1, 25),
+        movw(true, 2, 0, 0x100, 26),
+        // Dirty cached slot + in-place RMW before may_fault (must NOT RMW stale memory):
+        add_imm(true, false, false, 27, 1, 5),              // dirties x27 in cache
+        add_imm(true, false, false, 27, 27, 7),             // in-place RMW on dirty cached x27
+        // Read after may_fault (must remain exact):
+        movw(true, 2, 0, 0x1234, 28),
+        ldst_uimm(3, 1, 0, 16, 8),                          // may_fault load
+        add_shift(true, false, false, 0, 8, 0, 28, 0),      // reads x28 after fault!
+        // Overwritten after may_fault:
+        movw(true, 2, 0, 0x2222, 11),
+        ldst_uimm(3, 1, 0, 16, 9),                          // may_fault load
+        movw(true, 2, 0, 0x3333, 11),                       // overwrites x11
+        // Dead-after-fault across jump:
+        movw(true, 2, 0, 0x4444, 12),
+        ldst_uimm(3, 1, 0, 16, 10),                         // may_fault load
+        b(2),
+        add_imm(true, false, false, 0, 0, 1),
+        movw(true, 2, 0, 0x5555, 12),                       // kills x12 at jump target
+        nop(),
+    };
+
+    struct Mode { std::int8_t opt; bool fast0; };
+    static constexpr Mode modes[] = {{0, false}, {1, false}, {0, true}};
+    for (const auto mode : modes) {
+        r.machine.options.optimize = mode.opt;
+        r.machine.options.fast_tier0 = mode.fast0;
+        auto* mem = reinterpret_cast<std::uint8_t*>(r.data_base());
+        const std::uint64_t vals[] = {0ull, 0x00ffull, 0x80ffull, 0xffffull, 0x123456789abcdef0ull};
+        for (unsigned i = 0; i < std::size(vals); ++i) {
+            std::memcpy(mem, &vals[i], 8);
+            auto ctx = r.context(0x1c000 + static_cast<unsigned>(mode.opt) * 32 + (mode.fast0 ? 64u : 0u) + i);
+            ctx.x[1] = i;
+            ctx.x[2] = 2;
+            ctx.x[5] = 0x0000000080000001ULL + i;           // bit 31 set, upper 32 clear!
+            ctx.x[6] = 0xdeadbeef12345678ULL ^ i;           // dirty upper 32 bits!
+            ctx.x[14] = 0x1000ULL + i;
+            ctx.x[16] = r.data_base();
+            for (unsigned g = 21; g <= 28; ++g) ctx.x[g] = 0xaaaaaaaaaaaaaaaaULL ^ g;
+            FX_CHECK(r.run(pos_prog, ctx, "n16-4 direct_ctx across fault positive"));
+            FX_CHECK(r.run(neg_prog, ctx, "n16-4 direct_ctx across fault negative"));
+        }
+    }
+
+    // 2. Falsifiable codegen assertions (positive firing vs negative controls).
+    if (core::isel_on(core::isel_no_srcreg) && core::isel_on(core::isel_no_zext)) {
+        // 2a. Positive: `mov x21, #0; str x8, [x16, #0x38]; ret` (unpinned direct-ctx
+        //     across a faulting store) must emit `mov qword ptr [r15 + x_disp(21)], 0`.
+        const auto pos_imm_reg = translate_words({
+            movw(true, 2, 0, 0, 21),
+            ldst_uimm(3, 0, 7, 16, 8),
+            ret(),
+        }, false);
+        FX_CHECK(contains(pos_imm_reg, mov_gmem_imm32_bytes(21, 0)));
+
+        // 2b. Negative control (read after fault): `mov x21, #0x1234; ldr x8, [x16]; add x0, x21, x8; ret`
+        //     MUST NOT emit direct `mov qword ptr [r15 + x_disp(21)], 0x1234`.
+        const auto neg_read_reg = translate_words({
+            movw(true, 2, 0, 0x1234, 21),
+            ldst_uimm(3, 1, 0, 16, 8),
+            add_shift(true, false, false, 0, 8, 0, 21, 0),
+            ret(),
+        }, false);
+        FX_CHECK(!contains(neg_read_reg, mov_gmem_imm32_bytes(21, 0x1234)));
+
+        // 2c. Negative control (overwritten after fault): `mov x21, #0x1234; ldr x8, [x16]; mov x21, #0x5678; ret`
+        //     MUST NOT emit direct `mov qword ptr [r15 + x_disp(21)], 0x1234` (avoids dead store).
+        const auto neg_ovw_reg = translate_words({
+            movw(true, 2, 0, 0x1234, 21),
+            ldst_uimm(3, 1, 0, 16, 8),
+            movw(true, 2, 0, 0x5678, 21),
+            ret(),
+        }, false);
+        FX_CHECK(!contains(neg_ovw_reg, mov_gmem_imm32_bytes(21, 0x1234)));
+        FX_CHECK(contains(neg_ovw_reg, mov_gmem_imm32_bytes(21, 0x5678)));
+
+        // 2d. Negative control (fault-only liveness across jump):
+        //     `mov x21, #0x1234; ldr x8, [x16]; b +2; nop; mov x21, #0x5678; ret`
+        //     In Tier-2 (dead_on && write_back), x21 is dead immediately after ldr, so
+        //     direct_ctx_plan_ok MUST NOT emit a direct store for 0x1234.
+        {
+            const std::vector<std::uint32_t> dead_after_fault = {
+                movw(true, 2, 0, 0x1234, 21),
+                ldst_uimm(3, 1, 0, 16, 8),
+                b(2),
+                nop(),
+                movw(true, 2, 0, 0x5678, 21),
+                ret(),
+            };
+            auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(r.program_base()));
+            std::memcpy(program, dead_after_fault.data(), dead_after_fault.size() * 4);
+            const BufferCode code(r.code_base(), r.program_base() + dead_after_fault.size() * 4);
+            TranslateOptions opts;
+            opts.optimize = 1;
+            const auto reg = translate_region(r.program_base(), code, opts);
+            FX_CHECK(!contains(reg, mov_gmem_imm32_bytes(21, 0x1234)));
+        }
+
+        // 2e. Negative control (relocation-guarded imm 1 & 32-bit movn -1):
+        const auto neg_guard_reg = translate_words({
+            movw(true, 2, 0, 1, 21),
+            movw(false, 0, 0, 0, 22),
+            ldst_uimm(3, 1, 0, 16, 8),
+            ret(),
+        }, false);
+        FX_CHECK(!contains(neg_guard_reg, mov_gmem_imm32_bytes(21, 1)));
+        FX_CHECK(!contains(neg_guard_reg, mov_gmem_imm32_bytes(22, 0xffffffffu)));
+
+        // 2f. Positive: proven no-op `sxtw x22, w21` across faulting `ldrsw` before `br`
+        //     (CPython _PyEval_EvalFrameDefault +0x21ed08..+0x21ed48 shape) writes
+        //     `[r15 + x_disp(22)]` directly and uses fewer hot_bytes than unproven sxtw.
+        const auto sxtw_proven = translate_words({
+            ldst_uimm(1, 1, 0, 20, 9),                      // ldrh w9, [x20]
+            bitfield(false, 2, 8, 31, 9, 21),               // lsr w21, w9, #8 (proves ext_sign32)
+            bitfield(true, 0, 0, 31, 21, 22),               // sxtw x22, w21 -> direct [r15+x_disp(22)]
+            ldst_reg(2, 2, 9, 2, true, 16, 8),              // ldrsw x8, [x16, w9, uxtw #2] (may_fault!)
+            br(8),
+        }, false);
+        const auto sxtw_unproven = translate_words({
+            ldst_uimm(2, 1, 0, 20, 21),                     // ldr w21, [x20] (bit 31 unknown!)
+            bitfield(true, 0, 0, 31, 21, 22),               // sxtw x22, w21 (must movsxd!)
+            ldst_reg(2, 2, 21, 2, true, 16, 8),             // ldrsw x8, [x16, w21, uxtw #2]
+            br(8),
+        }, false);
+        FX_CHECK(has_gmem_reg_store(sxtw_proven, 22));
+        // Proven sxtw eliminates movsxd AND the intermediate copy+flush GPR:
+        // check against reading x22 after ldrsw (which forbids direct_ctx).
+        const auto sxtw_proven_read = translate_words({
+            ldst_uimm(1, 1, 0, 20, 9),
+            bitfield(false, 2, 8, 31, 9, 21),
+            bitfield(true, 0, 0, 31, 21, 22),
+            ldst_reg(2, 2, 9, 2, true, 16, 8),
+            add_shift(true, false, false, 0, 22, 0, 8, 8),  // reads x22!
+            br(8),
+        }, false);
+        FX_CHECK(sxtw_proven.stats.hot_bytes < sxtw_proven_read.stats.hot_bytes);
+        (void)sxtw_unproven;
+    }
+
+    // 3. VEH fault exactness: direct-ctx writes before a faulting LDR must leave
+    //    exact post-write GuestContext values at the fault PC (including when
+    //    overwriting a previously dirty cached GPR!) and resume cleanly.
+    for (const auto mode : modes) {
+        r.machine.options.optimize = mode.opt;
+        r.machine.options.fast_tier0 = mode.fast0;
+        // 3a. Direct-ctx MOV #imm + proven SXTW + CSET + in-place RMW before faulting LDR:
+        check_fold_fault({
+            add_imm(true, false, false, 21, 1, 9),          // dirty x21 in cache first!
+            movw(true, 2, 0, 0x1234, 21),                   // overwrite dirty x21 via direct-ctx!
+            bitfield(false, 2, 8, 31, 1, 25),               // lsr w25, w1, #8 (proves ext_sign32)
+            bitfield(true, 0, 0, 31, 25, 22),               // sxtw x22, w25 via direct-ctx!
+            add_imm(true, false, false, 23, 23, 7),         // in-place RMW x23 via direct-ctx!
+            add_shift(true, true, true, 0, 2, 0, 1, 31),    // cmp x1, x2
+            csel(true, false, 31, 1, 1, 31, 24),            // cset x24, eq via direct-ctx!
+            ldst_uimm(3, 1, 0, 9, 8),                       // 7: faulting LDR (fault_word + 1)!
+        }, 6, "n16-4 direct ctx across fault + dirty overwrite", false, 0, 0, 0, 0);
+
+        // 3b. Negative control VEH fault: fault-only live x21 MUST still equal 0x1234
+        //     when the LDR faults even though x21 is killed on the non-faulting path!
+        check_fold_fault({
+            movw(true, 2, 0, 0x1234, 21),
+            ldst_uimm(3, 1, 0, 9, 8),                       // 1: faulting LDR (fault_word + 1)!
+            b(2),
+            add_imm(true, false, false, 0, 0, 1),
+            movw(true, 2, 0, 0x5678, 21),
+        }, 0, "n16-4 fault-only live negative control", false, 0, 0, 0, 0);
+
+        // 3c. Negative control VEH fault: dirty cached slot + in-place RMW before fault!
+        check_fold_fault({
+            add_imm(true, false, false, 21, 1, 5),          // dirty x21 in cache
+            add_imm(true, false, false, 21, 21, 7),         // RMW must use dirty cache, not stale mem!
+            ldst_uimm(3, 1, 0, 9, 8),                       // 2: faulting LDR (fault_word + 1)!
+        }, 1, "n16-4 dirty cached rmw before fault", false, 0, 0, 0, 0);
+    }
+
+    r.machine.options = saved_opts;
 }

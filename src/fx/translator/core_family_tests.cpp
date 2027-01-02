@@ -716,33 +716,31 @@ FX_TEST(core_bl_keeps_host_flags_to_its_exit) {
     r.machine.options = saved;
 }
 
-// Host bytes of a BL for the three RSB pushes (Plan::RsbPush): a call out of
-// the buffer (not inlinable; a call ends the region) against a NOP, hot
-// bytes (TranslationStats::hot_bytes) and all. rsbcall (the shared stub) is
-// the smallest, the old masked push the largest. Every mode runs a
-// recursion like the reference.
+// Compare BL with B to the very same external target. Both end the region,
+// so the size difference excludes a fall-through block or a translated RET.
+// Check the hot bytes of all three pushes and exercise deep recursion.
 FX_TEST(core_rsb_push_bytes_per_bl) {
     auto& r = runner();
     using namespace a64;
     const auto translate = [&](const std::vector<std::uint32_t>& words, bool hot) {
         auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(r.program_base()));
         std::memcpy(program, words.data(), words.size() * 4);
-        const BufferCode code(r.code_base(), r.program_base() + words.size() * 4);
+        const BufferCode code(r.program_base(), r.program_base() + words.size() * 4);
         const auto region = translate_region(r.program_base(), code);
         return static_cast<long long>(hot ? region.stats.hot_bytes : region.code.size());
     };
-    const std::vector<std::uint32_t> calls = {bl(0x100000), ret()};   // 4 MiB ahead: not readable, so not inlined
-    const std::vector<std::uint32_t> nops = {nop(), ret()};
+    const std::vector<std::uint32_t> calls = {bl(0x100000)};   // 4 MiB ahead: not readable, so not inlined
+    const std::vector<std::uint32_t> branches = {b(0x100000)};
     long long bytes[3]{};
-    const char* names[3] = {"inline (movzx)", "rsbcall", "oldrsb"};
+    const char* names[3] = {"inline", "rsbcall", "oldrsb"};
     for (unsigned mode = 0; mode < 3; ++mode) {
         core::PlanOverrides o = core::default_plan_overrides();
         o.rsb_call = mode == 1;
         o.old_rsb = mode == 2;
         core::set_overrides_for_testing(&o);
-        bytes[mode] = translate(calls, true) - translate(nops, true);
+        bytes[mode] = translate(calls, true) - translate(branches, true);
         std::printf("  host bytes per BL, %s: %lld hot, %lld in all\n", names[mode], bytes[mode],
-                    translate(calls, false) - translate(nops, false));
+                    translate(calls, false) - translate(branches, false));
         for (const unsigned depth : {3u, 300u}) {
             const std::vector<std::uint32_t> prog = {
                 movw(false, 2, 0, depth, 0), bl(2), b(9), cbz(false, false, 7, 0),
@@ -752,6 +750,7 @@ FX_TEST(core_rsb_push_bytes_per_bl) {
         }
         core::set_overrides_for_testing(nullptr);
     }
+    FX_CHECK(bytes[1] > 0);
     FX_CHECK(bytes[1] < bytes[0]);
     FX_CHECK(bytes[0] < bytes[2]);
 }

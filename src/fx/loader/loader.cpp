@@ -305,6 +305,7 @@ void resolve_imports(Module& m, const SearchContext& search, LoadTransaction& tx
     if (dir.rva == 0 || dir.size == 0) return;
     const std::uint32_t image_size = m.image.headers.size_of_image;
     std::uint8_t* base = m.image.base;
+    ScopedViewWrite iat_write(m.image);
     auto probes = search_static_imports(m, search);
     auto next = probes.begin();
     for (std::uint64_t at = dir.rva; at + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= image_size;
@@ -372,6 +373,7 @@ void resolve_imports(Module& m, const SearchContext& search, LoadTransaction& tx
             } else {
                 target = bind_missing(m, dll, name ? std::string(name) : ordinal_display(ordinal), false);
             }
+            if (!iat_write.allow(iat_at, 8)) break;
             std::memcpy(base + iat_at, &target, 8);
         }
     }
@@ -407,7 +409,6 @@ Module* load_module_tx(const std::wstring& raw_path, const SearchContext& search
     m.name_utf8 = narrow(m.info.name);
     m.key = lower(m.info.name);
     m.path_key = lower(path);
-    m.directory = directory_of(path);
     m.is_exe = is_exe;
     m.static_load = tx.static_load;
     m.tx = &tx;
@@ -610,17 +611,17 @@ void add_diagnostic(LoaderDiagnostic diagnostic) {
 void publish_table() {
     auto& s = state();
     auto table = std::make_unique<ModuleTable>();
-    table->entries.reserve(s.modules.size());
+    table->entries.reserve(s.modules.size() + s.external.size());
     for (const auto& m : s.modules) {
         if (!m->image.base) continue;
-        table->entries.push_back({m->info.base, m->info.base + m->info.size, &m->info});
+        table->entries.push_back({m->info.base, &m->info});
     }
-    for (const auto& m : s.external) table->entries.push_back({m->base, m->base + m->size, m.get()});
+    for (const auto& m : s.external) table->entries.push_back({m->base, m.get()});
     std::sort(table->entries.begin(), table->entries.end(),
               [](const ModuleTable::Entry& a, const ModuleTable::Entry& b) { return a.base < b.base; });
-    g_table.store(table.get(), std::memory_order_release);
     // Readers may still hold older tables; they are kept for the process lifetime.
     s.retired_tables.push_back(std::move(table));
+    g_table.store(s.retired_tables.back().get(), std::memory_order_release);
     notify_image_modules_changed();
 }
 
@@ -812,7 +813,7 @@ const GuestModule* find_guest_module(std::uint64_t address) noexcept {
     }
     if (lo == 0) return nullptr;
     const auto& candidate = e[lo - 1];
-    return address < candidate.end ? candidate.module : nullptr;
+    return address - candidate.base < candidate.module->size ? candidate.module : nullptr;
 }
 
 std::vector<const GuestModule*> guest_modules() {

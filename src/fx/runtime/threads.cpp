@@ -158,11 +158,11 @@ ThreadState* create_state(std::uint64_t stack_size, bool borrowed) {
         free_guest_stack(ts->own_stack);
         throw std::bad_alloc();
     }
-    const auto miss_addr = reinterpret_cast<std::uint64_t>(arena_base());
-    for (std::size_t i = 0; i < kFastLookupSlots; ++i) {
-        fl[2 * i] = fast_lookup_empty(i);
-        fl[2 * i + 1] = miss_addr;
-    }
+    // Fresh VM is zero-filled. Only PC 0 can match a zero key, and it
+    // probes slot 0. Poison that slot alone so a new thread need not fault
+    // in the other 63 pages. Refills write the host before publishing a PC.
+    static_assert(fast_lookup_index(0) == 0);
+    fl[0] = fast_lookup_empty(0);
     ctx->fast_lookup = fl;
     table_shadow_init_context(*ctx);
     ts->ctx = ctx.release();

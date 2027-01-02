@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
@@ -224,7 +225,7 @@ double cpu_seconds(HANDLE h) {
 // count, from NtQuerySystemInformation(SystemProcessInformation).
 using NtQuerySystemInformationFn = LONG(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
 void refresh_switches(CoreStats& s) {
-    static const auto query = reinterpret_cast<NtQuerySystemInformationFn>(
+    static const auto query = std::bit_cast<NtQuerySystemInformationFn>(
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
     if (!query) return;
     auto& buffer = s.process_info;
@@ -400,10 +401,10 @@ void start(const wchar_t* value) {
     if (text != L"1") s->path = text;
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
-    s->next_thread = reinterpret_cast<NtGetNextThreadFn>(GetProcAddress(ntdll, "NtGetNextThread"));
-    s->queue_apc = reinterpret_cast<QueueUserApc2Fn>(kernelbase ? GetProcAddress(kernelbase, "QueueUserAPC2") : nullptr);
+    s->next_thread = std::bit_cast<NtGetNextThreadFn>(GetProcAddress(ntdll, "NtGetNextThread"));
+    s->queue_apc = std::bit_cast<QueueUserApc2Fn>(kernelbase ? GetProcAddress(kernelbase, "QueueUserAPC2") : nullptr);
     if (!s->queue_apc)
-        s->queue_apc = reinterpret_cast<QueueUserApc2Fn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "QueueUserAPC2"));
+        s->queue_apc = std::bit_cast<QueueUserApc2Fn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "QueueUserAPC2"));
     if (!s->next_thread || !s->queue_apc) {
         std::fprintf(stderr, "fx corestats: NtGetNextThread/QueueUserAPC2 unavailable\n");
         return;

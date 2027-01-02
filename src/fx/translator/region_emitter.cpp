@@ -84,7 +84,10 @@ const DispatchPolicy& dispatch_policy() {
 }
 
 bool neon_region_hooks_linked() {
-    return reinterpret_cast<const void*>(&neon_begin_region) != reinterpret_cast<const void*>(&neon_region_hook_absent);
+    // /alternatename resolves the hook at link time. Clang otherwise folds
+    // a comparison of the two declarations to true before the linker runs.
+    auto* volatile begin = &neon_begin_region;
+    return begin != &neon_region_hook_absent;
 }
 
 std::vector<InstructionMapEntry>*& instruction_map_sink() {
@@ -866,7 +869,7 @@ std::uint64_t RegionEmitter::current_dirty() const {
     // Convention pins are always newer than their context slot (live since
     // the region was entered). Tier 2: lent pins are in the context.
     const std::uint64_t gpr = (((cur_ ? cur_->dirty_in : 0u) | written_) & plan_.pinned) | plan_.globals;
-    const std::uint64_t vec = ((cur_ ? cur_->vdirty_in : 0u) | vwritten_) & plan_.vpinned;
+    const std::uint64_t vec = (((cur_ ? cur_->vdirty_in : 0u) | vwritten_) & plan_.vpinned) | plan_.vglobals;
     return (gpr | (vec << 32)) & ~lent_;
 }
 
@@ -893,27 +896,7 @@ std::uint32_t RegionEmitter::pins_dead_at_entry(std::int32_t index) const {
         if (pj.family >= 0 || pj.try_family || pj.inst.kind == Kind::unknown || pj.conservative_writes ||
             pj.may_fault || pj.flow != Flow::normal || pj.inline_call || pj.inline_ret)
             break;
-        // An ADD/SUB (or UBFIZ/LSL+ADD) the next access may fold reports a fault there with its own state before it.
-        if ((pj.inst.kind == Kind::add_sub_imm || pj.inst.kind == Kind::add_sub_shift || pj.inst.kind == Kind::add_sub_ext) &&
-            j + 1 < n && plan_.insts[static_cast<std::size_t>(j) + 1].may_fault)
-            break;
-        if (pj.inst.kind == Kind::bitfield && j + 1 < n && !plan_.insts[static_cast<std::size_t>(j) + 1].leader &&
-            (plan_.insts[static_cast<std::size_t>(j) + 1].may_fault ||
-             (j + 2 < n && plan_.insts[static_cast<std::size_t>(j) + 1].inst.kind == Kind::add_sub_imm &&
-              plan_.insts[static_cast<std::size_t>(j) + 2].may_fault &&
-              !plan_.insts[static_cast<std::size_t>(j) + 2].leader)))
-            break;
-        if (pj.inst.kind == Kind::move_wide && pj.inst.op != 3) {
-            std::int32_t k = j + 1;
-            while (k < n && k <= j + 3 && !plan_.insts[static_cast<std::size_t>(k)].leader &&
-                   plan_.insts[static_cast<std::size_t>(k)].inst.kind == Kind::move_wide &&
-                   plan_.insts[static_cast<std::size_t>(k)].inst.op == 3 &&
-                   plan_.insts[static_cast<std::size_t>(k)].inst.rd == pj.inst.rd)
-                ++k;
-            if (k < n && !plan_.insts[static_cast<std::size_t>(k)].leader &&
-                plan_.insts[static_cast<std::size_t>(k)].may_fault)
-                break;
-        }
+        if (may_fold_fault(j)) break;
         want &= ~pj.reads;
         dead |= pj.writes & want;
         want &= ~pj.writes;
@@ -926,7 +909,8 @@ void RegionEmitter::compute_pin_need() {
     s_.pin_unloaded_any = pin_unloaded_any_ = 0;
     if (!codegen_on(knob_no_dead_pin_loads) || !fault_maps_ || !fault_flush_) return;
     const std::uint64_t non_global =
-        static_cast<std::uint64_t>(plan_.pinned & ~plan_.globals) | (static_cast<std::uint64_t>(plan_.vpinned) << 32);
+        static_cast<std::uint64_t>(plan_.pinned & ~plan_.globals) |
+        (static_cast<std::uint64_t>(plan_.vpinned & ~plan_.vglobals) << 32);
     if (non_global == 0) return;
     std::uint64_t ever_lent = 0;
     for (const auto l : s_.lent) ever_lent |= l;
@@ -1021,6 +1005,10 @@ void RegionEmitter::entry_pins(std::int32_t index) {
         const auto g = static_cast<unsigned>(std::countr_zero(m));
         a_.mov(64, gmem(g), x64::gp(static_cast<unsigned>(conv.host[g])));
     }
+    for (auto m = plan_.vevicted | (plan_.vglobals & static_cast<std::uint32_t>(lent_ >> 32)); m; m &= m - 1) {
+        const auto v = static_cast<unsigned>(std::countr_zero(m));
+        vmove(ptr(Gp::r15, v_disp(v)), x64::xmm(static_cast<unsigned>(conv.vector_host[v])));
+    }
     std::uint32_t dead = 0;
     std::uint32_t vdead = 0;
     if (!s_.pin_need_in.empty() && index >= 0 && static_cast<std::size_t>(index) < s_.pin_need_in.size()) {
@@ -1037,8 +1025,8 @@ void RegionEmitter::entry_pins(std::int32_t index) {
         const auto g = static_cast<unsigned>(std::countr_zero(load_g));
         a_.mov(64, pin(g), gmem(g));
     }
-    for (std::uint32_t load_v = plan_.vpinned & ~static_cast<std::uint32_t>(lent_ >> 32) & ~vdead; load_v;
-         load_v &= load_v - 1) {
+    for (std::uint32_t load_v = plan_.vpinned & ~plan_.vglobals & ~static_cast<std::uint32_t>(lent_ >> 32) & ~vdead;
+         load_v; load_v &= load_v - 1) {
         const auto v = static_cast<unsigned>(std::countr_zero(load_v));
         vmove(vpin(v), ptr(Gp::r15, v_disp(v)));
     }
@@ -1054,7 +1042,7 @@ std::uint32_t RegionEmitter::vpins_dead_at_entry(std::int32_t index) const {
     if (!codegen_on(knob_no_dead_pin_loads) || index < 0) return 0;
     const auto n = static_cast<std::int32_t>(plan_.insts.size());
     if (plan_.insts[static_cast<std::size_t>(index)].loop_header) return 0;   // its interrupt stub stores dirty pins
-    std::uint32_t want = plan_.vpinned & ~static_cast<std::uint32_t>(lent_ >> 32);
+    std::uint32_t want = plan_.vpinned & ~plan_.vglobals & ~static_cast<std::uint32_t>(lent_ >> 32);
     std::uint32_t dead = 0;
     for (std::int32_t j = index; j < n && j < index + 16 && want != 0; ++j) {
         const auto& pj = plan_.insts[static_cast<std::size_t>(j)];
@@ -1062,27 +1050,7 @@ std::uint32_t RegionEmitter::vpins_dead_at_entry(std::int32_t index) const {
         if ((pj.family < 0 && (pj.try_family || pj.inst.kind == Kind::unknown)) || pj.conservative_writes ||
             pj.may_fault || pj.flow != Flow::normal || pj.inline_call || pj.inline_ret)
             break;
-        // An ADD/SUB (or UBFIZ/LSL+ADD) the next access may fold reports a fault there with its own state before it.
-        if ((pj.inst.kind == Kind::add_sub_imm || pj.inst.kind == Kind::add_sub_shift || pj.inst.kind == Kind::add_sub_ext) &&
-            j + 1 < n && plan_.insts[static_cast<std::size_t>(j) + 1].may_fault)
-            break;
-        if (pj.inst.kind == Kind::bitfield && j + 1 < n && !plan_.insts[static_cast<std::size_t>(j) + 1].leader &&
-            (plan_.insts[static_cast<std::size_t>(j) + 1].may_fault ||
-             (j + 2 < n && plan_.insts[static_cast<std::size_t>(j) + 1].inst.kind == Kind::add_sub_imm &&
-              plan_.insts[static_cast<std::size_t>(j) + 2].may_fault &&
-              !plan_.insts[static_cast<std::size_t>(j) + 2].leader)))
-            break;
-        if (pj.inst.kind == Kind::move_wide && pj.inst.op != 3) {
-            std::int32_t k = j + 1;
-            while (k < n && k <= j + 3 && !plan_.insts[static_cast<std::size_t>(k)].leader &&
-                   plan_.insts[static_cast<std::size_t>(k)].inst.kind == Kind::move_wide &&
-                   plan_.insts[static_cast<std::size_t>(k)].inst.op == 3 &&
-                   plan_.insts[static_cast<std::size_t>(k)].inst.rd == pj.inst.rd)
-                ++k;
-            if (k < n && !plan_.insts[static_cast<std::size_t>(k)].leader &&
-                plan_.insts[static_cast<std::size_t>(k)].may_fault)
-                break;
-        }
+        if (may_fold_fault(j)) break;
         want &= ~pj.vreads;
         dead |= pj.vwrites & want;
         want &= ~pj.vwrites;
@@ -1091,13 +1059,17 @@ std::uint32_t RegionEmitter::vpins_dead_at_entry(std::int32_t index) const {
 }
 
 void RegionEmitter::exit_pins(std::uint64_t dirty, bool restore, std::uint32_t skip_restore) {
-    flush_pins(dirty & ~static_cast<std::uint64_t>(plan_.globals));
+    flush_pins(dirty & ~(plan_.globals | (static_cast<std::uint64_t>(plan_.vglobals) << 32)));
     if (!restore) return;
     const auto& conv = translator_register_convention();
     // Tier 2: lent convention registers are in the context, like evicted ones.
     for (auto m = (plan_.evicted | (plan_.globals & static_cast<std::uint32_t>(lent_))) & ~skip_restore; m; m &= m - 1) {
         const auto g = static_cast<unsigned>(std::countr_zero(m));
         a_.mov(64, x64::gp(static_cast<unsigned>(conv.host[g])), gmem(g));
+    }
+    for (auto m = plan_.vevicted | (plan_.vglobals & static_cast<std::uint32_t>(lent_ >> 32)); m; m &= m - 1) {
+        const auto v = static_cast<unsigned>(std::countr_zero(m));
+        vmove(x64::xmm(static_cast<unsigned>(conv.vector_host[v])), ptr(Gp::r15, v_disp(v)));
     }
 }
 
@@ -2091,8 +2063,8 @@ void RegionEmitter::rsb_push(std::uint64_t return_pc, std::int32_t continuation,
     case Plan::RsbPush::inline_flag_free: break;
     }
     if (use_return_cache()) {
-        // A fixed slot breaks the load/increment/store chain on rsb_top.
-        // Keep top pointing one past it for host leaves and ABI thunks.
+        // Both translated and host returns probe by PC, so these calls have
+        // no dependence on the stack-mode rsb_top, even on a slot hit.
         // A relocation changing these low bits merely causes a miss.
         static_assert(sizeof(RsbEntry) == 16);
         const auto slot = static_cast<std::int32_t>((return_pc >> 2) & (kRsbEntries - 1));
@@ -2107,7 +2079,6 @@ void RegionEmitter::rsb_push(std::uint64_t return_pc, std::int32_t continuation,
             a_.cmp(64, Gp::rax, ptr(Gp::r15, rsb + slot * 16 + 8));
             a_.jcc(Cond::ne, fill);
             a_.bind(done);
-            a_.mov(8, top, (slot + 1) & (kRsbEntries - 1));
             defer_cold([this, fill, done, slot, ret_reg]() {
                 a_.bind(fill);
                 a_.mov(64, ptr(Gp::r15, rsb + slot * 16), ret_reg);
@@ -2119,7 +2090,6 @@ void RegionEmitter::rsb_push(std::uint64_t return_pc, std::int32_t continuation,
         a_.mov(64, ptr(Gp::r15, rsb + slot * 16), ret_reg);
         a_.lea(64, Gp::rdx, x64::rip(host));
         a_.mov(64, ptr(Gp::r15, rsb + slot * 16 + 8), Gp::rdx);
-        a_.mov(8, top, (slot + 1) & (kRsbEntries - 1));
         return;
     }
     a_.movzx(32, Gp::rax, top, 8);
@@ -2777,7 +2747,7 @@ void RegionEmitter::start_block(std::int32_t index) {
         (s_.no_check.empty() || !s_.no_check[static_cast<std::size_t>(index)])) {
         a_.cmp(32, ctx_mem(offsetof(GuestContext, interrupt_pending)), 0);
         const std::uint64_t dirty = ((pi.dirty_in | plan_.globals) & plan_.pinned) |
-                                    (static_cast<std::uint64_t>(pi.vdirty_in & plan_.vpinned) << 32);
+                                    (static_cast<std::uint64_t>((pi.vdirty_in & plan_.vpinned) | plan_.vglobals) << 32);
         const auto snap = dirty_snap();
         a_.jcc(Cond::ne, add_stub(Stub::K::interrupt, FlagsState::ctx, dirty, pi.pc, index, snap));
         // Tier 2: counted first-tier code also counts loop iterations, in one
@@ -3043,6 +3013,7 @@ void RegionEmitter::emit_instruction(std::int32_t index) {
     if (pi.try_family || pi.family >= 0) {
         if (aliasing_ && emit_vec_copy(pi)) {   // tier 2: MOV Vd.16B, Vn.16B
             end_instruction();
+            emit_fact_checks(index, 1);
             emit_fallthrough(index, 1);
             return;
         }
@@ -3610,27 +3581,23 @@ x64::Xmm RegionEmitter::read_vec(unsigned index) {
     if (vpinned(index)) return vpin(index);
     if (const auto h = borrow_vec(index); x64::id(h) < 16) return h;
     const bool cacheable = may_cache();
-    if (const auto source = vslot_alias_[index]; source >= 0) {
-        // tier 2: the value is in another slot. Loaded, it is the guest's own
-        // (dirty) entry: its slot is older.
-        const auto x = alloc_vec();
-        vmove(x, ptr(Gp::r15, v_disp(static_cast<unsigned>(source))));
-        vslot_[x64::id(x)] = 1u << static_cast<unsigned>(source);
-        if (cacheable) {
-            vslot_alias_[index] = -1;
-            --slot_alias_count_;
-            --alias_count_;
-            cache_set(vc_, index, x64::id(x));
+    const bool aliased = vslot_alias_[index] >= 0;
+    const auto x = cacheable && !aliased ? alloc_vec_for(index) : alloc_vec();
+    // Evicting a dirty vector can materialize this alias in its own slot
+    // before overwriting the source. Only trust the mapping after allocation.
+    const auto source = vslot_alias_[index];
+    const auto slot = source >= 0 ? static_cast<unsigned>(source) : index;
+    if (alloc_pass_ == 1 && !aliased) s_.scratch_use[index_].loads |= 1ull << (32 + index);
+    vmove(x, ptr(Gp::r15, v_disp(slot)));
+    vslot_[x64::id(x)] = 1u << slot;
+    if (cacheable) {
+        cache_set(vc_, index, x64::id(x));
+        if (source >= 0) {
+            alias_drop_guest(index);
             vc_.dirty |= 1u << x64::id(x);
             fault_reopen();
         }
-        return x;
     }
-    const auto x = cacheable ? alloc_vec_for(index) : alloc_vec();
-    if (alloc_pass_ == 1) s_.scratch_use[index_].loads |= 1ull << (32 + index);
-    vmove(x, ptr(Gp::r15, v_disp(index)));
-    vslot_[x64::id(x)] = 1u << index;
-    if (cacheable) cache_set(vc_, index, x64::id(x));
     return x;
 }
 
@@ -5237,24 +5204,40 @@ void RegionEmitter::slot_alias_materialize(unsigned guest) {
     vslot_alias_[guest] = -1;
     --slot_alias_count_;
     --alias_count_;
-    slot_aliases_of(guest);
+    // Normally readers go first and can all reuse one temporary. In a
+    // rotation, writing those readers also overwrites our source. Save it
+    // across the recursion only in that case. The bound also handles a
+    // path into a different cycle that does not contain this guest.
+    bool cycle = false;
+    auto next = vslot_alias_[source];
+    for (unsigned left = slot_alias_count_; next >= 0 && left; --left) {
+        if (static_cast<unsigned>(next) == guest) { cycle = true; break; }
+        next = vslot_alias_[next];
+    }
+    if (!cycle) slot_aliases_of(guest);
     const auto from = ptr(Gp::r15, v_disp(static_cast<unsigned>(source)));
     const auto to = ptr(Gp::r15, v_disp(guest));
     if (const auto spare = free_xmm_ & ~vc_.mask & 0xffffu; spare != 0) {
         const auto t = x64::xmm(static_cast<unsigned>(std::countr_zero(spare)));
         vmove(t, from);
+        if (cycle) {
+            free_xmm_ &= ~(1u << x64::id(t));
+            slot_aliases_of(guest);
+            free_xmm_ |= 1u << x64::id(t);
+        }
         vmove(to, t);
     } else {
-        for (const std::int32_t half : {0, 8}) {
-            auto f = from, d = to;
-            f.disp += half;
-            d.disp += half;
-            a_.emit_rm(0, false, {0xff}, 6, f);   // push qword [r15 + source slot]
-            a_.emit_rm(0, false, {0x8f}, 0, d);   // pop qword [r15 + guest slot]
-        }
+        auto from_hi = from, to_hi = to;
+        from_hi.disp += 8;
+        to_hi.disp += 8;
+        a_.emit_rm(0, false, {0xff}, 6, from_hi);   // push both halves before any slot changes
+        a_.emit_rm(0, false, {0xff}, 6, from);
+        if (cycle) slot_aliases_of(guest);
+        a_.emit_rm(0, false, {0x8f}, 0, to);
+        a_.emit_rm(0, false, {0x8f}, 0, to_hi);
     }
-    // Hosts holding slot s's value now match the guest's slot too.
-    const auto bit = 1u << guest, src = 1u << static_cast<unsigned>(source);
+    // Only propagate slot identity if the source still holds that value.
+    const auto bit = 1u << guest, src = cycle ? 0u : 1u << static_cast<unsigned>(source);
     for (auto& s : vslot_) s = (s & src) ? (s | bit) : (s & ~bit);
 }
 

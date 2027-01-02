@@ -330,7 +330,11 @@ unsigned pair(EmitContext& ctx, std::uint32_t w) {
     if (load) {
         const bool direct = rt != rt2 && ctx.vec_write_deferred(rt);
         const bool reverse = !direct && rt != rt2 && ctx.vec_write_deferred(rt2);
-        const bool packed = !direct && !reverse && rt != rt2 && bytes < 16 && mv.v.avx;
+        // For S pairs with both endpoints pinned, two independent VMOVSS
+        // loads and a register copy avoid two dependent lane shuffles. Stage
+        // the first load until the second has succeeded.
+        const bool split_s = bytes == 4 && ctx.vec_pinned(rt) && ctx.vec_pinned(rt2) && ctx.vec_scratch_avail() > 0;
+        const bool packed = !direct && !reverse && !split_s && rt != rt2 && bytes < 16 && mv.v.avx;
         const Xmm t = direct || reverse || packed ? Xmm{} : ctx.temp_vec();
         const Xmm d1 = ctx.write_vec(rt);
         const Xmm d2 = ctx.write_vec(rt2);
@@ -523,11 +527,12 @@ unsigned multiple(EmitContext& ctx, std::uint32_t w) {
     if (!load && structure == 4 && size < 3 && neon_on(neon_old_struct)) {
         // ST4: each 16-byte output chunk is stored as soon as it is built, and
         // the second operand of every unpack may stay in its context slot:
-        // 3 temps and at most 4 sources (5 XMM registers when the odd sources
-        // are in memory; 10 before), so it fits beside 10 pinned registers.
+        // Reserve the three temporaries before borrowing the odd sources.
+        // A loop preset may have cached them in the last scratch registers,
+        // in which case allocation can still evict them and fold the loads.
         const Xmm x0 = in_reg(ctx, source(ctx, reg(0))), x2 = in_reg(ctx, source(ctx, reg(2)));
-        const Src x1 = source(ctx, reg(1)), x3 = source(ctx, reg(3));
         const Xmm t0 = v.temp(), t1 = v.temp(), c = v.temp();
+        const Src x1 = source(ctx, reg(1)), x3 = source(ctx, reg(3));
         for (unsigned half = 0; half < (q ? 2u : 1u); ++half) {
             v.op(half ? op::punpckhdq : op::punpckldq, t0, x0, x1);   // a b a b
             v.op(half ? op::punpckhdq : op::punpckldq, t1, x2, x3);   // c d c d
@@ -729,11 +734,15 @@ unsigned multiple(EmitContext& ctx, std::uint32_t w) {
             } else {
                 for (unsigned i = 0; i < nchunks; ++i) c[i] = ctx.temp_vec();
             }
-            // Load the last chunk first (the only partial one for 64-bit LD3).
-            for (unsigned k = nchunks; k-- > 0;) {
+            // Probe both ends before using any other live destination.
+            // The last chunk is in scratch. If the first chunk faults on
+            // the lower page, its destination is still unchanged too.
+            const auto load_chunk = [&](unsigned k) {
                 const unsigned bytes = std::min(16u, total - 16 * k);
                 mv.load(bytes, c[k], offset(m, static_cast<std::int32_t>(16 * k)), Gp::none);
-            }
+            };
+            load_chunk(nchunks - 1);
+            for (unsigned k = 0; k + 1 < nchunks; ++k) load_chunk(k);
             if (structure == 2) {
                 if (q) {
                     if (size == 3) {

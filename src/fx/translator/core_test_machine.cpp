@@ -85,6 +85,8 @@ TestMachine::TestMachine(TranslateOptions opts, std::size_t arena_bytes) : optio
     const auto store_globals = [&] {
         for (unsigned g = 0; g < 32; ++g)
             if ((conv.guest_mask >> g) & 1u) a.mov(64, ptr(Gp::r15, x_disp(g)), x64::gp(static_cast<unsigned>(conv.host[g])));
+        for (unsigned v = 0; v < 32; ++v)
+            if ((conv.vector_mask >> v) & 1u) a.movups(ptr(Gp::r15, v_disp(v)), x64::xmm(static_cast<unsigned>(conv.vector_host[v])));
     };
     // Arena offset 0: the lookup miss stub (empty lookup slots decode here,
     // as in the runtime; see fx/runtime/runtime.hpp): rcx is the target.
@@ -127,6 +129,8 @@ TestMachine::TestMachine(TranslateOptions opts, std::size_t arena_bytes) : optio
     a.mov(32, ptr(Gp::r15, ctx_disp(offsetof(GuestContext, hw_rsb_free))), static_cast<std::int32_t>(kHwRsbEntries));
     for (unsigned g = 0; g < 32; ++g)
         if ((conv.guest_mask >> g) & 1u) a.mov(64, x64::gp(static_cast<unsigned>(conv.host[g])), ptr(Gp::r15, x_disp(g)));
+    for (unsigned v = 0; v < 32; ++v)
+        if ((conv.vector_mask >> v) & 1u) a.movups(x64::xmm(static_cast<unsigned>(conv.vector_host[v])), ptr(Gp::r15, v_disp(v)));
     a.jmp(Gp::rdx);
     // common return
     a.align(16);

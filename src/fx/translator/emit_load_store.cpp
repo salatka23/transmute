@@ -15,13 +15,16 @@ using x64::ptr;
 // Code-byte hygiene for the persistent cache's relocation audit, which flags
 // any 8-byte window of code whose value lies in the module: a disp32 such as
 // 0x140 followed by a zero immediate reads as 0x00000001_40xxxxxx. Stores of
-// XZR therefore use a zeroed register unless the displacement is a disp8.
+// XZR therefore check the displacement before using an immediate zero.
 // ([modrm 0x4x][disp8 1][imm32 0] reads as 0x00000001_4xxxxxxx too.)
 bool RegionEmitter::disp8(const Mem& m) { return m.disp >= -128 && m.disp <= 127 && m.disp != 1; }
 
 Gp RegionEmitter::zero_reg() {
     const auto z = alloc();
-    zero(z);
+    // Even if guest flags die at the next instruction, a fault at the
+    // store still exposes the incoming EFLAGS through its fault map.
+    if (is_host(flags_)) a_.mov_imm(z, 0);
+    else zero(z);
     return z;
 }
 
@@ -237,6 +240,9 @@ unsigned RegionEmitter::fold_family_access(const Inst& d) {
     if (indexed && f.rm < 32) return 0;   // three registers: no x64 form
     if ((pb.writes >> d.rd) & 1u) return 0;
     if (!gpr_dead_after(index_ + 1, d.rd)) return 0;
+    // A folded structure store bypasses the normal access preamble.
+    // Resolve its slot copies before the unpack needs all scratch XMMs.
+    if (slot_alias_count_ && std::popcount(pb.vreads) >= 3) slot_aliases_all();
     const auto add_index = index_;
     const auto add_pc = pc_;
     f.index = add_index;
@@ -296,6 +302,16 @@ bool sole_zf_cf_consumer(const Plan& plan, std::int32_t alu_index, bool allow_si
         if (pj.writes_flags || pj.may_fault || pj.flow != Flow::normal) return false;
     }
     return false;
+}
+
+// Writeback runs only after every faulting access has completed.
+bool compact_writeback(x64::Assembler& a, Gp w, Gp base, std::int32_t imm) {
+    if (w != base) return false;
+    if (imm == 1 || imm == -1) a.emit_rr(0, true, {0xff}, imm < 0 ? 1u : 0u, x64::id(w));
+    else if (imm == 128) a.sub(64, w, -128);
+    else if ((x64::id(w) & 7u) == 4u) a.add(64, w, imm);   // avoid LEA's SIB
+    else return false;
+    return true;
 }
 
 constexpr bool safe_ls_imm32(std::int32_t i32, bool allow_zero) {
@@ -392,6 +408,18 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
     const auto& c = pb.inst;
     const unsigned bits = 8u << d.size;
 
+    const auto load_dest_dead = [&](std::int32_t at, unsigned g) -> bool {
+        if (gpr_dead_after(at, g)) return true;
+        if (!dead_on_ && at + 1 < n) {
+            const auto& pbr = plan_.insts[static_cast<std::size_t>(at) + 1];
+            if (!pbr.leader && pbr.pc == plan_.insts[static_cast<std::size_t>(at)].pc + 4 &&
+                pbr.flow == Flow::cond && !(pbr.reads & (1u << g)) &&
+                dead_from(plan_, pbr.taken, g) && dead_from(plan_, pbr.fall, g, pbr.taken))
+                return true;
+        }
+        return false;
+    };
+
     // The consumer replaces the extension of a load, never its access width.
     // Likewise REV after a full-width load can byte-swap in the load itself.
     const bool extend = c.kind == Kind::bitfield && c.op != 1 && c.amount == 0 && c.imms + 1u == bits;
@@ -411,7 +439,7 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
     // zero-extended operand, but its sign bit is not the ARM result's N.
     const auto width = c.sf ? 64u : 32u;
     if (c.kind == Kind::logic_shift && c.op == 3 && !c.invert && !c.amount && c.rd == 31 &&
-        (c.rn == d.rd) != (c.rm == d.rd) && gpr_dead_after(alu_index, d.rd) &&
+        (c.rn == d.rd) != (c.rm == d.rd) && load_dest_dead(alu_index, d.rd) &&
         (bits == width || (bits < width && d.mem == MemOp::load && sole_zf_cf_consumer(plan_, alu_index)))) {
         const auto other = c.rn == d.rd ? c.rm : c.rn;
         if (other == 31) return 0;
@@ -422,7 +450,7 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
             const bool fits = bits != 64 ||
                 static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(kval))) == kval;
             const auto i32 = static_cast<std::int32_t>(static_cast<std::uint32_t>(kval));
-            const bool imm_ok = bits < 32 ? (i32 != 0 || disp8(m))
+            const bool imm_ok = bits < 32 ? (i32 != 0 || disp8(m) || safe_ls_imm32(m.disp, true))
                                           : (safe_ls_imm32(i32, false) || (i32 == 1 && m.disp == 0 && m.index == Gp::none));
             if (fits && imm_ok) {
                 note_write(d.rd);
@@ -451,8 +479,11 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
         const unsigned nbits = 8u << d.size;
         const std::int64_t smax = (1LL << (nbits - 1)) - 1;
         if (c.kind == Kind::add_sub_imm && c.op == 1 && c.s && c.rd == 31 && c.rn == d.rd &&
-            c.imm >= 0 && c.imm <= smax && (c.imm != 0 || disp8(m)) && gpr_dead_after(alu_index, d.rd) &&
-            sole_zf_cf_consumer(plan_, alu_index, true)) {
+            c.imm >= 0 && c.imm <= smax && (c.imm != 0 || disp8(m) || safe_ls_imm32(m.disp, true)) &&
+            load_dest_dead(alu_index, d.rd) &&
+            // LDRSB/SH W zeroes the upper word of X. A subsequent X
+            // comparison then agrees on Z and C, but not signed ordering.
+            sole_zf_cf_consumer(plan_, alu_index, !c.sf || d.mem == MemOp::load_signed64)) {
             note_write(d.rd);
             mark_may_fault();
             a_.alu(x64::Alu::cmp, nbits, m, static_cast<std::int32_t>(c.imm));
@@ -506,27 +537,48 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
                 }
             }
             // (b) LDR* + AND/ORR/EOR/ANDS #imm into distinct destination
-            if (c.kind == Kind::logic_imm && (c.s || !keep_flags() || !flags_read_after())) {
+            if (c.kind == Kind::logic_imm) {
                 const auto mask = cbits == 64 ? ~0ULL : 0xffffffffULL;
                 const auto kval = static_cast<std::uint64_t>(c.imm) & mask;
-                const bool fits = !c.sf ||
-                    static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(kval))) == kval;
-                if (fits && !(c.op == 0 && (kval == 0xff || kval == 0xffff || kval == 0xffffffffULL))) {
-                    if (!c.s && keep_flags()) materialize(true);
+                // Flag-free zero-extending AND masks (#0xff, #0xffff, #0xffffffff):
+                // load directly into dst(c.rd) at the original memory width and
+                // narrow in-place, eliminating the scratch temp and mov.
+                if (!c.s && c.op == 0 && (kval == 0xff || kval == 0xffff || (c.sf && kval == 0xffffffffULL))) {
                     const auto dest = dst(c.rd);
                     mark_may_fault();
                     access(d, dest, m, 1u << d.size, d.mem, c.sf);
                     fault_close();
                     if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
-                    static constexpr x64::Alu kLOps[4] = {x64::Alu::and_, x64::Alu::or_, x64::Alu::xor_, x64::Alu::and_};
-                    a_.alu(kLOps[c.op], cbits, dest, static_cast<std::int32_t>(static_cast<std::uint32_t>(kval)));
-                    zf_inst_ = alu_index;
-                    logic_flags_inst_ = alu_index;
-                    zf_guest_ = static_cast<std::uint8_t>(c.rd);
-                    zf_bits_ = static_cast<std::uint8_t>(cbits);
-                    if (c.s) set_flags(FlagsProducer::logic);
-                    else if (is_host(flags_)) flags_ = FlagsState::ctx;
+                    const unsigned mask_bits = kval == 0xff ? 8u : (kval == 0xffff ? 16u : 32u);
+                    if (!(d.mem == MemOp::load && bits <= mask_bits)) {
+                        if (mask_bits == 32) a_.mov(32, dest, dest);
+                        else a_.movzx(32, dest, dest, mask_bits);
+                    }
                     return 1;
+                }
+                if (c.s || !keep_flags() || !flags_read_after()) {
+                    const bool and_narrow32 = c.sf && (c.op == 0 || c.op == 3) && kval <= 0xffffffffULL &&
+                                              (!c.s || kval <= 0x7fffffffULL);
+                    const bool fits = !c.sf || and_narrow32 ||
+                        static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(kval))) == kval;
+                    if (fits) {
+                        if (!c.s && keep_flags()) materialize(true);
+                        const auto dest = dst(c.rd);
+                        mark_may_fault();
+                        access(d, dest, m, 1u << d.size, d.mem, c.sf);
+                        fault_close();
+                        if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+                        static constexpr x64::Alu kLOps[4] = {x64::Alu::and_, x64::Alu::or_, x64::Alu::xor_, x64::Alu::and_};
+                        const unsigned alu_bits = and_narrow32 ? 32u : cbits;
+                        a_.alu(kLOps[c.op], alu_bits, dest, static_cast<std::int32_t>(static_cast<std::uint32_t>(kval)));
+                        zf_inst_ = alu_index;
+                        if (!and_narrow32 || kval <= 0x7fffffffULL) logic_flags_inst_ = alu_index;
+                        zf_guest_ = static_cast<std::uint8_t>(c.rd);
+                        zf_bits_ = static_cast<std::uint8_t>(cbits);
+                        if (c.s) set_flags(FlagsProducer::logic);
+                        else if (is_host(flags_)) flags_ = FlagsState::ctx;
+                        return 1;
+                    }
                 }
             }
             // (c) LDR* + ADD/SUB/ADDS/SUBS #imm into distinct destination
@@ -541,8 +593,12 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
                 access(d, dest, m, 1u << d.size, d.mem, c.sf);
                 fault_close();
                 if (!pinned(d.rd)) cache_drop_guest(gc_, d.rd);
-                if (use_flag_op) {
-                    if (c.op) a_.sub(cbits, dest, imm);
+                const bool compact = !keep_flags() && !family_mode_ &&
+                    (imm == 1 || (!c.op && imm == 128) || (x64::id(dest) & 7u) == 4u);
+                if (use_flag_op || compact) {
+                    if (!c.s && imm == 1) a_.emit_rr(0, cbits == 64, {0xff}, c.op ? 1u : 0u, x64::id(dest));
+                    else if (!c.s && !c.op && imm == 128) a_.sub(cbits, dest, -128);
+                    else if (c.op) a_.sub(cbits, dest, imm);
                     else a_.add(cbits, dest, imm);
                     zf_inst_ = alu_index;
                     if (feeds_br && is_sign_tbz) logic_flags_inst_ = alu_index;
@@ -570,7 +626,7 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
         const std::uint64_t nmask = (1ULL << nbits) - 1u;
         if (c.kind == Kind::add_sub_imm && c.op == 1 && c.s && c.rd == 31 && c.rn == d.rd &&
             c.imm >= 0 && static_cast<std::uint64_t>(c.imm) <= nmask &&
-            (c.imm != 0 || disp8(m)) && gpr_dead_after(alu_index, d.rd) &&
+            (c.imm != 0 || disp8(m) || safe_ls_imm32(m.disp, true)) && load_dest_dead(alu_index, d.rd) &&
             sole_zf_cf_consumer(plan_, alu_index)) {
             note_write(d.rd);
             mark_may_fault();
@@ -581,11 +637,12 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
             return 1;
         }
         if (c.kind == Kind::logic_imm && c.op == 3 && c.s && c.rd == 31 && c.rn == d.rd &&
-            gpr_dead_after(alu_index, d.rd)) {
+            load_dest_dead(alu_index, d.rd)) {
             const auto kval = static_cast<std::uint64_t>(c.imm) & (c.sf ? ~0ULL : 0xffffffffULL);
             const auto nval = kval & nmask;
             const bool sign_bit = (nval & (1ULL << (nbits - 1))) != 0;
-            if ((nval != 0 || disp8(m)) && (!sign_bit || sole_zf_cf_consumer(plan_, alu_index))) {
+            if ((nval != 0 || disp8(m) || safe_ls_imm32(m.disp, true)) &&
+                (!sign_bit || sole_zf_cf_consumer(plan_, alu_index))) {
                 note_write(d.rd);
                 mark_may_fault();
                 a_.test(nbits, m, static_cast<std::int32_t>(nval));
@@ -596,7 +653,7 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
             }
         }
         if (c.kind == Kind::add_sub_shift && c.op == 1 && c.s && c.rd == 31 && c.amount == 0 &&
-            (c.rn == d.rd) != (c.rm == d.rd) && gpr_dead_after(alu_index, d.rd) &&
+            (c.rn == d.rd) != (c.rm == d.rd) && load_dest_dead(alu_index, d.rd) &&
             sole_zf_cf_consumer(plan_, alu_index)) {
             const unsigned other = c.rn == d.rd ? c.rm : c.rn;
             if (other < 31 && already_narrow(other, nbits)) {
@@ -773,9 +830,9 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
     // 1. CMP #imm or CMN #imm. As in e_add_sub_imm, substituting CMP #-imm
     // for CMN is exact except for zero (carry) and INT_MIN (overflow).
     if (c.kind == Kind::add_sub_imm && (c.op || c.imm != 0) && c.s && c.rd == 31 && c.rn == d.rd &&
-        gpr_dead_after(alu_index, d.rd)) {
+        load_dest_dead(alu_index, d.rd)) {
         const auto imm = c.op ? c.imm : -c.imm;   // ARM immediates are at most 24 bits
-        if (imm == static_cast<std::int32_t>(imm)) {
+        if (imm == static_cast<std::int32_t>(imm) && (imm != 0 || disp8(m) || safe_ls_imm32(m.disp, true))) {
             mark_may_fault();
             a_.alu(x64::Alu::cmp, bits, m, static_cast<std::int32_t>(imm));
             fault_close();
@@ -787,12 +844,12 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
     // 2. LDR Wt/Xt, [mem]; TST Wt/Xt, #imm (dead load destination; avoid imm32 0/1 AOT pattern
     // unless [base] has no disp/SIB).
     if (c.kind == Kind::logic_imm && c.op == 3 && c.s && c.rd == 31 && c.rn == d.rd &&
-        gpr_dead_after(alu_index, d.rd)) {
+        load_dest_dead(alu_index, d.rd)) {
         const auto kval = static_cast<std::uint64_t>(c.imm) & (is64 ? ~0ULL : 0xffffffffULL);
         const bool fits = is64 ? static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(kval))) == kval
                                : true;
         const auto i32 = static_cast<std::int32_t>(static_cast<std::uint32_t>(kval));
-        if (fits && i32 != 0 && (i32 != 1 || (m.disp == 0 && m.index == Gp::none))) {
+        if (fits && i32 != 0 && (safe_ls_imm32(i32, false) || (i32 == 1 && m.disp == 0 && m.index == Gp::none))) {
             mark_may_fault();
             a_.test(bits, m, i32);
             fault_close();
@@ -803,7 +860,7 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
     }
     // 3. LDR Wt/Xt, [mem]; CMP Wn/Xn, Wt/Xt (or CMP Wt/Xt, Wm/Xm[, shift #amt]).
     if (c.kind == Kind::add_sub_shift && c.op == 1 && c.s && c.rd == 31 &&
-        gpr_dead_after(alu_index, d.rd)) {
+        load_dest_dead(alu_index, d.rd)) {
         if (c.amount == 0 && c.rm == d.rd && c.rn != d.rd) {
             const auto nv = val(c.rn);
             const Gp nr = nv.is_zero() ? zero_reg() : in_reg(nv);
@@ -827,7 +884,7 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
     }
     // 3b. LDR Wt/Xt, [mem]; CMP (extended register), including Go's `CMP SP, Xt`.
     if (c.kind == Kind::add_sub_ext && c.op == 1 && c.s && c.rd == 31 && c.amount == 0 &&
-        gpr_dead_after(alu_index, d.rd)) {
+        load_dest_dead(alu_index, d.rd)) {
         if (c.rm == d.rd && c.rn != d.rd && (c.shift & 3u) >= (is64 ? 3u : 2u)) {
             const auto nr = in_reg(val(c.rn, true));
             mark_may_fault();
@@ -851,7 +908,7 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
     // CMN register has no result. Only the scratch holding the other
     // operand changes, and only after the load succeeds.
     if (c.kind == Kind::add_sub_shift && !c.op && c.s && c.rd == 31 && !c.amount && c.rn < 31 && c.rm < 31 &&
-        (c.rn == d.rd) != (c.rm == d.rd) && gpr_dead_after(alu_index, d.rd)) {
+        (c.rn == d.rd) != (c.rm == d.rd) && load_dest_dead(alu_index, d.rd)) {
         const auto tmp = copy_of(val(c.rn == d.rd ? c.rm : c.rn));
         mark_may_fault();
         a_.alu(x64::Alu::add, bits, tmp, m);
@@ -908,6 +965,7 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
     FlagsProducer prod = FlagsProducer::logic;
     bool is_logic = false;
     bool other_is_sp = false;
+    bool load_is_lhs_sub = false;
     unsigned other = 31;
     if (c.kind == Kind::logic_shift && !c.invert && c.amount == 0 && c.rd < 31) {
         static constexpr x64::Alu kOps[4] = {x64::Alu::and_, x64::Alu::or_, x64::Alu::xor_, x64::Alu::and_};
@@ -926,6 +984,11 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
             other = c.rn;
             alu_op = x64::Alu::sub;
             prod = FlagsProducer::sub;
+        } else if (c.rn == d.rd && c.rm != d.rd && c.rd != d.rd && c.rd != c.rm) {
+            other = c.rm;
+            alu_op = x64::Alu::sub;
+            prod = FlagsProducer::sub;
+            load_is_lhs_sub = true;
         }
     } else if (c.kind == Kind::add_sub_ext && c.amount == 0 && c.rd < 31 &&
                (c.shift & 3u) >= (is64 ? 3u : 2u)) {
@@ -943,8 +1006,42 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
     }
     if (other >= 31 && !other_is_sp) return 0;
     if (c.rd != d.rd && !gpr_dead_after(alu_index, d.rd)) return 0;
-    // VEH fault exactness: never overwrite a pinned destination before the faulting load-op.
-    if (c.rd != other && pinned(c.rd)) return 0;
+    // A pinned destination must retain its old value at a fault. Load into it
+    // first, then apply the ALU operand. This also handles [m] - other.
+    if (load_is_lhs_sub || (c.rd != other && pinned(c.rd))) {
+        if (!load_is_lhs_sub && alu_op == x64::Alu::sub) return 0;   // other - [m]: non-commutative
+        const auto ov = val(other, other_is_sp);
+        // Non-flag ADD with live flags: `mov dd, [m]; lea dd, [dd + or_reg]` stays flag-free.
+        const bool lea_add = !c.s && alu_op == x64::Alu::add && keep_flags();
+        if (lea_add) {
+            const Gp oh = ov.is_reg() ? ov.r : (ov.is_mem() ? cached_gpr(ov.g) : Gp::none);
+            if (oh == Gp::none && (free_gpr_ & ~gc_.dirty) == 0) return 0;
+            const Gp or_reg = oh != Gp::none ? oh : in_reg(ov);
+            const auto dd = dst(c.rd);
+            mark_may_fault();
+            access(d, dd, m, 1u << d.size, d.mem, c.sf);
+            fault_close();
+            if (d.rd != c.rd && !pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+            a_.lea(bits, dd, ptr(dd, or_reg, 1));
+            return 1;
+        }
+        if (!c.s && keep_flags()) materialize(!flags_read_after());
+        const auto dd = dst(c.rd);
+        mark_may_fault();
+        access(d, dd, m, 1u << d.size, d.mem, c.sf);
+        fault_close();
+        if (d.rd != c.rd && !pinned(d.rd)) cache_drop_guest(gc_, d.rd);
+        alu(alu_op, bits, dd, resolve(ov));
+        if (!flags_saved_) {
+            zf_inst_ = alu_index;
+            if (is_logic) logic_flags_inst_ = alu_index;
+            zf_guest_ = static_cast<std::uint8_t>(c.rd);
+            zf_bits_ = static_cast<std::uint8_t>(bits);
+        }
+        if (c.s) set_flags(prod);
+        else if (is_host(flags_)) flags_ = FlagsState::ctx;
+        return 1;
+    }
     if (!pinned(c.rd) && pending_gpr_count_ >= std::size(pending_gpr_)) return 0;
 
     // Materialize live host flags to ctx->nzcv before mark_may_fault() (never
@@ -1168,9 +1265,12 @@ unsigned RegionEmitter::e_load_store(const Inst& d, unsigned index_mask_bits, st
             const auto& c = pb.inst;
             const unsigned lbits = 8u << d.size;
             const unsigned bbits = c.sf ? 64u : 32u;
-            // CMP [m], 0 encodes as 80/83 /7 00 (1-byte imm8 = 0, never 4 zero
-            // bytes), so disp32 displacements stay relocation-audit clean.
-            const bool compare = c.kind == Kind::compare_branch && lbits <= bbits;
+            // CMP [m], 0 encodes as 80/83 /7 00 (1-byte imm8 = 0). A disp32
+            // with (disp >> 8) == 1 (e.g. 0x140/0x182) followed by 0x00 can
+            // form an unrecorded 0x140xxxxxx / 0x182xxxxxx module-VA window;
+            // require disp8 or safe_ls_imm32(m.disp, true).
+            const bool compare = c.kind == Kind::compare_branch && lbits <= bbits &&
+                                 (disp8(m) || safe_ls_imm32(m.disp, true));
             // TEST r/m64 sign-extends imm32. Bit 31 would also test the high half.
             // Before an imm32 of 1, a disp8 of 0x40 or a SIB can resemble
             // a module VA to the relocation audit. Allow a plain [base] only.
@@ -1216,21 +1316,48 @@ unsigned RegionEmitter::e_load_store(const Inst& d, unsigned index_mask_bits, st
         const auto v = val(d.rd);
         Gp value = Gp::none;
         bool clobbered_flags = index_mask_bits != 0 && index_mask_bits != 8 && index_mask_bits != 16;
+        const bool can_coalesce_zero = !writeback && v.is_zero() && load_index == index_ && !folded_access_ &&
+                                       !index_mask_bits && cur_->flow == Flow::normal && isel_on(isel_no_fold);
+        bool next_is_zero_store = false;
+        if (can_coalesce_zero && !is_host(flags_) && bool_reader_ < 0 && !flags_saved_ &&
+            index_ + 1 < static_cast<std::int32_t>(plan_.insts.size())) {
+            const auto& pn = plan_.insts[static_cast<std::size_t>(index_) + 1];
+            if (!pn.leader && !pn.entry && pn.pc == cur_->pc + 4 && pn.flow == Flow::normal &&
+                lent_at(index_ + 1) == lent_) {
+                const auto& dn = pn.inst;
+                const bool is_str_z = dn.kind == Kind::load_store && dn.mem == MemOp::store &&
+                                      dn.mode == AddrMode::offset && dn.rd == 31;
+                const bool is_stp_z = dn.kind == Kind::load_store_pair && dn.mem == MemOp::store &&
+                                      dn.mode == AddrMode::offset && dn.rd == 31 && dn.ra == 31;
+                const bool base_ok = (is_str_z || is_stp_z) &&
+                    ((dn.rn == d.rn && d.mode == AddrMode::offset) || pinned(dn.rn) ||
+                     (dn.rn < 31 && cached_gpr(dn.rn) != Gp::none) || std::popcount(free_gpr_) >= 2);
+                // Coalescing via a shared `xor z, z` beats repeated `mov [m], 0` whenever
+                // either store is >= 32-bit, an STP, or disp32.
+                const bool worth = size >= 4 || is_stp_z || (is_str_z && ((1u << dn.size) >= 4 ||
+                                   dn.imm < -128 || dn.imm > 127 || dn.imm == 1));
+                next_is_zero_store = base_ok && worth;
+            }
+        }
         if (!v.is_zero()) value = in_reg(v);
-        if (value == Gp::none && !disp8(m)) {
-            value = zero_reg();   // avoid [disp32][imm 0] byte patterns
-            clobbered_flags = true;
+        if (value == Gp::none) {
+            const bool direct_imm0 = !next_is_zero_store &&
+                                     (disp8(m) || (safe_ls_imm32(m.disp, true) &&
+                                                   (size <= 2 || keep_flags() || (free_gpr_ & ~gc_.dirty) == 0)));
+            if (!direct_imm0) {
+                value = zero_reg();   // shorter for runs / 64b disp32, or avoids [disp32][imm 0] hazard
+                clobbered_flags = true;
+            }
         }
         mark_may_fault();
         if (value == Gp::none) a_.mov(size * 8, m, 0);
         else access(d, value, m, size, d.mem, d.sf);
         fault_close();
         // Coalesce immediately following straight-line zero stores (STR/STP WZR/XZR)
-        // when we already materialized a zeroed scratch register for a disp32 store,
-        // avoiding repeated `xor z, z` / `mov z, 0` across struct-zeroing runs while
-        // giving every store its exact architectural fault PC and fault map.
-        if (!writeback && v.is_zero() && value != Gp::none && load_index == index_ && !folded_access_ &&
-            !index_mask_bits && cur_->flow == Flow::normal && isel_on(isel_no_fold)) {
+        // when we materialized a zeroed scratch register, avoiding repeated
+        // `xor z, z` / `mov [m], 0` across struct-zeroing runs while giving every
+        // store its exact architectural fault PC and fault map.
+        if (can_coalesce_zero && value != Gp::none) {
             const auto n_inst = static_cast<std::int32_t>(plan_.insts.size());
             unsigned extra = 0;
             const auto* orig_cur = cur_;
@@ -1296,7 +1423,11 @@ unsigned RegionEmitter::e_load_store(const Inst& d, unsigned index_mask_bits, st
     }
     if (writeback) {
         const auto w = result(d.rn);
-        a_.lea(64, w, ptr(base, imm));
+        if (!keep_flags() && bool_reader_ < 0 && !family_mode_ && compact_writeback(a_, w, base, imm)) {
+            if (is_host(flags_)) flags_ = FlagsState::ctx;
+        } else {
+            a_.lea(64, w, ptr(base, imm));
+        }
     }
     return 0;
 }
@@ -1326,6 +1457,14 @@ void RegionEmitter::e_load_store_pair(const Inst& d) {
         }
         return dst(g, true);
     };
+    const auto emit_wb = [&](Gp forbid) {
+        const auto w = result_pair(d.rn, true, forbid);
+        if (!keep_flags() && bool_reader_ < 0 && !family_mode_ && compact_writeback(a_, w, base, imm)) {
+            if (is_host(flags_)) flags_ = FlagsState::ctx;
+        } else {
+            a_.lea(64, w, ptr(base, imm));
+        }
+    };
     if (d.mem == MemOp::store) {
         const auto v1 = val(d.rd), v2 = val(d.ra);
         // Paired 128-bit STP XZR, XZR via spare uncached XMM: 2 flag-free
@@ -1342,10 +1481,7 @@ void RegionEmitter::e_load_store_pair(const Inst& d) {
                 zf_inst_ = index_;
                 if (logic_flags_inst_ == index_ - 1) logic_flags_inst_ = index_;
             }
-            if (writeback) {
-                const auto w = result_pair(d.rn, true, Gp::none);
-                a_.lea(64, w, ptr(base, imm));
-            }
+            if (writeback) emit_wb(Gp::none);
             return;
         }
         // Paired 128-bit STP of adjacent unpinned 64-bit guest GPRs (x[g], x[g+1],
@@ -1371,17 +1507,20 @@ void RegionEmitter::e_load_store_pair(const Inst& d) {
                     zf_inst_ = index_;
                     if (logic_flags_inst_ == index_ - 1) logic_flags_inst_ = index_;
                 }
-                if (writeback) {
-                    const auto w = result_pair(d.rn, true, Gp::none);
-                    a_.lea(64, w, ptr(base, imm));
-                }
+                if (writeback) emit_wb(Gp::none);
                 return;
             }
         }
         const auto reg_of = [&](const Val& v) { return v.is_zero() ? Gp::none : in_reg(v); };
         auto r1 = reg_of(v1), r2 = reg_of(v2);
+        const bool z1_direct = r1 == Gp::none &&
+                               (disp8(m1) || (safe_ls_imm32(m1.disp, true) &&
+                                              (keep_flags() || (free_gpr_ & ~gc_.dirty) == 0)));
+        const bool z2_direct = r2 == Gp::none &&
+                               (disp8(m2) || (safe_ls_imm32(m2.disp, true) &&
+                                              (keep_flags() || (free_gpr_ & ~gc_.dirty) == 0)));
         bool clobbered_flags = false;
-        if ((r1 == Gp::none && !disp8(m1)) || (r2 == Gp::none && !disp8(m2))) {   // see e_load_store
+        if ((r1 == Gp::none && !z1_direct) || (r2 == Gp::none && !z2_direct)) {   // see e_load_store
             const auto z = zero_reg();
             clobbered_flags = true;
             if (r1 == Gp::none) r1 = z;
@@ -1425,10 +1564,7 @@ void RegionEmitter::e_load_store_pair(const Inst& d) {
             note_write(d.rd);
             note_write(d.ra);
             vmove(gmem(d.rd), tmp);
-            if (writeback) {
-                const auto w = result_pair(d.rn, true, Gp::none);
-                a_.lea(64, w, ptr(base, imm));
-            }
+            if (writeback) emit_wb(Gp::none);
             return;
         }
         // A pinned first destination with an unpinned (pending) or discarded
@@ -1442,10 +1578,7 @@ void RegionEmitter::e_load_store_pair(const Inst& d) {
             access(d, t2, m2, size, d.mem, d.sf);
             access(d, t1, m1, size, d.mem, d.sf);
             fault_close();
-            if (writeback) {
-                const auto w = result_pair(d.rn, true, t2);
-                a_.lea(64, w, ptr(base, imm));
-            }
+            if (writeback) emit_wb(t2);
             return;
         }
         // The first value goes to a scratch unless its destination is one:
@@ -1465,10 +1598,7 @@ void RegionEmitter::e_load_store_pair(const Inst& d) {
         fault_close();
         if (keep1 && pinned(d.rd) && !one_page) a_.mov(64, dst(d.rd), t1);
     }
-    if (writeback) {
-        const auto w = result_pair(d.rn, true, Gp::none);
-        a_.lea(64, w, ptr(base, imm));
-    }
+    if (writeback) emit_wb(Gp::none);
 }
 
 unsigned RegionEmitter::e_load_literal(const PlanInst& pi) {

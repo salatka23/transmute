@@ -4,6 +4,7 @@
 
 #include <windows.h>
 
+#include <bit>
 #include <iterator>
 
 namespace transmute::fx::host {
@@ -47,7 +48,7 @@ void set_process_below_normal_priority() noexcept {
 
 bool process_shutting_down() noexcept {
     using ShutdownFn = BOOLEAN(NTAPI*)();
-    static const auto fn = reinterpret_cast<ShutdownFn>(
+    static const auto fn = std::bit_cast<ShutdownFn>(
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress"));
     return fn && fn() != 0;
 }

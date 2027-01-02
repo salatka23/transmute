@@ -1016,7 +1016,7 @@ void DarwinServices::Impl::install_all() {
     }, 0);
     // __getdirentries64 uses 8-byte records and a descriptor-owned cursor.
     // Validate the complete result before writing it or advancing the cursor.
-    install("___getdirentries64", [this](auto& s, auto& m) -> std::uint64_t {
+    install("___getdirentries64", [this](transmute::CpuState& s, transmute::GuestMemory& m) -> std::uint64_t {
         const auto record = file(static_cast<int>(s.x[0]));
         std::lock_guard lock(record->mutex);
         if (record->closed) throw ServiceError{ebadf};

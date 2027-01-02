@@ -16,9 +16,18 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <vector>
 
-namespace transmute::fx::x64 { class Assembler; }
+namespace transmute::fx::cachefmt {
+struct RecordHeader;
+}
+
+namespace transmute::fx::x64 {
+class Assembler;
+enum class Gp : std::uint8_t;
+struct Label;
+}
 
 namespace transmute::fx::rt {
 
@@ -84,6 +93,9 @@ struct ArenaChunk {
     std::atomic<std::uint32_t> pending{0};
     // ---- region map lock (regions.cpp) ----
     std::vector<Region*> regions;   // installed regions, sorted by code address
+    // Keeps mapped cache views alive while any borrowed Region in `regions`
+    // references their read-only on-disk metadata; released on chunk reclaim.
+    std::vector<std::shared_ptr<const void>> cache_owners;
     std::uint32_t live = 0;         // regions not dead
     std::uint64_t live_bytes = 0;
 };
@@ -178,11 +190,10 @@ struct Stubs {
     const void* host_call_bridge{};  // Win64 function: r10 = guest target (execute faults)
     AbortFn abort_to_dispatcher{};   // rcx = ctx; jumps to dispatch_exit
     // Cross-region register convention (stubs.cpp): GuestContext::
-    // stub_indirect_live / stub_dispatch_exit / stub_host_return. Equal to
-    // indirect / dispatch_exit / nullptr without convention registers.
+    // The first two equal indirect / dispatch_exit without convention registers.
     const void* indirect_live{};
     const void* dispatch_exit_live{};
-    const void* host_return{};
+    const void* host_return{};   // ABI thunks and callbacks: flushed state, rbx = guest x30
     // Table shadows (runtime.hpp, table_shadow.cpp): rcx = target, rdx = index,
     // convention registers live. miss exits with ExitReason::table_shadow;
     // lookup takes the lookup for rcx.
@@ -193,6 +204,7 @@ struct Stubs {
 // The convention registers to/from GuestContext (r15 = biased context).
 void store_globals(x64::Assembler& a);
 void load_globals(x64::Assembler& a);
+void emit_return_probe(x64::Assembler& a, x64::Gp target, x64::Label miss, bool live);
 extern Stubs g_stubs;
 void generate_stubs();
 // Arena-relative UNWIND_INFO for an abi code frame body (0 if unsupported).
@@ -247,21 +259,42 @@ bool with_map_entry(std::uint64_t pc, void (*fn)(const void* host, void* arg), v
 
 // ---- regions / translation / linking -----------------------------------------------------
 struct ExitInfo {
+    std::uint64_t target_pc;
     std::uint32_t rel32_offset;
     std::int32_t original;       // rel32 to the unlinked tail
-    std::uint64_t target_pc;
-    bool linked;
-    // RegionExit::skip_rel32_offset (0: none) and its initial rel32 (to the
-    // flag store). Linked to a flags-dead entry, it is the field patched.
-    std::uint32_t skip_offset = 0;
+    // RegionExit::skip_rel32_offset's initial rel32 (to the flag store), or for
+    // the last entry of a full cold inline cache site, the trailing jmp's initial
+    // rel32 (mutually exclusive: an IC exit has no flag store).
     std::int32_t skip_original = 0;
     // The exit's node in the link or pending list of target_pc (regions.cpp
     // ExitRefs; an exit is in at most one), so removing it is O(1).
     std::uint32_t ref_node = UINT32_MAX;
-    // RegionExit::ic_offset (0: none): a BLR's inline cache. target_pc is 0
-    // (in no list) until its first fill (link_exit) sets it and the imm64.
-    std::uint32_t ic_offset = 0;
+    // Bit 0: linked. Bit 1: is_ic (upper bits hold ic_offset, else skip_offset).
+    // skip_offset is 4-byte aligned, ic_offset is 8-byte aligned, and the two
+    // are mutually exclusive (validated by decode_record and region_is_valid).
+    std::uint32_t aux = 0;
+
+    static constexpr std::uint32_t kLinkedBit = 1u;
+    static constexpr std::uint32_t kIcBit = 2u;
+    static constexpr std::uint32_t kOffsetMask = ~std::uint32_t{3u};
+
+    static constexpr std::uint32_t pack_aux(bool is_linked, std::uint32_t skip_off,
+                                            std::uint32_t ic_off) noexcept {
+        return (is_linked ? kLinkedBit : 0u) | (ic_off ? (ic_off | kIcBit) : skip_off);
+    }
+    [[nodiscard]] bool linked() const noexcept { return (aux & kLinkedBit) != 0; }
+    void set_linked(bool v) noexcept {
+        if (v) aux |= kLinkedBit;
+        else aux &= ~kLinkedBit;
+    }
+    [[nodiscard]] std::uint32_t skip_offset() const noexcept {
+        return (aux & kIcBit) == 0 ? (aux & kOffsetMask) : 0u;
+    }
+    [[nodiscard]] std::uint32_t ic_offset() const noexcept {
+        return (aux & kIcBit) != 0 ? (aux & kOffsetMask) : 0u;
+    }
 };
+static_assert(sizeof(ExitInfo) == 32);
 
 // A fixed array inside a region's metadata block (a region and all its
 // arrays are one allocation from its code chunk's metadata, see install;
@@ -277,42 +310,63 @@ struct RegionArray {
     T& operator[](std::size_t i) const noexcept { return data_[i]; }
 };
 
-struct Region {
-    std::uint64_t guest_start{};
-    std::uint8_t* code{};
-    std::uint32_t size{};
-    std::uint32_t hot_size{};   // TranslationStats::hot_bytes: [0, hot_size) is the body, the rest cold
+// Immutable metadata arrays copied into the chunk's metadata block for JIT
+// regions and fallback cached records whose on-disk view cannot be borrowed.
+struct OwnedRegionMeta {
     RegionArray<RegionEntry> entries;
-    RegionArray<ExitInfo> exits;                 // sorted by rel32_offset
     RegionArray<FaultSite> faults;               // sorted by host_begin
     RegionArray<PinnedRegister> pins;
     RegionArray<FaultMap> fault_maps;            // FaultSite::map (write-back register cache)
     RegionArray<PinnedRegister> fault_map_regs;
     RegionArray<std::pair<std::uint64_t, std::uint64_t>> guest_ranges;
+    // JIT translations of registered code: a hash of the guest bytes (guest
+    // ranges) at install, never 0; 0 = not hashed (cached and image regions).
+    // A JIT write window's pages are checked against it (regions.cpp).
+    std::uint64_t guest_hash{};
+};
+
+struct Region {
+    std::uint64_t guest_start{};
+    std::uint8_t* code{};
+    ExitInfo* exits_data{};      // sorted by rel32_offset
+    std::uint32_t* counter{};    // tier 0: the entry counter (outside code)
+    // Monotonic sequence assigned when this region was installed (regions.cpp),
+    // paired with ThreadState::guest_inactive_seq so RSB and fast_lookup scrubs
+    // skip threads that have been idle in host code since before install.
+    std::uint64_t install_seq{};
+    // When `mapped` is true, immutable metadata (entries, faults, pins,
+    // fault_maps, fault_map_regs, guest_ranges) is read directly from the
+    // validated on-disk cache record (pinned by ArenaChunk::cache_owners)
+    // rebased by `record_base`. Otherwise `owned` points to OwnedRegionMeta
+    // placed in this region's chunk metadata block.
+    union {
+        const cachefmt::RecordHeader* record;
+        OwnedRegionMeta* owned;
+    };
+    std::uint64_t record_base{};
+    std::uint32_t size{};
+    std::uint32_t hot_size{};    // TranslationStats::hot_bytes: [0, hot_size) is the body, the rest cold
+    std::uint32_t exit_count{};
+    std::uint32_t chunk{};       // arena_chunk of `code` (the run's head)
+    // Head of this region's intrusive list in PageLists (regions.cpp), so
+    // killing a region unlinks it from every page in O(1) instead of scanning
+    // each page's region list.
+    std::uint32_t page_list_head{UINT32_MAX};
     bool dead{};
     // TranslatedRegion::tier. A tier-0 region's entries are replaced by a
     // tier-1 translation once its entry counter runs out; it stays valid
     // (threads inside it, stale links) but is no longer reachable from the
     // map, the lookup table, links or RSBs.
     std::uint8_t tier{1};
-    std::uint32_t* counter{};    // tier 0: the entry counter (outside code)
-    std::uint32_t chunk{};       // arena_chunk of `code` (the run's head)
     // A higher tier replaced all its entries: unreachable but not dead (still
     // on its pages, for SMC); its chunk counts it as dead (reclaim evicts it).
     bool retired{};
-    // Head of this region's intrusive list in PageLists (regions.cpp), so
-    // killing a region unlinks it from every page in O(1) instead of scanning
-    // each page's region list.
-    std::uint32_t page_list_head{UINT32_MAX};
-    // JIT translations of registered code: a hash of the guest bytes (guest
-    // ranges) at install, never 0; 0 = not hashed (cached and image regions).
-    // A JIT write window's pages are checked against it (regions.cpp).
-    std::uint64_t guest_hash{};
-    // Monotonic sequence assigned when this region was installed (regions.cpp),
-    // paired with ThreadState::guest_inactive_seq so RSB and fast_lookup scrubs
-    // skip threads that have been idle in host code since before install.
-    std::uint64_t install_seq{};
+    bool mapped{};
+
+    [[nodiscard]] RegionArray<ExitInfo> exits() const noexcept { return {exits_data, exit_count}; }
+    [[nodiscard]] std::uint64_t guest_hash() const noexcept { return mapped ? 0 : owned->guest_hash; }
 };
+static_assert(sizeof(Region) == 80);
 
 std::uint64_t current_install_seq() noexcept;
 

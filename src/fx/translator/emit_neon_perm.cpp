@@ -402,6 +402,13 @@ unsigned emit_permute(EmitContext& ctx, std::uint32_t w) {
     if (size == 3 && !q) return 0;
     V v(ctx);
     const bool second = (opc & 4) != 0;
+    if (q && size == 2 && rn == rm && (opc & 3) == 2) {
+        // TRN1/2 Vd.4S, Vn.4S, Vn.4S duplicates each even/odd lane.
+        const Src n = source(ctx, rn);
+        const Xmm d = ctx.write_vec(rd);
+        v.un(second ? SseOp{0xf3, 1, 0x16} : SseOp{0xf3, 1, 0x12}, d, n);   // MOVSHDUP / MOVSLDUP
+        return 1;
+    }
     // Forms that use Vm once, as the second source: it may stay in memory.
     const bool m_once = !q || (opc & 3) == 3 || ((opc & 3) == 1 && size >= 2) || ((opc & 3) == 2 && size == 3);
     const Xmm n = ctx.read_vec(rn);

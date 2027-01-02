@@ -348,9 +348,16 @@ std::uint64_t translator_family_fingerprint();
 // Fixed for the process (read once; folded into the translator fingerprint):
 // TRANSMUTE_FX_GLOBALS=<list> (e.g. sp,x19,x20,x29,x30; "none") or
 // TRANSMUTE_FX_CORE=noglobals (none: every boundary is the flushed state).
+// SIMD&FP registers in `vector_mask` (all 128 bits) follow the same rules in
+// host register vector_host[v], one of xmm6-xmm15, which Win64 callees keep.
 struct RegisterConvention {
     std::uint32_t guest_mask{};   // bit g = Xg (31 = SP)
     std::int8_t host[32]{};       // host GPR id of each convention register, else -1
+    std::uint32_t vector_mask{};  // bit v = Vv
+    std::int8_t vector_host[32]{};   // host XMM id of each convention register, else -1
+    // Host returns must use the same slot lookup as translated RET. Standalone
+    // runtime clients with no translator retain the stack protocol.
+    bool pc_indexed_returns{};
 };
 const RegisterConvention& translator_register_convention();
 

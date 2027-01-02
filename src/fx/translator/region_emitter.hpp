@@ -441,6 +441,7 @@ private:
     void compute_pin_need();               // backward pin-read liveness across faults & CFG
     // Pinned GPRs the straight-line code from entry `index` overwrites before
     // anything can observe them (read, fault, exit, block end): not loaded there.
+    [[nodiscard]] bool may_fold_fault(std::int32_t index) const;
     [[nodiscard]] std::uint32_t pins_dead_at_entry(std::int32_t index) const;
     [[nodiscard]] std::uint32_t vpins_dead_at_entry(std::int32_t index) const;   // p3: vector pins
     // Dirty pins to the context, convention pins included (before helpers).
@@ -526,17 +527,16 @@ private:
     // (Plan::cold_layout), else rel32.
     void jcc_label(Cond c, x64::Label l);
     void jmp_label(x64::Label l);
-    // VEX.128 for pins, spills and parallel copies. Only the low 128 bits
-    // belong to the guest. Keep the compact MOVUPS fallback in cold layout.
+    // Pins, spills and parallel copies. Only the low 128 bits belong to the
+    // guest. Memory forms are MOVUPS in cold layout: VEX needs its 3-byte
+    // prefix for an r15 base (9 bytes instead of 8). Register copies are VEX.128.
     bool vex_moves_{};
     void vmove(x64::Xmm dst, const x64::Mem& src) {
-        if (vex_moves_) a_.vex_rm({0, 1, 0x10, false}, false, x64::id(dst), 0, src);
-        else if (plan_.cold_layout) a_.movups(dst, src);
+        if (plan_.cold_layout) a_.movups(dst, src);
         else a_.movdqu(dst, src);
     }
     void vmove(const x64::Mem& dst, x64::Xmm src) {
-        if (vex_moves_) a_.vex_rm({0, 1, 0x11, false}, false, x64::id(src), 0, dst);
-        else if (plan_.cold_layout) a_.movups(dst, src);
+        if (plan_.cold_layout) a_.movups(dst, src);
         else a_.movdqu(dst, src);
     }
     void vmove(x64::Xmm dst, x64::Xmm src) {

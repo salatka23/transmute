@@ -270,7 +270,9 @@ std::string_view ExportView::name_of_ordinal(std::uint32_t ordinal) const {
 
 std::int64_t apply_base_relocations(std::uint8_t* base, std::uint32_t image_size,
                                     PeDirectory relocations, std::int64_t delta,
-                                    std::string& error) {
+                                    std::string& error,
+                                    RelocPrepareWrite prepare_write,
+                                    void* prepare_user) {
     if (relocations.rva == 0 || relocations.size == 0) return 0;
     if (!in_range(relocations.rva, relocations.size, image_size)) {
         error = "relocation directory outside the image";
@@ -298,6 +300,7 @@ std::int64_t apply_base_relocations(std::uint8_t* base, std::uint32_t image_size
                 break;
             case 10: {   // IMAGE_REL_BASED_DIR64
                 if (!in_range(target, 8, image_size)) goto out_of_range;
+                if (prepare_write && !prepare_write(prepare_user, target, 8)) goto protect_failed;
                 std::uint64_t value = load<std::uint64_t>(base + target);
                 value += static_cast<std::uint64_t>(delta);
                 std::memcpy(base + target, &value, 8);
@@ -306,6 +309,7 @@ std::int64_t apply_base_relocations(std::uint8_t* base, std::uint32_t image_size
             }
             case 3: {   // IMAGE_REL_BASED_HIGHLOW
                 if (!in_range(target, 4, image_size)) goto out_of_range;
+                if (prepare_write && !prepare_write(prepare_user, target, 4)) goto protect_failed;
                 std::uint32_t value = load<std::uint32_t>(base + target);
                 value += static_cast<std::uint32_t>(delta);
                 std::memcpy(base + target, &value, 4);
@@ -314,6 +318,7 @@ std::int64_t apply_base_relocations(std::uint8_t* base, std::uint32_t image_size
             }
             case 2: {   // IMAGE_REL_BASED_LOW
                 if (!in_range(target, 2, image_size)) goto out_of_range;
+                if (prepare_write && !prepare_write(prepare_user, target, 2)) goto protect_failed;
                 std::uint16_t value = load<std::uint16_t>(base + target);
                 value = static_cast<std::uint16_t>(value + static_cast<std::uint16_t>(delta));
                 std::memcpy(base + target, &value, 2);
@@ -322,6 +327,7 @@ std::int64_t apply_base_relocations(std::uint8_t* base, std::uint32_t image_size
             }
             case 1: {   // IMAGE_REL_BASED_HIGH
                 if (!in_range(target, 2, image_size)) goto out_of_range;
+                if (prepare_write && !prepare_write(prepare_user, target, 2)) goto protect_failed;
                 std::uint16_t value = load<std::uint16_t>(base + target);
                 value = static_cast<std::uint16_t>(value + static_cast<std::uint16_t>(delta >> 16));
                 std::memcpy(base + target, &value, 2);
@@ -338,6 +344,9 @@ std::int64_t apply_base_relocations(std::uint8_t* base, std::uint32_t image_size
     return applied;
 out_of_range:
     error = "relocation target outside the image";
+    return -1;
+protect_failed:
+    error = "cannot make relocation target writable";
     return -1;
 }
 

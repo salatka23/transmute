@@ -128,10 +128,14 @@ private:
 
 // Applies base relocations to an image mapped at `base`. Supports ABSOLUTE,
 // HIGH, LOW, HIGHLOW and DIR64 entries. Returns the number of fixups applied
-// or -1 (with `error`) on malformed or unsupported relocations.
+// or -1 (with `error`) on malformed or unsupported relocations. When supplied,
+// `prepare_write` is called before each write to make that target page writable.
+using RelocPrepareWrite = bool (*)(void* user, std::uint64_t rva, std::size_t size);
 std::int64_t apply_base_relocations(std::uint8_t* base, std::uint32_t image_size,
                                     PeDirectory relocations, std::int64_t delta,
-                                    std::string& error);
+                                    std::string& error,
+                                    RelocPrepareWrite prepare_write = nullptr,
+                                    void* prepare_user = nullptr);
 
 // Data of resource (type, id) with the first language, from an image mapped
 // at `base`. Empty if absent.

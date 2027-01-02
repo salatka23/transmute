@@ -1,5 +1,5 @@
 // Cross-region register convention tests (owner: translator core). The
-// convention registers (SP, x19, x20, FP, LR, x0 and x8 by default)
+// convention registers (SP, x19, x20, FP, LR, x0, x8 and v0-v3 by default)
 // stay in host registers across region boundaries; a region with
 // hotter registers evicts some of them (stored at entries, reloaded at
 // exits). Checked here: pin selection (convention pins, eviction), and
@@ -129,6 +129,40 @@ FX_TEST(convention_pin_selection) {
     // The callee region (frame of x19..x22, FP, LR) keeps them all.
     core::build_plan(r.program_base() + 4 * f_at, code, TranslateOptions{}, core::PlanOverrides{}, plan);
     FX_CHECK_EQ(plan.evicted & ((1u << 19) | (1u << 20) | (1u << 29) | (1u << 30) | (1u << 31)), 0u);
+}
+
+// V0-V3 are pinned in distinct XMM registers that Win64 callees keep, or all
+// evicted in a region without vector pins.
+FX_TEST(convention_vector_pin_selection) {
+    if (!std::getenv("TRANSMUTE_FX_GLOBALS") && !std::getenv("TRANSMUTE_FX_CORE")) FX_CHECK_EQ(conv().vector_mask, 0xfu);
+    std::uint32_t hosts = 0;
+    for (unsigned v = 0; v < 32; ++v) {
+        if (!((conv().vector_mask >> v) & 1u)) {
+            FX_CHECK_EQ(conv().vector_host[v], -1);
+            continue;
+        }
+        FX_REQUIRE(conv().vector_host[v] >= 6 && conv().vector_host[v] < 16);
+        FX_CHECK(((hosts >> conv().vector_host[v]) & 1u) == 0);
+        hosts |= 1u << conv().vector_host[v];
+    }
+    auto& r = runner();
+    std::size_t f_at = 0;
+    const auto words = program(1, f_at);
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(r.program_base())), words.data(), words.size() * 4);
+    const BufferCode code(r.code_base(), r.program_base() + words.size() * 4);
+    core::Plan plan;
+    core::PlanOverrides overrides{};
+    core::build_plan(r.program_base(), code, TranslateOptions{}, overrides, plan);
+    FX_CHECK_EQ(plan.vglobals, conv().vector_mask);
+    FX_CHECK_EQ(plan.vevicted, 0u);
+    FX_CHECK_EQ(plan.vpinned & conv().vector_mask, conv().vector_mask);
+    FX_CHECK_EQ(plan.vpin_hosts & hosts, hosts);
+    for (unsigned v = 0; v < 32; ++v)
+        if ((conv().vector_mask >> v) & 1u) FX_CHECK_EQ(plan.vpin_host[v], conv().vector_host[v]);
+    overrides.vector_pin_limit = 0;
+    core::build_plan(r.program_base(), code, TranslateOptions{}, overrides, plan);
+    FX_CHECK_EQ(plan.vglobals | plan.vpinned | plan.vpin_hosts, 0u);
+    FX_CHECK_EQ(plan.vevicted, conv().vector_mask);
 }
 
 // Tier 2: a loop that may be skipped or run once evicts no convention register

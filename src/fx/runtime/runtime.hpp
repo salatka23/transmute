@@ -28,8 +28,9 @@ const void* runtime_arena_base() noexcept;
 // ---- per-thread L1 indirect lookup cache (GuestContext::fast_lookup) -------
 // Direct-mapped 2^kFastLookupBits interleaved 16-byte {guest_pc, host_entry}
 // slots (256 KiB, 64 pages). Published entries have aligned PCs. Empty
-// keys are unaligned and hash to a different slot, so a single full PC
-// comparison rejects both empty slots and misaligned branch targets.
+// keys hash to a different slot: zero on untouched slots other than slot
+// zero, an unaligned sentinel on slot zero and after invalidation. A single
+// full PC comparison rejects both empty slots and misaligned targets.
 inline constexpr unsigned kFastLookupBits = 14;
 inline constexpr std::size_t kFastLookupSlots = std::size_t{1} << kFastLookupBits;
 inline constexpr std::uint32_t kFastLookupMask4 = static_cast<std::uint32_t>((kFastLookupSlots - 1) << 2);

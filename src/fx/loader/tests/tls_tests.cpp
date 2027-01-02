@@ -384,7 +384,9 @@ FX_TEST(child_entry) {
         loader_process_exit(9);
     }
     if (mode == L"missing") {
-        ExitProcess(static_cast<UINT>(launch_guest_process(LaunchOptions{L"C:\\definitely\\missing.exe"})));
+        LaunchOptions options;
+        options.image_path = L"C:\\definitely\\missing.exe";
+        ExitProcess(static_cast<UINT>(launch_guest_process(options)));
     }
 }
 

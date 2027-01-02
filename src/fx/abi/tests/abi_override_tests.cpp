@@ -14,6 +14,7 @@
 #include <xmmintrin.h>
 
 #include <atomic>
+#include <bit>
 #include <cfenv>
 #include <float.h>
 #include <cstring>
@@ -1047,7 +1048,7 @@ FX_TEST(override_wgl_get_proc_address_types_gl_entry_points) {
 namespace {
 std::wstring process_command_line(HANDLE process) {
     using QueryFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
-    const auto query = reinterpret_cast<QueryFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+    const auto query = std::bit_cast<QueryFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
     std::vector<std::uint8_t> buffer(8192);
     ULONG size = 0;
     if (!query || query(process, 60 /* ProcessCommandLineInformation */, buffer.data(), static_cast<ULONG>(buffer.size()), &size) < 0)
@@ -1067,7 +1068,8 @@ void check_as_user_launch(const wchar_t* image) {
         const auto create = api("advapi32.dll", ansi ? "CreateProcessAsUserA" : "CreateProcessAsUserW");
         const auto narrow = abi::wide_to_ansi(image);
         for (const bool valid : {true, false}) {
-            STARTUPINFOW si{sizeof(si)};
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
             PROCESS_INFORMATION pi{};
             wchar_t command[] = L"alias --plugin";
             char command_a[] = "alias --plugin";
@@ -1131,7 +1133,8 @@ FX_TEST(override_create_process_runs_arm64_images_under_the_runtime) {
     };
 
     // Native target: unchanged, including the exit code.
-    STARTUPINFOW si{sizeof(si)};
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     std::wstring native_cmd = L"cmd.exe /c exit 7";
     FX_REQUIRE(run(nullptr, native_cmd.data(), CREATE_NO_WINDOW, si, pi) == TRUE);
@@ -1263,7 +1266,8 @@ FX_TEST(override_create_process_gives_host_children_the_host_processor) {
     GetTempFileNameW(dir, L"fxe", 0, out);
     const auto child_sees = [&](const void* environment, DWORD flags) {
         std::wstring cmd = L"cmd.exe /c echo %PROCESSOR_ARCHITECTURE%> \"" + std::wstring(out) + L"\"";
-        STARTUPINFOW si{sizeof(si)};
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
         c.x[0] = 0;
         c.x[1] = u64(cmd.data());
