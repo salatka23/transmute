@@ -42,6 +42,10 @@ public:
     // complete, tightly packed frame with no pointers into guest memory.
     using Present = std::function<bool(Va, unsigned&, unsigned&, bool, std::span<const std::byte>)>;
     void bind_present(Present present);
+    // Win32 synchronization hooks for DXGI waitable swap chains and D3D12 fences.
+    using CreateWaitableEvent = std::function<Va()>;
+    using BindEventSignal = std::function<std::function<void()>(Va)>;
+    void bind_events(CreateWaitableEvent create_event, BindEventSignal bind_signal);
     static bool supports(std::string_view name);
     // The DLL that exports a supported name.
     static std::string_view owner(std::string_view name);
@@ -59,6 +63,8 @@ private:
     mutable std::mutex mutex_;
     RegisterService register_service_;
     Present present_;
+    CreateWaitableEvent create_event_;
+    BindEventSignal bind_signal_;
     std::unique_ptr<Impl> impl_;
     Impl& state(); // under mutex_
 };

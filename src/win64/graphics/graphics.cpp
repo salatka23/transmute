@@ -5,6 +5,7 @@
 #include "win64/graphics/raster.hpp"
 #include "win64/graphics/d3d8.hpp"
 #include "win64/graphics/d3d9.hpp"
+#include "win64/graphics/d3d12.hpp"
 #include "win64/graphics/ddraw.hpp"
 #include "win64/graphics/dxbc.hpp"
 #include "win64/graphics/dxgi.hpp"
@@ -63,7 +64,13 @@ constexpr Guid asynchronous{0x4b35d0cd,0x1e15,0x4258,{0x9c,0x98,0x1b,0x13,0x33,0
 constexpr Guid dxgi_factory{0x7b7166ec,0x21c7,0x44ae,{0xb2,0x1a,0xc9,0xae,0x32,0x1a,0xe3,0x69}};
 constexpr Guid dxgi_adapter{0x2411e7e1,0x12ac,0x4ccf,{0xbd,0x14,0x97,0x98,0xe8,0x53,0x4d,0xc0}};
 constexpr Guid factory2_id{0x50c83a1c,0xe072,0x4c48,{0x87,0xb0,0x36,0x30,0xfa,0x36,0xa6,0xd0}};
+constexpr Guid factory3_id{0x25483823,0xcd46,0x4c7d,{0x86,0xca,0x47,0xaa,0x95,0xb8,0x37,0xbd}};
+constexpr Guid factory4_id{0x1bc6ea02,0xef36,0x464f,{0xbf,0x0c,0x21,0xca,0x39,0xe5,0x16,0x8a}};
+constexpr Guid factory5_id{0x7632e1f5,0xee65,0x4dca,{0x87,0xfd,0x84,0xcd,0x75,0xf8,0x83,0x8d}};
 constexpr Guid chain1_id{0x790a45f7,0x0d42,0x4876,{0x98,0x3a,0x0a,0x55,0xcf,0xe6,0xf4,0xaa}};
+constexpr Guid chain2_id{0xa8be2ac4,0x199f,0x4946,{0xb3,0x31,0x79,0x59,0x9f,0xb9,0x8d,0xe7}};
+constexpr Guid chain3_id{0x94d99bdb,0xf1f8,0x4ab0,{0xb2,0x36,0x7d,0xa0,0x17,0x0e,0xda,0xb1}};
+constexpr Guid chain4_id{0x3d585d5a,0xbd4a,0x489e,{0xb1,0xf4,0x3d,0xbc,0xb6,0x45,0x2f,0xfb}};
 constexpr Guid interfaces[KindCount] = {
     {0xdb6f6ddb,0xac77,0x4e88,{0x82,0x53,0x81,0x9d,0xf9,0xbb,0xf1,0x40}},
     {0xc0bfa96c,0xe089,0x44fb,{0x8e,0xaf,0x26,0xf8,0x79,0x61,0x90,0xda}},
@@ -272,7 +279,7 @@ struct ChainDesc {
 static_assert(sizeof(ChainDesc) == 72 && offsetof(ChainDesc, window) == 48);
 
 constexpr Dword flip_sequential = 3, flip_discard = 4;
-constexpr Dword allow_mode_switch = 2;
+constexpr Dword allow_mode_switch = 2, frame_latency_waitable = 0x40;
 bool flip_model(const ChainDesc& desc) {
     return desc.effect == flip_sequential || desc.effect == flip_discard;
 }
@@ -282,9 +289,11 @@ Va composition_bytes(const ChainDesc& desc) {
 struct Chain {
     ChainDesc desc;
     Dword presents{}, scaling{}, alpha{};
-    Va restricted{};
+    Dword current_index{}, max_latency{1};
+    Va restricted{}, d3d12_queue{};
     std::array<float,4> background{0,0,0,1};
-    // Index zero is also the chain's ordinary resource reference.
+    // Index zero is also the chain's ordinary resource reference for D3D11.
+    // For D3D12 (d3d12_queue != 0), all entries are distinct ID3D12Resources.
     std::vector<Va> buffers;
     std::vector<std::byte> previous;
 };
@@ -455,7 +464,8 @@ constexpr Slot factory_methods[] = {
     {6,"GetParent"}, {7,"EnumAdapters"}, {8,"MakeWindowAssociation"}, {9,"GetWindowAssociation"},
     {10,"CreateSwapChain"}, {11,"CreateSoftwareAdapter"}, {12,"EnumAdapters1"}, {13,"IsCurrent"},
     {14,"IsWindowedStereoEnabled"}, {15,"CreateSwapChainForHwnd"}, {16,"CreateSwapChainForCoreWindow"},
-    {17,"GetSharedResourceAdapterLuid"}, {24,"CreateSwapChainForComposition"}
+    {17,"GetSharedResourceAdapterLuid"}, {24,"CreateSwapChainForComposition"},
+    {25,"GetCreationFlags"}, {26,"EnumAdapterByLuid"}, {27,"EnumWarpAdapter"}, {28,"FactoryCheckFeatureSupport"}
 };
 constexpr Slot adapter_methods[] = {
     {6,"GetParent"}, {7,"EnumOutputs"}, {8,"AdapterDescription"}, {9,"CheckInterfaceSupport"},
@@ -473,7 +483,10 @@ constexpr Slot swap_chain[] = {
     {11,"GetFullscreenState"}, {12,"ChainDescription"}, {13,"ResizeBuffers"}, {15,"GetContainingOutput"},
     {17,"GetLastPresentCount"}, {18,"ChainDescription1"}, {19,"GetFullscreenDesc"}, {20,"GetHwnd"},
     {21,"GetCoreWindow"}, {22,"Present1"}, {23,"IsTemporaryMonoSupported"}, {24,"GetRestrictToOutput"},
-    {25,"SetBackgroundColor"}, {26,"GetBackgroundColor"}, {27,"SetRotation"}, {28,"GetRotation"}
+    {25,"SetBackgroundColor"}, {26,"GetBackgroundColor"}, {27,"SetRotation"}, {28,"GetRotation"},
+    {29,"SetSourceSize"}, {30,"GetSourceSize"}, {31,"SetMaximumFrameLatency"}, {32,"GetMaximumFrameLatency"},
+    {33,"GetFrameLatencyWaitableObject"}, {34,"SetMatrixTransform"}, {35,"GetMatrixTransform"},
+    {36,"GetCurrentBackBufferIndex"}, {37,"CheckColorSpaceSupport"}, {38,"SetColorSpace1"}, {39,"ResizeBuffers1"}
 };
 constexpr Slot texture[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"TextureDescription"}};
 constexpr Slot buffer[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"BufferDescription"}};
@@ -493,22 +506,25 @@ constexpr Interface layout[KindCount] = {
     {"ID3D11Texture2D",11,texture}, {"ID3D11RenderTargetView",9,view},
     {"ID3D11Buffer",11,buffer}, {"ID3D11InputLayout",7,device_child},
     {"ID3D11VertexShader",7,device_child}, {"ID3D11PixelShader",7,device_child},
-    {"IDXGISwapChain1",29,swap_chain}, {"ID3D11ShaderResourceView",9,sampled_view},
+    {"IDXGISwapChain3",40,swap_chain}, {"ID3D11ShaderResourceView",9,sampled_view},
     {"ID3D11SamplerState",8,sampler}, {"ID3D11BlendState",8,blend_state},
     {"ID3D11DepthStencilView",9,depth_view}, {"ID3D11DepthStencilState",8,depth_state},
     {"ID3D11RasterizerState",8,raster_state},
     {"ID3D11Query",9,query_methods}, {"ID3D11Predicate",9,query_methods},
-    {"IDXGIFactory2",25,factory_methods}, {"IDXGIAdapter1",11,adapter_methods},
+    {"IDXGIFactory5",29,factory_methods}, {"IDXGIAdapter1",11,adapter_methods},
     {"IDXGIOutput",19,output_methods}, {"IDXGIDevice",12,dxgi_device_methods},
     {"ID3D11ComputeShader",7,device_child}, {"ID3D11UnorderedAccessView",9,unordered_view}
 };
 
 bool accepts(Kind kind, const Guid& id) {
     if (kind == SwapChain)
-        return id == unknown || id == dxgi_object || id == dxgi_child || id == interfaces[kind] || id == chain1_id;
+        return id == unknown || id == dxgi_object || id == dxgi_child || id == interfaces[kind] ||
+               id == chain1_id || id == chain2_id || id == chain3_id || id == chain4_id;
     if (kind == DxgiFactory || kind == DxgiAdapter || kind == DxgiOutput || kind == DxgiDevice)
         return id == unknown || id == dxgi_object || id == interfaces[kind] ||
-               (kind == DxgiFactory && (id == dxgi_factory || id == factory2_id)) || (kind == DxgiAdapter && id == dxgi_adapter);
+               (kind == DxgiFactory && (id == dxgi_factory || id == factory2_id || id == factory3_id ||
+                                        id == factory4_id || id == factory5_id)) ||
+               (kind == DxgiAdapter && id == dxgi_adapter);
     return id == unknown || id == interfaces[kind] || (kind != Device && id == child) ||
            ((kind == Texture || kind == Buffer) && id == resource) ||
            ((kind == Query || kind == Predicate) && (id == asynchronous || id == interfaces[Query])) ||
@@ -535,6 +551,8 @@ struct Graphics::Impl {
     std::mutex& mutex;
     RegisterService& register_service;
     Present& present;
+    CreateWaitableEvent& create_event;
+    BindEventSignal& bind_signal;
     GraphicsStats stats; // outlives queue, including its final drain
     std::unique_ptr<metal::Queue> queue;
     std::array<metal::Image,6> null_textures;
@@ -552,9 +570,11 @@ struct Graphics::Impl {
     std::unique_ptr<d3d9::Runtime> d3d9;
     std::unique_ptr<d3d8::Runtime> d3d8;
     std::unique_ptr<ddraw::Runtime> ddraw;
+    std::unique_ptr<d3d12::Runtime> d3d12;
 
     explicit Impl(Graphics& g) : memory(g.memory_), vm(g.vm_), mutex(g.mutex_),
-        register_service(g.register_service_), present(g.present_) {}
+        register_service(g.register_service_), present(g.present_),
+        create_event(g.create_event_), bind_signal(g.bind_signal_) {}
 
     Present presenter() {
         return [this](Va window, unsigned& width, unsigned& height, bool bgra, std::span<const std::byte> data) {
@@ -585,6 +605,27 @@ struct Graphics::Impl {
             ddraw = std::make_unique<ddraw::Runtime>(ddraw::Host{
                 memory, vm, [this]() -> d3d9::Runtime& { return direct3d9(); }, register_service, presenter(), stats, mutex});
         return *ddraw;
+    }
+
+    d3d12::Runtime& direct3d12() {
+        if (!d3d12)
+            d3d12 = std::make_unique<d3d12::Runtime>(d3d12::Host{
+                memory, vm,
+                [this]() -> metal::Queue& {
+                    if (!queue) queue = std::make_unique<metal::Queue>(&stats);
+                    return *queue;
+                },
+                [this] { if (queue) queue->flush(); },
+                [this](std::string_view name) { return register_service("d3d12.dll", name); },
+                [this](Va p) {
+                    auto it = objects.find(p);
+                    return it != objects.end() && it->second.kind == DxgiAdapter;
+                },
+                [this](Va handle) -> std::function<void()> {
+                    return bind_signal ? bind_signal(handle) : std::function<void()>{};
+                },
+                stats});
+        return *d3d12;
     }
 
     Va allocate(std::size_t n) {
@@ -653,7 +694,12 @@ struct Graphics::Impl {
         }
         if (o.kind == SwapChain) {
             const auto& chain = *o.chain;
-            for (std::size_t i = 1; i < chain.buffers.size(); ++i) release(chain.buffers[i]);
+            if (chain.d3d12_queue) {
+                for (auto buf : chain.buffers) direct3d12().release_object(buf);
+                direct3d12().release_object(chain.d3d12_queue);
+            } else {
+                for (std::size_t i = 1; i < chain.buffers.size(); ++i) release(chain.buffers[i]);
+            }
             if (chain.restricted) release(chain.restricted);
             allocated_bytes -= composition_bytes(chain.desc);
         }
@@ -692,8 +738,10 @@ struct Graphics::Impl {
 
     Dword check_chain(ChainDesc& desc) {
         // Keep both presentation models windowed. Never modify a host display.
-        // ALLOW_MODE_SWITCH is benign while windowed; fullscreen transitions remain unsupported.
-        if (!desc.windowed || (desc.effect > 1 && !flip_model(desc)) || (desc.flags & ~allow_mode_switch) ||
+        // ALLOW_MODE_SWITCH is benign while windowed; FRAME_LATENCY_WAITABLE_OBJECT is
+        // valid on flip-model swap chains (matching Windows DXGI).
+        const Dword allowed_flags = allow_mode_switch | (flip_model(desc) ? frame_latency_waitable : 0u);
+        if (!desc.windowed || (desc.effect > 1 && !flip_model(desc)) || (desc.flags & ~allowed_flags) ||
             desc.samples != 1 || desc.quality ||
             (desc.format != rgba8 && desc.format != bgra8) || (desc.usage & ~0x30u)) return unsupported;
         if (!(desc.usage & 0x20u) || !desc.buffers || desc.buffers > 16 ||
@@ -761,6 +809,48 @@ struct Graphics::Impl {
             throw;
         }
         release(back);
+        allocated_bytes += composition_bytes(desc);
+        get(chain).chain = std::move(state);
+        return chain;
+    }
+
+    std::vector<Va> d3d12_back_buffers(Va cmd_queue, const ChainDesc& desc) {
+        const auto count = flip_model(desc) ? desc.buffers : 1;
+        if (composition_bytes(desc) > graphics_budget - allocated_bytes) throw Failure{no_memory};
+        std::vector<Va> ids;
+        ids.reserve(count);
+        try {
+            for (unsigned i = 0; i < count; ++i) {
+                const auto id = direct3d12().create_swapchain_buffer(cmd_queue, desc.width, desc.height, desc.format);
+                if (!id) throw Failure{invalid_call};
+                ids.push_back(id);
+            }
+        } catch (...) {
+            for (auto id : ids) direct3d12().release_object(id);
+            throw;
+        }
+        return ids;
+    }
+
+    Va make_d3d12_chain(Va cmd_queue, const ChainDesc& desc) {
+        if (flip_model(desc)) {
+            for (const auto& entry : objects) {
+                const auto& existing = entry.second.chain;
+                if (existing && existing->desc.window == desc.window && flip_model(existing->desc))
+                    throw Failure{invalid_call};
+            }
+        }
+        auto state = std::make_unique<Chain>();
+        state->desc = desc;
+        state->d3d12_queue = cmd_queue;
+        state->buffers = d3d12_back_buffers(cmd_queue, desc);
+        Va chain{};
+        try { chain = create(SwapChain); }
+        catch (...) {
+            for (auto id : state->buffers) direct3d12().release_object(id);
+            throw;
+        }
+        direct3d12().add_ref(cmd_queue);
         allocated_bytes += composition_bytes(desc);
         get(chain).chain = std::move(state);
         return chain;
@@ -839,6 +929,33 @@ struct Graphics::Impl {
     Va factory_method(Name op, Va self, Object& factory, Call& c) {
         if (op == "IsCurrent") return 1;
         if (op == "IsWindowedStereoEnabled") return 0;
+        if (op == "GetCreationFlags") return 0;
+        if (op == "FactoryCheckFeatureSupport") {
+            const auto feature = Dword(c.arg(1));
+            const auto data = c.arg(2);
+            const auto size = Dword(c.arg(3));
+            if (feature != 0 || !data || size != 4) return invalid;
+            // Report DXGI_FEATURE_PRESENT_ALLOW_TEARING as unsupported (FALSE).
+            memory.write(data, 0u);
+            return 0;
+        }
+        if (op == "EnumAdapterByLuid") {
+            if (!c.arg(3)) return invalid_call;
+            memory.write(c.arg(3), Va{});
+            if (c.arg(1) != dxgi::AdapterDesc{}.luid) return dxgi::not_found;
+            const auto adapter = enumerate(self, DxgiAdapter);
+            const auto hr = query_interface(adapter, c.arg(2), c.arg(3));
+            release(adapter);
+            return hr;
+        }
+        if (op == "EnumWarpAdapter") {
+            if (!c.arg(2)) return invalid_call;
+            memory.write(c.arg(2), Va{});
+            const auto adapter = enumerate(self, DxgiAdapter);
+            const auto hr = query_interface(adapter, c.arg(1), c.arg(2));
+            release(adapter);
+            return hr;
+        }
         if (op == "CreateSwapChainForCoreWindow" || op == "CreateSwapChainForComposition" ||
             op == "GetSharedResourceAdapterLuid") return unsupported;
         if (op == "GetWindowAssociation") {
@@ -866,9 +983,13 @@ struct Graphics::Impl {
         if (!out) return invalid_call;
         memory.write(out,Va{});
         if (!c.arg(1) || !c.arg(2)) return invalid_call;
-        const auto& supplied = get(c.arg(1));
-        const auto device = supplied.kind == DxgiDevice ? supplied.device : c.arg(1);
-        auto& d = get(device,Device);
+        const bool is_d3d12 = d3d12 && d3d12->is_command_queue(c.arg(1));
+        Va device{};
+        if (!is_d3d12) {
+            const auto& supplied = get(c.arg(1));
+            device = supplied.kind == DxgiDevice ? supplied.device : c.arg(1);
+            (void)get(device,Device);
+        }
         ChainDesc desc{};
         dxgi::ChainDesc1 info;
         Va restriction{};
@@ -883,8 +1004,14 @@ struct Graphics::Impl {
                     info.samples,info.quality,info.usage,info.buffers,0,c.arg(2),full.windowed,info.effect,info.flags,0};
         } else desc = memory.read<ChainDesc>(c.arg(2));
         if (const auto status = check_chain(desc)) return status;
-        if (!d.parent) d.parent = enumerate(self,DxgiAdapter);
-        const auto chain = make_chain(device,desc);
+        Va chain{};
+        if (is_d3d12) {
+            chain = make_d3d12_chain(c.arg(1), desc);
+        } else {
+            auto& d = get(device,Device);
+            if (!d.parent) d.parent = enumerate(self,DxgiAdapter);
+            chain = make_chain(device,desc);
+        }
         auto& state = *get(chain).chain;
         state.alpha = info.alpha;
         state.scaling = info.scaling;
@@ -1047,14 +1174,17 @@ struct Graphics::Impl {
         if (!present || !present(desc.window,width,height,false,{})) return invalid_call;
         queue->flush();
         if (flags & 1) return 0; // TEST performs no readback, rotation or unbinding.
-        const auto& image = get(o.resource,Texture,o.device);
+        const metal::Image surface = state.d3d12_queue
+            ? direct3d12().swapchain_buffer_image(state.buffers[state.current_index])
+            : get(o.resource,Texture,o.device).texture;
         const auto pitch = desc.width*4u;
+        const auto frame_bytes = std::size_t(pitch) * desc.height;
         std::vector<std::byte> bytes;
         if (!params.count && !params.scroll && !params.offset) {
-            bytes.resize(image.desc.size());
+            bytes.resize(frame_bytes);
             // Streaming presents go directly to the compositor's frame,
             // without populating the readback cache on every swap.
-            queue->read_region(image.texture,0,0,desc.width,desc.height,bytes,pitch);
+            queue->read_region(surface,0,0,desc.width,desc.height,bytes,pitch);
             stats.readback_bytes += bytes.size();
         } else {
             using offscreen::Rect;
@@ -1085,13 +1215,13 @@ struct Graphics::Impl {
                     std::copy_n(state.previous.data() + (sy+y-dest.top)*pitch + sx*4,
                                 (dest.right-dest.left)*4,bytes.data() + y*pitch + dest.left*4);
             }
-            if (bytes.empty()) bytes.resize(image.desc.size());
+            if (bytes.empty()) bytes.resize(frame_bytes);
             // Dirty rectangles override scrolled pixels. Restrict Metal
             // readback to those rectangles, respecting the full frame pitch.
             for (const auto& r : dirty) {
                 const auto w = r.right-r.left, h = r.bottom-r.top;
                 auto output = std::span(bytes).subspan(r.top*pitch + r.left*4);
-                queue->read_region(image.texture,r.left,r.top,w,h,output,pitch);
+                queue->read_region(surface,r.left,r.top,w,h,output,pitch);
                 stats.readback_bytes += Va(w)*h*4;
             }
         }
@@ -1099,7 +1229,10 @@ struct Graphics::Impl {
         height = desc.height;
         if (!present(desc.window,width,height,desc.format == bgra8,bytes)) return invalid_call;
         if (desc.effect == flip_sequential) state.previous = std::move(bytes);
-        if (flip_model(desc) && !(flags & 2)) advance_chain(o);
+        if (flip_model(desc) && !(flags & 2)) {
+            if (state.d3d12_queue) state.current_index = (state.current_index + 1) % Dword(state.buffers.size());
+            else advance_chain(o);
+        }
         ++state.presents;
         ++stats.presents;
         return 0;
@@ -1110,6 +1243,30 @@ struct Graphics::Impl {
         auto& desc = state.desc;
         if (op == "IsTemporaryMonoSupported") return 0;
         if (op == "SetRotation") return Dword(c.arg(1)) == 1 ? 0 : unsupported;
+        if (op == "GetCurrentBackBufferIndex") return state.current_index;
+        if (op == "SetMaximumFrameLatency") {
+            const auto latency = Dword(c.arg(1));
+            if (!(desc.flags & frame_latency_waitable) || !latency || latency > 16) return invalid_call;
+            state.max_latency = latency;
+            return 0;
+        }
+        if (op == "GetMaximumFrameLatency") {
+            if (!c.arg(1)) return invalid_call;
+            memory.write(c.arg(1), state.max_latency);
+            return 0;
+        }
+        if (op == "GetFrameLatencyWaitableObject") {
+            if (!(desc.flags & frame_latency_waitable)) return 0;
+            return create_event ? create_event() : Va{};
+        }
+        if (op == "CheckColorSpaceSupport") {
+            if (!c.arg(2)) return invalid_call;
+            memory.write(c.arg(2), Dword(c.arg(1)) == 0 ? 1u : 0u);
+            return 0;
+        }
+        if (op == "SetColorSpace1") return Dword(c.arg(1)) == 0 ? 0 : unsupported;
+        if (op == "SetSourceSize" || op == "GetSourceSize" ||
+            op == "SetMatrixTransform" || op == "GetMatrixTransform") return unsupported;
         if (op == "ChainDescription1" || op == "GetFullscreenDesc" || op == "GetHwnd" ||
             op == "GetRestrictToOutput" || op == "GetRotation" || op == "SetBackgroundColor" ||
             op == "GetBackgroundColor") {
@@ -1145,11 +1302,23 @@ struct Graphics::Impl {
             memory.write(out, Va{});
             const auto index = Dword(c.arg(1));
             if (buffer && index >= state.buffers.size()) return invalid_call;
+            if (state.d3d12_queue) {
+                const auto target = buffer ? state.buffers[index] : direct3d12().command_queue_device(state.d3d12_queue);
+                return direct3d12().query_interface(target, c.arg(buffer ? 2 : 1), out);
+            }
             return query_interface(buffer ? state.buffers[index] : o.device,c.arg(buffer ? 2 : 1),out);
         }
         if (op == "GetContainingOutput") {
             if (!c.arg(1)) return invalid_call;
             memory.write(c.arg(1),Va{});
+            if (state.d3d12_queue) {
+                if (!o.parent) return unsupported;
+                const auto adapter = enumerate(o.parent, DxgiAdapter);
+                const auto output = enumerate(adapter, DxgiOutput);
+                release(adapter);
+                memory.write(c.arg(1), output);
+                return 0;
+            }
             memory.write(c.arg(1),enumerate(adapter_for(o.device),DxgiOutput));
             return 0;
         }
@@ -1162,11 +1331,16 @@ struct Graphics::Impl {
             if (c.arg(2)) memory.write(c.arg(2), Va{});
             return 0;
         }
-        if (op == "ResizeBuffers") {
+        if (op == "ResizeBuffers" || op == "ResizeBuffers1") {
             // Views and context bindings contribute transitive references.
             // Keep the old texture live if validation or allocation fails.
-            for (auto buffer : state.buffers)
-                if (get(buffer,Texture,o.device).references != 1) return invalid_call;
+            if (state.d3d12_queue) {
+                for (auto buffer : state.buffers)
+                    if (!direct3d12().is_exclusive(buffer)) return invalid_call;
+            } else {
+                for (auto buffer : state.buffers)
+                    if (get(buffer,Texture,o.device).references != 1) return invalid_call;
+            }
             auto next = desc;
             if (Dword(c.arg(1))) next.buffers = Dword(c.arg(1));
             next.width = Dword(c.arg(2));
@@ -1174,6 +1348,17 @@ struct Graphics::Impl {
             if (Dword(c.arg(4))) next.format = Dword(c.arg(4));
             next.flags = Dword(c.arg(5));
             if (auto status = check_chain(next)) return status;
+            if (state.d3d12_queue) {
+                auto replacements = d3d12_back_buffers(state.d3d12_queue, next);
+                std::swap(replacements, state.buffers);
+                state.current_index = 0;
+                allocated_bytes -= composition_bytes(desc);
+                allocated_bytes += composition_bytes(next);
+                state.previous = std::vector<std::byte>();
+                desc = next;
+                for (auto old : replacements) direct3d12().release_object(old);
+                return 0;
+            }
             auto replacements = back_buffers(o.device,next);
             std::swap(replacements,state.buffers);
             o.resource = state.buffers.front();
@@ -2675,29 +2860,43 @@ void Graphics::bind_present(Present present) {
     present_ = std::move(present);
 }
 
+void Graphics::bind_events(CreateWaitableEvent create_event, BindEventSignal bind_signal) {
+    std::lock_guard lock(mutex_);
+    create_event_ = std::move(create_event);
+    bind_signal_ = std::move(bind_signal);
+}
+
 bool Graphics::supports(Name name) {
     return name == "D3D11CreateDevice" || name == "D3D11CreateDeviceAndSwapChain" ||
            name == "CreateDXGIFactory" || name == "CreateDXGIFactory1" || name == "CreateDXGIFactory2" ||
+           name == "DXGIGetDebugInterface1" ||
+           d3d12::Runtime::exports(name) ||
            d3d9::Runtime::exports(name) || d3d8::Runtime::exports(name) || ddraw::Runtime::exports(name);
 }
 
 Name Graphics::owner(Name name) {
+    if (d3d12::Runtime::exports(name)) return "d3d12.dll";
     if (d3d8::Runtime::exports(name)) return "d3d8.dll";
     if (d3d9::Runtime::exports(name)) return "d3d9.dll";
     if (ddraw::Runtime::exports(name)) return "ddraw.dll";
-    return name.starts_with("CreateDXGIFactory") ? "dxgi.dll" : "d3d11.dll";
+    return (name.starts_with("CreateDXGIFactory") || name == "DXGIGetDebugInterface1") ? "dxgi.dll" : "d3d11.dll";
 }
 
 std::optional<Va> Graphics::dispatch(Name name, Call& call) {
-    if (!supports(name) && !name.starts_with("D3D11.") && !name.starts_with("D3D9.") && !name.starts_with("D3D8.") &&
-        !name.starts_with("DDRAW."))
+    if (!supports(name) && !name.starts_with("D3D11.") && !name.starts_with("D3D12.") &&
+        !name.starts_with("D3D9.") && !name.starts_with("D3D8.") && !name.starts_with("DDRAW."))
         return std::nullopt;
     std::lock_guard lock(mutex_);
     auto& impl = state();
+    if (name.starts_with("D3D12.") || d3d12::Runtime::exports(name)) return impl.direct3d12().dispatch(name, call);
     if (name.starts_with("D3D9.") || d3d9::Runtime::exports(name)) return impl.direct3d9().dispatch(name, call);
     if (name.starts_with("DDRAW.") || ddraw::Runtime::exports(name)) return impl.direct_draw().dispatch(name, call);
     if (name.starts_with("D3D8.") || d3d8::Runtime::exports(name)) return impl.direct3d8().dispatch(name, call);
     try {
+        if (name == "DXGIGetDebugInterface1") {
+            if (call.arg(2)) impl.memory.write(call.arg(2), Va{});
+            return no_interface;
+        }
         if (name.starts_with("CreateDXGIFactory")) return impl.create_factory(name,call);
         if (supports(name)) return impl.factory(call, name == "D3D11CreateDeviceAndSwapChain");
         return impl.method(name.substr(6), call);
@@ -2726,7 +2925,10 @@ GraphicsStats Graphics::statistics() const {
     if (!impl_) return {};
     if (impl_->queue) impl_->queue->flush();
     auto result = impl_->stats;
-    result.live_objects = impl_->objects.size() + (impl_->d3d9 ? impl_->d3d9->live() : 0) + (impl_->ddraw ? impl_->ddraw->live() : 0);
+    result.live_objects = impl_->objects.size() +
+                          (impl_->d3d12 ? impl_->d3d12->live() : 0) +
+                          (impl_->d3d9 ? impl_->d3d9->live() : 0) +
+                          (impl_->ddraw ? impl_->ddraw->live() : 0);
     return result;
 }
 

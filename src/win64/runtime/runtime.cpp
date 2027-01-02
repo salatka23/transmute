@@ -156,6 +156,15 @@ Runtime::Runtime(Launch options)
                                   std::span<const std::byte> data) {
         return gui_.present_window(window,width,height,bgra,data);
     });
+    graphics_.bind_events(
+        [this]() -> Va {
+            ThreadApi::ObjectRequest req;
+            req.type = ObjectType::Event;
+            req.manual = true;
+            req.count = 1;
+            return threads_.create_object(req);
+        },
+        [this](Va handle) { return threads_.io_event(handle, false); });
     gl_.bind([this](std::string_view name) { return register_service("opengl32.dll",name); });
     graphics_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
     media_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
@@ -1218,7 +1227,7 @@ void Runtime::dispatch(GuestThread& t, const RegisteredService* found) {
         else if (library=="dwrite.dll") result = dwrite_.dispatch(name,call);
         else if (library=="usp10.dll") result = uniscribe_.dispatch(name,call);
         else if (library=="d3dcompiler_47.dll") result = d3dcompiler_.dispatch(name,call);
-        else if (library=="d3d11.dll" || library=="dxgi.dll" || library=="d3d9.dll" ||
+        else if (library=="d3d11.dll" || library=="d3d12.dll" || library=="dxgi.dll" || library=="d3d9.dll" ||
                  library=="d3d8.dll" || library=="ddraw.dll")
             result = graphics_.dispatch(name,call);
     }

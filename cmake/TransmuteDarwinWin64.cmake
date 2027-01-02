@@ -64,6 +64,7 @@ target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE win64_files win64_vm
 
 add_library(win64_graphics src/win64/graphics/graphics.cpp src/win64/graphics/dxbc.cpp
     src/win64/graphics/d3dcompiler.cpp
+    src/win64/graphics/d3d12.cpp
     src/win64/graphics/d3d9.cpp src/win64/graphics/d3d9_shader.cpp src/win64/graphics/d3d8.cpp
     src/win64/graphics/ddraw.cpp src/win64/graphics/ddraw_pixels.cpp src/win64/graphics/d3d7.cpp
     src/win64/graphics/vertex_processing.cpp
@@ -328,6 +329,7 @@ if(BUILD_TESTING)
     win64_test(graphics_tests graphics/graphics_tests.cpp win64_graphics)
     win64_test(dxbc_tests graphics/dxbc_tests.cpp win64_graphics)
     win64_test(d3d11_state_tests graphics/d3d11_state_tests.cpp win64_graphics)
+    win64_test(d3d12_tests graphics/d3d12_tests.cpp win64_graphics)
     win64_test(cgl_chooser_tests graphics/cgl_chooser_tests.cpp win64_graphics)
     win64_test(metal_probe graphics/metal_probe.cpp win64_graphics)
     # The standalone probe also calls CGL directly.
