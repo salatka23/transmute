@@ -41,8 +41,20 @@ struct Program {
     std::array<std::uint16_t, 8> constants{};
 };
 
+// Trusted external integrity check for DXBC containers with a non-zero header
+// digest (for example, backed by vkd3d_shader_parse_dxbc with flags == 0).
+using ContainerVerifier = bool (*)(std::span<const std::byte> container);
+
+// Register or query the verifier used by two-argument translate() for
+// containers with a non-zero header digest. A null verifier accepts only
+// explicit unsigned (all-zero digest) test containers.
+ContainerVerifier set_container_verifier(ContainerVerifier verifier) noexcept;
+ContainerVerifier container_verifier() noexcept;
+
 // Restricted DXContainer 1.0, SM4 SHDR and SM5 SHEX, 32-bit registers.
 // Unknown instruction, operand, declaration or interface forms are rejected.
 std::optional<Program> translate(std::span<const std::byte> container, Stage stage);
+std::optional<Program> translate(std::span<const std::byte> container, Stage stage,
+                                 ContainerVerifier verifier);
 
 } // namespace transmute::win64::dxbc

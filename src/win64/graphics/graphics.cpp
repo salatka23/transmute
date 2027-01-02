@@ -272,6 +272,7 @@ struct ChainDesc {
 static_assert(sizeof(ChainDesc) == 72 && offsetof(ChainDesc, window) == 48);
 
 constexpr Dword flip_sequential = 3, flip_discard = 4;
+constexpr Dword allow_mode_switch = 2;
 bool flip_model(const ChainDesc& desc) {
     return desc.effect == flip_sequential || desc.effect == flip_discard;
 }
@@ -366,7 +367,7 @@ struct DrawState {
     std::optional<raster::Rect> scissor;
     std::array<float, 4> blend_color{1,1,1,1};
     Dword sample_mask{UINT32_MAX};
-    metal::Viewport viewport{};
+    std::optional<metal::Viewport> viewport;
 };
 
 // A layout and a vertex shader often use identical bytecode. They have
@@ -431,22 +432,22 @@ constexpr Slot context[] = {
     {3,"GetDevice"}, {7,"VSSetConstantBuffers"}, {8,"PSSetShaderResources"}, {9,"PSSetShader"}, {10,"PSSetSamplers"},
     {11,"VSSetShader"}, {12,"DrawIndexed"}, {13,"Draw"}, {14,"Map"}, {15,"Unmap"},
     {16,"PSSetConstantBuffers"}, {17,"IASetInputLayout"}, {18,"IASetVertexBuffers"}, {19,"IASetIndexBuffer"},
-    {20,"DrawIndexedInstanced"}, {21,"DrawInstanced"}, {24,"IASetPrimitiveTopology"},
+    {20,"DrawIndexedInstanced"}, {21,"DrawInstanced"}, {23,"GSSetShader"}, {24,"IASetPrimitiveTopology"},
     {25,"VSSetShaderResources"}, {26,"VSSetSamplers"},
     {27,"Begin"}, {28,"End"}, {29,"GetData"}, {30,"SetPredication"},
     {33,"OMSetRenderTargets"}, {35,"OMSetBlendState"}, {36,"OMSetDepthStencilState"},
     {39,"DrawIndexedInstancedIndirect"}, {40,"DrawInstancedIndirect"},
     {41,"Dispatch"}, {42,"DispatchIndirect"}, {43,"RSSetState"}, {44,"RSSetViewports"}, {45,"RSSetScissorRects"},
     {46,"CopySubresourceRegion"}, {47,"CopyResource"}, {48,"UpdateSubresource"}, {50,"ClearRenderTargetView"}, {53,"ClearDepthStencilView"},
-    {54,"GenerateMips"}, {67,"CSSetShaderResources"}, {68,"CSSetUnorderedAccessViews"},
+    {54,"GenerateMips"}, {60,"HSSetShader"}, {64,"DSSetShader"}, {67,"CSSetShaderResources"}, {68,"CSSetUnorderedAccessViews"},
     {69,"CSSetShader"}, {70,"CSSetSamplers"}, {71,"CSSetConstantBuffers"},
     {72,"VSGetConstantBuffers"}, {73,"PSGetShaderResources"}, {74,"PSGetShader"}, {75,"PSGetSamplers"},
     {76,"VSGetShader"},
     {77,"PSGetConstantBuffers"}, {78,"IAGetInputLayout"}, {79,"IAGetVertexBuffers"}, {80,"IAGetIndexBuffer"},
-    {83,"IAGetPrimitiveTopology"}, {84,"VSGetShaderResources"}, {85,"VSGetSamplers"}, {86,"GetPredication"},
+    {82,"GSGetShader"}, {83,"IAGetPrimitiveTopology"}, {84,"VSGetShaderResources"}, {85,"VSGetSamplers"}, {86,"GetPredication"},
     {89,"OMGetRenderTargets"}, {91,"OMGetBlendState"}, {92,"OMGetDepthStencilState"},
-    {94,"RSGetState"}, {96,"RSGetScissorRects"}, {105,"CSGetShaderResources"},
-    {106,"CSGetUnorderedAccessViews"}, {107,"CSGetShader"}, {108,"CSGetSamplers"},
+    {94,"RSGetState"}, {95,"RSGetViewports"}, {96,"RSGetScissorRects"}, {98,"HSGetShader"}, {102,"DSGetShader"},
+    {105,"CSGetShaderResources"}, {106,"CSGetUnorderedAccessViews"}, {107,"CSGetShader"}, {108,"CSGetSamplers"},
     {109,"CSGetConstantBuffers"}, {110,"ClearState"},
     {111,"Flush"}, {112,"GetType"}, {113,"GetContextFlags"}
 };
@@ -691,7 +692,8 @@ struct Graphics::Impl {
 
     Dword check_chain(ChainDesc& desc) {
         // Keep both presentation models windowed. Never modify a host display.
-        if (!desc.windowed || (desc.effect > 1 && !flip_model(desc)) || desc.flags ||
+        // ALLOW_MODE_SWITCH is benign while windowed; fullscreen transitions remain unsupported.
+        if (!desc.windowed || (desc.effect > 1 && !flip_model(desc)) || (desc.flags & ~allow_mode_switch) ||
             desc.samples != 1 || desc.quality ||
             (desc.format != rgba8 && desc.format != bgra8) || (desc.usage & ~0x30u)) return unsupported;
         if (!(desc.usage & 0x20u) || !desc.buffers || desc.buffers > 16 ||
@@ -1810,6 +1812,7 @@ struct Graphics::Impl {
         if (first >= slots.size() || count > slots.size() - first)
             throw std::runtime_error("D3D11 shader input slot out of range");
         if (op.substr(2, 3) == "Get") {
+            if (!c.arg(3)) return;
             memory.write(c.arg(3), slots.data() + first, count*sizeof(Va));
             for (Dword i = 0; i < count; ++i)
                 if (auto id = slots[first+i]) ++get(id).references;
@@ -2071,7 +2074,7 @@ struct Graphics::Impl {
               const metal::Vertices& indirect = {}, Dword indirect_offset = 0) {
         if (!count || !instances) return;
         auto& state = *ctx.bindings;
-        auto vp = state.viewport;
+        const auto vp = state.viewport.value_or(metal::Viewport{});
         const auto first_target = std::ranges::find_if(state.targets,[](Va id) { return id != 0; });
         if (state.topology != 4 || first_target == state.targets.end() || !state.vertex || !state.pixel)
             throw std::runtime_error("D3D11.Draw needs a complete triangle-list pipeline");
@@ -2183,12 +2186,29 @@ struct Graphics::Impl {
         if (id) ++get(id).references;
     }
 
+    template<class T>
+    void get_raster_items(const std::optional<T>& item, Call& c) {
+        constexpr Dword max_items = 16;
+        const Dword bound = item.has_value();
+        if (const auto out = c.arg(2)) {
+            const auto requested = std::min(memory.read<Dword>(c.arg(1)), max_items);
+            if (requested) {
+                std::array<T, max_items> values{};
+                if (bound) values[0] = *item;
+                memory.write(out, values.data(), requested * sizeof(T));
+            }
+            memory.write(c.arg(1), std::min(bound, requested));
+        } else {
+            memory.write(c.arg(1), bound);
+        }
+    }
+
     void set_targets(Object& ctx, Call& c) {
         auto& state = *ctx.bindings;
         const auto count = Dword(c.arg(1));
         std::array<Va,8> colors{};
         if (count > colors.size()) throw std::runtime_error("D3D11 invalid render target count");
-        if (count) memory.read(c.arg(2),colors.data(),count*sizeof(Va));
+        if (count && c.arg(2)) memory.read(c.arg(2),colors.data(),count*sizeof(Va));
         const auto depth = c.arg(3);
         if (colors == state.targets && depth == state.depth_view) return;
         // Validate every view before changing any binding. Two slices of
@@ -2269,10 +2289,18 @@ struct Graphics::Impl {
                 if (slot != c.arg(1)) state.signatures_checked = false;
                 set(slot, c.arg(1), vertex ? VertexShader : PixelShader, ctx.device);
             }
-        } else if (op == "VSGetShader" || op == "PSGetShader" || op == "CSGetShader") {
-            if (c.arg(3)) memory.write(c.arg(3),0u);
-            output_reference(c.arg(1),op == "VSGetShader" ? state.vertex :
-                                     op == "CSGetShader" ? state.compute : state.pixel);
+        } else if (op == "GSSetShader" || op == "HSSetShader" || op == "DSSetShader") {
+            if (c.arg(1)) throw std::runtime_error(std::string("D3D11 ") +
+                (op == "GSSetShader" ? "geometry" : op == "HSSetShader" ? "hull" : "domain") + " shaders unsupported");
+            if (Dword(c.arg(3))) throw std::runtime_error("D3D11 shader class instances unsupported");
+        } else if (op == "VSGetShader" || op == "PSGetShader" || op == "CSGetShader" ||
+                   op == "GSGetShader" || op == "HSGetShader" || op == "DSGetShader") {
+            const auto shader = op == "VSGetShader" ? state.vertex :
+                                op == "PSGetShader" ? state.pixel :
+                                op == "CSGetShader" ? state.compute : Va{};
+            if (c.arg(1)) memory.write(c.arg(1), shader);
+            if (c.arg(3)) memory.write(c.arg(3), 0u);
+            if (c.arg(1) && shader) ++get(shader).references;
         } else if (op == "RSSetState") {
             set(state.rasterizer, c.arg(1), RasterState, ctx.device);
         } else if (op == "RSGetState") {
@@ -2288,15 +2316,14 @@ struct Graphics::Impl {
                 state.scissor = box;
             }
         } else if (op == "RSGetScissorRects") {
-            Dword count = state.scissor.has_value();
-            if (c.arg(2)) {
-                count = std::min(count, memory.read<Dword>(c.arg(1)));
-                if (count) memory.write(c.arg(2), *state.scissor);
-            }
-            memory.write(c.arg(1), count);
+            get_raster_items(state.scissor, c);
         } else if (op == "RSSetViewports") {
-            if (Dword(c.arg(1)) > 1) throw std::runtime_error("D3D11 multiple viewports unsupported");
-            state.viewport = Dword(c.arg(1)) ? memory.read<metal::Viewport>(c.arg(2)) : metal::Viewport{};
+            const auto count = Dword(c.arg(1));
+            if (count > 1) throw std::runtime_error("D3D11 multiple viewports unsupported");
+            if (!count) state.viewport.reset();
+            else state.viewport = memory.read<metal::Viewport>(c.arg(2));
+        } else if (op == "RSGetViewports") {
+            get_raster_items(state.viewport, c);
         } else if (op == "OMSetBlendState") {
             auto values = c.arg(2) ? memory.read<std::array<float,4>>(c.arg(2)) : std::array<float,4>{1,1,1,1};
             for (float v : values)
@@ -2319,12 +2346,12 @@ struct Graphics::Impl {
         } else if (op == "OMGetRenderTargets") {
             const auto count = Dword(c.arg(1));
             if (count > 8) throw std::runtime_error("D3D11 invalid render target count");
-            if (count && c.arg(2)) {
-                memory.write(c.arg(2),state.targets.data(),count*sizeof(Va));
+            if (count && c.arg(2)) memory.write(c.arg(2),state.targets.data(),count*sizeof(Va));
+            if (c.arg(3)) memory.write(c.arg(3),state.depth_view);
+            if (count && c.arg(2))
                 for (auto id : std::span(state.targets).first(count))
                     if (id) ++get(id).references;
-            }
-            output_reference(c.arg(3), state.depth_view);
+            if (c.arg(3) && state.depth_view) ++get(state.depth_view).references;
         } else return invalid;
         return 0;
     }

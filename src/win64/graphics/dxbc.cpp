@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <bitset>
 #include <cstring>
@@ -26,12 +27,15 @@ Dword field(Bytes bytes, std::size_t offset) {
 
 struct Parts { Bytes input, output, shader; bool extended{}; };
 
-Parts split(Bytes bytes) {
-    // Public DXContainer header and part layout. Our first supported form
-    // uses owned unsigned bytecode. There is no proprietary validator here.
+std::atomic<ContainerVerifier> g_container_verifier{nullptr};
+
+Parts split(Bytes bytes, ContainerVerifier verifier) {
+    // Public DXContainer header and part layout. Unsigned (all-zero digest)
+    // test containers are accepted directly; non-zero digests require a
+    // trusted container verifier (e.g. vkd3d_shader_parse_dxbc with flags == 0).
     check(bytes.size() >= 32 && bytes.size() <= (1u << 20) && field(bytes, 0) == 0x43425844);
-    for (unsigned i = 4; i < 20; i += 4) check(!field(bytes, i));
     check(field(bytes, 20) == 1 && field(bytes, 24) == bytes.size());
+    const bool has_checksum = field(bytes, 4) || field(bytes, 8) || field(bytes, 12) || field(bytes, 16);
     const auto count = field(bytes, 28);
     check(count >= 3 && count <= 16);
     std::array<Dword,16> seen{};
@@ -39,10 +43,10 @@ Parts split(Bytes bytes) {
     std::size_t end = 32 + 4 * count;
     for (unsigned i = 0; i < count; ++i) {
         const std::size_t start = field(bytes, 32 + i * 4);
-        check(start >= end && !(start & 3));
+        check(start >= end && !(start & 3) && start <= bytes.size() && bytes.size() - start >= 8);
         const auto kind = field(bytes, start), length = field(bytes, start + 4);
+        check(length <= bytes.size() - start - 8);
         end = start + 8 + length;
-        check(end <= bytes.size());
         for (unsigned j = 0; j < i; ++j) check(kind != seen[j]);
         seen[i] = kind;
         const auto payload = bytes.subspan(start + 8, length);
@@ -59,6 +63,7 @@ Parts split(Bytes bytes) {
         }
     }
     check(end == bytes.size() && !result.input.empty() && !result.output.empty() && !result.shader.empty());
+    if (has_checksum) check(verifier != nullptr && verifier(bytes));
     return result;
 }
 
@@ -474,7 +479,12 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
     }
 
     static unsigned operand(Words& words, Dword shape, unsigned limit = 8) {
-        check(words.read() == shape);
+        const auto token = words.read();
+        // TPF encodes non-vector resource/sampler/UAV/TGSM operands with
+        // either 0-component (D3DCompile) or 1-component (vkd3d-shader),
+        // with selection/mask/swizzle bits [11:2] required to be zero.
+        const bool non_vector = (shape & 0xfffu) == 0;
+        check(non_vector ? (token & ~1u) == shape : token == shape);
         const auto index = words.read();
         check(index < limit);
         return index;
@@ -549,7 +559,7 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
         if (compute && opcode == 95) { // dcl_input vThread*
             check(!controls);
             const auto token = words.read();
-            if (token == 0x24001) {
+            if ((token & ~1u) == 0x24000) {
                 check(!thread_mask[3]);
                 thread_mask[3] = 1;
             } else {
@@ -606,8 +616,10 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
             // rasterizer position. References still need declared lanes.
             input_mask[index] = mask;
             if (input_system[index]) {
-                // dcl_input_sgv or dcl_input_ps_siv linearNoPerspective.
-                check(vertex ? opcode == 96 && !controls : opcode == 100 && controls == 4);
+                // dcl_input_sgv or dcl_input_ps_siv (D3DCompile emits linearNoPerspective=4;
+                // vkd3d-shader 2.2 emits linear=2 for SV_Position; Metal [[position]] is fixed-function).
+                check(vertex ? opcode == 96 && !controls
+                             : opcode == 100 && (controls == 4 || controls == 2));
                 check(words.read() == input_system[index]);
             } else {
                 check(vertex ? opcode == 95 && !controls : opcode == 98 && controls == 2);
@@ -653,7 +665,7 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
         }
         Source result;
         auto& expr = result.value;
-        if (compute && token == 0x24001) {
+        if (compute && (token & ~1u) == 0x24000) {
             check(thread_mask[3]);
             expr = scalar ? "as_type<float>(tm_flat)" : "as_type<float4>(uint4(tm_flat))";
         } else if (token == 0x4001) {
@@ -669,15 +681,19 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
             expr += "))";
         } else {
             const bool select = (token & 0xfcfu) == 0xau;
-            check(select || (!scalar && (token & 15) == 6));
+            const bool swizzled = (token & 15u) == 6u;
+            const unsigned lane = (token >> 4) & 3u;
+            const bool replicated = swizzled && ((token >> 4) & 0xffu) == lane * 0x55u;
+            check(select || (scalar ? replicated : swizzled));
             const auto shape = token & ~0xfffu;
-            const bool thread = compute && shape >= 0x20000 && shape <= 0x22000;
-            const auto index = thread ? (shape >> 12) - 32 : words.read();
+            const bool thread = compute && ((shape >= 0x20000 && shape <= 0x22000) || shape == 0x24000);
+            const auto index = thread ? (shape == 0x24000 ? 3u : (shape >> 12) - 32u) : words.read();
             unsigned valid = 15;
             if (thread) {
                 valid = thread_mask[index];
                 check(valid != 0);
-                expr = "as_type<float4>(uint4(tm_thread" + std::to_string(index) + ",0u))";
+                expr = index == 3 ? "as_type<float4>(uint4(tm_flat,0u,0u,0u))"
+                                  : "as_type<float4>(uint4(tm_thread" + std::to_string(index) + ",0u))";
             } else if (shape == 0x208000 || shape == 0x4208000 || shape == 0x6208000) {
                 check(index < constant_sizes.size() && constant_sizes[index]);
                 const auto slot = binding(program.constant_slots,used_constants,index);
@@ -713,16 +729,15 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
                     expr = "as_type<float4>(uint4(tm_iid-tm_stage[1]))";
                 else expr = "src.v" + std::to_string(index);
             }
-            if (select) {
-                const unsigned lane = (token >> 4) & 3;
+            if (select || scalar) {
                 check(valid & (1u << lane));
                 expr += std::string(".") + "xyzw"[lane];
                 if (!scalar) expr = "float4(" + expr + ")";
             } else {
                 expr += swizzle(token);
-                for (unsigned lane = 0; lane < 4; ++lane)
-                    if (!(valid & (1u << ((token >> (4 + 2 * lane)) & 3))))
-                        result.available &= ~(1u << lane);
+                for (unsigned c = 0; c < 4; ++c)
+                    if (!(valid & (1u << ((token >> (4 + 2 * c)) & 3))))
+                        result.available &= ~(1u << c);
             }
         }
         if (modifier & 2) expr = "fabs(" + expr + ")";
@@ -736,7 +751,7 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
         check(explicit_lod || (!vertex && !compute)); // only fragments provide implicit gradients
         const auto coordinates = source(words);
         const auto shape = words.read();
-        if (compare) check(shape == 0x10700a || shape == 0x107006); // red channel
+        if (compare) check(shape == 0x10700a || shape == 0x107006 || shape == 0x107e46); // red channel
         else check((shape & ~0xff0u) == 0x107006);
         const auto texture = resource(words.read(),false);
         check(program.srv_types[texture] == Component::Float);
@@ -862,12 +877,12 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
         const auto kind = words.read(), slot = words.read();
         bool raw;
         std::string params;
-        if (kind == 0x11f000) {
+        if ((kind & ~1u) == 0x11f000) {
             const auto& range = group_range(slot);
             raw = range.raw;
             params = group_operand(range);
         } else {
-            check(kind == 0x11e000 && slot < 8 && declared_uavs[slot]);
+            check((kind & ~1u) == 0x11e000 && slot < 8 && declared_uavs[slot]);
             raw = program.buffer_outputs[slot].raw;
             if (program.buffer_outputs[slot].stride) {
                 params = buffer_operand(!raw,true,slot);
@@ -915,7 +930,7 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
     }
 
     void control(Dword opcode, Dword controls, Words& words) {
-        check(inputs == declared_in && outputs == declared_out);
+        check((declared_in & ~inputs).none() && outputs == declared_out);
         if (opcode == 13 || opcode == 31) { // discard, if
             check(controls == 0 || controls == 0x80);
             const auto test = "as_type<uint>(" + source(words,true,false).value +
@@ -1040,7 +1055,7 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
             opcode == 100 || opcode == 101 || opcode == 103 || opcode == 104 || opcode == 106 ||
             (opcode >= 155 && opcode <= 162))
             return declaration(opcode, controls, words);
-        check(!(controls & ~4u) && inputs == declared_in && outputs == declared_out);
+        check(!(controls & ~4u) && (declared_in & ~inputs).none() && outputs == declared_out);
         const auto dest = words.read(), index = words.read();
         const bool temp = (dest & ~0xf0u) == 0x100002;
         const auto mask = (dest >> 4) & 15;
@@ -1073,12 +1088,16 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
         program = {stage, signature(parts.input, true), signature(parts.output, false), {}};
         vertex = stage == Stage::Vertex;
         compute = stage == Stage::Compute;
-        program.model5 = parts.extended;
-        check(!compute || program.model5);
-        interface();
         Words shader{parts.shader};
         const auto stage_token = vertex ? 0x10000u : compute ? 0x50000u : 0u;
-        check(shader.read() == (stage_token | (program.model5 ? 0x50u : 0x40u)));
+        const auto version = shader.read();
+        check((version & 0xffff0000u) == stage_token);
+        const auto sm = version & 0xffffu;
+        if (parts.extended) check(sm == 0x50u);
+        else check(sm == 0x40u || sm == 0x41u || sm == 0x50u);
+        program.model5 = sm == 0x50u;
+        check(!compute || program.model5);
+        interface();
         check(shader.read() * 4ull == parts.shader.size() && parts.shader.size() <= 65536);
         body.reserve(parts.shader.size() * 2);
         for (unsigned count = 0; count < 256; ++count) {
@@ -1086,7 +1105,8 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
             const auto length = (op >> 24) & 127;
             check(length && !(op >> 31) && 4 * (length - 1) <= shader.data.size());
             if (op == 0x0100003e) { // ret
-                check(shader.data.empty() && branches.empty() && assigned == output_mask);
+                check(shader.data.empty() && branches.empty() &&
+                      (declared_in & ~inputs).none() && outputs == declared_out && assigned == output_mask);
                 check(compute ? program.threads[0] && (program.stores || buffer_store) : outputs.any());
                 parameters();
                 // Only user inputs are supplied by an IA layout. System values
@@ -1106,12 +1126,24 @@ template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V v
 
 } // namespace
 
-std::optional<Program> translate(Bytes data, Stage stage) {
+ContainerVerifier set_container_verifier(ContainerVerifier verifier) noexcept {
+    return g_container_verifier.exchange(verifier, std::memory_order_acq_rel);
+}
+
+ContainerVerifier container_verifier() noexcept {
+    return g_container_verifier.load(std::memory_order_acquire);
+}
+
+std::optional<Program> translate(Bytes data, Stage stage, ContainerVerifier verifier) {
     try {
-        return Lowering{}.run(split(data), stage);
+        return Lowering{}.run(split(data, verifier), stage);
     } catch (const Invalid&) {
         return std::nullopt;
     }
+}
+
+std::optional<Program> translate(Bytes data, Stage stage) {
+    return translate(data, stage, container_verifier());
 }
 
 } // namespace transmute::win64::dxbc

@@ -28,21 +28,41 @@ jobs:
             win64-imgui-ccache-
             win64-perf-ccache-
             win64-ccache-
-      - name: Build transmute-win64
+      - name: Restore optional vkd3d-shader library cache
+        id: vkd3d_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: artifacts/tools/vkd3d-shader
+          key: win64-vkd3d-shader-${{ hashFiles('scripts/win64/fetch-vkd3d-shader.sh') }}
+      - name: Build and verify optional libvkd3d-shader.dylib
+        run: |
+          sh scripts/win64/fetch-vkd3d-shader.sh
+      - name: Save optional vkd3d-shader library cache
+        if: steps.vkd3d_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: artifacts/tools/vkd3d-shader
+          key: ${{ steps.vkd3d_cache.outputs.cache-primary-key }}
+      - name: Build transmute-win64 and graphics tests
         run: |
           test "$(uname -m)" = arm64
           command -v ninja || brew install ninja
           command -v ccache || brew install ccache
           export CCACHE_DIR="$HOME/Library/Caches/ccache" CCACHE_MAXSIZE=500M
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRANSMUTE_DARWIN_WIN64=ON \
-            -DBUILD_TESTING=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DBUILD_TESTING=ON -DTRANSMUTE_WIN64_FIXTURES=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
-          cmake --build build --target transmute-win64 -j "$(sysctl -n hw.ncpu)"
+          cmake --build build --target transmute-win64 win64_graphics_tests win64_dxbc_tests \
+            win64_d3d11_state_tests win64_cgl_chooser_tests win64_gl_probe -j "$(sysctl -n hw.ncpu)"
       - name: Save build cache before running compatibility probes
         uses: actions/cache/save@v5
         with:
           path: ~/Library/Caches/ccache
           key: win64-imgui-ccache-${{ github.run_id }}
+      - name: Run Win64 graphics unit tests
+        run: |
+          ctest --test-dir build -R '^win64_(graphics|dxbc|d3d11_state|cgl_chooser)_tests$|^win64_gl_probe$' --output-on-failure
       - name: Fetch native and Windows LLVM-MinGW
         run: |
           mkdir -p artifacts/imgui

@@ -10,6 +10,7 @@
 #include "win64/graphics/gl.hpp"
 #include "win64/graphics/devices.hpp"
 #include "win64/graphics/vulkan.hpp"
+#include "win64/graphics/d3dcompiler.hpp"
 #include "win64/media/media.hpp"
 #include "win64/abi/seh.hpp"
 #include "win64/runtime/file_api.hpp"
@@ -271,6 +272,7 @@ private:
     Automation& automation();
     Graphics graphics_{memory_,vm_};
     Vulkan vulkan_{memory_,vm_};
+    D3DCompiler d3dcompiler_{memory_,vm_};
     Media media_{memory_,vm_,options_.instant_audio,options_.controllers};
     std::unique_ptr<PersistentCache> cache_;
     std::unique_ptr<GuestThread> primary_;

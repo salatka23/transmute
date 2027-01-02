@@ -6,6 +6,7 @@ namespace transmute::win64 {
 
 #define TM_BIND(name) TM_FUNCTION(OpenGL, name);
 TM_BIND(CGLChoosePixelFormat) TM_BIND(CGLCreateContext) TM_BIND(CGLErrorString) TM_BIND(CGLGetCurrentContext)
+TM_BIND(CGLGetPixelFormat)
 TM_BIND(CGLReleaseContext) TM_BIND(CGLReleasePixelFormat) TM_BIND(CGLSetCurrentContext) TM_BIND(glAlphaFunc)
 TM_BIND(glBegin) TM_BIND(glBindFramebufferEXT) TM_BIND(glBindRenderbufferEXT) TM_BIND(glBindTexture)
 TM_BIND(glBlendFunc) TM_BIND(glCallList) TM_BIND(glCallLists) TM_BIND(glCheckFramebufferStatusEXT)

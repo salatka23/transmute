@@ -63,6 +63,7 @@ target_compile_options(win64_gui PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_L
 target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE win64_files win64_vm objc)
 
 add_library(win64_graphics src/win64/graphics/graphics.cpp src/win64/graphics/dxbc.cpp
+    src/win64/graphics/d3dcompiler.cpp
     src/win64/graphics/d3d9.cpp src/win64/graphics/d3d9_shader.cpp src/win64/graphics/d3d8.cpp
     src/win64/graphics/ddraw.cpp src/win64/graphics/ddraw_pixels.cpp src/win64/graphics/d3d7.cpp
     src/win64/graphics/vertex_processing.cpp
@@ -77,6 +78,11 @@ set(TRANSMUTE_MOLTENVK "${PROJECT_SOURCE_DIR}/artifacts/tools/moltenvk/current/l
     CACHE FILEPATH "Default host Vulkan driver for the guest vulkan-1.dll")
 set_source_files_properties(src/win64/graphics/vulkan.cpp PROPERTIES
     COMPILE_DEFINITIONS "TRANSMUTE_MOLTENVK_DEFAULT=\"${TRANSMUTE_MOLTENVK}\"")
+# d3dcompiler_47.dll loads libvkd3d-shader at run time (scripts/win64/fetch-vkd3d-shader.sh).
+set(TRANSMUTE_VKD3D_SHADER "${PROJECT_SOURCE_DIR}/artifacts/tools/vkd3d-shader/current/libvkd3d-shader.dylib"
+    CACHE FILEPATH "Default host HLSL compiler library for d3dcompiler_47.dll")
+set_source_files_properties(src/win64/graphics/d3dcompiler.cpp PROPERTIES
+    COMPILE_DEFINITIONS "TRANSMUTE_VKD3D_SHADER_DEFAULT=\"${TRANSMUTE_VKD3D_SHADER}\"")
 # Opt-in third-party Direct3D for `--d3d dxvk` / `--d3d vkd3d`, fetched by
 # scripts/win64/fetch-dxvk.sh and scripts/win64/fetch-vkd3d-proton.sh.
 set(TRANSMUTE_DXVK "${PROJECT_SOURCE_DIR}/artifacts/win64/dxvk/current"
@@ -320,6 +326,9 @@ if(BUILD_TESTING)
     endfunction()
     win64_test(seh_tests abi/seh_tests.cpp win64_seh)
     win64_test(graphics_tests graphics/graphics_tests.cpp win64_graphics)
+    win64_test(dxbc_tests graphics/dxbc_tests.cpp win64_graphics)
+    win64_test(d3d11_state_tests graphics/d3d11_state_tests.cpp win64_graphics)
+    win64_test(cgl_chooser_tests graphics/cgl_chooser_tests.cpp win64_graphics)
     win64_test(metal_probe graphics/metal_probe.cpp win64_graphics)
     # The standalone probe also calls CGL directly.
     win64_test(gl_probe graphics/gl_probe.cpp win64_graphics "-framework OpenGL")
@@ -410,12 +419,15 @@ if(BUILD_TESTING)
     add_test(NAME win64_hardened_jit COMMAND sh
         "${PROJECT_SOURCE_DIR}/tests/win64/host/hardened_jit.sh"
         "$<TARGET_FILE:win64_jit_probe>" "${CMAKE_CURRENT_BINARY_DIR}")
-    include(cmake/Win64Fixtures.cmake)
-    # This test compares its results with CoreFoundation's directly.
-    target_link_libraries(win64_crt_locale_tests PRIVATE "-framework CoreFoundation")
-    add_test(NAME win64_m1_compute COMMAND "${Python3_EXECUTABLE}"
-        "${PROJECT_SOURCE_DIR}/tests/win64/compute.py" "$<TARGET_FILE:transmute-win64>"
-        "${guest_dir}/compute.exe")
+    option(TRANSMUTE_WIN64_FIXTURES "Build PE guest fixtures and fixture-dependent Win64 tests" ON)
+    if(TRANSMUTE_WIN64_FIXTURES)
+        include(cmake/Win64Fixtures.cmake)
+        # This test compares its results with CoreFoundation's directly.
+        target_link_libraries(win64_crt_locale_tests PRIVATE "-framework CoreFoundation")
+        add_test(NAME win64_m1_compute COMMAND "${Python3_EXECUTABLE}"
+            "${PROJECT_SOURCE_DIR}/tests/win64/compute.py" "$<TARGET_FILE:transmute-win64>"
+            "${guest_dir}/compute.exe")
+    endif()
 endif()
 
 # Results do not depend on where the machine is.

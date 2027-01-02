@@ -10,6 +10,7 @@
 // No OpenGL client symbols, host pointers or Darwin contexts reach a guest.
 #define GL_SILENCE_DEPRECATION
 #include <OpenGL/OpenGL.h>
+#include <OpenGL/CGLRenderers.h>
 #include <OpenGL/gl.h>
 #include <OpenGL/glext.h>
 
@@ -33,6 +34,7 @@
 #include <vector>
 
 #include "win64/graphics/gl_imports.hpp"
+#include "win64/graphics/cgl_chooser.hpp"
 
 namespace transmute::win64 {
 namespace {
@@ -65,6 +67,7 @@ constexpr Name core[] = {
     "glEnableClientState", "glDisableClientState", "glGetPointerv", "glPushClientAttrib", "glPopClientAttrib",
     "glVertexPointer", "glNormalPointer", "glColorPointer", "glTexCoordPointer", "glIndexPointer", "glEdgeFlagPointer",
     "glInterleavedArrays", "glDrawArrays", "glDrawElements", "glArrayElement",
+    "glPushAttrib", "glPopAttrib",
     "glEnable", "glDisable", "glIsEnabled", "glDepthFunc", "glDepthMask", "glColorMask", "glShadeModel",
     "glScissor", "glCullFace", "glFrontFace", "glPolygonMode", "glBlendFunc", "glLineWidth", "glPointSize",
     "glLightf", "glLighti", "glLightfv", "glLightiv", "glGetLightfv", "glGetLightiv",
@@ -235,26 +238,20 @@ struct Context {
     static constexpr unsigned stack_limit=16;
     std::vector<SavedClientState> client_stack;
     bool begun{}, compiling{}, used{};
-    // A WGL_ARB_create_context 3.0+ context runs on a CGL 4.1 core context.
+    // Server attributes are driver state, except for virtual texture names.
+    struct Attrib { GLbitfield mask; std::shared_ptr<Texture> binding; };
+    std::vector<Attrib> attributes;
+    int requested_version;
+    bool core32{};
     std::unique_ptr<glcore::State> core;
 
-    explicit Context(TextureBudget& budget, Context* share = nullptr, bool modern = false)
+    explicit Context(TextureBudget& budget, Context* share = nullptr, int version = 10)
         : textures(share ? share->textures : std::make_shared<TextureGroup>(budget)),
-          default_texture(budget,0),
-          core(modern ? std::make_unique<glcore::State>(share ? share->core.get() : nullptr) : nullptr) {
-        using A = CGLPixelFormatAttribute;
-        const A attr[]{kCGLPFAOpenGLProfile, A(modern ? kCGLOGLPVersion_GL4_Core : kCGLOGLPVersion_Legacy),
-                       kCGLPFAAccelerated, kCGLPFAColorSize, A(24), kCGLPFAAlphaSize, A(8), A(0)};
-        CGLPixelFormatObj fmt{};
-        GLint count{};
-        check(CGLChoosePixelFormat(attr,&fmt,&count));
-        if (!fmt || !count) {
-            if (fmt) CGLReleasePixelFormat(fmt);
-            throw std::runtime_error("accelerated CGL compatibility profile unavailable");
-        }
-        auto status = CGLCreateContext(fmt,share ? share->native : nullptr,&native);
-        CGLReleasePixelFormat(fmt);
-        check(status);
+          default_texture(budget,0), requested_version(version),
+          core(version >= 30 ? std::make_unique<glcore::State>(share ? share->core.get() : nullptr) : nullptr) {
+        const auto choice = cgl::create(version, share ? share->native : nullptr, share && share->core32);
+        native = choice.context;
+        core32 = choice.core32;
     }
     ~Context() {
         if (!native) return;
@@ -690,9 +687,10 @@ struct Gl::Impl {
             share=get(c.arg(1));
             if (!share) return fail(c,invalid_handle);
             if (bool(share->core)!=modern) return fail(c,invalid_parameter);
+            if (share->core32 && major*10+minor>32) return fail(c,invalid_version);
         }
         if (contexts.size()>=64) return fail(c,8);
-        contexts.emplace(next,std::make_unique<Context>(texture_budget,share,modern));
+        contexts.emplace(next,std::make_unique<Context>(texture_budget,share,major*10+minor));
         return next++;
     }
 
@@ -738,7 +736,8 @@ struct Gl::Impl {
             // pristine destination so this cannot discard live GL state.
             if (to->used || to->owner) return fail(c,busy);
             if (bool(from->core)!=bool(to->core)) return fail(c,invalid_parameter);
-            contexts.at(c.arg(1))=std::make_unique<Context>(texture_budget,from,bool(to->core));
+            if (from->core32 && to->requested_version>32) return fail(c,invalid_parameter);
+            contexts.at(c.arg(1))=std::make_unique<Context>(texture_budget,from,to->requested_version);
             return 1;
         }
         if (!ctx) return 0;
@@ -794,6 +793,26 @@ struct Gl::Impl {
         if (name.ends_with("Pointer")) return array_pointer(ctx,c,name);
         if (name=="glInterleavedArrays") return interleaved(ctx,c);
         if (name=="glGetPointerv") return get_pointer(ctx,c);
+        if (name=="glPushAttrib" || name=="glPopAttrib") {
+            if (ctx.compiling) return ctx.reject(GL_INVALID_OPERATION);
+            driver_error(ctx); // preserve an earlier error separately from this operation
+            if (name=="glPushAttrib") {
+                if (ctx.attributes.size()>=Context::stack_limit) return ctx.reject(GL_STACK_OVERFLOW);
+                const auto mask=e(0);
+                ctx.attributes.push_back({mask, (mask & GL_TEXTURE_BIT) ? ctx.binding : nullptr});
+                glPushAttrib(mask);
+                if (driver_error(ctx)) ctx.attributes.pop_back();
+            } else {
+                if (ctx.attributes.empty()) return ctx.reject(GL_STACK_UNDERFLOW);
+                glPopAttrib();
+                if (!driver_error(ctx)) {
+                    const auto& top=ctx.attributes.back();
+                    if (top.mask & GL_TEXTURE_BIT) ctx.binding=top.binding;
+                    ctx.attributes.pop_back();
+                }
+            }
+            return 0;
+        }
         if (name=="glPushClientAttrib" || name=="glPopClientAttrib")
             return client_stack(ctx,c,name=="glPushClientAttrib");
         if (name=="glEnableClientState" || name=="glDisableClientState") {

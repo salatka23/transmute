@@ -167,6 +167,7 @@ Runtime::Runtime(Launch options)
     media_.bind_input_claim([this](bool mouse, Va window) { gui_.claim_input(mouse,window); });
     gui_.observe_input([this](const InputEvent& event) { media_.input(event); });
     vulkan_.bind([this](std::string_view name) { return register_service("vulkan-1.dll",name); });
+    d3dcompiler_.bind([this](std::string_view name) { return register_service("d3dcompiler_47.dll",name); });
     vulkan_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
                                 std::span<const std::byte> data) {
         return gui_.present_window(window,width,height,bgra,data);
@@ -1216,6 +1217,7 @@ void Runtime::dispatch(GuestThread& t, const RegisteredService* found) {
         else if (library=="gdiplus.dll") result = gdiplus_.dispatch(name,call);
         else if (library=="dwrite.dll") result = dwrite_.dispatch(name,call);
         else if (library=="usp10.dll") result = uniscribe_.dispatch(name,call);
+        else if (library=="d3dcompiler_47.dll") result = d3dcompiler_.dispatch(name,call);
         else if (library=="d3d11.dll" || library=="dxgi.dll" || library=="d3d9.dll" ||
                  library=="d3d8.dll" || library=="ddraw.dll")
             result = graphics_.dispatch(name,call);

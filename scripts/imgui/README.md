@@ -59,11 +59,14 @@ informational. The default suite excludes the optional Vulkan and D3D9-on-12 pat
   substitutes the upstream OpenGL 2 renderer in the Win32 OpenGL 3 example.
   The D3D9-on-12 variant explicitly requests the Windows D3D9-on-12 device.
 * Automated runs keep the window hidden, supply a fixed 1/60 s input delta and
-  require four frames of nonempty draw data, presentation and clean exit.
+  require lifecycle markers, four frames of nonempty draw data, presentation and
+  clean exit without silent device-loss/reset loops.
   The FPS text in captured frames reflects that fixed input. It measures no speed.
-* OpenGL 2/3, D3D9, D3D9-on-12 and D3D10/11 read back the final framebuffer before presentation.
-  The runner checks the size and color diversity, writes lossless PNGs, and on
-  Windows compares each translated frame with its native reference. Other
-  renderers check draw counts and presentation without a pixel comparison.
+* All eight graphical backends (OpenGL 2/3, D3D9, D3D9-on-12, D3D10/11/12 and
+  Vulkan) read back the final rendered framebuffer before presentation via real
+  GPU staging/readback resources. The runner checks size, color diversity, clear
+  color/channel order, UI layout orientation, writes lossless PNGs, and on
+  Windows compares each translated frame pixel-for-pixel with its native x64
+  reference.
 * See `reports/fx` or `reports/win64` under the selected root for JSON, logs and
   captures. A failing case sets a nonzero exit status after the rest run.
